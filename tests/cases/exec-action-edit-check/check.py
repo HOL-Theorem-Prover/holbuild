@@ -597,4 +597,26 @@ assert "extra output hook failed" in exported["publication"]["error"], exported
 assert exported["publication"]["phases_ms"]["export"] >= 20, exported
 assert not (ROOT / "remote" / "ac" / cache_key(exported["action"])).exists()
 
+# An ordinary worker recheck records the declaration even with proof steps disabled.
+timing_prefix = "holbuild-preparation-v1 "
+slow_declaration = b"val _ = OS.Process.sleep (Time.fromMilliseconds 120);"
+for options in ((), ("--skip-proof-steps",)):
+    text = PASSED + b"\n" + slow_declaration + b"\n(* " + " ".join(options).encode() + b" *)\n"
+    SCRIPT.write_bytes(text)
+    seed = action_specs(*options, "BTheory")["editcheck:BTheory"]
+    run = subprocess.run(
+        [BINARY, "--remote-cache", REMOTE, "exec-action", seed.spec, "--checkout", CHECKOUT, "--share-heaps"],
+        env={**os.environ, "HOLBUILD_CACHE": str(ROOT / "checkpoint-policy"),
+             "HOLBUILD_REMOTE_PREPARATION_TRACE": "ordinary", "HOLBUILD_REMOTE_PREPARATION_RECHECK": "1"},
+        capture_output=True, text=True, timeout=90,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    trace = [json.loads(line.removeprefix(timing_prefix)) for line in run.stderr.splitlines()
+             if line.startswith(timing_prefix)]
+    checked, = (row for row in trace if row["event"] == "checked")
+    rows = [row for chunk in trace if chunk["event"] == "declarations" for row in chunk["rows"]]
+    assert checked["attempt"] == "ordinary" and checked["declarations"] == len(rows), trace
+    recorded, = (row for row in rows if row["start"] == text.index(slow_declaration))
+    assert recorded["finished"] and recorded["elapsed_us"] >= 100_000, recorded
+
 print("PASS edit checks resume, bind source and revalidate only the parents before each verdict")

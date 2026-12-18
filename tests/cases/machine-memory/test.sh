@@ -150,6 +150,7 @@ for rows in records.values():
     waits += "reservation-wait" in events
     times = [row["at_us"] for row in rows]
     assert 0 < times[0] < times[-1] and times == sorted(times), rows
+    assert rows[-2]["spare_bytes"] <= 3 * 1024**3, rows
 assert waits
 PYTHON
 require_grep 'waiting for machine memory: needs 2048 MiB, 2048 MiB of 3072 MiB reserved' "$tmpdir/both.out"

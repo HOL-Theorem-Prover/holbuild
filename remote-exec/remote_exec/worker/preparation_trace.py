@@ -59,13 +59,21 @@ class WorkerTrace:
             sys.stderr.write(line)
 
     def _end_idle(self, at_us: int) -> None:
-        if self._idle_since is not None:
-            self._emit(_Span("idle", self._idle_since, at_us))
-            self._idle_since = None
+        start, self._idle_since = self._idle_since, None
+        if start is not None and start < at_us:
+            self._emit(_Span("idle", start, at_us))
 
-    def claim(self, started_us: int, returned_us: int, attempt: str | None, claim: ClaimTrace | None) -> None:
-        self._end_idle(returned_us)
-        if attempt is None:
+    def claim(
+        self,
+        started_us: int,
+        returned_us: int,
+        attempt: str | None,
+        claim: ClaimTrace | None,
+        *,
+        drained_us: int | None = None,
+    ) -> None:
+        self._end_idle(returned_us if drained_us is None else min(returned_us, drained_us))
+        if attempt is None and drained_us is None:
             self._idle_since = returned_us
         self._emit(_Span("claim", started_us, returned_us, attempt, claim))
 
@@ -80,8 +88,9 @@ class WorkerTrace:
 
     def close(self, *, drained_us: int | None = None, idle_exit: bool = False) -> None:
         ended_us = now_us()
-        self._end_idle(ended_us)
         if drained_us is not None:
+            self._end_idle(drained_us)
             self._emit(_Exit("drain", drained_us))
         else:
+            self._end_idle(ended_us)
             self._emit(_Exit("idle-exit" if idle_exit else "exit", ended_us))

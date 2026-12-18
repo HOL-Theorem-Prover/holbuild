@@ -435,7 +435,7 @@ def main() -> None:
                 work = call if call is not None else action
                 trace.claim(
                     started_us, now_us(), str(work.attempt_token) if work is not None else None,
-                    work.trace if work is not None else None,
+                    work.trace if work is not None else None, drained_us=drain.requested_us,
                 )
             if call is None and action is None:
                 waited_out = claim.timed_out and time.monotonic() - started >= args.claim_wait_seconds

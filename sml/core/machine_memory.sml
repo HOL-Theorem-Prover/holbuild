@@ -434,7 +434,9 @@ fun create_lease dir charge : lease =
 fun release ({fd, ...} : lease) = close fd
 
 (* Wait carries why, for the status line. *)
-datatype attempt = Admitted of lease | Wait of string
+datatype attempt = Admitted of lease * (Time.time * int) option | Wait of string
+datatype admission = Blocking | Try | Polling of (unit -> unit)
+datatype pressure = Fits of int option | Short of int * string
 
 fun mib_text bytes = Int.toString (bytes div mib) ^ " MiB"
 
@@ -448,18 +450,19 @@ fun retry_delay () =
    budget leaves less of MemTotal out than that: then what it leaves out, at
    least 1 GiB, so that a budget set above the default can be used.  Without
    MemAvailable, admission rests on the reservations alone. *)
-fun live_shortfall budget charge starting =
+fun live_pressure budget charge starting =
   case meminfo () of
       {total = SOME total, available = SOME available} =>
         let val margin = Int.min (reserve total, Int.max (1024 * mib, total - budget))
+            val room = available - starting - margin
         in
-          if available - starting >= charge + margin then NONE
-          else SOME ("MemAvailable is " ^ mib_text available ^
+          if room >= charge then Fits (SOME room)
+          else Short (room, "MemAvailable is " ^ mib_text available ^
                      (if starting > 0 then " less " ^ mib_text starting ^ " for children starting"
                       else "") ^
                      ", below the charge plus " ^ mib_text margin ^ " kept free")
         end
-    | _ => NONE
+    | _ => Fits NONE
 
 (* A group's limit binds whatever holds the machine-memory reservations, and
    whatever runs in the group without them (build drivers, other tools): the
@@ -467,19 +470,19 @@ fun live_shortfall budget charge starting =
    starting will take.  There is no margin, as the limit is already what the
    group may use.  Unlike the MemAvailable check, this holds with no
    reservation in DIR too: the group can be full of work that takes none. *)
-fun cgroup_shortfall dir charge starting =
+fun cgroup_pressure dir charge starting =
   case cgroup_limits () of
       {headroom = SOME headroom, limit = SOME limit} =>
         if charge > limit then
           raise Error ("a child's reservation of " ^ mib_text charge ^ " (--child-charge or its default) " ^
                        "exceeds the cgroup memory limit of " ^ mib_text limit ^ " for " ^ dir)
-        else if headroom - starting >= charge then NONE
-        else SOME ("cgroup memory headroom is " ^ mib_text headroom ^
+        else if headroom - starting >= charge then Fits (SOME (headroom - starting))
+        else Short (headroom - starting, "cgroup memory headroom is " ^ mib_text headroom ^
                    (if starting > 0 then " less " ^ mib_text starting ^ " for children starting" else "") ^
                    ", below the charge")
-    | _ => NONE
+    | _ => Fits NONE
 
-fun acquire open_file wait on_wait on_grant on_release {dir, budget_mb, charge_mb} =
+fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb, charge_mb} =
   let
     val charge = charge_mb * mib
     val cleanups = HolbuildProcessGroup.cleanup_count ()
@@ -489,8 +492,8 @@ fun acquire open_file wait on_wait on_grant on_release {dir, budget_mb, charge_m
        if HolbuildProcessGroup.cleanup_count () = cleanups then ()
        else raise Error "build stopped while waiting for machine memory")
     fun lock f =
-      if wait then with_coordinator open_file dir check_not_stopped f
-      else
+      case mode of Blocking => with_coordinator open_file dir check_not_stopped f
+      | _ =>
         let val fd = open_lock open_file dir
         in
           ((if try_lock (lock_path dir) fd then f () else Wait "machine-memory lock")
@@ -506,38 +509,49 @@ fun acquire open_file wait on_wait on_grant on_release {dir, budget_mb, charge_m
             raise Error ("a child's reservation of " ^ mib_text charge ^ " (--child-charge or its default) " ^
                          "exceeds the machine budget of " ^ mib_text budget ^ " in " ^ dir)
           else
-            let val {reserved, starting} = reserved_bytes open_file dir
+            let
+              val {reserved, starting} = reserved_bytes open_file dir
+              val spare = budget - reserved
+              fun limit room NONE = room | limit room (SOME bound) = Int.min (room, bound)
+              fun grant cgroup live =
+                let
+                  val lease = create_lease dir charge
+                  val snapshot = if recording then SOME (Time.now (), Int.max (0, limit (limit spare cgroup) live)) else NONE
+                in Admitted (lease, snapshot) end
             in
-              if reserved + charge > budget then
+              if spare < charge then
                 Wait (mib_text reserved ^ " of " ^ mib_text budget ^ " reserved in " ^ dir)
               else
-                case cgroup_shortfall dir charge starting of
-                    SOME why => Wait why
-                  | NONE =>
-                      if reserved = 0 then Admitted (create_lease dir charge)
+                case cgroup_pressure dir charge starting of
+                    Short (_, why) => Wait why
+                  | Fits cgroup =>
+                      if reserved = 0 andalso not recording then grant cgroup NONE
                       else
-                        case live_shortfall budget charge starting of
-                            NONE => Admitted (create_lease dir charge)
-                          | SOME why => Wait why
+                        case live_pressure budget charge starting of
+                            Fits live => grant cgroup live
+                          | Short (room, why) =>
+                              if reserved = 0 then grant cgroup (SOME room) else Wait why
             end
         end)
     fun loop waiting =
+      (case mode of Polling before_try => before_try () | _ => ();
       case try () of
-          Admitted lease =>
-            (on_grant lease;
+          Admitted (lease, snapshot) =>
+            (on_grant lease snapshot;
              (check_not_stopped () handle e => (on_release lease; raise e));
-             if waiting then HolbuildStatus.set_waiting_for_memory NONE else ();
+             if waiting then (case mode of Blocking => HolbuildStatus.set_waiting_for_memory NONE | _ => ()) else ();
              SOME lease)
         | Wait why =>
-            if not wait then NONE
-            else
-            (check_not_stopped ();
-             (if waiting then ()
-              else (on_wait ();
-                    HolbuildStatus.set_waiting_for_memory
-                      (SOME ("needs " ^ mib_text charge ^ ", " ^ why))));
-             OS.Process.sleep (retry_delay ());
-             loop true)
+            case mode of Try => NONE
+            | _ =>
+                (check_not_stopped ();
+                 if waiting then ()
+                 else (on_wait ();
+                       case mode of Blocking => HolbuildStatus.set_waiting_for_memory
+                         (SOME ("needs " ^ mib_text charge ^ ", " ^ why))
+                       | _ => ());
+                 OS.Process.sleep (retry_delay ());
+                 loop true))
   in
     loop false handle e => (HolbuildStatus.set_waiting_for_memory NONE; raise e)
   end
@@ -550,7 +564,7 @@ val admission_ms = ref (0 : LargeInt.int)
 (* Runs launch with a reserved lease descriptor that the child must inherit,
    or with NONE when cooperation is off. *)
 local
-fun reserve_with open_file wait on_lease launch =
+fun reserve_with open_file mode on_lease launch =
   case !settings of
       NONE => SOME (launch NONE)
     | SOME s =>
@@ -564,17 +578,17 @@ fun reserve_with open_file wait on_lease launch =
               HolbuildStatus.json_string_field "reservation" id ::
               ("\"at_us\":" ^ LargeInt.toString (Time.toMicroseconds at)) :: fields ())
           fun stamp event = if recording then record event (Time.now ()) (fn () => []) else ()
-          fun granted ({path, ...} : lease) =
-            if recording then record "reservation-grant" (Time.now ()) (fn () =>
-              [HolbuildStatus.json_string_field "lease" (Path.file path)])
-            else ()
+          fun granted ({path, ...} : lease) snapshot =
+            Option.app (fn (at, spare) => record "reservation-grant" at (fn () =>
+              [HolbuildStatus.json_string_field "lease" (Path.file path),
+               HolbuildStatus.json_int_field "spare_bytes" spare])) snapshot
           fun released lease =
             (release lease;
              stamp "reservation-release")
           val _ = record "reservation-request" start (fn () =>
             [HolbuildStatus.json_int_field "charge_bytes" (#charge_mb s * mib)])
           val acquired =
-            acquire open_file wait (fn () => stamp "reservation-wait") granted released s
+            acquire open_file mode recording (fn () => stamp "reservation-wait") granted released s
             handle e => (stamp "reservation-cancelled"; raise e)
         in
           case acquired of
@@ -592,8 +606,9 @@ fun reserve_with open_file wait on_lease launch =
                  handle e => (released lease; raise e))
         end
 in
-fun reserve wait on_lease launch = reserve_with (open_existing false) wait on_lease launch
-fun try_reserve_regular launch = reserve_with (open_existing true) false (fn _ => ()) launch
+fun reserve wait on_lease launch = reserve_with (open_existing false) (if wait then Blocking else Try) on_lease launch
+fun reserve_regular before_try launch =
+  valOf (reserve_with (open_existing true) (Polling before_try) (fn _ => ()) launch)
 fun with_reservation launch = valOf (reserve true (fn _ => ()) launch)
 end
 

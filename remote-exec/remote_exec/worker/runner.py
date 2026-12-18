@@ -694,6 +694,8 @@ def _start_action(
     stepped = time.monotonic()
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
     env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = claim.attempt_token
+    if claim.trace is not None and claim.trace.recheck:
+        env["HOLBUILD_REMOTE_PREPARATION_RECHECK"] = "1"
     if release >= MIN_PROBE_LEASE_RELEASE:
         env["HOLBUILD_PROBE_LEASE"] = claim.attempt_token
     else:
@@ -944,7 +946,7 @@ def _late_result(
 
 
 def wait_for_memory(
-    directory: str, charge: int, drain: Drain, *, while_waiting: Callable[[], None],
+    directory: str, charge: int, drain: Drain | None = None, *, while_waiting: Callable[[], None] | None = None,
     check_memory: telemetry.CheckMemory | None = None, trace: WorkerTrace | None = None,
 ) -> None:
     """Wait for local HOL admission. exec-action still reserves the charge itself."""
@@ -952,7 +954,7 @@ def wait_for_memory(
     admitted: HostMemory | None = None
     called = 0.0
     try:
-        while not drain.stop.is_set():
+        while drain is None or not drain.stop.is_set():
             if check_memory is None:
                 sample = HostMemory.read(directory)
                 why = sample.shortfall(charge)
@@ -965,10 +967,12 @@ def wait_for_memory(
             if waited_since is None:
                 waited_since = now_us()
                 print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
-            if not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS:
+            if while_waiting is not None and (not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS):
                 called = time.monotonic()
                 while_waiting()
-            if drain.stop.wait(MEMORY_POLL_SECONDS):
+            if drain is None:
+                time.sleep(MEMORY_POLL_SECONDS)
+            elif drain.stop.wait(MEMORY_POLL_SECONDS):
                 break
     finally:
         if trace is not None:

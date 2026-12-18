@@ -18,10 +18,11 @@ def _worker(event: str, worker: str, *, kind: str = "ordinary", **fields) -> str
     return _line(event, host="host", worker=worker, kind=kind, **fields)
 
 
-def _claim(worker: str, attempt: str, start: int, end: int, **fields) -> str:
+def _claim(worker: str, attempt: str, start: int, end: int, *, kind: str = "ordinary", **fields) -> str:
     return _worker(
         "claim",
         worker,
+        kind=kind,
         start_us=start,
         end_us=end,
         attempt=attempt,
@@ -29,14 +30,17 @@ def _claim(worker: str, attempt: str, start: int, end: int, **fields) -> str:
     )
 
 
-def _checked(attempt: str, at: int) -> list[str]:
-    rows = [
+def _checked(
+    attempt: str,
+    at: int,
+    rows: tuple[tuple[int, int, int, bool, bool], ...] = (
         (1, 9, 300_000, True, True),
         (11, 50, 80_000, True, False),
         (50, 92, 20_000, True, False),
         (92, 132, 7_000, True, False),
         (132, 170, 250_000, False, False),
-    ]
+    ),
+) -> list[str]:
     return [
         _line(
             "declarations",
@@ -67,7 +71,7 @@ def test_worker_records_each_claim_and_idle_span(capsys, monkeypatch: pytest.Mon
         ("claim", 20, 30),
         ("idle", 30, 44),
         ("claim", 36, 44),
-        ("idle", 53, 90),
+        ("idle", 53, 85),
         ("drain", None, None),
     ]
     assert events[3]["claim"] == {
@@ -109,7 +113,7 @@ def test_shadow_replays_declarations_and_foreground_delays() -> None:
         _worker("memory-room", "ordinary", at_us=11, charge_bytes=3, spare_bytes=6),
         _claim("ordinary", "build", 13, 8000),
         _line("reservation-request", attempt="build", reservation="lease", at_us=8100, charge_bytes=4),
-        _line("reservation-grant", attempt="build", reservation="lease", at_us=8200),
+        _line("reservation-grant", attempt="build", reservation="lease", at_us=8200, spare_bytes=6),
         _line("reservation-release", attempt="build", reservation="lease", at_us=8360),
         _claim("check", "edit2", 20_000, 30_000, file="file", recheck=True),
         *_checked("edit2", 40_000),
@@ -180,9 +184,78 @@ def test_reservation_with_equal_timestamps_can_be_replayed_out_of_order() -> Non
         _worker("idle", "ordinary", start_us=10, end_us=100),
         _worker("memory-room", "ordinary", at_us=10, charge_bytes=3, spare_bytes=6),
         _line("reservation-request", attempt="edit", reservation="lease", at_us=20, charge_bytes=4),
-        _line("reservation-grant", attempt="edit", reservation="lease", at_us=20),
+        _line("reservation-grant", attempt="edit", reservation="lease", at_us=20, spare_bytes=6),
         _line("reservation-release", attempt="edit", reservation="lease", at_us=21),
     ]
     result = replay(reversed(trace), since_us=0, until_us=100, save_us=1000, reclaim_us=5)
     assert [(p.reason, p.stopped_us) for p in result.preparations] == [("reservation", 20)]
     assert [(f.kind, f.added_us) for f in result.foreground] == [("claim", 0), ("reservation", 5)]
+
+
+def test_overlapping_requests_use_the_headroom_at_each_grant() -> None:
+    trace = [
+        _claim("check", "edit", 1, 10, file="file", recheck=True),
+        *_checked("edit", 11),
+        _claim("worker-a", "a", 1, 10),
+        _claim("worker-b", "b", 1, 10),
+        _worker("idle", "ordinary", start_us=10, end_us=100),
+        _worker("memory-room", "ordinary", at_us=10, charge_bytes=3, spare_bytes=7),
+        _line("reservation-request", attempt="a", reservation="a", at_us=18, charge_bytes=3),
+        _line("reservation-request", attempt="b", reservation="b", at_us=19, charge_bytes=3),
+        _line("reservation-grant", attempt="a", reservation="a", at_us=20, spare_bytes=7),
+        _line("reservation-release", attempt="a", reservation="a", at_us=21),
+        _line("reservation-grant", attempt="b", reservation="b", at_us=22, spare_bytes=4),
+        _line("reservation-release", attempt="b", reservation="b", at_us=23),
+    ]
+    result = replay(reversed(trace), since_us=0, until_us=100, save_us=1000, reclaim_us=5)
+    assert [(p.reason, p.stopped_us) for p in result.preparations] == [("reservation", 22)]
+    assert [(f.reservation, f.added_us) for f in result.foreground if f.kind == "reservation"] == [("a", 0), ("b", 5)]
+
+
+def test_headroom_leaves_one_child_and_first_save_can_overshoot_bound() -> None:
+    trace = [
+        _claim("check", "edit", 1, 10, file="file", recheck=True),
+        *_checked(
+            "edit", 11, ((1, 10, 100_000, True, False), (10, 20, 7_000, True, False), (20, 30, 101_000, True, False))
+        ),
+        _worker("idle", "ordinary", start_us=10, end_us=600_000),
+        _worker("memory-room", "ordinary", at_us=10, charge_bytes=3, spare_bytes=5),
+        _worker("memory-room", "ordinary", at_us=20, charge_bytes=3, spare_bytes=6),
+    ]
+    result = replay(trace, since_us=0, until_us=600_000, save_us=350_000, reclaim_us=0)
+    [prep] = result.preparations
+    assert (prep.started_us, prep.stopped_us, prep.saves) == (20, 457_020, [20])
+    assert [target.save_at for target in prep.targets] == [20, 30]
+
+
+def test_check_worker_wait_stops_preparation_without_delaying_its_grant() -> None:
+    trace = [
+        _claim("check", "edit", 1, 10, kind="check", file="file", recheck=True),
+        *_checked("edit", 11),
+        _worker("idle", "ordinary", start_us=10, end_us=100),
+        _worker("memory-room", "ordinary", at_us=10, charge_bytes=3, spare_bytes=7),
+        _line("reservation-request", attempt="edit", reservation="lease", at_us=20, charge_bytes=4),
+        _line("reservation-wait", attempt="edit", reservation="lease", at_us=21),
+        _line("reservation-grant", attempt="edit", reservation="lease", at_us=22, spare_bytes=4),
+        _line("reservation-release", attempt="edit", reservation="lease", at_us=23),
+    ]
+    result = replay(trace, since_us=0, until_us=100, save_us=1000, reclaim_us=5)
+    assert [(p.reason, p.stopped_us) for p in result.preparations] == [("reservation-wait", 21)]
+    assert [(f.kind, f.added_us) for f in result.foreground] == [("claim", 0), ("reservation", 0)]
+
+
+def test_empty_long_poll_after_drain_does_not_open_another_idle_span(
+    capsys,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stamps = iter([10, 50])
+    monkeypatch.setattr(preparation_trace, "now_us", lambda: next(stamps))
+    trace = WorkerTrace("host", "ordinary", checks_only=False)
+    trace.claim(11, 40, None, None, drained_us=30)
+    trace.close(drained_us=30)
+    events = [json.loads(line.partition(" ")[2]) for line in capsys.readouterr().err.splitlines()]
+    assert [(event["event"], event.get("end_us", event.get("at_us"))) for event in events] == [
+        ("idle", 30),
+        ("claim", 40),
+        ("drain", 30),
+    ]

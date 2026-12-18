@@ -255,7 +255,7 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
                               case early of
                                   SOME wait => wait ()
                                 | NONE => HolbuildTheorySpans.scan_with_proof_ir_plans
-                                    (ProofSetup.checked_evidence_enabled policy)
+                                    (ProofSetup.timed_declarations policy)
                                     (#source_file action) source_text)))
         in
           (SOME scanned,
@@ -275,6 +275,13 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
         (#termination_diagnostics source_spans)
     val declaration_checkpoints =
       declaration_checkpoints_for_action policy checkpoint_root action source_text termination_diagnostics
+    val no_declarations = {spans = [], line_pragmas = []}
+    val declarations =
+      case scanned of SOME scan => #declarations scan
+      | NONE =>
+          if ProofSetup.proof_steps_enabled policy orelse not (ProofSetup.timed_declarations policy) then no_declarations
+          else HolbuildTheorySpans.scan_declarations (#source_file action) source_text
+               handle HolbuildTheoryCheckpoints.Error _ => no_declarations
     val termination_checkpoints =
       if null declaration_checkpoints orelse not (ProofSetup.has_staged_termination tc) then []
       else ProofSetup.termination_checkpoint_specs (TheoryActions.proof_engine policy) (ProofSetup.tactic_timeout policy)
@@ -285,7 +292,7 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
      theorem_checkpoints = theorem_checkpoints @ termination_checkpoints,
      declaration_checkpoints = declaration_checkpoints,
      termination_diagnostics = termination_diagnostics,
-     declarations = getOpt (Option.map #declarations scanned, {spans = [], line_pragmas = []}),
+     declarations = declarations,
      deps = Option.mapPartial #deps scanned}
   end
 

@@ -738,7 +738,7 @@ struct
     in HolbuildFileUtil.write_text_atomic path index end
 
   type evidence =
-    {declarations : {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool} list,
+    {declarations : HolbuildStatus.declaration_timing list,
      context_parents : (int, (string * string) list) Binarymap.dict,
      parents : (string * string) Redblackset.set}
 
@@ -751,28 +751,17 @@ struct
 
   fun read_evidence path : evidence =
     let
-      val text = Base.read_probe_sidecar path Base.probe_metadata_limit "checked declaration evidence exceeds 16 MiB"
-      val declarations = ref []
       val context_parents = ref (Binarymap.mkDict Int.compare)
       val recorded = ref (Redblackset.empty parent_compare)
-      fun parents fields =
+      fun parents start fields =
         let val pairs = map parse_parent fields
-        in recorded := Redblackset.addList (!recorded, pairs); pairs end
-      fun add (line, ()) =
-        case String.fields (fn c => c = #"\t") (Substring.string line) of
-            ["declaration", start, boundary, elapsed, finished] =>
-              declarations := {start = number start, boundary = number boundary,
-                               elapsed_us = valOf (LargeInt.fromString elapsed),
-                               finished = finished = "true"} :: !declarations
-          | "parents" :: start :: fields =>
-              context_parents := Binarymap.insert (!context_parents, number start, parents fields)
-          | "final-parents" :: fields => ignore (parents fields)
-          | ["complete"] => ()
-          | _ => raise Base.Error "invalid checked declaration evidence"
-      val _ = if String.isSuffix "complete\n" text then Base.fold_sidecar_lines add () text
-              else raise Base.Error "checked declaration evidence is incomplete"
+        in recorded := Redblackset.addList (!recorded, pairs);
+           Option.app (fn offset => context_parents := Binarymap.insert (!context_parents, offset, pairs)) start
+        end
+      val declarations = case Base.read_declaration_timings path parents of
+          SOME rows => rows | NONE => raise Base.Error "checked declaration evidence is incomplete"
     in
-      {declarations = rev (!declarations), context_parents = !context_parents, parents = !recorded}
+      {declarations = declarations, context_parents = !context_parents, parents = !recorded}
     end
 
   fun state_parents ({parents, ...} : evidence) points =
@@ -919,31 +908,10 @@ struct
         end
     end
 
-  structure Log = HolbuildStatus
-
   fun trace_declarations generation declarations =
-    if not (isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")) then ()
-    else
-      let
-        val now = Time.toMicroseconds (Time.now ())
-        fun record event fields = Log.preparation_record event (fn () =>
-          Log.json_string_field "generation" generation :: fields ())
-        fun json ({start, boundary, elapsed_us, finished, kept, ...} : declaration) =
-          "{" ^ String.concatWith "," [Log.json_int_field "start" start,
-            Log.json_int_field "end" boundary,
-            "\"elapsed_us\":" ^ LargeInt.toString (LargeInt.max (0, elapsed_us)),
-            Log.json_bool_field "finished" finished, Log.json_bool_field "kept" kept] ^ "}"
-        fun emit offset rows = record "declarations" (fn () =>
-          [Log.json_int_field "offset" offset, "\"rows\":[" ^ String.concatWith "," (rev rows) ^ "]"])
-        fun chunks _ [] [] _ = ()
-          | chunks offset [] rows _ = emit offset rows
-          | chunks offset remaining rows 24 = (emit offset rows; chunks (offset + 24) remaining [] 0)
-          | chunks offset (d :: rest) rows n = chunks offset rest (json d :: rows) (n + 1)
-      in
-        chunks 0 declarations [] 0;
-        record "checked" (fn () => ["\"at_us\":" ^ LargeInt.toString now,
-          Log.json_int_field "declarations" (length declarations)])
-      end
+    HolbuildStatus.preparation_declarations generation
+      (fn ({start, boundary, elapsed_us, finished, kept, ...} : declaration) =>
+        ({start = start, boundary = boundary, elapsed_us = elapsed_us, finished = finished}, kept)) declarations
 
   fun accept_cached (slot as {store, path} : slot) {generation, deps_output_key, heap_key} spec_text
                     (spec : WorkerInputs.action_spec) =

@@ -1123,7 +1123,9 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
     val passed = ref false
     val failed_reported = ref false
     val marked = ProofSetup.probe_points_enabled policy
-    val recording = ProofSetup.checked_evidence_enabled policy
+    val checked_evidence = ProofSetup.checked_evidence_enabled policy
+    val preparation_timing = not checked_evidence andalso ProofSetup.preparation_recheck ()
+    val recording = checked_evidence orelse preparation_timing
     val staged_source = Path.concat(stage, Path.file source_file)
     val child_policy = Path.concat(stage, "holbuild-child-policy.sml")
     val preload = Path.concat(stage, "holbuild-preload.sml")
@@ -1158,12 +1160,13 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
     val _ = if recording then (Base.remove_file script_active; Base.remove_file script_finished) else ()
     val probe_config = Path.concat(stage, Base.probe_config_file)
     val probe_store = Storage.share_store (Base.checkpoint_cache_root ())
-    val probe_points_dir = checkpoint_base ^ ".points"
+    val probe_points_dir = if preparation_timing then Path.concat (stage, "holbuild-declaration-timings")
+                           else checkpoint_base ^ ".points"
     val probe_failure = Path.concat (probe_points_dir, Base.probe_failed_file)
     val source_hash = HolbuildHash.string_sha256 original_source
     val family = probe_family deps_key source_hash
     val probe_attempt = if marked then Base.probe_attempt_id () else ""
-    val probe_inputs = if recording then probe_run_inputs tc action else ""
+    val probe_inputs = if checked_evidence then probe_run_inputs tc action else ""
     val plumbing = if probe_inputs = "" then [] else probe_plumbing ()
     val _ = Base.proof_source := NONE
     fun state_depth path depth =
@@ -1176,7 +1179,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
          write_probe_config policy action
            {probe_config = probe_config, probe_store = probe_store, probe_points_dir = probe_points_dir,
             family = family, source_hash = source_hash, probe_inputs = probe_inputs, plumbing = plumbing,
-            depth = if ProofSetup.checks_only policy then
+            depth = if checked_evidence andalso ProofSetup.checks_only policy then
                       Int.toString (state_depth (TheoryCache.hol_context_path base_context) 1) else "",
             boundaries = boundaries, termination_diagnostics = termination_diagnostics,
             probe_attempt = probe_attempt, lease = getOpt (OS.Process.getEnv probe_lease_env, "")})
@@ -1372,7 +1375,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
              map #failed_prefix_path theorem_checkpoints)))
       else []
     val previous_contexts =
-      if isSome observe_checked andalso ProofSetup.context_checkpoints_enabled policy then
+      if (isSome observe_checked orelse preparation_timing) andalso ProofSetup.context_checkpoints_enabled policy then
         map (fn entry => (entry, checkpoint_file_id (#path entry))) (context_paths ())
       else []
     val failure_message = "hol run failed while building theory script"
@@ -1393,17 +1396,31 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
         length (List.filter (fn path => Base.has_suffix ".save" path andalso Storage.checkpoint_exists path)
                   (Storage.children probe_points_dir))
       else 0
+    val declaration_path = Path.concat (probe_points_dir, "declarations")
+    fun written_contexts () = List.mapPartial (fn (entry, previous) =>
+        if wrote_checkpoint (#path entry) previous then SOME entry else NONE) previous_contexts
     fun observe publishable handles continuations point_saves =
       Option.app (fn record => record
-        {publishable = publishable, context_paths = List.mapPartial (fn (entry, previous) =>
-             if wrote_checkpoint (#path entry) previous then SOME entry else NONE) previous_contexts,
+        {publishable = publishable, context_paths = written_contexts (),
          resumed_chain = resumed_chain, handles = handles, continuations = continuations,
          resume_before = #resume_before run_spec, source_hash = source_hash,
-         declaration_path = Path.concat (probe_points_dir, "declarations"),
+         declaration_path = declaration_path,
          saves_before_contexts = point_saves +
            (if fresh_preload andalso Storage.checkpoint_exists deps_loaded then 1 else 0) +
            length (List.filter (fn (path, previous) => wrote_checkpoint path previous) previous_prefixes)})
         observe_checked
+    fun report_declaration_timings () =
+      Option.app (fn rows =>
+        let
+          val kept = Redblackset.addList (Redblackset.empty Int.compare, map #boundary (written_contexts ()))
+          val timings = map (fn row => (row, Redblackset.member (kept, #boundary row))) rows
+          val resumed = #resume_before run_spec
+          val timings =
+            if resumed = 0 orelse isSome (#failed_prefix_context run_spec) then timings
+            else ({start = resumed, boundary = resumed, elapsed_us = 0, finished = true}, true) :: timings
+        in HolbuildStatus.preparation_declarations (run_stamp (Time.now ())) (fn row => row) timings end)
+        (Base.read_declaration_timings declaration_path (fn _ => fn _ => ()))
+      handle IO.Io _ => () | OS.SysErr _ => () | Base.Error _ => ()
     val prepared_probe_footer = ref NONE
     fun prepare_probe_footer () =
       if not marked then ([], "")
@@ -1457,6 +1474,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
         in observe checked [] continuations saves end
         handle IO.Io _ => () | OS.SysErr _ => () | Base.Error msg => Base.warn msg
              | HolbuildFileLock.Error msg => Base.warn msg
+      else if preparation_timing andalso checked then report_declaration_timings ()
       else ()
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()

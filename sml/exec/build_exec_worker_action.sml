@@ -1142,7 +1142,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 | SOME {states, predict} =>
                     (let
                       val stage = Actions.action_stage root action
-                      val _ = Actions.prepare_theory_stage false (#check_only spec) false tc root action
+                      val _ = Actions.prepare_theory_stage false (#check_only spec) (ProofSetup.preparation_recheck ()) tc root action
                       val state = Base.temp_near (OS.Path.concat (checkpoint_root, "holbuild-preload"))
                       val path = state ^ ".sml"
                       val gate = state ^ ".release"
@@ -1223,7 +1223,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               val source_file = Base.in_root root (Inputs.action_source_path (#package spec) (#path (#source spec)))
               val source_text = Base.read_text source_file
               val {wait, stop, ...} =
-                Actions.start_in_background (fn () => HolbuildTheorySpans.scan_with_proof_ir_plans (#probe_points spec) source_file source_text)
+                Actions.start_in_background (fn () => HolbuildTheorySpans.scan_with_proof_ir_plans
+                  (ProofSetup.timed_declarations (Inputs.spec_policy spec)) source_file source_text)
             in
               early_scan := SOME {source_file = source_file, source_text = source_text, wait = wait, stop = stop}
             end
@@ -2253,7 +2254,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec NONE)
         val stage = Actions.action_stage root action
         val dir = Base.in_root root ".holbuild/ahead"
-        val _ = (Actions.prepare_theory_stage pipelined false false tc root action; Base.remove_tree dir; Base.ensure_dir dir)
+        val _ = (Actions.prepare_theory_stage pipelined false (ProofSetup.preparation_recheck ()) tc root action;
+                 Base.remove_tree dir; Base.ensure_dir dir)
         val dir = OS.FileSys.fullPath dir
         val staging = ahead_staging
         val _ = List.app (fn dir => (HolbuildRemoveTree.remove_untrusted_strict dir; Base.ensure_dir dir))

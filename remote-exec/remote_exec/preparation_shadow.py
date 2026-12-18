@@ -65,7 +65,12 @@ class _Request(_Reservation):
 
 
 class _Transition(_Reservation):
-    event: Literal["reservation-wait", "reservation-grant", "reservation-release", "reservation-cancelled"]
+    event: Literal["reservation-wait", "reservation-release", "reservation-cancelled"]
+
+
+class _Grant(_Reservation):
+    event: Literal["reservation-grant"]
+    spare_bytes: int
 
 
 class _Declaration(BaseModel):
@@ -92,9 +97,8 @@ class _Checked(BaseModel):
     declarations: int
 
 
-_Record = TypeAdapter(
-    Annotated[_Span | _Exit | _Room | _Request | _Transition | _Declarations | _Checked, Field(discriminator="event")]
-)
+type _LogRecord = _Span | _Exit | _Room | _Request | _Grant | _Transition | _Declarations | _Checked
+_Record = TypeAdapter(Annotated[_LogRecord, Field(discriminator="event")])
 
 
 class _Target(BaseModel):
@@ -201,16 +205,16 @@ class _Wake:
     host: str
 
 
-type _Event = _Mark | _Room | _Exit | _Ready | _Preparation | _Request | _Transition | _Wake
+type _Event = _Mark | _Room | _Exit | _Ready | _Preparation | _Request | _Grant | _Transition | _Wake
 
 
 class _Trace:
     def __init__(self, lines: Iterable[str]) -> None:
         self.claims: dict[str, _Span] = {}
         self.reservations: dict[str, _Request] = {}
-        self.grants: dict[str, _Transition] = {}
+        self.grants: dict[str, _Grant] = {}
         self.hosts: set[str] = set()
-        self.checked: list[_Checked] = []
+        self.checked: dict[str, _Checked] = {}
         self.chunks: dict[tuple[str, str], dict[int, list[_Declaration]]] = defaultdict(dict)
         self.events: list[tuple[int, int, int, _Event]] = []
         self.terminal: set[str] = set()
@@ -239,7 +243,7 @@ class _Trace:
         priority = 1 if isinstance(event, _Request) else 2
         self.events.append((at_us, priority, len(self.events), event))
 
-    def _add(self, record: _Span | _Exit | _Room | _Request | _Transition | _Declarations | _Checked) -> None:
+    def _add(self, record: _LogRecord) -> None:
         if isinstance(record, _WorkerEvent):
             self.hosts.add(record.host)
         match record:
@@ -250,16 +254,19 @@ class _Trace:
             case _Request():
                 self.reservations[record.reservation] = record
                 self.push(record.at_us, record)
+            case _Grant():
+                self.grants[record.reservation] = record
+                self.push(record.at_us, record)
             case _Transition():
-                if record.event == "reservation-grant":
-                    self.grants[record.reservation] = record
                 if record.event in ("reservation-release", "reservation-cancelled"):
                     self.terminal.add(record.reservation)
                 self.push(record.at_us, record)
             case _Declarations():
                 self.chunks[record.attempt, record.generation][record.offset] = record.rows
             case _Checked():
-                self.checked.append(record)
+                previous = self.checked.get(record.attempt)
+                if previous is None or previous.at_us < record.at_us:
+                    self.checked[record.attempt] = record
 
     def _span(self, record: _Span) -> None:
         match record:
@@ -326,7 +333,7 @@ class _Replay:
             host.release_us = at + self.reclaim_us
             self._wake(prep.host, host.release_us)
 
-    def _reservation(self, at: int, event: _Request | _Transition) -> str | None:
+    def _reservation(self, at: int, event: _Request | _Grant | _Transition) -> str | None:
         claim = self.trace.claims.get(event.attempt)
         request = self.trace.reservations.get(event.reservation)
         if claim is None or request is None:
@@ -346,27 +353,23 @@ class _Replay:
                 )
                 self.foreground.append(result)
                 self.memory[event.reservation] = result
-                lease = host.running or (host.releasing if at < host.release_us else None)
-                if lease is not None and host.spare_bytes < request.charge_bytes + lease.charge_bytes:
-                    self._stop(host, at, "reservation")
-                    self._delay_reservation(host, event.reservation)
             case "reservation-wait":
                 host.waiting.add(event.reservation)
                 self._stop(host, at, "reservation-wait")
-                self._delay_reservation(host, event.reservation)
             case "reservation-grant":
                 host.waiting.discard(event.reservation)
-                host.spare_bytes -= request.charge_bytes
+                if claim.kind == "ordinary":
+                    host.room_us, host.spare_bytes = at, event.spare_bytes - request.charge_bytes
+                    lease = host.running or (host.releasing if at < host.release_us else None)
+                    if lease is not None and host.spare_bytes < lease.charge_bytes:
+                        self._stop(host, at, "reservation")
+                        self.memory[event.reservation].added_us = max(0, host.release_us - at)
             case "reservation-release":
-                host.spare_bytes += request.charge_bytes
+                # A child can still hold the lock after its parent closes the lease descriptor.
+                pass
             case "reservation-cancelled":
                 host.waiting.discard(event.reservation)
         return claim.host
-
-    def _delay_reservation(self, host: _Host, reservation: str) -> None:
-        result = self.memory[reservation]
-        if result.granted_us is not None:
-            result.added_us = max(result.added_us, host.release_us - result.granted_us)
 
     def _mark(self, at: int, mark: _Mark) -> str:
         span = mark.span
@@ -381,7 +384,8 @@ class _Replay:
                 if mark.start:
                     host.waiting.add(span.worker)
                     self._stop(host, at, "pre-claim-memory-wait")
-                    host.preclaim_release[span.worker] = host.release_us
+                    if span.kind == "ordinary":
+                        host.preclaim_release[span.worker] = host.release_us
                 else:
                     host.waiting.discard(span.worker)
             case "claim":
@@ -453,7 +457,7 @@ class _Replay:
                 return None
             case _Mark():
                 return self._mark(at, event)
-            case _Request() | _Transition():
+            case _Request() | _Grant() | _Transition():
                 return self._reservation(at, event)
             case _Preparation():
                 self._offer(event)
@@ -490,7 +494,7 @@ class _Replay:
         )
 
     def _candidates(self) -> None:
-        for checked in self.trace.checked:
+        for checked in self.trace.checked.values():
             preparation = self._from_checked(checked)
             if preparation is not None:
                 self.preparations.append(preparation)
