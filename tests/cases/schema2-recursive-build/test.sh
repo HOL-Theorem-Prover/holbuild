@@ -637,6 +637,24 @@ if (cd "$root" && "$HOLBUILD_BIN" --holdir "$HOLDIR" build --dry-run Foo) > "$tm
 fi
 require_grep 'no longer supported' "$tmpdir/holdir.log"
 
+# Report the transient status that Git can produce during a hard-link copy.
+cat > "$fakebin/git" <<'SH'
+#!/bin/sh
+set -eu
+if [ "$*" = "-C $RECHECK_HOLDIR status --porcelain --ignored=no" ] && [ ! -e "$RECHECK_MARKER" ]; then
+  touch "$RECHECK_MARKER"
+  printf ' M bin/build\n'
+  exit 0
+fi
+exec "$RECHECK_GIT" "$@"
+SH
+chmod +x "$fakebin/git"
+(cd "$root" && env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_POLY="$fakebin/poly" \
+  RECHECK_GIT="$(command -v git)" RECHECK_HOLDIR="$shared_hol" RECHECK_MARKER="$tmpdir/worktree-status" \
+  PATH="$fakebin:$PATH" "$HOLBUILD_BIN" build --dry-run Foo) > "$tmpdir/worktree-status.log" 2>&1 ||
+  { cat "$tmpdir/worktree-status.log" >&2; exit 1; }
+require_file "$tmpdir/worktree-status"
+
 echo dirty >> "$shared_hol/bin/build"
 if (cd "$root" && env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_POLY="$fakebin/poly" "$HOLBUILD_BIN" build --dry-run Foo) > "$tmpdir/dirty.log" 2>&1; then
   echo "dirty HOL checkout unexpectedly accepted" >&2

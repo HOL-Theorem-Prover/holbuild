@@ -242,10 +242,18 @@ fun built holdir =
   readable (Path.concat(holdir, "bin/hol.state"))
 
 fun checkout_status run holdir =
-  trim
-    (command_output_using (confine run)
-       ("GIT_OPTIONAL_LOCKS=0 " ^ checkout_git () ^ " -C " ^ quote holdir ^ " status --porcelain --ignored=no" ^
-        (if HolbuildActionSandbox.active () then " --ignore-submodules=all" else "")))
+  let
+    val command =
+      "GIT_OPTIONAL_LOCKS=0 " ^ checkout_git () ^ " -C " ^ quote holdir ^ " status --porcelain --ignored=no" ^
+      (if HolbuildActionSandbox.active () then " --ignore-submodules=all" else "")
+    val status = command_output_using (confine run) command
+    val lines = String.tokens (fn c => c = #"\n") status
+  in
+    (* Adding a hard link can change ctime between Git's refresh and diff scans. *)
+    if not (null lines) andalso List.all (String.isPrefix " M ") lines then
+      trim (command_output_using (confine run) command)
+    else trim status
+  end
 fun dirty_status k = checkout_status (run_mutation_output k)
 fun clean k holdir = dirty_status k holdir = ""
 
