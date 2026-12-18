@@ -33,6 +33,7 @@ from .admission import AdmissionWait
 from .client import COORDINATOR_ERRORS, Claim, Coordinator
 from .directory_watch import IN_CREATE, IN_MOVED_TO, DirectoryWatch
 from .lifecycle import Drain, DrainStopped, stop_group
+from .preparation_trace import WorkerTrace, now_us
 from .protection import Protection
 from .releases import RELEASE, CacheUnavailable, MissingSpec, Releases, SpecHead, Unreleased, exec_action_env
 from .telemetry import MIB, ActionMemory, ExecSpans, HostMemory, Phases
@@ -943,32 +944,38 @@ def _late_result(
 
 
 def wait_for_memory(
-    directory: str, charge: int, drain: Drain | None = None, *, while_waiting: Callable[[], None] | None = None,
-    check_memory: telemetry.CheckMemory | None = None,
-) -> HostMemory | None:
+    directory: str, charge: int, drain: Drain, *, while_waiting: Callable[[], None],
+    check_memory: telemetry.CheckMemory | None = None, trace: WorkerTrace | None = None,
+) -> None:
     """Wait for local HOL admission. exec-action still reserves the charge itself."""
-    logged = False
+    waited_since: int | None = None
+    admitted: HostMemory | None = None
     called = 0.0
-    while drain is None or not drain.stop.is_set():
-        if check_memory is None:
-            sample = HostMemory.read(directory)
-            why = sample.shortfall(charge)
-        else:
-            sample = None
-            why = check_memory.shortfall()
-        if why is None:
-            return sample
-        if not logged:
-            print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
-            logged = True
-        if while_waiting is not None and (not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS):
-            called = time.monotonic()
-            while_waiting()
-        if drain is None:
-            time.sleep(MEMORY_POLL_SECONDS)
-        elif drain.stop.wait(MEMORY_POLL_SECONDS):
-            break
-    return None
+    try:
+        while not drain.stop.is_set():
+            if check_memory is None:
+                sample = HostMemory.read(directory)
+                why = sample.shortfall(charge)
+            else:
+                sample = None
+                why = check_memory.shortfall()
+            if why is None:
+                admitted = sample
+                break
+            if waited_since is None:
+                waited_since = now_us()
+                print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
+            if not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS:
+                called = time.monotonic()
+                while_waiting()
+            if drain.stop.wait(MEMORY_POLL_SECONDS):
+                break
+    finally:
+        if trace is not None:
+            if waited_since is not None:
+                trace.memory_wait(waited_since, now_us())
+            if admitted is not None and (spare := admitted.spare_for_preparation()) is not None:
+                trace.memory_room(charge, spare)
 
 
 def disk_shortfall() -> str | None:

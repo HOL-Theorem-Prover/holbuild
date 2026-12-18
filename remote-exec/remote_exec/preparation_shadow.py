@@ -243,16 +243,8 @@ class _Trace:
         if isinstance(record, _WorkerEvent):
             self.hosts.add(record.host)
         match record:
-            case _Span(event="claim"):
-                if record.attempt is not None:
-                    self.claims[record.attempt] = record
-                self.push(record.end_us, _Mark(record, False))
-            case _Span(event="idle", kind="ordinary"):
-                self.push(record.start_us, _Mark(record, True))
-                self.push(record.end_us, _Mark(record, False))
-            case _Span(event="memory-wait"):
-                self.push(record.start_us, _Mark(record, True))
-                self.push(record.end_us, _Mark(record, False))
+            case _Span():
+                self._span(record)
             case _Exit() | _Room():
                 self.push(record.at_us, record)
             case _Request():
@@ -268,8 +260,18 @@ class _Trace:
                 self.chunks[record.attempt, record.generation][record.offset] = record.rows
             case _Checked():
                 self.checked.append(record)
+
+    def _span(self, record: _Span) -> None:
+        match record:
+            case _Span(event="claim", attempt=str(attempt)):
+                self.claims[attempt] = record
+            case _Span(event="idle", kind="check"):
+                return
+            case _Span(event="idle" | "memory-wait"):
+                self.push(record.start_us, _Mark(record, True))
             case _Span():
                 pass
+        self.push(record.end_us, _Mark(record, False))
 
 
 class _Replay:

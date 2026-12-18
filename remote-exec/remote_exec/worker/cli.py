@@ -407,28 +407,14 @@ def main() -> None:
             with phases.timed("idle"):
                 runner.wait_for_disk(drain, coordinator, tiers, args.name, sweep, reaper=reaper, before_wait=unprotect)
             if args.cooperate_dir is not None:
-                memory_wait_started = None
-
-                def report_memory_wait() -> None:
-                    nonlocal memory_wait_started
-                    if memory_wait_started is None:
-                        memory_wait_started = now_us()
-                    waiting_for_memory()
-
                 try:
                     with phases.timed("memory_wait"), drain.interruptible():
-                        memory_sample = runner.wait_for_memory(
-                            args.cooperate_dir, charge, drain, while_waiting=report_memory_wait, check_memory=check_memory,
+                        runner.wait_for_memory(
+                            args.cooperate_dir, charge, drain, while_waiting=waiting_for_memory,
+                            check_memory=check_memory, trace=trace,
                         )
                 except DrainStopped:
                     break
-                finally:
-                    if trace is not None and memory_wait_started is not None:
-                        trace.memory_wait(memory_wait_started, now_us())
-                if trace is not None and memory_sample is not None:
-                    spare = memory_sample.spare_for_preparation()
-                    if spare is not None:
-                        trace.memory_room(charge, spare)
             if drain.stop.is_set():
                 break
             if protect_first:

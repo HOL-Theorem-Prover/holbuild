@@ -4,8 +4,10 @@ import pytest
 
 from remote_exec.call_work import ClaimTrace
 from remote_exec.preparation_shadow import replay
-from remote_exec.worker import preparation_trace
+from remote_exec.worker import preparation_trace, runner
+from remote_exec.worker.lifecycle import Drain
 from remote_exec.worker.preparation_trace import WorkerTrace
+from remote_exec.worker.telemetry import GIB, HostMemory
 
 
 def _line(event: str, **fields) -> str:
@@ -50,13 +52,11 @@ def _checked(attempt: str, at: int) -> list[str]:
     ]
 
 
-def test_worker_records_each_claim_wait_and_idle_span(capsys, monkeypatch: pytest.MonkeyPatch) -> None:
-    stamps = iter((10, 51, 53, 90))
+def test_worker_records_each_claim_and_idle_span(capsys, monkeypatch: pytest.MonkeyPatch) -> None:
+    stamps = iter((10, 53, 90))
     monkeypatch.setattr(preparation_trace, "now_us", lambda: next(stamps))
     trace = WorkerTrace("boot", "worker", checks_only=False)
     trace.claim(20, 30, None, None)
-    trace.memory_wait(31, 34)
-    trace.memory_room(3, 6)
     observed = ClaimTrace(request="batch", ready_us=35, leased_us=40, file="theory", recheck=True)
     trace.claim(36, 44, "lease", observed)
     trace.action_ended()
@@ -65,14 +65,12 @@ def test_worker_records_each_claim_wait_and_idle_span(capsys, monkeypatch: pytes
     assert [(event["event"], event.get("start_us"), event.get("end_us")) for event in events] == [
         ("idle", 10, 30),
         ("claim", 20, 30),
-        ("memory-wait", 31, 34),
-        ("memory-room", None, None),
         ("idle", 30, 44),
         ("claim", 36, 44),
         ("idle", 53, 90),
         ("drain", None, None),
     ]
-    assert events[5]["claim"] == {
+    assert events[3]["claim"] == {
         "request": "batch",
         "ready_us": 35,
         "leased_us": 40,
@@ -80,6 +78,27 @@ def test_worker_records_each_claim_wait_and_idle_span(capsys, monkeypatch: pytes
         "recheck": True,
     }
     assert events[-1]["at_us"] == 85
+
+
+def test_memory_poll_records_one_wait_across_retries(capsys, monkeypatch: pytest.MonkeyPatch) -> None:
+    trace = WorkerTrace("boot", "worker", checks_only=False)
+    short = HostMemory(16 * GIB, 8 * GIB, 11 * GIB, 10 * GIB, 0, 2)
+    room = HostMemory(16 * GIB, 15 * GIB, 11 * GIB, 0, 0, 0)
+    samples = iter([short, short, room])
+    stamps = iter([20, 30])
+    drain = Drain()
+    monkeypatch.setattr(drain.stop, "wait", lambda _: False)
+    monkeypatch.setattr(HostMemory, "read", lambda _: next(samples))
+    monkeypatch.setattr(runner, "now_us", lambda: next(stamps))
+    runner.wait_for_memory("memory", 3 * GIB, drain, while_waiting=lambda: None, trace=trace)
+    events = [
+        json.loads(line.partition(" ")[2])
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith("holbuild-preparation-v1 ")
+    ]
+    assert [event["event"] for event in events] == ["memory-wait", "memory-room"]
+    assert (events[0]["start_us"], events[0]["end_us"]) == (20, 30)
+    assert events[1]["spare_bytes"] >= 6 * GIB
 
 
 def test_shadow_replays_declarations_and_foreground_delays() -> None:
