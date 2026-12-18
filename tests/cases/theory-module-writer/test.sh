@@ -979,7 +979,8 @@ fun check_stalled_lookups prefix =
 val _ = if prefix = "cli" orelse HolbuildRemoteCacheConfig.uses_libcurl () then check_stalled_lookups prefix else ();
 SML
 HOLBUILD_TEST_STALL_TRANSPORT=libcurl run_writer worker-stalled
-HOLBUILD_TEST_STALL_TRANSPORT=cli run_writer worker-stalled
+printf 'max-time = 30\n' > "$tmpdir/writer.curl"
+HOLBUILD_TEST_STALL_TRANSPORT=cli HOLBUILD_REMOTE_CACHE_CURL_CONFIG="$tmpdir/writer.curl" run_writer worker-stalled
 
 # Two local builds' fills (not fail-closed) race the same way: each keeps
 # the module the upstream ends with, and so does a fetch that read the

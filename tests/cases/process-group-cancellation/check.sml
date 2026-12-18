@@ -2,8 +2,7 @@ val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
 val tmp = valOf (OS.Process.getEnv "HOLBUILD_PROCESS_TEST_DIR");
 val ps = valOf (OS.Process.getEnv "HOLBUILD_PROCESS_TEST_PS");
 val _ = OS.FileSys.chDir root;
-use "sml/holbuild-script.sml";
-structure G = HolbuildProcessGroup;
+use "tests/lib/cache-primitives.sml";
 
 fun assert message condition = if condition then () else raise Fail message;
 fun deadline () = Time.+ (Time.now (), Time.fromSeconds 15);
@@ -11,6 +10,36 @@ fun wait message condition limit =
   if condition () then ()
   else if Time.>= (Time.now (), limit) then raise Fail message
   else (OS.Process.sleep (Time.fromReal 0.02); wait message condition limit);
+val mock_signals = ref true;
+val signals = ref 0;
+val cancelling = ref (NONE : Thread.thread option);
+val release_cancel = ref false;
+structure NativeUnix = Unix;
+structure Unix =
+struct
+  open NativeUnix
+  fun kill (process, signal) =
+    if !mock_signals then
+      (signals := !signals + 1; cancelling := SOME (Thread.self ()))
+    else NativeUnix.kill (process, signal)
+end;
+structure NativeOS = OS;
+structure OS =
+struct
+  open NativeOS
+  structure Process =
+  struct
+    open NativeOS.Process
+    fun sleep duration =
+      if !mock_signals andalso
+         (case !cancelling of SOME thread => Thread.equal (thread, Thread.self ()) | NONE => false)
+      then wait "cancellation gate" (fn () => !release_cancel) (deadline ())
+      else NativeOS.Process.sleep duration
+  end
+end;
+use "sml/core/process_group.sml";
+structure G = HolbuildProcessGroup;
+
 fun read path =
   let val input = TextIO.openIn path
   in TextIO.inputAll input before TextIO.closeIn input end;
@@ -55,6 +84,22 @@ fun finish name (_, result) =
        (SOME value, NONE) => value
      | (_, SOME e) => raise e
      | _ => raise Fail "missing worker result");
+
+(* Keep a cancellation snapshot across a reap, recording signals without
+   sending any to the fixture child. *)
+val registered = ref false;
+val retired = start (fn () => G.run_shell_process NONE NONE "exit 0"
+  (fn (_, reap) =>
+    (registered := true;
+     wait "cancellation did not reach the child" (fn () => isSome (!cancelling)) (deadline ());
+     reap ())));
+val _ = wait "child registration" (fn () => !registered) (deadline ());
+val _ = G.kill_thread_children (#1 retired);
+val _ = assert "fixture child failed" (OS.Process.isSuccess (finish "retired" retired));
+val _ = release_cancel := true;
+val _ = wait "cancellation remained active" (fn () => not (Thread.isActive (valOf (!cancelling)))) (deadline ());
+val _ = assert "a cancellation signalled a reaped child" (!signals = 1);
+val _ = mock_signals := false;
 
 val a = start (fn () =>
   let
