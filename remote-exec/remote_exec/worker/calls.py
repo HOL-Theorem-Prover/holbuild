@@ -304,7 +304,7 @@ def _driver_env(version: str, releases: Releases, claim: CallClaim, timing: Path
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
     env.pop("HOLBUILD_PROBE_LEASE", None)
     if claim.previous_source is None:
-        env["HOLBUILD_TIMING_LOG"] = str(timing)
+        env.setdefault("HOLBUILD_TIMING_LOG", str(timing))
     else:
         root = timing.parent
         (root / "previous-source").write_text(claim.previous_source)
