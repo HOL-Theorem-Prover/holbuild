@@ -40,6 +40,8 @@ def _checked(
         (92, 132, 7_000, True, False),
         (132, 170, 250_000, False, False),
     ),
+    *,
+    prefix_complete: bool = True,
 ) -> list[str]:
     return [
         _line(
@@ -52,7 +54,14 @@ def _checked(
                 for start, end, elapsed, done, kept in rows
             ],
         ),
-        _line("checked", attempt=attempt, generation=attempt, at_us=at, declarations=len(rows)),
+        _line(
+            "checked",
+            attempt=attempt,
+            generation=attempt,
+            at_us=at,
+            declarations=len(rows),
+            prefix_complete=prefix_complete,
+        ),
     ]
 
 
@@ -242,6 +251,36 @@ def test_check_worker_wait_stops_preparation_without_delaying_its_grant() -> Non
     result = replay(trace, since_us=0, until_us=100, save_us=1000, reclaim_us=5)
     assert [(p.reason, p.stopped_us) for p in result.preparations] == [("reservation-wait", 21)]
     assert [(f.kind, f.added_us) for f in result.foreground] == [("claim", 0), ("reservation", 0)]
+
+
+def test_memory_stop_requires_a_fresh_ordinary_sample() -> None:
+    trace = [
+        _claim("check-a", "first", 1, 10, kind="check", file="first", recheck=True),
+        *_checked("first", 11),
+        _claim("check-b", "second", 1, 12, kind="check", file="second", recheck=True),
+        *_checked("second", 13),
+        _worker("idle", "ordinary", start_us=10, end_us=100),
+        _worker("memory-room", "ordinary", at_us=10, charge_bytes=3, spare_bytes=7),
+        _line("reservation-request", attempt="second", reservation="lease", at_us=20, charge_bytes=4),
+        _line("reservation-wait", attempt="second", reservation="lease", at_us=21),
+        _line("reservation-grant", attempt="second", reservation="lease", at_us=22, spare_bytes=7),
+        _line("reservation-release", attempt="second", reservation="lease", at_us=23),
+        _worker("memory-room", "ordinary", at_us=40, charge_bytes=3, spare_bytes=7),
+    ]
+    result = replay(trace, since_us=0, until_us=100, save_us=1000, reclaim_us=5)
+    assert [(p.started_us, p.stopped_us) for p in result.preparations] == [(11, 21), (40, 100)]
+
+
+def test_failed_prefix_duration_cannot_be_replayed_from_file_start() -> None:
+    trace = [
+        _claim("check", "edit", 1, 10, kind="check", file="file", recheck=True),
+        *_checked("edit", 11, ((8000, 9000, 120_000, True, False),), prefix_complete=False),
+        _worker("idle", "ordinary", start_us=10, end_us=200_000),
+        _worker("memory-room", "ordinary", at_us=10, charge_bytes=3, spare_bytes=7),
+    ]
+    result = replay(trace, since_us=0, until_us=200_000, save_us=1000, reclaim_us=5)
+    [prep] = result.preparations
+    assert (prep.reason, prep.started_us, prep.targets) == ("no-replay-origin", None, [])
 
 
 def test_empty_long_poll_after_drain_does_not_open_another_idle_span(

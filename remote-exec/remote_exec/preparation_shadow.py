@@ -95,6 +95,7 @@ class _Checked(BaseModel):
     generation: str
     at_us: int
     declarations: int
+    prefix_complete: bool
 
 
 type _LogRecord = _Span | _Exit | _Room | _Request | _Grant | _Transition | _Declarations | _Checked
@@ -185,7 +186,7 @@ class _Host:
     release_us: int = 0
     spare_bytes: int = 0
     charge_bytes: int = 0
-    room_us: int = 0
+    room_us: int | None = None
 
 
 @dataclass(frozen=True)
@@ -297,7 +298,12 @@ class _Replay:
     def _start(self, at: int, name: str, host: _Host) -> None:
         if not host.pending or not host.idle or host.running or host.waiting or at < host.release_us:
             return
-        if not host.charge_bytes or at - host.room_us > _MEMORY_SAMPLE_US or host.spare_bytes < 2 * host.charge_bytes:
+        if (
+            host.room_us is None
+            or at - host.room_us > _MEMORY_SAMPLE_US
+            or not host.charge_bytes
+            or host.spare_bytes < 2 * host.charge_bytes
+        ):
             return
         prep = host.pending.pop(0)
         prep.started_us = at
@@ -355,21 +361,28 @@ class _Replay:
                 self.memory[event.reservation] = result
             case "reservation-wait":
                 host.waiting.add(event.reservation)
+                host.room_us = None
                 self._stop(host, at, "reservation-wait")
             case "reservation-grant":
                 host.waiting.discard(event.reservation)
                 if claim.kind == "ordinary":
-                    host.room_us, host.spare_bytes = at, event.spare_bytes - request.charge_bytes
-                    lease = host.running or (host.releasing if at < host.release_us else None)
-                    if lease is not None and host.spare_bytes < lease.charge_bytes:
-                        self._stop(host, at, "reservation")
-                        self.memory[event.reservation].added_us = max(0, host.release_us - at)
+                    self._ordinary_grant(host, event, request.charge_bytes)
             case "reservation-release":
                 # A child can still hold the lock after its parent closes the lease descriptor.
                 pass
             case "reservation-cancelled":
                 host.waiting.discard(event.reservation)
         return claim.host
+
+    def _ordinary_grant(self, host: _Host, event: _Grant, charge_bytes: int) -> None:
+        at = event.at_us
+        host.room_us = None if host.waiting else at
+        host.spare_bytes = event.spare_bytes - charge_bytes
+        lease = host.running or (host.releasing if at < host.release_us else None)
+        if lease is not None and host.spare_bytes < lease.charge_bytes:
+            host.room_us = None
+            self._stop(host, at, "reservation")
+            self.memory[event.reservation].added_us = max(0, host.release_us - at)
 
     def _mark(self, at: int, mark: _Mark) -> str:
         span = mark.span
@@ -383,6 +396,7 @@ class _Replay:
             case "memory-wait":
                 if mark.start:
                     host.waiting.add(span.worker)
+                    host.room_us = None
                     self._stop(host, at, "pre-claim-memory-wait")
                     if span.kind == "ordinary":
                         host.preclaim_release[span.worker] = host.release_us
@@ -436,9 +450,11 @@ class _Replay:
     def _room(self, event: _Room) -> str:
         host = self.hosts[event.host]
         at = event.at_us
-        host.room_us, host.spare_bytes, host.charge_bytes = at, event.spare_bytes, event.charge_bytes
+        host.room_us = None if host.waiting else at
+        host.spare_bytes, host.charge_bytes = event.spare_bytes, event.charge_bytes
         lease = host.running or (host.releasing if at < host.release_us else None)
         if lease is not None and event.spare_bytes < event.charge_bytes + lease.charge_bytes:
+            host.room_us = None
             self._stop(host, at, "pre-claim-memory-wait")
             host.preclaim_release[event.worker] = host.release_us
         return event.host
@@ -476,13 +492,18 @@ class _Replay:
         span = self.trace.claims.get(checked.attempt)
         if span is None or span.claim is None or not span.claim.recheck or span.claim.file is None:
             return None
-        rows: list[_Declaration] = []
-        chunks = self.trace.chunks.get((checked.attempt, checked.generation), {})
-        while chunk := chunks.get(len(rows)):
-            rows.extend(chunk)
-        complete = len(rows) == checked.declarations
-        targets = _targets(rows) if complete else []
-        reason = "not-started" if targets else "no-targets" if complete else "incomplete-declarations"
+        targets: list[_Target] = []
+        if not checked.prefix_complete:
+            reason = "no-replay-origin"
+        else:
+            rows: list[_Declaration] = []
+            chunks = self.trace.chunks.get((checked.attempt, checked.generation), {})
+            while chunk := chunks.get(len(rows)):
+                rows.extend(chunk)
+            reason = "incomplete-declarations"
+            if len(rows) == checked.declarations:
+                targets = _targets(rows)
+                reason = "not-started" if targets else "no-targets"
         return _Preparation(
             host=span.host,
             request=span.claim.request,

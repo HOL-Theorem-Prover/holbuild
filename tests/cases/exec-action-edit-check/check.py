@@ -601,7 +601,15 @@ assert not (ROOT / "remote" / "ac" / cache_key(exported["action"])).exists()
 timing_prefix = "holbuild-preparation-v1 "
 slow_declaration = b"val _ = OS.Process.sleep (Time.fromMilliseconds 120);"
 for options in ((), ("--skip-proof-steps",)):
-    text = b"Theory Timing\nAncestors bool\n\n" + slow_declaration + b"\n(* " + " ".join(options).encode() + b" *)\n"
+    plain = (
+        b'val _ = if isSome (#lookupStruct PolyML.globalNameSpace "HolbuildProofRuntime")\n'
+        b'        then raise Fail "plain recheck installed proof runtime" else ();\n'
+        if options else b""
+    )
+    text = (
+        b"Theory Timing\nAncestors bool\n\n" + plain + slow_declaration
+        + b"\nTheorem timing_example:\n  T\nProof\n  simp[]\nQED\n"
+    )
     (PROJECT / "src/TimingScript.sml").write_bytes(text)
     seed = action_specs(*options, "TimingTheory")["editcheck:TimingTheory"]
     run = subprocess.run(
@@ -616,7 +624,7 @@ for options in ((), ("--skip-proof-steps",)):
              if line.startswith(timing_prefix)]
     checked, = (row for row in trace if row["event"] == "checked")
     rows = [row for chunk in trace if chunk["event"] == "declarations" for row in chunk["rows"]]
-    assert checked["attempt"] == "ordinary" and checked["declarations"] == len(rows), trace
+    assert checked["attempt"] == "ordinary" and checked["prefix_complete"] and checked["declarations"] == len(rows), trace
     recorded, = (row for row in rows if row["start"] == text.index(slow_declaration))
     assert recorded["finished"] and recorded["elapsed_us"] >= 100_000, recorded
 

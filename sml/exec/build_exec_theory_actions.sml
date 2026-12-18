@@ -1415,10 +1415,14 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
           val kept = Redblackset.addList (Redblackset.empty Int.compare, map #boundary (written_contexts ()))
           val timings = map (fn row => (row, Redblackset.member (kept, #boundary row))) rows
           val resumed = #resume_before run_spec
+          val prefix_complete = not (isSome (#failed_prefix_context run_spec))
           val timings =
-            if resumed = 0 orelse isSome (#failed_prefix_context run_spec) then timings
+            if resumed = 0 orelse not prefix_complete then timings
             else ({start = resumed, boundary = resumed, elapsed_us = 0, finished = true}, true) :: timings
-        in HolbuildStatus.preparation_declarations (run_stamp (Time.now ())) (fn row => row) timings end)
+        in
+          HolbuildStatus.preparation_declarations
+            {generation = run_stamp (Time.now ()), prefix_complete = prefix_complete} (fn row => row) timings
+        end)
         (Base.read_declaration_timings declaration_path (fn _ => fn _ => ()))
       handle IO.Io _ => () | OS.SysErr _ => () | Base.Error _ => ()
     val prepared_probe_footer = ref NONE

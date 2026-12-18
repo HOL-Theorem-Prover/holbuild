@@ -909,7 +909,7 @@ struct
     end
 
   fun trace_declarations generation declarations =
-    HolbuildStatus.preparation_declarations generation
+    HolbuildStatus.preparation_declarations {generation = generation, prefix_complete = true}
       (fn ({start, boundary, elapsed_us, finished, kept, ...} : declaration) =>
         ({start = start, boundary = boundary, elapsed_us = elapsed_us, finished = finished}, kept)) declarations
 

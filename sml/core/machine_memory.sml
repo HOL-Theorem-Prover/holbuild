@@ -433,8 +433,8 @@ fun create_lease dir charge : lease =
    the next scan removes the file. *)
 fun release ({fd, ...} : lease) = close fd
 
-(* Wait carries why, for the status line. *)
-datatype attempt = Admitted of lease * (Time.time * int) option | Wait of string
+(* Wait carries why, for the status line. Busy means no admission check ran. *)
+datatype attempt = Admitted of lease * (Time.time * int) option | Wait of string | Busy
 datatype admission = Blocking | Try | Polling of (unit -> unit)
 datatype pressure = Fits of int option | Short of int * string
 
@@ -496,7 +496,7 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
       | _ =>
         let val fd = open_lock open_file dir
         in
-          ((if try_lock (lock_path dir) fd then f () else Wait "machine-memory lock")
+          ((if try_lock (lock_path dir) fd then f () else Busy)
            before close fd) handle e => (close fd; raise e)
         end
     fun try () =
@@ -541,8 +541,10 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
              (check_not_stopped () handle e => (on_release lease; raise e));
              if waiting then (case mode of Blocking => HolbuildStatus.set_waiting_for_memory NONE | _ => ()) else ();
              SOME lease)
+        | Busy =>
+            (case mode of Try => NONE | _ => (check_not_stopped (); retry waiting))
         | Wait why =>
-            case mode of Try => NONE
+            (case mode of Try => NONE
             | _ =>
                 (check_not_stopped ();
                  if waiting then ()
@@ -550,8 +552,8 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
                        case mode of Blocking => HolbuildStatus.set_waiting_for_memory
                          (SOME ("needs " ^ mib_text charge ^ ", " ^ why))
                        | _ => ());
-                 OS.Process.sleep (retry_delay ());
-                 loop true))
+                 retry true)))
+    and retry waiting = (OS.Process.sleep (retry_delay ()); loop waiting)
   in
     loop false handle e => (HolbuildStatus.set_waiting_for_memory NONE; raise e)
   end

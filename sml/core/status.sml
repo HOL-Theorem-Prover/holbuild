@@ -38,7 +38,8 @@ structure HolbuildStatus : sig
   val message_stderr: string -> unit
   val message_stdout: string -> unit
   val no_debug_artifacts: debug_artifacts
-  val preparation_declarations: string -> ('a -> declaration_timing * bool) -> 'a list -> unit
+  val preparation_declarations: {generation : string, prefix_complete : bool} ->
+    ('a -> declaration_timing * bool) -> 'a list -> unit
   val preparation_record: string -> (unit -> string list) -> unit
   val project_work: int ref
   val quiet_mode: unit -> bool
@@ -447,7 +448,7 @@ fun preparation_record event fields =
 
 type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool}
 
-fun preparation_declarations generation timing declarations =
+fun preparation_declarations {generation, prefix_complete} timing declarations =
   if not (isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")) then ()
   else
     let
@@ -465,7 +466,8 @@ fun preparation_declarations generation timing declarations =
         | chunks offset (d :: rest) rows n = chunks offset rest (json (timing d) :: rows) (n + 1)
     in
       chunks 0 declarations [] 0;
-      record "checked" (fn () => ["\"at_us\":" ^ LargeInt.toString now, json_int_field "declarations" (length declarations)])
+      record "checked" (fn () => ["\"at_us\":" ^ LargeInt.toString now,
+        json_int_field "declarations" (length declarations), json_bool_field "prefix_complete" prefix_complete])
     end
 
 fun emit_json event fields =
