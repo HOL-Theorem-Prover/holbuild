@@ -1031,7 +1031,7 @@ async def test_unknown_saver_is_excluded_from_locality_metrics(http, cache) -> N
     assert counts["on_host"] == counts["off_host"] == 0
 
 
-@pytest.mark.parametrize("release", ["claim", "memory", "deadline"])
+@pytest.mark.parametrize("release", ["claim", "memory", "packing", "requeue", "cancel", "deadline"])
 async def test_proof_receipt_separates_saver_hold_from_queue(
     http: httpx.AsyncClient,
     point: Point,
@@ -1047,6 +1047,32 @@ async def test_proof_receipt_separates_saver_hold_from_queue(
     if release == "memory":
         coordinator.clock = lambda: refusal
         assert (await call_claim(http, kind="check", memory_short=True)).status_code == 204
+    elif release == "packing":
+        coordinator.settings.warm_workers = 1
+        coordinator.clock = lambda: refusal
+        report = await http.post(
+            "/v1/work/report",
+            json={
+                "tier": "standard",
+                "worker": "source-worker",
+                "host": asdict(make_host_report("saver", memory_short=True)),
+                "idle": True,
+            },
+            headers=WORKER,
+        )
+        assert report.status_code == 204
+        assert (await call_claim(http, "burst", tier="high")).status_code == 204
+    elif release in {"requeue", "cancel"}:
+        coordinator.clock = lambda: ready
+        refused = await take_call(http, call_id)
+        coordinator.clock = lambda: refusal
+        pending = await finish(http, call_id, refused, "memory_refused")
+        assert pending.status_code == 200 and pending.json()["state"] == "running"
+        if release == "cancel":
+            cancelled = await http.post(f"/v1/calls/{call_id}/cancel", headers=CLIENT)
+            assert cancelled.status_code == 200 and cancelled.json()["state"] == "cancelled"
+            assert cancelled.json()["saver_hold_end_at"] is None
+            return
     coordinator.clock = lambda: ready if release == "claim" else deadline + timedelta(seconds=1)
     host = "saver" if release == "claim" else "elsewhere"
     attempt = await take_call(http, call_id, host)
@@ -1054,7 +1080,7 @@ async def test_proof_receipt_separates_saver_hold_from_queue(
     tail = (await follow(http, call_id))[-1]
     [action] = (await batch(http, call_id))["actions"]
     claim_at = datetime.fromisoformat(action["last_claimed_at"])
-    expected = refusal if release == "memory" else min(deadline, claim_at)
+    expected = refusal if release in {"memory", "packing", "requeue"} else min(deadline, claim_at)
     assert datetime.fromisoformat(tail["ready_at"]) == ready
     assert datetime.fromisoformat(tail["saver_hold_end_at"]) == expected
 

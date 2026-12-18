@@ -100,9 +100,11 @@ class _Control(BaseModel):
     saver_released_at: datetime | None = None
     saver_hold_end_at: datetime | None = None
 
-    def record_saver_release(self, now: datetime) -> None:
-        if not self.edit and self.saver_released_at is None:
-            self.saver_released_at = now
+    def record_saver_release(self, now: datetime) -> bool:
+        if self.edit or self.saver_released_at is not None:
+            return False
+        self.saver_released_at = now
+        return True
 
 
 class _Status(BaseModel):
@@ -733,13 +735,16 @@ class CallCoordinator:
                 call.control.record_saver_release(now)
                 await self._save(conn, call)
             return kind == "ordinary" and call.control.released or route.offers(host, kind)
-        return kind == "ordinary" and self._offer_without_check_base(call, host, target, now)
+        return kind == "ordinary" and await self._offer_without_check_base(conn, call, host, target, now)
 
-    def _offer_without_check_base(self, call: _Call, host: str, target: str, now: datetime) -> bool:
+    async def _offer_without_check_base(
+        self, conn: AsyncConnection, call: _Call, host: str, target: str, now: datetime
+    ) -> bool:
         if target == host or call.control.released or now >= call.ready_at + _hold:
             return True
         if self._hosts.memory_short(target, self._clock) or self._hosts.quarantine(target, self._clock) is not None:
-            call.control.record_saver_release(now)
+            if call.control.record_saver_release(now):
+                await self._save(conn, call)
             return True
         return False
 
@@ -832,11 +837,7 @@ class CallCoordinator:
         elif call.control.cancel_requested or finish.outcome == "cancelled":
             await self._end(conn, call, "cancelled", "cancelled")
         elif finish.outcome == "memory_refused":
-            call.control.latest = None
-            call.control.pending = True
-            call.control.refused |= not call.control.off_host
-            await self._save(conn, call)
-            await conn.execute(q.NOTIFY_READY)
+            await self._requeue_memory_refusal(conn, call)
         elif finish.outcome == "done" and call.control.edit:
             await self._end(conn, call, "failed", "failed")
         elif finish.outcome == "done":
@@ -863,6 +864,16 @@ class CallCoordinator:
             ),
             release=False,
         )
+
+    async def _requeue_memory_refusal(self, conn: AsyncConnection, call: _Call) -> None:
+        call.control.latest = None
+        call.control.pending = True
+        call.control.saver_hold_end_at = None
+        if not call.control.off_host:
+            call.control.refused = True
+            call.control.record_saver_release(self._clock())
+        await self._save(conn, call)
+        await conn.execute(q.NOTIFY_READY)
 
     async def _end_edit(self, conn: AsyncConnection, call: _Call) -> None:
         receipt = call.control.edit_receipt
