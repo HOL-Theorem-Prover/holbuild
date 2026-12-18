@@ -357,23 +357,39 @@ fun report_action line (theory, raw_state, failure, detail, attempts, log) =
     val state = if raw_state = SOME "cancelled" andalso
                    String.isPrefix "skipped because of " (Option.getOpt (failure, ""))
                 then "skipped" else Option.getOpt (raw_state, "?")
-    (* A done action's detail says why it has no log, or why its pipelined
-       attempt was given up. *)
+    (* An action back to waiting, ready or running after a failure is
+       being retried: the attempts it has used, its tier, and the log a
+       failed attempt left tell a retry loop from a slow proof. *)
+    val retried = Option.isSome failure andalso (state = "waiting" orelse state = "ready" orelse state = "running")
+    val max_attempts =
+      if retried andalso failure = SOME "memory" then json_int_field "max_attempts" line else NONE
+    val detail =
+      case max_attempts of
+          NONE => detail
+        | SOME _ =>
+            let
+              val cause = case json_string_field "cause" line of
+                              SOME "poly-out-of-store" => "Poly out of heap"
+                            | SOME code => code
+                            | NONE => "unknown cause"
+              val cap = case json_int_field "max_heap_mb" line of
+                            SOME n => " at " ^ LargeInt.toString n ^ " MiB"
+                          | NONE => ", heap cap unknown"
+            in
+              SOME (cause ^ cap ^ (case detail of SOME text => ": " ^ text | NONE => ""))
+            end
     val failure_text =
       case (failure, detail) of
           (SOME f, SOME detail) => " (" ^ f ^ ": " ^ detail ^ ")"
         | (SOME f, NONE) => " (" ^ f ^ ")"
         | (NONE, SOME detail) => " (" ^ detail ^ ")"
         | (NONE, NONE) => ""
-    (* An action back to waiting, ready or running after a failure is
-       being retried: the attempts it has used, its tier, and the log a
-       failed attempt left tell a retry loop from a slow proof. *)
-    val retried = Option.isSome failure andalso (state = "waiting" orelse state = "ready" orelse state = "running")
     val attempt =
       if not retried then ""
       else
         (case attempts of
-             SOME n => ", attempts " ^ LargeInt.toString n
+             SOME n => ", attempts " ^ LargeInt.toString n ^
+                       (case max_attempts of SOME total => " of " ^ LargeInt.toString total | NONE => "")
            | NONE => "") ^
         (case json_string_field "tier" line of SOME tier => ", tier " ^ tier | NONE => "")
     (* A cancelled action's log is the one its worker uploaded as it
@@ -401,8 +417,8 @@ fun keep_inline_log sha hex =
          end
          handle OS.SysErr _ => ())
 
-(* Follows a batch's event stream until the batch finishes, printing each
-   action whose state changes, and passing on_change the input key, the
+(* Follows a batch's event stream until the batch finishes, printing state
+   changes and new memory retries, and passing on_change the input key, the
    new state, last failure, log hash and failure detail, if any, of each.
    A failed action's log its event carries (log_inline) goes into the local
    blob store first, so a report of the failure needn't fetch it.  A stream
@@ -425,6 +441,7 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
     val sequence = ref 0
     val names = ref (Binarymap.mkDict String.compare)
     val retried = ref (Binaryset.empty String.compare)
+    val memory_retries = ref (Binarymap.mkDict String.compare)
     val ran = ref (Binaryset.empty String.compare)
     val holds = ref (Binarymap.mkDict String.compare)
     (* Each action's last state and deps_heap: a stopped action's dependency
@@ -481,6 +498,7 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
               val failure = json_string_field "last_failure" line
               val log = json_string_field "log_sha256" line
               val previous = Binarymap.peek (!states, key)
+              val state_changed = Option.map (fn (_, (s, _, _), _) => s) previous <> SOME state
               val status = (state, failure, log)
               val detail = json_string_field "failure_detail" line
               val attempts = json_int_field "attempts" line
@@ -490,19 +508,26 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
                       then retried := Binaryset.add (!retried, key) else ()
               val theory = json_string_field "theory" line
               val action_name = Option.getOpt (theory, key)
+              val memory_attempt =
+                if report_events andalso failure = SOME "memory" then json_int_field "attempt" line else NONE
+              val new_memory_retry =
+                case memory_attempt of
+                    NONE => false
+                  | SOME attempt =>
+                      if Binarymap.peek (!memory_retries, key) = SOME attempt then false
+                      else (memory_retries := Binarymap.insert (!memory_retries, key, attempt); true)
             in
               (if Binarymap.peek (!names, key) = SOME action_name then ()
                else names := Binarymap.insert (!names, key, action_name));
+              if state_changed then changed := true else ();
+              if report_events andalso (state_changed orelse new_memory_retry) then
+                report_action line (theory, raw_state, failure, detail,
+                  (case memory_attempt of NONE => attempts | SOME _ => memory_attempt), log)
+              else ();
               if Option.map (fn (_, status, detail) => (status, detail)) previous = SOME (status, detail) then ()
               else
                 (sequence := !sequence + 1;
                  states := Binarymap.insert (!states, key, (!sequence, status, detail));
-                 (* A new log can arrive in a repeated done snapshot after a
-                    missed requeue. Only state progress resets stream retries. *)
-                 if Option.map (fn (_, (s, _, _), _) => s) previous = SOME state then ()
-                 else (changed := true;
-                       if report_events then report_action line (theory, raw_state, failure, detail, attempts, log)
-                       else ());
                  (case (state, log, json_string_field "log_inline" line) of
                       ("failed", SOME sha, SOME hex) => keep_inline_log sha hex
                     | _ => ());

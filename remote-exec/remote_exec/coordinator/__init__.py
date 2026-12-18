@@ -55,12 +55,12 @@ from .hosts import (
     RESULT_ROOM_TTL,
     FinishingAction,
     HostLease,
-    HostObservation,
     HostTracker,
     RoomAdmission,
     revoked_room_ttl,
 )
 from .locality import LocalityIndex, remember_recent, theory_key
+from .memory import RESUME_PHASES, MemoryLog, memory_attempt, withhold_cap
 from .models import (
     ACTION_STATUS,
     INFRA_FAILURES,
@@ -81,7 +81,6 @@ from .models import (
     HostReport,
     HostStatus,
     LocalityCounts,
-    MemoryAttempt,
     MissingInputResolution,
     Outranking,
     PeerResult,
@@ -139,8 +138,6 @@ __all__ = [
 logger = logging.getLogger(__name__)
 # Under uvicorn's own logger, which uvicorn sends to stderr at INFO, as app.py's request summary.
 claims_logger = logging.getLogger("uvicorn.claims")
-# Each memory failure's attempt, and what became of the retries; see _log_memory.
-memory_logger = logging.getLogger("uvicorn.memory")
 deadlines_logger = logging.getLogger("uvicorn.deadlines")
 scaling_logger = logging.getLogger("uvicorn.scaling")
 
@@ -165,11 +162,6 @@ SCALE_CMD_TIMEOUT_S = 60
 # Preserve the default hold for older coordinators sharing the database.
 BURST_DEMAND_MIN_RETENTION_S = 900.0
 
-# A worker with no lease that isn't claiming counts as a free slot of its host on the scale-in line (see
-# Coordinator._kept_hosts) for this long after it was last seen, as one does between a result and its next claim.
-# The exec-action phases that say which checkpoint an attempt resumed from: none, the deps heap, a context
-# checkpoint or a failed prefix, at which boundary and step.
-RESUME_PHASES = ("resdepsn", "resctxn", "resfpn", "resboundary", "resstepn")
 RESUME_KINDS = tuple(zip(reversed(RESUME_PHASES[:3]), ("failed_prefix", "context", "deps"), strict=True))
 
 
@@ -371,6 +363,8 @@ class _Completion:
     input_refunded: bool = False
     refund: Literal["attempt", "ahead-abandoned", "unavailable"] | None = None
     batch_failure: str | None = None
+    memory: records.MemoryAttempt | None = None
+    memory_matched: bool = False
 
     @property
     def counted(self) -> records.Counted:
@@ -694,10 +688,7 @@ class Coordinator:
         # builder's log and whether the copy's batch loads ahead; see complete. Claims here pass over them meanwhile.
         self.peers_done: dict[UUID, dict[str, PeerResult]] = {}
         self.hosts = HostTracker(settings.checks_above_base_per_32)
-        # Also in memory, oldest first: each action's latest attempt that failed for memory, while it is retried, and
-        # how many retries the shadow rule would have withheld (see _log_memory). Only logged: no retry depends on them.
-        self.memory_attempts: dict[tuple[UUID, str], tuple[int, MemoryAttempt]] = {}
-        self.memory_withheld = 0
+        self.memory_log = MemoryLog(self.hosts)
         # The attempt tokens of the leases whose action published its outline (see outlined), oldest first.
         self.outlined_tokens: dict[UUID, None] = {}
         self._withdrawn_outlines: dict[UUID, _WithdrawnOutline] = {}
@@ -4241,7 +4232,7 @@ class Coordinator:
                     sa.text(
                         "SELECT a.input_key, a.spec_sha256, a.theory, a.tier, a.attempts, a.interruptions, a.last_failure, "
                         "a.class AS action_class, a.ahead, a.remaining_deps, b.profile, b.ahead_cap IS NOT NULL AS ahead_batch, "
-                        "b.max_heap_mb, b.checkout "
+                        "b.max_heap_mb, b.checkout, a.display_timings ->> 'memory_retry' AS previous_memory "
                         "FROM actions a JOIN batches b ON b.id = a.batch_id "
                         "WHERE a.batch_id = :batch_id AND a.input_key = :input_key"
                     ),
@@ -4297,8 +4288,20 @@ class Coordinator:
             await self._complete_built(conn, batch_id, completion, result)
             return
         completion.unblocked = action.ahead_batch
-        if completion.refund is not None or self._retries_result(action, result):
+        retries = self._retries_result(action, result)
+        if result.failure == "memory":
+            completion.memory = memory_attempt(result, action.attempts, self.settings.max_attempts)
+            cap = withhold_cap(action.previous_memory, completion.memory) if retries else None
+            completion.memory_matched = cap is not None
+            if cap is not None and self.settings.withhold_memory_retries:
+                detail = f"retry withheld after two Poly heap failures at {cap} MiB with the same resume point"
+                await records.set_failure_detail(conn, batch_id, action.input_key, detail)
+                result = replace(result, detail=detail)
+                retries = False
+        if completion.refund is not None or retries:
             completion.state = "waiting"
+            if completion.memory is not None:
+                await records.record_memory_retry(conn, batch_id, action.input_key, completion.memory)
             await self._retry(
                 conn,
                 batch_id,
@@ -4445,17 +4448,19 @@ class Coordinator:
             self._runs_changed()  # a run slot came free, or the run is ready again
             if completion.state in ("done", "failed", "cancelled"):
                 self._request_producer_release()
-        self._log_memory(
-            batch_id,
-            action.input_key,
-            action.theory,
-            action.tier,
-            action.attempts,
-            result,
-            leased,
-            token,
-            counted=completion.counted == "attempt",
-        )
+        if completion.counted == "attempt":
+            self.memory_log.retry_outcome(batch_id, action, result.status, result.failure)
+            if completion.memory is not None:
+                self.memory_log.attempt(
+                    batch_id,
+                    action,
+                    completion.memory,
+                    leased,
+                    token,
+                    self.clock(),
+                    retried=completion.state == "waiting",
+                    matched=completion.memory_matched,
+                )
         self._forget_lease(token)
         if leased is not None:
             # Seen now, so its host keeps the worker's slot on the scale-in line until it claims again.
@@ -4495,138 +4500,6 @@ class Coordinator:
                 result.log_sha256, result.proof_attempt, result.heap_key, peer.ahead_batch
             )
             self.request_release(peer.batch_id)
-
-    def _log_memory(
-        self,
-        batch_id: UUID,
-        input_key: str,
-        theory: str,
-        tier: str,
-        attempt: int,
-        result: Result,
-        leased: HostLease | None,
-        token: UUID,
-        *,
-        counted: bool,
-    ) -> None:
-        """Log an attempt that failed for memory: what its evidence showed, the cap and tier it ran under, its host's
-        last report and the other leases there, and the checkpoint it resumed from and published; and, for an
-        action retried after such a failure, how its next result came out. A shadow line marks a retry that the
-        rule under trial would withhold: one after two attempts that Poly/ML ran out of store under the same cap,
-        resuming from the same checkpoint, the second publishing none. It is counted when that retry is queued, so a
-        batch that ends before the retry starts still counts it. It only logs: every retry still runs. ``counted``: whether
-        the result cost an attempt; one that didn't leaves the retry to the next."""
-        if not counted:
-            return  # interrupted: the next attempt is the retry
-        previous = self._log_memory_outcome(batch_id, input_key, theory, attempt, result.status, result.failure)
-        if result.failure != "memory":
-            return
-        timings = result.timings or {}
-        current = MemoryAttempt(
-            result.memory_cause,
-            result.max_heap_mb,
-            tuple(timings.get(name, 0) for name in RESUME_PHASES),
-            timings.get("pubckptn", 0),
-        )
-        retried = attempt < self.settings.max_attempts
-        self._log_memory_host(batch_id, input_key, theory, tier, attempt, current, leased, token, retried=retried)
-        if not retried:
-            return
-        if (
-            previous is not None
-            and previous[1].cause == current.cause == "poly-out-of-store"
-            and current.max_heap_mb is not None
-            and previous[1].max_heap_mb == current.max_heap_mb
-            and previous[1].resumed == current.resumed
-            and current.published == 0
-        ):
-            self.memory_withheld += 1
-            memory_logger.info(
-                "memory shadow would-withhold batch=%s theory=%s attempt=%d max_heap_mb=%d resumed=%s withheld=%d",
-                batch_id,
-                theory,
-                attempt + 1,
-                current.max_heap_mb,
-                ",".join(map(str, current.resumed)),
-                self.memory_withheld,
-            )
-        self.memory_attempts[(batch_id, input_key)] = (attempt, current)
-        if len(self.memory_attempts) > MAX_LEASE_HOSTS:
-            del self.memory_attempts[next(iter(self.memory_attempts))]
-
-    def _log_memory_host(
-        self,
-        batch_id: UUID,
-        input_key: str,
-        theory: str,
-        tier: str,
-        attempt: int,
-        current: MemoryAttempt,
-        leased: HostLease | None,
-        token: UUID,
-        *,
-        retried: bool,
-    ) -> None:
-        host_id, worker, tiers = ("-", "-", []) if leased is None else (leased.host, leased.worker, leased.tiers)
-        observation = self.hosts.reports.get(host_id)
-        memory = self._format_host_memory(observation)
-        others = sum(1 for other, lease in self.hosts.leases.items() if lease.host == host_id and other != token)
-        memory_logger.info(
-            "memory attempt batch=%s theory=%s input_key=%s attempt=%d/%d retry=%s tier=%s worker_tiers=%s cause=%s "
-            "max_heap_mb=%s host=%s worker=%s host_age_s=%s mem_available_mb=%s mem_total_mb=%s "
-            "leases=%s reserved_mb=%s memory_short=%s other_leases=%d resumed=%s published=%d",
-            batch_id,
-            theory,
-            input_key,
-            attempt,
-            self.settings.max_attempts,
-            int(retried),
-            tier,
-            ",".join(tiers) or "-",
-            current.cause or "-",
-            "-" if current.max_heap_mb is None else current.max_heap_mb,
-            host_id[:8],
-            worker,
-            *memory,
-            others,
-            ",".join(map(str, current.resumed)),
-            current.published,
-        )
-
-    def _format_host_memory(self, observation: HostObservation | None) -> tuple[str | int, ...]:
-        if observation is None:
-            return ("-", "-", "-", "-", "-", "-")
-        host = observation.report
-
-        def mb(amount: int | None) -> str:
-            return "-" if amount is None else str(amount // (1 << 20))
-
-        return (
-            round((self.clock() - observation.at).total_seconds()),
-            mb(host.mem_available),
-            mb(host.mem_total),
-            "-" if host.leases is None else host.leases,
-            mb(host.reserved),
-            int(bool(host.memory_short)),
-        )
-
-    def _log_memory_outcome(
-        self, batch_id: UUID, input_key: str, theory: str, attempt: int, status: str, failure: str | None
-    ) -> tuple[int, MemoryAttempt] | None:
-        """Log how attempt ``attempt`` of an action retried after a memory failure came out, forgetting that failure;
-        return it, or ``None`` for an action with none remembered."""
-        previous = self.memory_attempts.pop((batch_id, input_key), None)
-        if previous is not None:
-            memory_logger.info(
-                "memory retry outcome batch=%s theory=%s attempt=%d after=%d status=%s failure=%s",
-                batch_id,
-                theory,
-                attempt,
-                previous[0],
-                status,
-                failure or "-",
-            )
-        return previous
 
     def _request_producer_release(self) -> None:
         self.producer_release_pending = True
@@ -4929,6 +4802,8 @@ class Coordinator:
                 )
             if expiry.state == "failed":
                 await self._finish_failed_action(conn, batch_id, expiry.batch_failure)
+        if expiry.counted == "attempt":
+            self.memory_log.retry_outcome(batch_id, action, "failed", "lease-expired")
         self._forget_lease(token)
         # After the commit, so the claims woken see the slots of the cap this freed.
         await self._wake_revocation_peers(batch_id, revoked)
@@ -4959,7 +4834,8 @@ class Coordinator:
                 await conn.execute(
                     sa.text(
                         "SELECT a.input_key, a.spec_sha256, a.theory, a.state, a.attempts, a.interruptions, "
-                        "a.class AS action_class, a.ahead, a.remaining_deps, b.ahead_cap IS NOT NULL AS ahead_batch "
+                        "a.class AS action_class, a.ahead, a.remaining_deps, b.ahead_cap IS NOT NULL AS ahead_batch, "
+                        "a.display_timings ->> 'memory_retry' AS previous_memory "
                         "FROM actions a JOIN batches b ON b.id = a.batch_id "
                         "WHERE a.batch_id = :batch_id AND a.input_key = :input_key FOR UPDATE OF a"
                     ),
@@ -5021,7 +4897,6 @@ class Coordinator:
     ) -> _LeaseExpiry:
         # The worker never reported, so all there is to go on is which workers lost it: the detail lists
         # those of the expiries in a row.
-        self._log_memory_outcome(batch_id, lease.input_key, action.theory, action.attempts, "failed", "lease-expired")
         final = action.attempts >= self.settings.max_attempts
         detail = records.ACTION_KEY.validate_python(
             await conn.scalar(

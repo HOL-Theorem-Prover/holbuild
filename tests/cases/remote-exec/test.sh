@@ -2805,13 +2805,20 @@ cmp "$remote_root/ac/$ac" "$tmpdir/publish-resident"
 
 project=$tmpdir/retried
 write_simple_project "$project" rxr
-write_theories retried
-touch "$state/retried"
-run retried 0 build --remote-exec "$coordinator" --remote-only BTheory
+for protocol in legacy memory-retry; do
+  write_theories "retried-$protocol"
+  echo '{}' > "$state/retried"
+  retry='waiting (memory: killed by SIGKILL), attempts 1'
+  if [[ $protocol == memory-retry ]]; then
+    echo '{"state":"running","attempts":2,"memory_retry":{"attempt":1,"cause":"kernel-oom","max_heap_mb":12000,"max_attempts":3}}' > "$state/retried"
+    retry='running (memory: kernel-oom at 12000 MiB: killed by SIGKILL), attempts 1 of 3'
+  fi
+  run "retried-$protocol" 0 build --remote-exec "$coordinator" --remote-only BTheory
+  require_grep_count 1 "holbuild: remote rxr:BTheory: $retry, tier high, log /cas/$(printf 'c%.0s' {1..64})$" \
+    "$tmpdir/retried-$protocol.log"
+  require_grep 'holbuild: remote rxr:BTheory: done$' "$tmpdir/retried-$protocol.log"
+done
 rm "$state/retried"
-require_grep "holbuild: remote rxr:BTheory: waiting (memory: killed by SIGKILL), attempts 1, tier high, log /cas/$(printf 'c%.0s' {1..64})$" \
-  "$tmpdir/retried.log"
-require_grep "holbuild: remote rxr:BTheory: done$" "$tmpdir/retried.log"
 
 # Cache ring replicas can disagree on an entry's timeout contract.  With the
 # weaker copy on the node ranked first, batch export and restore must find the
