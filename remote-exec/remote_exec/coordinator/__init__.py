@@ -1684,7 +1684,7 @@ class Coordinator:
             grant = self._grant_record(
                 token, row, row_state, ctx, reading, route, room, key, saver, ahead=bool(ahead_parents)
             )
-            await records.record_grant(conn, grant, self.settings.lease_seconds)
+            leased_at = await records.record_grant(conn, grant, self.settings.lease_seconds)
         except BaseException:
             if ctx.observation is None:
                 self._rollback_grant(token)
@@ -1703,6 +1703,7 @@ class Coordinator:
             last_host,
             checkout,
             tuple(row_state.inline or ()),
+            row_state.claim_trace(grant, leased_at),
         )
 
     def _note_grant(

@@ -179,6 +179,18 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     leases = [(await call_claim(http, accept_edits=True)).json() for _ in range(2)]
     assert {lease["call_id"] for lease in leases} == {first, second}
     assert all(lease["previous_source"] == point.file and not lease["off_host"] for lease in leases)
+    async with coordinator.engine.connect() as conn:
+        for lease in map(CallClaim.from_wire, leases):
+            assert lease.trace is not None
+            assert lease.trace.request == str(lease.call_id)
+            assert lease.trace.file is not None and lease.trace.recheck
+            ready = await conn.scalar(sa.select(records.action_ready).where(records.action_batch == lease.call_id))
+            leased = await conn.scalar(
+                sa.select(records.attempt_leased).where(records.attempt_token == lease.attempt_token)
+            )
+            assert ready is not None and leased is not None
+            assert lease.trace.ready_us == round(ready.timestamp() * 1_000_000)
+            assert lease.trace.leased_us == round(leased.timestamp() * 1_000_000)
 
     async def commit(lease: dict, **changes: str) -> httpx.Response:
         body = {

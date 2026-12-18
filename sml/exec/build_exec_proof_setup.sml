@@ -484,6 +484,9 @@ fun probe_points_enabled (CheckpointPolicy {probe_points, ...}) = probe_points
 fun checked_evidence_enabled policy =
   probe_points_enabled policy orelse (checkpoint_enabled policy andalso isSome (Base.session_checkpoints ()))
 
+fun preparation_recheck () = OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_RECHECK" = SOME "1"
+fun timed_declarations policy = checked_evidence_enabled policy orelse preparation_recheck ()
+
 fun without_checkpoints (CheckpointPolicy {checkpoint_saves, checkpoint_target, checkpoint_seconds, proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, check_only, probe_points, ...}) =
   CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = checkpoint_saves,
                     checkpoint_target = checkpoint_target, checkpoint_seconds = checkpoint_seconds,
@@ -1206,12 +1209,15 @@ fun termination_repl_output policy timeout_marker =
 
 (* SHARE_FAILED_PREFIX: the script runs from the toolchain's base state with
    no deps heap (proof_runtime.sml). *)
-fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations declarations =
-  if proof_steps_enabled policy then
+fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations (declarations : HolbuildTheoryCheckpoints.declaration_scan) =
+  let val steps = proof_steps_enabled policy in
+  if steps orelse not (null (#spans declarations)) then
     HolbuildTheoryCheckpoints.instrument
-      {source = source_text, source_name = source_name, start_offset = start_offset, checkpoints = checkpoints,
-       declaration_checkpoints = if context_checkpoints_enabled policy then declaration_checkpoints else [],
-       terminations = terminations, declarations = declarations, probe_points = probe_points_enabled policy,
+      {source = source_text, source_name = source_name, start_offset = start_offset,
+       checkpoints = if steps then checkpoints else [],
+       declaration_checkpoints = if steps andalso context_checkpoints_enabled policy then declaration_checkpoints else [],
+       terminations = if steps then terminations else [], declarations = declarations,
+       probe_points = steps andalso probe_points_enabled policy,
        save_checkpoints = theorem_saves_enabled policy,
        context_checkpoints = context_checkpoints_enabled policy,
        share_failed_prefix = share_failed_prefix,
@@ -1226,6 +1232,7 @@ fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker s
                    SOME groups => checkpoint_deferral groups source_text checkpoints
                  | NONE => (fn _ => HolbuildTheoryCheckpoints.Inline)}
   else plain_source_from_checkpoint source_name source_text start_offset
+  end
 
 fun source_location_text source_path source_text offset =
   let

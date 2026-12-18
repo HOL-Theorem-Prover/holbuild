@@ -1164,7 +1164,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 | SOME {states, predict} =>
                     (let
                       val stage = Actions.action_stage root action
-                      val _ = Actions.prepare_theory_stage false (#check_only spec) false tc root action
+                      val _ = Actions.prepare_theory_stage false (#check_only spec) (ProofSetup.preparation_recheck ()) tc root action
                       val state = Base.temp_near (OS.Path.concat (checkpoint_root, "holbuild-preload"))
                       val path = state ^ ".sml"
                       val gate = state ^ ".release"
@@ -1245,7 +1245,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               val source_file = Base.in_root root (Inputs.action_source_path (#package spec) (#path (#source spec)))
               val source_text = Base.read_text source_file
               val {wait, stop, ...} =
-                Actions.start_in_background (fn () => HolbuildTheorySpans.scan_with_proof_ir_plans (#probe_points spec) source_file source_text)
+                Actions.start_in_background (fn () => HolbuildTheorySpans.scan_with_proof_ir_plans
+                  (ProofSetup.timed_declarations (Inputs.spec_policy spec)) source_file source_text)
             in
               early_scan := SOME {source_file = source_file, source_text = source_text, wait = wait, stop = stop}
             end
@@ -1377,7 +1378,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         Shared.Checked.write slot
                           {generation = generation, carry_previous = true, attempt = attempt_id, inputs = SOME (Shared.Checked.inputs (!marked_spec) spec deps),
                            action = action, source = source, source_hash = #sha256 (#source spec), context_paths = [],
-                           resumed_chain = [], resume_before = size source, declaration_ends = map #2 (#spans (#declarations checkpoints)),
+                           resumed_chain = [], resume_before = size source, prefix_complete = true,
+                           declaration_ends = map #2 (#spans (#declarations checkpoints)),
                            theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
                            points = [], deps_output_key = deps_output_key, heap_key = heap_key, timeouts = ProofSetup.proof_timeouts policy,
                            preload_family = preload_family}
@@ -1919,7 +1921,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     else NONE
                 | _ => NONE
             val verified_edit_parents = ref ([] : (string * string) list)
-            fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, continuations, resume_before, source_hash, saves_before_contexts} =
+            fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, continuations,
+                                 resume_before, prefix_complete, source_hash, saves_before_contexts} =
               (checked_saves := !checked_saves + length context_paths + saves_before_contexts;
                finish_checked false;
                if not publishable then () else
@@ -1963,7 +1966,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                   {generation = Actions.run_stamp start, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints))),
                                    action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
-                                   resumed_chain = resumed_chain, resume_before = resume_before,
+                                   resumed_chain = resumed_chain, resume_before = resume_before, prefix_complete = prefix_complete,
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
@@ -2294,7 +2297,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec NONE)
         val stage = Actions.action_stage root action
         val dir = Base.in_root root ".holbuild/ahead"
-        val _ = (Actions.prepare_theory_stage pipelined false false tc root action; Base.remove_tree dir; Base.ensure_dir dir)
+        val _ = (Actions.prepare_theory_stage pipelined false (ProofSetup.preparation_recheck ()) tc root action;
+                 Base.remove_tree dir; Base.ensure_dir dir)
         val dir = OS.FileSys.fullPath dir
         val staging = ahead_staging
         val _ = List.app (fn dir => (HolbuildRemoveTree.remove_untrusted_strict dir; Base.ensure_dir dir))

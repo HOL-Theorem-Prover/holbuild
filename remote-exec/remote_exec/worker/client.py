@@ -18,7 +18,7 @@ from email.message import Message
 from typing import IO, cast, override
 from uuid import UUID
 
-from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind
+from remote_exec.call_work import CallClaim, ClaimTrace, FinishOutcome, FrameKind
 from remote_exec.call_work import JsonValue as _JSON
 from remote_exec.formats import AheadParent, DepsHeapReport, FormatError, InlineBlob, WorkerKind
 from remote_exec.membership import REFRESH_SECONDS, Membership
@@ -93,6 +93,7 @@ class Claim:
     last_host: bool = False
     checkout: str | None = None
     inline: tuple[InlineBlob, ...] = ()
+    trace: ClaimTrace | None = None
 
     @classmethod
     def from_wire(cls, value: _JSON) -> "Claim":
@@ -117,6 +118,7 @@ class Claim:
                     last_host=_optional(fields, "last_host", bool) is True,
                     checkout=_optional(fields, "checkout", str),
                     inline=_inline(fields["inline"]) if "inline" in fields else (),
+                    trace=ClaimTrace.from_wire(fields),
                 )
             case _:
                 raise FormatError("bad claim: expected action identity and a positive lease duration")
