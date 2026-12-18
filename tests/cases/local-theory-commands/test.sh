@@ -1054,6 +1054,36 @@ assert [e["type"] for e in events if e["type"].startswith("tool_cache_")] == ["t
 assert next(e for e in events if e["type"] == "verdict")["resume_kind"] == "context", events
 assert_no_dependency_outputs()
 
+legacy_session = temp / "legacy-session"
+legacy_seed = temp / "save-unwrapped-load"
+legacy_source = passing.replace('val _ = new_theory "Session";', f"""
+val _ = if OS.FileSys.access ("{legacy_seed}", []) then
+  (CompilerSpecific.quietbind "val delayed_load = HolbuildMissingLoads.qload;";
+   PolyML.Compiler.forgetStructure "HolbuildCheckedLoadWrappers") else ();
+val _ = new_theory "Session";
+""")
+legacy_seed.touch()
+second_script.write_text(legacy_source)
+session_run(second_root, second_cache, "--check-only", session_dir=legacy_session)
+legacy_seed.unlink()
+remove_dependency_outputs()
+
+legacy_edit = legacy_source + 'val _ = delayed_load ("noSuch" ^ "Lib") handle Fail _ => ();\n'
+second_script.write_text(legacy_edit)
+legacy_sha = hashlib.sha256(legacy_source.encode()).hexdigest()
+replayed = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", legacy_sha,
+                       session_dir=legacy_session)
+assert replayed["resume_kind"] is None and list(objects.rglob("LocalLib.uo")), replayed
+remove_dependency_outputs()
+
+second_script.write_text(legacy_source + "\n(* Check the replacement state. *)\n")
+replayed_sha = hashlib.sha256(legacy_edit.encode()).hexdigest()
+replacement = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", replayed_sha,
+                          session_dir=legacy_session)
+assert replacement["resume_kind"] == "context", replacement
+assert_no_dependency_outputs()
+second_script.write_text(passing)
+
 dat_hash, = re.findall(r"^blob dat ([0-9a-f]+)$", parent_manifest.read_text(), re.MULTILINE)
 parent_blob = second_cache / "blobs" / dat_hash
 for artifact, replacement in ((parent_manifest, None), (parent_blob, None), (parent_blob, b"corrupt")):

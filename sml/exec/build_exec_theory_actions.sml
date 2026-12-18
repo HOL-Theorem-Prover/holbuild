@@ -1190,6 +1190,9 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
                   else ""))
             in [restore] end
     val fresh_preload = #files run_spec = [preload, script_start]
+    val _ = if fresh_preload andalso null restore_files andalso
+               TheoryCache.hol_context_path (#context run_spec) = HolbuildToolchain.base_state tc
+            then Base.prepare_checked_preload preload else ()
     val preloaded =
       Option.mapPartial
         (fn preloaded =>

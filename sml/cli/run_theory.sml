@@ -565,7 +565,7 @@ local
           (SavedPoint.wait check_probe point; SavedPoint.with_state check_probe session_modules point run)
           handle SavedPoint.Unavailable msg => unavailable msg
         end
-      fun plain edit_base cached checkpoint_root =
+      fun plain edit_base cached replay checkpoint_root =
         let
           val selected_parents = ref []
           val verified = ref false
@@ -706,7 +706,8 @@ local
                   restore key temporary (fn () => LocalBuild.action_checkpoints tc policy temporary action source))
               fun with_preload () =
                 (require_restored ();
-                 case Option.mapPartial try_preload preload_key of
+                 if replay then run checkpoint_root checkpoints
+                 else case Option.mapPartial try_preload preload_key of
                      SOME result => result
                    | NONE => run checkpoint_root checkpoints)
             in
@@ -742,8 +743,9 @@ local
             (Base.report_missing_loads := isSome cached;
              Base.checked_load_wrappers :=
                (if isSome cached then Base.RequireWrappers
-                else if checked then Base.InstallWrappers else Base.DefaultWrappers);
-             (case (edit_base, deps_output_key) of
+                else if Proof.checkpoint_enabled policy then Base.InstallWrappers else Base.DefaultWrappers);
+             (if replay then execute (SOME Actions.ReplayEdit)
+              else case (edit_base, deps_output_key) of
                  (SOME base, SOME deps_key) =>
                    if Proof.checkpoint_enabled policy andalso Actions.checkpoint_source_reusable policy action then
                      Checked.with_slot checkpoint_cache checkout identity (fn slot =>
@@ -954,7 +956,7 @@ local
                                allow_timeout_discrepancy = allow_timeout_discrepancy}
             else NONE
           val _ = if isSome cached then check () else restore_deps ()
-          fun plain_build cached = with_checkpoint_root (plain edit_base cached)
+          fun plain_build cached = with_checkpoint_root (plain edit_base cached false)
           val _ = check ()
           val _ = if check_only then ()
                   else Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
@@ -987,7 +989,8 @@ local
                                      | e as Base.ErrorWithDebugArtifacts _ => fallback e end
             else plain_build cached
                  handle RestoreDependencies =>
-                   (observe (ref Cache.unstarted_child); check (); restore_deps (); plain_build NONE)
+                   (observe (ref Cache.unstarted_child); check (); restore_deps ();
+                    with_temporary_checkpoints (plain edit_base NONE true))
           val (built_timeout, published) =
             case restored of
                 Cache.CacheMiss => (Proof.tactic_timeout policy, build ())
