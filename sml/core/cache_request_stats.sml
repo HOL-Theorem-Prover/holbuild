@@ -6,6 +6,8 @@ structure HolbuildCacheRequestStats : sig
   datatype work = Decode | Hash | Place
   val create: unit -> t
   val phase: t option -> phase -> (unit -> 'a) -> 'a
+  val phase_recording_manifest_reads: (string -> unit) option -> t option -> phase -> (unit -> 'a) -> 'a
+  val manifest_read: string -> unit
   val modules: (unit -> 'a) -> 'a
   val inherit_scope: unit -> (unit -> unit) -> unit -> unit
   val request: (unit -> kind) -> (unit -> 'a) -> 'a
@@ -37,7 +39,9 @@ type counters =
    work: LargeInt.int array, active: int ref, peak: int ref, last: Time.time ref,
    busy: LargeInt.int ref, integral: LargeInt.int ref}
 type t = counters option array
-type scope = {action: t, phase: phase, counters: counters, kind: kind option, replica: bool, retry: bool}
+type scope =
+  {action: t, phase: phase, counters: counters, kind: kind option, replica: bool, retry: bool,
+   record_manifest_read: (string -> unit) option}
 type attempt = {counters: counters, kind: kind, replica: bool, retry: bool}
 
 val tag : scope option Universal.tag = Universal.tag ()
@@ -52,8 +56,8 @@ fun with_scope scope f =
     before Thread.setLocal (tag, saved)
   end
 
-fun phase NONE _ f = f ()
-  | phase (SOME action) phase f =
+fun phase_recording_manifest_reads _ NONE _ f = f ()
+  | phase_recording_manifest_reads record_manifest_read (SOME action) phase f =
   let
     val i = phase_index phase
     val counters =
@@ -66,8 +70,14 @@ fun phase NONE _ f = f ()
                active = ref 0, peak = ref 0, last = ref Time.zeroTime, busy = ref 0, integral = ref 0}
             in Array.update (action, i, SOME counters); counters end
   in
-    with_scope {action = action, phase = phase, counters = counters, kind = NONE, replica = false, retry = false} f
+    with_scope {action = action, phase = phase, counters = counters, kind = NONE, replica = false,
+                retry = false, record_manifest_read = record_manifest_read} f
   end
+
+fun phase action phase f = phase_recording_manifest_reads NONE action phase f
+
+fun manifest_read key =
+  case current () of SOME {record_manifest_read = SOME record, ...} => record key | _ => ()
 
 fun modules f =
   case current () of SOME {action, ...} => phase (SOME action) Modules f | NONE => f ()
@@ -78,25 +88,27 @@ fun inherit_scope () =
 fun request kind f =
   case current () of
       NONE => f ()
-    | SOME {action, phase, counters, replica, retry, ...} =>
+    | SOME {action, phase, counters, replica, retry, record_manifest_read, ...} =>
         let val kind = kind ()
         in
           with_scope {action = action, phase = phase, counters = counters,
                       kind = SOME (if phase = Modules andalso kind = Blob then Module else kind),
-                      replica = replica, retry = retry} f
+                      replica = replica, retry = retry, record_manifest_read = record_manifest_read} f
         end
 
 fun replica f =
   case current () of
       NONE => f ()
-    | SOME {action, phase, counters, kind, retry, ...} =>
-        with_scope {action = action, phase = phase, counters = counters, kind = kind, replica = true, retry = retry} f
+    | SOME {action, phase, counters, kind, retry, record_manifest_read, ...} =>
+        with_scope {action = action, phase = phase, counters = counters, kind = kind, replica = true, retry = retry,
+                    record_manifest_read = record_manifest_read} f
 
 fun retry f =
   case current () of
       NONE => f ()
-    | SOME {action, phase, counters, kind, replica, ...} =>
-        with_scope {action = action, phase = phase, counters = counters, kind = kind, replica = replica, retry = true} f
+    | SOME {action, phase, counters, kind, replica, record_manifest_read, ...} =>
+        with_scope {action = action, phase = phase, counters = counters, kind = kind, replica = replica, retry = true,
+                    record_manifest_read = record_manifest_read} f
 
 fun locked ({lock, ...} : counters) f =
   (Mutex.lock lock;
