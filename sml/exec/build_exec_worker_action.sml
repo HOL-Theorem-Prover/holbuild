@@ -2846,7 +2846,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           Answered (hints, finished) =>
             HolbuildBuildExecWorkerCache.fill_cone_hints
               {cache = cache, remote = remote, hints = hints, deadline = Time.+ (finished, Modules.module_writer_budget),
-               cancelled = fn () => !cancelled, attempt = attempt_id}
+               cancelled = fn () => !cancelled, attempt = attempt_id,
+               disk_failed = case failure of SOME (Inputs.DiskFailure, _) => true | _ => false}
         | _ => ()
   in
     case failure of

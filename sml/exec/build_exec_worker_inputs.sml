@@ -1074,15 +1074,15 @@ fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec :
               case HolbuildRemoteCache.required
                      (fn () => Option.mapPartial (fn cache => HolbuildRemoteCache.get_action_using
                          (not o Manifest.retired_theory_manifest key) cache key) remote) of
-                  SOME text => (origin := SOME reason; remember key text reason; text)
+                  SOME text => (origin := SOME reason; (text, SOME reason))
                 | NONE => raise Base.Error ("cache entry " ^ key ^ " not found")
-            val source_text =
+            val (source_text, remote_reason) =
               case HolbuildCache.get_action cache key of
                   SOME text =>
                     if Manifest.retired_theory_manifest key text then
                       (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Retired key text);
                        read_remote LocalRetired)
-                    else text
+                    else (text, NONE)
                 | NONE => read_remote (getOpt (!origin, LocalMiss))
             (* As checked_cache_entry does, a manifest with a transient stage
                mldep is dropped, so a retry finds the remote's entry. *)
@@ -1109,10 +1109,11 @@ fun hydrate_spec_deps_from fetch_blob remote root resident scratch files (spec :
             case Checkpoints.theory_sml_hash_literal sml_text of
                 NONE => unknown := true
               | SOME dat_hash =>
-                  Resident.put records path
+                  (Resident.put records path
                      (Resident.Theory {target = target, key = key, source = HolbuildHash.string_sha256 source_text,
                                        parents = parents, mldeps = mldeps, dat_hash = dat_hash, dat_parents = [],
-                                       hashes = [sig_hash, sml_hash, manifest_hash ui, manifest_hash uo]})
+                                       hashes = [sig_hash, sml_hash, manifest_hash ui, manifest_hash uo]});
+                   Option.app (remember key source_text) remote_reason)
           end end)
       in
         hydrate_count "hydlightn" (length stale);

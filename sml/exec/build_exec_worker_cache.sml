@@ -10,11 +10,11 @@ sig
     {limit_bytes : Position.int, reserve_bytes : Position.int, min_free_bytes : Position.int} -> unit
   val fill_cone_hints :
     {cache : string, remote : HolbuildRemoteCache.t, hints : HolbuildBuildExecWorkerInputs.manifest_hints,
-     deadline : Time.time, cancelled : unit -> bool, attempt : string} -> unit
+     deadline : Time.time, cancelled : unit -> bool, disk_failed : bool, attempt : string} -> unit
 end =
 struct
 
-fun fill_cone_hints {cache, remote, hints, deadline, cancelled, attempt} =
+fun fill_cone_hints {cache, remote, hints, deadline, cancelled, disk_failed, attempt} =
   let
     val started = Time.now ()
     val local_cache = HolbuildFSCacheBackend.filesystem cache
@@ -23,33 +23,36 @@ fun fill_cone_hints {cache, remote, hints, deadline, cancelled, attempt} =
     val skipped = ref 0
     val failed = ref 0
     fun active () = not (cancelled ()) andalso Time.< (Time.now (), deadline)
+    fun stopped () = if cancelled () then "cancelled" else "deadline"
     fun downloaded n = bytes := !bytes + n
-    exception Stopped
-    fun copy (key, {text, reason}) =
-      if not (active ()) then raise Stopped
-      else if reason <> HolbuildBuildExecWorkerInputs.LocalMiss then skipped := !skipped + 1
+    exception Stopped of string
+    fun copy_failed message =
+      if String.isSubstring HolbuildCacheTransfer.no_space message then raise Stopped "disk-full"
+      else failed := !failed + 1
+    fun copy (key, {text, reason = _}) =
+      if not (active ()) then raise Stopped (stopped ())
+      else if disk_failed orelse HolbuildCacheTransfer.below_disk_floor cache then raise Stopped "disk-full"
       else
         (if HolbuildBuildExecTheoryCache.copy_hinted_cache_entry {active = active, downloaded = downloaded}
              local_cache remote {key = key, text = text}
          then installed := !installed + 1
          else skipped := !skipped + 1)
-        handle HolbuildCacheTransfer.Error _ => failed := !failed + 1
-             | HolbuildFSCacheBackend.Error _ => failed := !failed + 1
-             | HolbuildFileLock.Error _ => failed := !failed + 1
-             | HolbuildRemoteCache.Error _ => failed := !failed + 1
-             | HolbuildRemoteCache.Unavailable _ => failed := !failed + 1
-             | HolbuildHttp.Error _ => failed := !failed + 1
-             | OS.SysErr _ => failed := !failed + 1
-             | IO.Io _ => failed := !failed + 1
+        handle HolbuildCacheTransfer.Error msg => copy_failed msg
+             | HolbuildFSCacheBackend.Error msg => copy_failed msg
+             | HolbuildFileLock.Error msg => copy_failed msg
+             | HolbuildRemoteCache.Error msg => copy_failed msg
+             | HolbuildRemoteCache.Unavailable _ => raise Stopped (if active () then "unavailable" else stopped ())
+             | HolbuildHttp.Error msg => copy_failed msg
+             | OS.SysErr (msg, _) => copy_failed msg
+             | IO.Io {cause, ...} => copy_failed (General.exnMessage cause)
     fun log fields =
       HolbuildStatus.message_stderr ("holbuild: exec-action cone fill attempt=" ^ attempt ^ " " ^ fields ^ "\n")
-    fun stopped () = if cancelled () then "cancelled" else "deadline"
     fun fill () =
       (log "status=started";
        HolbuildHttp.with_deadline (SOME deadline) (fn () =>
          HolbuildRemoteCache.retrying_within deadline (fn () => Binarymap.app copy hints));
        if active () then "done" else stopped ())
-      handle Stopped => stopped ()
+      handle Stopped reason => reason
     val status =
       if not (active ()) then stopped ()
       else
