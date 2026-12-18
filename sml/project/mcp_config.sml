@@ -35,7 +35,7 @@ val slow_keys = ["min_ms", "optimise"]
 
 val tool_group_names = ["file", "session", "search", "build", "background", "slow"]
 val start_from_names = ["checkpoint", "prefix", "theory"]
-val when_names = ["open", "build", "request"]
+val when_names = ["open", "build", "request", "watch"]
 
 val default_background : background =
   {enabled = false, when_ = "request",

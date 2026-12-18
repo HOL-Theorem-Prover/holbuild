@@ -718,6 +718,26 @@ fun first_theorem_name text =
              SOME d => SOME (#name d)
            | NONE => NONE)
 
+fun canonical_path path =
+  let val absolute = if OS.Path.isAbsolute path then path
+                     else OS.Path.concat (OS.FileSys.getDir (), path)
+  in (OS.FileSys.realPath absolute) handle _ => absolute end
+
+val watched_files : string list ref = ref []
+val watched_mutex = Mutex.mutex ()
+
+fun watch_file path =
+  let
+    val canonical = canonical_path path
+  in
+    (Mutex.lock watched_mutex;
+     (if List.exists (fn p => p = canonical) (!watched_files)
+      then ()
+      else watched_files := canonical :: !watched_files);
+     Mutex.unlock watched_mutex)
+    handle e => (Mutex.unlock watched_mutex handle _ => (); raise e)
+  end
+
 fun open_session args =
   case string_arg args "script" of
       NONE => error_result "hol_open_session needs a script path"
@@ -729,6 +749,7 @@ fun open_session args =
             error_result ("no script at " ^ path)
           else
             let
+              val _ = watch_file path
               val text = read_text path
               val hash = HolbuildHash.string_sha256 text
               val opens = script_scope_opens text
@@ -1066,10 +1087,6 @@ fun sync_tool args =
                      ("stamp", JSON.STRING now)]))
                 end)
 
-fun canonical_path path =
-  let val absolute = if OS.Path.isAbsolute path then path
-                     else OS.Path.concat (OS.FileSys.getDir (), path)
-  in (OS.FileSys.realPath absolute) handle _ => absolute end
 
 fun stop_session ({id, script, child, channel, prover_dir, ...} : session) =
   let
@@ -1243,6 +1260,7 @@ fun file_check_tool args =
             error_result ("no script at " ^ path)
           else
             let
+              val _ = watch_file path
               val text = read_text path
               val hash = HolbuildHash.string_sha256 text
             in
@@ -1297,6 +1315,15 @@ fun file_check_tool args =
                                      meta_fields (hash, cached, start_json_of path hash start_plan))
                                   val budget = #max_output_chars (!effective_config)
                                   val limited = HolbuildMcpOutputLimit.answer budget full
+                                  val status =
+                                    case List.find (fn (key, _) => key = "status") fields of
+                                        SOME (_, JSON.STRING s) => s
+                                      | _ => ""
+                                  val _ =
+                                    if status = "proved"
+                                    then (HolbuildMcpBackground.cancel_file_hash (path, hash)
+                                            handle _ => ())
+                                    else ()
                                   val _ = (!background_open_hook) (path, hash)
                                 in
                                   text_result (Json.encode limited)
@@ -1349,6 +1376,7 @@ fun file_status_tool args =
             error_result ("no script at " ^ path)
           else
             let
+              val _ = watch_file path
               val text = read_text path
               val hash = HolbuildHash.string_sha256 text
               val declarations =
@@ -1991,6 +2019,7 @@ fun hol_search_gaps_tool args =
             error_result ("no script at " ^ path)
           else
             let
+              val _ = watch_file path
               val c = !effective_config
               val bg = #background c
             in
@@ -2398,12 +2427,77 @@ fun loop () =
         end
 
 fun stop_all () =
-  (List.app (fn ({child, channel, ...} : session) =>
-               (Process.close_channel channel; ignore (Process.stop (child, 1000))))
+  (List.app (fn ({child, channel, prover_dir, ...} : session) =>
+               (Process.close_channel channel;
+                ignore (Process.stop (child, 1000));
+                (case prover_dir of
+                     SOME dir => (HolbuildMcpProvers.release dir handle _ => ())
+                   | NONE => ())))
             (!sessions);
    HolbuildMcpBackground.stop_all ())
 
+val watcher_seen : (string * string) list ref = ref []
+
+fun watcher_start_jobs canonical text hash =
+  let
+    val c = !effective_config
+    val bg = #background c
+    val gaps =
+      collect_gaps {path = canonical, text = text, hash = hash, theorems = NONE} @
+      (if #optimise (#slow c) then collect_slow {path = canonical, text = text, hash = hash}
+       else [])
+  in
+    if null gaps then ()
+    else auto_start {key = "watch:" ^ canonical ^ ":" ^ hash, path = canonical,
+                     text = text, hash = hash, theorems = NONE}
+  end
+
+fun watcher_tick () =
+  let
+    val c = !effective_config
+    val bg = #background c
+  in
+    if not (#enabled bg) orelse #when_ bg <> "watch" then ()
+    else
+      let
+        val files =
+          (Mutex.lock watched_mutex;
+           let val fs = !watched_files in (Mutex.unlock watched_mutex; fs) end)
+      in
+        List.app (fn canonical =>
+          ((let
+              val text = read_text canonical
+              val hash = HolbuildHash.string_sha256 text
+              val prev = List.find (fn (p, _) => p = canonical) (!watcher_seen)
+            in
+              case prev of
+                  SOME (_, old_hash) =>
+                    if old_hash = hash then ()
+                    else
+                      (HolbuildMcpBackground.cancel_file_hash (canonical, old_hash)
+                         handle _ => ();
+                       watcher_seen :=
+                         (canonical, hash) ::
+                         List.filter (fn (p, _) => p <> canonical) (!watcher_seen);
+                       watcher_start_jobs canonical text hash)
+                | NONE =>
+                    (watcher_seen := (canonical, hash) :: !watcher_seen;
+                     watcher_start_jobs canonical text hash)
+            end) handle _ => ())) files
+      end
+  end
+
+fun watcher_loop () =
+  (OS.Process.sleep (Time.fromMilliseconds 500);
+   (watcher_tick () handle _ => ());
+   watcher_loop ())
+
 fun serve config =
-  (effective_config := config; loop (); stop_all ())
+  (effective_config := config;
+   (let val bg = #background config in
+      if #enabled bg andalso #when_ bg = "watch"
+      then ignore (Thread.fork (watcher_loop, []))
+      else () end);
+   loop (); stop_all ())
 
 end

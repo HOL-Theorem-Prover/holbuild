@@ -374,13 +374,13 @@ PY
 }
 
 write_manifest() {
-  local provers=$1
+  local provers=$1 when=${2:-request}
   cp "$tmpdir/manifest.base" "$project/holproject.toml"
   cat >> "$project/holproject.toml" <<TOML
 
 [mcp.background]
 enabled = true
-when = "request"
+when = "$when"
 closers = ["ALL_TAC"]
 project_closers = []
 applicable_top = 0
@@ -435,6 +435,20 @@ for prover in z3 vampire; do
   stop_server
   assert_closed "$p_ans" "$theorem" "$want_tactic"
 done
+
+# --- 4. Watch mode: hol_check registers the file; the watcher starts the job
+# without hol_search_gaps; an edit cancels the old hash and starts a new one.
+write_manifest "{eprover = \"$eprover_path\"}" watch
+watch_ans=$tmpdir/watch.jsonl
+start_server "$watch_ans" "$tmpdir/watch.err"
+send_init
+send '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hol_check","arguments":{"file":"src/HScript.sml","theorem":"TAUT_GAP"}}}'
+wait_id 2 60
+wait_findings_settled 3 "TAUT_GAP" 120
+printf '\n(* watcher edit *)\n' >> "$project/src/HScript.sml"
+wait_findings_settled 40 "TAUT_GAP" 120
+stop_server
+assert_closed "$watch_ans" "TAUT_GAP"
 
 for _ in $(seq 1 100); do
   [[ -z "$(leftovers)" ]] && break

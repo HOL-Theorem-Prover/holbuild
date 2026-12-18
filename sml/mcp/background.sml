@@ -694,6 +694,37 @@ fun preempt_for_user () =
            true)
   end
 
+fun cancel_file_hash (file, file_hash) =
+  let
+    val _ = locked (fn () =>
+      let
+        fun same (t : task) = #file t = file andalso #file_hash t = file_hash
+        val kept = List.filter (fn t => not (same t)) (!pending)
+      in pending := kept end)
+    val gone =
+      locked (fn () =>
+        let
+          fun loop [] acc kept = (rev acc, rev kept)
+            | loop ((entry as (_, _, _, t)) :: rest) acc kept =
+                if #file t = file andalso #file_hash t = file_hash
+                then loop rest (entry :: acc) kept
+                else loop rest acc (entry :: kept)
+          val (removed, kept) = loop (!active) [] []
+          val _ = active := kept
+          val _ = List.app (fn (_, _, _, t) =>
+                    let val released = #released t in
+                      if !released then ()
+                      else
+                        (released := true;
+                         slots_used := Int.max (0, !slots_used - 1);
+                         charge_used := Int.max (0, !charge_used - charge_mb (#config t)))
+                    end) removed
+          val _ = ConditionVar.broadcast cv
+        in removed end)
+  in
+    List.app (fn (_, child, channel, _) => stop_channel_child (channel, child)) gone
+  end
+
 fun stop_all () =
   let
     val _ = locked (fn () =>
