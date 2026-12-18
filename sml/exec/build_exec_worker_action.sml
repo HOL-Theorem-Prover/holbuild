@@ -133,6 +133,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val edit_cone = ref NONE
     fun cone_intersects (spec : Inputs.action_spec) keys =
       List.exists (fn {key, ...} => Binaryset.member (keys, key)) (#deps spec)
+    fun require_edit_cone (Run.ConeRecorded hit) = hit
+      | require_edit_cone (Run.ConeStale reason) =
+          raise Edit.Decline (Edit.ConeChanged, "the worker's dependency cone could not be verified (" ^ reason ^ ")")
+      | require_edit_cone Run.ConeUnsettled =
+          raise Edit.Decline (Edit.ConeMissing, "the worker's dependency cone is unavailable while the manifest journal is busy")
+      | require_edit_cone Run.ConeAbsent =
+          raise Edit.Decline (Edit.ConeMissing, "the worker has no dependency cone record")
     val peak = ref NONE
     val phases = ref ([] : (string * LargeInt.int) list)
     val cache_stats = Stats.create ()
@@ -1112,11 +1119,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         fun read_cone path =
           let
             open HolbuildCacheBackend
-            val {record, checked, stored} = Run.read_cone_record cache path (cone_intersects spec)
+            val {record, checked, stored} =
+              if editing then Run.read_edit_cone_record cache path (cone_intersects spec) NONE check_cancelled
+              else Run.read_cone_record cache path (cone_intersects spec)
             val current = case checked of ManifestFenced {fence, ...} => SOME fence | _ => NONE
             val known =
               case record of
-                  Run.ConeRecorded cone =>
+                  Run.ConeRecorded (_, cone) =>
                     (mark_cone_bundle (); mark_cone_phase "conehit";
                      if stored <> current then mark_cone_phase "coneadvance" else ();
                      SOME cone)
@@ -1126,31 +1135,24 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                      NONE)
                 | Run.ConeUnsettled => (skip_cone path "busy"; NONE)
                 | Run.ConeAbsent => NONE
-            val fence = start_manifest_fence path checked
+            val fence =
+              if editing then
+                let
+                  val (fence, cone) = require_edit_cone record
+                  val _ = edit_cone := SOME {path = path, fence = fence, key = #deps_output_key cone}
+                in SOME fence end
+              else start_manifest_fence path checked
             val _ = case (record, fence) of (Run.ConeAbsent, SOME _) => mark_cone_phase "coneabsent" | _ => ()
           in (known, fence) end
         val (known_cone, start_fence) =
           case cone_record of
               SOME path =>
-                phase "coneguard" (fn () =>
+                phase (if editing then "editcone" else "coneguard") (fn () =>
                   if editing orelse light_hydrate then read_cone path
                   else (NONE, start_manifest_fence path (HolbuildCache.check_manifest_fence cache NONE (fn _ => false))))
             | NONE =>
                 (if cone_records andalso light_hydrate then mark_cone_phase "conenopath" else ();
                  (NONE, NONE))
-        val _ =
-          if editing then
-            phase "editcone" (fn () =>
-              case (cone_record, start_fence, known_cone) of
-                  (SOME path, SOME {generation, ...}, SOME cone) =>
-                    edit_cone := SOME {path = path, generation = generation, key = #deps_output_key cone}
-                | (_, NONE, _) => raise Edit.Decline (Edit.ConeChanged, "the worker's dependency generation is unsettled")
-                | (SOME path, _, _) =>
-                    if Checkpoints.file_exists path
-                    then raise Edit.Decline (Edit.ConeChanged, "the worker's dependency generation moved")
-                    else raise Edit.Decline (Edit.ConeMissing, "the worker has no dependency cone record")
-                | _ => raise Edit.Decline (Edit.ConeMissing, "the worker has no dependency cone record"))
-          else ()
         (* The saved state starts loading once the source is in place: on a
            recorded cone, before the light hydrate's dependency walk. *)
         fun start_preload () =
@@ -2010,17 +2012,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                if retains_checked then (Actions.captured_deps_heap := NONE; Actions.preloaded_deps_heap := false) else ())
             fun cone_at_verdict () =
               let
-                val {path, generation, key} = valOf (!edit_cone)
-                val {record, checked, ...} = Run.read_cone_record cache path (cone_intersects spec)
-                fun changed () = raise Edit.Decline (Edit.ConeChanged, "the worker's dependency generation changed")
+                val {path, fence, key} = valOf (!edit_cone)
+                val {record, ...} =
+                  Run.read_edit_cone_record cache path (cone_intersects spec) (SOME fence) check_cancelled
+                val (_, {deps_output_key, ...}) = require_edit_cone record
               in
-                case (record, checked) of
-                    (Run.ConeRecorded {deps_output_key, ...},
-                     HolbuildCacheBackend.ManifestFenced {fence, ...}) =>
-                      if #generation fence <> generation then changed ()
-                      else if deps_output_key = key then ()
-                      else raise Edit.Decline (Edit.ConeChanged, "the worker's dependency outputs changed")
-                  | _ => changed ()
+                if deps_output_key = key then ()
+                else raise Edit.Decline (Edit.ConeChanged, "the worker's dependency outputs changed")
               end
             val chosen_parents = ref (NONE : ((string * string) list * (unit -> bool) * (unit -> unit)) option)
             fun parent_checks () =
