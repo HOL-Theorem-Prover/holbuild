@@ -1230,19 +1230,26 @@ argv = sys.argv[1:]
 entry = Path(sys.argv[0])
 release = Path(os.environ["WRAPPER_RELEASE"])
 digest = hashlib.sha256(os.fsencode("\0".join(argv))).hexdigest()
+
+def file_hash(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+watch = os.environ["WRAPPER_FILE"]
 rows = [
-    ("A", str(entry), digest),
+    ("A", str(entry), digest, file_hash(entry)),
     ("N", "WRAPPER_ROUTE"),
     ("S", "WRAPPER_ROUTE", os.fsencode(os.environ["WRAPPER_ROUTE"]).hex()),
     ("B", str(release), str(release.resolve(strict=True))),
     ("X", os.environ["WRAPPER_ABSENT"]),
-    ("F", os.environ["WRAPPER_FILE"]),
+    ("F", watch, file_hash(watch)),
 ]
 if not os.environ.get("WRAPPER_KEEP_POLY"):
     rows.append(("U", "HOLBUILD_POLY"))
     os.environ["HOLBUILD_POLY"] = os.environ["WRAPPER_POLY"]
 os.environ["WRAPPER_ROUTE"] = "inner"
 os.environ.pop("HOLBUILD_REMOTE_EXEC_TOKEN", None)
+if os.environ.get("WRAPPER_REWRITE_FILE"):
+    Path(watch).write_text("changed after routing\n")
 os.environ["HOLBUILD_CALLER_INVOCATION"] = "v1\n" + "\n".join(
     "\x01".join(row) for row in rows
 )
@@ -1273,6 +1280,11 @@ PYTHON
   ln -sfn "$WRAPPER_REAL" "$WRAPPER_RELEASE"
   echo second > "$WRAPPER_FILE"
   REAL_HOLBUILD_BIN=$wrapper python_marked decline
+  rm -f "$record_dir"/*
+  WRAPPER_REWRITE_FILE=1 REAL_HOLBUILD_BIN=$wrapper check wrapped-routed-before-change 0 "${marked_options[@]}"
+  REAL_HOLBUILD_BIN=$wrapper python_marked decline
+  HOLBUILD_POLY=$configured_poly WRAPPER_ROUTE=inner validate_marked accept -j1 --remote-cache "$remote_url" build \
+    --remote-exec "$coordinator" --remote-only "${marked_options[@]}" BTheory
   rm -f "$record_dir"/*
   WRAPPER_WRONG_PID=1 REAL_HOLBUILD_BIN=$wrapper check wrapped-wrong-pid 0 "${marked_options[@]}"
   REAL_HOLBUILD_BIN=$wrapper python_marked decline

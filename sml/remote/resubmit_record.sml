@@ -265,6 +265,7 @@ local
   fun name key =
     (require (key <> "" andalso not (String.isSubstring "=" key)); PR.check_text key)
   fun path value = (require (OS.Path.isAbsolute value); PR.check_text value)
+  fun check_hash value = require (size value = 64 andalso Option.isSome (File.hex_to_bytes value))
   fun env_key entry = Substring.string (#1 (Substring.splitl (fn c => c <> #"=") (Substring.full entry)))
 
   (* A v1 declaration starts with the caller row. Re-entered wrappers append
@@ -277,7 +278,15 @@ local
         case String.compare (a, c) of EQUAL => String.compare (b, d) | order => order
       val bindings = ref (Binaryset.empty binding_order)
       val absent = ref []
-      val files = ref []
+      val files = ref (Binarymap.mkDict String.compare)
+      fun watch_file file hash =
+        let val file = path file
+        in
+          check_hash hash;
+          case Binarymap.peek (!files, file) of
+              NONE => files := Binarymap.insert (!files, file, hash)
+            | SOME earlier => require (earlier = hash)
+        end
       fun remember key value =
         let val key = name key
             val entry = key ^ "="
@@ -293,17 +302,19 @@ local
         | row ["N", key] = names := name key :: !names
         | row ["B", alias, target] = bindings := Binaryset.add (!bindings, (path alias, path target))
         | row ["X", missing] = absent := path missing :: !absent
-        | row ["F", file] = files := path file :: !files
+        | row ["F", file, hash] = watch_file file hash
         | row _ = raise InvalidCaller
     in
       case PR.lines_fields declaration of
-          ["v1"] :: ["A", executable, argv] :: rows =>
+          ["v1"] :: ["A", executable, argv, hash] :: rows =>
             let
-              val _ = require (size argv = 64 andalso Option.isSome (File.hex_to_bytes argv))
+              val _ = check_hash argv
+              val _ = watch_file executable hash
               val _ = List.app row rows
             in
               {executable = path executable, argv = argv, origin = !origin,
-               names = !names, bindings = Binaryset.listItems (!bindings), absent = !absent, files = !files}
+               names = !names, bindings = Binaryset.listItems (!bindings), absent = !absent,
+               files = Binarymap.listItems (!files)}
             end
         | _ => raise InvalidCaller
     end
@@ -340,11 +351,16 @@ in
             List.filter (fn entry => not (Option.isSome (Binarymap.peek (origin, env_key entry))))
               (Posix.ProcEnv.environ ())
           val env = environment_digest reconstructed excluded env_names
+          fun checked_file (path, observed) =
+            let
+              val file = capture_file (if path = executable then caller_exe else path) : PR.file
+              val _ = require (observed = #hash file)
+            in file end
         in
           SOME {invocation = {executable = caller_exe, argv = argv, env_names = env_names, env = env, check_poly = check_poly},
                 absent = SI.sort_unique_strings absent,
                 bindings = bindings,
-                files = map capture_file (SI.sort_unique_strings (caller_exe :: files))}
+                files = map checked_file files}
         end
     end
     handle InvalidCaller => NONE | PR.Unencodable _ => NONE | PR.Unrecordable _ => NONE |
