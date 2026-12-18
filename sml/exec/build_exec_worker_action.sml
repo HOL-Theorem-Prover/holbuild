@@ -1504,6 +1504,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           NONE => ()
         | SOME {hints, cutoff_inputs, cone_hit, ...} =>
             let
+              val _ = cone_fill := NoFill
               val _ = light_records := NONE
               val _ = Inputs.hydrate_steps := []
               val deps_key = Option.map #deps_key cutoff

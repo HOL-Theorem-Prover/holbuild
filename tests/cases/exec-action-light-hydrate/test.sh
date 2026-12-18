@@ -570,12 +570,18 @@ expect_exec_action kept-retry 0 "status=built"
 
 # A direct dependency changed on the remote after the light pass read it.
 write_t "ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH"
-export_spec remote-changed ""
+HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 export_spec remote-changed ""
 cp "$a_entry" "$tmpdir/control/ac-then-${a_entry##*/}"
 cp "$tmpdir/a-before" "$a_entry"
 run_spec remote-changed
 expect_exec_action remote-changed 3 "status=failed" "failure=internal"
 require_grep "the dependencies installed differ from the records the build started from" "$tmpdir/remote-changed.log"
+exec_action_phases remote-changed | grep -qx "conewhints:1"
+if grep -q 'exec-action cone fill' "$tmpdir/remote-changed.log"; then
+  echo "worker filled from the light walk after switching to a full install" >&2
+  cat "$tmpdir/remote-changed.log" >&2
+  exit 1
+fi
 run_spec remote-changed-retry keep
 expect_exec_action remote-changed-retry 0 "status=built"
 
