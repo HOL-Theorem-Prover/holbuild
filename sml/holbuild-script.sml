@@ -194,6 +194,7 @@ use "sml/remote/build.sml";
 use "sml/cli/theory_handoff.sml";
 use "sml/cli/help.sml";
 use "sml/cli/options.sml";
+use "sml/cli/cancel_batch.sml";
 use "sml/cli/build_options.sml";
 use "sml/cli/gc.sml";
 use "sml/cli/exec_action.sml";

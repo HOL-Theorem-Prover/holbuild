@@ -2959,6 +2959,17 @@ under `--remote-only` a batch that failed or was cancelled fails the build
 instead. A
 `--remote-only` build that loses the event stream says how to reattach.
 
+Use `holbuild cancel-batch --remote-exec URL BATCH-ID` to cancel a remote batch
+by its id from any directory. Pass the coordinator URL used for the build
+and supply auth through `HOLBUILD_REMOTE_EXEC_CURL_CONFIG`. The command sends
+one cancellation request with a five-second timeout.
+
+- Exit 0 reports a cancelled batch, an already ended batch and its end state,
+  or an unknown batch id. The coordinator reports `cancelled` both for a new
+  cancellation and for a batch that was already cancelled.
+- Exit 75 reports a missing coordinator or an unconfirmed cancellation.
+- Exit 1 reports a command-line usage error.
+
 `run` and `repl` take `--remote-exec URL` and `--remote-only` too, before the
 arguments passed to HOL, and build their `[run].loads` targets, and any
 `--from` or inferred theory, this way (without proof steps) before they start

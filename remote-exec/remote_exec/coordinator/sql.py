@@ -75,7 +75,9 @@ ACTION_COLUMNS = """input_key, theory, state, tier, attempts, interruptions, las
        display_timings ->> 'proof_lease' AS proof_lease,
        display_timings ->> (display_timings ->> 'proof_lease') AS proof_source,
        display_timings ->> 'deps_heap' AS deps_heap, display_timings ->> 'heap_key' AS heap_key,
-       display_timings ->> 'outputs' AS outputs"""
+       display_timings ->> 'outputs' AS outputs,
+       CASE WHEN last_failure = 'memory' AND state IN ('waiting', 'ready', 'running')
+            THEN display_timings ->> 'memory_retry' END AS memory_retry"""
 CHANGED_ACTIONS = sa.text(f"""
 SELECT {ACTION_COLUMNS}
 FROM actions

@@ -357,23 +357,39 @@ fun report_action line (theory, raw_state, failure, detail, attempts, log) =
     val state = if raw_state = SOME "cancelled" andalso
                    String.isPrefix "skipped because of " (Option.getOpt (failure, ""))
                 then "skipped" else Option.getOpt (raw_state, "?")
-    (* A done action's detail says why it has no log, or why its pipelined
-       attempt was given up. *)
+    (* An action back to waiting, ready or running after a failure is
+       being retried: the attempts it has used, its tier, and the log a
+       failed attempt left tell a retry loop from a slow proof. *)
+    val retried = Option.isSome failure andalso (state = "waiting" orelse state = "ready" orelse state = "running")
+    val max_attempts =
+      if retried andalso failure = SOME "memory" then json_int_field "max_attempts" line else NONE
+    val detail =
+      case max_attempts of
+          NONE => detail
+        | SOME _ =>
+            let
+              val cause = case json_string_field "cause" line of
+                              SOME "poly-out-of-store" => "Poly out of heap"
+                            | SOME code => code
+                            | NONE => "unknown cause"
+              val cap = case json_int_field "max_heap_mb" line of
+                            SOME n => " at " ^ LargeInt.toString n ^ " MiB"
+                          | NONE => ", heap cap unknown"
+            in
+              SOME (cause ^ cap ^ (case detail of SOME text => ": " ^ text | NONE => ""))
+            end
     val failure_text =
       case (failure, detail) of
           (SOME f, SOME detail) => " (" ^ f ^ ": " ^ detail ^ ")"
         | (SOME f, NONE) => " (" ^ f ^ ")"
         | (NONE, SOME detail) => " (" ^ detail ^ ")"
         | (NONE, NONE) => ""
-    (* An action back to waiting, ready or running after a failure is
-       being retried: the attempts it has used, its tier, and the log a
-       failed attempt left tell a retry loop from a slow proof. *)
-    val retried = Option.isSome failure andalso (state = "waiting" orelse state = "ready" orelse state = "running")
     val attempt =
       if not retried then ""
       else
         (case attempts of
-             SOME n => ", attempts " ^ LargeInt.toString n
+             SOME n => ", attempts " ^ LargeInt.toString n ^
+                       (case max_attempts of SOME total => " of " ^ LargeInt.toString total | NONE => "")
            | NONE => "") ^
         (case json_string_field "tier" line of SOME tier => ", tier " ^ tier | NONE => "")
     (* A cancelled action's log is the one its worker uploaded as it
@@ -401,8 +417,8 @@ fun keep_inline_log sha hex =
          end
          handle OS.SysErr _ => ())
 
-(* Follows a batch's event stream until the batch finishes, printing each
-   action whose state changes, and passing on_change the input key, the
+(* Follows a batch's event stream until the batch finishes, printing state
+   changes and new memory retries, and passing on_change the input key, the
    new state, last failure, log hash and failure detail, if any, of each.
    A failed action's log its event carries (log_inline) goes into the local
    blob store first, so a report of the failure needn't fetch it.  A stream
@@ -425,6 +441,7 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
     val sequence = ref 0
     val names = ref (Binarymap.mkDict String.compare)
     val retried = ref (Binaryset.empty String.compare)
+    val memory_retries = ref (Binarymap.mkDict String.compare)
     val ran = ref (Binaryset.empty String.compare)
     val holds = ref (Binarymap.mkDict String.compare)
     (* Each action's last state and deps_heap: a stopped action's dependency
@@ -481,6 +498,7 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
               val failure = json_string_field "last_failure" line
               val log = json_string_field "log_sha256" line
               val previous = Binarymap.peek (!states, key)
+              val state_changed = Option.map (fn (_, (s, _, _), _) => s) previous <> SOME state
               val status = (state, failure, log)
               val detail = json_string_field "failure_detail" line
               val attempts = json_int_field "attempts" line
@@ -490,19 +508,26 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
                       then retried := Binaryset.add (!retried, key) else ()
               val theory = json_string_field "theory" line
               val action_name = Option.getOpt (theory, key)
+              val memory_attempt =
+                if report_events andalso failure = SOME "memory" then json_int_field "attempt" line else NONE
+              val new_memory_retry =
+                case memory_attempt of
+                    NONE => false
+                  | SOME attempt =>
+                      if Binarymap.peek (!memory_retries, key) = SOME attempt then false
+                      else (memory_retries := Binarymap.insert (!memory_retries, key, attempt); true)
             in
               (if Binarymap.peek (!names, key) = SOME action_name then ()
                else names := Binarymap.insert (!names, key, action_name));
+              if state_changed then changed := true else ();
+              if report_events andalso (state_changed orelse new_memory_retry) then
+                report_action line (theory, raw_state, failure, detail,
+                  (case memory_attempt of NONE => attempts | SOME _ => memory_attempt), log)
+              else ();
               if Option.map (fn (_, status, detail) => (status, detail)) previous = SOME (status, detail) then ()
               else
                 (sequence := !sequence + 1;
                  states := Binarymap.insert (!states, key, (!sequence, status, detail));
-                 (* A new log can arrive in a repeated done snapshot after a
-                    missed requeue. Only state progress resets stream retries. *)
-                 if Option.map (fn (_, (s, _, _), _) => s) previous = SOME state then ()
-                 else (changed := true;
-                       if report_events then report_action line (theory, raw_state, failure, detail, attempts, log)
-                       else ());
                  (case (state, log, json_string_field "log_inline" line) of
                       ("failed", SOME sha, SOME hex) => keep_inline_log sha hex
                     | _ => ());
@@ -621,43 +646,100 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
 
 val follow = follow_reporting true
 
-(* Asks the coordinator to cancel a batch; true when it did.  It answers
-   with the batch's state, which for a batch that already ended is that
-   end, not "cancelled".  A failure only warns, since the coordinator ends
-   an abandoned batch at its deadline anyway. *)
-fun cancel_within max_time_seconds url batch_id =
+val interrupt_cancel_seconds = 5
+
+local
+datatype cancel_policy = BuildCancel | StandaloneCancel
+
+fun request_cancel policy max_time_seconds url batch_id =
   let
     val _ = HolbuildOffline.require_online "cancel a remote batch"
     val target = endpoint url ("/v1/batches/" ^ batch_id ^ "/cancel")
     fun curl_cancel () =
       let
         (* Keep curl alive if the process group is interrupted during cancellation. *)
-        val {output, ...} =
+        val options =
+          case policy of
+              BuildCancel => []
+            | StandaloneCancel => ["--retry", "0", "--no-location", "--globoff"]
+        val {output, status = exit_status} =
           HolbuildSpawn.run_with_blocked_signals [Posix.Signal.int, Posix.Signal.term]
             {program = "curl",
              args = curl_args target
-               ["--max-time", Int.toString max_time_seconds, "-X", "POST", "-w", "\n%{http_code}"],
+               (["--max-time", Int.toString max_time_seconds] @ options @ ["-X", "POST", "-w", "\n%{http_code}"]),
              stderr = HolbuildSpawn.Merge}
+        val (lines, status) = split_status output
       in
-        split_status output
+        if policy = StandaloneCancel andalso exit_status <> Posix.Process.W_EXITED andalso status < 300
+        then (lines, 0)
+        else (lines, status)
       end
-    val (lines, status) =
-      case libcurl_headers () of
-          SOME headers =>
-            (libcurl_response HolbuildHttp.NoWait headers
-               {url = target, body = SOME "", max_time = SOME max_time_seconds}
-             handle HolbuildHttp.PoolBusy => curl_cancel ())
-        | NONE => curl_cancel ()
   in
-    if status >= 200 andalso status < 300 then
+    case libcurl_headers () of
+        SOME headers =>
+          (libcurl_response HolbuildHttp.NoWait headers
+             {url = target, body = SOME "", max_time = SOME max_time_seconds}
+           handle HolbuildHttp.PoolBusy => curl_cancel ())
+      | NONE => curl_cancel ()
+  end
+
+fun http_ok status = status >= 200 andalso status < 300
+
+fun cancel_error batch_id (lines, status) =
+  "could not cancel remote batch " ^ batch_id ^
+  (if status = 0 then "" else " (HTTP " ^ Int.toString status ^ ")") ^
+  (case lines of [] => "" | _ => ": " ^ String.concatWith " " lines)
+
+fun cancel_field name lines =
+  let
+    val input = JSONParser.openString (String.concatWith "\n" lines)
+    val value = JSONParser.parse input handle Fail _ => JSON.NULL
+    val (tail, _) = valOf (!input)
+    val complete = CharVector.all Char.isSpace (#1 (TextIO.StreamIO.inputAll tail))
+    val _ = JSONParser.close input
+  in
+    case value of
+        JSON.OBJECT [(key, JSON.STRING text)] =>
+          if complete andalso name = key then SOME text else NONE
+      | _ => NONE
+  end
+in
+
+fun cancel_within max_time_seconds url batch_id =
+  let val response as (lines, status) = request_cancel BuildCancel max_time_seconds url batch_id
+  in
+    if http_ok status then
       json_string_field "state" (String.concatWith "\n" lines) = SOME "cancelled"
     else
-      (HolbuildStatus.message_stderr
-         ("holbuild: warning: could not cancel remote batch " ^ batch_id ^
-          (if status = 0 then "" else " (HTTP " ^ Int.toString status ^ ")") ^
-          (case lines of [] => "" | _ => ": " ^ String.concatWith " " lines) ^ "\n");
+      (HolbuildStatus.message_stderr ("holbuild: warning: " ^ cancel_error batch_id response ^ "\n");
        false)
   end
+
+datatype batch_cancel = BatchCancelled | BatchEnded of string | UnknownBatch | CancelFailed of string
+
+fun cancel_batch url batch_id =
+  case call_coordinator_url url of
+      NONE => CancelFailed "--remote-exec requires an HTTP or HTTPS coordinator URL"
+    | SOME base =>
+        let val response as (lines, status) = request_cancel StandaloneCancel interrupt_cancel_seconds base batch_id
+        in
+          if http_ok status then
+            (case cancel_field "state" lines of
+                 SOME "cancelled" => BatchCancelled
+               | SOME "done" => BatchEnded "done"
+               | SOME "failed" => BatchEnded "failed"
+               | _ => CancelFailed (cancel_error batch_id (["unexpected cancellation response"], status)))
+          else if status = 404 andalso
+                  Option.map (String.map Char.toLower) (cancel_field "detail" lines) =
+                    SOME ("no batch " ^ String.map Char.toLower batch_id)
+          then UnknownBatch
+          else CancelFailed (cancel_error batch_id response)
+        end
+        handle HolbuildOffline.Error msg => CancelFailed msg
+             | OS.SysErr (msg, _) => CancelFailed (cancel_error batch_id ([msg], 0))
+             | IO.Io {cause, ...} => CancelFailed (cancel_error batch_id ([General.exnMessage cause], 0))
+
+end
 
 val cancel = cancel_within request_max_time_seconds
 
@@ -719,7 +801,6 @@ fun register url batch_id = followed := SOME (url, batch_id)
 fun unregister () = followed := NONE
 
 (* Whoever interrupts a build may kill it soon after, so this waits briefly. *)
-val interrupt_cancel_seconds = 5
 val interrupt_status_seconds = 2
 
 (* With HOLBUILD_KEEP_BATCH_ON_INTERRUPT=1 an interrupt leaves the batch
