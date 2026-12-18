@@ -1306,7 +1306,7 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
 
 `GET /v1/queue`
 
-- 200 `{"waiting": 0, "ready_standard": 0, "ready_high": 0, "running_standard": 0, "running_high": 0, "ready_run": 0, "running_run": 0, "waiting_ahead_standard": 0, "waiting_ahead_high": 0, "run_slots": 30, "run_floor": 0, "desired_burst_workers": 0, "max_burst_workers": 0, "hosts": [<host>, …], "phases": <phases>, "scaler": <scaler>, "locality": <locality>}`:
+- 200 `{"waiting": 0, "ready_standard": 0, "ready_high": 0, "running_standard": 0, "running_high": 0, "ready_run": 0, "running_run": 0, "waiting_ahead_standard": 0, "waiting_ahead_high": 0, "claimable_standard": 0, "claimable_high": 0, "run_slots": 30, "run_floor": 0, "desired_burst_workers": 0, "max_burst_workers": 0, "hosts": [<host>, …], "phases": <phases>, "scaler": <scaler>, "locality": <locality>}`:
   the unfinished actions of running batches, the configured run cap (`run_slots`)
   and effective reserved floor (`run_floor`, clamped to that cap), the burst worker target and its cap
   (`max_burst_workers`), the
@@ -1344,8 +1344,11 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   ```json
   {"window_s": 600, "reports": 4210, "seconds": {"memory_wait": 0.0, "claim": 812.4, "idle": 0.0, "lease": 12.5, "release": 31.0, "before_hol": 40210.7, "hol": 52300.2, "after_hol": 44102.9, "exec": 0.0, "complete": 950.3, "after_result": 3020.4}}
   ```
-  Tier counts include both classes; `ready_run` and `running_run` are the
-  run subsets across tiers. `waiting_ahead_standard` and `waiting_ahead_high`
+  Tier counts include both classes. `ready_run` and `running_run` are the
+  run subsets across tiers. `claimable_standard` and `claimable_high` count
+  distinct ready build input-key and spec pairs in each tier, excluding
+  pairs with a live lease and actions currently held for their saver.
+  `waiting_ahead_standard` and `waiting_ahead_high`
   count running actions claimed ahead that have no current outline of their
   own and have an unfinished parent with no current outline. A current outline
   is one reported to this coordinator by a live lease and still recorded
