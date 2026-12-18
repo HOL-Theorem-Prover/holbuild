@@ -457,7 +457,8 @@ sig
   val cached_evidence : (string * string) list -> evidence
   val recorded_parents : evidence -> state list -> (string * string) list
   val read_points : string -> string ->
-    {action : Base.theory_action, deps_output_key : string, handles : string list} -> state list
+    {action : Base.theory_action, deps_output_key : string, handles : string list,
+     continuations : (int * string) list} -> state list
   val with_slot : string -> string option -> {package : string, relative_path : string} -> (slot -> 'a) -> 'a
   val inputs : string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
   val dependency_facts : inputs -> HolbuildDependencies.t
@@ -805,31 +806,29 @@ struct
       if null (#extra_outputs (action : Base.theory_action)) then List.filter compatible prior else []
     end
 
-  fun read_points store family {action : Base.theory_action, deps_output_key, handles} =
+  fun read_points store family {action : Base.theory_action, deps_output_key, handles, continuations} =
     let
       val expected_source_name = TheoryActions.point_source_name_key action
+      fun saved start reference hole : state =
+        let
+          val {continuation_ok, timeouts, source_name_key, parents, states, ...} =
+            TheoryActions.probe_generation store family reference
+          val _ = if source_name_key = expected_source_name then ()
+                  else raise Base.Error "probe point generation has a different source name"
+          val kind = if hole then Hole
+                     else if isSome continuation_ok then FailedStep timeouts else FailedPoint timeouts
+        in {start = start, boundary = start, prefix = "", reference = reference, kind = kind,
+            deps_key = #deps_key action, deps_output_key = deps_output_key,
+            parents = parents, files = map (fn sha => ("state", sha)) states, modules = []} end
       fun point line =
         let val fields = String.fields (fn c => c = #"\t") line
         in
           if KV.find "state" fields = SOME "saved" then
-            let
-              val start = number (required fields "decl_start")
-              val reference = TheoryActions.probe_generation_reference fields
-              val {continuation_ok, timeouts, source_name_key, parents, states, ...} =
-                TheoryActions.probe_generation store family reference
-              val _ = if source_name_key = expected_source_name then ()
-                      else raise Base.Error "probe point generation has a different source name"
-              val kind =
-                if required fields "kind" = "hole" then Hole
-                else if isSome continuation_ok then FailedStep timeouts else FailedPoint timeouts
-            in
-              SOME {start = start, boundary = start, prefix = "", reference = reference, kind = kind,
-                    deps_key = #deps_key action, deps_output_key = deps_output_key,
-                    parents = parents, files = map (fn sha => ("state", sha)) states, modules = []} : state option
-            end
+            SOME (saved (number (required fields "decl_start")) (TheoryActions.probe_generation_reference fields)
+                    (required fields "kind" = "hole"))
           else NONE
         end
-    in List.mapPartial point handles end
+    in List.mapPartial point handles @ map (fn (start, reference) => saved start reference false) continuations end
 
   type edit_state =
     {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, deps_heap : string option, parents : (string * string) list}

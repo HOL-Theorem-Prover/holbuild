@@ -481,6 +481,8 @@ fun trknl_enabled (CheckpointPolicy {trknl, ...}) = trknl
 fun promotes_preload (CheckpointPolicy {promote_preload, ...}) = promote_preload
 fun checks_only (CheckpointPolicy {check_only, ...}) = check_only
 fun probe_points_enabled (CheckpointPolicy {probe_points, ...}) = probe_points
+fun checked_evidence_enabled policy =
+  probe_points_enabled policy orelse (checkpoint_enabled policy andalso isSome (Base.session_checkpoints ()))
 
 fun without_checkpoints (CheckpointPolicy {checkpoint_saves, checkpoint_target, checkpoint_seconds, proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, check_only, probe_points, ...}) =
   CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = checkpoint_saves,

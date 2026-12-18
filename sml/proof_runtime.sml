@@ -1408,6 +1408,7 @@ fun signal_failure_ready path e =
   handle OS.SysErr _ => () | IO.Io _ => ()
 
 val pending_edit_failure = ref (NONE : (string * (bool -> unit)) option)
+val edit_failure_open = ref true
 
 fun finish_edit_failure uncaught =
   case !pending_edit_failure of
@@ -1427,9 +1428,10 @@ fun finish_edit_failure uncaught =
 val _ = HolbuildRuntime.on_edit_exception := (fn e => finish_edit_failure (SOME e))
 
 fun discard_edit_failure () =
-  case !pending_edit_failure of
-      NONE => ()
-    | SOME (_, finish) => (pending_edit_failure := NONE; finish false)
+  (edit_failure_open := false;
+   case !pending_edit_failure of
+       NONE => ()
+     | SOME (_, finish) => (pending_edit_failure := NONE; finish false))
 
 (* The fork retains the live proof state while the parent renders the failure.
    EOF on the pipe discards the snapshot. The accepted verdict releases the save. *)
@@ -1457,14 +1459,15 @@ fun fork_edit_failure save =
 
 fun save_edit_failure e save =
   case OS.Process.getEnv "HOLBUILD_EDIT_FAILURE" of
-      NONE => save ()
+      NONE => Option.app (fn run => run ()) save
     | SOME path =>
-        if not (reportable_failure e) orelse isSome (!pending_edit_failure) then ()
+        if not (!edit_failure_open) orelse not (reportable_failure e) orelse isSome (!pending_edit_failure) then ()
         else
           let
             val finish =
               if !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ())
-              then fork_edit_failure save else fn _ => ()
+              then (case save of SOME run => fork_edit_failure run | NONE => fn _ => ())
+              else fn _ => ()
           in
             pending_edit_failure := SOME (path, finish);
             OS.Process.atExit (fn () => finish_edit_failure NONE)
@@ -1608,7 +1611,7 @@ fun probe_failed_step e note outer ({path, span, goals, application, reported} :
         | SOME (state as {path = outer_path, goals = outer_goals, focus, ...}) =>
             (probe_point "failed" path span "outer-combinator" NONE (length goals) goals;
              probe_point "continuation" outer_path NONE "" (SOME state) focus (take_goals focus outer_goals))
-  in save_edit_failure e save end
+  in save_edit_failure e (SOME save) end
 
 (* A structural step that fails (selected goals left open, a case count that
    does not match) is a failing step of the proof too: it is reported as a
@@ -1701,8 +1704,28 @@ fun replay_step path proof_step =
         generated_count focused
     end
 
+fun checked_prefix_save () =
+  case !theorem_info_ref of
+      SOME (kind, _, _, _, _, path, prefix_ok, attrs, depth, start) =>
+        if failed_prefix_save_eligible kind path attrs andalso isSome (!active_plan_ref) then
+          SOME (fn () =>
+            let
+              val metadata = #1 (failed_prefix_texts ())
+              fun save (file, ok) =
+                (failed_point_metadata := SOME metadata;
+                 HolbuildProbePoints.saved_ref := NONE;
+                 HolbuildCheckpointSaveRuntime.save_checkpoint
+                   {label = "failed_prefix", default_share = false, path = file, ok_text = ok,
+                    depth = if !failed_prefix_resume_active_ref then depth - 1 else depth})
+            in HolbuildProbePoints.record_continuation start prefix_ok metadata save end)
+        else NONE
+    | NONE => NONE
+
 fun save_with_failure_diagnostic e diagnostic =
-  if isSome (OS.Process.getEnv "HOLBUILD_EDIT_FAILURE") then diagnostic ()
+  if isSome (OS.Process.getEnv "HOLBUILD_EDIT_FAILURE") then
+    (if HolbuildProbePoints.recording () andalso not (HolbuildProbePoints.enabled ())
+     then save_edit_failure e (checked_prefix_save ()) else ();
+     diagnostic ())
   else
     case early_failure_path e of
         NONE => (save_failed_prefix_checkpoint (); diagnostic ())
@@ -3379,6 +3402,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    hol_part_depth_ref := 0;
    hol_active_phases_ref := [];
    hol_failure_ready_ref := false;
+   edit_failure_open := true;
    OS.Process.atExit (fn () =>
      (HolbuildProbePoints.finish_declarations ();
       if !hol_failure_ready_ref andalso

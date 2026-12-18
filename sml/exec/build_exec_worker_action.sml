@@ -1894,7 +1894,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     else NONE
                 | _ => NONE
             val verified_edit_parents = ref ([] : (string * string) list)
-            fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, resume_before, source_hash, saves_before_contexts} =
+            fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, continuations, resume_before, source_hash, saves_before_contexts} =
               (checked_saves := !checked_saves + length context_paths + saves_before_contexts;
                finish_checked false;
                if not publishable then () else
@@ -1927,7 +1927,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         let
                           val evidence = Shared.Checked.read_evidence declaration_path
                           val points = Shared.Checked.read_points store family
-                            {action = action, deps_output_key = deps_output_key, handles = handles}
+                            {action = action, deps_output_key = deps_output_key, handles = handles, continuations = continuations}
                         in
                           if Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec)
                                (List.filter (fn parent => not (List.exists (fn verified => verified = parent) (!verified_edit_parents)))

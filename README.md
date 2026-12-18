@@ -502,8 +502,12 @@ The verdict's `hol_start_ms` measures the HOL load phase. Its
 `hol_started_at_ms` gives the HOL child's start time in Unix milliseconds
 when a child ran.
 
-Use `--probes-may-follow` to retain proof points and checked states when
-the theory runs. On a later edit, pass the SHA-256 of the previously
+Use `--session-checkpoints DIR` to retain checked states when a theory runs,
+using the same session directory on subsequent edits. With `--probes-may-follow` omitted, an eligible
+proof failure can send its verdict before saving the continuation. Wait for
+the terminal `failed` event before starting the next edit in that session.
+Use `--probes-may-follow` to also retain proof points and receive their
+handles in the verdict. On a later edit, pass the SHA-256 of the previously
 checked script bytes to `--edit-base-sha`. If the matching state is
 unavailable or its dependencies changed, holbuild checks the edited
 script from its dependencies. To run a script at a saved point, pass
