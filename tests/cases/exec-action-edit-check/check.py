@@ -288,17 +288,23 @@ assert parent_reads() == [ac]
 
 build(d, "cone-race")
 build(b, "cone-race", expected=1)
+gc_cache = ROOT / "cone-race-gc"
+gc_cache.mkdir()
+for directory in ("actions", "action-locks"):
+    (gc_cache / directory).symlink_to(ROOT / "cone-race" / directory)
 for evicted, verdict in ((d, "failed"), (c, "declined")):
     with hold_edit_at_parent_get(below, b, "cone-race") as pending:
         manifest = ROOT / "cone-race" / "actions" / evicted.action / "manifest"
         os.utime(manifest, (1, 1))
-        command("cone-race", "cache", "gc", "--days", "365")
+        command(gc_cache.name, "cache", "gc", "--days", "365")
         assert not manifest.exists(), manifest
     result = pending.result()
     assert result["statistics"]["executions"] > 0, result
     assert result["verdict"] == verdict, result
     if verdict == "declined":
         assert result["reason"] == "cone_changed", result
+    else:
+        assert "original failure" in result["detail"], result
 
 build(b, "above", expected=1)
 above = ORIGINAL.replace(b"simp[]", b'FAIL_TAC "failure above the saved step"', 1)
