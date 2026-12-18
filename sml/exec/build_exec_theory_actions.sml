@@ -654,7 +654,8 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
       val resumes = not (isSome resume) andalso resumes_from_checkpoints policy action
       val failed_prefix =
         if resumes andalso ProofSetup.proof_steps_enabled policy then
-          ProofSetup.best_failed_prefix_checkpoint (ProofSetup.tactic_timeout policy) checkpoints
+          ProofSetup.best_resumable_failed_prefix_checkpoint (ProofSetup.tactic_timeout policy)
+            (ProofSetup.heavy_tactic_timeout policy) checkpoints
         else NONE
       val replay =
         if resumes then
