@@ -28,7 +28,7 @@ local
   structure Toolchain = HolbuildToolchain
   structure Path = OS.Path
 
-  exception RestoreDependencies
+  exception RestoreDependencies of bool
 
   datatype operation = Build of string option | Probe of HolbuildCallRequest.point * string
 
@@ -567,9 +567,10 @@ local
         end
       fun plain edit_base cached replay checkpoint_root =
         let
-          val selected_parents = ref []
+          val selected_parents = ref NONE
           val verified = ref false
-          fun require_restored () = if !deps_restored then () else raise RestoreDependencies
+          fun need_dependencies () = raise RestoreDependencies (isSome (!selected_parents))
+          fun require_restored () = if !deps_restored then () else need_dependencies ()
           val cached_key = Option.map Deps.output_key cached
           val heap_key =
             case cached_key of
@@ -633,7 +634,8 @@ local
                 if parents_match (if !deps_restored then NONE else cached) parents
                 then Checked.with_slot checkpoint_cache checkout identity (fn slot =>
                   Checked.write slot
-                    {generation = Actions.run_stamp start, attempt = "", inputs = NONE, action = action,
+                    {generation = Actions.run_stamp start, carry_previous = not replay,
+                     attempt = "", inputs = NONE, action = action,
                      source = source, source_hash = source_hash, context_paths = context_paths,
                      resumed_chain = resumed_chain, resume_before = resume_before, declaration_ends = declaration_ends,
                      theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence, points = points,
@@ -663,20 +665,21 @@ local
               (restore_deps ();
                if Proof.deps_output_key project toolchain_key plan node = cached_key andalso
                   parents_match NONE parents
-               then () else raise RestoreDependencies)
+               then () else need_dependencies ())
           fun validate view {log, declaration_path, parents = reported, passed} =
             let
               fun failed_parents () =
-                if passed orelse not marked then raise RestoreDependencies
+                if passed orelse not marked then need_dependencies ()
                 else Checked.recorded_parents (Checked.read_evidence declaration_path) []
-                     handle Base.Error _ => raise RestoreDependencies | IO.Io _ => raise RestoreDependencies
-                          | OS.SysErr _ => raise RestoreDependencies | Option.Option => raise RestoreDependencies
-              val parents = !selected_parents @ (case reported of SOME parents => parents | NONE => failed_parents ())
+                     handle Base.Error _ => need_dependencies () | IO.Io _ => need_dependencies ()
+                          | OS.SysErr _ => need_dependencies () | Option.Option => need_dependencies ()
+              val parents = getOpt (!selected_parents, []) @
+                (case reported of SOME parents => parents | NONE => failed_parents ())
               val _ = check ()
               val _ =
                 if Deps.revalidate view andalso parents_match cached parents andalso
                    not (Diagnostics.log_names_missing_file (fn _ => true) log)
-                then () else raise RestoreDependencies
+                then () else need_dependencies ()
               val _ = if passed then prepare_export parents else ()
             in Deps.refresh view; verified := true end
           fun proved ({log, handles, executions, failure, ...} : Actions.verdict_event) =
@@ -719,9 +722,9 @@ local
           fun resume_edit NONE = execute (SOME Actions.ReplayEdit)
             | resume_edit (SOME ({resume, modules, deps_heap, parents} : Checked.edit_state)) =
                 let
+                  val _ = selected_parents := SOME parents
                   fun run () =
-                    (selected_parents := parents;
-                     Option.app (fn file => restored_heap file (map #file modules)) deps_heap;
+                    (Option.app (fn file => restored_heap file (map #file modules)) deps_heap;
                      execute (SOME resume))
                 in
                   if session then
@@ -766,7 +769,7 @@ local
               (reset_load_policy ();
                finish_capture ();
                case e of
-                   RestoreDependencies => raise e
+                   RestoreDependencies _ => raise e
                  | _ => (if !verified then () else require_restored ();
                          raise script_failure e))
           val _ = finish_capture ()
@@ -957,6 +960,10 @@ local
             else NONE
           val _ = if isSome cached then check () else restore_deps ()
           fun plain_build cached = with_checkpoint_root (plain edit_base cached false)
+          fun retry rejected =
+            (observe (ref Cache.unstarted_child); check (); restore_deps ();
+             if rejected then with_temporary_checkpoints (plain edit_base NONE true)
+             else plain_build NONE)
           val _ = check ()
           val _ = if check_only then ()
                   else Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
@@ -987,10 +994,7 @@ local
                    else plain_build NONE)
               in speculative () handle e as Base.Error _ => fallback e
                                      | e as Base.ErrorWithDebugArtifacts _ => fallback e end
-            else plain_build cached
-                 handle RestoreDependencies =>
-                   (observe (ref Cache.unstarted_child); check (); restore_deps ();
-                    with_temporary_checkpoints (plain edit_base NONE true))
+            else (plain_build cached handle RestoreDependencies rejected => retry rejected)
           val (built_timeout, published) =
             case restored of
                 Cache.CacheMiss => (Proof.tactic_timeout policy, build ())

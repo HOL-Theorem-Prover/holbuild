@@ -1082,6 +1082,31 @@ replacement = session_run(second_root, second_cache, "--check-only", "--edit-bas
                           session_dir=legacy_session)
 assert replacement["resume_kind"] == "context", replacement
 assert_no_dependency_outputs()
+
+legacy_seed.touch()
+legacy_failure = legacy_source.replace("conj_tac >- simp[] >- simp[]", 'ALL_TAC >> FAIL_TAC "legacy failure"')
+second_script.write_text(legacy_failure)
+session_run(second_root, second_cache, "--check-only", expected=1, session_dir=legacy_session)
+legacy_seed.unlink()
+legacy_index, = legacy_session.glob("checkpoint-store/checked-index.lease/*/current")
+assert re.search(r"^failed-step ", legacy_index.read_text(), re.MULTILINE)
+remove_dependency_outputs()
+
+repaired = legacy_failure.replace('FAIL_TAC "legacy failure"', "(conj_tac >- simp[] >- simp[])")
+second_script.write_text(repaired)
+failed_sha = hashlib.sha256(legacy_failure.encode()).hexdigest()
+repaired_verdict = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", failed_sha,
+                               session_dir=legacy_session)
+assert repaired_verdict["resume_kind"] is None and list(objects.rglob("LocalLib.uo")), repaired_verdict
+assert not re.search(r"^failed-step ", legacy_index.read_text(), re.MULTILINE), "rejected failed step was carried"
+remove_dependency_outputs()
+
+second_script.write_text(repaired.replace("conj_tac >- simp[]", "conj_tac >- (simp[])"))
+repaired_sha = hashlib.sha256(repaired.encode()).hexdigest()
+next_edit = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", repaired_sha,
+                        session_dir=legacy_session)
+assert next_edit["resume_kind"] == "context", next_edit
+assert_no_dependency_outputs()
 second_script.write_text(passing)
 
 dat_hash, = re.findall(r"^blob dat ([0-9a-f]+)$", parent_manifest.read_text(), re.MULTILINE)
@@ -1144,6 +1169,7 @@ assert resumed["timings"]["resboundary"] > 0 and resumed["timings"]["rstdepskb"]
 
 edited_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
 second_script.write_text("(* Edit before the first declaration. *)\n" + passing)
+remove_dependency_outputs()
 preloaded = session_run(second_root, second_cache, "--edit-base-sha", edited_sha)
 assert preloaded["resume_kind"] == "deps" and preloaded["timings"]["resdepsn"] == 1, preloaded
 assert preloaded["timings"]["rstdepskb"] > 0, preloaded
