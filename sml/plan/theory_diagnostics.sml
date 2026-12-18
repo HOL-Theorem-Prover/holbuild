@@ -898,7 +898,7 @@ fun truncate_goal_state text =
   let val limit = HolbuildDiagnosticLimits.goal_state ()
   in
     if limit = 0 orelse size text <= limit then (false, text)
-    else (true, String.substring(text, 0, limit))
+    else (true, HolbuildDiagnosticLimits.utf8_prefix text limit)
   end
 
 fun remaining_goals_summary NONE = ""

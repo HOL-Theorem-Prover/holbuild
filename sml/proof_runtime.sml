@@ -1090,8 +1090,10 @@ fun bounded_goal_output limit =
         if n <= left then
           (if n = 0 then () else state := (bytes + n, chunk :: chunks))
         else
-          (if left = 0 then () else state := (limit, String.substring (chunk, 0, left) :: chunks);
-           raise GoalOutputLimit)
+          let
+            val prefix = HolbuildDiagnosticLimits.utf8_prefix chunk left
+            val _ = if prefix = "" then () else state := (bytes + size prefix, prefix :: chunks)
+          in raise GoalOutputLimit end
       end
   in
     {put = put, contents = fn () => String.concat (rev (#2 (!state))),

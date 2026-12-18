@@ -254,13 +254,20 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert replacement["attempt_token"] != expired["attempt_token"]
 
 
-@pytest.mark.parametrize("publication", ["ready", "failed", "timeout"])
+@pytest.mark.parametrize(
+    ("publication", "burst"), [("ready", False), ("ready", True), ("failed", False), ("timeout", False)]
+)
 async def test_failed_edit_anchors_probes_until_a_newer_verdict(
-    http: httpx.AsyncClient, cache, coordinator: Coordinator, publication: str
+    http: httpx.AsyncClient, cache, coordinator: Coordinator, publication: str, burst: bool
 ) -> None:
     checkout = spec("checkout")
     record = spec("checkout record")
-    seed = await save_point(http, cache, "seed", checkout=checkout)
+    seed = await save_point(http, cache, "seed", host=None if burst else "saver", checkout=checkout)
+
+    async def claim_on_edit_host(*, accept_edits: bool = False) -> httpx.Response:
+        if burst:
+            return await call_claim(http, "burst", tier="high", rank=1, accept_edits=accept_edits)
+        return await call_claim(http, accept_edits=accept_edits)
 
     async def fail_edit(name: str, action: str, attempt: str) -> tuple[Point, str, JsonValue]:
         source = name.encode()
@@ -271,7 +278,7 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
             f"action={action}\nattempt={attempt}\n"
             f"checkout={checkout}\nrecord={record}\nfile={digest}\nsource={source.hex()}\nprepare=false\n",
         )
-        lease = (await call_claim(http, accept_edits=True)).json()
+        lease = (await claim_on_edit_host(accept_edits=True)).json()
         point = Point(call_id, lease["attempt_token"], name, file=digest)
         descriptor = spec(name)
         path = attempt_path(call_id, point.attempt)
@@ -313,7 +320,7 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     request = point.request(str(uuid4())) + f"checkout={checkout}\n"
     probe = await start_call(http, request)
     assert (await call_claim(http, "elsewhere")).status_code == 204
-    assert (await call_claim(http)).status_code == 204
+    assert (await claim_on_edit_host()).status_code == 204
     path = attempt_path(point.batch, point.attempt)
     if publication == "timeout":
         async with coordinator.engine.begin() as conn:
@@ -338,7 +345,7 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
 
     assert (await call_claim(http, "elsewhere")).status_code == 204
     if publication == "failed":
-        assert (await call_claim(http)).status_code == 204
+        assert (await claim_on_edit_host()).status_code == 204
         (tail,) = await follow(http, probe)
         assert tail["outcome"] == "unavailable" and "publish" in tail["detail"]
         response = await http.post(
@@ -347,7 +354,9 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
         assert response.status_code == 409 and response.json()["detail"] == "probe_publication_failed"
         return
 
-    lease = (await call_claim(http)).json()
+    grant = await claim_on_edit_host()
+    assert grant.status_code == 200, grant.text
+    lease = grant.json()
     assert lease["call_id"] == probe and not lease["off_host"]
     assert lease["checkout"] == checkout and lease["local_spec"]
     assert lease["source_spec_sha256"] == descriptor

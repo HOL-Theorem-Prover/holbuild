@@ -647,7 +647,7 @@ class CallCoordinator:
         if anchor is None:
             return None
         if (
-            not await self._fits_packing(conn, reading, kind, edit=call.control.edit)
+            (anchor.probe_source is None and not await self._fits_packing(conn, reading, kind, edit=call.control.edit))
             or await disconnected()
             or not self._worker_available(host, worker, kind)
         ):

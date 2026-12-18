@@ -238,6 +238,10 @@ def at_verdict(result):
     handle, = result["handles"]
     assert handle.startswith("holbuild probe-point\t") and "\tstate=saved\t" in handle
     assert set(probes.glob("probe-*/*.gen")) == prior_generations
+    marker, = (ROOT / "worker" / "action").glob(".holbuild/stage/*/*/holbuild-edit-failure-ready")
+    sleep(5.2)
+    assert marker.is_file(), "HOL gave up waiting for the verdict acknowledgement"
+    assert set(probes.glob("probe-*/*.gen")) == prior_generations
 
 
 failure = edit(below, b, on_verdict=at_verdict)
@@ -267,12 +271,23 @@ top_end = "holbuild end failed tactic top input goal\n"
 top_start = ordinary.index(header.decode())
 assert earlier["goal_log"] == ordinary[top_start:ordinary.index(top_end, top_start) + len(top_end)]
 
-# Match the complete ordinary multi-goal report, including the portion beyond detail's limit.
-term = " + ".join(["(n:num)"] + ["n"] * 145)
+# The all-goals budget lands inside the printer's UTF-8 code point at byte 4096.
 multi = ORIGINAL.replace(
     b'Theorem first:\n  T\nProof\n  simp[]',
-    f'Theorem first:\n  ({term} = 0) /\\ ({term} = 1)\nProof\n  CONJ_TAC >> FAIL_TAC "two goals"'.encode(),
+    rb'''val _ = Parse.temp_add_user_printer ("wide_goal", ``T``,
+  fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+    smpp.add_string ("xx" ^ String.concat (List.tabulate (1500, fn _ => "\226\136\167"))));
+
+Theorem first:
+  T /\ T
+Proof
+  CONJ_TAC >> FAIL_TAC "two goals"''',
 )
+multi_base = multi.replace(b'CONJ_TAC >> FAIL_TAC "two goals"', b"simp[]")
+SCRIPT.write_bytes(multi_base)
+multi_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+build(multi_seed, "wide-goals", expected=1)
+
 SCRIPT.write_bytes(multi)
 multi_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
 multi_result = ROOT / "multi-ordinary.result"
@@ -284,9 +299,12 @@ ordinary_multi = (CAS / multi_log_sha).read_bytes()
 end = b"holbuild end all failed tactic input goals\n"
 start_at = ordinary_multi.index(header)
 end_at = ordinary_multi.index(end, start_at) + len(end)
+SCRIPT.write_bytes(multi_base)
+full_failure = edit(multi, multi_seed, "wide-goals", previous=multi_base)
 SCRIPT.write_bytes(ORIGINAL)
-full_failure = edit(multi, b, "above")
+assert full_failure["verdict"] == "failed", full_failure
 assert len(full_failure["detail"]) <= 500 and "\n" not in full_failure["detail"]
+assert "truncated after 4095 bytes" in full_failure["goal_log"]
 assert len(full_failure["goal_log"].encode()) > 500
 assert full_failure["goal_log"].encode() == ordinary_multi[start_at:end_at]
 assert full_failure["handles"]
