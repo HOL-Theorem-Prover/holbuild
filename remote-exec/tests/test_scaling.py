@@ -42,6 +42,7 @@ from helpers import (
     backdate_leases,
     batch_text,
     claim,
+    claim_named,
     complete,
     complete_built,
     configure_burst_scaling,
@@ -447,6 +448,27 @@ async def test_queue_reports_the_burst_worker_cap(http: httpx.AsyncClient, coord
     assert response.json()["max_burst_workers"] == 420
 
 
+@pytest.mark.parametrize("tier", ["standard", "high"])
+async def test_queue_excludes_leased_build_keys_from_claimable_counts(
+    http: httpx.AsyncClient, cache: FakeCache, tier: str,
+) -> None:
+    if tier == "high":
+        await submit(http, ["a"])
+        token = await claim_named(http, "a")
+        await complete_built(http, cache, token, "a", peak_rss_mb="5000")
+
+    await submit(http, ["a"])
+    await submit(http, ["a"])
+    queue = (await http.get("/v1/queue", headers=CLIENT)).json()
+    assert queue[f"ready_{tier}"] == 2
+    assert queue[f"claimable_{tier}"] == 1
+
+    await claim_named(http, "a", tier)
+    queue = (await http.get("/v1/queue", headers=CLIENT)).json()
+    assert queue[f"ready_{tier}"] == 1
+    assert queue[f"claimable_{tier}"] == 0
+
+
 async def test_queue_reports_counts_and_the_desired_burst_workers(
     http: httpx.AsyncClient, coordinator: Coordinator, tmp_path: Path
 ) -> None:
@@ -473,6 +495,8 @@ async def test_queue_reports_counts_and_the_desired_burst_workers(
         "running_priority": 0,
         "waiting_ahead_standard": 0,
         "waiting_ahead_high": 0,
+        "claimable_standard": 1,
+        "claimable_high": 0,
         "run_slots": 30,
         "run_floor": 0,
         "priority_cap": 128,
