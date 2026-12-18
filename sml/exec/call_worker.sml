@@ -483,13 +483,16 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
           let
             val tc = toolchain check
             fun prepare dir run =
-              HolbuildCallReplay.with_source check remote tc
-                {spec = load dir, attempt = attempt, checkout = checkout, file = file, deps = deps, locations = locations,
-                 placeholders = placeholders, statement = statement} dir
-                (fn {directory, state, chain, environment, script, setup, publish} =>
-                  run {directory = directory, chain = if null chain then [state] else chain, publish = publish,
-                       env = environment, replay = SOME
-                         {script = script, setup = setup, base = null chain, isolate = length locations > 1}})
+              let val {spec, parents} = load dir
+              in
+                HolbuildCallReplay.with_source check remote tc
+                  {spec = spec, parents = parents, attempt = attempt, checkout = checkout, file = file, deps = deps,
+                   locations = locations, placeholders = placeholders, statement = statement} dir
+                  (fn {directory, state, chain, environment, script, setup, publish} =>
+                    run {directory = directory, chain = if null chain then [state] else chain, publish = publish,
+                         env = environment, replay = SOME
+                           {script = script, setup = setup, base = null chain, isolate = length locations > 1}})
+              end
               handle e as Inputs.ActionFailed (Inputs.InputMissing _, msg) =>
                        if isSome remote then raise e else raise Ended (Unavailable msg)
                    | e as Inputs.ActionFailed (Inputs.SpecRejected, msg) =>
@@ -501,16 +504,17 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
             (SOME text, SOME {remote, attempt, checkout, admit, ...}) =>
               launch (SOME remote) attempt checkout (fn tc => fn scratch =>
                 if admit {scratch = scratch, module_stores = [Base.module_store tc]}
-                then () else raise Ended MemoryRefused) (fn _ => text)
+                then () else raise Ended MemoryRefused) (fn _ => {spec = text, parents = []})
           | _ =>
               (case origin of
                    NONE => unavailable ()
                  | SOME (identity as {attempt, ...}) =>
                      case HolbuildBuildExecRemoteClient.local_replay_spec identity of
                          NONE => unavailable ()
-                       | SOME sha =>
+                       | SOME {spec, parents} =>
                            launch NONE attempt NONE (fn _ => fn _ => ()) (fn dir =>
-                             Inputs.fetch_spec_text_from NONE {hash = sha, dst = Path.concat (dir, "spec")}))
+                             {spec = Inputs.fetch_spec_text_from NONE {hash = spec, dst = Path.concat (dir, "spec")},
+                              parents = parents}))
       end
     fun run () =
       (deliver "invocation" (#invocation request);

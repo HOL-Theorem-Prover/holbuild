@@ -6,6 +6,7 @@ structure HolbuildCallReplay : sig
                  publish : unit -> string list}
   val with_source : (unit -> unit) -> HolbuildRemoteCache.t option -> HolbuildToolchain.t ->
     {spec : string, attempt : string, checkout : string option, file : string, deps : string,
+     parents : HolbuildBuildExecRemoteClient.replay_parent_file list,
      locations : HolbuildCallRequest.location list, placeholders : bool, statement : string option} ->
     string -> (launch -> 'a) -> 'a
 end =
@@ -51,14 +52,14 @@ fun location_limit source place =
     | Request.Visit {declaration, ...} => declaration
     | Request.End => size source
 
-fun with_source check remote tc {spec = text, attempt, checkout, file, deps, locations, placeholders, statement} dir launch =
+fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement} dir launch =
   let
     val root = Path.concat (dir, "action")
     val checkpoints = Path.concat (dir, "checkpoints")
     val points = Path.concat (dir, "points")
     val spec = Inputs.parse_action_spec
       (fn sha => Inputs.fetch_spec_text_from remote {hash = sha, dst = Path.concat (dir, "deps-bundle")}) text
-    val _ = Inputs.verify_action_spec spec
+    val _ = Inputs.verify_action_spec_for (isSome remote) spec
     val _ = if #sha256 (#source spec) = file andalso
                    TC.action_toolchain_key tc Base.exact_toolchain_key = Inputs.action_text_value spec "toolchain"
             then () else raise Stale
@@ -66,18 +67,21 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
     val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
     val _ = HolbuildActionSandbox.enable (root, checkpoints)
     val resident = HolbuildActionResident.empty ()
-    val _ = ignore (Inputs.hydrate_action_root_from NONE remote root resident spec Inputs.Full)
-    val cutoff = Option.mapPartial (fn _ =>
-      let
-        val snapshots = [HolbuildActionResident.snapshot resident]
-        val loaded = Worker.base_loaded_modules {check_cancelled = check, record_phase = ignore} tc
-      in
-        Worker.spec_early_cutoff_with
-          {dep_hashes = Worker.resident_hashes root snapshots,
-           skip_loaded = {base_loaded = loaded, follow = true,
-                          known_manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) snapshots}}
-          root spec
-      end) remote
+    val cutoff =
+      case remote of
+          NONE => (Inputs.hydrate_local_replay root resident spec parents; NONE)
+        | SOME remote =>
+            let
+              val _ = Inputs.hydrate_action_root NONE remote root resident spec Inputs.Full
+              val snapshots = [HolbuildActionResident.snapshot resident]
+              val loaded = Worker.base_loaded_modules {check_cancelled = check, record_phase = ignore} tc
+            in
+              Worker.spec_early_cutoff_with
+                {dep_hashes = Worker.resident_hashes root snapshots,
+                 skip_loaded = {base_loaded = loaded, follow = true,
+                                known_manifest = Inputs.resident_manifests root (Inputs.theory_spec_deps spec) snapshots}}
+                root spec
+            end
     val action = Inputs.spec_theory_action root spec (Worker.cutoff_context spec cutoff)
     val _ = if #deps_key action = deps then () else raise Stale
     val policy = Setup.without_checkpoints (Inputs.spec_policy spec)
@@ -105,11 +109,16 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
         val _ = Base.ensure_dir tools
         fun copy_local () =
           let val local_dir = Path.concat (HolbuildCache.cache_root (), "tool-cache/" ^ name)
+              fun copy file =
+                let val source = Path.concat (local_dir, file)
+                in
+                  if Posix.FileSys.ST.isReg (Posix.FileSys.lstat source) then
+                    Base.copy_binary source (Path.concat (tools, file))
+                  else ()
+                end handle OS.SysErr _ => ()
           in
             if (OS.FileSys.isDir local_dir handle OS.SysErr _ => false) then
-              List.app (fn file =>
-                Base.copy_binary (Path.concat (local_dir, file)) (Path.concat (tools, file)))
-                (Modules.tool_cache_listing local_dir)
+              List.app copy (Modules.tool_cache_listing local_dir)
             else ()
           end
         val _ = case remote of

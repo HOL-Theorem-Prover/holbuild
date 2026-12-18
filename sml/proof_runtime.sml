@@ -2753,10 +2753,15 @@ fun run_built_steps resume_after_path display_index steps =
         else loop 0;
         d + HolbuildProofIr.display_line_count proof_step
       end)
-    and replay_before _ (HolbuildProofIr.StepSelect _) = ()
-      | replay_before path proof_step =
-          if HolbuildProbePoints.replaying () andalso !resume_reached_ref
-          then replay_step false path proof_step else ()
+    and replay_before path proof_step =
+      if HolbuildProbePoints.replaying () andalso !resume_reached_ref andalso
+         (case proof_step of
+              HolbuildProofIr.StepSelect _ => false
+            | HolbuildProofIr.StepEach _ => not (HolbuildProbePoints.replaying_span ())
+            | HolbuildProofIr.StepList _ => not (HolbuildProbePoints.replaying_span ())
+            | _ => true)
+      then replay_step false path proof_step
+      else ()
     and run_one d path proof_step =
       with_plan_position d (HolbuildProofIr.step_kind proof_step) (HolbuildProofIr.step_label proof_step)
         (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)

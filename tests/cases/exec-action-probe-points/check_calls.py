@@ -222,6 +222,37 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
             manifest.unlink()
     assert not call(first, b"unavailable")
 
+    script = project / "src" / "PassingScript.sml"
+    source = script.read_bytes()
+    build()
+    for visit in (1, 2):
+        location = span_visit(source, "selected_each", b"ACCEPT_TAC TRUTH", count=visit)
+        assert call(local_selector(record, location), b"completed") == [b"T*"]
+    third = span_visit(source, "selected_each", b"ACCEPT_TAC TRUTH", count=3)
+    inner = span_visit(source, "list_operand", b"ACCEPT_TAC TRUTH")
+    assert not call(local_selector(record, third), b"unavailable")
+    assert not call(local_selector(record, inner), b"unavailable")
+
+    manifest = project / "holproject.toml"
+    config = manifest.read_text()
+    try:
+        script.write_bytes(source.replace(b"Ancestors bool", b"Ancestors A", 1))
+        manifest.write_text(config + "\n[actions.ATheory]\ncache = false\n"
+                            "[actions.PassingTheory]\ncache = false\nalways_reexecute = true\n")
+        build()
+        location = span_visit(script.read_bytes(), "single_branch", b"simp[]")
+        selector = local_selector(record, location)
+        subprocess.run([binary, "clean", "ATheory"], cwd=project, env=env, check=True, capture_output=True, timeout=30)
+        assert call(selector, b"completed") == [b"T*"]
+
+        manifest.write_text(config + '\n[actions.PassingTheory]\nextra_deps = ["input table.txt"]\n')
+        (project / "input table.txt").touch()
+        build()
+        assert not json.loads(record.read_text())["local_actions"]
+    finally:
+        manifest.write_text(config)
+        script.write_bytes(source)
+
 
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,

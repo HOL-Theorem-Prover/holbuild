@@ -289,7 +289,7 @@ fun action_text_value spec key =
 fun escapes path =
   OS.Path.isAbsolute path orelse List.exists (fn c => c = "..") (String.fields (fn c => c = #"/") path)
 
-fun verify_action_spec (spec : action_spec) =
+fun verify_action_spec_for fleet (spec : action_spec) =
   let
     val text_hash = HolbuildToolchain.hash_text (#action_text spec)
     fun check ok msg = if ok then () else reject_spec msg
@@ -340,8 +340,10 @@ fun verify_action_spec (spec : action_spec) =
     check (action_text_value spec "source" = #path (#source spec)) "the action text names another source";
     check (action_text_value spec "source-sha256" = #sha256 (#source spec))
       "the source's SHA-256 does not match the action text";
-    check (action_text_value spec "cache" = "true") "the action sets cache = false";
-    check (action_text_value spec "always_reexecute" = "false") "the action sets always_reexecute";
+    (if fleet then
+       (check (action_text_value spec "cache" = "true") "the action sets cache = false";
+        check (action_text_value spec "always_reexecute" = "false") "the action sets always_reexecute")
+     else ());
     check (List.all direct_dep_ok (action_text_values spec "dep="))
       "a dependency's key does not match the action text";
     check (same_files (text_inputs, spec_inputs)) "the extra inputs do not match the action text";
@@ -373,6 +375,8 @@ fun verify_action_spec (spec : action_spec) =
         "the outputs are not one theory's"
     end
   end
+
+val verify_action_spec = verify_action_spec_for true
 
 (* The extra-inputs key the build plan records for checkpoint keys, from the
    extra-input lines of the action text, which name the same bytes. *)
@@ -1292,17 +1296,38 @@ fun spec_direct_dep spec =
 (* The stem of the action's own outputs, with its key, for hydrate_spec_deps. *)
 fun own_scratch (spec : action_spec) = (Base.drop_suffix ".dat" (#data_path (#outputs spec)), #input_key spec)
 
-fun hydrate_action_root_from stats remote root resident (spec : action_spec) mode =
+fun hydrate_action_root_with stats remote root resident (spec : action_spec) deps mode =
   let
     val package = #package spec
     fun file {path, sha256, ...} = {hash = sha256, dst = Base.in_root root (action_source_path package path)}
   in
     hydrate_spec_deps_from stats (fetch_spec_blob_from remote) remote root resident [own_scratch spec]
-      (map file (#source spec :: #inputs spec)) (theory_spec_deps spec)
+      (map file (#source spec :: #inputs spec)) deps
       (fn () => spec_direct_dep spec) mode
   end
 
+fun hydrate_action_root_from stats remote root resident spec =
+  hydrate_action_root_with stats remote root resident spec (theory_spec_deps spec)
+
 fun hydrate_action_root stats remote = hydrate_action_root_from stats (SOME remote)
+
+fun hydrate_local_replay root resident (spec : action_spec) parents =
+  let
+    val deps = {libraries = #libraries spec, deps = [], libs = #libs spec, orders = #orders spec}
+    fun restore {path, sha256} =
+      let
+        val dst = Base.in_root root path
+        val _ = fetch_spec_blob_from NONE {hash = sha256, dst = dst}
+        fun relocate line = if CharVector.exists (fn c => c = #"/") line then Base.in_root root line else line
+      in
+        if HolbuildToolchain.loadable_object_file dst then
+          Base.write_root_object_manifest dst (map relocate (KV.lines (Base.read_text dst)))
+        else Base.place_root_object dst
+      end
+  in
+    ignore (hydrate_action_root_with NONE NONE root resident spec deps Full);
+    List.app restore parents
+  end
 
 (* Whether the remote holds an entry for the action that its restore would
    take: one meeting its timeout contract.  A weaker one, which a build

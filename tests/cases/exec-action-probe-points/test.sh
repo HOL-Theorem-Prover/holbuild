@@ -181,6 +181,18 @@ Proof
   conj_tac >> (strip_tac >> CONJ_TAC >- FIRST_ASSUM ACCEPT_TAC >> ACCEPT_TAC TRUTH)
 QED
 
+Theorem selected_each:
+  T /\ T
+Proof
+  CONJ_TAC >>~- ([`T`], ACCEPT_TAC TRUTH)
+QED
+
+Theorem list_operand:
+  T /\ T
+Proof
+  CONJ_TAC >>> ALLGOALS (ACCEPT_TAC TRUTH)
+QED
+
 Theorem unsplit:
   T
 Proof
