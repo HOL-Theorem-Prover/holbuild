@@ -32,7 +32,8 @@ val _ = Base.write_text (path count ^ ".ok.tmp") "not committed";
 val _ = Base.write_text (path count) partial;
 fun candidate i : SharedCheckpoints.shared_candidate =
   {kind = "theorem_context", key = Int.toString i, boundary = i,
-   path = path i, sidecars = [".ok"], proof_span = NONE, accepts = fn () => true};
+   path = path i, sidecars = [".ok"], proof_span = NONE, accepts = fn () => true,
+   repeats_timeout = fn () => false};
 val candidates = rev (List.tabulate (count, fn i => candidate (i + 1)));
 val ctx : SharedCheckpoints.shared_context =
   {store = store, checkpoint_root = tree, heap_key = "heap", index_key = "index", record_key = "index", standalone_key = "standalone",

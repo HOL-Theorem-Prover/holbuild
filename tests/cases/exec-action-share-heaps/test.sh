@@ -1087,6 +1087,51 @@ u_repeat_steps=$(restored_steps u-repeat)
 [[ "$(grep -cx "$standalone_key" "$tmpdir/control/no-cache-gets")" -ge 2 ]] || {
   echo "u-repeat did not revalidate the advanced standalone failed-prefix manifest" >&2; exit 1; }
 
+# A proof that timed out from a shared failed prefix is not resumed from it
+# again with the same inputs, on any worker; an edited proof still is.
+# Like U, W has no shared heap yet, so this is the standalone key.
+write_w() {
+  cat > "$project/src/WScript.sml" <<SML
+Theory W
+Ancestors bool
+
+fun sleep_tac g = (OS.Process.sleep (Time.fromReal 0.4); ALL_TAC g);
+
+Theorem w1:
+  T /\\ T
+Proof
+  CONJ_TAC >- ACCEPT_TAC TRUTH >> $1
+QED
+SML
+}
+write_action_theorem "$project" Y W y 'ACCEPT_TAC TRUTH'
+# timed_out NAME: the worker ran W, which timed out.
+timed_out() {
+  forget_local
+  worker "$1" "$shared_url" "$shared" "$spec_w" --share-heaps
+  expect_exec_action "$1" 1 "status=failed" "failure=tactic-timeout"
+}
+export_w() {
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$shared_url" action-spec --upload --tactic-timeout 0.1 YTheory) \
+    > "$tmpdir/w-$1.batch"
+  spec_w=$(action_field "$tmpdir/w-$1.batch" share:WTheory 4)
+  [[ -n "$spec_w" ]] || { cat "$tmpdir/w-$1.batch" >&2; exit 1; }
+}
+write_w 'sleep_tac >> ACCEPT_TAC TRUTH'
+export_w seed
+timed_out w-seed
+timed_out w-same
+require_grep "not resuming shared failed_prefix checkpoint .*: this proof already timed out from it" "$tmpdir/w-same.log"
+require_no_grep "from: failed-prefix checkpoint" "$tmpdir/w-same.log"
+
+write_w 'sleep_tac >> ALL_TAC >> ACCEPT_TAC TRUTH'
+export_w edited
+timed_out w-edited
+resumed w-edited "failed-prefix checkpoint in w1" "standalone failed_prefix checkpoint"
+require_grep "this proof timed out again from its failed-prefix checkpoint" "$tmpdir/w-edited.log"
+timed_out w-edited-again
+require_grep "not resuming shared failed_prefix checkpoint .*: this proof already timed out from it" "$tmpdir/w-edited-again.log"
+
 # The shared heap wins when none of its checkpoints match and a standalone
 # prefix would match. Change u1's proof only while publishing the heap.
 write_u 'ACCEPT_TAC TRUTH' 'ACCEPT_TAC TRUTH'

@@ -166,7 +166,7 @@ fun await_shared_heap counted remote heap_key deadline =
 
 type shared_candidate =
   {kind : string, key : string, boundary : int, path : string, sidecars : string list,
-   proof_span : (int * int) option, accepts : unit -> bool}
+   proof_span : (int * int) option, accepts : unit -> bool, repeats_timeout : unit -> bool}
 
 fun shared_candidate_key heap_key (c : shared_candidate) = shared_checkpoint_key heap_key (#kind c) (#key c)
 
@@ -180,11 +180,13 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
     fun theorem (cp : HolbuildTheoryCheckpoints.checkpoint) : shared_candidate =
       {kind = "theorem_context", key = #checkpoint_key cp, boundary = #boundary cp,
        path = #context_path cp, sidecars = [".ok"], proof_span = NONE,
-       accepts = fn () => ProofSetup.theorem_context_checkpoint_exists timeout base cp}
+       accepts = fn () => ProofSetup.theorem_context_checkpoint_exists timeout base cp,
+       repeats_timeout = fn () => false}
     fun declaration (cp : HolbuildTheoryCheckpoints.declaration_checkpoint) : shared_candidate =
       {kind = "definition_context", key = #checkpoint_key cp, boundary = #boundary cp,
        path = #context_path cp, sidecars = [".ok"], proof_span = NONE,
-       accepts = fn () => ProofSetup.declaration_context_checkpoint_exists timeout base cp}
+       accepts = fn () => ProofSetup.declaration_context_checkpoint_exists timeout base cp,
+       repeats_timeout = fn () => false}
     (* Timeout is checked on restore and excluded from the failed-prefix key. *)
     fun failed (cp : HolbuildTheoryCheckpoints.checkpoint) : shared_candidate =
       {kind = "failed_prefix",
@@ -195,7 +197,8 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
        boundary = #boundary cp, path = #failed_prefix_path cp,
        sidecars = [".ok", ".meta", ".prefix"],
        proof_span = SOME (#theorem_start cp, #tactic_start cp),
-       accepts = fn () => Option.isSome (ProofSetup.failed_prefix_checkpoint timeout cp)}
+       accepts = fn () => Option.isSome (ProofSetup.failed_prefix_checkpoint timeout cp),
+       repeats_timeout = fn () => ProofSetup.failed_prefix_repeats_timeout cp}
     fun before_ (a : shared_candidate) (b : shared_candidate) =
       #boundary a > #boundary b orelse
       (#boundary a = #boundary b andalso #kind a = "failed_prefix")
@@ -1209,6 +1212,14 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
     val heap_rechecked = ref false
     val poisoned = ref (NONE : string option)
     val restored_prefix = ref (NONE : {key : string, entries : shared_manifest_entry list} option)
+    val refused = ref ([] : string list)
+    fun was_refused key = List.exists (fn k => k = key) (!refused)
+    (* Stale, so a fresh failure of this proof replaces the entry. *)
+    fun refuse_repeated_timeout key =
+      (refused := key :: !refused; stale := key :: !stale; add_restore_step "rstrepeatn" 1;
+       HolbuildStatus.message_stdout
+         ("holbuild resume: not resuming shared failed_prefix checkpoint " ^ key ^
+          ": this proof already timed out from it\n"))
     exception RefreshHeap of string option
     fun remote_read f = (add_restore_step "rstgetn" 1; f ())
     fun missing_blob key sha =
@@ -1379,6 +1390,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
         (* Check the timeout before fetching the chain. *)
         (restore_step "rstplace" (fn () => List.app (place_sidecar family) sidecars);
         if not (ProofSetup.checkpoint_timeout_satisfies requested_timeout (#path c)) then (wipe (); NONE)
+        else if #repeats_timeout c () then (refuse_repeated_timeout key; wipe (); NONE)
         else
           (restore_step "rstplace" (fn () =>
              (Scheduling.transfer_all (fn (placer, file) => placer family file)
@@ -1406,7 +1418,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                    wipe (); NONE)
     fun counting_rejection kind key restored =
       case restored of
-          NONE =>
+          NONE => if was_refused key then NONE else
             (add_restore_step "rstrejectn" 1;
              HolbuildStatus.message_stdout
                ("holbuild resume: rejected shared " ^ kind ^ " checkpoint " ^ key ^ "\n");
@@ -1462,7 +1474,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
               end))
     (* Fetching in parallel leaves candidate order intact. Only tried manifests register blobs. *)
     fun first_window heap candidates =
-      case candidates of
+      case List.filter (not o was_refused o candidate_key) candidates of
           [] => NONE
         | _ => if modules_given_up () then NONE else
             let
@@ -1573,7 +1585,8 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                         if modules_given_up () then NONE
                         else
                           case restored of
-                              NONE => (wipe (); refuse key 3 "failed validation")
+                              NONE => if was_refused (candidate_key c) then NONE
+                                      else (wipe (); refuse key 3 "failed validation")
                             | SOME found =>
                                 (TheoryActions.record_blobs := map #2 (List.filter (fn (_, sha) => sha <> heap) (#files found));
                                  TheoryActions.record_attempt := field "attempt";
@@ -2011,9 +2024,13 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
           else (verdict "refused"; Base.warn "not publishing the shared deps-loaded heap: it isn't the one the preload saved"; NONE)
         end
         handle e => (verdict "failed"; raise e)
+    fun restored_path path = List.exists (fn (p, _) => p = path) restored
+    fun restored_unchanged path =
+      List.exists (fn (p, sha) => p = path andalso (hash path = sha handle _ => false)) restored
+    (* A resume that timed out again marks its prefix's .meta, which must be republished. *)
     fun was_restored path =
-      List.exists (fn (p, sha) => p = path andalso (hash path = sha handle _ => false))
-                  restored
+      restored_unchanged path andalso
+      (not (restored_path (path ^ ".meta")) orelse restored_unchanged (path ^ ".meta"))
     (* Put used keys first to retain the common prefix. A replacement heap starts a new index. *)
     fun update_index heap used =
       let
@@ -2057,10 +2074,8 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
       in
         Option.map #2 (loop path 0)
       end
-    (* A longer failed prefix can replace the same key. *)
-    fun replaces_restored path =
-      List.exists (fn (p, sha) => p = path andalso (HolbuildHash.file_sha256 path <> sha handle _ => false))
-                  restored
+    (* A longer failed prefix, or one marked with a repeated timeout, replaces the same key. *)
+    fun replaces_restored path = restored_path path andalso not (was_restored path)
     fun warning (c : shared_candidate) e =
       Base.warn ("could not publish shared checkpoint " ^ #path c ^ ": " ^ General.exnMessage e)
     (* A restored staged record may still need uploading. *)
@@ -2092,6 +2107,8 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
             in
               on_heap heap (#manifest action) andalso
               shared_manifest_has_blob "leaf" (fn sha => sha = hash (#path c)) entries andalso
+              List.exists (fn (role, sha, suffix) => role = "sidecar" andalso suffix = ".meta" andalso
+                                                     sha = hash (#path c ^ ".meta")) entries andalso
               List.all held entries
             end
         | NONE => false

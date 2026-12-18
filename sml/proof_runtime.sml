@@ -875,6 +875,70 @@ fun failed_prefix_texts () =
 
 val failed_point_metadata = ref (NONE : string option)
 
+(* A failed prefix lists, after its version line, the proof inputs (tactic
+   text and checkpoint .ok text, whose proof_timeout line holds the step
+   budget) that timed out resuming from it, so the build does not resume them
+   from it again (HolbuildProofSetup.failed_prefix_repeats_timeout). *)
+val timeout_marker_key = "timeout_tactic="
+
+fun repeat_timeout_marker e tactic_text ok_text =
+  case e of
+      TacticTimeout _ => SOME (timeout_marker_key ^ HolbuildSha256.string_hex (tactic_text ^ "\n" ^ ok_text))
+    | _ => NONE
+
+fun with_timeout_marker NONE meta = meta
+  | with_timeout_marker (SOME marker) meta =
+      let
+        val (version, rest) = Substring.splitl (fn c => c <> #"\n") (Substring.full meta)
+        val rest = Substring.triml 1 rest
+        fun marked lines =
+          let val (line, tail) = Substring.splitl (fn c => c <> #"\n") lines
+          in
+            Substring.isPrefix timeout_marker_key line andalso
+            (Substring.string line = marker orelse marked (Substring.triml 1 tail))
+          end
+      in
+        if marked rest then meta
+        else String.concat [Substring.string version, "\n", marker, "\n", Substring.string rest]
+      end
+
+(* The prefix stays.  Its .meta is streamed, since it can be large, into a
+   renamed copy, since the old file may be a link into a shared store. *)
+fun mark_failed_prefix_timeout path marker =
+  let
+    val meta = path ^ ".meta"
+    val input = TextIO.openIn meta
+    val version = getOpt (TextIO.inputLine input, "")
+    fun header markers =
+      case TextIO.inputLine input of
+          SOME line =>
+            if String.isPrefix timeout_marker_key line then header (line :: markers)
+            else (rev markers, line)
+        | NONE => (rev markers, "")
+    fun copy out =
+      case TextIO.inputN (input, 65536) of
+          "" => ()
+        | piece => (TextIO.output (out, piece); copy out)
+  in
+    (let val (markers, body) = header []
+     in
+       if List.exists (fn line => line = marker ^ "\n") markers then ()
+       else
+         (HolbuildCheckpointSaveRuntime.write_atomically meta (fn out =>
+            (TextIO.output (out, String.concat (version :: marker ^ "\n" :: markers @ [body]));
+             copy out));
+          HolbuildBoundedOutput.text (TextIO.stdErr,
+            "holbuild: this proof timed out again from its failed-prefix checkpoint; " ^
+            "the next build of it starts the proof fresh\n"))
+     end;
+     TextIO.closeIn input)
+    handle e => ((TextIO.closeIn input handle _ => ()); raise e)
+  end
+  handle e =>
+    if HolbuildCheckpointSaveRuntime.checkpoint_io_failure e then
+      HolbuildCheckpointSaveRuntime.warn_checkpoint_failure "failed_prefix" path e
+    else raise e
+
 (* A resumed proof runs in the heap it loaded from path, the last state in
    Poly's hierarchy, at depth.  Saving at depth - 1 writes the new heap as a
    child of that heap's parent, which stays as it is, and replaces the loaded
@@ -890,7 +954,7 @@ val failed_point_metadata = ref (NONE : string option)
    store (see HolbuildCheckpointSaveRuntime.begin_replacement).  The old .ok
    goes first and the new .ok last, so the files are never resumed as a mixed
    set. *)
-fun advance_failed_prefix_checkpoint path ok_text depth =
+fun advance_failed_prefix_checkpoint path ok_text marker depth =
   let
     val new = path ^ ".new"
     val suffixes = ["", ".meta", ".prefix", ".ok"]
@@ -904,6 +968,7 @@ fun advance_failed_prefix_checkpoint path ok_text depth =
   in
     (discard_new ();
      let val (meta_text, prefix_text) = failed_prefix_texts ()
+         val meta_text = with_timeout_marker marker meta_text
      in
        save_checkpoint "failed_prefix" false new ok_text depth;
        (* save_checkpoint drops the checkpoint on an I/O failure; then no .ok. *)
@@ -938,20 +1003,17 @@ fun failed_prefix_save_eligible kind path attrs =
      | "resume" => true
      | _ => false)
 
-fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
+fun save_failed_prefix_checkpoint e = timed_hol_phase "holsave" (fn () =>
   case !theorem_info_ref of
       NONE => ()
-    | SOME (kind, _, _, _, _, failed_prefix_path, failed_prefix_ok, proof_attrs, depth, start) =>
+    | SOME (kind, _, tactic_text, _, _, failed_prefix_path, failed_prefix_ok, proof_attrs, depth, start) =>
         if not (failed_prefix_save_eligible kind failed_prefix_path proof_attrs) then ()
-        else if !theorem_epoch_ref <> !theory_epoch_ref then
-          (* Rewinding proof history cannot undo theory deltas. *)
-          (if !failed_prefix_resume_active_ref then ()
-           else discard_failed_prefix failed_prefix_path)
-        else if QUse.hadError () then
-          (* No checkpoint after a parse error: see HolbuildCheckpointSaveRuntime. *)
-          (if !failed_prefix_resume_active_ref then () else discard_failed_prefix failed_prefix_path)
         else
           let
+            val marker = repeat_timeout_marker e tactic_text failed_prefix_ok
+            fun keep_or_discard () =
+              if !failed_prefix_resume_active_ref then Option.app (mark_failed_prefix_timeout failed_prefix_path) marker
+              else discard_failed_prefix failed_prefix_path
             fun prefix_depth depth = getOpt (HolbuildProbePoints.standalone_failed_prefix_depth (), depth)
             fun save_repl depth =
               if kind = "termination" then
@@ -959,12 +1021,16 @@ fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
                   (!termination_repl_ref)
               else ()
           in
-            if !failed_prefix_resume_active_ref then
+            (* Rewinding proof history cannot undo theory deltas. *)
+            if !theorem_epoch_ref <> !theory_epoch_ref then keep_or_discard ()
+            (* No checkpoint after a parse error: see HolbuildCheckpointSaveRuntime. *)
+            else if QUse.hadError () then keep_or_discard ()
+            else if !failed_prefix_resume_active_ref then
               (case !failed_prefix_resumed_step_count_ref of
                    SOME resumed =>
                      (if !successful_step_count_ref > resumed then
-                        advance_failed_prefix_checkpoint failed_prefix_path failed_prefix_ok (prefix_depth (depth - 1))
-                      else ();
+                        advance_failed_prefix_checkpoint failed_prefix_path failed_prefix_ok marker (prefix_depth (depth - 1))
+                      else keep_or_discard ();
                       save_repl (depth - 1))
                  | NONE => ())
             else
@@ -975,7 +1041,7 @@ fun save_failed_prefix_checkpoint () = timed_hol_phase "holsave" (fn () =>
                 val _ = share_failed_prefix_ref := false
                 val _ = save_checkpoint "failed_prefix" share failed_prefix_path failed_prefix_ok (prefix_depth depth)
               in
-                ((write_text_file (failed_prefix_path ^ ".meta") meta_text;
+                ((write_text_file (failed_prefix_path ^ ".meta") (with_timeout_marker marker meta_text);
                   write_text_file (failed_prefix_path ^ ".prefix") prefix_text)
                  handle e =>
                    if HolbuildCheckpointSaveRuntime.checkpoint_io_failure e then
@@ -1753,8 +1819,8 @@ fun save_with_failure_diagnostic e diagnostic =
      diagnostic ())
   else
     case early_failure_path e of
-        NONE => (save_failed_prefix_checkpoint (); diagnostic ())
-      | SOME path => (diagnostic (); signal_failure_ready path e; save_failed_prefix_checkpoint ())
+        NONE => (save_failed_prefix_checkpoint e; diagnostic ())
+      | SOME path => (diagnostic (); signal_failure_ready path e; save_failed_prefix_checkpoint e)
 
 fun emit_step_failure_diagnostic label goals here outer e =
   (Option.app (probe_failed_step e "" outer) here;
