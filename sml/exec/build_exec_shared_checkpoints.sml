@@ -452,7 +452,7 @@ sig
                       finished : bool, kept : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
                  deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
-                 declarations : declaration list, contexts : state list, points : state list}
+                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list}
   type evidence
   val read_evidence : string -> evidence
   val cached_evidence : (string * string) list -> evidence
@@ -486,7 +486,7 @@ sig
   val write : slot -> {generation : string, carry_previous : bool, attempt : string, inputs : inputs option,
                        action : Base.theory_action, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
-                       resumed_chain : string list, resume_before : int, declaration_ends : int list,
+                       resumed_chain : string list, resume_before : int, prefix_complete : bool, declaration_ends : int list,
                        theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list, evidence : evidence, points : state list,
                        deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option} -> unit
 end =
@@ -508,7 +508,7 @@ struct
                       finished : bool, kept : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
                  deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
-                 declarations : declaration list, contexts : state list, points : state list}
+                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list}
 
   fun with_slot cache checkout {package, relative_path} f =
     let
@@ -621,6 +621,7 @@ struct
         SOME ({input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
               family = required lines "family", inputs = inputs, runtime = runtime, deps_key = deps_key, deps_output_key = deps_output_key,
               heap_key = KV.find "heap_key" lines, preload_family = KV.find "preload_family" lines,
+              prefix_complete = KV.find "prefix_complete" lines = SOME "true",
               declarations = kind "declaration" declaration,
               contexts = kind "context" (timed_state Context),
               points = kind "failed-step" (timed_state FailedStep) @ kind "failed-point" (timed_state FailedPoint) @
@@ -723,7 +724,7 @@ struct
 
   fun write_index path generation inputs
       ({input_key, attempt, source_hash, family, runtime, deps_key, deps_output_key, heap_key, preload_family,
-        contexts, points, declarations, ...} : record) =
+        contexts, points, declarations, prefix_complete, ...} : record) =
     let
       fun declaration_row ({start, boundary, elapsed_us, finished, prefix, kept} : declaration) =
         row "declaration" [Int.toString start, Int.toString boundary, prefix, LargeInt.toString elapsed_us,
@@ -731,7 +732,8 @@ struct
       val index =
         KV.render (["holbuild-checked-theory-v1", "run=" ^ generation, "input-key=" ^ input_key,
                     "attempt=" ^ attempt, "source=" ^ source_hash, "family=" ^ family,
-                    "deps_key=" ^ deps_key, "deps_output_key=" ^ deps_output_key] @
+                    "deps_key=" ^ deps_key, "deps_output_key=" ^ deps_output_key,
+                    "prefix_complete=" ^ Bool.toString prefix_complete] @
           (case heap_key of SOME heap => ["heap_key=" ^ heap] | NONE => []) @
           (case preload_family of SOME heap => ["preload_family=" ^ heap] | NONE => []) @
           ["runtime=" ^ runtime] @ getOpt (Option.map input_rows inputs, []) @ map state_row contexts @ map state_row points @ map declaration_row declarations)
@@ -908,8 +910,8 @@ struct
         end
     end
 
-  fun trace_declarations generation declarations =
-    HolbuildStatus.preparation_declarations {generation = generation, prefix_complete = true}
+  fun trace_declarations generation ({prefix_complete, declarations, ...} : record) =
+    HolbuildStatus.preparation_declarations {generation = generation, prefix_complete = prefix_complete}
       (fn ({start, boundary, elapsed_us, finished, kept, ...} : declaration) =>
         ({start = start, boundary = boundary, elapsed_us = elapsed_us, finished = finished}, kept)) declarations
 
@@ -923,18 +925,19 @@ struct
           else Option.mapPartial (fn previous => with_record_paths store prior (fn paths =>
             if List.all CheckpointStorage.file_exists paths then
               (write_index path generation (SOME (inputs spec_text spec (dependency_facts previous))) prior;
-               SOME (#declarations prior))
+               SOME prior)
             else NONE)) (#inputs prior)))
     in
       case new_generation slot generation replace of
           NONE => true
         | SOME NONE => false
-        | SOME (SOME declarations) => (trace_declarations generation declarations; true)
+        | SOME (SOME prior) => (trace_declarations generation prior; true)
     end
 
   fun write (slot as {store, path} : slot)
             {generation, carry_previous, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
-             resume_before, declaration_ends, theorem_checkpoints, evidence : evidence, points, deps_output_key, heap_key, timeouts, preload_family} =
+             resume_before, prefix_complete, declaration_ends, theorem_checkpoints, evidence : evidence, points,
+             deps_output_key, heap_key, timeouts, preload_family} =
     let
       val family = TheoryActions.probe_family (#deps_key action) source_hash
       val directory = Path.concat (store, family)
@@ -998,21 +1001,22 @@ struct
           val declaration_rows = ListPair.mapEq (fn ({start, boundary, elapsed_us, finished}, hash) =>
             declaration start boundary elapsed_us finished (prefix_key action hash))
             (declarations, declaration_hashes)
-          val rows = prefix_rows @ declaration_rows
-        in
-          write_index path generation inputs
+          val complete = prefix_complete andalso (null prefix_rows orelse Option.map #prefix_complete previous = SOME true)
+          val record =
             {input_key = #input_key action, attempt = attempt, source_hash = source_hash, family = family, inputs = inputs, runtime = runtime,
              deps_key = #deps_key action, deps_output_key = deps_output_key, heap_key = SOME heap_key,
              preload_family = preload_family, contexts = contexts, points = points,
-             declarations = rows};
+             prefix_complete = complete, declarations = prefix_rows @ declaration_rows}
+        in
+          write_index path generation inputs record;
           TheoryActions.touch_dir directory;
-          rows
+          record
         end
-      val declarations = CheckpointStorage.with_store_family_lease store family
+      val record = CheckpointStorage.with_store_family_lease store family
         (fn () => new_generation slot generation
           (fn () => publish (if carry_previous then read slot else NONE)))
     in
-      Option.app (trace_declarations generation) declarations
+      Option.app (trace_declarations generation) record
     end
 end
 

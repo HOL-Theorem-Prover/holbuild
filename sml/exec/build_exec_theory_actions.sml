@@ -589,7 +589,8 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
   if not (ProofSetup.checkpoint_enabled policy) then
     ((if ProofSetup.promotes_preload policy then Base.write_promoting_preload else Base.write_plain_preload) load_lines preload;
      Base.write_text generated_script (ProofSetup.instrumented_source defer_proofs policy false (SOME timeout_marker) source_name source_text 0 checkpoints [] terminations declarations);
-     {context = base_context, files = [preload, script_start], failure_checkpoints = [], failed_prefix_context = NONE, resume_before = 0})
+     {context = base_context, files = [preload, script_start], failure_checkpoints = [],
+      failed_prefix_context = NONE, resume_before = 0, prefix_complete = true})
   else
     let
       val base = action_checkpoint_base checkpoint_root action
@@ -606,7 +607,8 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
          Base.write_text generated_script (ProofSetup.instrumented_source NONE policy false (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
          ProofSetup.checkpoint_resume_message logical ["from: deps-loaded checkpoint"];
          resume_steps := [("resdepsn", 1)];
-         {context = TheoryCache.HolState deps_loaded, files = [script_start], failure_checkpoints = [deps_loaded], failed_prefix_context = NONE, resume_before = 0})
+         {context = TheoryCache.HolState deps_loaded, files = [script_start], failure_checkpoints = [deps_loaded],
+          failed_prefix_context = NONE, resume_before = 0, prefix_complete = true})
       (* A theory that isn't a target saves no deps heap: its failed
          prefix, if any, is then a child of the base state. *)
       fun run_from_fresh_preload () =
@@ -615,7 +617,8 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
          if ProofSetup.saves_progress policy then Base.write_preload capture load_lines deps_loaded deps_ok preload
          else Base.write_plain_preload load_lines preload;
          Base.write_text generated_script (ProofSetup.instrumented_source NONE policy (not (ProofSetup.saves_progress policy)) (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
-         {context = base_context, files = [preload, script_start], failure_checkpoints = [], failed_prefix_context = NONE, resume_before = 0})
+         {context = base_context, files = [preload, script_start], failure_checkpoints = [],
+          failed_prefix_context = NONE, resume_before = 0, prefix_complete = true})
       fun write_prefix_script origin contexts checkpoint =
         (ensure_source_checkpoint_parents ();
          Base.write_text generated_script (ProofSetup.failed_prefix_resume_source origin policy contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations declarations checkpoint))
@@ -631,7 +634,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
                                   first_changed_byte path checkpoint
         in
           {context = TheoryCache.HolState path, files = [script_start], failure_checkpoints = [path, deps_loaded], failed_prefix_context = SOME (path, step_count),
-           resume_before = #theorem_start checkpoint}
+           resume_before = #theorem_start checkpoint, prefix_complete = false}
         end
       fun run_from_replay {boundary, path, safe_name, kind, failure_checkpoints} =
         let
@@ -642,7 +645,8 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
              "continuing at: " ^ ProofSetup.source_location_text (#source_file action) source_text boundary]
           val _ = resume_steps := [("resctxn", 1), ("resboundary", LargeInt.fromInt boundary)]
         in
-          {context = TheoryCache.HolState path, files = [script_start], failure_checkpoints = failure_checkpoints @ [deps_loaded], failed_prefix_context = NONE, resume_before = boundary}
+          {context = TheoryCache.HolState path, files = [script_start], failure_checkpoints = failure_checkpoints @ [deps_loaded],
+           failed_prefix_context = NONE, resume_before = boundary, prefix_complete = true}
         end
       fun failed_prefix_at_least_as_late failed NONE = true
         | failed_prefix_at_least_as_late failed (SOME replay) =
@@ -663,13 +667,14 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
               val run = run_from_replay {boundary = boundary, path = TheoryCache.hol_context_path base_context,
                                          safe_name = "checked declaration", kind = "context", failure_checkpoints = []}
             in {context = base_context, files = #files run, failure_checkpoints = [],
-                failed_prefix_context = NONE, resume_before = boundary} end
+                failed_prefix_context = NONE, resume_before = boundary, prefix_complete = true} end
         | SOME (CheckedFailedPoint {start, ...}) =>
             let
               val checkpoint = valOf (List.find (fn c => #theorem_start c = start) checkpoints)
               val _ = write_prefix_script ProofSetup.ProbePoint true checkpoint
               val _ = resume_steps := [("resfpn", 1), ("resboundary", LargeInt.fromInt (#boundary checkpoint))]
-            in {context = base_context, files = [script_start], failure_checkpoints = [], failed_prefix_context = NONE, resume_before = start} end
+            in {context = base_context, files = [script_start], failure_checkpoints = [],
+                failed_prefix_context = NONE, resume_before = start, prefix_complete = false} end
         | _ => case failed_prefix of
           SOME failed =>
             if failed_prefix_at_least_as_late failed replay then run_from_failed_prefix failed
@@ -1403,7 +1408,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
       Option.app (fn record => record
         {publishable = publishable, context_paths = written_contexts (),
          resumed_chain = resumed_chain, handles = handles, continuations = continuations,
-         resume_before = #resume_before run_spec, source_hash = source_hash,
+         resume_before = #resume_before run_spec, prefix_complete = #prefix_complete run_spec, source_hash = source_hash,
          declaration_path = declaration_path,
          saves_before_contexts = point_saves +
            (if fresh_preload andalso Storage.checkpoint_exists deps_loaded then 1 else 0) +
@@ -1415,7 +1420,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
           val kept = Redblackset.addList (Redblackset.empty Int.compare, map #boundary (written_contexts ()))
           val timings = map (fn row => (row, Redblackset.member (kept, #boundary row))) rows
           val resumed = #resume_before run_spec
-          val prefix_complete = not (isSome (#failed_prefix_context run_spec))
+          val prefix_complete = #prefix_complete run_spec
           val timings =
             if resumed = 0 orelse not prefix_complete then timings
             else ({start = resumed, boundary = resumed, elapsed_us = 0, finished = true}, true) :: timings

@@ -624,7 +624,7 @@ local
                  | Base.Error msg => Base.warn msg
                  | HolbuildFileLock.Error msg => Base.warn msg
           fun record {publishable, context_paths, resumed_chain, declaration_path, handles, continuations, resume_before,
-                      source_hash, saves_before_contexts = _} =
+                      prefix_complete, source_hash, saves_before_contexts = _} =
             if not publishable then ()
             else Option.app (fn deps_key =>
               let
@@ -641,7 +641,8 @@ local
                     {generation = Actions.run_stamp start, carry_previous = not replay,
                      attempt = "", inputs = NONE, action = action,
                      source = source, source_hash = source_hash, context_paths = context_paths,
-                     resumed_chain = resumed_chain, resume_before = resume_before, declaration_ends = declaration_ends,
+                     resumed_chain = resumed_chain, resume_before = resume_before, prefix_complete = prefix_complete,
+                     declaration_ends = declaration_ends,
                      theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence, points = points,
                      deps_output_key = deps_key, heap_key = valOf checked_key, timeouts = Proof.proof_timeouts policy,
                      preload_family = NONE})

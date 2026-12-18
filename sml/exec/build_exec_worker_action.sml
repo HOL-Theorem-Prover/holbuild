@@ -1378,7 +1378,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         Shared.Checked.write slot
                           {generation = generation, carry_previous = true, attempt = attempt_id, inputs = SOME (Shared.Checked.inputs (!marked_spec) spec deps),
                            action = action, source = source, source_hash = #sha256 (#source spec), context_paths = [],
-                           resumed_chain = [], resume_before = size source, declaration_ends = map #2 (#spans (#declarations checkpoints)),
+                           resumed_chain = [], resume_before = size source, prefix_complete = true,
+                           declaration_ends = map #2 (#spans (#declarations checkpoints)),
                            theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
                            points = [], deps_output_key = deps_output_key, heap_key = heap_key, timeouts = ProofSetup.proof_timeouts policy,
                            preload_family = preload_family}
@@ -1920,7 +1921,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     else NONE
                 | _ => NONE
             val verified_edit_parents = ref ([] : (string * string) list)
-            fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, continuations, resume_before, source_hash, saves_before_contexts} =
+            fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, continuations,
+                                 resume_before, prefix_complete, source_hash, saves_before_contexts} =
               (checked_saves := !checked_saves + length context_paths + saves_before_contexts;
                finish_checked false;
                if not publishable then () else
@@ -1964,7 +1966,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                   {generation = Actions.run_stamp start, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints))),
                                    action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
-                                   resumed_chain = resumed_chain, resume_before = resume_before,
+                                   resumed_chain = resumed_chain, resume_before = resume_before, prefix_complete = prefix_complete,
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
