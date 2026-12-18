@@ -225,12 +225,18 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
     script = project / "src" / "PassingScript.sml"
     source = script.read_bytes()
     build()
-    for visit in (1, 2):
-        location = span_visit(source, "selected_each", b"ACCEPT_TAC TRUTH", count=visit)
-        assert call(local_selector(record, location), b"completed") == [b"T*"]
-    third = span_visit(source, "selected_each", b"ACCEPT_TAC TRUTH", count=3)
+    for theorem, continuation in (
+        ("selected_each", b"ACCEPT_TAC TRUTH"),
+        ("selected_each_choice", b"ACCEPT_TAC TRUTH ORELSE NO_TAC"),
+    ):
+        for visit in (1, 2):
+            location = span_visit(source, theorem, continuation, count=visit)
+            assert call(local_selector(record, location), b"completed") == [b"T*"]
+        third = span_visit(source, theorem, continuation, count=3)
+        assert not call(local_selector(record, third), b"unavailable")
+    rotate = span_visit(source, "list_operand", b"ROTATE_LT 1")
     inner = span_visit(source, "list_operand", b"ACCEPT_TAC TRUTH")
-    assert not call(local_selector(record, third), b"unavailable")
+    assert call(local_selector(record, rotate), b"completed") == [b"T*,T*"]
     assert not call(local_selector(record, inner), b"unavailable")
 
     manifest = project / "holproject.toml"

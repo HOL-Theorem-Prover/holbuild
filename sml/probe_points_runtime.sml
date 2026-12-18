@@ -51,11 +51,12 @@ fun install_replay locations placeholders solve finish refuse =
 fun replay_at location state =
   case !replay of
       NONE => ()
-    | SOME {locations, solve, finish, ...} =>
+    | SOME {locations, covered, solve, finish, ...} =>
         (case !locations of
              next :: rest =>
                if next = location then
                  (locations := rest;
+                  covered := NONE;
                   solve state;
                   if null rest then finish () else ())
                else ()
@@ -485,12 +486,6 @@ fun replaying_span () =
       SOME {locations, ...} => (case !locations of Visit (_, SourceSpan _, _, _) :: _ => true | _ => false)
     | NONE => false
 
-(* The selector and its body can describe the same source location. *)
-fun cover_selected_span decl path span =
-  case (visit_at decl path span "step", !replay) of
-      (SOME (Visit (_, SourceSpan _, _, _)), SOME {covered, ...}) => covered := SOME (path ^ "/")
-    | _ => ()
-
 fun record live_failure config (point : point) data =
   let
     val span = span_option (#span point)
@@ -501,13 +496,17 @@ fun record live_failure config (point : point) data =
       if #kind point = "failed" andalso not live_failure then NONE
       else
         case (visit_at (#decl_start point) (#path point) (#span point) (#kind point), !replay) of
-            (SOME (target as Visit (_, address, n, _)), SOME {serving_visit, ...}) =>
+            (SOME (target as Visit (_, address, n, _)), SOME {serving_visit, covered, ...}) =>
               let
                 val seen =
                   case address of
                       ExactPath _ => visit
                     | SourceSpan expected =>
-                        if #note point = "nested" then 0 else next_visit (String.concatWith "\n" [decl, span_text expected, kind])
+                        if #note point = "nested" then 0
+                        else
+                          ((* A compound step and its first child can start at the same byte. *)
+                           if kind = "step" then covered := SOME (#path point ^ "/") else ();
+                           next_visit (String.concatWith "\n" [decl, span_text expected, kind]))
               in if seen = n then (serving_visit := true; SOME target) else NONE end
           | _ => NONE
   in

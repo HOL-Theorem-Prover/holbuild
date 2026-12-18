@@ -97,9 +97,9 @@ fun step_sml step =
       HolbuildProofIr.StepTactic {start_pos, end_pos, label, program} =>
         "HolbuildProofIr.StepTactic {start_pos=" ^ sml_int start_pos ^ ", end_pos=" ^ sml_int end_pos ^
         ", label=" ^ sml_string label ^ ", program=" ^ sml_string program ^ "}"
-    | HolbuildProofIr.StepList {start_pos, end_pos, label, program} =>
+    | HolbuildProofIr.StepList {start_pos, end_pos, label, program, own_span} =>
         "HolbuildProofIr.StepList {start_pos=" ^ sml_int start_pos ^ ", end_pos=" ^ sml_int end_pos ^
-        ", label=" ^ sml_string label ^ ", program=" ^ sml_string program ^ "}"
+        ", label=" ^ sml_string label ^ ", program=" ^ sml_string program ^ ", own_span=" ^ Bool.toString own_span ^ "}"
     | HolbuildProofIr.StepEach {start_pos, end_pos, body} =>
         "HolbuildProofIr.StepEach {start_pos=" ^ sml_int start_pos ^ ", end_pos=" ^ sml_int end_pos ^
         ", body=" ^ plan_sml body ^ "}"
@@ -160,8 +160,8 @@ fun emit_step step =
     case step of
         HolbuildProofIr.StepTactic {start_pos, end_pos, label, program} =>
           P.join ["proof-step", "step", Int.toString start_pos, Int.toString end_pos, label, program]
-      | HolbuildProofIr.StepList {start_pos, end_pos, label, program} =>
-          P.join ["proof-step", "list-step", Int.toString start_pos, Int.toString end_pos, label, program]
+      | HolbuildProofIr.StepList {start_pos, end_pos, label, program, own_span} =>
+          P.join ["proof-step", "list-step", Int.toString start_pos, Int.toString end_pos, label, program, Bool.toString own_span]
       | HolbuildProofIr.StepEach {start_pos, end_pos, ...} =>
           P.join ["proof-step", "each", Int.toString start_pos, Int.toString end_pos]
       | HolbuildProofIr.StepSelect {start_pos, end_pos, selector, mode, ...} =>

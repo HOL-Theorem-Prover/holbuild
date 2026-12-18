@@ -1727,12 +1727,8 @@ fun replay_step selected path proof_step =
         val focused = take_goals generated_count goals
         val state = {path = path, goals = if selected orelse HolbuildProbePoints.replaying_span () then focused else goals,
                      focus = generated_count, application = step_source span}
-        val _ = probe_point "step" path (SOME span) "" (SOME state) generated_count focused
       in
-        if selected then
-          Option.app (fn (_, _, _, _, _, _, _, _, _, start) =>
-            HolbuildProbePoints.cover_selected_span start (path_text path) (SOME span)) (!theorem_info_ref)
-        else ()
+        probe_point "step" path (SOME span) "" (SOME state) generated_count focused
       end
   end
 
@@ -2127,7 +2123,7 @@ fun step proof_step =
         (case built_leaf start_pos end_pos program of
              BuiltTactic tactic => apply_tactic_step label program tactic
            | BuiltListTactic _ => raise Fail ("internal error: tactic step built as a list tactic: " ^ label))
-    | HolbuildProofIr.StepList {start_pos, end_pos, label, program} =>
+    | HolbuildProofIr.StepList {start_pos, end_pos, label, program, ...} =>
         (case built_leaf start_pos end_pos program of
              BuiltListTactic list_tactic => apply_list_tactic_step label program list_tactic
            | BuiltTactic _ => raise Fail ("internal error: list step built as a tactic: " ^ label))
@@ -2385,7 +2381,7 @@ fun construct_plan_leaves display_index steps =
       case proof_step of
           HolbuildProofIr.StepTactic {start_pos, end_pos, label, program} =>
             build path d proof_step start_pos end_pos label program "tactic" tactic
-        | HolbuildProofIr.StepList {start_pos, end_pos, label, program} =>
+        | HolbuildProofIr.StepList {start_pos, end_pos, label, program, ...} =>
             build path d proof_step start_pos end_pos label program "list_tactic" list_tactic
         | HolbuildProofIr.StepEach {body, ...} =>
             walk_list (path @ [HolbuildProofIr.PathEach 0]) 0 (d + 1) body
@@ -2758,7 +2754,8 @@ fun run_built_steps resume_after_path display_index steps =
          (case proof_step of
               HolbuildProofIr.StepSelect _ => false
             | HolbuildProofIr.StepEach _ => not (HolbuildProbePoints.replaying_span ())
-            | HolbuildProofIr.StepList _ => not (HolbuildProbePoints.replaying_span ())
+            | HolbuildProofIr.StepRepeat _ => not (HolbuildProbePoints.replaying_span ())
+            | HolbuildProofIr.StepList {own_span, ...} => own_span orelse not (HolbuildProbePoints.replaying_span ())
             | _ => true)
       then replay_step false path proof_step
       else ()

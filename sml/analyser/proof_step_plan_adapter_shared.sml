@@ -194,7 +194,19 @@ and convert_step source step =
         in
           case kind of
               ProofStepPlan.TacticLeaf => HolbuildProofIr.StepTactic fields
-            | ProofStepPlan.ListTacticLeaf => HolbuildProofIr.StepList fields
+            | ProofStepPlan.ListTacticLeaf =>
+                let
+                  val own_span =
+                    case tactic of
+                        Group _ => true
+                      | RepairGroup _ => true
+                      | RepairEmpty _ => true
+                      | LOpaque _ => true
+                      | _ => false
+                in
+                  HolbuildProofIr.StepList {start_pos = start_pos, end_pos = end_pos,
+                    label = #label fields, program = #program fields, own_span = own_span}
+                end
         end
     | ProofStepPlan.Each body =>
         let val converted = convert_plan source body

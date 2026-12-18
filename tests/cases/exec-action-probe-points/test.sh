@@ -187,10 +187,16 @@ Proof
   CONJ_TAC >>~- ([`T`], ACCEPT_TAC TRUTH)
 QED
 
+Theorem selected_each_choice:
+  T /\ T
+Proof
+  CONJ_TAC >>~- ([`T`], ACCEPT_TAC TRUTH ORELSE NO_TAC)
+QED
+
 Theorem list_operand:
   T /\ T
 Proof
-  CONJ_TAC >>> ALLGOALS (ACCEPT_TAC TRUTH)
+  CONJ_TAC >>> ROTATE_LT 1 >>> ALLGOALS (ACCEPT_TAC TRUTH)
 QED
 
 Theorem unsplit:

@@ -493,8 +493,26 @@ fun tactic_step source tactic =
                             | _ => tactic_program source tactic}
   end
 
-fun list_step sp label program =
-  StepList {start_pos = #1 sp, end_pos = #2 sp, label = label, program = program}
+fun list_step source lt label =
+  let
+    fun starts_at_source tactic =
+      case tactic of
+          LtTacsToLT _ => false
+        | LtAllGoals _ => false
+        | LtNthGoal _ => false
+        | LtLastGoal _ => false
+        | LtHeadGoal _ => false
+        | LtSplit _ => false
+        | LtFirstLT _ => false
+        | LtSelectThen _ => false
+        | LtThen (first, _) => starts_at_source first
+        | LtOrelse (first :: _) => starts_at_source first
+        | _ => true
+    val (start_pos, end_pos) = list_tactic_span lt
+  in
+    StepList {start_pos = start_pos, end_pos = end_pos, label = label,
+              program = list_tactic_program source lt, own_span = starts_at_source lt}
+  end
 
 fun each_step sp body = StepEach {start_pos = #1 sp, end_pos = #2 sp, body = body}
 
@@ -568,56 +586,8 @@ and plan_tactic source tactic =
     | _ => [tactic_step source tactic]
 and plan_list_tactic source prefix lt =
   case lt of
-      LtThenLT [] => [list_step (list_tactic_span lt) "ALL_LT" (list_tactic_program source lt)]
+      LtThenLT [] => [list_step source lt "ALL_LT"]
     | LtThenLT xs => List.concat (map (plan_list_tactic source prefix) xs)
-    | LtTacsToLT ts =>
-        [list_step (list_tactic_span lt)
-           ("TACS_TO_LT [" ^ String.concatWith ", " (map (tactic_label source) ts) ^ "]")
-           (list_tactic_program source lt)]
-    | LtAllGoals t =>
-        [list_step (list_tactic_span lt)
-           ("ALLGOALS (" ^ tactic_label source t ^ ")")
-           (list_tactic_program source lt)]
-    | LtNthGoal (t, n) =>
-        [list_step (list_tactic_span lt)
-           ("NTH_GOAL (" ^ tactic_label source t ^ ") " ^ source_text source n)
-           (list_tactic_program source lt)]
-    | LtLastGoal t =>
-        [list_step (list_tactic_span lt)
-           ("LASTGOAL (" ^ tactic_label source t ^ ")")
-           (list_tactic_program source lt)]
-    | LtHeadGoal t =>
-        [list_step (list_tactic_span lt)
-           ("HEADGOAL (" ^ tactic_label source t ^ ")")
-           (list_tactic_program source lt)]
-    | LtSplit (n, a, b) =>
-        [list_step (list_tactic_span lt)
-           ("SPLIT_LT " ^ source_text source n ^ " (" ^ list_tactic_label source a ^ ", " ^ list_tactic_label source b ^ ")")
-           (list_tactic_program source lt)]
-    | LtFirstLT t =>
-        [list_step (list_tactic_span lt)
-           ("FIRST_LT " ^ tactic_label source t)
-           (list_tactic_program source lt)]
-    | LtUnary _ =>
-        [list_step (list_tactic_span lt) (list_tactic_label source lt) (list_tactic_program source lt)]
-    | LtGenValidate _ =>
-        [list_step (list_tactic_span lt) (list_tactic_label source lt) (list_tactic_program source lt)]
-    | LtTryAll _ =>
-        [list_step (list_tactic_span lt) (list_tactic_label source lt) (list_tactic_program source lt)]
-    | LtSelect _ =>
-        [list_step (list_tactic_span lt) (list_tactic_label source lt) (list_tactic_program source lt)]
-    | LtNullOk _ =>
-        [list_step (list_tactic_span lt) (list_tactic_label source lt) (list_tactic_program source lt)]
-    | LtRotate _ =>
-        [list_step (list_tactic_span lt) (list_tactic_label source lt) (list_tactic_program source lt)]
-    | LtReverse _ =>
-        [list_step (list_tactic_span lt) "REVERSE_LT" (list_tactic_program source lt)]
-    | LtTry _ =>
-        [list_step (list_tactic_span lt) (list_tactic_label source lt) (list_tactic_program source lt)]
-    | LtRepeat _ =>
-        [list_step (list_tactic_span lt) (list_tactic_label source lt) (list_tactic_program source lt)]
-    | LtOrelse _ =>
-        [list_step (list_tactic_span lt) (list_tactic_label source lt) (list_tactic_program source lt)]
     | LtSelectGoal sp =>
         [StepSelect {start_pos = #1 sp, end_pos = #2 sp,
                      selector = SelectMatchingFirst (source_text source sp),
@@ -632,10 +602,10 @@ and plan_list_tactic source prefix lt =
                      mode = SelectSolve,
                      body = [each_step (tactic_span body) (plan_tactic source body)]}]
     | LtSelectThen (selector, body) =>
-        [list_step (list_tactic_span lt)
-           ("SELECT_LT_THEN (" ^ tactic_label source selector ^ ") (" ^ tactic_label source body ^ ")")
-           (list_tactic_program source lt)]
-    | _ => [list_step (list_tactic_span lt) (source_text source (list_tactic_span lt)) (list_tactic_program source lt)]
+        [list_step source lt
+           ("SELECT_LT_THEN (" ^ tactic_label source selector ^ ") (" ^ tactic_label source body ^ ")")]
+    | LtRepairGroup (sp, _) => [list_step source lt (source_text source sp)]
+    | _ => [list_step source lt (list_tactic_label source lt)]
 and list_tactic_label source lt =
   case lt of
       LtTacsToLT ts => "TACS_TO_LT [" ^ String.concatWith ", " (map (tactic_label source) ts) ^ "]"
