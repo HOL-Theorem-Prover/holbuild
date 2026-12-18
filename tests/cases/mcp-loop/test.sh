@@ -53,7 +53,7 @@ answers=$tmpdir/answers.jsonl
     '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"hol_write_proof","arguments":{"session":"ses0","theorem":"DONE","tactic_text":"  ACCEPT_TAC TRUTH\n"}}}' \
     '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"hol_build","arguments":{"targets":["CTheory"],"wait":true}}}' \
     '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"hol_release","arguments":{"session":"ses0"}}}'
-) | ( cd "$project" && exec "$HOLBUILD_BIN" mcp serve ) > "$answers" 2> "$tmpdir/serve.err"
+) | ( cd "$project" && exec "$HOLBUILD_BIN" mcp serve --set tools=file,search,build,session ) > "$answers" 2> "$tmpdir/serve.err"
 
 line() { sed -n "$1p" "$answers" | sed 's/\\"/"/g'; }
 expect() {
