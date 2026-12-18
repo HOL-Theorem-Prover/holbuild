@@ -320,10 +320,9 @@ val _ = assert "offline restore-only reports local build needed"
   ((ignore (HolbuildHolSharedCache.restore_only_with_kernel
        {git = "", rev = revision, kernel_variant = HolbuildHolToolchainConfig.StandardKernel}); false)
    handle HolbuildStatus.LocalBuildNeeded (message, _) => String.isSubstring "no remote cache configured" message);
-val missing = ((ignore (HolbuildGitCache.materialize
-                 {artifact_root = tmp ^ "/checkout", git = tmp ^ "/promisor", name = "promisor",
-                  rev = revision, shared = true}); false)
-               handle HolbuildGitCache.Error _ => true);
+val missing = not (OS.Process.isSuccess
+  (OS.Process.system (HolbuildOffline.git_command () ^ " -C " ^ HolbuildHash.quote (tmp ^ "/promisor") ^
+                      " cat-file -e " ^ HolbuildHash.quote (revision ^ "^{commit}"))));
 val _ = assert "missing commit unexpectedly fetched" missing;
 val _ = OS.Process.exit OS.Process.success;
 SML

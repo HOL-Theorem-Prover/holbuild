@@ -189,7 +189,10 @@ fun theory_manifest timeout =
      "proof-timeout=" ^ timeout, "load-metadata-v1",
      "blob sig " ^ digest, "blob sml " ^ digest, "blob dat " ^ digest, ""];
 val blob = {sha256 = digest, size = Int.toString (size text)};
-fun seed node manifest = write (stored node "ac" theory_ac) (metadata manifest [blob]);
+val other_dat_text = "other dat";
+val other_dat = HolbuildHash.string_sha256 other_dat_text;
+val other_blob = {sha256 = other_dat, size = Int.toString (size other_dat_text)};
+fun seed node manifest = write (stored node "ac" theory_ac) (metadata manifest [blob, other_blob]);
 fun manifest_at node = stored_manifest (stored node "ac" theory_ac);
 fun timed manifest = HolbuildBuildExecTheoryCache.manifest_timeout_satisfies false (SOME 10.0) manifest;
 val malformed_metadata = "incomplete action metadata";
@@ -358,9 +361,7 @@ val _ = assert "malformed secondary untouched" (manifest_at second = "malformed 
    differs from it only in the .dat is the same entry: a weaker one is
    repaired on every node, a stronger one stays.  A client's .dat may record
    parents it built itself, so a client never puts it over another. *)
-val other_dat_text = "other dat";
-val other_dat = HolbuildHash.string_sha256 other_dat_text;
-val _ = RC.remember_blob replicas {sha256 = other_dat, size = Int.toString (size other_dat_text)};
+val _ = RC.remember_blob replicas other_blob;
 fun other_dat_manifest timeout =
   String.concatWith "\n"
     ["holbuild-cache-action-v4", "input_key=" ^ theory_key, "kind=theory",
@@ -445,8 +446,7 @@ val _ = assert "a plain replacement writes one node"
 val _ = HolbuildRemoteCacheConfig.set_url one;
 val _ = write (stored one "cas" digest) text;
 val _ = seed one (theory_manifest "10.0");
-val broken_action = metadata (other_dat_manifest "10.0")
-  [blob, {sha256 = other_dat, size = Int.toString (size other_dat_text)}];
+val broken_action = metadata (other_dat_manifest "10.0") [blob, other_blob];
 fun hydrate_case name run expected revalidations =
   let
     val local_root = dir ^ "/hydrate-" ^ env "RING_TRANSPORT" ^ "-" ^ name

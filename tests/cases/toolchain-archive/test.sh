@@ -788,7 +788,7 @@ use (OS.Path.concat (valOf (OS.Process.getEnv "RECONCILE_TMP"), "reconcile-prelu
 val _ = HolbuildHolSharedCache.adopt_published_archive := true;
 val _ = OS.FileSys.remove stamp handle OS.SysErr _ => ();
 val _ = write (entry_file "archive-blob") (env "ORIGINAL_BLOB" ^ "\n");
-val _ = reconcile true false;
+val _ = ignore (require_runtime ());
 val _ = assert "the swap was not interrupted" false;
 SML
 replace_event=$tmpdir/replace-event
@@ -796,6 +796,7 @@ replace_gate=$tmpdir/replace-gate
 rm -f "$replace_event" "$replace_gate"
 mkfifo "$replace_gate"
 RECONCILE_ENTRY=$reconcile_entry RECONCILE_URL=$remote_url RECONCILE_TMP=$tmpdir ORIGINAL_BLOB=$original_blob \
+  HOL_GIT=$hol HOL_REV=$hol_rev \
   HOLBUILD_TEST_TOOLCHAIN_REPLACE_COMPLETED="$replace_event" HOLBUILD_TEST_TOOLCHAIN_REPLACE_COMPLETED_GATE="$replace_gate" \
   "$real_poly" -q --error-exit --script "$tmpdir/interrupted.sml" > "$tmpdir/interrupted.log" 2>&1 &
 interrupted_pid=$!
