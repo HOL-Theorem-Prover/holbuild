@@ -1404,6 +1404,25 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
            (if fresh_preload andalso Storage.checkpoint_exists deps_loaded then 1 else 0) +
            length (List.filter (fn (path, previous) => wrote_checkpoint path previous) previous_prefixes)})
         observe_checked
+    val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
+    val execution_path = Path.concat (probe_points_dir, Base.proof_executions_file)
+    fun read_executions () = Base.read_proof_executions execution_path
+    fun read_probe_handles execution_block preview =
+      let
+        val overflow = Base.proof_log_footer_overflow
+        val limit = Base.proof_log_footer_limit - size execution_block - size (Base.probe_block [])
+        val _ = if limit < 0 then raise Base.Error overflow else ()
+        val handles = Base.read_probe_sidecar handles_path limit overflow
+      in
+        Base.probe_handles
+          (handles ^ getOpt (Option.map (fn path => Base.read_probe_sidecar path (limit - size handles) overflow) preview, ""))
+      end
+    fun failure_footer preview =
+      let val executions = read_executions ()
+      in
+        (if marked then read_probe_handles (Base.proof_execution_block probe_attempt executions) preview else [],
+         executions)
+      end
     val prepared_probe_footer = ref NONE
     fun prepare_probe_footer () =
       if not marked then ([], "")
@@ -1411,20 +1430,15 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
       else if isSome (!prepared_probe_footer) then ([], "")
       else
         let
-          val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
-          val execution_path = Path.concat (probe_points_dir, Base.proof_executions_file)
           val saves = point_saves ()
           fun prepare () =
             let
               val _ = if Storage.file_exists probe_failure
                       then raise Base.Error "the build could not record or save a probe point" else ()
-              val executions = Base.read_proof_executions execution_path
+              val executions = read_executions ()
               val execution_block = Base.proof_execution_block probe_attempt executions
-              val handles_limit = Base.proof_log_footer_limit - size execution_block - size (Base.probe_block [])
-              val _ = if handles_limit < 0 then raise Base.Error Base.proof_log_footer_overflow else ()
               val handles =
-                (let val handles =
-                       Base.probe_handles (Base.read_probe_sidecar handles_path handles_limit Base.proof_log_footer_overflow)
+                (let val handles = read_probe_handles execution_block NONE
                  in List.app (publish_probe_handle probe_store family resumed_chain probe_points_dir) handles;
                     handles end
                  handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
@@ -1464,8 +1478,6 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
               not (HolbuildTheoryDiagnostics.has_child_parse_error source_file msg)
       then Base.Error msg
       else checkpoint_failure_error msg
-    fun read_executions () =
-      Base.read_proof_executions (Path.concat (probe_points_dir, Base.proof_executions_file))
     fun check_extra_outputs () =
       List.app
         (fn (declaration, staged) =>
@@ -1498,8 +1510,9 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
                     val parents = marker ^ ".parents"
                     val _ = validate_attempt false (SOME parents)
                     val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
+                    val (handles, executions) = failure_footer (SOME (marker ^ ".handles"))
                   in
-                    report {log = build_log, handles = [], executions = read_executions (),
+                    report {log = build_log, handles = handles, executions = executions,
                             parents = current_parents parents, failure = SOME detail};
                     failed_reported := true
                   end
@@ -1595,6 +1608,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
                   let
                     val failure_ready =
                       if editing then SOME (Path.concat (stage, "holbuild-edit-failure-ready")) else NONE
+                    val _ = if marked then Option.app (fn path => Base.remove_file (path ^ ".handles")) failure_ready else ()
                   in await_verdict ready failure_ready report
                        (start_in_background (fn () => run (Option.map TheoryCache.EditFailure failure_ready)))
                   end
@@ -1627,17 +1641,21 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
            val invalid_prefix = if answered orelse invalid_state orelse invalid_resume then NONE else failed_prefix_to_discard msg
            val checked = not invalid_state andalso not invalid_resume andalso not (isSome invalid_prefix) andalso
              (script_failed () orelse (Storage.file_exists script_finished andalso child_exited_with_error ()))
+           fun report_failure ({report, ...} : verdict_observer, path) =
+             let
+               val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
+               val (handles, executions) = failure_footer NONE
+             in
+               report {log = build_log, handles = handles, executions = executions,
+                       parents = current_parents path, failure = SOME detail}
+             end
          in
            (if !passed orelse invalid_state orelse invalid_resume orelse isSome invalid_prefix then ()
             else if !failed_reported then () else validate_attempt false edit_parents);
            (case (on_verdict, edit_parents) of
-                (SOME {report, ...}, SOME path) =>
+                (SOME observer, SOME path) =>
                   if not (!passed orelse !failed_reported orelse invalid_state orelse invalid_resume) andalso
-                     (checked orelse not editing) andalso Storage.file_exists path then
-                    let
-                      val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
-                    in report {log = build_log, handles = [], executions = read_executions (),
-                               parents = current_parents path, failure = SOME detail} end
+                     (checked orelse not editing) andalso Storage.file_exists path then report_failure (observer, path)
                   else ()
               | _ => ());
            (if Storage.file_exists build_log then finish_probe_points checked else ())

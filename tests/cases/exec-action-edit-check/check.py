@@ -15,7 +15,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from holbuild_checkout import (
-    CheckoutRecord, EditCheckResult, ProofRun, deducted_proof_time_us, edit_check_request,
+    CheckoutRecord, EditCheckResult, ProofRun, checkout_identity, deducted_proof_time_us, edit_check_request,
 )
 
 BINARY, TMP, REMOTE = sys.argv[1:]
@@ -94,6 +94,9 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
             assert tag == b"edit-publication", (tag, payload)
             publication = json.loads(payload)
             tag, payload = next_frame()
+        if tag == b"edit-probes-ready":
+            assert result["verdict"] == "failed" and result["handles"]
+            tag, payload = next_frame()
         assert tag == b"status" and payload == b"completed", (tag, payload)
         connection.sendall(b"A")
         return result, publication, registered
@@ -170,7 +173,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
     return result
 
 
-CHECKOUT = sha256(os.fsencode(f"host={os.uname().nodename}\nroot={PROJECT.resolve()}\n")).hexdigest()
+CHECKOUT = checkout_identity(PROJECT)
 RECORD = CheckoutRecord(Path(), "unused", "editcheck:BTheory", SCRIPT, "unused", sha256(b"checkout record").hexdigest())
 seeds = action_specs("--probes-may-follow", "BTheory")
 a, b, c = (seeds[f"editcheck:{name}Theory"] for name in "ABC")
@@ -224,23 +227,24 @@ assert unlisted_parent["statistics"]["executions"] > 0, unlisted_parent
 build(b, expected=1)
 READS.unlink(missing_ok=True)
 
-# Watch the execution before acknowledging the result. No failed state for
-# this source is visible to callers until the child receives that acknowledgment.
+# The verdict carries the ordinary handle while its state is still behind the ACK.
 below = ORIGINAL + b"\n(* after the failure *)\n"
 probes = ROOT / "worker" / "checkpoint-store"
 prior_generations = set(probes.glob("probe-*/*.gen"))
 
 
-def before_save(result):
+def at_verdict(result):
     assert result["verdict"] == "failed" and "original failure" in result["detail"], result
-    assert "failed tactic input goals: 1" in result["detail"], result
+    handle, = result["handles"]
+    assert handle.startswith("holbuild probe-point\t") and "\tstate=saved\t" in handle
     assert set(probes.glob("probe-*/*.gen")) == prior_generations
     marker, = (ROOT / "worker" / "action").glob(".holbuild/stage/*/*/holbuild-edit-failure-ready")
     sleep(5.2)
     assert marker.is_file(), "HOL gave up waiting for the verdict acknowledgement"
     assert set(probes.glob("probe-*/*.gen")) == prior_generations
 
-failure = edit(below, b, on_verdict=before_save)
+
+failure = edit(below, b, on_verdict=at_verdict)
 assert set(probes.glob("probe-*/*.gen")) - prior_generations
 assert failure["statistics"]["executions"] == 1, failure
 assert parent_reads() == [ac]
@@ -262,10 +266,48 @@ with ThreadPoolExecutor(max_workers=2) as calls:
 assert earlier["verdict"] == "failed" and "failure above the saved step" in earlier["detail"], earlier
 assert later["verdict"] == "failed" and "original failure" in later["detail"], later
 assert earlier["statistics"]["executions"] == 1, earlier
-theorem_diagnostic = next(line.strip() for line in ordinary.splitlines() if "Failed to prove theorem" in line)
-assert theorem_diagnostic in earlier["detail"], earlier
-goal_count = next(line.split(": ", 1)[1] for line in ordinary.splitlines() if "failed tactic input goal count:" in line)
-assert f"failed tactic input goals: {goal_count}" in earlier["detail"], earlier
+header = b"holbuild goal state at failed fragment: "
+top_end = "holbuild end failed tactic top input goal\n"
+top_start = ordinary.index(header.decode())
+assert earlier["goal_log"] == ordinary[top_start:ordinary.index(top_end, top_start) + len(top_end)]
+
+# The all-goals budget lands inside the printer's UTF-8 code point at byte 4096.
+multi = ORIGINAL.replace(
+    b'Theorem first:\n  T\nProof\n  simp[]',
+    rb'''val _ = Parse.temp_add_user_printer ("wide_goal", ``T``,
+  fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+    smpp.add_string ("xx" ^ String.concat (List.tabulate (1500, fn _ => "\226\136\167"))));
+
+Theorem first:
+  T /\ T
+Proof
+  CONJ_TAC >> FAIL_TAC "two goals"''',
+)
+multi_base = multi.replace(b'CONJ_TAC >> FAIL_TAC "two goals"', b"simp[]")
+SCRIPT.write_bytes(multi_base)
+multi_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+build(multi_seed, "wide-goals", expected=1)
+
+SCRIPT.write_bytes(multi)
+multi_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+multi_result = ROOT / "multi-ordinary.result"
+build(multi_spec, "ordinary", expected=1, options=("--result", str(multi_result)))
+multi_log_sha = next(
+    line.split()[0][4:] for line in multi_result.read_text().splitlines() if line.startswith("log=")
+)
+ordinary_multi = (CAS / multi_log_sha).read_bytes()
+end = b"holbuild end all failed tactic input goals\n"
+start_at = ordinary_multi.index(header)
+end_at = ordinary_multi.index(end, start_at) + len(end)
+SCRIPT.write_bytes(multi_base)
+full_failure = edit(multi, multi_seed, "wide-goals", previous=multi_base)
+SCRIPT.write_bytes(ORIGINAL)
+assert full_failure["verdict"] == "failed", full_failure
+assert len(full_failure["detail"]) <= 500 and "\n" not in full_failure["detail"]
+assert "truncated after 4095 bytes" in full_failure["goal_log"]
+assert len(full_failure["goal_log"].encode()) > 500
+assert full_failure["goal_log"].encode() == ordinary_multi[start_at:end_at]
+assert full_failure["handles"]
 
 # A mutation inside the failing tactic rules out saving its proof state.
 mutated = ORIGINAL.replace(

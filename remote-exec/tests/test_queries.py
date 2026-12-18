@@ -43,6 +43,7 @@ from remote_exec.coordinator import call_queries as calls
 from remote_exec.coordinator import calls as call_service
 from remote_exec.coordinator import records as r
 from remote_exec.coordinator import sql
+from remote_exec.coordinator.locality import edit_key
 from remote_exec.formats import parse_batch
 
 # The shape of a gate batch: its actions, the first ROOTS of which have no parents, and each later one up to FAN
@@ -216,6 +217,24 @@ async def insert(
     )
 
 
+async def seed_edit_history(connection: sa.ext.asyncio.AsyncConnection) -> None:
+    history = UUID(int=0)
+    await connection.execute(r.store_batch(
+        history, "call", None, 0, None, None, "done", fail_fast=False, running=False,
+    ))
+    locality = edit_key("pkg:t0", REQUEST_SHA)
+    await connection.execute(
+        sa.text(
+            "INSERT INTO attempts (attempt_token, batch_id, action_key, spec_sha256, class, host, worker, tiers, "
+            "locality_key, leased_at) "
+            "SELECT md5('prior edit ' || i::text)::uuid, :batch, :action, :spec, 'run', 'saver', "
+            "'worker', ARRAY['standard'], CASE WHEN i <= 64 THEN :locality ELSE 'edit pkg:t' || i END, "
+            "statement_timestamp() - i * interval '1 minute' FROM generate_series(1, 4096) AS g(i)"
+        ),
+        {"batch": history, "action": r.EDIT_CALL_ACTION, "spec": REQUEST_SHA, "locality": locality},
+    )
+
+
 async def seed(engine: AsyncEngine) -> Fleet:
     """Finished builds of other sources, analyzed while nothing ran; since then a batch has been running, and a gate batch arrives
     with 400 of its actions running and some claimed ahead; a last transaction changes a few of its actions.
@@ -366,17 +385,19 @@ async def seed_edit_calls(connection: sa.ext.asyncio.AsyncConnection, reading: r
                 "latest": str(EDIT_TOKEN),
                 "outcome": "on_host",
                 "edit_seed": {"spec": REQUEST_SHA, "checkout": REQUEST_SHA},
-                "edit_receipt": {"file": REQUEST_SHA, "action": EDITED_ACTION, "verdict": "passed"},
+                "edit_receipt": {
+                    "file": REQUEST_SHA, "action": EDITED_ACTION, "verdict": "failed", "proof_deps": "b" * 64,
+                },
                 "edit_build": {"spec_sha256": REQUEST_SHA},
-                "publication": {"status": "ready", "action": EDITED_ACTION, "proof_deps": "b" * 64},
             })
         await connection.execute(calls.CREATE_CARRIER, {
             "call_id": call_id, "request_sha": REQUEST_SHA, "control": json.dumps(control),
             "carrier": r.EDIT_CALL_ACTION, "theory": "pkg:t0",
         })
+    locality = edit_key("pkg:t0", REQUEST_SHA)
     grant = r.Grant(
         EDIT_TOKEN, RETAINED_EDIT, r.EDIT_CALL_ACTION, REQUEST_SHA, "run", "worker", reading,
-        reading.at, False, None, None, "saver", None, None,
+        reading.at, False, locality, None, "saver", None, None,
     )
     await r.record_grant(connection, grant, 60)
     await connection.execute(calls.LEASE_END, {"call_id": RETAINED_EDIT, "token": EDIT_TOKEN})
@@ -810,7 +831,7 @@ STATEMENTS = [
               lambda f: {"call_id": LEASED_CALL, "build_key": EDITED_ACTION, "end_state": "done"}, 8),
     Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 12),
     Statement(calls.FIND_EDIT_ANCHOR,
-              lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "source": CALL_SOURCE}, 12),
+              lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "source": CALL_SOURCE, "checkout": REQUEST_SHA}, 16),
     Statement(calls.FIND_EDIT_SEED, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "theory": "pkg:t0"}, 12),
     Statement(calls.FIND_EDIT_PREDECESSOR,
               lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "theory": "pkg:t0"}, 12),
@@ -826,7 +847,7 @@ STATEMENTS = [
     Statement(calls.NOTIFY, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.NOTIFY_READY, lambda f: {}, 8),
     Statement(calls.ORPHANED_LEASES, lambda f: {}, 24),
-    Statement(calls.OVERDUE_PENDING, lambda f: {"age": timedelta(hours=12)}, 24),
+    Statement(calls.OVERDUE_PENDING, lambda f: {"age": timedelta(hours=12), "probe_age": timedelta(minutes=1)}, 24),
     Statement(calls.REGISTER_EDIT_LEASE, lambda f: {"token": CALL_TOKEN, "build_key": EDITED_ACTION}, 8),
     Statement(calls.PAGE, lambda f: {"call_id": LEASED_CALL, "cursor": 0}, 20),
     Statement(calls.PINS, lambda f: {"call_ids": [READY_CALL, f.old]}, 12),
@@ -852,6 +873,9 @@ STATEMENTS = [
 async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool) -> int:
     """Rows ``statement`` handles on ``fleet``, in a transaction rolled back after it."""
     async with fleet.engine.begin() as connection:
+        if statement.statement is calls.FIND_EDIT_ANCHOR:
+            await seed_edit_history(connection)
+            await connection.execute(sa.text("ANALYZE attempts"))
         await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))
         if nested_loops:
             await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))
