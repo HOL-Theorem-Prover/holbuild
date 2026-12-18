@@ -323,6 +323,7 @@ class CallTail(CursorAck):
     off_host: bool = False
     collected: bool = False
     ready_at: datetime | None = None
+    saver_hold_end_at: datetime | None = None
     phase_ms: CallPhaseMilliseconds | None = None
 
 

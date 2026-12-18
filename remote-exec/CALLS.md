@@ -78,13 +78,18 @@ A successful call that used no replay has a null outcome when its saver host is 
 For a proof call, `ready_at` is when the request became claimable after
 resolving any producer inputs. Its batch status records the number of grants
 in `attempts` and the most recent grant's `worker` and `last_claimed_at`.
-Compare `ready_at` with `last_claimed_at` to measure the time to claim on a
-call that ran once.
+On a call that ran once, the interval from `ready_at` to `saver_hold_end_at`
+is the saver preference window. It ends at the first observed release,
+the preference deadline, or the claim, whichever comes first. The interval
+from `saver_hold_end_at` to `last_claimed_at` is the remaining queue time.
+With an unknown saver the preference window has zero duration.
 When available, `phase_ms` in the tail gives the completing proof call
 attempt's worker phase durations in milliseconds. A phase that occurred
 several times gives the sum of its durations. Older workers can omit these
 timings. Recent drivers record input staging, HOL startup and state loading
-as separate phases. The result frames are available before the phase summary.
+as separate phases. `call-deliver-result` totals the time spent relaying
+result frames and acknowledging them to HOL. The result frames are available
+before the phase summary.
 An older attempt can still append a complete frame after the terminal line.
 Use collection to learn whether any such frames have committed.
 

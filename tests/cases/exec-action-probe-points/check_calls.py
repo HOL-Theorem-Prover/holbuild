@@ -106,7 +106,9 @@ def check_default_timing(worker: CallCoordinator, call: Callable[[], None], tact
         call()
     assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
     assert worker.phase_ms is not None
-    assert {"call-inputs", "call-start-hol", "call-load-state", "call-first-result"} <= worker.phase_ms.keys()
+    assert {
+        "call-inputs", "call-start-hol", "call-load-state", "call-first-result", "call-deliver-result"
+    } <= worker.phase_ms.keys()
 
 
 def main(

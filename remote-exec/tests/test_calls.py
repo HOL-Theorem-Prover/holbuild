@@ -1026,8 +1026,37 @@ async def test_unknown_saver_is_excluded_from_locality_metrics(http, cache) -> N
     attempt = await take_call(http, call_id)
     tail = (await finish(http, call_id, attempt)).json()
     assert tail["state"] == "done" and tail["outcome"] is None
+    assert tail["saver_hold_end_at"] == tail["ready_at"]
     counts = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
     assert counts["on_host"] == counts["off_host"] == 0
+
+
+@pytest.mark.parametrize("release", ["claim", "memory", "deadline"])
+async def test_proof_receipt_separates_saver_hold_from_queue(
+    http: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+    release: str,
+) -> None:
+    call_id = await start_call(http, point.request("hold-receipt"))
+    ready = coordinator.clock() if release == "claim" else coordinator.clock() - timedelta(seconds=2)
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(records.actions.update().where(records.action_batch == UUID(call_id)).values(ready_at=ready))
+    deadline = ready + timedelta(milliseconds=500)
+    refusal = ready + timedelta(milliseconds=100)
+    if release == "memory":
+        coordinator.clock = lambda: refusal
+        assert (await call_claim(http, kind="check", memory_short=True)).status_code == 204
+    coordinator.clock = lambda: ready if release == "claim" else deadline + timedelta(seconds=1)
+    host = "saver" if release == "claim" else "elsewhere"
+    attempt = await take_call(http, call_id, host)
+    await finish(http, call_id, attempt)
+    tail = (await follow(http, call_id))[-1]
+    [action] = (await batch(http, call_id))["actions"]
+    claim_at = datetime.fromisoformat(action["last_claimed_at"])
+    expected = refusal if release == "memory" else min(deadline, claim_at)
+    assert datetime.fromisoformat(tail["ready_at"]) == ready
+    assert datetime.fromisoformat(tail["saver_hold_end_at"]) == expected
 
 
 async def test_unheld_call_leases_use_the_interruption_allowance(http, point, coordinator: Coordinator) -> None:

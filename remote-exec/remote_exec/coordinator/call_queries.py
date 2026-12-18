@@ -255,7 +255,7 @@ LAST_CLAIM = (
 PROOF_CLAIM = LAST_CLAIM.values(
     attempts=r.action_attempts + 1,
     worker=sa.bindparam("worker", type_=r.string),
-)
+).returning(r.action_last_claimed)
 _held = (r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
 LEASE_CURRENT = sa.select(r.lease_token).where(*_held).with_for_update()
 LEASE_END = r.leases.delete().where(*_held).returning(r.lease_token)
