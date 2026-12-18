@@ -59,7 +59,7 @@ expose = ["Membership", "REFRESH_SECONDS", "check_plain_http"]
 
 [[interfaces]]
 from = ["remote_exec.coordinator"]
-expose = ["ActionStatus", "CallClaim", "CallError", "CallFinish", "CallFrame", "CallHeartbeat", "CallId", "CallMetrics", "CallTail", "Collected", "Cursor", "CursorAck", "PinQuery", "PinRelease", "CheckSummary", "Coordinator", "DATABASE_UNAVAILABLE", "HostReport", "PhaseReport", "ResultMismatch", "Settings", "is_auth_failure"]
+expose = ["ActionStatus", "CallClaim", "CallError", "CallFinish", "CallFrame", "CallHeartbeat", "CallId", "CallMetrics", "CallTail", "EditCallReceipt", "read_call_receipt", "Collected", "Cursor", "CursorAck", "PinQuery", "PinRelease", "CheckSummary", "Coordinator", "DATABASE_UNAVAILABLE", "HostReport", "PhaseReport", "ResultMismatch", "Settings", "is_auth_failure"]
 
 [[interfaces]]
 from = ["remote_exec.worker"]

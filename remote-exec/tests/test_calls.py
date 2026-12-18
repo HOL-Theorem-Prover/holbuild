@@ -379,6 +379,13 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     (await finish(http, point.batch, point.attempt)).raise_for_status()
     frame, tail = await follow(http, point.batch)
     assert json.loads(b64decode(frame["frame"]["content"])) == verdict
+    receipt = (await http.get(f"/v1/calls/{point.batch}/receipt", headers=CLIENT)).json()
+    assert (receipt["state"], receipt["verdict"], receipt["input_key"], receipt["spec_sha256"]) == (
+        "done",
+        "failed",
+        input_key(point.name),
+        descriptor,
+    )
     assert (await collect(http, point.batch, tail["cursor"])).json()["collected"]
 
     newer, _, _ = await fail_edit("newer", input_key(point.name), point.attempt)
@@ -389,6 +396,100 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     )
     assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
     await start_call(http, newer.request(str(uuid4())) + f"checkout={checkout}\n")
+
+
+async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
+    http: httpx.AsyncClient, cache, coordinator: Coordinator
+) -> None:
+    checkout = spec("checkout")
+    record = spec("record")
+    seed = await save_point(http, cache, "seed", checkout=checkout)
+    source = b"Theory edited"
+    file = sha256(source).hexdigest()
+    request = (
+        f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:seed\n"
+        f"action={input_key(seed.name)}\nattempt={seed.attempt}\n"
+        f"checkout={checkout}\nrecord={record}\nfile={file}\nsource={source.hex()}\nprepare=false\n"
+    )
+    call_id = await start_call(http, request)
+    receipt_path = f"/v1/calls/{call_id}/receipt"
+    proof_call = await start_call(http, seed.request(str(uuid4())))
+    assert (await http.get(f"/v1/calls/{proof_call}/receipt", headers=CLIENT)).status_code == 404
+    assert (await http.get(f"/v1/calls/{uuid4()}/receipt", headers=CLIENT)).status_code == 404
+    await http.post(f"/v1/calls/{proof_call}/cancel", headers=CLIENT)
+    first = (await call_claim(http, accept_edits=True)).json()["attempt_token"]
+
+    async def post(attempt: str, seq: int, kind: str, content: dict) -> None:
+        response = await http.post(
+            f"{attempt_path(call_id, attempt)}/frames/{seq}",
+            headers=WORKER,
+            json={"kind": kind, "content": b64encode(json.dumps(content).encode()).decode()},
+        )
+        response.raise_for_status()
+
+    await post(first, 0, "edit-build", {"input_key": input_key("discarded"), "spec_sha256": spec("discarded")})
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(
+            records.attempts.update()
+            .where(records.attempt_token == UUID(first))
+            .values(leased_at=sa.func.now() - timedelta(seconds=8))
+        )
+        await conn.execute(
+            records.leases.update()
+            .where(records.lease_token == UUID(first))
+            .values(expires_at=sa.func.now() - timedelta(seconds=3))
+        )
+    await coordinator.expire_leases()
+    assert (await http.get(receipt_path, headers=CLIENT)).status_code == 409
+    later = coordinator.clock() + timedelta(seconds=30)
+    coordinator.clock = lambda: later
+    replacement = (await call_claim(http, "elsewhere", accept_edits=True)).json()["attempt_token"]
+    key, descriptor = input_key("replacement"), spec("replacement")
+    await post(replacement, 0, "edit-build", {"input_key": key, "spec_sha256": descriptor})
+    await post(
+        replacement,
+        1,
+        "edit-result",
+        {
+            "verdict": "failed",
+            "file": file,
+            "record": record,
+            "action": key,
+            "prepare": False,
+            "detail": "failed proof",
+            "execution_rows": "",
+            "statistics": {"phases_ms": {}, "executions": 0},
+        },
+    )
+    (await finish(http, call_id, replacement)).raise_for_status()
+    receipt = (await http.get(receipt_path, headers=CLIENT)).json()
+    assert (receipt["state"], receipt["outcome"], receipt["verdict"]) == ("done", "off_host", "failed")
+    assert (receipt["input_key"], receipt["spec_sha256"]) == (key, descriptor)
+    assert (receipt["target_host"], receipt["answering_host"]) == ("saver", "elsewhere")
+    assert receipt["attempts"][0] == {
+        "attempt_token": first,
+        "host": "saver",
+        "outcome": "expired",
+        "leased_seconds": 5.0,
+    }
+    second = receipt["attempts"][1]
+    async with coordinator.engine.begin() as conn:
+        leased, ended = (
+            await conn.execute(
+                sa.select(records.attempt_leased, records.attempt_end).where(records.attempt_token == UUID(replacement))
+            )
+        ).one()
+        assert second == {
+            "attempt_token": replacement,
+            "host": "elsewhere",
+            "outcome": "done",
+            "leased_seconds": (ended - leased).total_seconds(),
+        }
+        await conn.execute(
+            records.attempts.update().where(records.attempt_token == UUID(replacement)).values(ended_at=None)
+        )
+    incomplete = await http.get(receipt_path, headers=CLIENT)
+    assert incomplete.status_code == 409 and incomplete.json()["detail"] == "receipt_not_terminal"
 
 
 @pytest.mark.parametrize("settle", ["ready", "export_error", "lease_lost", "build_in_flight"])
@@ -407,6 +508,11 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
         f"action={input_key(seed.name)}\nattempt={seed.attempt}\n"
         f"checkout={checkout}\nrecord={record}\nfile={file}\nsource={source.hex()}\nprepare=false\n",
     )
+    receipt_path = f"/v1/calls/{call_id}/receipt"
+    assert (await http.get(receipt_path)).status_code == 401
+    assert (await http.get(receipt_path, headers=WORKER)).status_code == 401
+    pending = await http.get(receipt_path, headers=CLIENT)
+    assert pending.status_code == 409 and pending.json()["detail"] == "receipt_not_terminal"
     lease = (await call_claim(http, accept_edits=True)).json()
     attempt = lease["attempt_token"]
     path = attempt_path(call_id, attempt)
@@ -442,12 +548,18 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
         frame, tail = await follow(http, call_id)
         assert json.loads(b64decode(frame["frame"]["content"])) == declined
         assert tail["outcome"] == "edit_declined" and tail["publication"] is None
+        receipt = (await http.get(receipt_path, headers=CLIENT)).json()
+        assert (receipt["state"], receipt["outcome"], receipt["verdict"]) == ("failed", "edit_declined", "declined")
+        assert receipt["input_key"] is None and receipt["spec_sha256"] is None
+        assert receipt["target_host"] == receipt["answering_host"] == "saver"
         assert (await batch(http, same))["actions"][0]["state"] == "running"
         return
     assert (await post(0, "edit-build", registration)).is_success
     assert (await post(0, "edit-build", registration)).is_success
     assert (await http.post(f"{path}/heartbeat", headers=WORKER)).is_success
     assert (await post(1, "edit-result", verdict)).is_success
+    pending = await http.get(receipt_path, headers=CLIENT)
+    assert pending.status_code == 409 and pending.json()["detail"] == "receipt_not_terminal"
     assert (await http.post(f"/v1/work/{attempt}/outlined", headers=WORKER)).status_code == 204
     assert UUID(attempt) not in coordinator.outlined_tokens
     same = await submit_text(http, text)
@@ -528,6 +640,21 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
         assert update["frame"]["kind"] == "edit-publication"
         assert json.loads(b64decode(update["frame"]["content"])) == publication
     assert publication["action"] == key
+    response = await http.get(receipt_path, headers=CLIENT)
+    response.raise_for_status()
+    receipt = response.json()
+    assert receipt["call_id"] == call_id
+    assert (receipt["state"], receipt["outcome"], receipt["verdict"]) == ("done", "on_host", "passed")
+    assert (receipt["input_key"], receipt["spec_sha256"]) == (key, descriptor)
+    assert receipt["target_host"] == receipt["answering_host"] == "saver"
+    assert receipt["outputs"] == (outputs if settle == "ready" else None)
+    (attempt_receipt,) = receipt["attempts"]
+    assert attempt_receipt["attempt_token"] == attempt
+    assert attempt_receipt["host"] == "saver"
+    assert attempt_receipt["outcome"] == ("expired" if settle == "lease_lost" else "done")
+    assert attempt_receipt["leased_seconds"] >= 0
+    assert (await collect(http, call_id, tail["cursor"])).json()["collected"]
+    assert (await http.get(receipt_path, headers=CLIENT)).json() == receipt
     if settle == "ready":
         assert publication["status"] == "ready"
         assert publication["outputs"] == outputs
