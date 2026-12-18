@@ -483,7 +483,8 @@ sig
     (edit_state option -> 'a) -> 'a
   val accept_cached : slot -> {generation : string, deps_output_key : string, heap_key : string} ->
                       string -> WorkerInputs.action_spec -> bool
-  val write : slot -> {generation : string, attempt : string, inputs : inputs option, action : Base.theory_action, source : string, source_hash : string,
+  val write : slot -> {generation : string, carry_previous : bool, attempt : string, inputs : inputs option,
+                       action : Base.theory_action, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed_chain : string list, resume_before : int, declaration_ends : int list,
                        theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list, evidence : evidence, points : state list,
@@ -932,7 +933,7 @@ struct
     in Option.getOpt (new_generation slot generation replace, true) end
 
   fun write (slot as {store, path} : slot)
-            {generation, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
+            {generation, carry_previous, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
              resume_before, declaration_ends, theorem_checkpoints, evidence : evidence, points, deps_output_key, heap_key, timeouts, preload_family} =
     let
       val family = TheoryActions.probe_family (#deps_key action) source_hash
@@ -1007,7 +1008,8 @@ struct
         end
     in
       CheckpointStorage.with_store_family_lease store family
-        (fn () => ignore (new_generation slot generation (fn () => publish (read slot))))
+        (fn () => ignore (new_generation slot generation
+          (fn () => publish (if carry_previous then read slot else NONE))))
     end
 end
 
