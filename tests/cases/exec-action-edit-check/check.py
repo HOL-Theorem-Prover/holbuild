@@ -605,7 +605,8 @@ for options in ((), ("--skip-proof-steps",)):
     SCRIPT.write_bytes(text)
     seed = action_specs(*options, "BTheory")["editcheck:BTheory"]
     run = subprocess.run(
-        [BINARY, "--remote-cache", REMOTE, "exec-action", seed.spec, "--checkout", CHECKOUT, "--share-heaps"],
+        [BINARY, "--remote-cache", REMOTE, "exec-action", seed.spec, "--checkout", CHECKOUT, "--share-heaps",
+         "--cache-limit-gb", "100"],
         env={**os.environ, "HOLBUILD_CACHE": str(ROOT / "checkpoint-policy"),
              "HOLBUILD_REMOTE_PREPARATION_TRACE": "ordinary", "HOLBUILD_REMOTE_PREPARATION_RECHECK": "1"},
         capture_output=True, text=True, timeout=90,
