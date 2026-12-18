@@ -161,6 +161,7 @@ use "sml/exec/build_exec_checkpoint_storage.sml";
 use "sml/exec/build_exec_theory_cache.sml";
 use "sml/exec/build_exec_proof_setup.sml";
 use "sml/exec/build_exec_theory_actions.sml";
+use "sml/exec/run_theory_dependencies.sml";
 use "sml/exec/build_exec_local_build.sml";
 use "sml/exec/build_exec_scheduling.sml";
 use "sml/exec/run_inputs.sml";

@@ -10,6 +10,7 @@ local
   structure Status = HolbuildStatus
   structure Plan = HolbuildBuildPlan
   structure Base = HolbuildBuildExecBase
+  structure Deps = HolbuildRunTheoryDependencies
   structure Proof = HolbuildBuildExecProofSetup
   structure Actions = HolbuildBuildExecTheoryActions
   structure Storage = HolbuildBuildExecCheckpointStorage
@@ -26,6 +27,8 @@ local
   structure Session = HolbuildSessionCheckpoints
   structure Toolchain = HolbuildToolchain
   structure Path = OS.Path
+
+  exception RestoreDependencies
 
   datatype operation = Build of string option | Probe of HolbuildCallRequest.point * string
 
@@ -265,9 +268,15 @@ local
         if !notified then () else
           (event emit "deps_loaded" [Status.json_string_field "heap_key" heap_key]; notified := true))
       fun input_key n = Plan.input_key_for keys n
-      fun verify_parents n path =
-        if Actions.dat_parent_hashes_match (Storage.new_file_hash_cache ()) plan n path then ()
-        else missing (input_key n) ("parent outputs changed for " ^ Base.logical_name n)
+      fun verify_parents cached n path =
+        let
+          fun matches view {thy, hash} = List.all (fn actual => actual = hash) (Deps.parent_hashes view thy)
+          val resident = Actions.dat_parent_hashes_match (Storage.new_file_hash_cache ()) plan n path
+        in
+          if resident andalso
+             (case cached of NONE => true | SOME view => List.all (matches view) (Actions.read_dat_parents path))
+          then () else missing (input_key n) ("parent outputs changed for " ^ Base.logical_name n)
+        end
       val allow_timeout_discrepancy = #allow_cache_timeout_discrepancy options
       fun materialize n policy =
         Cache.materialize_theory_cache true allow_timeout_discrepancy project plan (input_key n)
@@ -284,7 +293,7 @@ local
                case materialize dep dep_policy of
                   Cache.CacheMiss => missing (input_key dep) ("missing cached dependency " ^ Base.logical_name dep)
                 | Cache.CacheRestored {proof_timeout, ...} =>
-                    (verify_parents dep (#data_path (Base.theory_outputs dep));
+                    (verify_parents NONE dep (#data_path (Base.theory_outputs dep));
                      Actions.write_metadata false dep_policy proof_timeout
                        project plan keys (input_key dep) toolchain_key dep))
               handle Cache.NonportableTheorySml msg => missing (input_key dep) msg
@@ -296,8 +305,10 @@ local
           fun final (Control.ParentFinal key') = if key' = key then SOME () else NONE
             | final _ = NONE
         in Control.await control final end
+      val deps_restored = ref false
       fun restore_deps () =
-        List.app (fn dep =>
+        if !deps_restored then ()
+        else (List.app (fn dep =>
           if is_late dep then ()
           else
             case #kind (Plan.source_of dep) of
@@ -305,7 +316,9 @@ local
                   if named_late dep then (await_final dep; restore false dep) else restore true dep
               | HolbuildSourceIndex.Sig => lock_theory dep (fn () => Actions.build_sml_like plan dep ".ui")
               | HolbuildSourceIndex.Sml => lock_theory dep (fn () => Actions.build_sml_like plan dep ".uo"))
-          deps
+          deps;
+          deps_restored := true;
+          check ())
       fun observed_phases early path =
         let val {started, outcome, ...} = !(!observation)
         in
@@ -358,7 +371,7 @@ local
           val binding = Cache.cutoff_binding manifest
           val {sig_hash, sml_hash, ...} = Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines manifest)
           val {sml_path, data_path, ...} = Base.theory_outputs node
-          val _ = verify_parents node data_path
+          val _ = verify_parents NONE node data_path
           val suffix = Cache.render_cutoff_fields
             {dat_digest = Storage.written_dat_hash data_path (Base.read_text sml_path),
              sig_sha256 = sig_hash, sml_sha256 = sml_hash, dat_parents = Actions.read_dat_parents data_path}
@@ -382,12 +395,12 @@ local
       fun drop_rejected text =
         if isSome (LocalBuild.cached_parent_rejection dat_cache plan node key text) then drop_cached text
         else ()
-      fun publish extra_path generated_metadata =
+      fun publish cached extra_path generated_metadata =
         let
           val _ = check ()
           val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
           val dat_parents = Actions.read_dat_parents data_path
-          val _ = verify_parents node data_path
+          val _ = verify_parents cached node data_path
           val _ = if null late then () else Option.app drop_rejected (HolbuildCache.get_action cache key)
           val extras = map (fn name => (name, extra_path name))
                            (Base.source_extra_output_declarations plan node)
@@ -452,17 +465,32 @@ local
           val tools = Option.map tool_dir tool_cache
           val unresolved = List.filter (fn (_, key) => not (await (answered key))) missing
         in fn () => (check (); Option.app (fn publish => publish ()) tools; modules unresolved) end
-      fun parents_match recorded =
+      val parent_index = ref NONE
+      fun project_parents () =
+        case !parent_index of
+            SOME parents => parents
+          | NONE =>
+              let
+                val parents = List.foldl (fn (dep, parents) =>
+                  let val name = Actions.theory_name_from_logical (Base.logical_name dep)
+                  in Binarymap.insert (parents, name, dep :: getOpt (Binarymap.peek (parents, name), [])) end)
+                  (Binarymap.mkDict String.compare) theory_deps
+              in parent_index := SOME parents; parents end
+      fun parents_match cached recorded =
         let
+          val hashes = Storage.new_file_hash_cache ()
+          val project_parents = project_parents ()
           fun matches (parent, hash) =
-            let
-              fun named dep = Actions.theory_name_from_logical (Base.logical_name dep) = parent
-              fun matches_hash path = Storage.cached_file_hash dat_cache path = SOME hash
-            in
-              case List.filter named theory_deps of
-                  [] => Storage.installed_parent_matches (#holdir tc) (parent, hash)
-                | deps => List.all (matches_hash o #data_path o Base.theory_outputs) deps
-            end
+            case Binarymap.peek (project_parents, parent) of
+                NONE => Storage.installed_parent_matches (#holdir tc) (parent, hash)
+              | SOME deps =>
+                  case cached of
+                      SOME view => (case Deps.parent_hashes view parent of
+                                      [] => false
+                                    | actual => List.all (fn value => value = hash) actual)
+                    | NONE =>
+                        List.all (fn dep => Storage.cached_file_hash hashes (#data_path (Base.theory_outputs dep))
+                                             = SOME hash) deps
         in List.all matches recorded end
       fun run_probe (point : HolbuildCallRequest.point) script =
         let
@@ -486,7 +514,7 @@ local
               val _ = if not has_base then raise Options.Error "the probe point has a different toolchain"
                       else if source_name_key <> Actions.point_source_name_key action then
                         raise Options.Error "the probe point has a different source name"
-                      else if not (parents_match parents) then
+                      else if not (parents_match NONE parents) then
                         raise Options.Error "parent outputs have changed since the probe point was saved"
                       else ()
               val boot = HolbuildTempPath.temporary "probe-script" ^ ".sml"
@@ -536,15 +564,22 @@ local
           (SavedPoint.wait check_probe point; SavedPoint.with_state check_probe session_modules point run)
           handle SavedPoint.Unavailable msg => unavailable msg
         end
-      fun plain edit_base checkpoint_root =
+      fun plain edit_base cached checkpoint_root =
         let
-          val heap_key = Proof.dependency_context_key project toolchain_key plan keys node
+          val selected_parents = ref []
+          val reported_parents = ref NONE
+          fun require_restored () = if !deps_restored then () else raise RestoreDependencies
+          val cached_key = Option.map Deps.output_key cached
+          val heap_key =
+            case cached_key of
+                SOME _ => Proof.dependency_context_key_for_outputs toolchain_key plan keys node cached_key
+              | NONE => Proof.dependency_context_key project toolchain_key plan keys node
           val action = Actions.theory_action root plan keys toolchain_key heap_key node
           val stage = Actions.action_stage root action
           val marker = Path.concat (stage, Base.deps_loaded_marker)
           val _ = Base.remove_file marker
           val source = Base.read_text (#source_file action)
-          val finish_aux = aux true theory_deps (#loads action)
+          val finish_aux = if !deps_restored then aux true theory_deps (#loads action) else fn () => ()
           val checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action source
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
           val checked = marked orelse isSome edit_base
@@ -554,7 +589,10 @@ local
                  Proof.trknl_enabled policy orelse Toolchain.kernel_variant_tracing (#kernel_variant tc) orelse
                  isSome (Base.cache_only_restriction node)) andalso Proof.checkpoint_enabled policy
           val deps_output_key =
-            if checked orelse shared_preload then Proof.deps_output_key project toolchain_key plan node else NONE
+            case cached_key of
+                SOME _ => cached_key
+              | NONE => if checked orelse shared_preload
+                        then Proof.deps_output_key project toolchain_key plan node else NONE
           fun input_key heap = HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs tc action)
           val worker_key =
             if (shared_preload orelse (session andalso checked)) andalso isSome deps_output_key then
@@ -589,8 +627,10 @@ local
                 val evidence = Checked.read_evidence declaration_path
                 val points = Checked.read_points store family
                   {action = action, deps_output_key = deps_key, handles = handles}
+                val parents = Checked.recorded_parents evidence points
+                val _ = if isSome (!reported_parents) then () else reported_parents := SOME parents
               in
-                if parents_match (Checked.recorded_parents evidence points)
+                if parents_match (if !deps_restored then NONE else cached) parents
                 then Checked.with_slot checkpoint_cache checkout identity (fn slot =>
                   Checked.write slot
                     {generation = Actions.run_stamp start, attempt = "", inputs = NONE, action = action,
@@ -617,14 +657,36 @@ local
                        then Failure.ActionFailed (Failure.ScriptFailure, msg) else e
                    | NONE => e)
             | script_failure e = e
-          fun proved ({log, handles, executions, ...} : Actions.verdict_event) =
-            (check (); loaded heap_key; send_verdict (observed_phases true log) handles (proof_time (String.tokens (fn c => c = #"\n") executions)) NONE "";
-             export_start := SOME (Time.now ()))
+          fun verify_resume path =
+            Option.app (fn view =>
+              case !reported_parents of
+                  SOME parents =>
+                    if Deps.revalidate view andalso parents_match cached (!selected_parents @ parents) andalso
+                       not (Diagnostics.log_names_missing_file (fn _ => true) path)
+                    then () else raise RestoreDependencies
+                | NONE => raise RestoreDependencies) cached
+          fun prepare_export () =
+            if check_only orelse !deps_restored then ()
+            else
+              (restore_deps ();
+               if Proof.deps_output_key project toolchain_key plan node = cached_key andalso
+                  parents_match NONE (!selected_parents @ getOpt (!reported_parents, []))
+               then () else raise RestoreDependencies)
+          fun proved ({log, handles, executions, parents, failure} : Actions.verdict_event) =
+            (reported_parents := SOME parents;
+             case failure of
+                 SOME _ => ()
+               | NONE =>
+                   (check (); verify_resume log; prepare_export (); loaded heap_key;
+                    send_verdict (observed_phases true log) handles
+                      (proof_time (String.tokens (fn c => c = #"\n") executions)) NONE "";
+                    export_start := SOME (Time.now ())))
           fun execute resume =
             let
               fun run directory selected = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
                 LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
-                  (fn () => ()) observe observer (SOME {edit = false, report = proved}) NONE NONE false policy
+                  require_restored observe observer
+                  (SOME {edit = false, report_parents = isSome cached, report = proved}) NONE NONE false policy
                   tc root directory context resume action {original_source = source, script_source = source} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
@@ -636,9 +698,10 @@ local
                 else with_temporary_checkpoints (fn temporary =>
                   restore key temporary (fn () => LocalBuild.action_checkpoints tc policy temporary action source))
               fun with_preload () =
-                case Option.mapPartial try_preload preload_key of
-                    SOME result => result
-                  | NONE => run checkpoint_root checkpoints
+                (require_restored ();
+                 case Option.mapPartial try_preload preload_key of
+                     SOME result => result
+                   | NONE => run checkpoint_root checkpoints)
             in
               case resume of
                   NONE => with_preload ()
@@ -646,10 +709,11 @@ local
                 | _ => run checkpoint_root checkpoints
             end
           fun resume_edit NONE = execute (SOME Actions.ReplayEdit)
-            | resume_edit (SOME ({resume, modules, deps_heap, ...} : Checked.edit_state)) =
+            | resume_edit (SOME ({resume, modules, deps_heap, parents} : Checked.edit_state)) =
                 let
                   fun run () =
-                    (Option.app (fn file => restored_heap file (map #file modules)) deps_heap;
+                    (selected_parents := parents;
+                     Option.app (fn file => restored_heap file (map #file modules)) deps_heap;
                      execute (SOME resume))
                 in
                   if session then
@@ -666,7 +730,8 @@ local
           fun finish_capture () =
             (retain_preload () handle e => (release_capture (); raise e)) before release_capture ()
           val metadata =
-            (case (edit_base, deps_output_key) of
+            (Base.report_missing_loads := isSome cached;
+             (case (edit_base, deps_output_key) of
                  (SOME base, SOME deps_key) =>
                    if Proof.checkpoint_enabled policy andalso Actions.checkpoint_source_reusable policy action then
                      Checked.with_slot checkpoint_cache checkout identity (fn slot =>
@@ -674,18 +739,29 @@ local
                          {action = action, source = source, first_changed = size source,
                           deps_output_key = deps_key, heap_key = valOf checked_key,
                           declaration_ends = declaration_ends, requested_timeouts = Proof.proof_timeouts policy,
-                          theorem_checkpoints = #theorem_checkpoints checkpoints, parents_match = parents_match}
+                          theorem_checkpoints = #theorem_checkpoints checkpoints,
+                          parents_match = fn parents =>
+                            if parents_match cached parents then true
+                            else (require_restored (); false)}
                          resume_edit)
                    else execute (SOME Actions.ReplayEdit)
                | (SOME _, NONE) => execute (SOME Actions.ReplayEdit)
                | (NONE, _) => execute NONE)
-            handle e => (finish_capture (); raise script_failure e)
+             before Base.report_missing_loads := false)
+            handle e =>
+              (Base.report_missing_loads := false;
+               finish_capture ();
+               case e of
+                   RestoreDependencies => raise e
+                 | _ => (if !verdict_sent then () else verify_resume log;
+                         raise script_failure e))
+          val _ = if !verdict_sent then () else (verify_resume log; prepare_export ())
           val _ = finish_capture ()
           val _ = if Proof.checkpoint_saves_enabled policy
                   then Proof.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ()
           val _ = finish_aux ()
           val _ = LocalBuild.finish_theory project plan node action policy metadata
-          val published = if check_only then NONE else SOME (publish (Plan.extra_output_path node) metadata)
+          val published = if check_only then NONE else SOME (publish cached (Plan.extra_output_path node) metadata)
         in
           Option.map (fn manifest => (manifest, Option.map millis (!export_start))) published
         end
@@ -838,7 +914,7 @@ local
                   val _ = finish_aux ()
                 in
                   Cache.write_local_theory_manifests plan node generated_metadata;
-                  SOME (publish (Base.staged_extra_output_path stage) generated_metadata,
+                  SOME (publish NONE (Base.staged_extra_output_path stage) generated_metadata,
                         SOME (hol_export + millis export_started))
                 end
               fun clean_stage () = Base.remove_tree (#stage_root result)
@@ -850,6 +926,15 @@ local
         end
       fun build edit_base =
         let
+          val cached =
+            if isSome edit_base andalso not (null deps) andalso null late andalso not forced andalso Proof.checkpoint_enabled policy
+            then Deps.resolve {cache = cache, project = project, plan = plan, toolchain_key = toolchain_key,
+                               deps = deps, input_key = input_key,
+                               policy = Actions.checkpoint_policy_for_node options project,
+                               allow_timeout_discrepancy = allow_timeout_discrepancy}
+            else NONE
+          val _ = if isSome cached then check () else restore_deps ()
+          fun plain_build cached = with_checkpoint_root (plain edit_base cached)
           val _ = check ()
           val _ = if check_only then ()
                   else Base.claim_extra_outputs project plan node (Base.source_extra_output_paths plan node)
@@ -877,10 +962,12 @@ local
                    if !verdict_sent then raise e
                    else if List.exists is_late theory_deps then
                      raise LocalBuild.AheadAbandoned ("speculative run failed: " ^ Schedule.build_error_message e)
-                   else with_checkpoint_root (plain edit_base))
+                   else plain_build NONE)
               in speculative () handle e as Base.Error _ => fallback e
                                      | e as Base.ErrorWithDebugArtifacts _ => fallback e end
-            else with_checkpoint_root (plain edit_base)
+            else plain_build cached
+                 handle RestoreDependencies =>
+                   (observe (ref Cache.unstarted_child); restore_deps (); plain_build NONE)
           val (built_timeout, published) =
             case restored of
                 Cache.CacheMiss => (Proof.tactic_timeout policy, build ())
@@ -935,9 +1022,9 @@ local
     in
       lock_theory node (fn () =>
         (check ();
-         restore_deps ();
-         check ();
-         case operation of Build edit_base => build edit_base | Probe (point, script) => run_probe point script)
+         case operation of
+             Build edit_base => build edit_base
+           | Probe (point, script) => (restore_deps (); run_probe point script))
         handle e => report_failure e)
     end
 in

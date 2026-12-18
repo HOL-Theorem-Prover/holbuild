@@ -1151,15 +1151,22 @@ fun generated_theory_loads resolve {parents, mldeps} =
     map #2 (HolbuildBuildPlan.sort_by_load_order #1 (Base.unique_by #2 (map load names)))
   end
 
+fun theory_load_manifests plan node generated_metadata =
+  let
+    val {sig_path, sml_path, theory_ui, theory_uo, ...} = Base.theory_outputs node
+  in
+    [(theory_ui, [sig_path]),
+     (theory_uo, generated_theory_loads (plan_load_stem plan) generated_metadata @ [sml_path])]
+  end
+
 fun write_local_theory_manifests plan node generated_metadata =
   let
-    val {sig_path, sml_path, script_uo, theory_ui, theory_uo, ...} = Base.theory_outputs node
-    val theory_loads = generated_theory_loads (plan_load_stem plan) generated_metadata
+    val {script_uo, ...} = Base.theory_outputs node
     val script_loads =
       map Base.load_name (Base.ordered_loads plan node Base.load_stem (HolbuildBuildPlan.direct_project_deps plan node))
   in
-    Base.write_object_manifest theory_ui [sig_path];
-    Base.write_object_manifest theory_uo (theory_loads @ [sml_path]);
+    List.app (fn (path, lines) => Base.write_object_manifest path lines)
+      (theory_load_manifests plan node generated_metadata);
     Base.write_object_manifest script_uo (script_loads @ [Base.source_file node])
   end
 
@@ -1193,20 +1200,9 @@ val cache_key_role = "source/dependency key"
    the declared extra outputs (any, given NONE), a trace when one is required, and a timeout
    contract at least as strict as the one requested.  Raises
    `Error "cache entry not found"` on a miss. *)
-fun checked_cache_entry_with preferred allow_timeout_discrepancy {root, input_key, subject, expected_extra_outputs,
-                                                  requested_timeout, require_trace} =
+fun validated_cache_entry allow_timeout_discrepancy
+      {input_key, expected_extra_outputs, requested_timeout, require_trace} manifest_text =
   let
-    val manifest = HolbuildCache.action_manifest root input_key
-    val manifest_text =
-      case ensure_local_cache_entry_with preferred
-             (manifest_timeout_satisfies allow_timeout_discrepancy requested_timeout) root input_key of
-          SOME text => text
-        | NONE => (cache_trace ("cache miss: " ^ subject ^ " " ^ cache_key_role ^ "=" ^ input_key ^ " (no manifest)");
-                   raise Base.Error "cache entry not found")
-    val _ =
-      case transient_stage_mldep_in_manifest manifest_text of
-          SOME dep => transient_cache_manifest_error root input_key manifest manifest_text dep
-        | NONE => ()
     val manifest_lines = cache_manifest_lines manifest_text
     val blobs as {extra_hashes, trace_hash, ...} = cache_manifest_blobs_from_lines input_key manifest_lines
     val _ =
@@ -1226,6 +1222,26 @@ fun checked_cache_entry_with preferred allow_timeout_discrepancy {root, input_ke
                         timeout_text proof_timeout ^ ", requested " ^ timeout_text requested_timeout)
   in
     {blobs = blobs, proof_timeout = proof_timeout, manifest_text = manifest_text}
+  end
+
+fun checked_cache_entry_with preferred allow_timeout_discrepancy {root, input_key, subject, expected_extra_outputs,
+                                                  requested_timeout, require_trace} =
+  let
+    val manifest = HolbuildCache.action_manifest root input_key
+    val manifest_text =
+      case ensure_local_cache_entry_with preferred
+             (manifest_timeout_satisfies allow_timeout_discrepancy requested_timeout) root input_key of
+          SOME text => text
+        | NONE => (cache_trace ("cache miss: " ^ subject ^ " " ^ cache_key_role ^ "=" ^ input_key ^ " (no manifest)");
+                   raise Base.Error "cache entry not found")
+    val _ =
+      case transient_stage_mldep_in_manifest manifest_text of
+          SOME dep => transient_cache_manifest_error root input_key manifest manifest_text dep
+        | NONE => ()
+  in
+    validated_cache_entry allow_timeout_discrepancy
+      {input_key = input_key, expected_extra_outputs = expected_extra_outputs,
+       requested_timeout = requested_timeout, require_trace = require_trace} manifest_text
   end
 
 val checked_cache_entry = checked_cache_entry_with NONE

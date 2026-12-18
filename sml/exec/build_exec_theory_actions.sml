@@ -789,7 +789,7 @@ fun theory_name_from_logical logical =
 
 (* Callers prepare the stage before choosing the final dependency context,
    so staged files here must not depend on parent outputs. *)
-fun prepare_theory_stage_with_verdict verdict_ready edit_parents speculative check_only marked tc root (action : Base.theory_action) =
+fun prepare_theory_stage_with_verdict verdict_ready edit_parents editing speculative check_only marked tc root (action : Base.theory_action) =
   let
     val stage_root = Storage.stage_root_at root (#input_key action)
     val stage = action_stage root action
@@ -812,7 +812,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents speculative che
     Base.write_child_policy_with {module_cache = not speculative orelse !Base.speculative_module_cache orelse HolbuildActionSandbox.active ()} tc
       (Path.concat(stage, "holbuild-child-policy.sml"));
     Base.write_theory_script_start
-      (if isSome edit_parents then NONE else Option.map (fn _ => theory_name_from_logical (#logical action)) verdict_ready)
+      (if editing then NONE else Option.map (fn _ => theory_name_from_logical (#logical action)) verdict_ready)
       edit_parents marked (Path.concat(stage, Base.script_start_file)) (#source_file action);
     Base.write_theory_exporter
       {sig_path = Storage.staged_theory_file stage (#logical action) ".sig",
@@ -822,7 +822,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents speculative che
        pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready, edit_parents = edit_parents}
   end
 
-val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE
+val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE false
 
 (* Set for the next run_theory_action on the same thread: the theory child
    exec-action or a local pipelined build started ahead of the action's
@@ -1076,7 +1076,7 @@ fun write_probe_config policy (action : Base.theory_action)
 type verdict_event =
   {log : string, handles : string list, executions : string, parents : (string * string) list,
    failure : string option}
-type verdict_observer = {edit : bool, report : verdict_event -> unit}
+type verdict_observer = {edit : bool, report_parents : bool, report : verdict_event -> unit}
 
 fun run_theory_action_once check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context resume (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
@@ -1089,7 +1089,10 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
     val stage_root = Storage.stage_root_at root input_key
     val stage = action_stage root action
     val verdict_ready = Option.map (fn _ => Path.concat (stage, "holbuild-verdict-ready")) on_verdict
-    val edit_parents = if Option.map #edit on_verdict = SOME true then SOME (Path.concat(stage, "holbuild-edit-parents")) else NONE
+    val editing = Option.map #edit on_verdict = SOME true
+    val edit_parents =
+      if Option.map #report_parents on_verdict = SOME true
+      then SOME (Path.concat(stage, "holbuild-edit-parents")) else NONE
     fun current_parents path =
       let
         fun parent line =
@@ -1119,7 +1122,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
     val attached = take_attached_child ()
     val preloaded = take_preloaded_child ()
     val _ = if Option.isSome attached orelse Option.isSome preloaded then ()
-            else prepare_theory_stage_with_verdict verdict_ready edit_parents speculative (ProofSetup.checks_only policy)
+            else prepare_theory_stage_with_verdict verdict_ready edit_parents editing speculative (ProofSetup.checks_only policy)
                    (ProofSetup.probe_points_enabled policy) tc root action
     (* A script can read its own source even when the child runs only a suffix. *)
     val _ = Base.write_text staged_source original_source
@@ -1529,7 +1532,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
                 (SOME ready, SOME {report, ...}) =>
                   let
                     val failure_ready =
-                      Option.map (fn _ => Path.concat (stage, "holbuild-edit-failure-ready")) edit_parents
+                      if editing then SOME (Path.concat (stage, "holbuild-edit-failure-ready")) else NONE
                   in await_verdict ready failure_ready report
                        (start_in_background (fn () => run (Option.map TheoryCache.EditFailure failure_ready)))
                   end
@@ -1566,7 +1569,8 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
          in
            (case (on_verdict, edit_parents) of
                 (SOME {report, ...}, SOME path) =>
-                  if not (!passed orelse !failed_reported) andalso checked andalso Storage.file_exists path then
+                  if not (!passed orelse !failed_reported orelse invalid_state orelse invalid_resume) andalso
+                     (checked orelse not editing) andalso Storage.file_exists path then
                     let
                       val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
                     in report {log = build_log, handles = [], executions = read_executions (),
@@ -1653,7 +1657,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
       end
   end
 
-fun run_theory_action check_cancelled observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
+fun run_theory_action check_cancelled retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
                       tc root checkpoint_root base_context resume action
                       sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
@@ -1670,8 +1674,9 @@ fun run_theory_action check_cancelled observe_child observe_checked on_verdict e
   in
     case resume of
         SOME (CheckedFailedPoint saved) =>
-          if usable saved then (run resume handle Base.RetryInvalidCheckpoint => run (SOME ReplayEdit))
-          else run (SOME ReplayEdit)
+          if usable saved then
+            (run resume handle Base.RetryInvalidCheckpoint => (retrying (); run (SOME ReplayEdit)))
+          else (retrying (); run (SOME ReplayEdit))
       | _ => run resume
   end
 
@@ -1689,13 +1694,9 @@ fun write_empty_ui_if_needed plan node =
   if has_signature_companion plan node then ()
   else Base.write_object_manifest (Base.one_with_suffix ".ui" (#objects (Base.source_artifacts node))) []
 
-fun sml_like_manifest_lines plan node stem =
-  map Base.load_name (Base.ordered_loads plan node (stem o Base.load_stem) (HolbuildBuildPlan.direct_project_deps plan node)) @
-  [Base.source_file node]
-
 fun write_sml_like_manifest plan node output_suffix place stem =
   Base.write_object_manifest (place (Base.one_with_suffix output_suffix (#objects (Base.source_artifacts node))))
-    (sml_like_manifest_lines plan node stem)
+    (Base.sml_like_manifest_lines plan node stem)
 
 (* Whether ML node NODE's installed load manifests are what build_sml_like
    would write now.  They name absolute paths (the source, which for HOL's own
@@ -1707,7 +1708,7 @@ fun sml_like_manifests_current plan node =
     fun current output_suffix =
       let
         val path = Base.one_with_suffix output_suffix (#objects (Base.source_artifacts node))
-        val text = KV.render (sml_like_manifest_lines plan node (fn stem => stem))
+        val text = KV.render (Base.sml_like_manifest_lines plan node (fn stem => stem))
       in
         List.all (fn path => Base.read_text path = text handle IO.Io _ => false)
                  [path, Base.hfs_remapped_path path]

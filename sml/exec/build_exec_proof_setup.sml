@@ -604,7 +604,7 @@ fun parallel_all width work items =
    extra outputs.  An ML library's load manifest only names its source, so a
    library's own inputs stand in for its content.  What a dependency loads in
    turn is in the dependent's closure too, with its own digest. *)
-fun output_digest_parts toolchain_key plan node =
+fun output_digest_parts has_trace toolchain_key plan node =
   let
     (* HOL's loader reads the remapped copies, which are separate files. *)
     fun with_remapped files =
@@ -624,7 +624,7 @@ fun output_digest_parts toolchain_key plan node =
                    ([("dat", data_path, NONE), ("sig", sig_path, NONE), ("sml", sml_path, NONE),
                      ("ui", theory_ui, owner sig_path NONE (fn () => [])),
                      ("uo", theory_uo, owner sml_path NONE (fn () => []))] @
-                    (if Storage.file_exists trace_path then [("trace", trace_path, NONE)] else [])) @
+                    (if has_trace trace_path then [("trace", trace_path, NONE)] else [])) @
                  extras)
           end
       | _ =>
@@ -656,6 +656,56 @@ fun output_digest_parts toolchain_key plan node =
           end
   end
 
+fun output_digest lines =
+  HolbuildToolchain.hash_text (KV.render ("holbuild-output-digest-v1" :: lines))
+
+fun cache_output_digest project toolchain_key plan node theory =
+  let
+    val root = Base.project_artifact_root project
+    val (trace, theory_hash, manifests) =
+      case theory of
+          SOME {dat, sig_hash, sml_hash, trace_hash, extra_hashes, parents, mldeps} =>
+            (isSome trace_hash,
+             [("dat", dat), ("sig", sig_hash), ("sml", sml_hash)] @
+             (case trace_hash of NONE => [] | SOME hash => [("trace", hash)]) @
+             map (fn (name, hash) => ("extra " ^ name, hash)) extra_hashes,
+             TheoryCache.theory_load_manifests plan node {parents = parents, mldeps = mldeps})
+        | NONE => (false, [], [])
+    val (lines, files) = output_digest_parts (fn _ => trace) toolchain_key plan node
+    val (_, possible_trace) = output_digest_parts (fn _ => true) toolchain_key plan node
+    (* Respect installed outputs, whose contents can differ from the cache. *)
+    val _ = if List.exists (fn (_, path, _) => Storage.file_exists path) possible_trace
+            then raise Base.Error "dependency outputs already installed" else ()
+    fun object_lines path =
+        case #kind (HolbuildBuildPlan.source_of node) of
+            HolbuildSourceIndex.Sml =>
+              if Base.has_suffix ".ui" path then
+                (case List.find (fn candidate =>
+                   #kind (HolbuildBuildPlan.source_of candidate) = HolbuildSourceIndex.Sig andalso
+                   Base.package candidate = Base.package node)
+                   (HolbuildBuildPlan.lookup plan (Base.logical_name node)) of
+                     SOME signature_node => Base.sml_like_manifest_lines plan signature_node (fn stem => stem)
+                   | NONE => [])
+              else Base.sml_like_manifest_lines plan node (fn stem => stem)
+          | _ => Base.sml_like_manifest_lines plan node (fn stem => stem)
+    fun file_line (role, path, owner) =
+      let
+        val remapped = String.isPrefix "remapped " role
+        val original_role = if remapped then String.extract (role, size "remapped ", NONE) else role
+        val hash =
+          case owner of
+              SOME owner =>
+                let
+                  val manifest =
+                    if isSome theory then
+                      #2 (valOf (List.find (fn (name, _) =>
+                          (if remapped then Base.hfs_remapped_path name else name) = path) manifests))
+                    else object_lines path
+                in Base.load_manifest_hash root (SOME owner) (Base.manifest_text manifest) end
+            | NONE => #2 (valOf (List.find (fn (name, _) => name = original_role) theory_hash))
+      in role ^ " " ^ hash end
+  in output_digest (lines @ map file_line files) end
+
 (* Files are often out of the page cache, so parallel reads avoid waiting for each in turn. *)
 fun files_sha256_in_parallel root files =
   let
@@ -686,7 +736,7 @@ fun output_digests project toolchain_key plan nodes =
     val parts =
       List.mapPartial
         (fn node =>
-            let val (lines, files) = output_digest_parts toolchain_key plan node
+            let val (lines, files) = output_digest_parts Storage.file_exists toolchain_key plan node
             in
               if List.all (fn (_, path, _) => Storage.file_exists path) files
               then SOME (node, lines, files)
@@ -714,9 +764,7 @@ fun output_digests project toolchain_key plan nodes =
           let
             val (file_lines, hashes) = file_lines files hashes
           in
-            (node,
-             HolbuildToolchain.hash_text
-               (KV.render ("holbuild-output-digest-v1" :: lines @ file_lines))) ::
+            (node, output_digest (lines @ file_lines)) ::
             digest rest hashes
           end
   in
@@ -729,6 +777,16 @@ fun remember_output_digests project toolchain_key plan nodes =
   in
     List.app (fn (node, digest) => HolbuildBuildPlan.remember_output_digest plan node digest) digests;
     digests
+  end
+
+fun render_deps_output_key deps digest =
+  let
+    fun line dep = Option.map (fn hash => HolbuildBuildPlan.key dep ^ " " ^ hash) (digest dep)
+    val lines = map line deps
+  in
+    if List.all Option.isSome lines then
+      SOME (HolbuildToolchain.hash_text (KV.render ("holbuild-deps-output-v1" :: map valOf lines)))
+    else NONE
   end
 
 fun deps_output_key_with fresh plan node =
@@ -745,14 +803,7 @@ fun deps_output_key_with fresh plan node =
         | NONE =>
             Option.map #2
               (List.find (fn (node, _) => HolbuildBuildPlan.key node = HolbuildBuildPlan.key dep) computed)
-    fun line dep = Option.map (fn digest => HolbuildBuildPlan.key dep ^ " " ^ digest) (digest dep)
-    val lines = map line deps
-  in
-    if List.all Option.isSome lines then
-      SOME (HolbuildToolchain.hash_text
-              (KV.render ("holbuild-deps-output-v1" :: map valOf lines)))
-    else NONE
-  end
+  in render_deps_output_key deps digest end
 
 (* build_one invalidates the digest after the outputs become final. *)
 fun deps_output_key project toolchain_key plan node =
@@ -763,8 +814,8 @@ fun deps_output_key project toolchain_key plan node =
 fun probe_deps_output_key project toolchain_key plan node =
   deps_output_key_with (output_digests project toolchain_key plan) plan node
 
-fun dependency_context_key project toolchain_key plan keys node =
-  case deps_output_key project toolchain_key plan node of
+fun dependency_context_key_for_outputs toolchain_key plan keys node outputs =
+  case outputs of
       NONE => dependency_input_context_key toolchain_key plan keys node
     | SOME outputs_key =>
         let
@@ -786,6 +837,10 @@ fun dependency_context_key project toolchain_key plan keys node =
                   key
                 end
         end
+
+fun dependency_context_key project toolchain_key plan keys node =
+  dependency_context_key_for_outputs toolchain_key plan keys node
+    (deps_output_key project toolchain_key plan node)
 
 fun plain_source_from_checkpoint source_name source_text start_offset =
   String.concat

@@ -614,6 +614,10 @@ fun load_name (LoadTheory name) = name
   | load_name (LoadLibrary name) = name
   | load_name (LoadObject stem) = stem
 
+fun sml_like_manifest_lines plan node stem =
+  map load_name (ordered_loads plan node (stem o load_stem) (HolbuildBuildPlan.direct_project_deps plan node)) @
+  [source_file node]
+
 (* Where a preload asks the parent to take the deps heap it saved, and waits
    until the parent removes the request (with_deps_heap_capture). *)
 fun deps_heap_capture_request deps_loaded = deps_loaded ^ ".capture"

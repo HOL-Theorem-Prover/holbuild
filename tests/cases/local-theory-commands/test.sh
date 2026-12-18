@@ -754,7 +754,7 @@ def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(ses
     return verdict
 
 session_source = """open HolKernel Parse boolLib bossLib ParentTheory listRangeTheory integerTheory;
-val _ = LocalLib.identity ();
+val _ = LocalLib.identity ParentFacts.fact;
 val _ = new_theory "Session";
 Theorem first: parent
 Proof
@@ -772,6 +772,12 @@ for root, attempt_cache in zip(session_roots, session_caches, strict=True):
     shutil.copy("holproject.toml", root)
     shutil.copytree("src", root / "src")
     shutil.copytree("data", root / "data")
+    with (root / "src/ParentScript.sml").open("a") as script:
+        script.write("""
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["parent.txt"];
+val _ = let val out = TextIO.openOut "parent.txt" in TextIO.closeOut out end;
+""")
     parent_built = session_command(root, attempt_cache, "build", "ParentTheory", "integerTheory")
     assert parent_built.returncode == 0, parent_built
     (attempt_cache / "hol-toolchains").unlink()
@@ -959,7 +965,96 @@ parent_dat.write_bytes(original_dat)
 
 session_run(second_root, second_cache, *probe_flags, expected=4)
 session_plan(second_root, second_cache, "--plan-out", str(session_handoff))
+# Keep the checked slot from an ordinary materialized run and recreate the empty
+# object tree of a fresh attempt. Acceptance binds all three dependency keys.
+index, = session.glob("checkpoint-store/checked-index.lease/*/current")
+baseline_index = index.read_text()
+objects = second_root / ".holbuild/obj"
+hol_objects = second_root / ".holbuild/packages/hol/obj"
+parent_extra = second_root / "src/parent.txt"
+
+def remove_dependency_outputs():
+    shutil.rmtree(objects)
+    shutil.rmtree(hol_objects)
+    parent_extra.unlink(missing_ok=True)
+
+def assert_no_dependency_outputs():
+    for directory in (objects, hol_objects):
+        assert not list(directory.rglob("*.dat")) and not list(directory.rglob("*.uo"))
+    assert not parent_extra.exists()
+
+def dependency_keys(index_text):
+    fields = dict(line.split("=", 1) for line in index_text.splitlines() if "=" in line)
+    return tuple(fields[key] for key in ("deps_output_key", "deps_key", "heap_key"))
+
+remove_dependency_outputs()
+failing_source = passing.replace(">- simp[]", ">- NO_TAC")
+second_script.write_text(failing_source)
+warm_failed = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", base_sha, expected=1)
+assert not warm_failed["ok"] and warm_failed["resume_kind"] == "context", warm_failed
+assert_no_dependency_outputs()
+index.write_text(baseline_index)
+
+second_script.write_text(passing)
+warm_passed = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", base_sha)
+assert warm_passed["resume_kind"] == "context", warm_passed
+assert_no_dependency_outputs()
+assert dependency_keys(index.read_text()) == dependency_keys(baseline_index), index.read_text()
+index.write_text(baseline_index)
+
+parents = json.loads(session_command(second_root, second_cache, "plan", "--json", "ParentTheory").stdout)
+parent_key = next(node["input_key"] for node in parents["nodes"] if node["id"] == "ParentTheory")
+parent_manifest = second_cache / "actions" / parent_key / "manifest"
+dat_hash, = re.findall(r"^blob dat ([0-9a-f]+)$", parent_manifest.read_text(), re.MULTILINE)
+parent_blob = second_cache / "blobs" / dat_hash
+for artifact, replacement in ((parent_manifest, None), (parent_blob, None), (parent_blob, b"corrupt")):
+    held = artifact.with_suffix(".held")
+    artifact.rename(held)
+    if replacement is not None:
+        artifact.write_bytes(replacement)
+    try:
+        failed = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", base_sha, expected=3)
+        assert failed["missing"] == ["theory " + parent_key], failed
+        assert list(objects.rglob("LocalLib.uo")), "ordinary restore did not run"
+    finally:
+        held.replace(artifact)
+    remove_dependency_outputs()
+
+if sys.platform == "linux":
+    gate = temp / "dependency-verdict-gate"
+    os.mkfifo(gate)
+    second_script.write_text(passing + f'val _ = TextIO.closeIn (TextIO.openIn "{gate}");\n')
+    key = session_plan(second_root, second_cache)
+    command = [bin_path, "--cache-dir", str(second_cache), "run-theory", "--holdir", str(second_holdir),
+               "--target", "SessionTheory", "--input-key", key, "--event-fd", "1",
+               marked, "--session-checkpoints", str(session), "--check-only", "--edit-base-sha", base_sha]
+
+    def remove_live_manifest(event, _send):
+        if event["type"] == "deps_loaded":
+            assert_no_dependency_outputs()
+            parent_manifest.rename(parent_manifest.with_suffix(".held"))
+            gate.open("w").close()
+
+    try:
+        code, events, diagnostics = streamed("SessionTheory", key, cwd=second_root, command=command,
+                                             react=remove_live_manifest)
+        assert code == 3 and [event["type"] for event in events] == ["deps_loaded", "failed"], (events, diagnostics)
+        assert events[-1]["missing"] == ["theory " + parent_key], events
+        assert list(objects.rglob("LocalLib.uo")), "verdict revalidation did not fall back to restore"
+    finally:
+        held = parent_manifest.with_suffix(".held")
+        if held.exists():
+            held.replace(parent_manifest)
+    remove_dependency_outputs()
+    second_script.write_text(passing)
+    index.write_text(baseline_index)
+    session_plan(second_root, second_cache, "--plan-out", str(session_handoff))
+
 resumed = session_run(second_root, second_cache, "--edit-base-sha", base_sha, handoff=session_handoff)
+assert parent_extra.is_file() and list(objects.rglob("ParentTheory.dat")), "export did not restore dependencies"
+export_key = session_plan(second_root, second_cache)
+assert (second_cache / "actions" / export_key / "manifest").is_file(), "warm edit did not publish"
+
 assert resumed["resume_kind"] == "context" and resumed["timings"]["resctxn"] == 1, resumed
 assert resumed["timings"]["resboundary"] > 0 and resumed["timings"]["rstdepskb"] > 0, resumed
 

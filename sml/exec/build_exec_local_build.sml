@@ -296,7 +296,7 @@ fun run_theory_action_checkpoints check_cancelled retrying observe_child observe
       {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, deps = _} =
   let
     fun run_attempt resume failure policy =
-      TheoryActions.run_theory_action check_cancelled observe_child observe_checked on_verdict failure speculative_log cache_allowed policy
+      TheoryActions.run_theory_action check_cancelled retrying observe_child observe_checked on_verdict failure speculative_log cache_allowed policy
         tc root checkpoint_root base_context resume action sources
         boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run resume retries_left =
