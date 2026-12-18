@@ -299,5 +299,13 @@ if [[ $found_slow -ne 1 ]]; then
   exit 1
 fi
 stop_server
+for _ in $(seq 1 100); do
+  if [[ -z "$(leftovers)" ]]; then break; fi
+  sleep 0.1
+done
+if [[ -n "$(leftovers)" ]]; then
+  echo "background workers outlived the server: $(leftovers)" >&2
+  exit 1
+fi
 
 echo "mcp-slow: ok"

@@ -1314,20 +1314,32 @@ fun median_int xs =
     val sorted = sort xs
   in List.nth (sorted, List.length sorted div 2) end
 
-fun measure_tactic make goals limit runs =
+fun measure_tactic make goals limit runs deadline =
   let
+    fun limit_now () =
+      case deadline of
+          NONE => limit
+        | SOME d =>
+            let val left = Real.round (Time.toReal (Time.- (d, Time.now ())) * 1000.0)
+            in if left <= 0 then 0 else Int.min (limit, left) end
     fun once () =
       let
+        val lim = limit_now ()
         val t0 = Time.now ()
-        val outcome =
-          ((SOME (within limit (fn () =>
-              let val (subgoals, _) = apply_to_goals (make (), goals)
-              in subgoals end)))
-           handle Interrupt => raise Interrupt
-                | TacticTimeout _ => NONE
-                | _ => NONE)
-        val ms = Real.round (Time.toReal (Time.- (Time.now (), t0)) * 1000.0)
-      in (outcome, ms) end
+      in
+        if lim <= 0 then (NONE, 0)
+        else
+          let
+            val outcome =
+              ((SOME (within lim (fn () =>
+                  let val (subgoals, _) = apply_to_goals (make (), goals)
+                  in subgoals end)))
+               handle Interrupt => raise Interrupt
+                    | TacticTimeout _ => NONE
+                    | _ => NONE)
+            val ms = Real.round (Time.toReal (Time.- (Time.now (), t0)) * 1000.0)
+          in (outcome, ms) end
+      end
     fun loop i acc = if i >= runs then rev acc else loop (i + 1) (once () :: acc)
   in loop 0 [] end
 
@@ -1338,6 +1350,10 @@ fun faster id request =
     val candidates = strings_field request "candidates"
     val runs = Int.max (1, Int.min (5, int_field request "runs" 3))
     val limit = tactic_limit request
+    val budget = int_field request "budget_ms" 0
+    val deadline = if budget > 0
+                   then SOME (Time.+ (Time.now (), Time.fromMilliseconds (IntInf.fromInt budget)))
+                   else NONE
   in
     case find_state state_id of
         NONE => refusal id "unknown_state" ("no state " ^ state_id)
@@ -1349,7 +1365,7 @@ fun faster id request =
                 NONE => refusal id "compile_failed" ("the original tactic did not compile")
               | SOME make_orig =>
                   let
-                    val original_runs = measure_tactic make_orig goals limit runs
+                    val original_runs = measure_tactic make_orig goals limit runs deadline
                     val all_some = List.all (fn (outcome, _) => isSome outcome) original_runs
                     val goal_sets = List.mapPartial (fn (outcome, _) => outcome) original_runs
                     val same_original =
@@ -1369,7 +1385,7 @@ fun faster id request =
                                   NONE => try rest
                                 | SOME make =>
                                     let
-                                      val candidate_runs = measure_tactic make goals limit runs
+                                      val candidate_runs = measure_tactic make goals limit runs deadline
                                       val ok =
                                         List.all (fn (outcome, _) =>
                                           case outcome of

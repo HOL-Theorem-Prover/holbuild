@@ -93,17 +93,6 @@ fun line_number s offset =
       else go (i + 1) acc
   in go 0 1 end
 
-fun trim_right s =
-  let
-    fun drop i =
-      if i > 0 andalso Char.isSpace (String.sub (s, i - 1)) then drop (i - 1) else i
-    val n = drop (size s)
-  in String.substring (s, 0, n) end
-
-fun trim_cr s =
-  if size s > 0 andalso String.sub (s, size s - 1) = #"\r"
-  then String.substring (s, 0, size s - 1) else s
-
 fun theory_of_text text =
   let
     val key = "new_theory"
@@ -209,9 +198,33 @@ fun parse_trace_line line =
               | _ => NONE
           end
 
-fun line_for scripts theory theorem text =
+fun trim_left s =
+  let fun count i = if i < size s andalso Char.isSpace (String.sub (s, i)) then count (i + 1) else i
+      val n = count 0
+  in String.substring (s, n, size s - n) end
+
+fun trim_right s =
+  let fun drop i = if i > 0 andalso Char.isSpace (String.sub (s, i - 1)) then drop (i - 1) else i
+      val n = drop (size s)
+  in String.substring (s, 0, n) end
+
+fun trim s = trim_right (trim_left s)
+
+fun strip_tactic_suffix s =
+  let
+    val t = trim s
+    val n = size t
+  in
+    if n >= 2 andalso String.substring (t, n - 2, 2) = ">>"
+    then strip_tactic_suffix (trim_right (String.substring (t, 0, n - 2)))
+    else if n >= 1 andalso String.sub (t, 0) = #">" andalso n >= 2
+    then strip_tactic_suffix (trim_left (String.extract (t, 2, NONE)))
+    else t
+  end
+
+fun body_tactics scripts theory theorem =
   case List.find (fn (s : script_info) => #theory s = theory) scripts of
-      NONE => 0
+      NONE => ([], "")
     | SOME {text = source, ...} =>
         let
           val decls = HolbuildMcpScript.outline source handle _ => []
@@ -221,19 +234,50 @@ fun line_for scripts theory theorem text =
               | _ => NONE
         in
           case body of
-              NONE => 0
+              NONE => ([], source)
             | SOME ({start, stop, ...} : HolbuildMcpScript.body) =>
                 let
-                  val needle =
-                    if size text > 48 then String.substring (text, 0, 48) else text
-                  val found = find_in_range source start stop needle
-                  val offset = case found of
-                                   SOME offset => offset
-                                 | NONE => skip_space source (Int.max (0, start)) stop
-                in
-                  line_number source offset
-                end
+                  val lo = Int.max (0, Int.min (size source, start))
+                  val hi = Int.max (lo, Int.min (size source, stop))
+                  val sub = String.substring (source, lo, hi - lo)
+                  val ls = HolbuildMcpScript.lines sub
+                  val items =
+                    List.mapPartial
+                      (fn (off, line) =>
+                         let val t = strip_tactic_suffix line in
+                           if t = "" orelse t = ">>" then NONE
+                           else SOME (lo + off, t)
+                         end) ls
+                in (items, source) end
         end
+
+fun nth_opt xs i =
+  if i < 0 orelse i >= length xs then NONE else SOME (List.nth (xs, i))
+
+fun step_location scripts theory theorem index label =
+  let
+    val (items, source) = body_tactics scripts theory theorem
+    fun matches (_, t) =
+      if label = "" orelse size t = 0 orelse size label = 0 then false
+      else
+        let val n = Int.min (size t, Int.min (size label, 48))
+        in String.substring (t, 0, n) = String.substring (label, 0, n) end
+    val by_index = nth_opt items index
+    val chosen =
+      case by_index of
+          SOME entry =>
+            if label = "" orelse matches entry then SOME entry
+            else (case List.find matches items of
+                      SOME found => SOME found
+                    | NONE => SOME entry)
+        | NONE => List.find matches items
+  in
+    case chosen of
+        SOME (offset, text) => (line_number source offset, text)
+      | NONE =>
+          if source = "" then (0, "")
+          else (line_number source (skip_space source (size source) (size source)), label)
+  end
 
 fun log_files root =
   let
@@ -328,12 +372,46 @@ fun list {scope : string, min_ms : int, limit : int} =
         if List.exists (fn k => k = key) (!seen) then NONE
         else
           (seen := key :: !seen;
-           SOME {theory = theory, theorem = theorem, step = step,
-                 line = line_for scripts theory theorem text, ms = ms, text = text}) : slow_step option
+           let val (line, resolved_text) =
+                 step_location scripts theory theorem step text
+           in
+             if scope_pred {theory = theory, theorem = theorem, step = step,
+                            line = line, ms = ms, text = resolved_text}
+             then SOME {theory = theory, theorem = theorem, step = step,
+                        line = line, ms = ms, text = resolved_text}
+             else NONE
+           end) : slow_step option
       end
     val entries = List.mapPartial add trace_entries
+    fun add_cached (c : HolbuildMcpFileStates.checked_step) =
+      let
+        val source = read_text (#file c)
+        val current_hash = HolbuildHash.string_sha256 source
+      in
+        if current_hash <> #text_hash c then NONE
+        else
+          let
+            val th =
+              case theory_of_text source of
+                  SOME name => name ^ "Theory"
+                | NONE => base_theory (#file c)
+            val key = (th, #theorem c, #step c)
+          in
+            if List.exists (fn k => k = key) (!seen) then NONE
+            else
+              (seen := key :: !seen;
+               let val (line, t) = step_location scripts th (#theorem c) (#step c) ""
+                   val s : slow_step =
+                     {theory = th, theorem = #theorem c, step = #step c,
+                      line = line, ms = #ms c, text = t}
+               in if scope_pred s then SOME s else NONE end)
+          end
+      end
+    val cached_entries =
+      List.mapPartial add_cached (HolbuildMcpFileStates.checked_steps ())
+    val all_entries = entries @ cached_entries
     val scoped =
-      List.filter (fn (s : slow_step) => #ms s >= min_ms andalso scope_pred s) entries
+      List.filter (fn (s : slow_step) => #ms s >= min_ms) all_entries
     fun sort [] = []
       | sort (x :: xs) =
           let val (hi, lo) = List.partition (fn y => #ms y >= #ms x) xs

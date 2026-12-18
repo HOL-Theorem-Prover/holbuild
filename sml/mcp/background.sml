@@ -302,6 +302,14 @@ fun stop_channel_child (channel, child) =
    (Process.stop (child, 1000) handle _ => ());
    (HolbuildMcpProvers.release_pid (#pid child) handle _ => ()))
 
+fun trim_ws s =
+  let
+    fun left i = if i < size s andalso Char.isSpace (String.sub (s, i)) then left (i + 1) else i
+    fun right i = if i > 0 andalso Char.isSpace (String.sub (s, i - 1)) then right (i - 1) else i
+    val a = left 0
+    val b = right (size s)
+  in if b <= a then "" else String.substring (s, a, b - a) end
+
 fun uniq_strings xs =
   List.foldl (fn (x, acc) => if List.exists (fn y => y = x) acc then acc else acc @ [x]) [] xs
 
@@ -389,11 +397,84 @@ fun run_task (task : task) =
                                   case #original gap of
                                       SOME original =>
                                         let
-                                          val narrowed =
-                                            if String.isPrefix "simp[" original
-                                            then ["simp[]"] else []
+                                          fun simp_narrowed s =
+                                            if String.isPrefix "simp[" s andalso String.isSuffix "]" s then
+                                              let
+                                                val inner = String.substring (s, 5, size s - 6)
+                                                val names = List.map (fn (t : string) => trim_ws t)
+                                                              (String.fields (fn c => c = #",") inner)
+                                                val names = List.filter (fn t => t <> "") names
+                                                val unique = uniq_strings names
+                                              in
+                                                if length unique > 0 andalso length unique < length names
+                                                then ["simp[" ^ String.concatWith "," unique ^ "]",
+                                                      "simp[]"]
+                                                else ["simp[]"]
+                                              end
+                                            else []
+                                          val base_candidates =
+                                            simp_narrowed original
+                                          val applicable_cands =
+                                            if #applicable_top bg > 0 andalso remaining > 0 then
+                                              let
+                                                val req =
+                                                  JSON.OBJECT
+                                                    [("id", JSON.STRING "applicable"),
+                                                     ("op", JSON.STRING "applicable"),
+                                                     ("state", JSON.STRING state_id),
+                                                     ("limit", JSON.INT (IntInf.fromInt (#applicable_top bg)))]
+                                                val ans = ask_worker (channel, req, limits)
+                                              in
+                                                case lookup_json "results" (#value ans) of
+                                                    SOME (JSON.ARRAY items) =>
+                                                      let
+                                                        fun pair item =
+                                                          case item of
+                                                              JSON.OBJECT _ =>
+                                                                let
+                                                                  val name = json_string_field "name" item
+                                                                  val theory = json_string_field "theory" item
+                                                                  val plain = name
+                                                                  val mixed =
+                                                                    if theory = "" then name else theory ^ "." ^ name
+                                                                in
+                                                                  if name = "" then NONE
+                                                                  else SOME (plain ^ ", " ^ mixed)
+                                                                end
+                                                            | _ => NONE
+                                                        val pairs = List.mapPartial pair items
+                                                      in
+                                                        if null pairs then []
+                                                        else ["metis_tac[" ^ String.concatWith ", " pairs ^ "]"]
+                                                      end
+                                                  | _ => []
+                                              end
+                                            else []
+                                          val hammer_cands =
+                                            if #holyhammer bg andalso not (null (#provers bg))
+                                               andalso remaining > 0 then
+                                              let
+                                                val req =
+                                                  JSON.OBJECT
+                                                    [("id", JSON.STRING "hammer"),
+                                                     ("op", JSON.STRING "hammer"),
+                                                     ("state", JSON.STRING state_id),
+                                                     ("timeout_ms", JSON.INT (IntInf.fromInt
+                                                       (Int.max (1, Int.min (#attempt_ms bg, remaining)))))]
+                                                val ans = ask_worker (channel, req, limits)
+                                              in
+                                                case lookup_json "found" (#value ans) of
+                                                    SOME found =>
+                                                      let val t = json_string_field "tactic" found
+                                                      in if t = "" then [] else [t] end
+                                                  | _ => []
+                                              end
+                                            else []
                                           val candidates =
-                                            uniq_strings (narrowed @ #closers bg @ #project_closers bg)
+                                            uniq_strings (base_candidates @ applicable_cands @
+                                                          hammer_cands @ #closers bg @ #project_closers bg)
+                                          val attempt_left = Int.max (1, Int.min (#attempt_ms bg, remaining))
+                                          val budget_ms = Int.max (1, Int.min (#gap_ms bg, remaining))
                                           val request =
                                             JSON.OBJECT
                                               [("id", JSON.STRING "faster"),
@@ -402,8 +483,8 @@ fun run_task (task : task) =
                                                ("original", JSON.STRING original),
                                                ("candidates", JSON.ARRAY (List.map JSON.STRING candidates)),
                                                ("runs", JSON.INT (IntInf.fromInt 3)),
-                                               ("timeout_ms", JSON.INT (IntInf.fromInt
-                                                 (Int.max (1, Int.min (#attempt_ms bg, remaining)))))]
+                                               ("timeout_ms", JSON.INT (IntInf.fromInt attempt_left)),
+                                               ("budget_ms", JSON.INT (IntInf.fromInt budget_ms))]
                                         in
                                           ask_worker (channel, request, limits)
                                         end

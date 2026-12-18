@@ -1866,10 +1866,16 @@ fun hol_slow_steps_tool args =
                ("ms", JSON.INT (IntInf.fromInt (#ms s))),
                ("text", JSON.STRING (#text s))]
         in
-          text_result (Json.encode (JSON.OBJECT
-            [("scope", JSON.STRING scope),
-             ("min_ms", JSON.INT (IntInf.fromInt min_ms)),
-             ("steps", JSON.ARRAY (List.map step_json steps))]))
+          let
+            val full = JSON.OBJECT
+              [("scope", JSON.STRING scope),
+               ("min_ms", JSON.INT (IntInf.fromInt min_ms)),
+               ("steps", JSON.ARRAY (List.map step_json steps))]
+            val budget = #max_output_chars (!effective_config)
+            val limited = HolbuildMcpOutputLimit.answer budget full
+          in
+            text_result (Json.encode limited)
+          end
         end
 
 val _ =

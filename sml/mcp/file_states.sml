@@ -428,6 +428,34 @@ fun store {file, theorem, start_key, file_hash, text_hash, tactic_start, text, l
               then List.take (entries, cache_limit) else entries)
   end
 
+type checked_step = {file : string, theorem : string, step : int, ms : int, text_hash : string}
+
+fun checked_steps () =
+  List.concat
+    (List.map
+       (fn (e : cache_entry) =>
+          case List.find (fn (key, _) => key = "per_step") (#fields e) of
+              SOME (_, JSON.ARRAY items) =>
+                List.mapPartial
+                  (fn (JSON.OBJECT fields) =>
+                     let
+                       fun field key =
+                         case List.find (fn (k, _) => k = key) fields of
+                             SOME (_, v) => SOME v
+                           | NONE => NONE
+                       val index = case field "index" of SOME (JSON.INT n) => SOME (IntInf.toInt n) | _ => NONE
+                       val ms = case field "ms" of SOME (JSON.INT n) => SOME (IntInf.toInt n) | _ => NONE
+                     in
+                       case (index, ms) of
+                           (SOME i, SOME m) =>
+                             SOME {file = #file e, theorem = #theorem e, step = i, ms = m,
+                                   text_hash = #text_hash e}
+                         | _ => NONE
+                     end
+                   | _ => NONE) items
+            | _ => [])
+       (!cache))
+
 fun status_of {file, theorem, start_key, text} =
   case find_entry (file, theorem, start_key) of
       SOME entry =>
