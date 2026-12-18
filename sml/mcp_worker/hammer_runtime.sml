@@ -16,6 +16,11 @@ fun holbuild_hammer_sort xs =
 
 fun holbuild_hammer_run (dir, goal, premises, timeout_s) =
   let
+    (* A worker started from a theory or saved-point checkpoint has no current
+       theory segment; holyHammer's theorem database wants one.  This scratch
+       segment is never exported (same as HolbuildRetrieval.ensure_segment). *)
+    val _ = (ignore (Theory.current_theory ()))
+            handle _ => Theory.new_theory "holmcp_scratch"
     val cj = boolSyntax.list_mk_imp goal
     val thmdata = mlThmData.create_thmdata ()
     val prem = mlNearestNeighbor.thmknn_wdep thmdata premises (mlFeature.fea_of_goal true goal)

@@ -15,7 +15,7 @@ datatype start =
 
 (* Asked whether THEORY (the bare name of a `new_theory` line) is built for
    its current source. *)
-val theory_built_hook : (string -> bool) ref = ref (fn _ => false)
+val theory_built_hook : (string * string -> bool) ref = ref (fn _ => false)
 
 fun resolve_path file =
   let
@@ -303,7 +303,7 @@ fun choose (config : HolbuildMcpConfig.config) {file, theorem} =
       | SOME (t as {offset, ...} : target) =>
           let
             fun point () = find_point theory t handle _ => NONE
-            val built = fn () => (!theory_built_hook theory) handle _ => false
+            val built = fn () => (!theory_built_hook (theory, file)) handle _ => false
             val point_opt = if allowed "checkpoint" then point () else NONE
           in
             if Option.isSome point_opt then

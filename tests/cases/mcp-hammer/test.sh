@@ -100,6 +100,12 @@ Proof
   cheat
 QED
 
+Theorem TAUT_GAP:
+  !p q. p /\ q ==> q /\ p
+Proof
+  cheat
+QED
+
 val _ = export_theory();
 SML
 
@@ -158,11 +164,11 @@ send_init() {
 }
 
 wait_findings_settled() {
-  local id=$1 wanted_csv=$2 timeout=${3:-240}
+  local id=$1 wanted_csv=$2 timeout=${3:-240} file=${4:-src/HScript.sml}
   local start=$SECONDS poll=0
   while (( SECONDS - start < timeout )); do
     local nid=$((id + poll)); poll=$((poll + 1))
-    send "{\"jsonrpc\":\"2.0\",\"id\":$nid,\"method\":\"tools/call\",\"params\":{\"name\":\"hol_file_status\",\"arguments\":{\"file\":\"src/HScript.sml\"}}}"
+    send "{\"jsonrpc\":\"2.0\",\"id\":$nid,\"method\":\"tools/call\",\"params\":{\"name\":\"hol_file_status\",\"arguments\":{\"file\":\"$file\"}}}"
     wait_id "$nid" 30
     if python3 - "$cur_answers" "$nid" "$wanted_csv" <<'PY'
 import json, sys
@@ -334,6 +340,94 @@ then
   echo "holyHammer no-prover assertions failed" >&2
   cat "$noprover_ans" >&2; tail -n 30 "$tmpdir/no-prover.err" >&2; exit 1
 fi
+
+# --- 3. Theory start, an outside-project worktree path, and modern z3/vampire
+# wrappers: close a simple goal through stage 4 in each case.
+assert_closed() {
+  local ans=$1 theorem=$2
+  if ! python3 - "$ans" "$theorem" <<'PY'
+import json, sys
+answers = {}
+for raw in open(sys.argv[1]):
+    try: obj = json.loads(raw)
+    except Exception: continue
+    if "id" in obj: answers[str(obj["id"])] = obj
+wanted = sys.argv[2]
+ids = sorted(int(k) for k in answers if int(k) > 2)
+assert ids, sorted(answers)
+res = answers[str(ids[-1])]["result"]
+assert not res.get("isError"), (str(ids[-1]), res)
+a = json.loads(res["content"][0]["text"])
+seen = {f["theorem"]: f for f in a.get("findings", [])}
+assert wanted in seen, seen
+f = seen[wanted]
+assert f.get("status") == "closed", f
+assert f.get("stage") == 4, f
+PY
+  then
+    echo "stage-4 assertion failed for $theorem in $ans" >&2
+    cat "$ans" >&2; exit 1
+  fi
+}
+
+write_manifest() {
+  local provers=$1
+  cp "$tmpdir/manifest.base" "$project/holproject.toml"
+  cat >> "$project/holproject.toml" <<TOML
+
+[mcp.background]
+enabled = true
+when = "request"
+closers = ["ALL_TAC"]
+project_closers = []
+applicable_top = 0
+holyhammer = true
+provers = $provers
+attempt_ms = 20000
+gap_ms = 60000
+total_ms = 180000
+max_workers = 1
+TOML
+}
+
+write_manifest "{eprover = \"$eprover_path\"}"
+(cd "$project" && "$HOLBUILD_BIN" build HTheory > /dev/null)
+
+theory_ans=$tmpdir/theory-start.jsonl
+start_server "$theory_ans" "$tmpdir/theory-start.err"
+send_init
+send '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hol_search_gaps","arguments":{"file":"src/HScript.sml","theorems":["TAUT_GAP"]}}}'
+wait_id 2 60
+wait_findings_settled 3 "TAUT_GAP" 120
+stop_server
+assert_closed "$theory_ans" "TAUT_GAP"
+
+outside=$tmpdir/outside
+mkdir -p "$outside/src"
+cp "$project/holproject.toml" "$outside/holproject.toml"
+cp "$project/src/HScript.sml" "$outside/src/HScript.sml"
+outside_ans=$tmpdir/outside.jsonl
+start_server "$outside_ans" "$tmpdir/outside.err"
+send_init
+send "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"hol_search_gaps\",\"arguments\":{\"file\":\"$outside/src/HScript.sml\",\"theorems\":[\"TAUT_GAP\"]}}}"
+wait_id 2 60
+wait_findings_settled 3 "TAUT_GAP" 180 "$outside/src/HScript.sml"
+stop_server
+assert_closed "$outside_ans" "TAUT_GAP"
+
+for prover in z3 vampire; do
+  if ! command -v "$prover" > /dev/null 2>&1; then continue; fi
+  prover_path=$(command -v "$prover")
+  write_manifest "{$prover = \"$prover_path\"}"
+  p_ans=$tmpdir/prover-$prover.jsonl
+  start_server "$p_ans" "$tmpdir/prover-$prover.err"
+  send_init
+  send '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hol_search_gaps","arguments":{"file":"src/HScript.sml","theorems":["TAUT_GAP"]}}}'
+  wait_id 2 60
+  wait_findings_settled 3 "TAUT_GAP" 120
+  stop_server
+  assert_closed "$p_ans" "TAUT_GAP"
+done
 
 for _ in $(seq 1 100); do
   [[ -z "$(leftovers)" ]] && break

@@ -311,6 +311,7 @@ type hammer_request = {dir : string, goal : Tactic.goal, premises : int, timeout
 type hammer_result = {tactic_text : string, lemmas : string list}
 val hammer_hook : (hammer_request -> hammer_result option) option ref = ref NONE
 val hammer_runtime : (hammer_request -> hammer_result option) option ref = ref NONE
+val hammer_error : string ref = ref ""
 
 fun new_state (statement, goals, validation) =
   let val id = "s" ^ Int.toString (!next_state)
@@ -1597,20 +1598,31 @@ fun search_gap id request =
                               val t0 = Time.now ()
                               val result =
                                 case !hammer_hook of
-                                    NONE => NONE
+                                    NONE =>
+                                      (note_ref := SOME ("holyhammer: not loaded: " ^ !hammer_error);
+                                       NONE)
                                   | SOME run =>
                                       ((within limit (fn () =>
                                           run {dir = dir, goal = goal, premises = 128,
                                                timeout_s = Int.max (1, limit div 1000)}))
                                        handle Interrupt => raise Interrupt
                                             | TacticTimeout _ => (timed_out := !timed_out + 1; NONE)
-                                            | _ => NONE)
+                                            | e =>
+                                                let val m = General.exnMessage e
+                                                    val m = if m = "" then General.exnName e else m
+                                                in note_ref := SOME ("holyhammer failed: " ^ m); NONE end)
                               val ms = Real.round (Time.toReal (Time.- (Time.now (), t0)) * 1000.0)
                               val _ = if ms > !longest_ms then longest_ms := ms else ()
                               val _ = tried := !tried + 1
                             in
                               case result of
-                                  NONE => ()
+                                  NONE =>
+                                    (case !note_ref of
+                                         NONE => note_ref :=
+                                           SOME ("holyhammer: no proof from prover dir " ^ dir ^
+                                                 (if !hammer_error = "" then ""
+                                                  else ": " ^ !hammer_error))
+                                       | SOME _ => ())
                                 | SOME {tactic_text, lemmas = _} =>
                                     if isSome (!found) orelse remaining () <= 0 then ()
                                     else try_tactic 4 tactic_text

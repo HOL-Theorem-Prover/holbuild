@@ -387,7 +387,8 @@ fun run_task (task : task) =
                           end
                       in
                         case state_opt of
-                            NONE => mark_open (ms_between started (Time.now ()))
+                            NONE => mark_open_note (error_note plan_answer (ms_between started (Time.now ())))
+                                       (ms_between started (Time.now ()))
                           | SOME state_id =>
                               let
                                 val remaining = ms_until (#deadline task)

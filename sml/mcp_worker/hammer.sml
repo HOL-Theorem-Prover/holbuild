@@ -36,9 +36,14 @@ fun ensure_loaded () =
       val source =
         (read_text runtime handle _ => "")
     in
-      if source = "" then (failed := true; false)
-      else if HolbuildWorker.compile_text source then (loaded := true; true)
-      else (failed := true; false)
+      if source = "" then
+        (HolbuildWorker.hammer_error := "cannot read " ^ runtime;
+         failed := true; false)
+      else
+        case HolbuildWorker.compile_source source of
+            (true, _) => (loaded := true; true)
+          | (false, err) =>
+              (HolbuildWorker.hammer_error := err; failed := true; false)
     end
 
 fun run (request as {dir, goal, premises, timeout_s} : request) : result option =
@@ -49,7 +54,10 @@ fun run (request as {dir, goal, premises, timeout_s} : request) : result option 
       | SOME runner =>
           (runner request
            handle Interrupt => raise Interrupt
-                | _ => NONE)
+                | e =>
+                    let val m = General.exnMessage e
+                        val m = if m = "" then General.exnName e else m
+                    in HolbuildWorker.hammer_error := m; NONE end)
 
 val _ = HolbuildWorker.hammer_hook := SOME run
 

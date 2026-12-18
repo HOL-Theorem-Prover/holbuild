@@ -86,18 +86,26 @@ fun dispatch_with_options identity_context
          in reject_json "context"; Project.context kernel end
      | "mcp" :: rest =>
          (reject_json "mcp";
+          let
+            (* A file in a git worktree outside the server's cwd belongs to
+               that worktree's project, not the directory mcp serve started in. *)
+            fun project_for_file file =
+              case HolbuildProject.find_manifest_from (OS.Path.dir file) of
+                  SOME manifest => HolbuildProject.parse manifest
+                | NONE => Project.load ()
+          in
           HolbuildMcpSupervisor.plan_hook :=
             (fn {file, theorem} =>
               SOME (HolbuildCliExecutionPlan.plan_for_file
-                      (Project.load ())
+                      (project_for_file file)
                       (Project.toolchain_for_command holdir maxheap jobs [])
                       {file = file, theorem = theorem})
               handle _ => NONE);
           HolbuildMcpSessionStart.theory_built_hook :=
-            (fn theory =>
+            (fn (theory, file) =>
               let
                 val target = if String.isSuffix "Theory" theory then theory else theory ^ "Theory"
-                val project = Project.load ()
+                val project = project_for_file file
                 val tc = Project.toolchain_for_command holdir maxheap jobs []
                 val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
                 val {index, components} =
@@ -121,7 +129,8 @@ fun dispatch_with_options identity_context
                          only when it matches this source's build input key. *)
                       HolbuildBuildExecLocalBuild.built_for_current_source project plan keys node
               end
-              handle _ => false);
+              handle _ => false)
+          end;
           HolbuildCliMcp.run rest)
      | _ =>
          let

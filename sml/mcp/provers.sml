@@ -118,14 +118,35 @@ fun prepare provers =
     val source_dir = OS.Path.concat (holdir, "src/holyhammer/provers")
     val dir = unique_dir ()
     val _ = HolbuildFileUtil.ensure_dir dir
+    val modern_scripts =
+      [("vampire",
+        "#!/bin/sh\n" ^
+        "DIR=\"$2\"; IN=\"$DIR/atp_in\"; OUT1=\"$DIR/out1\"; OUT=\"$DIR/out\";\n" ^
+        "STATUS=\"$DIR/status\"; ERROR=\"$DIR/error\"\n" ^
+        "timeout \"$1\" ./vampire --time_limit \"$1\" --proof tptp \"$IN\" > \"$OUT1\" 2> \"$ERROR\"\n" ^
+        "grep \"% SZS status\" \"$OUT1\" | sed -e 's/^.*SZS status[ ]*//' -e 's/[ ]*for[ ].*$//' | head -n 1 > \"$STATUS\" 2>> \"$ERROR\"\n" ^
+        "sed -i 's/[ ]//g' \"$STATUS\" 2>> \"$ERROR\"\n" ^
+        ": > \"$OUT\"\n"),
+       ("z3",
+        "#!/bin/sh\n" ^
+        "DIR=\"$2\"; IN=\"$DIR/atp_in\"; OUT1=\"$DIR/out1\"; OUT=\"$DIR/out\";\n" ^
+        "STATUS=\"$DIR/status\"; ERROR=\"$DIR/error\"\n" ^
+        "timeout \"$1\" ./z3 -tptp -T:\"$1\" \"$IN\" > \"$OUT1\" 2> \"$ERROR\"\n" ^
+        "grep \"% SZS status\" \"$OUT1\" | sed -e 's/^.*SZS status[ ]*//' | head -n 1 > \"$STATUS\" 2>> \"$ERROR\"\n" ^
+        "sed -i 's/[ ]//g' \"$STATUS\" 2>> \"$ERROR\"\n" ^
+        ": > \"$OUT\"\n")]
     fun copy_script name =
       let
-        val source = OS.Path.concat (source_dir, name ^ ".sh")
         val target = OS.Path.concat (dir, name ^ ".sh")
       in
-        if HolbuildFileUtil.readable source then
-          HolbuildFileUtil.write_text target (HolbuildFileUtil.read_text source)
-        else ()
+        case List.find (fn (n, _) => n = name) modern_scripts of
+            SOME (_, text) => HolbuildFileUtil.write_text target text
+          | NONE =>
+              let val source = OS.Path.concat (source_dir, name ^ ".sh") in
+                if HolbuildFileUtil.readable source then
+                  HolbuildFileUtil.write_text target (HolbuildFileUtil.read_text source)
+                else ()
+              end
       end
     fun link_prover (name, binary) =
       let
