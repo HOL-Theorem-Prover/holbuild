@@ -436,6 +436,45 @@ for prover in z3 vampire; do
   assert_closed "$p_ans" "$theorem" "$want_tactic"
 done
 
+# --- 3b. Script header `Theory NAME` (fagt syntax, not new_theory) must name
+# the worker target, not the file stem.  Build it, edit it so the start plan is
+# prefix (as a worktree's modified script is), and check a theorem.
+cat > "$project/src/FHeadScript.sml" <<'SML'
+Theory FHead
+Ancestors bool
+
+Theorem header_taut:
+  !p. p ==> p
+Proof
+  cheat
+QED
+SML
+(cd "$project" && "$HOLBUILD_BIN" build FHeadTheory > /dev/null)
+printf '\n(* edited for prefix start *)\n' >> "$project/src/FHeadScript.sml"
+write_manifest "{eprover = \"$eprover_path\"}"
+header_ans=$tmpdir/header.jsonl
+start_server "$header_ans" "$tmpdir/header.err"
+send_init
+send '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hol_check","arguments":{"file":"src/FHeadScript.sml","theorem":"header_taut"}}}'
+wait_id 2 120
+stop_server
+if ! python3 - "$header_ans" <<'PY'
+import json, sys
+answers = {}
+for raw in open(sys.argv[1]):
+    try: obj = json.loads(raw)
+    except Exception: continue
+    if "id" in obj: answers[str(obj["id"])] = obj
+res = answers["2"]["result"]
+assert not res.get("isError"), res
+a = json.loads(res["content"][0]["text"])
+assert a.get("status") == "has_cheat", a
+PY
+then
+  echo "header-theory hol_check assertions failed" >&2
+  cat "$header_ans" >&2; tail -n 30 "$tmpdir/header.err" >&2; exit 1
+fi
+
 # --- 4. Watch mode: hol_check registers the file; the watcher starts the job
 # without hol_search_gaps; an edit cancels the old hash and starts a new one.
 write_manifest "{eprover = \"$eprover_path\"}" watch

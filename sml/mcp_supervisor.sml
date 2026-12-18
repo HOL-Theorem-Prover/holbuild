@@ -510,6 +510,18 @@ fun launch_for_plan {path, text, hash, opens, plan} =
   let
     val project = project_of path
     val prover_dir = prepare_prover_dir project
+    val worker_log = HolbuildTempPath.temporary "mcp-worker"
+    fun remove_worker_log () = (OS.FileSys.remove worker_log handle _ => ())
+    fun worker_output () =
+      let val text = HolbuildFileUtil.read_text worker_log handle _ => "" in
+        if size text <= 2000 then text
+        else String.substring (text, size text - 2000, 2000)
+      end
+    fun with_worker_output message =
+      let val out = worker_output () in
+        remove_worker_log ();
+        if out = "" then message else message ^ " (worker output: " ^ out ^ ")"
+      end
     fun release_prover () =
       (case prover_dir of SOME dir => (HolbuildMcpProvers.release dir handle _ => ()) | NONE => ())
     fun run () =
@@ -540,12 +552,15 @@ fun launch_for_plan {path, text, hash, opens, plan} =
         val _ = Process.kill_background_to_fit {max_total_mb = HolbuildMcpBackground.total_mb (!effective_config),
                                                 need_mb = charge}
         val child = Process.launch {command = command, session = "", requests = true,
-                                    cwd = SOME project, env = env, quiet = true, log = NONE,
+                                    cwd = SOME project, env = env, quiet = true,
+                                    log = SOME worker_log,
                                     charge_mb = charge, role = "session"}
         val channel = Process.open_channel child
-        fun fail message = (Process.stop (child, 1000); release_prover (); (NONE, message))
+        fun fail message =
+          (Process.stop (child, 1000); release_prover (); (NONE, with_worker_output message))
         fun make_session cheated =
           let
+            val _ = remove_worker_log ()
             val id = "ses" ^ Int.toString (!next_session)
             val session = ({id = id, script = path, theory = theory, opens = opens,
                             open_text = text, start_key = #key plan, cheated = ref cheated,
@@ -609,8 +624,10 @@ fun launch_for_plan {path, text, hash, opens, plan} =
       end
   in
     run ()
-    handle Process.Error message => (release_prover (); (NONE, message))
-         | HolbuildMcpProvers.Error message => (release_prover (); (NONE, message))
+    handle Process.Error message =>
+             (release_prover (); (NONE, with_worker_output message))
+         | HolbuildMcpProvers.Error message =>
+             (release_prover (); (NONE, with_worker_output message))
   end
 
 (* A worker for one background gap: everything launch_for_plan does to bring

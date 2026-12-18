@@ -43,8 +43,15 @@ fun theory_of_text text =
           if String.isPrefix "new_theory" (implode (List.take (chars, Int.min (10, length chars))))
           then quoted rest
           else after_word rest
+    fun header [] = NONE
+      | header (line :: rest) =
+          (case String.tokens Char.isSpace line of
+               ["Theory", name] => SOME name
+             | _ => header rest)
   in
-    after_word (String.explode text)
+    case header (String.fields (fn c => c = #"\n") text) of
+        SOME name => SOME name
+      | NONE => after_word (String.explode text)
   end
 
 fun theory_of_file file =
