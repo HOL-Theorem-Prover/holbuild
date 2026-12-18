@@ -413,6 +413,16 @@ caught_source = PASSED.replace(
   in if c_loaded then ignore (save_thm ("loaded_after_rerun", TRUTH)) else () end
   else ();''',
 )
+failing_source = caught_source.replace(
+    b'ignore (save_thm ("loaded_after_rerun", TRUTH))', b'raise Fail "loaded C after rerun"',
+)
+SCRIPT.write_bytes(failing_source)
+failing_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+build(failing_seed, "caught-load-failure")
+failing_edit = failing_source.replace(b"if false then\n  let", b"if true then\n  let")
+failed_retry = edit(failing_edit, failing_seed, "caught-load-failure", previous=failing_source)
+assert failed_retry["verdict"] == "failed" and "loaded C after rerun" in failed_retry["detail"], failed_retry
+
 SCRIPT.write_bytes(caught_source)
 caught_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
 build(caught_seed, "caught-load")

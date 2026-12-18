@@ -15,7 +15,7 @@ trap 'cleanup "$?"' EXIT
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/client"
-for worker in worker alternate ordinary above caught-load fresh peer stale-pass stale-fail stale-miss checkpoint-policy; do
+for worker in worker alternate ordinary above caught-load caught-load-failure fresh peer stale-pass stale-fail stale-miss checkpoint-policy; do
   link_hol_toolchain_cache "$tmpdir/$worker"
 done
 project=$tmpdir/project
