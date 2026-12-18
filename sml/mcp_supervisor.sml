@@ -385,14 +385,22 @@ fun acquire_build_queue directory =
     val mcp_lock = build_lock_path directory
   in
     Mutex.lock build_queue_mutex;
-    (let
-       val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = mcp_lock}
-       val project_lock_path =
-         OS.Path.concat (OS.Path.concat (directory, ".holbuild/locks"), "project.lock")
-       val waiter = HolbuildFileLock.acquire_exclusive_path_wait {path = project_lock_path}
-       val _ = HolbuildFileLock.release waiter
-     in lock end)
-    handle e => (Mutex.unlock build_queue_mutex; raise e)
+    let
+      val lock =
+        HolbuildFileLock.acquire_exclusive_path_wait {path = mcp_lock}
+        handle e => (Mutex.unlock build_queue_mutex; raise e)
+    in
+      (let
+         val project_lock_path =
+           OS.Path.concat (OS.Path.concat (directory, ".holbuild/locks"), "project.lock")
+         val waiter = HolbuildFileLock.acquire_exclusive_path_wait {path = project_lock_path}
+         val _ = HolbuildFileLock.release waiter
+       in lock end)
+      handle e =>
+        (HolbuildFileLock.release lock handle _ => ();
+         Mutex.unlock build_queue_mutex;
+         raise e)
+    end
   end
 
 fun release_build_queue lock =
@@ -405,13 +413,20 @@ fun with_build_queue directory f =
     in release_build_queue lock; result end
   end
 
+fun trim_line s =
+  let
+    fun left i = if i < size s andalso Char.isSpace (String.sub (s, i)) then left (i + 1) else i
+    fun right i = if i > 0 andalso Char.isSpace (String.sub (s, i - 1)) then right (i - 1) else i
+    val a = left 0
+    val b = right (size s)
+  in if b <= a then "" else String.substring (s, a, b - a) end
+
 fun job_reused job targets =
   HolbuildMcpJobs.state_of job = "proved" andalso not (null targets) andalso
   let
     val text = HolbuildFileUtil.read_text (#log job) handle _ => ""
-    fun did_work t =
-      String.isSubstring (t ^ " built") text orelse
-      String.isSubstring (t ^ " inspected") text
+    val lines = List.map trim_line (String.fields (fn c => c = #"\n") text)
+    fun did_work t = List.exists (fn line => line = t ^ " built") lines
   in List.all (fn t => not (did_work t)) targets end
 
 fun prepare_prover_dir root =
@@ -912,17 +927,26 @@ fun build_tool args =
           let
             val lock = acquire_build_queue directory
             val waited_ms = HolbuildMcpProcess.ms_since wait_start
-            val job = start_job ()
-            val _ = ignore (Thread.fork (fn () =>
-              ((ignore (HolbuildMcpJobs.wait (job, #wall_ms limits));
-                hook_for job;
-                release_build_queue lock)
-               handle _ => (release_build_queue lock handle _ => ())), []))
+            fun abort e =
+              (release_build_queue lock handle _ => (); raise e)
+            val job = start_job () handle e => abort e
+            val _ =
+              (ignore
+                 (Thread.fork (fn () =>
+                    ((ignore
+                        (case HolbuildMcpJobs.wait (job, #wall_ms limits) of
+                             NONE => HolbuildMcpJobs.stop job
+                           | SOME _ => ());
+                      hook_for job;
+                      release_build_queue lock)
+                     handle _ => (release_build_queue lock handle _ => ())), [])))
+              handle e => (HolbuildMcpJobs.stop job; abort e)
           in
-            text_result (Json.encode
+            (text_result (Json.encode
               (JSON.OBJECT (HolbuildMcpJobs.describe job @
                 [("waited_ms", JSON.INT (IntInf.fromInt waited_ms)),
                  ("reused", JSON.BOOL false)])))
+             handle e => abort e)
           end
       end
   end
