@@ -14,7 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from .records import ClaimReading, MemoryRetry
 
 from remote_exec.cache import cache_nodes
-from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, ProofSource, WorkerKind
+from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, ProofSource, TheoryOutputs, WorkerKind
 
 
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
@@ -147,6 +147,7 @@ class ActionStatus:
     held_since: datetime | None = None
     deps_heap: str | None = None  # what the last result's HOL run started from; see formats.Result.deps_heap
     heap_key: str | None = None
+    outputs: Json[TheoryOutputs] | None = None
     memory_retry: Json[MemoryRetry] | None = None
 
 
@@ -163,6 +164,7 @@ class PeerResult:
     proof_attempt: str | None
     heap_key: str | None
     ahead_batch: bool
+    outputs: TheoryOutputs | None = None
 
 
 ACTION_STATUS = TypeAdapter(MarkedActionStatus | ActionStatus)

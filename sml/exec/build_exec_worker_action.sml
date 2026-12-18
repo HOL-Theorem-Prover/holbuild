@@ -121,6 +121,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val target = ref ("", "")
     val edit_answered = ref false
     val edit_verdict = ref (NONE : (Actions.verdict_event * Time.time) option)
+    val edit_passed_at = ref NONE
+    val publish_edit_spec = ref (fn () => ())
+    val outputs = ref (NONE : string option)
     val first_changed = ref 0
     val edit_scan = ref NONE
     val edit_cone = ref NONE
@@ -696,7 +699,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
              fallback = !fallback, pending = pending,
              proof = if status = "cached" orelse isSome log then !Base.proof_source else NONE,
              proof_attempt = attempt_id, heap_key = !result_heap_key,
-             deps_heap = !launched_deps_heap}
+             deps_heap = !launched_deps_heap, outputs = if isSome failure then NONE else !outputs}
       in
         (case failure of
              SOME (_, msg) => HolbuildStatus.message_stderr ("holbuild: exec-action failed: " ^ msg ^ "\n")
@@ -848,7 +851,43 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 Json.json_optional_string_field "reason" (Option.map Edit.reason decline) @
                 Json.json_optional_string_field "action" (if !input_key = "" then NONE else SOME (!input_key))) ^ "}"
 
-          in emit body; edit_answered := true end) edit
+          in
+            emit "edit-result" body;
+            edit_answered := true;
+            if verdict = "passed" then edit_passed_at := SOME (Time.now ()) else ()
+          end) edit
+
+    fun edit_publication failure =
+      case (edit, !edit_passed_at) of
+          (SOME {emit, ...}, SOME passed) =>
+            let
+              val ended = Time.now ()
+              val child = observed_child ()
+              val phases = Diagnostics.merge_phases (!phases @ Diagnostics.hol_log_phases true
+                (build_log ()) (#started child) (Option.map #ended (#outcome child)))
+              fun duration name = getOpt (Option.map #2 (List.find (fn (key, _) => key = name) phases), 0)
+              fun number (name, ms) = "\"" ^ name ^ "\":" ^ LargeInt.toString (LargeInt.max (0, ms))
+              val result =
+                case failure of
+                    SOME (_, message) => [Json.json_string_field "status" "not_stored",
+                                           Json.json_string_field "error" (Diagnostics.result_detail message)]
+                  | NONE => [Json.json_string_field "status" "ready",
+                             "\"outputs\":" ^ valOf (!outputs),
+                             Json.json_string_field "proof_attempt" attempt_id,
+                             Json.json_string_field "proof_deps" (#2 (valOf (!Base.proof_source)))] @
+                            Json.json_optional_string_field "heap_key" (!result_heap_key) @
+                            Json.json_optional_string_field "log" (Option.map #1 (!published_log))
+            in
+              emit "edit-publication" ("{" ^ String.concatWith ","
+                (Json.json_string_field "action" (!input_key) ::
+                 Json.json_object_field "phases_ms"
+                   (map number ([("export", duration "holexport"), ("publish", duration "publish")] @
+                     (case failure of
+                          SOME _ => []
+                        | NONE => [("passed_to_ready", Time.toMilliseconds (Time.- (ended, passed)))]))) ::
+                 result) ^ "}")
+            end
+        | _ => ()
 
     fun run () =
       let
@@ -922,6 +961,25 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val spec = parse spec_text
         val _ = input_key := #input_key spec
         val _ = Inputs.verify_action_spec spec
+        val _ = Option.app (fn ({emit, ...} : Edit.observer) =>
+          let
+            val hash = HolbuildHash.string_sha256 spec_text
+            fun publish () =
+              let
+                val file = HolbuildTempPath.temporary "edit-spec"
+                fun put () =
+                  (Base.write_text file spec_text;
+                   case HolbuildRemoteCache.required (fn () =>
+                          HolbuildRemoteCache.publish_hashed_blob remote {hash = hash, src = file}) of
+                       HolbuildCacheBackend.Published => ()
+                     | HolbuildCacheBackend.AlreadyPresent => ()
+                     | _ => raise Inputs.ActionFailed (Inputs.PublishFailure, "could not store the edited action spec"))
+              in (put () before Base.remove_file file) handle e => (Base.remove_file file; raise e) end
+          in
+            emit "edit-build" ("{" ^ String.concatWith ","
+              [Json.json_string_field "input_key" (#input_key spec), Json.json_string_field "spec_sha256" hash] ^ "}");
+            publish_edit_spec := publish
+          end) edit
         (* Names the build log, so only once the names are known safe. *)
         val _ = target := (#package spec, #logical spec)
         val _ = Base.source_load_timing_option := #source_load_timing spec
@@ -1318,6 +1376,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 SOME (Shared.shared_heap_key tc root (Inputs.spec_theory_action root spec (Run.cutoff_context spec cutoff)))
                 handle e => Base.warn ("could not compute the shared heap key: " ^ General.exnMessage e)
             else ();
+            if #probe_points spec andalso not (#check_only spec) then
+              outputs := SOME (Run.output_identities root spec)
+            else ();
             "cached"
           end
       in
@@ -1364,7 +1425,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            stem's name, wherever the script looked for it.  A file no
            dependency has stays missing on a full install. *)
         fun after_pass log =
-          if light () andalso Diagnostics.log_names_missing_file (dependency_file spec) log then raise LightRerun
+          if light () andalso Diagnostics.log_names_missing_file (dependency_file spec) log then
+            if isSome (!edit_passed_at) then
+              raise Inputs.ActionFailed (Inputs.PublishFailure, "a dependency file was missing after the edit passed")
+            else raise LightRerun
           else if #check_only spec then check_cone_hit spec cutoff
           else install_light spec tc cutoff
         fun set_hooks preload passed report =
@@ -1387,7 +1451,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         light_build ()
         handle LightRerun => rerun ()
              | e as Inputs.ActionFailed (kind, msg) =>
-                 if (kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure) andalso
+                 if not (isSome (!edit_passed_at)) andalso
+                    (kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure) andalso
                     needs_light_rerun spec msg (build_log ())
                  then rerun ()
                  else raise e
@@ -1993,7 +2058,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (Option.map (fn _ => {edit = true, report = report_edit}) edit)
-                early_failure (if pipelined then SOME log_dir else NONE) (not (isSome edit)) policy tc
+                early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root base_context resume action
                 {original_source = original_source, script_source = source_text} checkpoints
             fun edit_run (request : Edit.request) =
@@ -2089,7 +2154,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                input_key = #input_key action, outputs = Actions.action_outputs root action, staged_extra_outputs = [],
                generated_metadata = generated_metadata, log_dir = log_dir}
       in
-        if isSome edit orelse ProofSetup.checks_only policy then () else
+        if ProofSetup.checks_only policy then () else
           (phase "check" (fn () =>
              (* The retry restores the remote's parents when local copies are stale. *)
              (if Inputs.drop_stale_dep_copies false remote (Inputs.theory_spec_deps spec)
@@ -2105,7 +2170,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                             (Inputs.local_entry_manifest (#input_key spec)));
                   raise Inputs.ActionFailed (log_failure_kind (), "could not upload the required build log"))
                else ());
-              phase "publish" (fn () => Inputs.check_remote_publication remote root spec);
+              check_cancelled ();
+              phase "publish" (fn () => (!publish_edit_spec (); Inputs.check_remote_publication remote root spec));
+              if #probe_points spec then outputs := SOME (Run.output_identities root spec) else ();
               Option.app (fn {pair_key, ...} => Run.publish_early_cutoff remote pair_key (#input_key spec)) cutoff));
            set_write_modules ());
         "built"
@@ -2711,8 +2778,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                val _ = if not (!edit_answered) andalso not (!cancelled) then
                          Option.app decline_input normal_failure
                        else ()
-               val _ = finish_checked (!edit_answered andalso
-                 (case normal_failure of NONE => true | SOME (kind, _) => final_failure kind))
+               val _ = finish_checked (!edit_answered andalso not (!cancelled) andalso
+                 (isSome (!edit_passed_at) orelse
+                  (case normal_failure of NONE => true | SOME (kind, _) => final_failure kind)))
+               val _ = if !cancelled then () else edit_publication normal_failure
              in (normal_failure, NONE) end
            else report_outcome status normal_failure)
           handle e => (finish_checked false; Shared.release_heap_claim remote; raise e)

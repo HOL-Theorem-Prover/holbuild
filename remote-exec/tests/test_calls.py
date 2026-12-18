@@ -46,10 +46,11 @@ from helpers import (
     spec,
     start_call,
     submit,
+    submit_text,
     wait_until,
 )
 
-from remote_exec.call_work import CallClaim, FrameKind
+from remote_exec.call_work import CallClaim, FrameKind, JsonValue
 from remote_exec.coordinator import Coordinator, records
 from remote_exec.worker.call_pins import CallPins
 from remote_exec.worker.calls import run_call
@@ -251,6 +252,168 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     replacement = (await call_claim(http, accept_edits=True)).json()
     assert replacement["call_id"] == second
     assert replacement["attempt_token"] != expired["attempt_token"]
+
+
+@pytest.mark.parametrize("settle", ["ready", "export_error", "lease_lost", "build_in_flight"])
+async def test_passing_edit_holds_only_its_ordinary_spec(
+    http: httpx.AsyncClient, cache, coordinator: Coordinator, settle: str
+) -> None:
+    checkout = sha256(b"checkout").hexdigest()
+    record = sha256(b"record").hexdigest()
+    seed = await save_point(http, cache, "seed", checkout=checkout)
+    source = b"Theory edited\n"
+    file = sha256(source).hexdigest()
+    key, descriptor = input_key("edited"), spec("edited")
+    call_id = await start_call(
+        http,
+        f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:seed\n"
+        f"action={input_key(seed.name)}\nattempt={seed.attempt}\n"
+        f"checkout={checkout}\nrecord={record}\nfile={file}\nsource={source.hex()}\nprepare=false\n",
+    )
+    lease = (await call_claim(http, accept_edits=True)).json()
+    attempt = lease["attempt_token"]
+    path = attempt_path(call_id, attempt)
+
+    async def post(seq: int, kind: FrameKind, content: JsonValue) -> httpx.Response:
+        return await http.post(
+            f"{path}/frames/{seq}",
+            headers=WORKER,
+            json={"kind": kind, "content": b64encode(json.dumps(content).encode()).decode()},
+        )
+
+    registration = {"input_key": key, "spec_sha256": descriptor}
+    verdict = {
+        "verdict": "passed",
+        "file": file,
+        "record": record,
+        "action": key,
+        "prepare": False,
+        "detail": "",
+        "execution_rows": "",
+        "statistics": {"phases_ms": {}, "executions": 0},
+    }
+    text = batch_text(["edited"], theories={"edited": "seed"})
+    if settle == "build_in_flight":
+        same = await submit_text(http, text)
+        ordinary = await claim(http)
+        assert ordinary is not None and ordinary["batch_id"] == same
+        refused = await post(0, "edit-build", registration)
+        assert refused.status_code == 409 and refused.json()["detail"] == "build_in_flight"
+        declined = dict(verdict, verdict="declined", reason="build_in_flight")
+        assert (await post(0, "edit-result", declined)).is_success
+        assert (await finish(http, call_id, attempt)).is_success
+        frame, tail = await follow(http, call_id)
+        assert json.loads(b64decode(frame["frame"]["content"])) == declined
+        assert tail["outcome"] == "edit_declined" and tail["publication"] is None
+        assert (await batch(http, same))["actions"][0]["state"] == "running"
+        return
+    assert (await post(0, "edit-build", registration)).is_success
+    assert (await post(0, "edit-build", registration)).is_success
+    assert (await http.post(f"{path}/heartbeat", headers=WORKER)).is_success
+    assert (await post(1, "edit-result", verdict)).is_success
+    assert (await http.post(f"/v1/work/{attempt}/outlined", headers=WORKER)).status_code == 204
+    assert UUID(attempt) not in coordinator.outlined_tokens
+    same = await submit_text(http, text)
+    assert await claim(http) is None
+    assert (await batch(http, same))["actions"][0]["held_by"] == call_id
+    if settle == "ready":
+        other = await submit_text(http, text.replace(descriptor, spec("dependency spec")))
+        claim_other = await claim(http)
+        assert claim_other is not None and claim_other["batch_id"] == other
+        assert await claim(http) is None
+
+    times = {"export": 5, "publish": 2}
+    if settle == "ready":
+        times["passed_to_ready"] = 10
+    outputs = {
+        "dat_digest": "f" * 40,
+        "sig_sha256": "1" * 64,
+        "sml_sha256": "2" * 64,
+        "ui_sha256": "3" * 64,
+        "uo_sha256": "4" * 64,
+        "extras": {"extra": "5" * 64},
+    }
+    if settle == "ready":
+        cache.keys.add(ac_key("edited"))
+        assert (
+            await post(
+                2,
+                "edit-publication",
+                {
+                    "status": "ready",
+                    "action": key,
+                    "outputs": outputs,
+                    "phases_ms": times,
+                    "log": "a" * 64,
+                    "proof_attempt": "F" * 16,
+                    "proof_deps": "b" * 64,
+                    "heap_key": "c" * 64,
+                },
+            )
+        ).is_success
+        assert (await batch(http, same))["actions"][0]["held_by"] == call_id
+        assert (await finish(http, call_id, attempt)).is_success
+    elif settle == "export_error":
+        assert (
+            await post(
+                2,
+                "edit-publication",
+                {
+                    "status": "not_stored",
+                    "action": key,
+                    "error": "export failed",
+                    "phases_ms": times,
+                },
+            )
+        ).is_success
+        assert (await finish(http, call_id, attempt)).is_success
+    else:
+        await expire(coordinator, attempt, previous_image=False)
+        stale = await post(
+            2,
+            "edit-publication",
+            {
+                "status": "not_stored",
+                "action": key,
+                "error": "stale",
+                "phases_ms": times,
+            },
+        )
+        assert stale.status_code == 409
+
+    frame, *updates, tail = await follow(http, call_id)
+    assert frame["frame"]["kind"] == "edit-result"
+    publication = tail["publication"]
+    if settle == "lease_lost":
+        assert not updates
+    else:
+        (update,) = updates
+        assert update["frame"]["kind"] == "edit-publication"
+        assert json.loads(b64decode(update["frame"]["content"])) == publication
+    assert publication["action"] == key
+    if settle == "ready":
+        assert publication["status"] == "ready"
+        assert publication["outputs"] == outputs
+        await coordinator.released()
+        peer = (await batch(http, same))["actions"][0]
+        assert (peer["state"], peer["attempts"], peer["outputs"]) == ("done", 0, outputs)
+        assert peer["heap_key"] == "c" * 64
+        point = Point(call_id, attempt, "edited", file=file)
+        followup = await start_call(http, point.request(str(uuid4())))
+        grant = await call_claim(http)
+        assert grant.json()["call_id"] == followup
+        assert grant.json()["source_spec_sha256"] == descriptor
+    else:
+        assert publication["status"] == "not_stored"
+        assert publication["error"] and "outputs" not in publication
+        assert ac_key("edited") not in cache.keys
+        next_build = await claim(http)
+        assert next_build is not None and next_build["batch_id"] == same
+        cache.keys.add(ac_key("edited"))
+        assert (await complete(http, next_build["attempt_token"], result("edited", "built"))).is_success
+        assert (await batch(http, same))["actions"][0]["state"] == "done"
+    metrics = (await http.get("/v1/calls/metrics", headers=CLIENT)).json()
+    assert metrics["edit_phases_ms"] == (times if settle != "lease_lost" else {})
 
 
 @pytest.mark.parametrize("mixed_burst", [False, True], ids=["eligible-capacity", "host-order"])

@@ -60,8 +60,47 @@ def build(seed, cache="worker", expected=0, options=()):
             "--cache-limit-gb", "100", *options, expected=expected)
 
 
+def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build):
+    with listener.accept()[0] as connection, connection.makefile("rb") as frames:
+        connection.settimeout(30)
+
+        def next_frame(ack=b"A"):
+            connection.sendall(ack)
+            tag, size = frames.readline().split()
+            return tag, frames.read(int(size))
+
+        assert frames.readline() == b"admit 0\n"
+        tag, payload = next_frame()
+        registered = None
+        if tag == b"edit-build":
+            registered = json.loads(payload)
+            tag, payload = next_frame(b"S" if refuse_build else b"A")
+        if worker_failure:
+            assert tag == b"status" and payload == b"failed", (tag, payload)
+            connection.sendall(b"A")
+            return None, None, registered
+
+        assert tag == b"edit-result", (tag, payload)
+        result = json.loads(payload)
+        on_verdict(result)
+        if lose_worker:
+            assert result["verdict"] == "passed" and registered is not None
+            process.terminate()
+            return result, None, registered
+
+        tag, payload = next_frame()
+        publication = None
+        if result["verdict"] == "passed":
+            assert tag == b"edit-publication", (tag, payload)
+            publication = json.loads(payload)
+            tag, payload = next_frame()
+        assert tag == b"status" and payload == b"completed", (tag, payload)
+        connection.sendall(b"A")
+        return result, publication, registered
+
+
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
-         from_shared_heap=False, worker_failure=None):
+         from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -86,23 +125,11 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
             cwd=work, env=env, stdout=output, stderr=output,
         ) as process:
             try:
-                with listener.accept()[0] as connection, connection.makefile("rb") as frames:
-                    connection.settimeout(30)
-                    assert frames.readline() == b"admit 0\n"
-                    connection.sendall(b"A")
-                    tag, size = frames.readline().split()
-                    payload = frames.read(int(size))
-                    if worker_failure is None:
-                        assert tag == b"edit-result", (tag, payload)
-                        result = json.loads(payload)
-                        on_verdict(result)
-                        connection.sendall(b"A")
-                        assert frames.readline() == b"status 9\n"
-                        assert frames.read(9) == b"completed"
-                    else:
-                        assert tag == b"status" and payload == b"failed", (tag, payload)
-                        result = None
-                    connection.sendall(b"A")
+                result, publication, registered = read_edit_frames(
+                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
+                )
+                if lose_worker:
+                    return result
                 assert process.wait(timeout=30) == 0
                 if from_shared_heap or worker_failure:
                     output.seek(0)
@@ -123,6 +150,15 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
             assert "edit_check" not in summary
             return None
         assert summary["edit_check"] == result
+        if publication is not None:
+            assert summary["edit_publication"] == publication
+            assert publication["action"] == result["action"] == registered["input_key"]
+            phases = {"export", "publish"}
+            if publication["status"] == "ready":
+                phases.add("passed_to_ready")
+            assert set(publication["phases_ms"]) == phases
+            result["publication"] = publication
+            result["registered"] = registered
     statistics = result["statistics"]
     assert set(statistics["phases_ms"]) == {
         "validate", "analyse", "select", "cone", "parents", "admit", "start_hol",
@@ -265,11 +301,89 @@ if shared_memory.is_dir() and os.access(shared_memory, os.W_OK) and shared_memor
         edit(scratch_proof.replace(b"if false then\n", b"if true then\n"), scratch_seed, "evicted",
              previous=scratch_proof, worker_failure="a scratch input left the worker's cache")
 
+SCRIPT.write_bytes(PASSED)
+passing_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+busy = edit(PASSED, Seed(failure["action"], b.spec), previous=below, refuse_build=True)
+assert busy["verdict"] == "declined" and busy["reason"] == "build_in_flight", busy
+assert not (ROOT / "remote" / "ac" / cache_key(passing_spec.action)).exists()
+
+
+def seed_conflicting_manifest(cache, action):
+    manifest = first_parent.split(b"manifest-text-v1\n", 1)[1].replace(
+        f"input_key={a.action}".encode(), f"input_key={action}".encode(),
+    )
+    entry = ROOT / cache / "actions" / action / "manifest"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.write_bytes(manifest)
+    return entry
+
+
+# An old local entry under this key must not stand in for this edit's output.
+local_entry = seed_conflicting_manifest("worker", passing_spec.action)
+previous_manifest = local_entry.read_bytes()
 passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below)
 assert passed["verdict"] == "passed", passed
 assert passed["statistics"]["executions"] == 1, passed
-SCRIPT.write_bytes(PASSED)
-assert action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"].action == passed["action"]
+assert passed["registered"] == {"input_key": passing_spec.action, "spec_sha256": passing_spec.spec}
+assert passed["publication"]["status"] == "ready", passed
+passing_entry = ROOT / "remote" / "ac" / cache_key(passing_spec.action)
+assert passing_entry.is_file()
+assert local_entry.read_bytes() != previous_manifest
+passing_entry.unlink()
+ordinary_result = ROOT / "passing-ordinary.result"
+build(passing_spec, "ordinary", options=("--result", str(ordinary_result)))
+ordinary_outputs = json.loads(next(
+    line.removeprefix("outputs=") for line in ordinary_result.read_text().splitlines() if line.startswith("outputs=")
+))
+assert ordinary_outputs == passed["publication"]["outputs"]
+assert passing_entry.is_file()
+
+# Lose an unused dependency's signature after the proof passes. Publication
+# needs to install C, while the checked context must survive the refusal.
+c_manifest = (ROOT / "remote" / "ac" / cc).read_text()
+c_sig = next(line.split()[2] for line in c_manifest.splitlines() if line.startswith("blob sig "))
+unavailable = CONTROL / f"cas-get-status-{c_sig}"
+worker_cache = ROOT / "ordinary"
+c_sig_paths = [
+    worker_cache / "blobs" / c_sig,
+    worker_cache / "action/.holbuild/obj/src/CTheory.sig",
+    worker_cache / "action/.holbuild/obj/src/.hol/objs/CTheory.sig",
+]
+
+
+def fail_late_hydrate(result):
+    assert result["verdict"] == "passed", result
+    for path in c_sig_paths:
+        path.unlink(missing_ok=True)
+    unavailable.write_text("404")
+
+
+new_theorem = b"\nTheorem after_storage:\n  T\nProof\n  simp[]\nQED\n"
+unstored_source = PASSED + new_theorem
+try:
+    unstored = edit(unstored_source, passing_spec, "ordinary", previous=PASSED, on_verdict=fail_late_hydrate)
+finally:
+    unavailable.unlink(missing_ok=True)
+assert unstored["verdict"] == "passed" and unstored["publication"]["status"] == "not_stored", unstored
+assert unstored["publication"]["error"], unstored
+assert not (ROOT / "remote" / "ac" / cache_key(unstored["action"])).exists()
+store = worker_cache / "checkpoint-store"
+index, = store.glob("checked-index.lease/*/current")
+rows = index.read_text().splitlines()
+assert f"source={sha256(unstored_source).hexdigest()}" in rows, rows
+family = next(row.removeprefix("family=") for row in rows if row.startswith("family="))
+contexts = [row.split() for row in rows if row.startswith("context ")]
+assert any(int(fields[2]) >= len(PASSED) and (store / family / fields[5]).is_file() for fields in contexts), rows
+
+lost_source = PASSED + b"\n(* worker lost before export *)\n"
+lost = edit(lost_source, Seed(passed["action"], b.spec), previous=PASSED, lose_worker=True)
+lost_entry = ROOT / "remote" / "ac" / cache_key(lost["action"])
+assert not lost_entry.exists()
+SCRIPT.write_bytes(lost_source)
+lost_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+assert lost_spec.action == lost["action"]
+build(lost_spec, "ordinary")
+assert lost_entry.is_file()
 
 after = PASSED + b"\nval _ = ();\n"
 result = edit(after, Seed(passed["action"], b.spec), previous=PASSED)
@@ -296,16 +410,38 @@ caught_source = PASSED.replace(
             OS.FileSys.remove (c_module ^ ".ui");
             OS.FileSys.remove ("../../../obj/src/.hol/objs/C" ^ "Theory.ui"))
     val c_loaded = (load ("../../../obj/src/C" ^ "Theory"); true) handle _ => false
-  in if c_loaded then raise Fail "loaded C after rerun" else () end
+  in if c_loaded then ignore (save_thm ("loaded_after_rerun", TRUTH)) else () end
   else ();''',
 )
+failing_source = caught_source.replace(
+    b'ignore (save_thm ("loaded_after_rerun", TRUTH))', b'raise Fail "loaded C after rerun"',
+)
+SCRIPT.write_bytes(failing_source)
+failing_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+build(failing_seed, "caught-load-failure")
+failing_edit = failing_source.replace(b"if false then\n  let", b"if true then\n  let")
+failed_retry = edit(failing_edit, failing_seed, "caught-load-failure", previous=failing_source)
+assert failed_retry["verdict"] == "failed" and "loaded C after rerun" in failed_retry["detail"], failed_retry
+
 SCRIPT.write_bytes(caught_source)
 caught_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
 build(caught_seed, "caught-load")
-SCRIPT.write_bytes(PASSED)
 caught_load = caught_source.replace(b"if false then\n  let", b"if true then\n  let")
+SCRIPT.write_bytes(caught_load)
+rerun_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+SCRIPT.write_bytes(PASSED)
+rerun_entry = seed_conflicting_manifest("caught-load", rerun_spec.action)
+rerun_before = rerun_entry.read_bytes()
 reran = edit(caught_load, caught_seed, "caught-load", previous=caught_source)
-assert reran["verdict"] == "failed" and "loaded C after rerun" in reran["detail"], reran
+assert reran["verdict"] == "passed" and reran["publication"]["status"] == "ready", reran
+assert reran["action"] == rerun_spec.action
+objects = ROOT / "caught-load/action/.holbuild/obj/src"
+assert (objects / "CTheory.removed").is_file()
+assert b"loaded_after_rerun" in (objects / "BTheory.sig").read_bytes()
+assert rerun_entry.read_bytes() != rerun_before
+assert rerun_entry.read_bytes() == (ROOT / "remote" / "ac" / cache_key(rerun_spec.action)).read_bytes().split(
+    b"manifest-text-v1\n", 1,
+)[1]
 
 # A cone-free worker cannot answer. A worker with the old cone and parent
 # must consult the store before answering even while HOL has already run.
@@ -442,15 +578,23 @@ output_result = edit(with_output.replace(b'FAIL_TAC "original failure"', b"simp[
                      "stale-fail", previous=with_output)
 assert output_result["verdict"] == "passed", output_result
 assert output_result["statistics"]["executions"] == 3, output_result
+assert output_result["publication"]["status"] == "ready", output_result
+assert set(output_result["publication"]["outputs"]["extras"]) == {"replayed"}
 without_output = with_output.replace(b'FAIL_TAC "original failure"', b"simp[]").replace(
     b'if true then TextIO.closeOut', b'if false then TextIO.closeOut',
 )
 missing = edit(without_output, output_seed, "stale-fail", previous=with_output)
-assert missing["verdict"] == "failed" and "did not produce declared extra output: replayed" in missing["detail"], missing
+assert missing["verdict"] == "passed", missing
+assert missing["publication"]["status"] == "not_stored", missing
+assert "did not produce declared extra output: replayed" in missing["publication"]["error"], missing
+assert not (ROOT / "remote" / "ac" / cache_key(missing["action"])).exists()
 
 bad_export = without_output.replace(b'else if false then (OS.Process.sleep', b'else if true then (OS.Process.sleep')
 exported = edit(bad_export, output_seed, "stale-fail", previous=with_output)
-assert exported["verdict"] == "failed" and "extra output hook failed" in exported["detail"], exported
-assert exported["statistics"]["phases_ms"]["run"] >= 20, exported
+assert exported["verdict"] == "passed", exported
+assert exported["publication"]["status"] == "not_stored", exported
+assert "extra output hook failed" in exported["publication"]["error"], exported
+assert exported["publication"]["phases_ms"]["export"] >= 20, exported
+assert not (ROOT / "remote" / "ac" / cache_key(exported["action"])).exists()
 
 print("PASS edit checks resume, bind source and revalidate only the parents before each verdict")

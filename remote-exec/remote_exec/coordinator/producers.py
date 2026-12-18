@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remote_exec.cache import ranked_nodes
-from remote_exec.formats import SHA256, RunOutput
+from remote_exec.formats import SHA256, RunOutput, action_cache_key
 
 from . import records as r
 
@@ -266,7 +266,7 @@ class RunProducers:
         return True
 
     async def _outputs(self, key: str) -> dict[str, str] | None:
-        ac_key = sha256(f"holbuild-remote-ac-v1\n{key}\n".encode()).hexdigest()
+        ac_key = action_cache_key(key)
         failed = False
         missing = False
         for node in ranked_nodes(self._nodes, ac_key):

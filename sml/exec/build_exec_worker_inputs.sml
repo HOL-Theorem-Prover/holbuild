@@ -565,6 +565,10 @@ fun resolve_under root resolver name = Option.map (fn (stem, order) => (Base.in_
 
 fun theory_uo resolve path metadata = Cache.generated_theory_loads resolve metadata @ [path ^ ".sml"]
 
+fun theory_interfaces root resolver stem metadata =
+  let val path = Base.in_root root stem
+  in {ui = [path ^ ".sig"], uo = theory_uo (resolve_under root resolver) path metadata} end
+
 fun with_portable_entry cache key restore =
   let
     fun check manifest f =
@@ -593,14 +597,15 @@ fun restore_spec_theory_from preferred remote {files, named} resolver
              expected_extra_outputs = extra_outputs,
              requested_timeout = requested_timeout, require_trace = false}
         val manifest_text = #manifest_text entry
-        val resolve = resolve_under named resolver
         val stem_path = Base.in_root files stem
         val written = ref {parents = [] : string list, mldeps = [] : string list}
         fun write_manifests metadata =
-          (written := metadata;
-           Base.write_root_object_manifest (stem_path ^ ".ui") [Base.in_root named stem ^ ".sig"];
-           Base.write_root_object_manifest (stem_path ^ ".uo")
-             (theory_uo resolve (Base.in_root named stem) metadata))
+          let val {ui, uo} = theory_interfaces named resolver stem metadata
+          in
+            written := metadata;
+            Base.write_root_object_manifest (stem_path ^ ".ui") ui;
+            Base.write_root_object_manifest (stem_path ^ ".uo") uo
+          end
         val {sml_text, ...} =
           check manifest_text (fn () =>
             Cache.install_cache_entry

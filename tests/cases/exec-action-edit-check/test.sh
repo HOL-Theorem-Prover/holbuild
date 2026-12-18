@@ -15,7 +15,7 @@ trap 'cleanup "$?"' EXIT
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/client"
-for worker in worker alternate ordinary above caught-load fresh peer stale-pass stale-fail stale-miss checkpoint-policy; do
+for worker in worker alternate ordinary above caught-load caught-load-failure fresh peer stale-pass stale-fail stale-miss checkpoint-policy; do
   link_hol_toolchain_cache "$tmpdir/$worker"
 done
 project=$tmpdir/project
@@ -53,4 +53,4 @@ QED
 val _ = if false then load ("../../../obj/src/C" ^ "Theory") else ();
 SML
 
-PYTHONPATH="$HOLBUILD_ROOT/python" python3 "$SCRIPT_DIR/check.py" "$HOLBUILD_BIN" "$tmpdir" "$remote_url"
+HOLDIR="$2" PYTHONPATH="$HOLBUILD_ROOT/python" python3 "$SCRIPT_DIR/check.py" "$HOLBUILD_BIN" "$tmpdir" "$remote_url"
