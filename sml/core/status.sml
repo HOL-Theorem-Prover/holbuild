@@ -397,6 +397,18 @@ fun json_failure_fields source_override message =
     json_evidence_limit_fields message
   end
 
+fun utf8_prefix limit text =
+  if size text <= limit then text
+  else
+    let
+      fun boundary 0 = 0
+        | boundary i =
+            let val byte = Char.ord (String.sub (text, i))
+            in if 0x80 <= byte andalso byte <= 0xBF then boundary (i - 1) else i end
+    in
+      String.substring (text, 0, boundary limit)
+    end
+
 fun failure_error message =
   let
     val lines = String.fields (fn c => c = #"\n") message
@@ -409,7 +421,7 @@ fun failure_error message =
           [] => Option.getOpt (List.find (String.isSubstring "error:") lines, hd lines)
         | excerpt => String.concatWith " " excerpt
   in
-    if size text > 300 then String.substring (text, 0, 297) ^ "..." else text
+    if size text > 300 then utf8_prefix 297 text ^ "..." else text
   end
 
 fun failure_brief message =
@@ -596,7 +608,7 @@ fun fit width s =
     | SOME columns =>
         if size s <= columns then s
         else if columns <= 3 then ""
-        else String.substring (s, 0, columns - 3) ^ "..."
+        else utf8_prefix (columns - 3) s ^ "..."
 
 val width_refresh_seconds = 0.5
 
