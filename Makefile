@@ -77,8 +77,13 @@ endif
 		install -m 644 "$$file" "$(DESTDIR)$(DATADIR)/$$file" || exit; \
 	done
 	install -m 644 sml/mcp_json.sml "$(DESTDIR)$(DATADIR)/sml/mcp_json.sml"
+	install -m 644 sml/mcp_script.sml "$(DESTDIR)$(DATADIR)/sml/mcp_script.sml"
+	install -d "$(DESTDIR)$(DATADIR)/sml/mcp"
+	install -m 644 sml/mcp/output_limit.sml "$(DESTDIR)$(DATADIR)/sml/mcp/output_limit.sml"
 	install -d "$(DESTDIR)$(DATADIR)/sml/mcp_worker"
 	install -m 644 sml/mcp_worker/*.sml "$(DESTDIR)$(DATADIR)/sml/mcp_worker/"
+	install -d "$(DESTDIR)$(DATADIR)/skills/holbuild-mcp"
+	install -m 644 skills/holbuild-mcp/SKILL.md "$(DESTDIR)$(DATADIR)/skills/holbuild-mcp/SKILL.md"
 	install -d "$(DESTDIR)$(BASHCOMPDIR)" "$(DESTDIR)$(ZSHCOMPDIR)" "$(DESTDIR)$(FISHCOMPDIR)"
 	install -m 644 completions/holbuild.bash "$(DESTDIR)$(BASHCOMPDIR)/holbuild"
 	install -m 644 completions/_holbuild "$(DESTDIR)$(ZSHCOMPDIR)/_holbuild"
@@ -88,6 +93,9 @@ uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/holbuild" "$(DESTDIR)$(MANDIR)/holbuild.1" "$(DESTDIR)$(DATADIR)/copyrights/smlnj.txt" \
 		"$(DESTDIR)$(DATADIR)/copyrights/sml-toml" "$(DESTDIR)$(DATADIR)/copyrights/hol4.txt" "$(DESTDIR)$(DATADIR)/LICENSE"
 	@for file in $(RUNTIME_SOURCES); do rm -f "$(DESTDIR)$(DATADIR)/$$file"; done
+	rm -f "$(DESTDIR)$(DATADIR)/sml/mcp_json.sml" "$(DESTDIR)$(DATADIR)/sml/mcp_script.sml" \
+		"$(DESTDIR)$(DATADIR)/sml/mcp/output_limit.sml" "$(DESTDIR)$(DATADIR)/sml/mcp_worker/"*.sml \
+		"$(DESTDIR)$(DATADIR)/skills/holbuild-mcp/SKILL.md"
 	rm -f "$(DESTDIR)$(BASHCOMPDIR)/holbuild" "$(DESTDIR)$(ZSHCOMPDIR)/_holbuild" "$(DESTDIR)$(FISHCOMPDIR)/holbuild.fish"
 
 test: bin/holbuild

@@ -314,7 +314,7 @@ fun bool_text b = if b then "true" else "false"
 
 (* The skill shipped beside the source tree, as the worker's sml dir is found. *)
 fun skill_path () =
-  OS.Path.concat (HolbuildRuntimePaths.compile_source_root, "skills/holbuild-mcp/SKILL.md")
+  OS.Path.concat (HolbuildRuntimePaths.runtime_root (), "skills/holbuild-mcp/SKILL.md")
 
 fun read_skill () = HolbuildFileUtil.read_text (skill_path ())
 

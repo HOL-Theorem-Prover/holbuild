@@ -84,8 +84,11 @@ fun state_of ({outcome, ...} : state) = state_name (!outcome)
    that cannot read the registry. *)
 fun log_tail log =
   let
-    val input = TextIO.openIn log
-    val text = TextIO.inputAll input before TextIO.closeIn input
+    fun read_all input = TextIO.inputAll input before TextIO.closeIn input
+    val text =
+      let val input = TextIO.openIn log in
+        read_all input handle e => (TextIO.closeIn input handle _ => (); raise e)
+      end
     val lines = String.fields (fn c => c = #"\n") text
     val n = length lines
   in String.concatWith "\n" (List.drop (lines, Int.max (0, n - 40))) end

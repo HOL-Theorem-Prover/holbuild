@@ -106,15 +106,39 @@ fun script_opens text =
 
 (* What a `Theory X` header brings into scope without open lines: HOL's
    standard libraries, each `Ancestors` theory and each `Libs` library. *)
+fun strip_comments text =
+  let
+    fun strip [] = []
+      | strip (#"(" :: #"*" :: rest) = strip (skip_comment rest)
+      | strip (#"\"" :: rest) = strip (skip_string rest)
+      | strip (c :: rest) = c :: strip rest
+    and skip_comment [] = []
+      | skip_comment (#"*" :: #")" :: rest) = rest
+      | skip_comment (_ :: rest) = skip_comment rest
+    and skip_string [] = []
+      | skip_string (#"\\" :: _ :: rest) = skip_string rest
+      | skip_string (#"\"" :: rest) = strip rest
+      | skip_string (_ :: rest) = skip_string rest
+  in strip (String.explode text) end
+
 fun header_opens text =
   let
-    val lines = String.fields (fn c => c = #"\n") text
+    val clean = implode (strip_comments text)
+    val lines = String.fields (fn c => c = #"\n") clean
     fun tokens line = String.tokens (fn c => Char.isSpace c orelse c = #"[" orelse c = #"]") line
-    val words = List.concat (List.map tokens lines)
-    val has_header = List.exists (fn line => case String.tokens Char.isSpace line of
-                                                ["Theory", _] => true | _ => false) lines
+    val token_lines = List.map tokens lines
+    val is_header_line =
+      fn ["Theory", name] => name <> ""
+       | _ => false
+    val header_found = List.exists is_header_line token_lines
+    val after_header =
+      let
+        fun drop [] = []
+          | drop (l :: rest) = if is_header_line l then l :: rest else drop rest
+      in drop token_lines end
+    val words = List.concat after_header
     val stops = ["Theory", "Ancestors", "Libs", "Definition", "Theorem", "Triviality", "Datatype",
-                 "Inductive", "CoInductive", "Type", "Overload", "val", "fun", "open", "(*"]
+                 "Inductive", "CoInductive", "Type", "Overload", "val", "fun", "open"]
     fun is_name w = w <> "" andalso Char.isAlpha (String.sub (w, 0)) andalso
                     List.all (fn c => Char.isAlphaNum c orelse c = #"_" orelse c = #"'") (String.explode w)
     fun after key [] = []
@@ -126,7 +150,7 @@ fun header_opens text =
             in take rest end
           else after key rest
   in
-    if not has_header then []
+    if not header_found then []
     else ["HolKernel", "Parse", "boolLib", "bossLib"] @
          List.map (fn a => a ^ "Theory") (after "Ancestors" words) @ after "Libs" words
   end
@@ -152,8 +176,10 @@ fun script_theory text path =
           then quoted rest
           else after_word rest
     val base = OS.Path.base (OS.Path.file path)
-    val from_name = if String.isSuffix "Script" base
-                    then String.substring (base, 0, size base - 6) else base
+    val from_name =
+      if String.isSuffix "Script" base then String.substring (base, 0, size base - 6)
+      else if String.isSuffix ".sml" base then String.substring (base, 0, size base - 4)
+      else base
     fun header [] = NONE
       | header (line :: rest) =
           (case String.tokens Char.isSpace line of
@@ -918,22 +944,28 @@ fun write_proof_tool args =
    build verdict may be reported as a proof. *)
 fun build_tool args =
   let
+    val explicit_directory = string_arg args "directory"
     val directory =
-      case string_arg args "directory" of
-          SOME d =>
-            let
-              val abs = if OS.Path.isAbsolute d then d
-                        else OS.Path.concat (OS.FileSys.getDir (), d)
-            in project_of (OS.Path.concat (abs, "holproject.toml")) end
+      case explicit_directory of
+          SOME d => if OS.Path.isAbsolute d then d
+                    else OS.Path.concat (OS.FileSys.getDir (), d)
         | NONE => OS.FileSys.getDir ()
     val targets = strings_arg args "targets"
     val mode = case string_arg args "mode" of SOME m => m | NONE => "build"
     val wait = case Json.find "wait" [args] of SOME (JSON.BOOL b) => b | _ => false
     val cheat_failures = case Json.find "cheat_failures" [args] of SOME (JSON.BOOL b) => b | _ => false
-    val project = case targets of [] => directory | _ => directory
+    val project = directory
     val limits = worker_limits ()
+    val directory_ok =
+      case explicit_directory of
+          NONE => true
+        | SOME _ =>
+            HolbuildFileUtil.path_exists (OS.Path.concat (directory, "holproject.toml")) orelse
+            HolbuildFileUtil.path_exists (OS.Path.concat (directory, "holbuild.toml"))
   in
-    if cheat_failures andalso mode <> "build" then
+    if not directory_ok then
+      error_result ("hol_build directory has no holproject.toml or holbuild.toml: " ^ directory)
+    else if cheat_failures andalso mode <> "build" then
       error_result "cheat_failures is only supported by hol_build mode \"build\""
     else
       let
@@ -974,6 +1006,12 @@ fun build_tool args =
             fun abort e =
               (release_build_queue lock handle _ => (); raise e)
             val job = start_job () handle e => abort e
+            val response =
+              (text_result (Json.encode
+                (JSON.OBJECT (HolbuildMcpJobs.describe job @
+                  [("waited_ms", JSON.INT (IntInf.fromInt waited_ms)),
+                   ("reused", JSON.BOOL false)])))
+               handle e => abort e)
             val _ =
               (ignore
                  (Thread.fork (fn () =>
@@ -986,11 +1024,7 @@ fun build_tool args =
                      handle _ => (release_build_queue lock handle _ => ())), [])))
               handle e => (HolbuildMcpJobs.stop job; abort e)
           in
-            (text_result (Json.encode
-              (JSON.OBJECT (HolbuildMcpJobs.describe job @
-                [("waited_ms", JSON.INT (IntInf.fromInt waited_ms)),
-                 ("reused", JSON.BOOL false)])))
-             handle e => abort e)
+            response
           end
       end
   end
