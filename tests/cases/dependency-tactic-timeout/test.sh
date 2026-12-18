@@ -243,6 +243,9 @@ require_grep "source: .*AScript.sml:" "$root_timeout_log"
 require_grep "failed tactic top input goal:" "$root_timeout_log"
 require_grep "failed tactic input goals: 1" "$root_timeout_log"
 
+# The unchanged proof would time out again from its prefix and runs fresh; an
+# edited one resumes.
+sed -i 's/^  slow_tac$/  slow_tac >> ALL_TAC/' "$root_timeout_project/src/AScript.sml"
 root_timeout_again_log=$tmpdir/root-timeout-again.log
 if (cd "$root_timeout_project" && "$HOLBUILD_BIN" build --tactic-timeout 0.1 ATheory) > "$root_timeout_again_log" 2>&1; then
   echo "expected repeated root project tactic to time out" >&2

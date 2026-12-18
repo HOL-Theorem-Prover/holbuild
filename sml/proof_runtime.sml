@@ -876,14 +876,20 @@ fun failed_prefix_texts () =
 val failed_point_metadata = ref (NONE : string option)
 
 (* A failed prefix lists, after its version line, the proof inputs (tactic
-   text and checkpoint .ok text, whose proof_timeout line holds the step
-   budget) that timed out resuming from it, so the build does not resume them
-   from it again (HolbuildProofSetup.failed_prefix_repeats_timeout). *)
+   text, checkpoint .ok text, whose proof_timeout line holds the step budget,
+   and the heavy step budget) that timed out resuming from it, so the build
+   does not resume them from it again
+   (HolbuildProofSetup.failed_prefix_repeats_timeout). *)
 val timeout_marker_key = "timeout_tactic="
 
 fun repeat_timeout_marker e tactic_text ok_text =
   case e of
-      TacticTimeout _ => SOME (timeout_marker_key ^ HolbuildSha256.string_hex (tactic_text ^ "\n" ^ ok_text))
+      TacticTimeout _ =>
+        let
+          val heavy = case !heavy_tactic_timeout_ref of NONE => "none" | SOME seconds => Real.toString seconds
+        in
+          SOME (timeout_marker_key ^ HolbuildSha256.string_hex (String.concatWith "\n" [tactic_text, ok_text, heavy]))
+        end
     | _ => NONE
 
 fun with_timeout_marker NONE meta = meta
@@ -924,9 +930,17 @@ fun mark_failed_prefix_timeout path marker =
      in
        if List.exists (fn line => line = marker ^ "\n") markers then ()
        else
-         (HolbuildCheckpointSaveRuntime.write_atomically meta (fn out =>
+         (let
+            val tmp = meta ^ ".tmp"
+            val _ = HolbuildCheckpointSaveRuntime.remove_file tmp
+            val out = TextIO.openOut tmp
+          in
             (TextIO.output (out, String.concat (version :: marker ^ "\n" :: markers @ [body]));
-             copy out));
+             copy out;
+             TextIO.closeOut out;
+             HolbuildCheckpointSaveRuntime.rename_file tmp meta)
+            handle e => ((TextIO.closeOut out handle _ => ()); HolbuildCheckpointSaveRuntime.remove_file tmp; raise e)
+          end;
           HolbuildBoundedOutput.text (TextIO.stdErr,
             "holbuild: this proof timed out again from its failed-prefix checkpoint; " ^
             "the next build of it starts the proof fresh\n"))

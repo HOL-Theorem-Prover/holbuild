@@ -68,6 +68,14 @@ if (cd "$project" && "$HOLBUILD_BIN" build --tactic-timeout 0.1 ATheory) > "$aga
 fi
 require_grep "not resuming timeout_prefix from its failed-prefix checkpoint" "$again_log"
 
+# A different heavy step budget is a different input too.
+heavy_log=$tmpdir/heavy.log
+if (cd "$project" && "$HOLBUILD_BIN" build --tactic-timeout 0.1 --heavy-tactic-timeout 3 ATheory) > "$heavy_log" 2>&1; then
+  echo "expected the edited proof to time out under a larger heavy budget" >&2
+  exit 1
+fi
+require_grep "from: failed-prefix checkpoint in timeout_prefix" "$heavy_log"
+
 # A larger budget changes the proof inputs, so it resumes.
 retry_log=$tmpdir/retry.log
 (cd "$project" && "$HOLBUILD_BIN" build --tactic-timeout 2 ATheory) > "$retry_log" 2>&1

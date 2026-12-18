@@ -71,20 +71,18 @@ fun rename_file old new = OS.FileSys.rename {old = old, new = new}
 fun ok_path path = path ^ ".ok"
 fun ok_tmp_path path = ok_path path ^ ".tmp"
 
-fun write_atomically path write =
+fun write_text_atomically path text =
   let
     val tmp = path ^ ".tmp"
     val _ = remove_file tmp
     val out = TextIO.openOut tmp
     fun close () = TextIO.closeOut out handle _ => ()
   in
-    (write out;
+    (HolbuildBoundedOutput.text (out, text);
      TextIO.closeOut out;
      rename_file tmp path)
     handle e => (close (); remove_file tmp; raise e)
   end
-
-fun write_text_atomically path text = write_atomically path (fn out => HolbuildBoundedOutput.text (out, text))
 
 (* PolyML child heaps record parent-state filenames. The checkpoint .save must
    therefore be created at its final path, not at a temporary path that is later

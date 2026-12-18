@@ -421,10 +421,10 @@ fun failed_prefix_checkpoint requested_timeout (checkpoint : HolbuildTheoryCheck
 (* HolbuildProofRuntime.repeat_timeout_marker lists, after a failed prefix's version
    line, the hashed proof inputs that timed out resuming from it.  Only those
    header lines are read: the rest of the .meta can be large. *)
-fun failed_prefix_repeats_timeout (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
+fun failed_prefix_repeats_timeout heavy_timeout (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   let
-    val marker = "timeout_tactic=" ^
-      HolbuildHash.string_sha256 (#tactic_text checkpoint ^ "\n" ^ #failed_prefix_ok checkpoint) ^ "\n"
+    val inputs = [#tactic_text checkpoint, #failed_prefix_ok checkpoint, TheoryCache.timeout_text heavy_timeout]
+    val marker = "timeout_tactic=" ^ HolbuildHash.string_sha256 (String.concatWith "\n" inputs) ^ "\n"
     val input = TextIO.openIn (#failed_prefix_path checkpoint ^ ".meta")
     fun listed () =
       case TextIO.inputLine input of
@@ -448,10 +448,10 @@ fun latest_failed_prefix [] = NONE
 fun best_failed_prefix_checkpoint requested_timeout checkpoints =
   latest_failed_prefix (List.mapPartial (failed_prefix_checkpoint requested_timeout) checkpoints)
 
-fun best_resumable_failed_prefix_checkpoint requested_timeout checkpoints =
+fun best_resumable_failed_prefix_checkpoint requested_timeout heavy_timeout checkpoints =
   let
     fun resumable {checkpoint, ...} =
-      not (failed_prefix_repeats_timeout checkpoint) orelse
+      not (failed_prefix_repeats_timeout heavy_timeout checkpoint) orelse
       (HolbuildStatus.message_stdout
          ("holbuild resume: not resuming " ^ #name checkpoint ^
           " from its failed-prefix checkpoint: this proof already timed out from it\n");

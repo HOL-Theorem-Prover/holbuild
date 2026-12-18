@@ -198,7 +198,7 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
        sidecars = [".ok", ".meta", ".prefix"],
        proof_span = SOME (#theorem_start cp, #tactic_start cp),
        accepts = fn () => Option.isSome (ProofSetup.failed_prefix_checkpoint timeout cp),
-       repeats_timeout = fn () => ProofSetup.failed_prefix_repeats_timeout cp}
+       repeats_timeout = fn () => ProofSetup.failed_prefix_repeats_timeout (ProofSetup.heavy_tactic_timeout policy) cp}
     fun before_ (a : shared_candidate) (b : shared_candidate) =
       #boundary a > #boundary b orelse
       (#boundary a = #boundary b andalso #kind a = "failed_prefix")
@@ -1473,10 +1473,10 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                   | NONE => NONE
               end))
     (* Fetching in parallel leaves candidate order intact. Only tried manifests register blobs. *)
-    fun first_window heap candidates =
-      case List.filter (not o was_refused o candidate_key) candidates of
+    fun first_window heap all_candidates =
+      case List.filter (not o was_refused o candidate_key) all_candidates of
           [] => NONE
-        | _ => if modules_given_up () then NONE else
+        | candidates => if modules_given_up () then NONE else
             let
               val n = Int.min (Scheduling.remote_probe_width, length candidates)
               val window = map (fn c => (c, ref NONE)) (List.take (candidates, n))
