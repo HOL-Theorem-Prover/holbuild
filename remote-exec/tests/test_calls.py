@@ -1031,7 +1031,7 @@ async def test_unknown_saver_is_excluded_from_locality_metrics(http, cache) -> N
     assert counts["on_host"] == counts["off_host"] == 0
 
 
-@pytest.mark.parametrize("release", ["claim", "memory", "packing", "requeue", "cancel", "deadline"])
+@pytest.mark.parametrize("release", ["claim", "memory", "packing", "requeue", "cancel", "give_back", "deadline"])
 async def test_proof_receipt_separates_saver_hold_from_queue(
     http: httpx.AsyncClient,
     point: Point,
@@ -1062,7 +1062,7 @@ async def test_proof_receipt_separates_saver_hold_from_queue(
         )
         assert report.status_code == 204
         assert (await call_claim(http, "burst", tier="high")).status_code == 204
-    elif release in {"requeue", "cancel"}:
+    elif release in {"requeue", "cancel", "give_back"}:
         coordinator.clock = lambda: ready
         refused = await take_call(http, call_id)
         coordinator.clock = lambda: refusal
@@ -1075,12 +1075,16 @@ async def test_proof_receipt_separates_saver_hold_from_queue(
             return
     coordinator.clock = lambda: ready if release == "claim" else deadline + timedelta(seconds=1)
     host = "saver" if release == "claim" else "elsewhere"
+    if release == "give_back":
+        unanswered = await call_claim(http, host)
+        assert unanswered.status_code == 200 and unanswered.json()["call_id"] == call_id
+        await coordinator.give_back_call(CallClaim.from_wire(unanswered.json()))
     attempt = await take_call(http, call_id, host)
     await finish(http, call_id, attempt)
     tail = (await follow(http, call_id))[-1]
     [action] = (await batch(http, call_id))["actions"]
     claim_at = datetime.fromisoformat(action["last_claimed_at"])
-    expected = refusal if release in {"memory", "packing", "requeue"} else min(deadline, claim_at)
+    expected = refusal if release in {"memory", "packing", "requeue", "give_back"} else min(deadline, claim_at)
     assert datetime.fromisoformat(tail["ready_at"]) == ready
     assert datetime.fromisoformat(tail["saver_hold_end_at"]) == expected
 

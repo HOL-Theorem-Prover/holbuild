@@ -950,7 +950,7 @@ class CallCoordinator:
             else:
                 call.control.pending = True
                 call.control.saver_hold_end_at = None
-                if reason != "give_back" or not call.control.released:
+                if reason != "give_back":
                     call.control.saver_released_at = None
                 await self._save(conn, call, reset_hold=reason != "give_back")
                 await conn.execute(q.NOTIFY_READY)
