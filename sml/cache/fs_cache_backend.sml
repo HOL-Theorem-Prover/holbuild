@@ -60,7 +60,7 @@ fun link_or_copy {src, dst} =
        | e => raise Error ("could not link or copy " ^ src ^ " to " ^ dst ^ ": " ^ General.exnMessage e)
 
 fun file_hash_matches path hash =
-  path_exists path andalso HolbuildHash.file_sha256 path = hash
+  path_exists path andalso Stats.timed Stats.Hash (fn () => HolbuildHash.file_sha256 path) = hash
   handle _ => false
 
 fun actions_dir cache = Path.concat(root cache, "actions")
@@ -206,7 +206,7 @@ fun try_evict_action_blobs cache f =
         (HolbuildFileLock.try_acquire_path {path = action_commit_path cache, obsolete_kind = NONE}))
   else NONE
 
-fun verify_blob cache hash = Stats.timed Stats.Hash (fn () => file_hash_matches (blob_path cache hash) hash)
+fun verify_blob cache hash = file_hash_matches (blob_path cache hash) hash
 
 structure Mode = Posix.FileSys.S
 structure Stat = Posix.FileSys.ST
@@ -253,7 +253,7 @@ fun publish_blob_using install cache {hash, src} =
   let
     val blob = blob_path cache hash
     val _ =
-      if Stats.timed Stats.Hash (fn () => file_hash_matches src hash) then ()
+      if file_hash_matches src hash then ()
       else raise Error ("blob SHA256 mismatch: expected " ^ hash)
   in
     if refresh_resident_blob cache hash then HolbuildCacheBackend.AlreadyPresent
@@ -553,7 +553,7 @@ fun fetch_blob cache {hash, dst} =
     else
       (* Hashing the copy alone checks the cached blob as well. *)
       (Stats.timed Stats.Place (fn () => link_or_copy {src = blob, dst = dst});
-       if Stats.timed Stats.Hash (fn () => file_hash_matches dst hash) then hit () else mismatch ())
+       if file_hash_matches dst hash then hit () else mismatch ())
   end
   handle Error msg => HolbuildCacheBackend.Corrupt msg
        | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
@@ -582,7 +582,7 @@ fun restore_blob cache (request as {hash, dst}) =
             val linked = Posix.FileSys.lstat tmp
           in
             if not (Stat.isReg linked) orelse writable linked then raise UseCopy
-            else if not (Stats.timed Stats.Hash (fn () => file_hash_matches tmp hash)) then
+            else if not (file_hash_matches tmp hash) then
               HolbuildCacheBackend.Corrupt ("cache blob SHA256 mismatch: " ^ hash)
             else (Stats.timed Stats.Place (fn () => FS.rename {old = tmp, new = dst});
                   Stats.local_hits Stats.Blob 1; HolbuildCacheBackend.Hit)

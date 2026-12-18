@@ -2203,7 +2203,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         if ProofSetup.checks_only policy then () else
           (phase "check" (fn () =>
              (* The retry restores the remote's parents when local copies are stale. *)
-             (if Inputs.drop_stale_dep_copies false remote (Inputs.theory_spec_deps spec)
+             (if Inputs.drop_stale_dep_copies NONE remote (Inputs.theory_spec_deps spec)
                    (Inputs.dat_records_parent (Base.in_root root (#data_path (#outputs spec))))
               then raise Inputs.ActionFailed (Inputs.PublishFailure, "built against out-of-date local copies of its parents")
               else ();

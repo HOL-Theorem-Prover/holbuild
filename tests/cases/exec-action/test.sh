@@ -1118,6 +1118,28 @@ stale_host stale-host-dep
 worker stale-host-dep "$spec_s"
 expect stale-host-dep 0 "spec=$spec_s" "status=built"
 revalidated stale-host-dep
+[[ $(exec_action_phase_ms stale-host-dep cacheinstallmanifestretryn) == 2 ]]
+# Hydrate cached dependencies without preload objects so the misfit
+# pass revalidates both manifests on their first remote read.
+stale_host first-remote-deps
+worker first-remote-deps "$(action_field "$tmpdir/batch-m.txt" worker:NTheory 4)"
+expect first-remote-deps 0 "status=cached"
+sed '/^load object /d' "$project/.holbuild/action-specs/$spec_s" > "$tmpdir/first-remote-spec"
+first_remote_spec=$(sha256sum "$tmpdir/first-remote-spec" | cut -d' ' -f1)
+curl -fsS -X PUT --data-binary "@$tmpdir/first-remote-spec" "$remote_url/cas/$first_remote_spec"
+: > "$request_log"
+rm -f "$control/no-cache-gets"
+worker first-remote-deps "$first_remote_spec"
+expect first-remote-deps 0 "status=cached"
+revalidated first-remote-deps
+ac_n=$(exec_action_cache_key "$key_n")
+require_grep "^$ac_n$" "$control/no-cache-gets"
+[[ $(grep -cx "GET /ac/$ac_n" "$request_log") == 1 ]]
+if grep -q '^cacheinstall.*retry' <<< "$(exec_action_phases first-remote-deps)"; then
+  echo "the first dependency manifest reads were counted as retries" >&2
+  cat "$tmpdir/first-remote-deps.result" >&2
+  exit 1
+fi
 # As the theory itself, which it then restores rather than builds; through
 # the curl command, as without libcurl.
 stale_host stale-host-own

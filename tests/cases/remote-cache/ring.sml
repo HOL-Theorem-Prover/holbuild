@@ -257,6 +257,11 @@ val _ = assert "a shared blob only the last node holds is placed" (HolbuildFileU
 val _ = HolbuildFileUtil.remove_file (stored q4 "ac" theory_ac);
 val stats = Stats.create ();
 fun stat name = Option.map #2 (List.find (fn (field, _) => field = name) (Stats.fields stats));
+val _ = assert "missing local blobs add no hash time"
+  (Stats.phase (SOME stats) Stats.Install (fn () =>
+     List.all (fn _ => not (HolbuildCache.verify_blob (dir ^ "/empty-cache") digest))
+              (List.tabulate (64, fn i => i))) andalso
+   stat "cacheinstallhashus" = NONE);
 val _ = assert "a required miss asks two nodes, then probes the rest"
   (asked_during (fn () => Stats.phase (SOME stats) Stats.Walk (fn () =>
      required (fn () => RC.get_action quad theory_key))) =
