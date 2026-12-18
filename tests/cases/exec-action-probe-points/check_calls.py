@@ -152,7 +152,9 @@ def main(
     evictable = cache / "actions" / "unused-call-cache-entry"
     sweep = Sweep(binary, generation, unrelated.generation(cache), evictable)
     with closing(CallPins(cache, worker)) as pins:
-        call(pins, point, "find")
+        with patch.dict(os.environ):
+            os.environ.pop("HOLBUILD_TIMING_LOG", None)
+            call(pins, point, "find")
         assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
         assert worker.phase_ms is not None
         assert {"call-inputs", "call-start-hol", "call-load-state", "call-first-result"} <= worker.phase_ms.keys()
