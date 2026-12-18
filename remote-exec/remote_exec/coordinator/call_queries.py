@@ -18,11 +18,15 @@ __all__ = [
     "COLLECT_FRAMES",
     "COUNT_OPEN",
     "CREATE_CARRIER",
+    "CREATE_EDIT_BUILD",
+    "DROP_EDIT_BUILD",
     "DROP_REQUEST",
     "FIND_ANCHOR",
+    "FIND_EDIT_ANCHOR",
     "FIND_EDIT_SEED",
     "FIND_EDIT_PREDECESSOR",
     "EDIT_METRICS",
+    "END_EDIT_BUILD",
     "FRAME_CURSOR",
     "LAST_CLAIM",
     "LEASE_END",
@@ -44,6 +48,7 @@ __all__ = [
     "PRODUCER_WAITERS",
     "PROOF_CLAIM",
     "REQUEUE",
+    "REGISTER_EDIT_LEASE",
     "RESULT_COUNT",
     "SET_CONTROL",
     "STORE_SOURCE",
@@ -148,7 +153,7 @@ OVERDUE_PENDING = (
 WORK_COUNTS = (
     sa.select(
         sa.func.count().filter(_runnable).label("ready"),
-        sa.func.count(r.lease_token).label("running"),
+        sa.func.count(r.lease_token).filter(r.lease_key.in_(r.CALL_ACTIONS)).label("running"),
     )
     .select_from(_call.outerjoin(r.leases, (r.lease_token == _latest) & (r.lease_expiry > sa.func.now())))
     .where(_active)
@@ -180,6 +185,30 @@ FIND_EDIT_SEED = _build_anchor.where(
     _edit_theory, sa.func.jsonb_extract_path_text(_source_record, "file", type_=r.string).is_not(None)
 )
 _EDIT_RESULT = _control["edit_receipt"]
+_edited_file = sa.func.jsonb_extract_path_text(_EDIT_RESULT, "file", type_=r.string)
+_edit_seed = _control["edit_seed"]
+_edit_publication = _control["publication"]
+FIND_EDIT_ANCHOR = (
+    sa.select(
+        r.attempt_host.label("host"),
+        sa.func.jsonb_extract_path_text(_control["edit_build"], "spec_sha256", type_=r.string).label("spec"),
+        sa.cast(sa.func.jsonb_extract_path_text(_edit_seed, "max_heap_mb"), sa.Integer()).label("max_heap_mb"),
+        sa.func.jsonb_extract_path_text(_edit_seed, "checkout", type_=r.string).label("checkout"),
+        _edited_file.label("previous_source"),
+    )
+    .select_from(_attempt_action)
+    .where(
+        _is_call,
+        r.attempt_token == _token,
+        r.action_key == r.EDIT_CALL_ACTION,
+        _latest == _token,
+        sa.func.jsonb_extract_path_text(_edit_publication, "status") == "ready",
+        sa.func.jsonb_extract_path_text(_edit_publication, "action") == sa.bindparam("action", type_=r.string),
+        _edited_file == sa.func.jsonb_extract_path_text(_source, "file"),
+        sa.func.jsonb_extract_path_text(_edit_publication, "proof_deps")
+        == sa.func.jsonb_extract_path_text(_source, "deps"),
+    )
+)
 FIND_EDIT_PREDECESSOR = (
     sa.select(
         r.attempt_host.label("host"),
@@ -227,6 +256,27 @@ CREATE_CARRIER = r.actions.insert().values(
     ready_at=sa.func.statement_timestamp(),
     display_timings=_control_write,
 )
+_build_key = sa.bindparam("build_key", type_=r.string)
+_build_spec = sa.bindparam("spec_sha256", type_=r.string)
+CREATE_EDIT_BUILD = r.actions.insert().values(
+    batch_id=_id,
+    input_key=_build_key,
+    ac_key=sa.bindparam("build_ac_key", type_=r.string),
+    spec_sha256=_build_spec,
+    theory=sa.bindparam("theory", type_=r.string),
+    remaining_deps=0,
+    state="running",
+    tier=TIER,
+    last_claimed_at=sa.func.statement_timestamp(),
+)
+_registered = (r.action_batch == _id, r.action_key == _build_key)
+END_EDIT_BUILD = (
+    r.actions.update()
+    .where(*_registered)
+    .values(state=sa.bindparam("end_state", type_=r.string), finished_at=sa.func.statement_timestamp())
+)
+DROP_EDIT_BUILD = r.actions.delete().where(*_registered)
+REGISTER_EDIT_LEASE = r.leases.update().where(r.lease_token == _token).values(input_key=_build_key)
 PUT_REQUEST = r.batch_blobs.insert().values(
     batch_id=_id,
     sha256=sa.bindparam("request_sha", type_=r.string),
@@ -333,7 +383,7 @@ METRICS = (
 RESULT_COUNT = sa.select(sa.func.count()).select_from(_results)
 
 EDIT_METRICS = (
-    sa.select(_EDIT_RESULT.label("receipt"), _off_host.label("off_host"))
+    sa.select(_EDIT_RESULT.label("receipt"), _control["publication"].label("publication"), _off_host.label("off_host"))
     .select_from(_call)
     .where(
         _is_call,

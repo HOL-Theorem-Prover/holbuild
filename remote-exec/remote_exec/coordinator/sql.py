@@ -74,7 +74,10 @@ ACTION_COLUMNS = """input_key, theory, state, tier, attempts, interruptions, las
        display_timings ->> 'proof_attempt' AS proof_attempt,
        display_timings ->> 'proof_lease' AS proof_lease,
        display_timings ->> (display_timings ->> 'proof_lease') AS proof_source,
-       display_timings ->> 'deps_heap' AS deps_heap, display_timings ->> 'heap_key' AS heap_key"""
+       display_timings ->> 'deps_heap' AS deps_heap, display_timings ->> 'heap_key' AS heap_key,
+       display_timings ->> 'outputs' AS outputs,
+       CASE WHEN last_failure = 'memory' AND state IN ('waiting', 'ready', 'running')
+            THEN display_timings ->> 'memory_retry' END AS memory_retry"""
 CHANGED_ACTIONS = sa.text(f"""
 SELECT {ACTION_COLUMNS}
 FROM actions
@@ -669,10 +672,12 @@ MAKE_READY = (
 # Coordinator._finish_peers.
 FINISH_PEERS = sa.text("""
 UPDATE actions SET state = 'done', log_sha256 = u.log, last_failure = NULL, failure_detail = NULL, display_log = NULL,
-    display_timings = (coalesce(display_timings, '{}'::jsonb) - 'proof_attempt' - 'deps_heap' - 'heap_key')
-        || jsonb_strip_nulls(jsonb_build_object('proof_attempt', u.proof_attempt, 'heap_key', u.heap_key))
-FROM unnest(CAST(:keys AS text[]), CAST(:logs AS text[]), CAST(:proof_attempts AS text[]), CAST(:heap_keys AS text[]))
-    AS u(input_key, log, proof_attempt, heap_key)
+    display_timings = (coalesce(display_timings, '{}'::jsonb) - 'proof_attempt' - 'deps_heap' - 'heap_key' - 'outputs')
+        || jsonb_strip_nulls(jsonb_build_object('proof_attempt', u.proof_attempt, 'heap_key', u.heap_key,
+                                               'outputs', CAST(u.outputs AS jsonb)))
+FROM unnest(CAST(:keys AS text[]), CAST(:logs AS text[]), CAST(:proof_attempts AS text[]), CAST(:heap_keys AS text[]),
+            CAST(:outputs AS text[]))
+    AS u(input_key, log, proof_attempt, heap_key, outputs)
 WHERE actions.batch_id = :batch_id AND actions.input_key = u.input_key AND actions.state IN ('waiting', 'ready')
 RETURNING actions.input_key
 """)
@@ -682,8 +687,9 @@ UPDATE actions SET
     log_sha256 = CASE WHEN CAST(:failed AS boolean) THEN COALESCE(:log, log_sha256) ELSE :log END,
     last_failure = :failure, failure_detail = :detail,
     timings = CAST(CAST(:timings AS text) AS jsonb), finished_at = now(), display_log = :log_inline,
-    display_timings = (coalesce(display_timings, '{}'::jsonb) - 'heap_key') || jsonb_strip_nulls(
-        jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text)))
+    display_timings = (coalesce(display_timings, '{}'::jsonb) - 'heap_key' - 'outputs') || jsonb_strip_nulls(
+        jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text),
+                           'outputs', CAST(:outputs AS jsonb)))
 WHERE batch_id = :batch_id AND input_key = :input_key
 """)
 
@@ -700,12 +706,23 @@ WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec
 """)
 
 
-LEASE_BATCH = sa.text("SELECT batch_id, input_key FROM leases WHERE attempt_token = :token")
-RENEW_LEASE = sa.text(
-    "UPDATE leases SET expires_at = now() + make_interval(secs => :lease) "
-    "WHERE attempt_token = :token AND expires_at > now() "
-    "AND (input_key = ANY(:call_actions)) = :call_work RETURNING worker, expires_at"
-).bindparams(call_actions=r.CALL_ACTIONS)
+_lease_token = sa.bindparam("token", type_=r.uuid)
+LEASE_BATCH = sa.select(r.lease_batch, r.lease_key, r.call_lease.label("call_work")).where(r.lease_token == _lease_token)
+RENEW_LEASE = (
+    r.leases.update()
+    .where(
+        r.lease_token == _lease_token,
+        r.lease_expiry > sa.func.now(),
+        r.call_lease == sa.bindparam("call_work", type_=sa.Boolean()),
+    )
+    .values(expires_at=sa.func.now() + sa.func.make_interval(0, 0, 0, 0, 0, 0, sa.bindparam("lease")))
+    .returning(r.lease_worker, r.lease_expiry)
+)
+_ending_lease = r.leases.delete().where(r.lease_token == _lease_token).returning(
+    r.lease_key, r.lease_worker, r.lease_expiry, r.call_lease.label("call_work")
+)
+GIVE_BACK_LEASE = _ending_lease.where(r.lease_expiry > sa.func.now())
+EXPIRE_LEASE = _ending_lease.where(r.lease_expiry <= sa.func.now())
 
 # Lock a built action :key of batch :batch_id and its children, in key order, returning nothing. A build's result holds
 # its batch only shared (see Coordinator.complete), so builds of one batch finish at once: each takes every action
@@ -824,7 +841,7 @@ COUNT_UNFINISHED = sa.text(
     "SELECT a.state, a.tier, a.class AS action_class, b.priority > 0 AS prioritized, count(*) AS n FROM actions a "
     "JOIN batches b ON b.id = a.batch_id "
     "WHERE a.state IN ('waiting', 'ready', 'running') "
-    "AND b.check_mark IS DISTINCT FROM :call_batch_mark "
+    "AND (b.check_mark IS DISTINCT FROM :call_batch_mark OR a.state = 'running') "
     "GROUP BY a.state, a.tier, a.class, b.priority > 0 "
     "UNION ALL SELECT 'ahead', a.tier, a.class, b.priority > 0, count(*) FROM actions a "
     f"JOIN batches b ON b.id = a.batch_id WHERE {WAITING_AHEAD.format(w='a')} "

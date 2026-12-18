@@ -2,6 +2,7 @@
 
 import graphlib
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Literal, cast, get_args
@@ -24,12 +25,19 @@ __all__ = [
     "Result",
     "RunOutput",
     "SHA256",
+    "TheoryOutputs",
     "WorkerKind",
+    "action_cache_key",
     "parse_batch",
     "parse_deps_heap_report",
     "parse_result",
     "sanitize_detail",
 ]
+
+
+def action_cache_key(input_key: str) -> str:
+    return hashlib.sha256(f"holbuild-remote-ac-v1\n{input_key}\n".encode()).hexdigest()
+
 
 WorkerKind = Literal["ordinary", "check"]
 # Where the HOL run an action last started got its dependencies.
@@ -163,6 +171,40 @@ class ProofSource:
 
 
 @dataclass(frozen=True)
+class TheoryOutputs:
+    dat_digest: str
+    sig_sha256: str
+    sml_sha256: str
+    ui_sha256: str
+    uo_sha256: str
+    extras: dict[str, str]
+
+    def __post_init__(self) -> None:
+        _expect(re.compile(r"[0-9a-f]{40}"), self.dat_digest, "dat_digest")
+        for sha in (self.sig_sha256, self.sml_sha256, self.ui_sha256, self.uo_sha256, *self.extras.values()):
+            _expect(SHA256, sha, "theory output")
+
+    @classmethod
+    def parse(cls, text: str) -> "TheoryOutputs":
+        try:
+            value = cast(dict[str, str | dict[str, str]], json.loads(text))
+            match value:
+                case {
+                    "dat_digest": str(dat),
+                    "sig_sha256": str(sig),
+                    "sml_sha256": str(sml),
+                    "ui_sha256": str(ui),
+                    "uo_sha256": str(uo),
+                    "extras": dict() as extras,
+                }:
+                    return cls(dat, sig, sml, ui, uo, extras)
+                case _:
+                    raise FormatError("invalid theory output identities")
+        except (AttributeError, TypeError, ValueError) as error:
+            raise FormatError("invalid theory output identities") from error
+
+
+@dataclass(frozen=True)
 class Result:
     spec_sha256: str
     input_key: str | None  # holbuild leaves it empty when the spec couldn't be read
@@ -204,6 +246,11 @@ class Result:
     # What the action's last HOL run started from, and the shared dependency heap's key, which holbuild adds.
     deps_heap: str | None = None
     heap_key: str | None = None
+    outputs: TheoryOutputs | None = None
+
+    def __post_init__(self) -> None:
+        if self.outputs is not None and self.status == "failed":
+            raise FormatError("failed actions carry no theory outputs")
 
 
 def sanitize_detail(text: str) -> str:
@@ -433,6 +480,7 @@ def parse_result(text: str) -> Result:
     log = fields.get("log")
     log_sha256 = _expect(SHA256, log.split(" ")[0], "log") if log else None
     proof_attempt = _proof_attempt(fields, log_sha256, cached=status == "cached")
+    outputs = TheoryOutputs.parse(fields["outputs"]) if "outputs" in fields else None
     return Result(
         spec_sha256=_expect(SHA256, fields.get("spec", ""), "spec"),
         input_key=_optional_pattern(fields, "input-key", SHA256),
@@ -457,4 +505,5 @@ def parse_result(text: str) -> Result:
         proof_source=_proof_source(fields, proof_attempt),
         deps_heap=_optional_pattern(fields, "deps-heap", DEPS_HEAP),
         heap_key=_optional_pattern(fields, "heap-key", SHA256),
+        outputs=outputs,
     )

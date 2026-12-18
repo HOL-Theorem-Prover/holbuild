@@ -30,7 +30,7 @@ from helpers import (
     watch_batch_turn,
 )
 from remote_exec.app import create_app
-from remote_exec.coordinator import Coordinator
+from remote_exec.coordinator import Coordinator, sql
 from remote_exec.formats import parse_result
 
 
@@ -125,14 +125,13 @@ async def test_unheld_cleanup_does_not_hide_a_committed_reply(fleet: Fleet, cach
 
 @pytest.mark.parametrize("ready", [False, True], ids=["idle", "grant"])
 @pytest.mark.parametrize(
-    "statement_prefix",
-    [
-        "SELECT l.attempt_token, l.batch_id FROM leases l",
-        "DELETE FROM leases WHERE attempt_token = ",
-    ],
+    "cleanup_statement",
+    [sql.UNHELD_LEASES, sql.GIVE_BACK_LEASE],
     ids=["lookup", "lease-write"],
 )
-async def test_claim_reply_on_unheld_cleanup_timeout(fleet: Fleet, ready: bool, statement_prefix: str) -> None:
+async def test_claim_reply_on_unheld_cleanup_timeout(
+    fleet: Fleet, ready: bool, cleanup_statement: sa.Executable
+) -> None:
     coordinator, http = fleet.coordinator, fleet.http
     await submit(http, ["old"])
     assert await claim(http, worker="returning") is not None
@@ -142,13 +141,13 @@ async def test_claim_reply_on_unheld_cleanup_timeout(fleet: Fleet, ready: bool, 
     def fail_cleanup(
         _conn: Connection,
         _cursor: DBAPICursor,
-        statement: str,
+        _statement: str,
         _params: tuple[str, ...],
-        _context: ExecutionContext,
+        context: ExecutionContext,
         _executemany: bool,
     ) -> None:
         nonlocal failed
-        if statement.startswith(statement_prefix):
+        if context.compiled is not None and context.compiled.statement is cleanup_statement:
             failed = True
             raise sa.exc.TimeoutError("test unheld lease cleanup")
 

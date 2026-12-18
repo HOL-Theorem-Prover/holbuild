@@ -11,10 +11,10 @@ from uuid import UUID
 from pydantic import Field, Json, SecretStr, TypeAdapter, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from .records import ClaimReading
+from .records import ClaimReading, MemoryRetry
 
 from remote_exec.cache import cache_nodes
-from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, ProofSource, WorkerKind
+from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, ProofSource, TheoryOutputs, WorkerKind
 
 
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
@@ -42,6 +42,7 @@ class Settings(BaseSettings):
 
     lease_seconds: int = 120
     max_attempts: int = 3
+    withhold_memory_retries: bool = True
     # Refunded "unavailable" results per action (a worker drained or its cache was out); past this they count as
     # attempts, so an action that never fits a drain window can't loop forever.
     max_interruptions: int = 5
@@ -146,6 +147,8 @@ class ActionStatus:
     held_since: datetime | None = None
     deps_heap: str | None = None  # what the last result's HOL run started from; see formats.Result.deps_heap
     heap_key: str | None = None
+    outputs: Json[TheoryOutputs] | None = None
+    memory_retry: Json[MemoryRetry] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -161,6 +164,7 @@ class PeerResult:
     proof_attempt: str | None
     heap_key: str | None
     ahead_batch: bool
+    outputs: TheoryOutputs | None = None
 
 
 ACTION_STATUS = TypeAdapter(MarkedActionStatus | ActionStatus)
@@ -198,17 +202,6 @@ class QueueCounts:
 
 # What a host report's counts and sizes may be: JSON's exact integers.
 Amount = Annotated[int, Field(ge=0, le=2**53)]
-
-
-@dataclass(frozen=True)
-class MemoryAttempt:
-    """What an attempt that failed for memory ran under and got done: what its evidence showed, its ``--max-heap``,
-    the checkpoint it resumed from (RESUME_PHASES) and how many shared checkpoints it published."""
-
-    cause: str | None
-    max_heap_mb: int | None
-    resumed: tuple[int, ...]
-    published: int
 
 
 @dataclass(frozen=True)

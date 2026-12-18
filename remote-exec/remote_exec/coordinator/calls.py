@@ -16,10 +16,11 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remote_exec.call_work import CallClaim, EditDecline
-from remote_exec.formats import ProofSource, WorkerKind
+from remote_exec.formats import ProofSource, WorkerKind, action_cache_key
 
 from . import call_queries as q
 from . import records as r
+from . import sql
 from .call_protocol import (
     BatchState,
     CallError,
@@ -30,12 +31,16 @@ from .call_protocol import (
     CallRequest,
     CallTail,
     Collected,
+    EditBuild,
+    EditPublication,
     EditRequest,
     EditResult,
     EditStatistics,
     FollowFrame,
     Outcome,
     PinRelease,
+    TheoryNotStored,
+    TheoryReady,
 )
 from .database import BatchTurns, probe_connection
 from .holds import LOCALITY_HOLD_SECONDS, Holds
@@ -54,6 +59,7 @@ _bytes = TypeAdapter(bytes)
 _token = TypeAdapter(UUID | None)
 _uuid = TypeAdapter(UUID)
 _proof_source = TypeAdapter(ProofSource)
+_publication = TypeAdapter(EditPublication)
 logger = logging.getLogger(__name__)
 
 
@@ -96,6 +102,8 @@ class _Control(BaseModel):
     edit: bool = False
     edit_seed: _Anchor | None = None
     edit_receipt: _EditReceipt | None = None
+    edit_build: EditBuild | None = None
+    publication: EditPublication | None = None
     phase_ms: CallPhaseMilliseconds | None = None
     saver_released_at: datetime | None = None
     saver_hold_end_at: datetime | None = None
@@ -122,6 +130,7 @@ class _Status(BaseModel):
             outcome="edit_declined" if declined else self.control.outcome,
             off_host=self.control.off_host,
             collected=self.mark == q.COLLECTED,
+            publication=self.control.publication if self.state != "running" else None,
             ready_at=self.ready_at if not self.control.edit else None,
             saver_hold_end_at=self.control.saver_hold_end_at,
             phase_ms=self.control.phase_ms,
@@ -194,6 +203,7 @@ class _WorkCounts(BaseModel):
 
 class _EditMetric(BaseModel):
     receipt: _EditReceipt
+    publication: EditPublication | None
     off_host: bool
 
 
@@ -368,6 +378,7 @@ class CallCoordinator:
         rollback_grant: Callable[[UUID], None],
         ordinary_allowed: Callable[[r.ClaimReading, int, bool], bool],
         producers: RunProducers,
+        edit_settled: Callable[[UUID, EditBuild, TheoryReady | None], Awaitable[None]],
     ) -> None:
         self._engine = engine
         self._settings = settings
@@ -376,6 +387,7 @@ class CallCoordinator:
         self._turns = turns
         self._clock = clock
         self._room_released = room_released
+        self._edit_settled = edit_settled
         self._rollback_grant = rollback_grant
         self._ordinary_allowed = ordinary_allowed
         self._producers = producers
@@ -509,6 +521,8 @@ class CallCoordinator:
         source = ProofSource(request.source, request.deps)
         key = _AnchorKey(identity.attempt, identity.action, _proof_source.dump_json(source).decode())
         row = (await conn.execute(q.FIND_ANCHOR, vars(key))).mappings().first()
+        if row is None:
+            row = (await conn.execute(q.FIND_EDIT_ANCHOR, vars(key))).mappings().first()
         if row is None:
             raise CallError("stale_handle", 409)
         return _Anchor.model_validate(row)
@@ -772,29 +786,26 @@ class CallCoordinator:
                 return previous_cursor
             if call.control.edit:
                 if (
-                    frame.kind != "edit-result"
-                    or call.control.latest != token
+                    call.control.latest != token
                     or call.control.pending
                     or call.state != "running"
                     or call.control.cancel_requested
-                    or call.control.edit_receipt is not None
                 ):
                     raise CallError("lease_revoked", 409)
                 if await conn.scalar(q.LEASE_CURRENT, vars(_AttemptKey(call_id, token))) is None:
                     raise CallError("lease_revoked", 409)
-                try:
-                    edit = EditResult.model_validate_json(frame.content)
-                except ValidationError as error:
-                    raise CallError("invalid_edit_result", 422) from error
-                request = await self._request(conn, call)
-                if not isinstance(request, EditRequest) or (edit.file, edit.record, edit.prepare) != (
-                    request.file,
-                    request.record,
-                    request.prepare == "true",
-                ):
-                    raise CallError("edit_result_mismatch", 422)
-                call.control.edit_receipt = _EditReceipt.model_validate(edit.model_dump())
-            elif frame.kind == "edit-result":
+                match frame.kind:
+                    case "edit-build":
+                        await self._register_edit_build(conn, call, token, frame.content)
+                        await self._save(conn, call)
+                        return 1
+                    case "edit-result":
+                        await self._accept_edit_verdict(conn, call, frame.content)
+                    case "edit-publication":
+                        self._accept_edit_publication(call, frame.content)
+                    case _:
+                        raise CallError("invalid_call_frame", 422)
+            elif frame.kind in ("edit-result", "edit-build", "edit-publication"):
                 raise CallError("invalid_call_frame", 422)
             cursor = call.control.cursor + 1
             await conn.execute(
@@ -814,6 +825,68 @@ class CallCoordinator:
             await self._notify(conn, call_id)
         return cursor
 
+    async def _accept_edit_verdict(self, conn: AsyncConnection, call: _Call, content: bytes) -> None:
+        if call.control.edit_receipt is not None:
+            raise CallError("lease_revoked", 409)
+        try:
+            edit = EditResult.model_validate_json(content)
+        except ValidationError as error:
+            raise CallError("invalid_edit_result", 422) from error
+        request = await self._request(conn, call)
+        build = call.control.edit_build
+        if (
+            not isinstance(request, EditRequest)
+            or (edit.file, edit.record, edit.prepare) != (request.file, request.record, request.prepare == "true")
+            or (build is not None and edit.action != build.input_key)
+        ):
+            raise CallError("edit_result_mismatch", 422)
+        call.control.edit_receipt = _EditReceipt.model_validate(edit.model_dump())
+
+    @staticmethod
+    def _accept_edit_publication(call: _Call, content: bytes) -> None:
+        try:
+            publication = _publication.validate_json(content)
+        except ValidationError as error:
+            raise CallError("invalid_edit_result", 422) from error
+        receipt = call.control.edit_receipt
+        if (
+            receipt is None
+            or receipt.verdict != "passed"
+            or receipt.action != publication.action
+            or call.control.edit_build is None
+            or call.control.publication is not None
+        ):
+            raise CallError("edit_result_mismatch", 422)
+        call.control.publication = publication
+
+    async def _register_edit_build(self, conn: AsyncConnection, call: _Call, token: UUID, content: bytes) -> None:
+        try:
+            build = EditBuild.model_validate_json(content)
+        except ValidationError as error:
+            raise CallError("invalid_edit_result", 422) from error
+        if call.control.edit_build == build:
+            return
+        if call.control.edit_build is not None or call.control.edit_receipt is not None:
+            raise CallError("edit_result_mismatch", 422)
+        key = {"key": build.input_key, "spec": build.spec_sha256}
+        if not await conn.scalar(sql.LOCK_KEY, key) or await conn.scalar(sql.KEY_LEASED, key):
+            raise CallError(EditDecline.BUILD_IN_FLIGHT, 409)
+        request = await self._request(conn, call)
+        if not isinstance(request, EditRequest):
+            raise CallError("invalid_edit_request", 422)
+        await conn.execute(
+            q.CREATE_EDIT_BUILD,
+            dict(
+                call_id=call.call_id,
+                theory=request.theory,
+                build_key=build.input_key,
+                build_ac_key=action_cache_key(build.input_key),
+                spec_sha256=build.spec_sha256,
+            ),
+        )
+        await conn.execute(q.REGISTER_EDIT_LEASE, dict(token=token, build_key=build.input_key))
+        call.control.edit_build = build
+
     @staticmethod
     def _ensure_uncollected(call: _Call) -> None:
         if call.mark == q.COLLECTED:
@@ -827,9 +900,36 @@ class CallCoordinator:
             ended = _token.validate_python(await conn.scalar(q.LEASE_END, vars(_AttemptKey(call_id, token))))
             if ended is None:
                 return call.tail()
+            build = call.control.edit_build
+            if build is not None:
+                await self._end_edit_build(conn, call, build, expiry=None)
             await self._finish_attempt(conn, call, token, finish)
         self._room_released(ended, finish.outcome != "memory_refused")
+        await self.build_released(call_id, build, call.control.publication)
         return call.tail()
+
+    async def _end_edit_build(
+        self, conn: AsyncConnection, call: _Call, build: EditBuild, expiry: datetime | None
+    ) -> None:
+        receipt = call.control.edit_receipt
+        if receipt is not None and receipt.verdict == "passed" and call.control.publication is None:
+            call.control.publication = TheoryNotStored(
+                action=build.input_key,
+                phases_ms={},
+                error="the edit worker stopped before reporting publication",
+            )
+        params = dict(call_id=call.call_id, build_key=build.input_key)
+        if receipt is None:
+            await conn.execute(q.DROP_EDIT_BUILD, params)
+            call.control.edit_build = None
+        else:
+            state = "done" if isinstance(call.control.publication, TheoryReady) else "failed"
+            await conn.execute(q.END_EDIT_BUILD, dict(**params, end_state=state))
+        await r.release_keys(conn, [r.BuildRelease(call.call_id, build.input_key, build.spec_sha256, expiry)])
+
+    async def build_released(self, call_id: UUID, build: EditBuild | None, publication: EditPublication | None) -> None:
+        if build is not None:
+            await self._edit_settled(call_id, build, publication if isinstance(publication, TheoryReady) else None)
 
     async def _finish_attempt(self, conn: AsyncConnection, call: _Call, token: UUID, finish: CallFinish) -> None:
         if call.control.edit_receipt is not None:
@@ -891,10 +991,10 @@ class CallCoordinator:
         token: UUID,
         reason: Literal["give_back", "expired", "unheld"],
         expiry: datetime | None,
-    ) -> None:
+    ) -> tuple[EditBuild | None, EditPublication | None]:
         """The ordinary sweeper already locked the batch and deleted this lease."""
         call = await self._locked(conn, call_id)
-        await self._lost(conn, call, token, reason, expiry)
+        return await self._lost(conn, call, token, reason, expiry)
 
     async def recover_lost_leases(self) -> None:
         """A previous coordinator image can expire a lease without requeuing its call."""
@@ -904,8 +1004,10 @@ class CallCoordinator:
             batch_id, token = lease.batch_id, lease.attempt_token
             async with self._turns.enter(batch_id), self._engine.begin() as conn:
                 call = await self._read(conn, batch_id, lock=True)
-                if call is not None and not call.control.pending and call.control.latest == token:
-                    await self._lost(conn, call, token, "expired", None)
+                if call is None or call.control.pending or call.control.latest != token:
+                    continue
+                build, publication = await self._lost(conn, call, token, "expired", None)
+            await self.build_released(batch_id, build, publication)
 
     async def fail_overdue(self, age: timedelta) -> None:
         async with self._engine.connect() as conn:
@@ -932,9 +1034,12 @@ class CallCoordinator:
         token: UUID,
         reason: Literal["give_back", "expired", "unheld"],
         expiry: datetime | None,
-    ) -> None:
+    ) -> tuple[EditBuild | None, EditPublication | None]:
         charged: r.Counted = "none"
+        build = call.control.edit_build
         if call.state == "running":
+            if build is not None:
+                await self._end_edit_build(conn, call, build, expiry)
             if reason == "unheld" and call.control.interruptions < self._settings.max_interruptions:
                 call.control.interruptions += 1
                 charged = "interruption"
@@ -955,6 +1060,7 @@ class CallCoordinator:
                 await self._save(conn, call, reset_hold=reason != "give_back")
                 await conn.execute(q.NOTIFY_READY)
         await r.close_attempts(conn, [token], r.AttemptEnd(reason, charged, call.state, expired=expiry), release=False)
+        return build, call.control.publication
 
     async def cancel(self, call_id: UUID) -> CallTail:
         async with self._turns.enter(call_id), self._engine.begin() as conn:
@@ -1117,5 +1223,7 @@ class CallCoordinator:
                 totals.edit_on_host += 1
             totals.edit_executions += edit.receipt.statistics.executions
             phases.update(edit.receipt.statistics.phases_ms)
+            if edit.publication is not None:
+                phases.update(edit.publication.phases_ms)
         totals.edit_declined = dict(declined)
         totals.edit_phases_ms = dict(phases)

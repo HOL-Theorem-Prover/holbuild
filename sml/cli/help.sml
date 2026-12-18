@@ -38,6 +38,7 @@ fun show_global () = print
   \  action-spec [TARGET ...]   Export uncached theories for remote execution\n\
   \  exec-action SPEC-SHA256    Run one exported theory action as a remote worker\n\
   \  run-action TARGET ...      Run a script in theories' contexts locally or on the fleet\n\
+  \  cancel-batch --remote-exec URL BATCH-ID  Cancel a remote batch by id\n\
   \  import FILE                  Import cached build outputs\n\
   \  gc                          Remove stale project/cache state\n\n\
   \Global options:\n\
@@ -505,6 +506,14 @@ fun command_text "build" =
     \TARGET that isn't built.\n\n\
     \Takes build's cache options. Fleet runs and export need --remote-cache.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "cancel-batch" =
+    "Usage:\n\
+    \  holbuild cancel-batch --remote-exec URL BATCH-ID\n\n\
+    \Cancel a legacy remote-exec batch with one request, timed out after five\n\
+    \seconds. Uses HOLBUILD_REMOTE_EXEC_CURL_CONFIG for auth as in build.\n\
+    \No project or HOL toolchain is needed. Exit 0 for cancelled, already ended\n\
+    \or unknown batches, 75 if the outcome could not be confirmed, and 1 for\n\
+    \invalid arguments. Full reference: man holbuild.\n"
   | command_text "import" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] import FILE\n\n\

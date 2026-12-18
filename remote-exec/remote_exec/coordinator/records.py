@@ -1,12 +1,12 @@
 """Transactional records of fleet attempts and queue changes."""
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from typing import Literal, cast
 from uuid import UUID
 
 import sqlalchemy as sa
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, Json, TypeAdapter
 from sqlalchemy.dialects.postgresql import JSONB, aggregate_order_by, insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 from sqlalchemy.sql.dml import Insert, ReturningInsert, ReturningUpdate, Update
@@ -311,6 +311,20 @@ class ActionIdentity(BaseModel):
     action_class: str
 
 
+@dataclass(frozen=True)
+class MemoryRetry:
+    max_attempts: int
+    cause: str | None
+    max_heap_mb: int | None
+    attempt: int
+
+
+@dataclass(frozen=True)
+class MemoryAttempt(MemoryRetry):
+    resumed: tuple[int, ...]
+    published: int
+
+
 class InFlightAction(ActionIdentity):
     theory: str
     attempts: int
@@ -318,6 +332,7 @@ class InFlightAction(ActionIdentity):
     ahead: str
     remaining_deps: int
     ahead_batch: bool
+    previous_memory: Json[MemoryAttempt] | None = None
 
 
 class CompletingAction(InFlightAction):
@@ -336,6 +351,7 @@ class ExpiringLease(BaseModel):
     input_key: str
     worker: str
     expires_at: datetime
+    call_work: bool
 
 
 class LeaseIdentity(BaseModel):
@@ -346,6 +362,7 @@ class LeaseIdentity(BaseModel):
 class LeaseAction(BaseModel):
     batch_id: UUID
     input_key: str
+    call_work: bool
 
 
 class ReadyAction(BaseModel):
@@ -786,10 +803,11 @@ async def published(conn: AsyncConnection, token: UUID, at: datetime, *, ok: boo
     )
 
 
+call_lease = sa.select(batch_id).where(batch_id == lease_batch, batch_mark == CALL_BATCH_MARK).exists()
+
+
 def live_lease(token: UUID) -> sa.Select[tuple[UUID]]:
-    return sa.select(lease_token).where(
-        lease_token == token, lease_key.not_in(CALL_ACTIONS), lease_expiry > sa.func.now()
-    )
+    return sa.select(lease_token).where(lease_token == token, ~call_lease, lease_expiry > sa.func.now())
 
 
 def outline_statement(token: UUID, *, reported: bool) -> sa.Select[tuple[UUID]]:
@@ -1360,6 +1378,22 @@ async def write_spans(conn: AsyncConnection, opened: list[FleetSpan], closed: li
                 for entry in closed
             ],
         )
+
+
+async def record_memory_retry(conn: AsyncConnection, batch: UUID, key: str, retry: MemoryAttempt) -> None:
+    await conn.execute(
+        actions.update()
+        .where(action_batch == batch, action_key == key)
+        .values(
+            display_timings=sa.func.coalesce(action_display_timings, sa.literal({}, JSONB())).op("||")(
+                sa.func.jsonb_build_object(sa.cast("memory_retry", string), sa.literal(asdict(retry), JSONB()))
+            )
+        )
+    )
+
+
+async def set_failure_detail(conn: AsyncConnection, batch: UUID, key: str, detail: str) -> None:
+    await conn.execute(actions.update().where(action_batch == batch, action_key == key).values(failure_detail=detail))
 
 
 def set_action_state(

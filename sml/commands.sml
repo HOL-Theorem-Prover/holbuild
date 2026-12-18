@@ -23,16 +23,16 @@ val local_build_needed_status = ref 75
 val machine_run = ref false
 val planning = ref false
 
+fun exit_error code msg artifacts =
+  (HolbuildCommandSummary.exit_code := code;
+   if HolbuildStatus.json_mode () then HolbuildStatus.error_with_debug_artifacts msg artifacts
+   else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n");
+   OS.Process.exit (RunCall.unsafeCast code))
+
 fun err_with_debug_artifacts msg artifacts =
-  let
-    val code = if !interrupted then !interrupted_status
-               else if !HolbuildHolSharedCache.local_build_needed then !local_build_needed_status else 1
-  in
-    HolbuildCommandSummary.exit_code := code;
-    if HolbuildStatus.json_mode () then HolbuildStatus.error_with_debug_artifacts msg artifacts
-    else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n");
-    OS.Process.exit (RunCall.unsafeCast code)
-  end
+  let val code = if !interrupted then !interrupted_status
+                 else if !HolbuildHolSharedCache.local_build_needed then !local_build_needed_status else 1
+  in exit_error code msg artifacts end
 
 fun err msg = err_with_debug_artifacts msg HolbuildStatus.no_debug_artifacts
 
@@ -166,6 +166,15 @@ fun main raw_args =
      val _ = Option.app (fn msg => raise Error msg) (!option_error)
      val _ =
        case args of
+           "cancel-batch" :: rest =>
+             (Options.reject_runtime_options runtime_options args;
+              if HolbuildHelp.handle_command args then ()
+              else (reject_json "cancel-batch"; HolbuildCliCancelBatch.run rest);
+              HolbuildCommandSummary.exit_code := 0;
+              OS.Process.exit OS.Process.success)
+         | _ => ()
+     val _ =
+       case args of
            "run-theory" :: _ => (interrupted_status := 3; machine_run := true)
          | "run-script" :: _ => (interrupted_status := 3; machine_run := true)
          | "plan" :: _ => local_build_needed_status := 3
@@ -198,6 +207,7 @@ fun main raw_args =
    end)
   handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")
        | HolbuildOffline.Error msg => err msg
+       | HolbuildCliCancelBatch.RequestFailed msg => exit_error 75 msg HolbuildStatus.no_debug_artifacts
        | Error msg => if !machine_run then HolbuildCliRunTheory.reject msg else plan_error msg
        | HolbuildRemoteBuild.Error msg => err msg
        | HolbuildHelp.Error msg => err msg

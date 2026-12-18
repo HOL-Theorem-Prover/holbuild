@@ -57,6 +57,18 @@ skipped because of it are reported at the end.
 See
 .BR "BUILD OPTIONS" .
 .TP
+.B cancel\-batch \-\-remote\-exec \fIURL BATCH\-ID\fR
+Cancel a legacy remote-exec batch by id from any directory.
+Use the build's coordinator URL and
+.B HOLBUILD_REMOTE_EXEC_CURL_CONFIG
+for authentication.
+Sends one request with a five-second timeout.
+Exit 0 reports a cancelled, already ended or unknown batch.
+The reply includes the end state for a known batch.
+Exit 75 includes missing coordinator configuration, request failure and
+unconfirmed cancellation.
+Exit 1 reports a usage error.
+.TP
 .B context \fR[\fB\-\-trknl\fR]
 Show the resolved project context.
 Resolves metadata but does not build the toolchain.

@@ -113,6 +113,32 @@ deadline. A granted attempt follows its lease and the request's wall limit.
 Exceeding the wall limit ends the call as failed. An explicit cancellation
 ends it as cancelled. Both drain results already emitted by the child.
 
+## Edit-check publication
+
+An edit check streams an `edit-result` frame with its verdict. After a
+`passed` verdict, the same HOL run finishes the ordinary build and the
+worker streams an `edit-publication` frame. Its JSON content has an
+`action` with the ordinary input key and one of these statuses.
+
+- `ready` means the theory was published. The `outputs` object contains
+  the normalized theory data digest, hashes of the four theory interface
+  files, and hashes of any declared extra outputs. Marked ordinary builds
+  report the same output identities.
+- `not_stored` carries an `error`. The proof verdict and checked states
+  remain available after an export or storage failure.
+
+The tail retains `publication`. If the lease ends after `passed` before
+the worker reports publication, the tail reports `not_stored`. Export
+and publication times are in `phases_ms`, including `passed_to_ready` on
+success. The coordinator exposes their totals through the call metrics.
+
+The worker registers the assembled action under the call's lease before
+reporting `passed`. An ordinary build with the same key and spec waits
+for the lease and can reuse a successful publication. A different spec
+can run independently. If a matching build already holds the lease, the
+edit request declines with `build_in_flight`. If the edit lease ends
+without publication, a waiting ordinary build can claim the action.
+
 ## Worker operations
 
 Use the call-work endpoints for a call lease. The ordinary heartbeat and
