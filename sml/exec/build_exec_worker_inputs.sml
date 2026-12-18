@@ -656,16 +656,21 @@ fun records_parent recorded ({target, ...} : {target : string, stem : string, ke
    for its key changes.  This drops the local copies of the spec's
    dependencies selected by wanted whose outputs differ from the remote's,
    so that the next restore takes the remote's; true when it dropped one.
-   With revalidate, the remote cache checks each entry with its origin
-   first (HolbuildRemoteCache.revalidating). *)
+   When revalidating against the origin, the predicate identifies keys
+   already read remotely during this hydrate. *)
 fun drop_stale_dep_copies revalidate remote (spec : spec_deps) wanted =
   let
     val checks = map (fn dep => (dep, ref false)) (List.filter wanted (#deps spec))
-    fun read f = if revalidate then Stats.retry (fn () => HolbuildRemoteCache.revalidating f) else f ()
+    fun read key f =
+      case revalidate of
+          NONE => f ()
+        | SOME fetched =>
+            HolbuildRemoteCache.revalidating (fn () => if fetched key then Stats.retry f else f ())
   in
     ProofSetup.parallel_all Scheduling.remote_probe_width
-      (fn (dep, dropped) =>
-          dropped := HolbuildRemoteCache.required (fn () => read (fn () => Remote.drop_local_copy_if_stale remote (#key dep))))
+      (fn ({key, ...}, dropped) =>
+          dropped := HolbuildRemoteCache.required (fn () =>
+            read key (fn () => Remote.drop_local_copy_if_stale remote key)))
       checks;
     List.exists (fn (_, dropped) => !dropped) checks
   end
@@ -1055,7 +1060,12 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
                           | NONE => raise Base.Error ("no record of dependency " ^ stem))))
             (#deps spec)
         end)
-    fun restore_deps hint = Stats.phase cache_stats Stats.Install (fn () => hydrate_step "hyddeps" (fn () => restore_deps_now hint))
+    val manifest_reads = Option.map (fn _ => HolbuildSyncSet.create ()) cache_stats
+    fun fetched key =
+      case manifest_reads of SOME seen => HolbuildSyncSet.member seen key | NONE => false
+    val record_manifest_read = Option.map HolbuildSyncSet.add manifest_reads
+    fun track_reads phase = Stats.phase_recording_manifest_reads record_manifest_read cache_stats phase
+    fun restore_deps phase hint = phase Stats.Install (fn () => hydrate_step "hyddeps" (fn () => restore_deps_now hint))
     (* Kept local copies are trusted by their records here: the install
        (install_light) checks them against the remote's entries, and its
        records against these. *)
@@ -1148,9 +1158,13 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
       case remote of
           NONE => false
         | SOME cache =>
-            Stats.phase cache_stats Stats.Install (fn () =>
-              hydrate_step "hydstale" (fn () => drop_stale_dep_copies revalidate cache spec wanted)) andalso
-            (restore_deps (fn _ => NONE); true)
+            let fun phase kind f =
+                  if isSome revalidate then Stats.phase cache_stats kind f else track_reads kind f
+            in
+              phase Stats.Install (fn () =>
+                hydrate_step "hydstale" (fn () => drop_stale_dep_copies revalidate cache spec wanted)) andalso
+              (restore_deps phase (fn _ => NONE); true)
+            end
     (* A light hydrate leaves what earlier actions installed in place: the
        resumed HOL reads none of it, and install_light prunes. *)
     fun prune () =
@@ -1233,7 +1247,7 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
     let
       val (light_records, hints) =
         case mode of
-            Light => Stats.phase cache_stats Stats.Walk (fn () => hydrate_step "hyddeps" (fn () => light_deps_now true))
+            Light => track_reads Stats.Walk (fn () => hydrate_step "hyddeps" (fn () => light_deps_now true))
           | LightKnown files_written => (files_written (); hydrate_step "hyddeps" (fn () => light_deps_now false))
           | Install hints => (NONE, hints)
           | Full => (NONE, Binarymap.mkDict String.compare)
@@ -1242,15 +1256,15 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
     (* The prune may remove an earlier entry that shared a path the files
        were just written to. *)
     ((if light then (prune (); write_files ()) else ());
-    restore_deps (fn key => Option.map #text (Binarymap.peek (hints, key)));
-    ignore (refresh false (direct ()));
+    restore_deps track_reads (fn key => Option.map #text (Binarymap.peek (hints, key)));
+    ignore (refresh NONE (direct ()));
     case misfits () of
         [] => ()
       | first =>
           (* The files change only if the refresh drops a copy.  The remote
              cache may hold a copy its origin has since replaced, which the
              local one matches: ask it to check. *)
-          case (if refresh true (fn _ => true) then misfits () else first) of
+          case (if refresh (SOME fetched) (fn _ => true) then misfits () else first) of
               [] => ()
             | found as {target, ...} :: rest =>
                 raise ActionFailed (InputMissing (map (fn {key, ...} => "theory " ^ key) found),

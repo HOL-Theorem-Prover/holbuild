@@ -183,7 +183,8 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
       (List.exists (String.isSuffix ".gen") (Storage.children edit_dir))
     val ends = declaration_ends source
     val {theorem_checkpoints, ...} = LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
-    fun observe {publishable, context_paths, resumed_chain, declaration_path, handles, continuations, resume_before, source_hash, saves_before_contexts = _} =
+    fun observe {publishable, context_paths, resumed_chain, declaration_path, handles, continuations,
+                 resume_before, prefix_complete, source_hash, saves_before_contexts = _} =
       let val _ = assert "the completed continuation can update the index" publishable
           val points = Checked.read_points store (Actions.probe_family deps_key source_hash)
              {action = passing_action, deps_output_key = deps_output_key, handles = handles, continuations = continuations}
@@ -191,6 +192,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
         {generation = Actions.run_stamp (Time.now ()), carry_previous = true, attempt = "resumed", inputs = SOME inputs, action = passing_action,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed_chain = resumed_chain, evidence = Checked.read_evidence declaration_path,
          points = points, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
+         prefix_complete = prefix_complete,
          declaration_ends = ends, theorem_checkpoints = theorem_checkpoints, timeouts = timeouts,
          preload_family = NONE})
       end
@@ -207,7 +209,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
   in
     assert "the worker indexes a context after finishing an immutable failed point"
       (Checked.with_record slot (fn record =>
-        #attempt record = "resumed" andalso
+        #attempt record = "resumed" andalso not (#prefix_complete record) andalso
         (case Checked.select_context slot record
                 {action = passing_action, source = source, first_changed = boundary, deps_output_key = deps_output_key,
                  heap_key = heap_key, declaration_ends = ends, requested_timeouts = timeouts} of
@@ -328,7 +330,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
           fun write generation heap new_timeouts text ends = ignore (Checked.write slot
             {generation = StringCvt.padLeft #"0" 24 generation, carry_previous = true, attempt = attempt, inputs = SOME inputs, action = action,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed_chain = [], resume_before = edit,
-             evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
+             prefix_complete = true, evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
              points = [], deps_output_key = cone_key, heap_key = heap, timeouts = new_timeouts, preload_family = NONE})
           fun current () = valOf (Checked.with_record slot #source_hash)
           val _ = write "1" heap_key timeouts failed_source failure_ends
@@ -423,7 +425,7 @@ val _ =
           Checked.write slot
             {generation = "899999999999999999999999", carry_previous = true, attempt = "old", inputs = SOME inputs, action = action,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed_chain = [], resume_before = 0,
-             evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
+             prefix_complete = true, evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
              points = [], deps_output_key = "unused", heap_key = "unused", timeouts = timeouts, preload_family = NONE}
         end)
       val _ = stale_writer ()

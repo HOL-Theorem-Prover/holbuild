@@ -13,6 +13,7 @@ from sqlalchemy.sql.dml import Insert, ReturningInsert, ReturningUpdate, Update
 from sqlalchemy.sql.elements import ColumnClause
 from sqlalchemy.sql.selectable import FromClause
 
+from remote_exec.call_work import ClaimTrace
 from remote_exec.formats import DepsHeapReport, InlineBlob, WorkerKind
 
 
@@ -581,6 +582,16 @@ class ActionGrant(BaseModel):
     last_claimed_at: datetime
     inline: list[InlineBlob] | None
 
+    def claim_trace(self, grant: Grant, leased_at: datetime) -> ClaimTrace:
+        file = grant.locality if self.check_mark is not None else None
+        return ClaimTrace.observe(
+            str(grant.batch),
+            self.ready_at,
+            leased_at,
+            file,
+            recheck=grant.target is not None,
+        )
+
 
 def lease_action(
     batch: UUID,
@@ -686,8 +697,9 @@ def grant_statement(grant: Grant, lease_seconds: int) -> Insert:
     )
 
 
-async def record_grant(conn: AsyncConnection, grant: Grant, lease_seconds: int) -> None:
-    await conn.execute(grant_statement(grant, lease_seconds))
+async def record_grant(conn: AsyncConnection, grant: Grant, lease_seconds: int) -> datetime:
+    statement = grant_statement(grant, lease_seconds).returning(attempt_leased)
+    return (await conn.execute(statement)).scalar_one()
 
 
 @dataclass(frozen=True)

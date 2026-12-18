@@ -418,6 +418,23 @@ fun failed_prefix_checkpoint requested_timeout (checkpoint : HolbuildTheoryCheck
       | NONE => NONE
   else NONE
 
+(* HolbuildProofRuntime.repeat_timeout_marker lists, after a failed prefix's version
+   line, the hashed proof inputs that timed out resuming from it.  Only those
+   header lines are read: the rest of the .meta can be large. *)
+fun failed_prefix_repeats_timeout heavy_timeout (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
+  let
+    val inputs = [#tactic_text checkpoint, #failed_prefix_ok checkpoint, TheoryCache.timeout_text heavy_timeout]
+    val marker = "timeout_tactic=" ^ HolbuildHash.string_sha256 (String.concatWith "\n" inputs) ^ "\n"
+    val input = TextIO.openIn (#failed_prefix_path checkpoint ^ ".meta")
+    fun listed () =
+      case TextIO.inputLine input of
+          SOME line => line = marker orelse (String.isPrefix "timeout_tactic=" line andalso listed ())
+        | NONE => false
+  in
+    (ignore (TextIO.inputLine input); listed ()) before TextIO.closeIn input
+  end
+  handle IO.Io _ => false
+
 fun remove_failed_prefix_checkpoints (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) =
   List.app (fn {in_local, failed_prefix_path, ...} =>
     if in_local then () else Base.remove_checkpoint failed_prefix_path) checkpoints
@@ -425,10 +442,23 @@ fun remove_failed_prefix_checkpoints (checkpoints : HolbuildTheoryCheckpoints.ch
 fun later_failed_prefix_candidate (a, b) =
   if #boundary (#checkpoint a) >= #boundary (#checkpoint b) then a else b
 
+fun latest_failed_prefix [] = NONE
+  | latest_failed_prefix (first :: rest) = SOME (List.foldl later_failed_prefix_candidate first rest)
+
 fun best_failed_prefix_checkpoint requested_timeout checkpoints =
-  case List.mapPartial (failed_prefix_checkpoint requested_timeout) checkpoints of
-      [] => NONE
-    | first :: rest => SOME (List.foldl later_failed_prefix_candidate first rest)
+  latest_failed_prefix (List.mapPartial (failed_prefix_checkpoint requested_timeout) checkpoints)
+
+fun best_resumable_failed_prefix_checkpoint requested_timeout heavy_timeout checkpoints =
+  let
+    fun resumable {checkpoint, ...} =
+      not (failed_prefix_repeats_timeout heavy_timeout checkpoint) orelse
+      (HolbuildStatus.message_stdout
+         ("holbuild resume: not resuming " ^ #name checkpoint ^
+          " from its failed-prefix checkpoint: this proof already timed out from it\n");
+       false)
+  in
+    latest_failed_prefix (List.filter resumable (List.mapPartial (failed_prefix_checkpoint requested_timeout) checkpoints))
+  end
 
 datatype force_level = ForceNone | ForceTargets | ForceProject | ForceAll
 
@@ -483,6 +513,9 @@ fun checks_only (CheckpointPolicy {check_only, ...}) = check_only
 fun probe_points_enabled (CheckpointPolicy {probe_points, ...}) = probe_points
 fun checked_evidence_enabled policy =
   probe_points_enabled policy orelse (checkpoint_enabled policy andalso isSome (Base.session_checkpoints ()))
+
+fun preparation_recheck () = OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_RECHECK" = SOME "1"
+fun timed_declarations policy = checked_evidence_enabled policy orelse preparation_recheck ()
 
 fun without_checkpoints (CheckpointPolicy {checkpoint_saves, checkpoint_target, checkpoint_seconds, proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, check_only, probe_points, ...}) =
   CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = checkpoint_saves,
@@ -1206,12 +1239,15 @@ fun termination_repl_output policy timeout_marker =
 
 (* SHARE_FAILED_PREFIX: the script runs from the toolchain's base state with
    no deps heap (proof_runtime.sml). *)
-fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations declarations =
-  if proof_steps_enabled policy then
+fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations (declarations : HolbuildTheoryCheckpoints.declaration_scan) =
+  let val steps = proof_steps_enabled policy in
+  if steps orelse not (null (#spans declarations)) then
     HolbuildTheoryCheckpoints.instrument
-      {source = source_text, source_name = source_name, start_offset = start_offset, checkpoints = checkpoints,
-       declaration_checkpoints = if context_checkpoints_enabled policy then declaration_checkpoints else [],
-       terminations = terminations, declarations = declarations, probe_points = probe_points_enabled policy,
+      {source = source_text, source_name = source_name, start_offset = start_offset,
+       checkpoints = if steps then checkpoints else [],
+       declaration_checkpoints = if steps andalso context_checkpoints_enabled policy then declaration_checkpoints else [],
+       terminations = if steps then terminations else [], declarations = declarations,
+       probe_points = steps andalso probe_points_enabled policy,
        save_checkpoints = theorem_saves_enabled policy,
        context_checkpoints = context_checkpoints_enabled policy,
        share_failed_prefix = share_failed_prefix,
@@ -1226,6 +1262,7 @@ fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker s
                    SOME groups => checkpoint_deferral groups source_text checkpoints
                  | NONE => (fn _ => HolbuildTheoryCheckpoints.Inline)}
   else plain_source_from_checkpoint source_name source_text start_offset
+  end
 
 fun source_location_text source_path source_text offset =
   let

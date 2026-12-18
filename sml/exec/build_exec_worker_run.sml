@@ -281,22 +281,48 @@ fun save_cone_record path ({epoch, ordinal, generation} : HolbuildCacheBackend.m
    handle e as IO.Io _ => (Base.warn ("cone record not written: " ^ General.exnMessage e); false)
         | e as OS.SysErr _ => (Base.warn ("cone record not written: " ^ General.exnMessage e); false))
 
-datatype cone_record = ConeRecorded of cone_cutoff | ConeStale of string | ConeUnsettled | ConeAbsent
+datatype cone_record =
+    ConeRecorded of HolbuildCacheBackend.manifest_fence * cone_cutoff
+  | ConeStale of string | ConeUnsettled | ConeAbsent
 
-fun read_cone_record cache path intersects =
+local
+fun read_cone cache path intersects start =
   let
     open HolbuildCacheBackend
     val stored = parse_cone_record (Base.read_text path) handle IO.Io _ => NONE
-    val checked = HolbuildCache.check_manifest_fence cache (Option.map #fence stored) intersects
+    val anchor = case start of SOME _ => start | NONE => Option.map #fence stored
+    val checked = HolbuildCache.check_manifest_fence cache anchor intersects
     val record =
-      case (checked, stored) of
-          (ManifestsBusy, _) => ConeUnsettled
-        | (_, NONE) => ConeAbsent
-        | (ManifestUnfenced reason, SOME _) => ConeStale reason
-        | (ManifestFenced {refusal = SOME reason, ...}, SOME _) => ConeStale reason
-        | (ManifestFenced {fence, refusal = NONE}, SOME {fence = old, cone}) =>
-            (if fence <> old then ignore (save_cone_record path fence cone) else (); ConeRecorded cone)
+      case (checked, stored, anchor) of
+          (ManifestsBusy, _, _) => ConeUnsettled
+        | (ManifestUnfenced reason, _, SOME _) => ConeStale reason
+        | (ManifestFenced {refusal = SOME reason, ...}, _, _) => ConeStale reason
+        | (ManifestFenced {fence, refusal = NONE}, SOME {fence = old, cone}, _) =>
+            (if not (isSome start) andalso fence <> old then ignore (save_cone_record path fence cone) else ();
+             ConeRecorded (fence, cone))
+        | _ => ConeAbsent
   in {record = record, checked = checked, stored = Option.map #fence stored} end
+in
+
+fun read_cone_record cache path intersects = read_cone cache path intersects NONE
+
+fun read_edit_cone_record cache path intersects start check_cancelled =
+  let
+    val deadline = Time.+ (Time.now (), Time.fromMilliseconds 200)
+    fun read () =
+      let
+        val _ = check_cancelled ()
+        val result = read_cone cache path intersects start
+      in
+        case #record result of
+            ConeUnsettled =>
+              if Time.>= (Time.now (), deadline) then result
+              else (OS.Process.sleep (Time.fromMilliseconds 5); read ())
+          | _ => result
+      end
+  in read () end
+
+end
 
 fun when_cone_record_writable
     {enabled, path, fence, cone, light : WorkerInputs.light_hydration option,

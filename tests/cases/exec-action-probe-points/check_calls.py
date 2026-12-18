@@ -1,10 +1,12 @@
 import argparse
+import fcntl
 import json
 import os
 import subprocess
 import sys
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
@@ -263,6 +265,56 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
         script.write_bytes(source)
 
 
+def check_waiting_reservation(root: Path, args: argparse.Namespace, call: Callable[[], None]) -> None:
+    directory = root / "call-cooperation"
+    directory.mkdir()
+    args.cooperate_dir = str(directory)
+    (directory / "budget").write_text(f"{1000 * 1024**2}\n")
+    log_path = root / "call-preparation.log"
+    lease_path = directory / "lease-1-fixture"
+    prefix = "holbuild-preparation-v1 "
+
+    def rows():
+        return [json.loads(line.removeprefix(prefix)) for line in log_path.read_text().splitlines()
+                if line.startswith(prefix)]
+
+    with lease_path.open("w") as lease, log_path.open("w") as log, ThreadPoolExecutor(max_workers=1) as pool:
+        lease.write(f"{1000 * 1024**2}\n")
+        lease.flush()
+        past = time.time() - 60
+        os.utime(lease_path, (past, past))
+        fcntl.flock(lease, fcntl.LOCK_EX)
+
+        def release_when_waiting() -> None:
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    if any(row["event"] == "reservation-wait" for row in rows()):
+                        return
+                    time.sleep(0.02)
+                raise AssertionError("proof call did not record its wait")
+            finally:
+                fcntl.flock(lease, fcntl.LOCK_UN)
+
+        waiting = pool.submit(release_when_waiting)
+        previous = os.dup(2)
+        try:
+            os.dup2(log.fileno(), 2)
+            call()
+            waiting.result()
+        finally:
+            os.dup2(previous, 2)
+            os.close(previous)
+            args.cooperate_dir = None
+
+    recorded = rows()
+    assert [r["event"] for r in recorded] == [
+        "reservation-request", "reservation-wait", "reservation-grant", "reservation-release",
+    ], recorded
+    assert len({r["reservation"] for r in recorded}) == 1, recorded
+    assert recorded == sorted(recorded, key=lambda row: row["at_us"]), recorded
+
+
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
     retained_spec: str, passing_spec: str,
@@ -315,7 +367,8 @@ def main(
     evictable = cache / "actions" / "unused-call-cache-entry"
     sweep = Sweep(binary, generation, unrelated.generation(cache), evictable)
     with closing(CallPins(cache, worker)) as pins:
-        check_default_timing(worker, lambda: call(pins, point, "find"), tactic)
+        check_waiting_reservation(root, worker_args,
+                                  lambda: check_default_timing(worker, lambda: call(pins, point, "find"), tactic))
         assert generation.is_file()
         # Subsequent calls must use this worker's saved copy.
         published.unlink()

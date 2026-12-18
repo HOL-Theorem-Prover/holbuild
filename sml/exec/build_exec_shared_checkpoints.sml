@@ -166,7 +166,7 @@ fun await_shared_heap counted remote heap_key deadline =
 
 type shared_candidate =
   {kind : string, key : string, boundary : int, path : string, sidecars : string list,
-   proof_span : (int * int) option, accepts : unit -> bool}
+   proof_span : (int * int) option, accepts : unit -> bool, repeats_timeout : unit -> bool}
 
 fun shared_candidate_key heap_key (c : shared_candidate) = shared_checkpoint_key heap_key (#kind c) (#key c)
 
@@ -180,11 +180,13 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
     fun theorem (cp : HolbuildTheoryCheckpoints.checkpoint) : shared_candidate =
       {kind = "theorem_context", key = #checkpoint_key cp, boundary = #boundary cp,
        path = #context_path cp, sidecars = [".ok"], proof_span = NONE,
-       accepts = fn () => ProofSetup.theorem_context_checkpoint_exists timeout base cp}
+       accepts = fn () => ProofSetup.theorem_context_checkpoint_exists timeout base cp,
+       repeats_timeout = fn () => false}
     fun declaration (cp : HolbuildTheoryCheckpoints.declaration_checkpoint) : shared_candidate =
       {kind = "definition_context", key = #checkpoint_key cp, boundary = #boundary cp,
        path = #context_path cp, sidecars = [".ok"], proof_span = NONE,
-       accepts = fn () => ProofSetup.declaration_context_checkpoint_exists timeout base cp}
+       accepts = fn () => ProofSetup.declaration_context_checkpoint_exists timeout base cp,
+       repeats_timeout = fn () => false}
     (* Timeout is checked on restore and excluded from the failed-prefix key. *)
     fun failed (cp : HolbuildTheoryCheckpoints.checkpoint) : shared_candidate =
       {kind = "failed_prefix",
@@ -195,7 +197,8 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
        boundary = #boundary cp, path = #failed_prefix_path cp,
        sidecars = [".ok", ".meta", ".prefix"],
        proof_span = SOME (#theorem_start cp, #tactic_start cp),
-       accepts = fn () => Option.isSome (ProofSetup.failed_prefix_checkpoint timeout cp)}
+       accepts = fn () => Option.isSome (ProofSetup.failed_prefix_checkpoint timeout cp),
+       repeats_timeout = fn () => ProofSetup.failed_prefix_repeats_timeout (ProofSetup.heavy_tactic_timeout policy) cp}
     fun before_ (a : shared_candidate) (b : shared_candidate) =
       #boundary a > #boundary b orelse
       (#boundary a = #boundary b andalso #kind a = "failed_prefix")
@@ -452,7 +455,7 @@ sig
                       finished : bool, kept : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
                  deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
-                 declarations : declaration list, contexts : state list, points : state list}
+                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list}
   type evidence
   val read_evidence : string -> evidence
   val cached_evidence : (string * string) list -> evidence
@@ -486,7 +489,7 @@ sig
   val write : slot -> {generation : string, carry_previous : bool, attempt : string, inputs : inputs option,
                        action : Base.theory_action, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
-                       resumed_chain : string list, resume_before : int, declaration_ends : int list,
+                       resumed_chain : string list, resume_before : int, prefix_complete : bool, declaration_ends : int list,
                        theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list, evidence : evidence, points : state list,
                        deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option} -> unit
 end =
@@ -508,7 +511,7 @@ struct
                       finished : bool, kept : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
                  deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
-                 declarations : declaration list, contexts : state list, points : state list}
+                 prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list}
 
   fun with_slot cache checkout {package, relative_path} f =
     let
@@ -621,6 +624,7 @@ struct
         SOME ({input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
               family = required lines "family", inputs = inputs, runtime = runtime, deps_key = deps_key, deps_output_key = deps_output_key,
               heap_key = KV.find "heap_key" lines, preload_family = KV.find "preload_family" lines,
+              prefix_complete = KV.find "prefix_complete" lines = SOME "true",
               declarations = kind "declaration" declaration,
               contexts = kind "context" (timed_state Context),
               points = kind "failed-step" (timed_state FailedStep) @ kind "failed-point" (timed_state FailedPoint) @
@@ -723,7 +727,7 @@ struct
 
   fun write_index path generation inputs
       ({input_key, attempt, source_hash, family, runtime, deps_key, deps_output_key, heap_key, preload_family,
-        contexts, points, declarations, ...} : record) =
+        contexts, points, declarations, prefix_complete, ...} : record) =
     let
       fun declaration_row ({start, boundary, elapsed_us, finished, prefix, kept} : declaration) =
         row "declaration" [Int.toString start, Int.toString boundary, prefix, LargeInt.toString elapsed_us,
@@ -731,14 +735,15 @@ struct
       val index =
         KV.render (["holbuild-checked-theory-v1", "run=" ^ generation, "input-key=" ^ input_key,
                     "attempt=" ^ attempt, "source=" ^ source_hash, "family=" ^ family,
-                    "deps_key=" ^ deps_key, "deps_output_key=" ^ deps_output_key] @
+                    "deps_key=" ^ deps_key, "deps_output_key=" ^ deps_output_key,
+                    "prefix_complete=" ^ Bool.toString prefix_complete] @
           (case heap_key of SOME heap => ["heap_key=" ^ heap] | NONE => []) @
           (case preload_family of SOME heap => ["preload_family=" ^ heap] | NONE => []) @
           ["runtime=" ^ runtime] @ getOpt (Option.map input_rows inputs, []) @ map state_row contexts @ map state_row points @ map declaration_row declarations)
     in HolbuildFileUtil.write_text_atomic path index end
 
   type evidence =
-    {declarations : {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool} list,
+    {declarations : HolbuildStatus.declaration_timing list,
      context_parents : (int, (string * string) list) Binarymap.dict,
      parents : (string * string) Redblackset.set}
 
@@ -751,28 +756,17 @@ struct
 
   fun read_evidence path : evidence =
     let
-      val text = Base.read_probe_sidecar path Base.probe_metadata_limit "checked declaration evidence exceeds 16 MiB"
-      val declarations = ref []
       val context_parents = ref (Binarymap.mkDict Int.compare)
       val recorded = ref (Redblackset.empty parent_compare)
-      fun parents fields =
+      fun parents start fields =
         let val pairs = map parse_parent fields
-        in recorded := Redblackset.addList (!recorded, pairs); pairs end
-      fun add (line, ()) =
-        case String.fields (fn c => c = #"\t") (Substring.string line) of
-            ["declaration", start, boundary, elapsed, finished] =>
-              declarations := {start = number start, boundary = number boundary,
-                               elapsed_us = valOf (LargeInt.fromString elapsed),
-                               finished = finished = "true"} :: !declarations
-          | "parents" :: start :: fields =>
-              context_parents := Binarymap.insert (!context_parents, number start, parents fields)
-          | "final-parents" :: fields => ignore (parents fields)
-          | ["complete"] => ()
-          | _ => raise Base.Error "invalid checked declaration evidence"
-      val _ = if String.isSuffix "complete\n" text then Base.fold_sidecar_lines add () text
-              else raise Base.Error "checked declaration evidence is incomplete"
+        in recorded := Redblackset.addList (!recorded, pairs);
+           Option.app (fn offset => context_parents := Binarymap.insert (!context_parents, offset, pairs)) start
+        end
+      val declarations = case Base.read_declaration_timings path parents of
+          SOME rows => rows | NONE => raise Base.Error "checked declaration evidence is incomplete"
     in
-      {declarations = rev (!declarations), context_parents = !context_parents, parents = !recorded}
+      {declarations = declarations, context_parents = !context_parents, parents = !recorded}
     end
 
   fun state_parents ({parents, ...} : evidence) points =
@@ -919,22 +913,34 @@ struct
         end
     end
 
+  fun trace_declarations generation ({prefix_complete, declarations, ...} : record) =
+    HolbuildStatus.preparation_declarations {generation = generation, prefix_complete = prefix_complete}
+      (fn ({start, boundary, elapsed_us, finished, kept, ...} : declaration) =>
+        ({start = start, boundary = boundary, elapsed_us = elapsed_us, finished = finished}, kept)) declarations
+
   fun accept_cached (slot as {store, path} : slot) {generation, deps_output_key, heap_key} spec_text
                     (spec : WorkerInputs.action_spec) =
     let
       fun replace () =
-        Option.getOpt (with_record slot (fn prior =>
-          #input_key prior = #input_key spec andalso #deps_output_key prior = deps_output_key andalso
-          matches_request prior heap_key (#runtime spec) andalso
-          getOpt (Option.map (fn previous => with_record_paths store prior (fn paths =>
-            List.all CheckpointStorage.file_exists paths andalso
-            (write_index path generation (SOME (inputs spec_text spec (dependency_facts previous))) prior; true)))
-            (#inputs prior), false)), false)
-    in Option.getOpt (new_generation slot generation replace, true) end
+        Option.join (with_record slot (fn prior =>
+          if #input_key prior <> #input_key spec orelse #deps_output_key prior <> deps_output_key orelse
+             not (matches_request prior heap_key (#runtime spec)) then NONE
+          else Option.mapPartial (fn previous => with_record_paths store prior (fn paths =>
+            if List.all CheckpointStorage.file_exists paths then
+              (write_index path generation (SOME (inputs spec_text spec (dependency_facts previous))) prior;
+               SOME prior)
+            else NONE)) (#inputs prior)))
+    in
+      case new_generation slot generation replace of
+          NONE => true
+        | SOME NONE => false
+        | SOME (SOME prior) => (trace_declarations generation prior; true)
+    end
 
   fun write (slot as {store, path} : slot)
             {generation, carry_previous, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
-             resume_before, declaration_ends, theorem_checkpoints, evidence : evidence, points, deps_output_key, heap_key, timeouts, preload_family} =
+             resume_before, prefix_complete, declaration_ends, theorem_checkpoints, evidence : evidence, points,
+             deps_output_key, heap_key, timeouts, preload_family} =
     let
       val family = TheoryActions.probe_family (#deps_key action) source_hash
       val directory = Path.concat (store, family)
@@ -998,18 +1004,22 @@ struct
           val declaration_rows = ListPair.mapEq (fn ({start, boundary, elapsed_us, finished}, hash) =>
             declaration start boundary elapsed_us finished (prefix_key action hash))
             (declarations, declaration_hashes)
-        in
-          write_index path generation inputs
+          val complete = prefix_complete andalso (null prefix_rows orelse Option.map #prefix_complete previous = SOME true)
+          val record =
             {input_key = #input_key action, attempt = attempt, source_hash = source_hash, family = family, inputs = inputs, runtime = runtime,
              deps_key = #deps_key action, deps_output_key = deps_output_key, heap_key = SOME heap_key,
              preload_family = preload_family, contexts = contexts, points = points,
-             declarations = prefix_rows @ declaration_rows};
-          TheoryActions.touch_dir directory
+             prefix_complete = complete, declarations = prefix_rows @ declaration_rows}
+        in
+          write_index path generation inputs record;
+          TheoryActions.touch_dir directory;
+          record
         end
+      val record = CheckpointStorage.with_store_family_lease store family
+        (fn () => new_generation slot generation
+          (fn () => publish (if carry_previous then read slot else NONE)))
     in
-      CheckpointStorage.with_store_family_lease store family
-        (fn () => ignore (new_generation slot generation
-          (fn () => publish (if carry_previous then read slot else NONE))))
+      Option.app (trace_declarations generation) record
     end
 end
 
@@ -1209,6 +1219,14 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
     val heap_rechecked = ref false
     val poisoned = ref (NONE : string option)
     val restored_prefix = ref (NONE : {key : string, entries : shared_manifest_entry list} option)
+    val refused = ref ([] : string list)
+    fun was_refused key = List.exists (fn k => k = key) (!refused)
+    (* Stale, so a fresh failure of this proof replaces the entry. *)
+    fun refuse_repeated_timeout key =
+      (refused := key :: !refused; stale := key :: !stale; add_restore_step "rstrepeatn" 1;
+       HolbuildStatus.message_stdout
+         ("holbuild resume: not resuming shared failed_prefix checkpoint " ^ key ^
+          ": this proof already timed out from it\n"))
     exception RefreshHeap of string option
     fun remote_read f = (add_restore_step "rstgetn" 1; f ())
     fun missing_blob key sha =
@@ -1379,6 +1397,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
         (* Check the timeout before fetching the chain. *)
         (restore_step "rstplace" (fn () => List.app (place_sidecar family) sidecars);
         if not (ProofSetup.checkpoint_timeout_satisfies requested_timeout (#path c)) then (wipe (); NONE)
+        else if #repeats_timeout c () then (refuse_repeated_timeout key; wipe (); NONE)
         else
           (restore_step "rstplace" (fn () =>
              (Scheduling.transfer_all (fn (placer, file) => placer family file)
@@ -1406,7 +1425,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                    wipe (); NONE)
     fun counting_rejection kind key restored =
       case restored of
-          NONE =>
+          NONE => if was_refused key then NONE else
             (add_restore_step "rstrejectn" 1;
              HolbuildStatus.message_stdout
                ("holbuild resume: rejected shared " ^ kind ^ " checkpoint " ^ key ^ "\n");
@@ -1461,10 +1480,10 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                   | NONE => NONE
               end))
     (* Fetching in parallel leaves candidate order intact. Only tried manifests register blobs. *)
-    fun first_window heap candidates =
-      case candidates of
+    fun first_window heap all_candidates =
+      case List.filter (not o was_refused o candidate_key) all_candidates of
           [] => NONE
-        | _ => if modules_given_up () then NONE else
+        | candidates => if modules_given_up () then NONE else
             let
               val n = Int.min (Scheduling.remote_probe_width, length candidates)
               val window = map (fn c => (c, ref NONE)) (List.take (candidates, n))
@@ -1573,7 +1592,8 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                         if modules_given_up () then NONE
                         else
                           case restored of
-                              NONE => (wipe (); refuse key 3 "failed validation")
+                              NONE => if was_refused (candidate_key c) then NONE
+                                      else (wipe (); refuse key 3 "failed validation")
                             | SOME found =>
                                 (TheoryActions.record_blobs := map #2 (List.filter (fn (_, sha) => sha <> heap) (#files found));
                                  TheoryActions.record_attempt := field "attempt";
@@ -2011,9 +2031,13 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
           else (verdict "refused"; Base.warn "not publishing the shared deps-loaded heap: it isn't the one the preload saved"; NONE)
         end
         handle e => (verdict "failed"; raise e)
+    fun restored_path path = List.exists (fn (p, _) => p = path) restored
+    fun restored_unchanged path =
+      List.exists (fn (p, sha) => p = path andalso (hash path = sha handle _ => false)) restored
+    (* A resume that timed out again marks its prefix's .meta, which must be republished. *)
     fun was_restored path =
-      List.exists (fn (p, sha) => p = path andalso (hash path = sha handle _ => false))
-                  restored
+      restored_unchanged path andalso
+      (not (restored_path (path ^ ".meta")) orelse restored_unchanged (path ^ ".meta"))
     (* Put used keys first to retain the common prefix. A replacement heap starts a new index. *)
     fun update_index heap used =
       let
@@ -2057,10 +2081,8 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
       in
         Option.map #2 (loop path 0)
       end
-    (* A longer failed prefix can replace the same key. *)
-    fun replaces_restored path =
-      List.exists (fn (p, sha) => p = path andalso (HolbuildHash.file_sha256 path <> sha handle _ => false))
-                  restored
+    (* A longer failed prefix, or one marked with a repeated timeout, replaces the same key. *)
+    fun replaces_restored path = restored_path path andalso not (was_restored path)
     fun warning (c : shared_candidate) e =
       Base.warn ("could not publish shared checkpoint " ^ #path c ^ ": " ^ General.exnMessage e)
     (* A restored staged record may still need uploading. *)
@@ -2092,6 +2114,8 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
             in
               on_heap heap (#manifest action) andalso
               shared_manifest_has_blob "leaf" (fn sha => sha = hash (#path c)) entries andalso
+              List.exists (fn (role, sha, suffix) => role = "sidecar" andalso suffix = ".meta" andalso
+                                                     sha = hash (#path c ^ ".meta")) entries andalso
               List.all held entries
             end
         | NONE => false

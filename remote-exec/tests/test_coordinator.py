@@ -31,6 +31,7 @@ from remote_exec.app import CountResponses, create_app, summary_line
 from remote_exec.coordinator import models, records, sql
 from remote_exec.coordinator import Claim, ClaimCtx, ClaimWaiter, Coordinator, Wake, _claim_rank
 from remote_exec.formats import DISK_FLOOR, FormatError, parse_batch, parse_result
+from remote_exec.worker.client import Claim as WorkerClaim
 from helpers import (
     CLIENT,
     WORKER,
@@ -297,6 +298,24 @@ async def test_claim_leases_once_and_skips_locked_rows(
 
     assert (await claim(http))["theory"] == "pkg:a"  # pyright: ignore[reportOptionalSubscript]
     assert await claim(http) is None
+
+
+async def test_action_claim_carries_the_stored_readiness_and_lease_time(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    batch_id = await submit(http, ["a"])
+    response = await claim(http)
+    assert response is not None
+    work = WorkerClaim.from_wire(response)
+    assert work.trace is not None
+    assert work.trace.request == str(batch_id)
+    assert work.trace.file == work.theory and not work.trace.recheck
+    async with coordinator.engine.connect() as conn:
+        ready = await conn.scalar(sa.select(records.action_ready).where(records.action_batch == UUID(batch_id)))
+        leased = await conn.scalar(sa.select(records.attempt_leased).where(records.attempt_token == UUID(work.attempt_token)))
+    assert ready is not None and leased is not None
+    assert work.trace.ready_us == round(ready.timestamp() * 1_000_000)
+    assert work.trace.leased_us == round(leased.timestamp() * 1_000_000)
 
 
 async def test_one_worker_takes_turns_between_batches(http: httpx.AsyncClient, cache: FakeCache) -> None:

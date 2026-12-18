@@ -237,6 +237,14 @@ fun use_checkpoint_save_runtime () =
   if_structure_missing "HolbuildCheckpointSaveRuntime"
     (use_runtime_source "sml/checkpoint_save_runtime.sml")
 
+fun declaration_timing_prelude timeout_marker =
+  runtime_lines
+    ["val _ = " ^ if_structure_missing "HolbuildSha256" (use_runtime_source "sml/sha256.sml") ^ ";",
+     "val _ = " ^ use_checkpoint_save_runtime () ^ ";",
+     "val _ = " ^ if_structure_missing "HolbuildProbePoints" (use_runtime_source "sml/probe_points_runtime.sml") ^ ";",
+     "val _ = HolbuildProbePoints.load (Option.map OS.Path.dir (" ^ option_string_sml timeout_marker ^ "));",
+     "val _ = OS.Process.atExit HolbuildProbePoints.finish_declarations;"]
+
 fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all} =
   ["val _ = HolbuildProofRuntime.install {checkpoint_enabled = " ^
      (if checkpoint_enabled then "true" else "false") ^
@@ -427,15 +435,18 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
        timeout_marker = timeout_marker,
        termination_repl = termination_repl,
        trace_all = trace_all}
-    val proof_runtime = probe_points orelse not (null active_checkpoints andalso null active_terminations andalso null spans)
+    val proof_runtime =
+      probe_points orelse not (null active_checkpoints andalso null active_terminations) orelse
+      (not (null spans) andalso not (null active_declaration_checkpoints))
     fun prelude () =
       (if runtime_installed then ""
        else if proof_runtime then runtime_prelude (runtime_config ())
-       (* Even with no checkpoints left to save, a resume starts its share
-          of the theory's CPU time. *)
-       else if start_offset > 0 orelse not (null active_declaration_checkpoints)
-       then checkpoint_save_runtime_prelude checkpoint_seconds
-       else "") ^
+       else
+         (* Even with no checkpoints left to save, a resume starts its share
+            of the theory's CPU time. *)
+         (if start_offset > 0 orelse not (null active_declaration_checkpoints)
+          then checkpoint_save_runtime_prelude checkpoint_seconds else "") ^
+         (if null spans then "" else declaration_timing_prelude timeout_marker)) ^
       termination_runtime_prelude active_terminations
     val position = ref start_position
     val timing_position = ref start_position

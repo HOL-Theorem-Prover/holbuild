@@ -379,6 +379,24 @@ fun fold_sidecar_lines f initial text =
     scan (Substring.full text) initial
   end
 
+fun read_declaration_timings path parents =
+  let
+    val text = read_probe_sidecar path probe_metadata_limit "checked declaration evidence exceeds 16 MiB"
+    val invalid = Error "invalid checked declaration evidence"
+    fun number parse value = case parse value of SOME n => n | NONE => raise invalid
+    fun add (line, rows : HolbuildStatus.declaration_timing list) =
+      case String.fields (fn c => c = #"\t") (Substring.string line) of
+          ["declaration", start, boundary, elapsed, finished] =>
+            {start = number Int.fromString start, boundary = number Int.fromString boundary,
+             elapsed_us = number LargeInt.fromString elapsed, finished = finished = "true"} :: rows
+        | "parents" :: start :: fields => (parents (SOME (number Int.fromString start)) fields; rows)
+        | "final-parents" :: fields => (parents NONE fields; rows)
+        | ["complete"] => rows
+        | _ => raise invalid
+  in
+    if String.isSuffix "complete\n" text then SOME (rev (fold_sidecar_lines add [] text)) else NONE
+  end
+
 fun read_proof_executions path =
   let
     val invalid = Error "invalid proof execution row"

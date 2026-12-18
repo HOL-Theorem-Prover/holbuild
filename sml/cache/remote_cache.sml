@@ -946,6 +946,7 @@ fun metadata_text manifest blobs =
 (* If a GET sees only unusable replicas, revalidate once in case the origin has a newer manifest. *)
 fun fetch_action_using usable cache key =
   let
+    val _ = Stats.manifest_read key
     val tmp = temp_path "action"
     fun cleanup () = File.remove_file tmp
     val passed_over = ref false

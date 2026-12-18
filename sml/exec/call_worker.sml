@@ -328,13 +328,9 @@ fun admit stop launch =
     fun admitted lease =
       let val finish = Time.now ()
       in require_running stop; waiting := false; record "ok" finish; launch lease finish end
-    fun wait () =
-      (require_running stop;
-       case HolbuildMachineMemory.try_reserve_regular admitted of
-           SOME outcome => outcome
-         | NONE => (OS.Process.sleep (HolbuildMachineMemory.retry_delay ()); wait ()))
   in
-    wait () handle e => (if !waiting then record "fail" (Time.now ()) else (); raise e)
+    HolbuildMachineMemory.reserve_regular (fn () => require_running stop) admitted
+    handle e => (if !waiting then record "fail" (Time.now ()) else (); raise e)
   end
 
 fun start tc request stop remote before_admit deliver report report_error prepare =

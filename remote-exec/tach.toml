@@ -34,7 +34,7 @@ depends_on = ["remote_exec.formats"]
 
 [[interfaces]]
 from = ["remote_exec.call_work"]
-expose = ["CallClaim", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
+expose = ["CallClaim", "ClaimTrace", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
 
 [[modules]]
 path = "remote_exec.membership"
@@ -64,3 +64,8 @@ expose = ["ActionStatus", "CallClaim", "CallError", "CallFinish", "CallFrame", "
 [[interfaces]]
 from = ["remote_exec.worker"]
 expose = ["Releases", "SpecHead"]
+
+[[modules]]
+path = "remote_exec.preparation_shadow"
+layer = "services"
+depends_on = ["remote_exec.call_work"]
