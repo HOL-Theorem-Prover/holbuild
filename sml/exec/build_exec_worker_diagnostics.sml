@@ -318,7 +318,7 @@ fun merge_phases phases =
   end
 
 val hol_log_phase_names =
-  ["holloadend", "holscriptstart", "holscriptend", "holexportend", "holpartend", "holexitmark",
+  ["holloadend", "holscriptstart", "holscriptend", "holexportstart", "holexportend", "holpartend", "holexitmark",
    "holsalvage", "holleaves", "holrewind", "holtactics", "holprint", "holsave",
    "holgap", "holplan", "holreplay", "holresume",
    "holcompiledn", "holreplayedn", "holrewoundn", "holmodhitn", "holmodmissn", "holmodwriten",
@@ -384,6 +384,10 @@ fun hol_log_phases early log_file child_start child_end =
     fun mark name = List.find (fn _ => true) (List.mapPartial (value name) lines)
     val script_start = mark "holscriptstart"
     val script_end = mark "holscriptend"
+    val export_mark = mark "holexportstart"
+    val export_start = case export_mark of NONE => script_end | start => start
+    val export_end =
+      case mark "holexportend" of NONE => if isSome export_mark then child_end else NONE | stop => stop
     fun span name (SOME from, SOME to) = if to >= from then [(name, to - from)] else []
       | span _ _ = []
     fun load_since start stop =
@@ -414,9 +418,9 @@ fun hol_log_phases early log_file child_start child_end =
             [("holgap", gaps runtimes), ("holtail", LargeInt.max (0, exit - part_end))] @
             (case child_end of SOME ended => [("holexit", LargeInt.max (0, ended - exit))] | NONE => [])
         | [] => []
-    val marks = ["holloadend", "holscriptstart", "holscriptend", "holexportend", "holpartend", "holexitmark"]
+    val marks = ["holloadend", "holscriptstart", "holscriptend", "holexportstart", "holexportend", "holpartend", "holexitmark"]
   in
-    load @ span "holscript" (script_start, script_end) @ span "holexport" (script_end, mark "holexportend") @
+    load @ span "holscript" (script_start, script_end) @ span "holexport" (export_start, export_end) @
     List.filter (fn (name, _) => not (List.exists (fn mark => mark = name) marks)) (List.concat lines) @ tail
   end
 
@@ -430,7 +434,7 @@ datatype pending_publication = PendingPrefix | PendingDeps
 
 (* For failures without a log, detail= is the client's only diagnostic. *)
 fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms, phases, peak, log, log_inline, log_error,
-                                          fallback, pending, proof, proof_attempt, heap_key, deps_heap} =
+                                          fallback, pending, proof, proof_attempt, heap_key, deps_heap, outputs} =
   KV.render
     ([HolbuildBuildExecRemoteClient.action_result_header,
       "spec=" ^ spec_sha256,
@@ -474,7 +478,8 @@ fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms
         | NONE => []) @
      (case heap_key of SOME key => ["heap-key=" ^ key] | NONE => []) @
      (case deps_heap of SOME source => ["deps-heap=" ^ source] | NONE => []) @
-     (case log_inline of SOME hex => ["log-inline=" ^ hex] | NONE => []))
+     (case log_inline of SOME hex => ["log-inline=" ^ hex] | NONE => []) @
+     (case outputs of SOME json => ["outputs=" ^ json] | NONE => []))
 
 (* A fleet action's build.log goes to the cache whole up to this size.  A
    longer one goes as its first log_head_bytes, a line saying how much was

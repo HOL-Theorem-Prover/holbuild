@@ -819,9 +819,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents speculative che
        path = Path.concat(stage, "holbuild-export-theory.sml"),
        parents_report = SOME (Path.concat(stage, "holbuild-theory-parents.txt")),
        mldeps_report = SOME (Path.concat(stage, "holbuild-theory-mldeps.txt")),
-       pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready, edit_parents = edit_parents,
-       (* An export hook may produce a declared extra output. *)
-       verdict_after_export = isSome edit_parents andalso not (null (#extra_outputs action))}
+       pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready, edit_parents = edit_parents}
   end
 
 val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE
@@ -1429,13 +1427,9 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
           else if Storage.file_exists ready then
             let
               val (handles, executions) = prepare_probe_footer ()
-              val failure =
-                case edit_parents of
-                    NONE => NONE
-                  | SOME _ => ((check_extra_outputs (); NONE) handle Base.Error msg => SOME msg)
               val _ = report {log = build_log, handles = handles, executions = executions,
-                              parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = failure}
-            in passed := not (isSome failure); failed_reported := isSome failure; Base.remove_file ready end
+                              parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE}
+            in passed := true; Base.remove_file ready end
           else if Option.isSome failure_ready andalso Storage.file_exists (valOf failure_ready) then
             let
               val marker = valOf failure_ready
@@ -1620,8 +1614,10 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
           end
         end)
     val _ = check_cancelled () handle e => (finish_probe_points false; raise e)
-    val _ = !Base.after_child_passed build_log
-    in finish_probe_points true end)
+    in
+      if !passed then (finish_probe_points true; !Base.after_child_passed build_log)
+      else (!Base.after_child_passed build_log; finish_probe_points true)
+    end)
     val _ =
       if ProofSetup.trace_steps policy then
         if HolbuildStatus.json_mode () then
@@ -1644,11 +1640,14 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
         val _ =
           if speculative then ()
           else
-            install_theory_stage check_cancelled cache_allowed policy
+            (if !passed andalso cache_allowed then
+               HolbuildCache.remove_action (TheoryCache.cache_root ()) HolbuildCacheBackend.Rerun input_key
+             else ();
+             install_theory_stage check_cancelled cache_allowed policy
               {stage = stage, logical = logical, source_file = source_file, input_key = input_key,
                outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
                staged_extra_outputs = staged_extra_outputs,
-               generated_metadata = generated_metadata, log_dir = log_dir}
+               generated_metadata = generated_metadata, log_dir = log_dir})
       in
         generated_metadata
       end

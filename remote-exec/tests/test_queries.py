@@ -329,6 +329,10 @@ async def seed_calls(connection: sa.ext.asyncio.AsyncConnection, anchor_batch: U
             reading.at, False, None, None, "saver", None, None,
         )
         await r.record_grant(connection, grant, 60)
+    await connection.execute(calls.CREATE_EDIT_BUILD, {
+        "call_id": LEASED_CALL, "build_key": EDITED_ACTION, "build_ac_key": REQUEST_SHA,
+        "spec_sha256": REQUEST_SHA, "theory": "pkg:t0",
+    })
     await connection.execute(calls.LEASE_END, {"call_id": ORPHANED_CALL, "token": ORPHANED_TOKEN})
     await seed_edit_calls(connection, reading)
     missing = (await connection.execute(calls.ORPHANED_LEASES)).one()
@@ -363,6 +367,8 @@ async def seed_edit_calls(connection: sa.ext.asyncio.AsyncConnection, reading: r
                 "outcome": "on_host",
                 "edit_seed": {"spec": REQUEST_SHA, "checkout": REQUEST_SHA},
                 "edit_receipt": {"file": REQUEST_SHA, "action": EDITED_ACTION, "verdict": "passed"},
+                "edit_build": {"spec_sha256": REQUEST_SHA},
+                "publication": {"status": "ready", "action": EDITED_ACTION, "proof_deps": "b" * 64},
             })
         await connection.execute(calls.CREATE_CARRIER, {
             "call_id": call_id, "request_sha": REQUEST_SHA, "control": json.dumps(control),
@@ -648,13 +654,14 @@ STATEMENTS = [
     Statement("SELECT ahead_cap, max_heap_mb FROM batches", lambda f: {"id": f.fresh}, 100),
     Statement(
         sql.FINISH_PEERS,
-        lambda f: {"logs": ["log"], "proof_attempts": [None], "heap_keys": [None], "batch_id": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
+        lambda f: {"logs": ["log"], "proof_attempts": [None], "heap_keys": [None], "outputs": [None],
+                   "batch_id": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
         11_000,
     ),
     Statement(sql.RENEW_LEASE,
-              lambda f: {"lease": 120, "token": f.token, "call_actions": list(r.CALL_ACTIONS), "call_work": False}, 100),
+              lambda f: {"lease": 120, "token": f.token, "call_work": False}, 100),
     Statement(sql.RENEW_LEASE,
-              lambda f: {"lease": 120, "token": CALL_TOKEN, "call_actions": list(r.CALL_ACTIONS), "call_work": True}, 100),
+              lambda f: {"lease": 120, "token": CALL_TOKEN, "call_work": True}, 100),
     # complete
     Statement(sql.LEASE_BATCH, lambda f: {"token": f.token}, 100),
     Statement("SELECT failure IS NOT NULL FROM batches WHERE id = :id", lambda f: {"id": f.fresh}, 100),
@@ -673,7 +680,7 @@ STATEMENTS = [
     Statement(
         sql.COMPLETE_ACTION,
         lambda f: {**lease(f), "failed": False, "log": "log", "failure": None, "detail": None, "timings": json.dumps({"total": 1.0}),
-                   "log_inline": None, "deps_heap": "remote", "heap_key": "d" * 64},
+                   "log_inline": None, "deps_heap": "remote", "heap_key": "d" * 64, "outputs": None},
         10_000,
     ),
     Statement("UPDATE actions SET tier = 'high'", lease, 10_000),
@@ -690,7 +697,7 @@ STATEMENTS = [
         8,
     ),
     Statement(
-        "DELETE FROM leases WHERE attempt_token = :token AND expires_at > now() RETURNING input_key, worker",
+        sql.GIVE_BACK_LEASE,
         lambda f: {"token": f.token},
         100,
     ),
@@ -708,7 +715,7 @@ STATEMENTS = [
     # expiry
     Statement("SELECT l.attempt_token, l.batch_id FROM leases l WHERE", lambda f: {"lease": 120}, 1_500),
     Statement(
-        "DELETE FROM leases WHERE attempt_token = :token AND expires_at <= now()", lambda f: {"token": f.expired}, 100
+        sql.EXPIRE_LEASE, lambda f: {"token": f.expired}, 100
     ),
     Statement("SELECT a.input_key, a.spec_sha256, a.theory, a.state, a.attempts", lease, 11_000),
     Statement(
@@ -793,9 +800,17 @@ STATEMENTS = [
     Statement(calls.CREATE_CARRIER,
               lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "control": CALL_CONTROL,
                          "carrier": calls.ACTION, "theory": "call"}, 8),
+    Statement(calls.CREATE_EDIT_BUILD,
+              lambda f: {"call_id": NEW_CALL, "build_key": EDITED_ACTION, "build_ac_key": REQUEST_SHA,
+                         "spec_sha256": REQUEST_SHA, "theory": "pkg:t0"}, 8),
+    Statement(calls.DROP_EDIT_BUILD, lambda f: {"call_id": LEASED_CALL, "build_key": EDITED_ACTION}, 8),
     Statement(calls.DROP_REQUEST, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.EDIT_METRICS, lambda f: {}, 2 * (FINISHED_BATCHES + 30)),
+    Statement(calls.END_EDIT_BUILD,
+              lambda f: {"call_id": LEASED_CALL, "build_key": EDITED_ACTION, "end_state": "done"}, 8),
     Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 12),
+    Statement(calls.FIND_EDIT_ANCHOR,
+              lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "source": CALL_SOURCE}, 12),
     Statement(calls.FIND_EDIT_SEED, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "theory": "pkg:t0"}, 12),
     Statement(calls.FIND_EDIT_PREDECESSOR,
               lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "theory": "pkg:t0"}, 12),
@@ -811,6 +826,7 @@ STATEMENTS = [
     Statement(calls.NOTIFY_READY, lambda f: {}, 8),
     Statement(calls.ORPHANED_LEASES, lambda f: {}, 24),
     Statement(calls.OVERDUE_PENDING, lambda f: {"age": timedelta(hours=12)}, 24),
+    Statement(calls.REGISTER_EDIT_LEASE, lambda f: {"token": CALL_TOKEN, "build_key": EDITED_ACTION}, 8),
     Statement(calls.PAGE, lambda f: {"call_id": LEASED_CALL, "cursor": 0}, 20),
     Statement(calls.PINS, lambda f: {"call_ids": [READY_CALL, f.old]}, 12),
     Statement(calls.PRODUCER_WAITERS, lambda f: {}, 24),

@@ -2,9 +2,9 @@ structure HolbuildEditCheckRequest : sig
   type request =
     {theory : string, previous_action : string, file : string, source : string, previous_source : string,
      record : string, prepare : bool, attempt : string}
-  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> unit}
+  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit}
   datatype decline = StaleSeed | IneligibleSeed | SourceUnavailable | AnalysisFailed |
-                     DependenciesChanged | ConeMissing | ConeChanged | ParentChanged
+                     DependenciesChanged | ConeMissing | ConeChanged | ParentChanged | BuildInFlight
   exception Decline of decline * string
   val header : string
   val parse : {text : string, previous_source : string, attempt : string} -> request
@@ -19,10 +19,10 @@ struct
   type request =
     {theory : string, previous_action : string, file : string, source : string, previous_source : string,
      record : string, prepare : bool, attempt : string}
-  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> unit}
+  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit}
 
   datatype decline = StaleSeed | IneligibleSeed | SourceUnavailable | AnalysisFailed |
-                     DependenciesChanged | ConeMissing | ConeChanged | ParentChanged
+                     DependenciesChanged | ConeMissing | ConeChanged | ParentChanged | BuildInFlight
   exception Decline of decline * string
 
   val header = "holbuild-edit-check-v1\n"
@@ -68,4 +68,5 @@ struct
     | reason ConeMissing = "cone_missing"
     | reason ConeChanged = "cone_changed"
     | reason ParentChanged = "parent_changed"
+    | reason BuildInFlight = "build_in_flight"
 end
