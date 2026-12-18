@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
@@ -198,6 +199,32 @@ ac, cc = cache_key(a.action), cache_key(c.action)
 
 def parent_reads():
     return [key for key in READS.read_text().splitlines() if key in {ac, cc}]
+
+
+@contextmanager
+def hold_edit_at_parent_get(source: bytes, seed: Seed, cache: str):
+    held = CONTROL / "action-get-enable"
+    released = CONTROL / "action-get-release"
+    observed = CONTROL / "action-get-count"
+    key = CONTROL / "action-get-key"
+    key.write_text(ac)
+    held.touch()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as calls:
+            pending = calls.submit(edit, source, seed, cache)
+            try:
+                deadline = monotonic() + 12
+                while not observed.exists() and not pending.done() and monotonic() < deadline:
+                    sleep(0.01)
+                assert observed.exists(), "the parent revalidation did not reach the cache"
+                yield pending
+            finally:
+                released.touch()
+    finally:
+        for path in (held, released, observed, key):
+            path.unlink(missing_ok=True)
+
+
 parent = ROOT / "remote" / "ac" / ac
 build(a)
 build(c)
@@ -258,6 +285,26 @@ failure = edit(below, b, on_verdict=at_verdict)
 assert set(probes.glob("probe-*/*.gen")) - prior_generations
 assert failure["statistics"]["executions"] == 1, failure
 assert parent_reads() == [ac]
+
+build(d, "cone-race")
+build(b, "cone-race", expected=1)
+gc_cache = ROOT / "cone-race-gc"
+gc_cache.mkdir()
+for directory in ("actions", "action-locks"):
+    (gc_cache / directory).symlink_to(ROOT / "cone-race" / directory)
+for evicted, verdict in ((d, "failed"), (c, "declined")):
+    with hold_edit_at_parent_get(below, b, "cone-race") as pending:
+        manifest = ROOT / "cone-race" / "actions" / evicted.action / "manifest"
+        os.utime(manifest, (1, 1))
+        command(gc_cache.name, "cache", "gc", "--days", "365")
+        assert not manifest.exists(), manifest
+    result = pending.result()
+    assert result["statistics"]["executions"] > 0, result
+    assert result["verdict"] == verdict, result
+    if verdict == "declined":
+        assert result["reason"] == "cone_changed", result
+    else:
+        assert "original failure" in result["detail"], result
 
 build(b, "above", expected=1)
 above = ORIGINAL.replace(b"simp[]", b'FAIL_TAC "failure above the saved step"', 1)
@@ -585,29 +632,15 @@ finally:
 
 build(b, "stale-miss", expected=1)
 parent.unlink()
-held_get = CONTROL / "action-get-enable"
-released_get = CONTROL / "action-get-release"
-observed_get = CONTROL / "action-get-count"
-(CONTROL / "action-get-key").write_text(ac)
-held_get.touch()
-with ThreadPoolExecutor(max_workers=1) as calls:
-    pending = calls.submit(edit, below, b, "stale-miss")
-    try:
-        deadline = monotonic() + 12
-        while not observed_get.exists() and not pending.done() and monotonic() < deadline:
-            sleep(0.01)
-        assert observed_get.exists(), "the parent revalidation did not reach the cache"
-        new_text = first_parent.split(b"manifest-text-v1\n", 1)[1]
-        assert local_manifest.read_bytes() != new_text
-        new_manifest = local_manifest.with_suffix(".replacement")
-        new_manifest.write_bytes(new_text)
-        new_manifest.replace(local_manifest)
-    finally:
-        released_get.touch()
-    raced = pending.result()
-    assert raced["verdict"] == "declined" and raced["reason"] == "parent_changed", raced
-    assert local_manifest.read_bytes() == new_text
-held_get.unlink()
+with hold_edit_at_parent_get(below, b, "stale-miss") as pending:
+    new_text = first_parent.split(b"manifest-text-v1\n", 1)[1]
+    assert local_manifest.read_bytes() != new_text
+    new_manifest = local_manifest.with_suffix(".replacement")
+    new_manifest.write_bytes(new_text)
+    new_manifest.replace(local_manifest)
+raced = pending.result()
+assert raced["verdict"] == "declined" and raced["reason"] == "parent_changed", raced
+assert local_manifest.read_bytes() == new_text
 parent.write_bytes(replacement)
 
 output_header = b"""
