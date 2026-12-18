@@ -46,6 +46,7 @@ __all__ = [
     "READ_REQUEST",
     "READY_CHANNEL",
     "PRODUCER_WAITERS",
+    "PROOF_CLAIM",
     "REQUEUE",
     "REGISTER_EDIT_LEASE",
     "RESULT_COUNT",
@@ -301,6 +302,10 @@ LAST_CLAIM = (
         last_claimed_at=sa.func.clock_timestamp(),
     )
 )
+PROOF_CLAIM = LAST_CLAIM.values(
+    attempts=r.action_attempts + 1,
+    worker=sa.bindparam("worker", type_=r.string),
+).returning(r.action_last_claimed)
 _held = (r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
 LEASE_CURRENT = sa.select(r.lease_token).where(*_held).with_for_update()
 LEASE_END = r.leases.delete().where(*_held).returning(r.lease_token)
@@ -339,7 +344,9 @@ _page = (
     .lateral()
 )
 PAGE = (
-    sa.select(r.batch_state.label("state"), r.batch_mark.label("mark"), _control.label("control"), *_page.c)
+    sa.select(
+        r.batch_state.label("state"), r.batch_mark.label("mark"), r.action_ready, _control.label("control"), *_page.c
+    )
     .select_from(_call.outerjoin(_page, sa.true()))
     .where(r.batch_id == _id, _is_call)
     .order_by(_page.c.cursor)

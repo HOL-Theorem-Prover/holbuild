@@ -65,6 +65,7 @@ class CallCoordinator(Coordinator):
         self.sweep: Sweep | None = None
         self.frames: list[tuple[FrameKind, bytes]] = []
         self.outcome: FinishOutcome | None = None
+        self.phase_ms: dict[str, int] | None = None
         self.should_cancel: Callable[[], bool] = lambda: False
 
     def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
@@ -81,11 +82,13 @@ class CallCoordinator(Coordinator):
         return self.should_cancel()
 
     def finish_call(
-        self, claim: CallClaim, outcome: FinishOutcome, timeout: float, *, replayed: bool = False, saved: bool = False
+        self, claim: CallClaim, outcome: FinishOutcome, timeout: float, *, replayed: bool = False, saved: bool = False,
+        phase_ms: dict[str, int] | None = None,
     ) -> None:
         self.outcome = outcome
         self.replayed = replayed
         self.saved = saved
+        self.phase_ms = phase_ms
 
     def call_pins_to_release(self, call_ids: list[UUID]) -> list[UUID]:
         return []
@@ -95,6 +98,17 @@ def put_blob(remote: Path, body: bytes) -> str:
     digest = sha256(body).hexdigest()
     (remote / "cas" / digest).write_bytes(body)
     return digest
+
+
+def check_default_timing(worker: CallCoordinator, call: Callable[[], None], tactic: bytes) -> None:
+    with patch.dict(os.environ):
+        os.environ.pop("HOLBUILD_TIMING_LOG", None)
+        call()
+    assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
+    assert worker.phase_ms is not None
+    assert {
+        "call-inputs", "call-start-hol", "call-load-state", "call-first-result", "call-deliver-result"
+    } <= worker.phase_ms.keys()
 
 
 def main(
@@ -149,8 +163,7 @@ def main(
     evictable = cache / "actions" / "unused-call-cache-entry"
     sweep = Sweep(binary, generation, unrelated.generation(cache), evictable)
     with closing(CallPins(cache, worker)) as pins:
-        call(pins, point, "find")
-        assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
+        check_default_timing(worker, lambda: call(pins, point, "find"), tactic)
         assert generation.is_file()
         # Subsequent calls must use this worker's saved copy.
         published.unlink()
