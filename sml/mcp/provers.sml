@@ -126,7 +126,7 @@ fun prepare provers =
         "timeout \"$1\" ./vampire --time_limit \"$1\" --proof tptp \"$IN\" > \"$OUT1\" 2> \"$ERROR\"\n" ^
         "grep \"% SZS status\" \"$OUT1\" | sed -e 's/^.*SZS status[ ]*//' -e 's/[ ]*for[ ].*$//' | head -n 1 > \"$STATUS\" 2>> \"$ERROR\"\n" ^
         "sed -i 's/[ ]//g' \"$STATUS\" 2>> \"$ERROR\"\n" ^
-        ": > \"$OUT\"\n"),
+        "grep \"file(\" \"$OUT1\" | sed -e \"s/^.*,'//\" -e \"s/').*$//\" > \"$OUT\" 2>> \"$ERROR\"\n"),
        ("z3",
         "#!/bin/sh\n" ^
         "DIR=\"$2\"; IN=\"$DIR/atp_in\"; OUT1=\"$DIR/out1\"; OUT=\"$DIR/out\";\n" ^

@@ -344,8 +344,8 @@ fi
 # --- 3. Theory start, an outside-project worktree path, and modern z3/vampire
 # wrappers: close a simple goal through stage 4 in each case.
 assert_closed() {
-  local ans=$1 theorem=$2
-  if ! python3 - "$ans" "$theorem" <<'PY'
+  local ans=$1 theorem=$2 want_tactic=${3:-}
+  if ! python3 - "$ans" "$theorem" "$want_tactic" <<'PY'
 import json, sys
 answers = {}
 for raw in open(sys.argv[1]):
@@ -353,6 +353,7 @@ for raw in open(sys.argv[1]):
     except Exception: continue
     if "id" in obj: answers[str(obj["id"])] = obj
 wanted = sys.argv[2]
+want_tactic = sys.argv[3]
 ids = sorted(int(k) for k in answers if int(k) > 2)
 assert ids, sorted(answers)
 res = answers[str(ids[-1])]["result"]
@@ -363,6 +364,8 @@ assert wanted in seen, seen
 f = seen[wanted]
 assert f.get("status") == "closed", f
 assert f.get("stage") == 4, f
+if want_tactic:
+    assert want_tactic in (f.get("tactic") or ""), f
 PY
   then
     echo "stage-4 assertion failed for $theorem in $ans" >&2
@@ -419,14 +422,18 @@ for prover in z3 vampire; do
   if ! command -v "$prover" > /dev/null 2>&1; then continue; fi
   prover_path=$(command -v "$prover")
   write_manifest "{$prover = \"$prover_path\"}"
+  theorem=TAUT_GAP; want_tactic=
+  if [ "$prover" = vampire ]; then
+    theorem=LENGTH_FILTER_GAP; want_tactic=LENGTH_FILTER_LEQ
+  fi
   p_ans=$tmpdir/prover-$prover.jsonl
   start_server "$p_ans" "$tmpdir/prover-$prover.err"
   send_init
-  send '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hol_search_gaps","arguments":{"file":"src/HScript.sml","theorems":["TAUT_GAP"]}}}'
+  send "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"hol_search_gaps\",\"arguments\":{\"file\":\"src/HScript.sml\",\"theorems\":[\"$theorem\"]}}}"
   wait_id 2 60
-  wait_findings_settled 3 "TAUT_GAP" 120
+  wait_findings_settled 3 "$theorem" 120
   stop_server
-  assert_closed "$p_ans" "TAUT_GAP"
+  assert_closed "$p_ans" "$theorem" "$want_tactic"
 done
 
 for _ in $(seq 1 100); do
