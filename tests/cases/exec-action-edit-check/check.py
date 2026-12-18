@@ -601,11 +601,11 @@ assert not (ROOT / "remote" / "ac" / cache_key(exported["action"])).exists()
 timing_prefix = "holbuild-preparation-v1 "
 slow_declaration = b"val _ = OS.Process.sleep (Time.fromMilliseconds 120);"
 for options in ((), ("--skip-proof-steps",)):
-    text = PASSED + b"\n" + slow_declaration + b"\n(* " + " ".join(options).encode() + b" *)\n"
-    SCRIPT.write_bytes(text)
-    seed = action_specs(*options, "BTheory")["editcheck:BTheory"]
+    text = b"Theory Timing\nAncestors bool\n\n" + slow_declaration + b"\n(* " + " ".join(options).encode() + b" *)\n"
+    (PROJECT / "src/TimingScript.sml").write_bytes(text)
+    seed = action_specs(*options, "TimingTheory")["editcheck:TimingTheory"]
     run = subprocess.run(
-        [BINARY, "--remote-cache", REMOTE, "exec-action", seed.spec, "--checkout", CHECKOUT, "--share-heaps",
+        [BINARY, "--remote-cache", REMOTE, "exec-action", seed.spec, "--checkout", CHECKOUT,
          "--cache-limit-gb", "100"],
         env={**os.environ, "HOLBUILD_CACHE": str(ROOT / "checkpoint-policy"),
              "HOLBUILD_REMOTE_PREPARATION_TRACE": "ordinary", "HOLBUILD_REMOTE_PREPARATION_RECHECK": "1"},
