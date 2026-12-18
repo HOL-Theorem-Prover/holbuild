@@ -657,7 +657,7 @@ fun records_parent recorded ({target, ...} : {target : string, stem : string, ke
 fun drop_stale_dep_copies revalidate remote (spec : spec_deps) wanted =
   let
     val checks = map (fn dep => (dep, ref false)) (List.filter wanted (#deps spec))
-    fun read f = if revalidate then HolbuildRemoteCache.revalidating f else f ()
+    fun read f = if revalidate then Stats.retry (fn () => HolbuildRemoteCache.revalidating f) else f ()
   in
     ProofSetup.parallel_all Scheduling.remote_probe_width
       (fn (dep, dropped) =>
@@ -1055,7 +1055,7 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
     (* Kept local copies are trusted by their records here: the install
        (install_light) checks them against the remote's entries, and its
        records against these. *)
-    fun light_deps_now eager = Stats.phase cache_stats Stats.Walk (fn () =>
+    fun light_deps_now eager =
       let
         val stale = stale_deps ()
         val records = Resident.empty ()
@@ -1138,7 +1138,7 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
                    (Stats.phase cache_stats Stats.Walk (fn () => restorable_all record stale); walked := true);
                  records)
           in (SOME {records = walk, hints = fn () => !hints}, !hints) end
-      end)
+      end
     fun refresh revalidate wanted =
       case remote of
           NONE => false
@@ -1228,7 +1228,7 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
     let
       val (light_records, hints) =
         case mode of
-            Light => hydrate_step "hyddeps" (fn () => light_deps_now true)
+            Light => Stats.phase cache_stats Stats.Walk (fn () => hydrate_step "hyddeps" (fn () => light_deps_now true))
           | LightKnown files_written => (files_written (); hydrate_step "hyddeps" (fn () => light_deps_now false))
           | Install hints => (NONE, hints)
           | Full => (NONE, Binarymap.mkDict String.compare)

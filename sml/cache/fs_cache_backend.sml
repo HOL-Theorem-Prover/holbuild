@@ -30,7 +30,7 @@ val rename_replace = HolbuildFileUtil.rename_replace
 
 val read_text = HolbuildFileUtil.read_text
 
-fun copy_binary_using install src dst =
+fun copy_binary_using copying install src dst =
   let
     val input = BinIO.openIn src
       handle e => raise Error ("could not read " ^ src ^ ": " ^ General.exnMessage e)
@@ -47,14 +47,12 @@ fun copy_binary_using install src dst =
         else (BinIO.output(output, chunk); loop ())
       end
   in
-    (loop ();
-     BinIO.closeIn input;
-     BinIO.closeOut output;
+    (copying (fn () => (loop (); BinIO.closeIn input; BinIO.closeOut output));
      install {old = tmp, new = dst})
     handle e => (close_input (); close_output (); remove_file tmp; raise e)
   end
 
-val copy_binary = copy_binary_using rename_replace
+val copy_binary = copy_binary_using (fn f => f ()) rename_replace
 
 fun link_or_copy {src, dst} =
   copy_binary src dst
@@ -208,7 +206,7 @@ fun try_evict_action_blobs cache f =
         (HolbuildFileLock.try_acquire_path {path = action_commit_path cache, obsolete_kind = NONE}))
   else NONE
 
-fun verify_blob cache hash = file_hash_matches (blob_path cache hash) hash
+fun verify_blob cache hash = Stats.timed Stats.Hash (fn () => file_hash_matches (blob_path cache hash) hash)
 
 structure Mode = Posix.FileSys.S
 structure Stat = Posix.FileSys.ST
@@ -233,14 +231,14 @@ fun refresh_resident_blob cache hash =
 fun install_blob cache hash (request as {old, ...}) =
   let
     fun install () =
-      (Posix.FileSys.link request; remove_file old; HolbuildCacheBackend.Published)
+      Stats.timed Stats.Place (fn () => (Posix.FileSys.link request; remove_file old; HolbuildCacheBackend.Published))
       handle e as OS.SysErr (_, err) =>
         if err = SOME Posix.Error.xdev then raise e
         else if refresh_resident_blob cache hash orelse
                 (* A concurrent repair may have replaced a corrupt resident. *)
                 (err = SOME Posix.Error.exist andalso refresh_resident_blob cache hash) then
-          (remove_file old; HolbuildCacheBackend.AlreadyPresent)
-        else (FS.rename request; HolbuildCacheBackend.Published)
+          Stats.timed Stats.Place (fn () => (remove_file old; HolbuildCacheBackend.AlreadyPresent))
+        else Stats.timed Stats.Place (fn () => (FS.rename request; HolbuildCacheBackend.Published))
   in
     Posix.FileSys.chmod (old, blob_mode);
     Posix.FileSys.utime (old, NONE);
@@ -255,12 +253,12 @@ fun publish_blob_using install cache {hash, src} =
   let
     val blob = blob_path cache hash
     val _ =
-      if file_hash_matches src hash then ()
+      if Stats.timed Stats.Hash (fn () => file_hash_matches src hash) then ()
       else raise Error ("blob SHA256 mismatch: expected " ^ hash)
   in
     if refresh_resident_blob cache hash then HolbuildCacheBackend.AlreadyPresent
     else
-      case copy_binary_using (install hash) src blob of
+      case copy_binary_using (Stats.timed Stats.Place) (install hash) src blob of
           HolbuildCacheBackend.Published =>
             if verify_blob cache hash then
               (add_growth cache (FS.fileSize blob); HolbuildCacheBackend.Published)

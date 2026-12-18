@@ -1285,7 +1285,8 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
       else
         let
           val fresh = restore_step "rstprobe" (fn () =>
-            HolbuildRemoteCache.required (fn () => remote_read (fn () => read_heap_entry remote heap_key)))
+            Stats.retry (fn () =>
+              HolbuildRemoteCache.required (fn () => remote_read (fn () => read_heap_entry remote heap_key))))
           val _ = heap_rechecked := true
         in
           if fresh = !heap_entry then () else raise RefreshHeap fresh
@@ -1425,8 +1426,8 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                     (* Revalidate before rejecting a manifest chained to a heap the cache has replaced. *)
                     val current =
                       if on_published action then SOME action
-                      else remote_read (fn () => HolbuildRemoteCache.revalidating (fn () =>
-                             HolbuildRemoteCache.fetch_action remote (candidate_key c)))
+                      else Stats.retry (fn () => remote_read (fn () => HolbuildRemoteCache.revalidating (fn () =>
+                             HolbuildRemoteCache.fetch_action remote (candidate_key c))))
                   in
                     case current of
                         SOME found =>
