@@ -100,6 +100,15 @@ def put_blob(remote: Path, body: bytes) -> str:
     return digest
 
 
+def check_default_timing(worker: CallCoordinator, call: Callable[[], None], tactic: bytes) -> None:
+    with patch.dict(os.environ):
+        os.environ.pop("HOLBUILD_TIMING_LOG", None)
+        call()
+    assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
+    assert worker.phase_ms is not None
+    assert {"call-inputs", "call-start-hol", "call-load-state", "call-first-result"} <= worker.phase_ms.keys()
+
+
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
     retained_spec: str,
@@ -152,12 +161,7 @@ def main(
     evictable = cache / "actions" / "unused-call-cache-entry"
     sweep = Sweep(binary, generation, unrelated.generation(cache), evictable)
     with closing(CallPins(cache, worker)) as pins:
-        with patch.dict(os.environ):
-            os.environ.pop("HOLBUILD_TIMING_LOG", None)
-            call(pins, point, "find")
-        assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
-        assert worker.phase_ms is not None
-        assert {"call-inputs", "call-start-hol", "call-load-state", "call-first-result"} <= worker.phase_ms.keys()
+        check_default_timing(worker, lambda: call(pins, point, "find"), tactic)
         assert generation.is_file()
         # Subsequent calls must use this worker's saved copy.
         published.unlink()
