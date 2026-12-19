@@ -131,6 +131,12 @@ events = [json.loads(line) for line in result.stdout.splitlines()]
 [verdict] = [event for event in events if event["type"] == "verdict"]
 assert result.returncode == 1 and not verdict["ok"] and verdict["scan_stop"] == "limit", events
 
+for tactic in ("TRY (fn _ => raise Interrupt)", "(fn _ => raise Interrupt) ORELSE ALL_TAC"):
+    interrupted_step = f"Theorem interrupted_step:\n  T\nProof\n  {tactic} >> simp[]\nQED\n"
+    reports, verdict, _, _ = scan(first + interrupted_step + third, "--tactic-timeout", "0")
+    assert [report["theorem"] for report in reports] == ["first", "interrupted_step"], reports
+    assert verdict["scan_stop"] == "interrupted", verdict
+
 timeout = stops[1][0].replace("(fn g", "TRY (fn g", 1)
 termination = """Definition test_def:
   test n = if n = 0 then 0 else test (n - 1)
@@ -261,6 +267,14 @@ reports, verdict, _, _ = scan(construction, "--probes-may-follow")
 [report] = reports
 assert report["theorem"] == "unbuilt" and verdict["scan_stop"] == "end_of_file", verdict
 assert report["timestamp_us"] <= int(printer_started.read_text()), report
+
+interrupted_construction = construction.replace("raise term_pp_types.UserPP_Failed", "raise Interrupt")
+reports, verdict, _, events = scan(interrupted_construction + third, "--probes-may-follow")
+[report] = reports
+assert report["theorem"] == "unbuilt" and "construction failed" in report["error"], report
+assert "goal rendering was interrupted" in report["goal_log"], report
+assert verdict["scan_stop"] == "interrupted", verdict
+assert any("state=saved" in event.get("message", "") for event in events), events
 
 reports, verdict, _, events = scan(goal_printer("(raise Interrupt)") + third, "--probes-may-follow")
 [report] = reports

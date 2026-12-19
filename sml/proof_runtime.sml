@@ -22,6 +22,7 @@ val scan_config = ref (NONE : {dir: string, limit: Time.time} option)
 val scan_started = ref (NONE : Time.time option)
 val scan_assumptions = ref ([] : string list)
 val scan_probe_failure_at = ref (NONE : Time.time option)
+val scan_probe_interrupted = ref false
 type rendered_goals = {text: string, interrupted: bool}
 type scan_failure = {at: Time.time, tactic: string, span: (int * int) option, goals: rendered_goals}
 val scan_report = ref (NONE : scan_failure option)
@@ -568,9 +569,10 @@ fun tactic_timeout span label program f x =
             (NONE, NONE) => NONE
           | _ => step_budget program) of
       NONE =>
-        (case span of
-             NONE => f x
-           | SOME _ => measure_execution span (fn () => false) (fn clock => release_timeout o capture_execution clock f) x)
+        ((case span of
+              NONE => f x
+            | SOME _ => measure_execution span (fn () => false) (fn clock => release_timeout o capture_execution clock f) x)
+         handle Interrupt => if isSome (!scan_config) then raise tactic_interrupted label else raise Interrupt)
     | SOME seconds =>
         let
           val first_attempt = Timer.startCPUTimer ()
@@ -1157,7 +1159,9 @@ fun render_failed_goals total goals =
               if null rest then ()
               else (numbered 1 (fn () => #put all text); render_rest 2 rest)
             end
-    val result = capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout NONE (scan_print_budget ()) render ())) ()
+    val result =
+      if !scan_probe_interrupted then TimeoutException Interrupt
+      else capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout NONE (scan_print_budget ()) render ())) ()
     (* The renderer may have been killed before it could restore the printer. *)
     val _ = (!restore_printer) ()
     val (stopped, interrupted) =
@@ -1567,18 +1571,22 @@ fun probe_point_at live_failure kind path span note saved count goals =
           val buffer = bounded_goal_output 65536
           val interrupted =
             case !scan_report of SOME {goals = {interrupted, ...}, ...} => interrupted | NONE => false
-          val _ =
-            if interrupted andalso not live_failure andalso (kind = "failed" orelse kind = "continuation")
-            then #put buffer "<goal rendering interrupted>\n"
+          val failure_preview = not live_failure andalso (kind = "failed" orelse kind = "continuation")
+          val omitted = "<goal rendering interrupted>\n"
+          val goal =
+            if failure_preview andalso (interrupted orelse !scan_probe_interrupted) then omitted
             else
-              (case goals of
-                   goal :: _ => render_goal (#put buffer) goal
-                 | [] => #put buffer "<no open goals>\n")
-              handle GoalOutputLimit => ()
-                   | Interrupt => raise Interrupt
+              (((case goals of
+                     goal :: _ => render_goal (#put buffer) goal
+                   | [] => #put buffer "<no open goals>\n") handle GoalOutputLimit => ());
+               (#contents buffer) ())
+              handle Interrupt =>
+                       if failure_preview andalso isSome (!scan_config)
+                       then (scan_probe_interrupted := true; omitted)
+                       else raise Interrupt
                    | e => HolbuildProbePoints.end_run e
           val continuation_ok =
-            if not live_failure andalso (kind = "failed" orelse kind = "continuation") andalso
+            if failure_preview andalso
                Option.isSome (!active_plan_ref) andalso
                failed_prefix_save_eligible proof_kind prefix_path attrs andalso
                !theorem_epoch_ref = !theory_epoch_ref
@@ -1598,7 +1606,7 @@ fun probe_point_at live_failure kind path span note saved count goals =
         in
           HolbuildProbePoints.report live_failure
             {kind = kind, decl = name, decl_start = start, path = path_text path,
-             span = span, goal_count = count, goal = (#contents buffer) (), note = note}
+             span = span, goal_count = count, goal = goal, note = note}
             {save = Option.map save saved, continuation_ok = continuation_ok,
              state = Option.map (fn state => fn () => saved_state state) saved}
         end
@@ -3006,7 +3014,7 @@ fun admit_scan_failure name goal e =
                    (!HolbuildRuntime.on_edit_script_failure) ();
                    HolbuildProbePoints.finish_declarations ();
                    HolbuildProbePoints.load NONE;
-                   if #interrupted goals then stop_scan "interrupted" else ();
+                   if #interrupted goals orelse !scan_probe_interrupted then stop_scan "interrupted" else ();
                    scan_started := SOME at;
                    scan_write "deadline" (LargeInt.toString (Time.toMicroseconds (Time.+ (at, limit)))))
                 else ()
@@ -3014,6 +3022,7 @@ fun admit_scan_failure name goal e =
             in
               scan_report := NONE;
               scan_probe_failure_at := NONE;
+              scan_probe_interrupted := false;
               failed_goal_state_printed_ref := false;
               failed_step_end_ref := NONE;
               failed_step_span_ref := NONE;
@@ -3592,6 +3601,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    scan_config := NONE;
    scan_assumptions := [];
    scan_probe_failure_at := NONE;
+   scan_probe_interrupted := false;
    scan_report := NONE;
    scan_reporting := NONE;
    install_goal_fv_printer ();
