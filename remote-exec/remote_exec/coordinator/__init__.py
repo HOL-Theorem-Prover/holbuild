@@ -4113,7 +4113,9 @@ class Coordinator:
                 f"action {input_key}"
             )
         if result.proof_source is not None:
-            await self.calls.record_source(conn, batch_id, token, input_key, result.proof_source)
+            await self.calls.record_source(
+                conn, batch_id, token, input_key, result.proof_source, result.toolchain_exact
+            )
         await records.close_attempts(
             conn,
             [token],
@@ -4202,7 +4204,9 @@ class Coordinator:
                 await self._store_result(conn, batch_id, input_key, result)
             await self._apply_result(conn, batch_id, completion, result, leased, gave_back=gave_back)
             if result.proof_source is not None:
-                await self.calls.record_source(conn, batch_id, token, input_key, result.proof_source)
+                await self.calls.record_source(
+                    conn, batch_id, token, input_key, result.proof_source, result.toolchain_exact
+                )
             await self._close_result(conn, batch_id, token, completion, result, arrived)
             if (
                 failure == "memory_refused"

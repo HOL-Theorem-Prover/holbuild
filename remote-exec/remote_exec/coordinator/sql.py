@@ -3,6 +3,7 @@ from uuid import UUID
 
 import sqlalchemy as sa
 from pydantic import TypeAdapter
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from . import records as r
@@ -68,13 +69,18 @@ RELEASABLE_ALL = sa.text(RELEASABLE.format(batch=""))
 RELEASABLE_BATCH = sa.text(RELEASABLE.format(batch=" AND a.batch_id = :batch_id"))
 
 
+_proof_lease = sa.func.jsonb_extract_path_text(r.action_display_timings, "proof_lease", type_=sa.Text())
+_toolchain_exact = sa.func.jsonb_extract_path_text(r.action_display_timings, _proof_lease + r.PROOF_TOOLCHAIN_SUFFIX)
+_toolchain_exact_sql = _toolchain_exact.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+
 # The actions of a batch written by transactions numbered :since or later; see Coordinator.changes.
-ACTION_COLUMNS = """input_key, spec_sha256, theory, state, tier, attempts, interruptions, last_failure,
+ACTION_COLUMNS = f"""input_key, spec_sha256, theory, state, tier, attempts, interruptions, last_failure,
        log_sha256, failure_detail,
        last_claimed_at, finished_at, worker, CAST(timings AS text) AS timings, encode(display_log, 'hex') AS log_inline,
        display_timings ->> 'proof_attempt' AS proof_attempt,
        display_timings ->> 'proof_lease' AS proof_lease,
        display_timings ->> (display_timings ->> 'proof_lease') AS proof_source,
+       {_toolchain_exact_sql} AS toolchain_exact,
        display_timings ->> 'deps_heap' AS deps_heap, display_timings ->> 'heap_key' AS heap_key,
        display_timings ->> 'outputs' AS outputs,
        CASE WHEN last_failure = 'memory' AND state IN ('waiting', 'ready', 'running')

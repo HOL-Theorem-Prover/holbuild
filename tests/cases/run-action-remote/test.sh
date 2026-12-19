@@ -220,6 +220,27 @@ run held-run 0 --remote-exec "$coordinator" --held "$tmpdir/held" --script "$run
 [[ $(posts) == "$before" ]]
 [[ ! -e "$out/rr/CTheory" ]]
 
+# An exact-runtime run neither hits the semantic-only artifact nor runs
+# on a worker with some other runtime. All three paths use the same key.
+toolchain_exact=$(cd "$project" && "$HOLBUILD_BIN" plan --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["toolchain"]["exact_key"])')
+before=$(posts)
+run exact 0 --remote-exec "$coordinator" --toolchain-exact "$toolchain_exact" --script "$runner/run.sml" hol:bool
+exact_key=$(line exact HOL:boolTheory done)
+[[ $exact_key != "$hol_key" ]]
+run exact-repeat 0 --remote-exec "$coordinator" --toolchain-exact "$toolchain_exact" --script "$runner/run.sml" hol:bool
+[[ $(line exact-repeat HOL:boolTheory cached) == "$exact_key" ]]
+run exact-fetch 0 --fetch-only --toolchain-exact "$toolchain_exact" --script "$runner/run.sml" hol:bool
+[[ $(line exact-fetch HOL:boolTheory cached) == "$exact_key" ]]
+[[ $(posts) == "$((before + 1))" ]]
+
+other_toolchain=$(printf '%064d' 0)
+run wrong-runtime 0 --remote-exec "$coordinator" --toolchain-exact "$other_toolchain" --script "$runner/run.sml" hol:bool
+wrong_key=$(line wrong-runtime HOL:boolTheory "failed spec-rejected")
+require_grep "run requires exact HOL toolchain $other_toolchain, worker has $toolchain_exact" "$state/result-$wrong_key"
+require_no_file "$(ac_file "$wrong_key")"
+run wrong-fetch 0 --fetch-only --toolchain-exact "$other_toolchain" --script "$runner/run.sml" hol:bool
+[[ $(line wrong-fetch HOL:boolTheory missing) == "$wrong_key" ]]
+
 # Outputs that can't be written are an error, not a missing run; every
 # target still gets its line.
 saved_out=$out

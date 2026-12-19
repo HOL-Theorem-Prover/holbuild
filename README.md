@@ -3132,7 +3132,7 @@ holbuild --remote-cache https://cache.example.org run-action \
   --remote-exec https://exec.example.org [--remote-only] --outputs-dir out \
   [--profile P] --script run.sml [--support F]... [--load L]... [--stage T]... \
   [--input SHA256|RUN_KEY:OUTPUT]... [--prefer-host HOST] \
-  (--output N... | --streams) [--option timeout=SECONDS] [--closure] \
+  [--toolchain-exact SHA256] (--output N... | --streams) [--option timeout=SECONDS] [--closure] \
   [--held FILE] [--priority N] TARGET...
 ```
 
@@ -3148,6 +3148,15 @@ The coordinator waits for named producers and joins concurrent submissions
 of the same output-producing run. Both waits happen before taking a worker
 slot. `--prefer-host` gives the named worker host a short head start to
 claim the run. Another host fetches its inputs by hash.
+
+For outputs tied to the installed HOL runtime, such as a Poly/ML
+dependent module, pass `--toolchain-exact SHA256` with the digest of
+the toolchain that will load the output. Use `toolchain.exact_key` from
+`holbuild plan --json` for a local toolchain or `toolchain_exact` from
+a fleet marked-build action receipt. The digest enters the run key in
+all modes, including `--export-only` and `--fetch-only`. A cache miss
+requires a worker with that exact toolchain. With a fleet receipt,
+`--prefer-host` can give the originating host a head start.
 
 Without a coordinator, `run-action` uses the same keys and script runner
 with the local cache. Concurrent local submissions sharing that cache

@@ -365,7 +365,10 @@ async def seed_calls(connection: sa.ext.asyncio.AsyncConnection, anchor_batch: U
     )
     await connection.execute(
         calls.STORE_SOURCE,
-        {"source_batch": anchor_batch, "token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE},
+        {
+            "source_batch": anchor_batch, "token": ANCHOR_TOKEN, "action": key(0),
+            "source": CALL_SOURCE, "toolchain_exact": REQUEST_SHA,
+        },
     )
     for call_id in (LEASED_CALL, RETAINED_CALL):
         await connection.execute(
@@ -859,8 +862,14 @@ STATEMENTS = [
     Statement(calls.REQUEUE, lambda f: {"call_id": READY_CALL, "control": CALL_CONTROL}, 8),
     Statement(calls.RESULT_COUNT, lambda f: {}, 8),
     Statement(calls.SET_CONTROL, lambda f: {"call_id": READY_CALL, "control": CALL_CONTROL}, 8),
-    Statement(calls.STORE_SOURCE,
-              lambda f: {"source_batch": f.fresh, "token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 8),
+    Statement(
+        calls.STORE_SOURCE,
+        lambda f: {
+            "source_batch": f.fresh, "token": ANCHOR_TOKEN, "action": key(0),
+            "source": CALL_SOURCE, "toolchain_exact": REQUEST_SHA,
+        },
+        8,
+    ),
     Statement(calls.WORK_COUNTS, lambda f: {}, 40),
     # deadline
     Statement("SELECT EXISTS (SELECT 1 FROM leases WHERE batch_id = :id)", lambda f: {"id": f.fresh}, 100),

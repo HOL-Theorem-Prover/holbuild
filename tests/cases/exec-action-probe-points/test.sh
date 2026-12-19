@@ -84,11 +84,16 @@ for mode in ordinary marked; do
   exec_action_client action-spec --upload "${options[@]}" LocationTheory > "$tmpdir/location-$mode.batch"
   worker "location-$mode" "$(action_field "$tmpdir/location-$mode.batch" marked:LocationTheory 4)"
   expect_exec_action "location-$mode" 0 "status=built"
+  if [[ $mode == ordinary ]]; then require_no_grep '^toolchain-exact=' "$tmpdir/location-$mode.result"; fi
   require_grep '^script-lines: 101,101,200,0$' <(log_of "location-$mode")
 done
 
 HOLBUILD_PROBE_LEASE=31fae0b5-7beb-4730-a417-65d837036cac worker built "$spec_a" --checkout kept
 expect_exec_action built 0 "status=built"
+toolchain_exact=$(sed -n 's/^toolchain-exact=//p' "$tmpdir/built.result")
+expected_toolchain=$(cd "$project" && "$HOLBUILD_BIN" plan --json |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["toolchain"]["exact_key"])')
+[[ $toolchain_exact == "$expected_toolchain" ]]
 [[ $(log_of built | tail -n 1) == "holbuild probe-points-end" ]]
 [[ $(log_of built | tail -n 2 | head -n 1) == $'holbuild probe-point\t'*$'\tstate=saved\t'* ]]
 [[ $(log_of built | grep -c $'^holbuild probe-point\t') == 1 ]]
@@ -107,6 +112,7 @@ for spec in "$spec_a" "$spec_cached_check"; do
   run_exec_action_worker cached "$tmpdir/worker-built" "$spec" "$tmpdir/cwd-built" --checkout kept
   expect_exec_action cached 0 "status=cached"
   require_no_grep '^log=' "$tmpdir/cached.result"
+  require_grep "^toolchain-exact=$toolchain_exact$" "$tmpdir/cached.result"
   [[ $(exec_action_phase_ms cached keptfilebytes) == "$(exec_action_phase_ms built keptfilebytes)" ]]
   cached_index_bytes=$(stat -c %s "$built_index")
   [[ $(exec_action_phase_ms cached kepthostbytes) == "$((built_host_bytes - built_index_bytes + cached_index_bytes))" ]]
@@ -247,8 +253,9 @@ exec_action_client action-spec --upload --probes-may-follow ATheory > "$tmpdir/c
 spec_changed=$(action_field "$tmpdir/changed.batch" marked:ATheory 4)
 mv "$tmpdir/A.original" "$project/src/AScript.sml"
 
-cat > "$tmpdir/compile-call.sml" <<SML
-use "$HOLBUILD_ROOT/sml/call_runtime.sml";
+cp "$HOLBUILD_ROOT/sml/call_runtime.sml" "$tmpdir/call_runtime.sml"
+cat > "$tmpdir/compile-call.sml" <<'SML'
+use "call_runtime.sml";
 structure FleetTest =
 struct
   fun inspect ({goals, emit, ...} : HolbuildCall.input) =
@@ -283,7 +290,7 @@ struct
     in case arguments of
         "find" => found ()
       | "wait" => (found (); OS.Process.sleep (Time.fromSeconds 30))
-      | "exit" => (TextIO.output (TextIO.stdErr, "fixture child failed\\n");
+      | "exit" => (TextIO.output (TextIO.stdErr, "fixture child failed\n");
                    TextIO.flushOut TextIO.stdErr; OS.Process.exit OS.Process.failure)
       | "ACCEPT_TAC TRUTH" =>
           if null goals then raise Fail "no goals were restored"
@@ -296,10 +303,19 @@ struct
 end;
 val (base_id, _) = hd (PolyML.SaveState.showHierarchyWithIds ());
 PolyML.SaveState.saveDependentModule
-  ("$tmpdir/FleetTest.pmo", {sigs = [], structs = ["FleetTest"], functors = [], onStartup = NONE}, [(base_id, "")]);
+  (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR"), "FleetTest.pmo"),
+   {sigs = [], structs = ["FleetTest"], functors = [], onStartup = NONE}, [(base_id, "")]);
 SML
-(cd "$project" && "$HOLBUILD_BIN" run "$tmpdir/compile-call.sml") > "$tmpdir/compile-call.log" 2>&1 ||
-  { cat "$tmpdir/compile-call.log" >&2; exit 1; }
+producer=(--toolchain-exact "$toolchain_exact" --script "$tmpdir/compile-call.sml"
+          --support "$tmpdir/call_runtime.sml" --output FleetTest.pmo hol:bool)
+exec_action_client run-action --export-only "${producer[@]}" > "$tmpdir/compile-call.export"
+read -r context module_key module_spec < "$tmpdir/compile-call.export"
+[[ $context == HOL:boolTheory ]]
+worker compile-call "$module_spec"
+expect_exec_action compile-call 0 "status=built"
+exec_action_client run-action --fetch-only --outputs-dir "$tmpdir/compiled" "${producer[@]}" > "$tmpdir/compile-call.fetch"
+require_grep "^HOL:boolTheory $module_key cached$" "$tmpdir/compile-call.fetch"
+cp "$tmpdir/compiled/HOL/boolTheory/FleetTest.pmo" "$tmpdir/FleetTest.pmo"
 use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \

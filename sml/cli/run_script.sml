@@ -73,7 +73,7 @@ fun parse args =
   in
     {request = {targets = [context], script = script, supports = rev (!supports), loads = rev (!loads),
                 stages = rev (!stages), outputs = rev (!outputs), timeout = !timeout_s, closure = false,
-                streams = !streams, inputs = []}, held = held, fetch_only = !fetch_only, probe = !probe}
+                streams = !streams, inputs = [], toolchain_exact = NONE}, held = held, fetch_only = !fetch_only, probe = !probe}
   end
   handle HolbuildCallRequest.Error msg => raise Error msg
 

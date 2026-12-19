@@ -1554,6 +1554,30 @@ async def test_call_demand_starts_and_keeps_burst_capacity_without_warm_workers(
     assert (await coordinator.queue()).counts.running_standard == 0
 
 
+@pytest.mark.parametrize("status", ["built", "cached"])
+async def test_marked_result_exposes_the_runtime_of_its_proof_source(http, status: str) -> None:
+    batch_id = await submit(http, ["point"])
+    lease = await claim(http)
+    assert lease is not None
+    point = Point(batch_id, lease["attempt_token"])
+    runtime = spec("exact-toolchain")
+    record = result(
+        "point",
+        status,
+        toolchain_exact=runtime,
+        proof_attempt="4EE47A86620A764F",
+        proof_source=f"{point.file} {point.deps}",
+    )
+    if status == "cached":
+        record = record.split("log=")[0]
+    assert (await complete(http, point.attempt, record)).status_code == 200
+    [action] = (await batch(http, batch_id))["actions"]
+    assert action["toolchain_exact"] == runtime
+    assert action["proof_source"] == {"file": point.file, "deps": point.deps}
+    call_id = await start_call(http, point.request("exact-toolchain"))
+    await take_call(http, call_id)
+
+
 async def test_a_revoked_source_result_preserves_the_identity_of_its_saved_point(http) -> None:
     batch = await submit(http, ["point"])
     host = asdict(make_host_report("saver"))

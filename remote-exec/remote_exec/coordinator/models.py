@@ -159,6 +159,7 @@ class MarkedActionStatus(ActionStatus):
     proof_attempt: str
     proof_lease: UUID | None = None
     proof_source: Json[ProofSource] | None = None
+    toolchain_exact: str | None = None
 
 
 @dataclass(frozen=True)

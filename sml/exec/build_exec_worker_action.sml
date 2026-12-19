@@ -188,6 +188,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val log_required = ref false
     val marked_checkout = ref (NONE : {package : string, relative_path : string} option)
     val marked_spec = ref ""
+    val marked_toolchain = ref NONE
     val fallback = ref NONE
     (* The records of the dependencies a light hydrate didn't install,
        until they are. *)
@@ -705,12 +706,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           [("started", Time.toMilliseconds start),
            ("finished", Time.toMilliseconds finished)] @
           (if !theory_action then [("rebuilt", if status = "built" then 1 else 0)] else [])
+        val proof = if status = "cached" orelse isSome log then !Base.proof_source else NONE
+        val toolchain_exact = if isSome proof then Option.map Base.exact_toolchain_key (!marked_toolchain) else NONE
         val text =
           Diagnostics.result_text (spec_sha256, !input_key)
             {status = status, failure = failure, memory_cause = !Diagnostics.memory_cause, wall_ms = wall_ms, phases = phases,
              peak = !peak, log = log, log_inline = inline_log_hex failure log log_path, log_error = !log_error,
              fallback = !fallback, pending = pending,
-             proof = if status = "cached" orelse isSome log then !Base.proof_source else NONE,
+             proof = proof, toolchain_exact = toolchain_exact,
              proof_attempt = attempt_id, heap_key = !result_heap_key,
              deps_heap = !launched_deps_heap, outputs = if isSome failure then NONE else !outputs}
       in
@@ -1029,6 +1032,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           | NONE => verified_toolchain
           (fn () => phase "toolchain" (fn () => toolchain (#toolchain spec)))
           (fn () => Inputs.action_text_value spec "toolchain") "action"
+        val _ = if #probe_points spec then marked_toolchain := SOME tc else ()
         (* The client marks what only it knows (targets, --all-checkpoints);
            what the spec shows is checked here too, so an ineligible spec builds plain. *)
         val pipelined =

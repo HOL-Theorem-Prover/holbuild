@@ -330,7 +330,14 @@ STORE_SOURCE = (
     )
     .values(
         display_timings=sa.func.coalesce(_control, sa.func.jsonb_build_object()).op("||")(
-            sa.func.jsonb_build_object(sa.cast(_token, r.string), _source, "proof_lease", _token)
+            sa.func.jsonb_build_object(
+                sa.cast(_token, r.string),
+                _source,
+                "proof_lease",
+                _token,
+                sa.cast(_token, r.string) + r.PROOF_TOOLCHAIN_SUFFIX,
+                sa.bindparam("toolchain_exact", type_=r.string),
+            )
         )
     )
 )

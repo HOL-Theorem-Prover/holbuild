@@ -192,6 +192,7 @@ class _AnchorKey:
 @dataclass(frozen=True)
 class _SourceWrite(_AnchorKey):
     source_batch: UUID
+    toolchain_exact: str | None
 
 
 @dataclass(frozen=True)
@@ -449,9 +450,14 @@ class CallCoordinator:
 
     @staticmethod
     async def record_source(
-        conn: AsyncConnection, batch_id: UUID, token: UUID, input_key: str, source: ProofSource
+        conn: AsyncConnection,
+        batch_id: UUID,
+        token: UUID,
+        input_key: str,
+        source: ProofSource,
+        toolchain_exact: str | None,
     ) -> None:
-        key = _SourceWrite(token, input_key, _proof_source.dump_json(source).decode(), batch_id)
+        key = _SourceWrite(token, input_key, _proof_source.dump_json(source).decode(), batch_id, toolchain_exact)
         await conn.execute(q.STORE_SOURCE, vars(key))
 
     @staticmethod

@@ -77,6 +77,7 @@ action_remaining = sa.column("remaining_deps", integer)
 action_theory = sa.column("theory", string)
 action_tier = sa.column("tier", string)
 action_display_timings = sa.column("display_timings", JSONB())
+PROOF_TOOLCHAIN_SUFFIX = "/toolchain-exact"
 action_failure = sa.column("last_failure", string)
 action_failure_detail = sa.column("failure_detail", string)
 action_log = sa.column("log_sha256", string)

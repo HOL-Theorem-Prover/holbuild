@@ -52,6 +52,9 @@ per line.
   to supply the SHA-256 producer key, its output name, and the file name.
   The coordinator waits for an in-flight producer and reads its cached
   manifest before admitting the call. It sends the worker the output hash.
+  For compiled modules, produce the output with `run-action --toolchain-exact`
+  using the marked build action's `toolchain_exact`. The producer key then
+  selects output compiled for that HOL executable and base state.
   Workers that support explicit loads can receive repeated `load=MODULE`
   lines in load order. The coordinator forwards these lines unchanged.
 - `cores` defaults to one. `limits` is the solver's limit text. `wall`
