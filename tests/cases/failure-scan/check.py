@@ -83,9 +83,11 @@ assert [report["theorem"] for report in reports] == ["first", "unsolved", "third
 assert reports[2]["assumed"] == ["first", "unsolved"], reports
 assert verdict["kind"] == "proof_failure", verdict
 
-reports, verdict, _, _ = scan(first.replace("first error", "solver: error: unsupported input") + second)
+fake_compiler_error = r'val fake_compiler_error = "first error\nAScript.sml:2: error: unsupported input";' + "\n"
+reports, verdict, _, _ = scan(fake_compiler_error + first.replace('"first error"', "fake_compiler_error") + second)
 assert [report["theorem"] for report in reports] == ["first", "second"], reports
 assert verdict["kind"] == "proof_failure", verdict
+assert verdict["source_line"] == reports[0]["source_line"] == 7, (reports[0], verdict)
 
 slow_goal = """
 val _ = ignore (Parse.temp_add_user_printer
@@ -130,6 +132,25 @@ result = subprocess.run(
 events = [json.loads(line) for line in result.stdout.splitlines()]
 [verdict] = [event for event in events if event["type"] == "verdict"]
 assert result.returncode == 1 and not verdict["ok"] and verdict["scan_stop"] == "limit", events
+
+source.write_text(header + first + """
+val tools = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");
+val _ = TextIO.closeOut (TextIO.openOut (OS.Path.concat (tools, "from_scan")));
+""" + second)
+plan = json.loads(subprocess.check_output([binary, "plan", "--json", "ATheory"]))
+key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ATheory")
+for command, cache_flag, directory in (
+    (["build", "ATheory"], ["--tool-cache", "persistent"], Path(cache, "tool-cache", "persistent")),
+    (["run-theory", "--target", "ATheory", "--input-key", key, "--event-fd", "1"],
+     ["--tool-cache-dir", str(Path.cwd() / "persistent-tools")], Path("persistent-tools")),
+):
+    directory.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run([binary, *command, "--force=theory", "--scan-failures", "5", *cache_flag],
+                            text=True, capture_output=True, timeout=20)
+    assert not (directory / "from_scan").exists(), result
+    assert result.returncode != 0 and "cannot be combined with " + cache_flag[0] in (
+        result.stdout + result.stderr
+    ), result
 
 for tactic in ("TRY (fn _ => raise Interrupt)", "(fn _ => raise Interrupt) ORELSE ALL_TAC"):
     interrupted_step = f"Theorem interrupted_step:\n  T\nProof\n  {tactic} >> simp[]\nQED\n"

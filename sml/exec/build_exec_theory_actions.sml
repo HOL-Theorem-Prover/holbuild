@@ -912,7 +912,10 @@ fun failure_detail policy (action : Base.theory_action) source_text boundaries t
         failure_output_path
     val plan_position = Option.mapPartial HolbuildTheoryDiagnostics.plan_position_summary failure_output_path
     val trace_context = if ProofSetup.trace_steps policy then Option.mapPartial HolbuildTheoryDiagnostics.summarize_trace_steps failure_output_path else NONE
-    val static_error = Option.mapPartial (fn path => HolbuildTheoryDiagnostics.static_error_summary source_file source_text (String.fields (fn c => c = #"\n") (Base.read_text path))) failure_output_path
+    val static_error =
+      if isSome primary_log then NONE
+      else Option.mapPartial (fn path => HolbuildTheoryDiagnostics.static_error_summary source_file source_text
+        (String.fields (fn c => c = #"\n") (Base.read_text path))) failure_output_path
     val source_context = Option.mapPartial
       (HolbuildTheoryDiagnostics.summarize_failed_fragment_source
          source_file source_text boundaries termination_diagnostics)
@@ -1580,7 +1583,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       let
         val failure_output = TheoryCache.checkpoint_failure_output log_dir stage
         val primary_log =
-          if !scan_summary <> "" andalso Storage.file_exists scan_primary_log then SOME scan_primary_log else NONE
+          if scan andalso Storage.file_exists scan_primary_log then SOME scan_primary_log else NONE
         val detail = failure_detail policy action source_text boundaries termination_diagnostics failure_output
                        {message = if !scan_summary = "" then msg else "hol run failed while building theory script",
                         statement_source_matches = fn () => true, primary_log = primary_log}

@@ -1099,6 +1099,12 @@ fun run interrupted holdir maxheap jobs args =
     val code = (Wire.with_events event_fd (fn emit =>
       (let
          val request = parse args
+         val parsed as ({scan_failures, ...}, _) =
+           HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
+         val _ =
+           if isSome scan_failures andalso isSome (#tool_cache request) then
+             raise Options.Error "--scan-failures cannot be combined with --tool-cache-dir: a scan cannot write to a persistent tool cache"
+           else ()
          val control_fd = #control_fd request
          val _ =
            if control_fd = SOME event_fd orelse control_fd = SOME 1 orelse control_fd = SOME 2 then
@@ -1121,7 +1127,6 @@ fun run interrupted holdir maxheap jobs args =
                  val runtime_tc =
                    {holdir = OS.FileSys.fullPath holdir, maxheap = maxheap, kernel_variant = kernel_variant}
                  val context = Cache.toolchain_base_context runtime_tc
-                 val parsed = HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
                  val result = ref 3
                  fun execute_plan project options plan key keys =
                    let

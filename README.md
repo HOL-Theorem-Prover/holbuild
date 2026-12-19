@@ -1456,6 +1456,8 @@ holbuild build --skip-checkpoints MyTheory
   `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
   to scan when a pipelined attempt fails. The fleet batch protocol does
   not carry this option, so `build --remote-exec` and `action-spec` reject it.
+  Local builds and sessions reject combinations with `--tool-cache` and
+  `--tool-cache-dir` to keep the scan from writing to a persistent tool cache.
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
   `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them
   untimed. It applies only where steps are timed at all.

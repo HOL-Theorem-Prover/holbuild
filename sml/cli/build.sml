@@ -136,6 +136,8 @@ fun run_once mode tc cli_jobs prepared
       else if isSome scan_failures andalso
               (case mode of RemoteExec _ => true | ExportActionSpecs _ => true | _ => false) then
         raise Error "--scan-failures requires a local build: the fleet batch protocol cannot carry failure scans"
+      else if isSome scan_failures andalso isSome (!HolbuildBuildExecTheoryCache.tool_cache_dir) then
+        raise Error "--scan-failures cannot be combined with --tool-cache: a scan cannot write to a persistent tool cache"
       else if not proof_steps andalso tactic_timeout_set then
         raise Error "--tactic-timeout requires proof steps; remove --skip-proof-steps"
       else if not proof_steps andalso Option.isSome heavy_tactic_timeout then

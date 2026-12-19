@@ -165,6 +165,7 @@ fun command_text "build" =
     \  --scan-failures SECONDS\n\
     \      Continue a failed local proof check for diagnostics within SECONDS\n\
     \      of its first failure. The build still fails and exports no theory.\n\
+    \      Cannot be combined with --tool-cache.\n\
     \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\
     \      The timeout of steps calling metis_tac, METIS_TAC or BV_DECIDE_TAC;\n\
     \      0 leaves them untimed.\n\
@@ -264,6 +265,7 @@ fun command_text "build" =
     \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
     \  --scratch-input FILE (repeatable), --edit-base-sha SHA256, --scan-failures SECONDS.\n\
+    \--scan-failures cannot be combined with --tool-cache-dir.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
     \Use --probe-point HANDLE --probe-script FILE to run a script at a saved point.\n\
     \" ^ theory_run_options ^
