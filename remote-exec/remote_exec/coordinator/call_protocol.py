@@ -27,6 +27,8 @@ __all__ = [
     "CursorAck",
     "EditRequest",
     "EditBuild",
+    "EditCallReceipt",
+    "CallReceiptAttempt",
     "EditPublication",
     "EditResult",
     "EditStatistics",
@@ -399,6 +401,26 @@ class CallTail(CursorAck):
     saver_hold_end_at: datetime | None = None
     phase_ms: CallPhaseMilliseconds | None = None
     detail: str | None = None
+
+
+class CallReceiptAttempt(BaseModel):
+    attempt_token: UUID
+    host: str | None
+    outcome: str
+    leased_seconds: float
+
+
+class EditCallReceipt(BaseModel):
+    call_id: UUID
+    state: Literal["done", "failed", "cancelled"]
+    outcome: Outcome | Literal["edit_declined"] | None
+    verdict: Literal["passed", "failed", "declined"] | None
+    input_key: Digest | None
+    spec_sha256: Digest | None
+    target_host: str | None
+    answering_host: str | None
+    outputs: TheoryOutputs | None
+    attempts: list[CallReceiptAttempt]
 
 
 class Collected(CursorAck):

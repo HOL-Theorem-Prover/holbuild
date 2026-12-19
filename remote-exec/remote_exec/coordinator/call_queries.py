@@ -43,6 +43,7 @@ __all__ = [
     "PINS",
     "PUT_REQUEST",
     "READ_CALL",
+    "READ_CALL_ATTEMPTS",
     "READ_REQUEST",
     "READY_CHANNEL",
     "PRODUCER_WAITERS",
@@ -119,6 +120,11 @@ _call_columns = (
 _call_read = sa.select(*_call_columns).select_from(_call).where(r.batch_id == _id, _is_call)
 
 READ_CALL = _call_read
+READ_CALL_ATTEMPTS = (
+    sa.select(r.attempt_token, r.attempt_host, r.attempt_outcome, r.attempt_leased, r.attempt_expired, r.attempt_end)
+    .where(r.attempt_batch == _id)
+    .order_by(r.attempt_leased, r.attempt_token)
+)
 LOCK_CALL = sa.select(r.batch_id).where(r.batch_id == _id, _is_call).with_for_update(of=r.batches, key_share=True)
 _home = _target == sa.bindparam("host", type_=r.string)
 _rank = sa.case((_home, 0), else_=1)
