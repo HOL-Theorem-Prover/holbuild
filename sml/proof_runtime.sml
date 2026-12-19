@@ -1569,6 +1569,19 @@ fun active_focus_snapshot label =
          end
          handle e => if tail_count = 0 andalso history_is_proved () then {goals = [], total_count = 0, generated_count = 0, tail_count = tail_count} else raise e)
 
+(* A custom preview printer must not change the heap that a failed point saves. *)
+fun scan_probe_preview dir render =
+  let
+    val preview = OS.Path.concat (dir, "probe-preview")
+    val _ = HolbuildProbePoints.in_forked_process (fn () =>
+      write_text_file preview ("0" ^ render () handle Interrupt => "1"))
+    val input = TextIO.openIn preview
+    fun read () = if TextIO.input1 input = SOME #"1" then NONE else SOME (TextIO.inputAll input)
+    val result = (read () before TextIO.closeIn input)
+      handle e => (TextIO.closeIn input handle _ => (); raise e)
+    val _ = OS.FileSys.remove preview
+  in result end
+
 (* Probe points (probe_points_runtime.sml): reports one of this proof's, at
    PATH, with the goals of the point rendered from the first; COUNT is the
    goals it is applied to.  A state is saved here when SAVED is given: it holds
@@ -1584,18 +1597,21 @@ fun probe_point_at live_failure kind path span note saved count goals =
             case !scan_report of SOME {goals = {interrupted, ...}, ...} => interrupted | NONE => false
           val failure_preview = not live_failure andalso (kind = "failed" orelse kind = "continuation")
           val omitted = "<goal rendering interrupted>\n"
+          fun render () =
+            (((case goals of
+                   goal :: _ => render_goal (#put buffer) goal
+                 | [] => #put buffer "<no open goals>\n") handle GoalOutputLimit => ());
+             (#contents buffer) ())
           val goal =
-            if failure_preview andalso (interrupted orelse !scan_probe_interrupted) then omitted
-            else
-              (((case goals of
-                     goal :: _ => render_goal (#put buffer) goal
-                   | [] => #put buffer "<no open goals>\n") handle GoalOutputLimit => ());
-               (#contents buffer) ())
-              handle Interrupt =>
-                       if failure_preview andalso isSome (!scan_config)
-                       then (scan_probe_interrupted := true; omitted)
-                       else raise Interrupt
-                   | e => HolbuildProbePoints.end_run e
+            ((case if failure_preview then !scan_config else NONE of
+                  SOME {dir, ...} =>
+                    if interrupted orelse !scan_probe_interrupted then omitted
+                    else (case scan_probe_preview dir render of
+                              SOME text => text
+                            | NONE => (scan_probe_interrupted := true; omitted))
+                | NONE => render ())
+             handle Interrupt => raise Interrupt
+                  | e => HolbuildProbePoints.end_run e)
           val continuation_ok =
             if failure_preview andalso
                Option.isSome (!active_plan_ref) andalso

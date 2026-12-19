@@ -234,13 +234,13 @@ assert verdict["source_line"] == reports[0]["source_line"] == 6, (reports[0], ve
 assert "Tactical.FAIL_TAC: first termination failure" in final["message"], final
 
 
-def goal_printer(render):
+def goal_printer(render, goal="F"):
     return f"""
 val _ = ignore (Parse.temp_add_user_printer
-  ("scan_goal", ``F``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+  ("scan_goal", ``{goal}``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
     {render}));
 Theorem printed_goal:
-  F
+  {goal}
 Proof
   ALL_TAC >> FAIL_TAC "goal printer"
 QED
@@ -360,18 +360,27 @@ assert report["theorem"] == "printed_goal", reports
 assert verdict["scan_stop"] == "interrupted" and verdict["additional_failures"] == [], verdict
 assert any("state=saved" in event.get("message", "") for event in events), events
 
-mutating_printer = "val printer_calls = ref 0;\n" + goal_printer(
-    '(printer_calls := !printer_calls + 1; smpp.add_string "printed by scan")',
-).replace("``F``", "``T``").replace("printed_goal:\n  F", "printed_goal:\n  T")
-source.write_text(header + mutating_printer)
-printed = subprocess.run([binary, "--json", "build", "--force=theory", "--scan-failures", "5", "ATheory"],
-                         text=True, capture_output=True, timeout=20)
-assert printed.returncode == 1, printed
-[report] = [event for event in map(json.loads, printed.stdout.splitlines()) if event["event"] == "proof_failure"]
-assert "printed by scan" in report["goal_log"], report
-source.write_text(header + mutating_printer.replace(
-    'FAIL_TAC "goal printer"',
-    '(fn g => if !printer_calls = 0 then ACCEPT_TAC TRUTH g else FAIL_TAC "printer mutated saved prefix" g)',
-))
-resumed = subprocess.run([binary, "build", "ATheory"], text=True, capture_output=True, timeout=20)
-assert resumed.returncode == 0 and "from: failed-prefix checkpoint" in resumed.stdout + resumed.stderr, resumed
+for args, render, evidence in (
+    ((), 'smpp.add_string "printed by scan"', "printed by scan"),
+    (("--probes-may-follow",), "raise Interrupt", "goal rendering was interrupted"),
+):
+    mutating_printer = "val printer_calls = ref 0;\n" + goal_printer(
+        f"(printer_calls := !printer_calls + 1; {render})", goal="T",
+    )
+    source.write_text(header + mutating_printer)
+    printed = subprocess.run(
+        [binary, "--json", "build", "--force=theory", "--scan-failures", "5", *args, "ATheory"],
+        text=True, capture_output=True, timeout=20,
+    )
+    assert printed.returncode == 1, printed
+    events = list(map(json.loads, printed.stdout.splitlines()))
+    [report] = [event for event in events if event["event"] == "proof_failure"]
+    assert evidence in report["goal_log"], report
+    if args:
+        assert any("state=saved" in event.get("message", "") for event in events), events
+    source.write_text(header + mutating_printer.replace(
+        'FAIL_TAC "goal printer"',
+        '(fn g => if !printer_calls = 0 then ACCEPT_TAC TRUTH g else FAIL_TAC "printer mutated saved prefix" g)',
+    ))
+    resumed = subprocess.run([binary, "build", "ATheory"], text=True, capture_output=True, timeout=20)
+    assert resumed.returncode == 0 and "from: failed-prefix checkpoint" in resumed.stdout + resumed.stderr, resumed
