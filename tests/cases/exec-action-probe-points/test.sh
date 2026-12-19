@@ -181,6 +181,12 @@ Proof
   conj_tac >> (strip_tac >> CONJ_TAC >- FIRST_ASSUM ACCEPT_TAC >> ACCEPT_TAC TRUTH)
 QED
 
+Theorem each_after_solved:
+  T /\ (T /\ T)
+Proof
+  CONJ_TAC >> (TRY (ACCEPT_TAC TRUTH) >> simp[])
+QED
+
 Theorem selected_each:
   T /\ T
 Proof

@@ -7,6 +7,7 @@ structure HolbuildCallEntry : sig
   val replay_ready : unit -> unit
   val solve : (unit -> unit) -> unit
   val finish_replay : unit -> unit
+  val unavailable_replay : unit -> unit
   val refuse_replay : string -> unit
 end =
 struct
@@ -99,10 +100,12 @@ fun bind name =
 val replay_ready_ref = ref (fn () => raise Fail "no replay")
 val solve_ref = ref (fn (_ : unit -> unit) => raise Fail "no replay")
 val finish_ref = ref (fn () => raise Fail "no replay")
+val unavailable_ref = ref (fn () => raise Fail "no replay")
 val refuse_ref = ref (fn (_ : string) => raise Fail "no replay")
 fun replay_ready () = !replay_ready_ref ()
 fun solve prepare = !solve_ref prepare
 fun finish_replay () = !finish_ref ()
+fun unavailable_replay () = !unavailable_ref ()
 fun refuse_replay name = !refuse_ref name
 
 exception StateUnavailable of string
@@ -194,10 +197,12 @@ fun run () =
         val _ = replay_ready_ref := (fn () => send_frame "replay-ready" "")
         val _ = solve_ref := fork_solver
         val _ = finish_ref := (fn () => end_process "done" "")
+        fun unavailable () = end_process "unavailable" "the replay ended without reaching its location"
+        val _ = unavailable_ref := unavailable
         val _ = refuse_ref := (fn name => end_process "refused" name)
       in
         use script;
-        end_process "unavailable" "the replay ended without reaching its location"
+        unavailable ()
       end
     fun run_entry () =
       case replay of

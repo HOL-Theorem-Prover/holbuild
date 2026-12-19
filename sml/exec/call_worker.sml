@@ -156,6 +156,7 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
   let
     val output_closed = ref false
     val group = ref NONE
+    val restored = ref false
     val interruptible = ref false
     val stopping = ref NONE
     val forced = ref false
@@ -214,7 +215,7 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
     fun frame {tag, text} =
       case tag of
           "booted" => mark "call-start-hol"
-        | "hello" => (interruptible := true; mark "call-load-state")
+        | "hello" => (restored := true; interruptible := true; mark "call-load-state")
         | "replay-start" => replay_start := SOME (Time.now ())
         | "replay-ready" =>
             Option.app (fn start =>
@@ -297,7 +298,7 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
             replay_us := !replay_us + Time.toMicroseconds (Time.- (Time.now (), start))) (!replay_start);
         if !replay_us > 0 then deliver "replay-us" (LargeInt.toString (!replay_us)) else ();
         (case ending of Refused name => deliver "refused" name | _ => ());
-        report ending; ending
+        report (!restored) ending; ending
       end
     fun failed error =
       ((ignore (reap_launch true) handle cleanup => (ignore (report_error error); raise cleanup));
@@ -349,8 +350,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
             val _ = launches := !launches + 1
             val _ = OS.FileSys.mkDir call_dir
             val retry_restore = Option.getOpt (Option.map (not o #base) replay, false)
-            fun rejected (Unavailable _) = retry_restore
-              | rejected _ = false
+            val restore_failed = ref false
             fun run_child () =
               let
                 val replay_env = case replay of
@@ -366,12 +366,12 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                 val _ = HolbuildToolchain.time_phase "call-inputs"
                   (fn () => materialize stop remote call_dir chain request)
                 val channel = listen_in call_dir
-                fun report_result ending =
-                  if rejected ending then ()
-                  else (case ending of
-                            Completed => List.app (deliver "saved") (publish ())
-                          | _ => ();
-                        report ending)
+                fun report_result restored ending =
+                  case ending of
+                      Unavailable _ =>
+                        if retry_restore andalso not restored then restore_failed := true else report ending
+                    | Completed => (List.app (deliver "saved") (publish ()); report ending)
+                    | _ => report ending
                 fun launch lease admitted =
                   let
                     val _ = HolbuildHolSharedCache.note_hol_start ()
@@ -391,7 +391,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                 val ending = finally (fn () => (before_admit dir; #ending (admit stop launch)))
                   (fn () => Channel.close channel)
               in
-                if rejected ending then raise HolbuildCallReplay.RestoreFailed else ending
+                if !restore_failed then raise HolbuildCallReplay.RestoreFailed else ending
               end
           in
             finally run_child (fn () => HolbuildRemoveTree.remove_untrusted call_dir)

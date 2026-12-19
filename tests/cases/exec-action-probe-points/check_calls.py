@@ -227,6 +227,10 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
     script = project / "src" / "PassingScript.sml"
     source = script.read_bytes()
     build()
+    first_nonempty = span_visit(source, "each_after_solved", b"simp[]")
+    assert call(local_selector(record, first_nonempty), b"completed") == ["T ∧ T*".encode()]
+    extra_visit = span_visit(source, "each_after_solved", b"simp[]", count=2)
+    assert not call(local_selector(record, extra_visit), b"unavailable")
     for theorem, continuation, goal in (
         ("selected_each", b"ACCEPT_TAC TRUTH", b"T*"),
         ("selected_each_choice", b"ACCEPT_TAC TRUTH ORELSE NO_TAC", b"T*"),
@@ -473,6 +477,10 @@ def main(
         statement = put_blob(remote / "cas", b"~F")
         header = f"statement={statement}\n"
         base = repeated[0]
+        inner = f"hole {base.field('decl_start')} - {base.field('span')} 1"
+        call(pins, base, "find", selector=location(base, inner))
+        assert worker.outcome == "unavailable", worker.frames
+        assert ("refused", b"changes_state") not in worker.frames, worker.frames
         # Stop at a real declaration boundary before the failing tactic changes the ref.
         call(pins, base, "find", selector=header + location(base, f"before {before_changes}"),
              entry="FleetTest.observe")
@@ -515,15 +523,20 @@ def main(
     worker_args.cache_limit_gb = 1000
 
     with patch.dict(os.environ, HOLBUILD_CACHE=str(kept)), closing(CallPins(kept, worker)) as pins:
-        def call_end() -> str:
+        def replay_retained(place: str, outcome: str) -> str:
             timing.unlink()
-            call(pins, retained, "find", selector=location(retained, "end"),
+            call(pins, retained, "find", selector=location(retained, place),
                  entry="FleetTest.describe", checkout="kept")
-            assert worker.outcome == "done" and worker.replayed, worker.frames
+            assert worker.outcome == outcome and worker.replayed, worker.frames
             return timing.read_text()
 
-        phases = call_end()
+        phases = replay_retained("end", "done")
         assert "name=call-replay-context\tstatus=ok" in phases, phases
+        recall = (root / "project" / "src" / "RecallScript.sml").read_bytes()
+        miss = span_visit(recall, "recall", b"cheat", count=2)
+        phases = replay_retained(miss, "unavailable")
+        assert "name=call-replay-deps\tstatus=ok" in phases, phases
+        assert phases.count("name=call-start-hol\t") == 1, phases
         store = kept / "checkpoint-store"
         index, = (store / "checked-index.lease").glob("checked-*/current")
         evidence = index.read_text().splitlines()
@@ -533,7 +546,7 @@ def main(
         # A readable state with the wrong parent passes module inspection but cannot load in the hierarchy.
         context_file.unlink()
         context_file.hardlink_to(store / preload_family / "deps_loaded.save")
-        phases = call_end()
+        phases = replay_retained("end", "done")
         assert "name=call-replay-context\tstatus=fail" in phases, phases
         assert "name=call-replay-deps\tstatus=ok" in phases, phases
 

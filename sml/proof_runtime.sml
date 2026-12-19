@@ -1815,11 +1815,18 @@ fun replay_step selected path proof_step =
           else
             let
               val {goals, generated_count, ...} = active_focus_snapshot "replay"
-              val focused = take_goals generated_count goals
-              val state = {path = path, goals = if selected orelse by_span then focused else goals,
-                           focus = generated_count, application = step_source span}
+              val accepts_empty =
+                case proof_step of HolbuildProofIr.StepList _ => true | _ => false
             in
-              probe_point "step" path (SOME span) "" (SOME state) generated_count focused
+              if by_span andalso generated_count = 0 andalso not accepts_empty then ()
+              else
+                let
+                  val focused = take_goals generated_count goals
+                  val state = {path = path, goals = if selected orelse by_span then focused else goals,
+                               focus = generated_count, application = step_source span}
+                in
+                  probe_point "step" path (SOME span) "" (SOME state) generated_count focused
+                end
             end
   end
 

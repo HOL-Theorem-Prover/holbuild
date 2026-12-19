@@ -37,16 +37,16 @@ datatype replay_location = Visit of int * address * int * string | Before of int
 type replay =
   {locations : replay_location list ref, placeholders : bool, serving_visit : bool ref,
    covered : string option ref, solve : saved option -> unit, finish : unit -> unit,
-   refuse : string -> unit}
+   unavailable : unit -> unit, refuse : string -> unit}
 val replay : replay option ref = ref NONE
 
 fun replaying () = isSome (!replay)
 fun skips_proofs () = Option.getOpt (Option.map #placeholders (!replay), false)
 fun serving_visit () = Option.getOpt (Option.map (fn state => !(#serving_visit state)) (!replay), false)
 
-fun install_replay locations placeholders solve finish refuse =
+fun install_replay locations placeholders solve finish unavailable refuse =
   replay := SOME {locations = ref locations, placeholders = placeholders, serving_visit = ref false, solve = solve,
-                  covered = ref NONE, finish = finish, refuse = refuse}
+                  covered = ref NONE, finish = finish, unavailable = unavailable, refuse = refuse}
 
 fun replay_at location state =
   case !replay of
@@ -64,6 +64,12 @@ fun replay_at location state =
 
 fun replay_proof_failed name =
   Option.app (fn {refuse, ...} => refuse name) (!replay)
+
+fun replay_finished_declaration start =
+  Option.app (fn {locations, unavailable, ...} =>
+    case !locations of
+        Visit (target, _, _, _) :: _ => if target = start then unavailable () else ()
+      | _ => ()) (!replay)
 
 fun replay_ended () = replay_at End NONE
 
@@ -359,7 +365,8 @@ fun finish_declaration finished =
           declaration := NONE;
           declaration_row (fn () => ["declaration", Int.toString start, Int.toString boundary,
                                      LargeInt.toString elapsed, Bool.toString finished]);
-          declaration_row (fn () => "parents" :: Int.toString start :: parents ())
+          declaration_row (fn () => "parents" :: Int.toString start :: parents ());
+          if finished then replay_finished_declaration start else ()
         end
 
 fun end_declaration () = finish_declaration true

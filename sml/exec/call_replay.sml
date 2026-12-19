@@ -154,7 +154,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
        "(HolbuildProbePoints.replay := NONE; HolbuildProbePoints.saved_ref := " ^
        "(case saved of SOME point => SOME point | NONE => " ^
        "SOME {statement = ([], " ^ statement_code ^ "), path = \"\", goals = [], focus = 0, application = \"\"}))))) " ^
-       "HolbuildCallEntry.finish_replay HolbuildCallEntry.refuse_replay;\n")
+       "HolbuildCallEntry.finish_replay HolbuildCallEntry.unavailable_replay HolbuildCallEntry.refuse_replay;\n")
     val child_policy = Path.concat (stage, "holbuild-child-policy.sml")
     val preload = Path.concat (stage, "holbuild-preload.sml")
     val start = Path.concat (stage, Base.script_start_file)
