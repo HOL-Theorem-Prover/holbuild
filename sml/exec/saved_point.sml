@@ -100,10 +100,11 @@ fun with_modules_using check expected_store remote chain modules launch =
          val inspector = if Actions.heap_module_name file
                          then List.find (fn (store, _) => store = Path.dir path) inspectors else NONE
          val inspected = Option.mapPartial (fn (_, inspect) => inspect file) inspector
+         fun read_direct () = {sha256 = digest path, id = Actions.module_file_id path}
          val verified =
            case inspected of
-               SOME (_, value) => value
-             | NONE => {sha256 = digest path, id = Actions.module_file_id path}
+               SOME (_, value) => if #id value = SOME id then value else read_direct ()
+             | NONE => read_direct ()
        in
          if #id verified = SOME id
          then {id = Actions.module_id_hex id, digest = #sha256 verified, file = file}
