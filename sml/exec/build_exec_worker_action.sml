@@ -2060,6 +2060,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             fun start_parent_checks parents =
               let
                 val {wait, stop, ...} = Actions.start_in_background (fn () => check_all parents)
+                (* Only the verdict's parent check is awaited here. Work abandoned
+                   with a light rerun stays in the round-trip wall time. *)
                 fun await_check () =
                   let val (valid, elapsed) = wait ()
                   in phases := ("editparentsprecheck", Time.toMilliseconds elapsed) :: !phases; valid end
