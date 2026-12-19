@@ -272,7 +272,12 @@ class EditRequest(_EditFields):
         return []
 
     def worker_text(self) -> str:
-        return self.text
+        if self.scan_failures is None:
+            return self.text
+        return "\n".join(
+            f"scan_failures={self.scan_failures}" if line.startswith("scan_failures=") else line
+            for line in self.text.split("\n")
+        )
 
 
 class EditStatistics(BaseModel):

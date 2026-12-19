@@ -284,15 +284,16 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     async def fail_edit(name: str, action: str, attempt: str) -> tuple[Point, str, JsonValue]:
         source = name.encode()
         digest = sha256(source).hexdigest()
+        seconds = "1_0" if burst else "10 "
         call_id = await start_call(
             http,
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:seed\n"
             f"action={action}\nattempt={attempt}\n"
             f"checkout={checkout}\nrecord={record}\nfile={digest}\nsource={source.hex()}\n"
-            "prepare=false\nscan_failures=1.5\n",
+            f"prepare=false\nscan_failures={seconds}\n",
         )
         lease = (await claim_on_edit_host(accept_edits=True)).json()
-        assert "scan_failures=1.5\n" in lease["request"]
+        assert "scan_failures=10.0\n" in lease["request"]
         point = Point(call_id, lease["attempt_token"], name, file=digest)
         descriptor = spec(name)
         path = attempt_path(call_id, point.attempt)

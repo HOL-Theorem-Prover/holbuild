@@ -415,17 +415,22 @@ fun scan_failure_fields row =
 fun scan_summary_fields message =
   let
     val lines = String.fields (fn c => c = #"\n") message
+    val aggregate = case lines of heading :: _ => String.isSuffix " build failures:" heading | [] => false
     fun strip prefix line =
       if String.isPrefix prefix line then SOME (String.extract (line, size prefix, NONE)) else NONE
-    val stop = first_some (strip scan_stop_marker) lines
-    val failures = List.mapPartial (strip scan_failure_marker) lines
-    val records = List.mapPartial (fn row =>
-      case scan_failure_fields row of [] => NONE | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")) failures
   in
-    case stop of
+    (* Each node_failed event already carries its theory's own scan summary. *)
+    case if aggregate then NONE else first_some (strip scan_stop_marker) lines of
         NONE => []
-      | SOME reason => [json_string_field "scan_stop" reason,
-                        "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"]
+      | SOME reason =>
+          let
+            val failures = List.mapPartial (strip scan_failure_marker) lines
+            val records = List.mapPartial (fn row =>
+              case scan_failure_fields row of [] => NONE | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")) failures
+          in
+            [json_string_field "scan_stop" reason,
+             "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"]
+          end
   end
 
 fun json_failure_fields source_override message =

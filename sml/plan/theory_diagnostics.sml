@@ -17,6 +17,8 @@ structure HolbuildTheoryDiagnostics : sig
   val summarize_goal_state_with_log_reference: bool -> string -> string option
   val summarize_termination_goal_source: string -> string -> HolbuildTheoryCheckpoints.termination list -> string -> string option
   val summarize_trace_steps: string -> string option
+  val theorem_failure_span: string -> HolbuildTheoryCheckpoints.boundary -> string -> int * int ->
+    {offset: int, width: int}
   val worker_report: string -> bool
 end =
 struct
@@ -750,6 +752,10 @@ fun finish_span source_text (checkpoint : HolbuildTheoryCheckpoints.boundary) =
     {offset = finish_offset, width = 1}
   end
 
+fun theorem_failure_span source_text checkpoint label (start_pos, end_pos) =
+  if start_pos = end_pos andalso has_suffix " finish" label then finish_span source_text checkpoint
+  else explicit_span checkpoint (start_pos, end_pos)
+
 fun failed_theorem_source_summary source_path source_text checkpoints label theorem_name start failed_span failed_end branch_close =
   case List.find (fn (checkpoint : HolbuildTheoryCheckpoints.boundary) =>
     #name checkpoint = theorem_name andalso
@@ -758,9 +764,7 @@ fun failed_theorem_source_summary source_path source_text checkpoints label theo
     | SOME checkpoint =>
         SOME (checkpoint_source_summary source_path source_text checkpoint label branch_close
                 (case failed_span of
-                     SOME (start_pos, end_pos) =>
-                       if start_pos = end_pos andalso has_suffix " finish" label then finish_span source_text checkpoint
-                       else explicit_span checkpoint (start_pos, end_pos)
+                     SOME span => theorem_failure_span source_text checkpoint label span
                    | NONE =>
                        case failed_end of
                            SOME end_pos => end_span checkpoint end_pos

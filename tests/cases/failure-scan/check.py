@@ -130,6 +130,36 @@ events = [json.loads(line) for line in result.stdout.splitlines()]
 [verdict] = [event for event in events if event["type"] == "verdict"]
 assert result.returncode == 1 and not verdict["ok"] and verdict["scan_stop"] == "limit", events
 
+unfinished = "Theorem unfinished:\n  F\nProof\n  ALL_TAC\nQED\n"
+reports, verdict, _, _ = scan(first + unfinished + third)
+assert [report["theorem"] for report in reports] == ["first", "unfinished", "third"], reports
+finish = reports[1]
+assert source.read_text().splitlines()[finish["source_line"] - 1] == "QED", finish
+assert finish["source_column"] == 1, finish
+assert verdict["additional_failures"][0]["source_line"] == finish["source_line"], verdict
+
+reports, verdict, _, _ = scan(first + "val _ = Theory.export_theory ();\n" + second + stops[0][0] + third)
+assert [report["theorem"] for report in reports] == ["first", "second"], reports
+assert verdict["scan_stop"] == "ml_error", verdict
+
+source.write_text(header + first + second)
+other_source = Path("src/BScript.sml")
+other_source.write_text(header.replace("Theory A", "Theory B") + first + third + stops[0][0])
+result = subprocess.run(
+    [binary, "--json", "-j3", "build", "--scan-failures", "5", "--force=theory", "ATheory", "BTheory"],
+    capture_output=True, text=True, timeout=20,
+)
+events = [json.loads(line) for line in result.stdout.splitlines()]
+assert result.returncode == 1, events
+scans = {event["failure"]["scan_stop"]: event["failure"]["additional_failures"]
+         for event in events if event["event"] == "node_failed"}
+assert {reason: [row["theorem"] for row in rows] for reason, rows in scans.items()} == {
+    "end_of_file": ["second"], "ml_error": ["third"],
+}, events
+[aggregate] = [event["failure"] for event in events if event["event"] == "error"]
+assert "scan_stop" not in aggregate and "additional_failures" not in aggregate, aggregate
+other_source.unlink()
+
 pipeline = Path("../pipeline")
 (pipeline / "src").mkdir(parents=True)
 shutil.copyfile("holproject.toml", pipeline / "holproject.toml")

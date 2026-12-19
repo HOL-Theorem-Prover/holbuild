@@ -1179,6 +1179,12 @@ fun write_theory_script_start scan verdict_target edit_parents time_declarations
     val failure_event = if isSome edit_parents then edit_failure_event ^ "; " else ""
     val pending_failure = if isSome edit_parents then "(!HolbuildRuntime.on_edit_exception) e; " else ""
     val compile = "PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ()"
+    val compile_one =
+      if time_declarations orelse scan then
+        "(" ^ compile ^ " handle e => (" ^ abort ^
+        (if scan then "if (!HolbuildRuntime.is_scan_export_rejection) e then () else " else "") ^
+        "PolyML.Exception.reraise e))"
+      else compile
   in
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
@@ -1216,8 +1222,7 @@ fun write_theory_script_start scan verdict_target edit_parents time_declarations
      "in",
      (* HOL's uncaught exception can otherwise share the last line of script output. *)
      "  (while not (eof ()) do (",
-     "    " ^ (if time_declarations then "(" ^ compile ^ " handle e => (" ^ abort ^
-             "PolyML.Exception.reraise e))" else compile) ^ ";",
+     "    " ^ compile_one ^ ";",
      "    if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
        (if time_declarations then "(" ^ abort ^ failure_event ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^
        " else ())",

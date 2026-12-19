@@ -1550,12 +1550,13 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
             val row = Base.read_text path
             val start =
               case String.fields (fn c => c = #"\t") row of
-                  _ :: decl :: left :: _ =>
+                  _ :: decl :: left :: right :: tactic :: _ =>
                     let val offset = valOf (Int.fromString decl)
                         val step = valOf (Int.fromString left)
                     in
                       case List.find (fn (b : HolbuildTheoryCheckpoints.boundary) => #theorem_start b = offset) boundaries of
-                          SOME b => #tactic_start b + step
+                          SOME b => #offset (HolbuildTheoryDiagnostics.theorem_failure_span source_text b
+                                      (valOf (String.fromString tactic)) (step, valOf (Int.fromString right)))
                         | NONE =>
                             (case List.find (fn (t : HolbuildTheoryCheckpoints.termination) =>
                                    #definition_start t = offset) termination_diagnostics of

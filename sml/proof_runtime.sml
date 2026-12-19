@@ -47,11 +47,24 @@ fun check_scan_limit at =
 fun finish_scan () =
   if scanning () then (check_scan_limit (Time.now ()); stop_scan "end_of_file") else ()
 
+val scan_export_hook = "holbuild failure scan"
+
+(* HOL wraps a rejecting export listener in a Theory error. *)
+fun is_scan_export_rejection (Feedback.HOL_ERR err) =
+      scanning () andalso
+      (case Feedback.origins_of err of
+           {origin_structure = "Theory", origin_function = "hooks_or_abort", ...} :: _ =>
+             String.isPrefix ("Hook " ^ scan_export_hook ^ " failed on event ") (Feedback.message_of err)
+         | _ => false)
+  | is_scan_export_rejection _ = false
+
 fun install_scan dir seconds =
   (scan_config := SOME {dir = dir, limit = Time.fromReal seconds};
-   ignore (Listener.remove_listener Theory.delta_hook "holbuild failure scan");
-   Theory.register_hook ("holbuild failure scan",
-     fn TheoryDelta.ExportTheory _ => finish_scan () | _ => ()))
+   HolbuildRuntime.is_scan_export_rejection := is_scan_export_rejection;
+   ignore (Listener.remove_listener Theory.delta_hook scan_export_hook);
+   Theory.register_hook (scan_export_hook,
+     fn TheoryDelta.ExportTheory _ => if scanning () then raise Fail "failure scan cannot export" else ()
+      | _ => ()))
 
 fun scan_print_budget () =
   case scan_deadline () of
