@@ -79,6 +79,10 @@ assert [report["theorem"] for report in reports] == ["first", "unsolved", "third
 assert reports[2]["assumed"] == ["first", "unsolved"], reports
 assert verdict["kind"] == "proof_failure", verdict
 
+reports, verdict, _, _ = scan(first.replace("first error", "solver: error: unsupported input") + second)
+assert [report["theorem"] for report in reports] == ["first", "second"], reports
+assert verdict["kind"] == "proof_failure", verdict
+
 slow_goal = """
 val _ = ignore (Parse.temp_add_user_printer
   ("slow_scan_goal", ``F``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>

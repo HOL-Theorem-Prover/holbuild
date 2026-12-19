@@ -323,7 +323,9 @@ fun without_scan_rows message =
       (String.fields (fn c => c = #"\n") message))
 
 fun classify_failure message =
-  if String.isSubstring "tactic timed out" message then "tactic_timeout"
+  if String.isPrefix scan_stop_marker message orelse
+     String.isSubstring ("\n" ^ scan_stop_marker) message then "proof_failure"
+  else if String.isSubstring "tactic timed out" message then "tactic_timeout"
   else if String.isSubstring "termination condition goal" message orelse
           String.isSubstring "\ntermination: " message orelse String.isPrefix "termination: " message then
     "termination_failure"
