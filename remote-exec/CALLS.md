@@ -146,10 +146,11 @@ An edit check streams an `edit-result` frame with its verdict. A
 `failed` verdict supplies `handles`, the ordinary marked probe-point lines,
 and `goal_log`, the ordinary goal report including its header and all rendered
 goals. An edit request with `goal_differences=true` shows later goals as
-differences from the first, as with `build --goal-differences`. The field is
-optional and defaults to `false`. An empty list or string denotes absent
-handles or goal output. Older
-workers omit these fields. The verdict anchors calls to its revision and
+differences from the first, as with `build --goal-differences`. The field
+defaults to `false`. A request with `goal_differences=true` returns
+`unavailable` if the seed spec names a holbuild release older than 0.15.87.
+An empty list or string denotes absent handles or goal output. Older drivers
+omit these fields. The verdict anchors calls to its revision and
 checkout as soon as the frame arrives. The coordinator holds those calls
 until the edited spec and probe points are installed in the edit host's
 cache, then offers them there while the worker publishes the remote copies.

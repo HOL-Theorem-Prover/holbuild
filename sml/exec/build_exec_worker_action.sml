@@ -813,7 +813,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     let val seed_text = if #sha256 (#source seed) = #previous_source request then previous
                                         else old_text (#sha256 (#source seed))
                     in valOf (#deps (scan seed_text)) end
-            val recipe = Shared.Checked.inputs spec_text seed prior_deps
+            val recipe = Shared.Checked.inputs {edit_goal_differences = SOME (#goal_differences request)}
+                           spec_text seed prior_deps
             val scanned = scan (#source request)
             val _ = if #deps scanned = SOME prior_deps then ()
                     else raise Edit.Decline (Edit.DependenciesChanged, "the script's dependency facts changed")
@@ -1380,7 +1381,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       val {heap, stored, ...} = LocalBuild.host_heap_location store (Shared.checked_preload_family heap_key)
                       fun publish deps preload_family =
                         Shared.Checked.write slot
-                          {generation = generation, carry_previous = true, attempt = attempt_id, inputs = SOME (Shared.Checked.inputs (!marked_spec) spec deps),
+                          {generation = generation, carry_previous = true, attempt = attempt_id,
+                           inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE} (!marked_spec) spec deps),
                            action = action, source = source, source_hash = #sha256 (#source spec), context_paths = [],
                            resumed_chain = [], resume_before = size source, prefix_complete = true,
                            declaration_ends = map #2 (#spans (#declarations checkpoints)),
@@ -1621,7 +1623,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec cutoff)
         val _ = note_heap_key_inputs tc spec cutoff action
         val _ = (cone_modules := NONE; Modules.store_missing_modules := NONE)
-        val policy = Inputs.spec_policy_for_request (Option.map #goal_differences edit_request) spec
+        val policy = Inputs.spec_policy spec
         (* A local entry that didn't restore must not stand in for this
            build's when the publication is checked, and, as in a local
            build, its theory's checkpoints may hold parents other than
@@ -1968,7 +1970,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                             case retain_preload () of
                                 SOME preload_family => Shared.Checked.write slot
                                   {generation = Actions.run_stamp start, carry_previous = true, attempt = attempt_id,
-                                   inputs = SOME (Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints))),
+                                   inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE}
+                                                    (!marked_spec) spec (valOf (#deps checkpoints))),
                                    action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed_chain = resumed_chain, resume_before = resume_before, prefix_complete = prefix_complete,
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),

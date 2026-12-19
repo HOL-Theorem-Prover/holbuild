@@ -172,7 +172,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                 phases.add("passed_to_ready")
             assert set(publication["phases_ms"]) == phases
             result["publication"] = publication
-            result["registered"] = registered
+        result["registered"] = registered
     statistics = result["statistics"]
     assert set(statistics["phases_ms"]) == {
         "validate", "analyse", "select", "cone", "parents", "parents_precheck", "parents_recheck",
@@ -357,7 +357,9 @@ end = b"holbuild end all failed tactic input goals\n"
 start_at = ordinary_multi.index(header)
 end_at = ordinary_multi.index(end, start_at) + len(end)
 SCRIPT.write_bytes(multi_base)
-full_failure = edit(multi, multi_seed, "wide-goals", previous=multi_base)
+diff_seed = action_specs("--probes-may-follow", "--goal-differences", "BTheory")["editcheck:BTheory"]
+full_failure = edit(multi, diff_seed, "wide-goals", previous=multi_base)
+assert full_failure["registered"] == {"input_key": multi_spec.action, "spec_sha256": multi_spec.spec}
 SCRIPT.write_bytes(ORIGINAL)
 assert full_failure["verdict"] == "failed", full_failure
 assert len(full_failure["detail"]) <= 500 and "\n" not in full_failure["detail"]
@@ -382,9 +384,12 @@ def diff_at_verdict(result):
     assert b"holbuild goal 2 of 2:\nFirst 1 assumptions as in goal 1:\n" in report
     assert b"1 = 1" in report and b"truncated" not in report
 
+SCRIPT.write_bytes(diff_source)
+diff_spec = action_specs("--probes-may-follow", "--goal-differences", "BTheory")["editcheck:BTheory"]
 SCRIPT.write_bytes(multi_base)
-edit(diff_source, multi_seed, "wide-goals", previous=multi_base,
-     goal_differences=True, on_verdict=diff_at_verdict)
+diff_failure = edit(diff_source, multi_seed, "wide-goals", previous=multi_base,
+                    goal_differences=True, on_verdict=diff_at_verdict)
+assert diff_failure["registered"] == {"input_key": diff_spec.action, "spec_sha256": diff_spec.spec}
 SCRIPT.write_bytes(ORIGINAL)
 
 

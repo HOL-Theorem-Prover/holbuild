@@ -1768,7 +1768,14 @@ async def test_worker_reports_source_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("version", "edit_driver"), [("0.15.78", False), ("0.15.79", True)], ids=["old-release", "supported-release"]
+    ("version", "goal_differences", "edit_driver"),
+    [
+        ("0.15.78", "", False),
+        ("0.15.79", "", True),
+        ("0.15.86", "false", True),
+        ("0.15.86", "true", False),
+        ("0.15.87", "true", True),
+    ],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
     http: httpx.AsyncClient,
@@ -1779,19 +1786,21 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     version: str,
+    goal_differences: str,
     edit_driver: bool,
 ) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "edit", checkout=checkout)
     text = b"Theory edited"
     digest = sha256(text).hexdigest()
+    goal_format = f"goal_differences={goal_differences}\n" if goal_differences else ""
     call_id = await start_call(
         http,
         (
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
             f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
             f"checkout={checkout}\nrecord={spec('record')}\nfile={digest}\n"
-            f"source={text.hex()}\nprepare=false\n"
+            f"source={text.hex()}\nprepare=false\n{goal_format}"
         ),
     )
     response = await call_claim(http, worker="edit-worker", accept_edits=True)
@@ -1799,7 +1808,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     claim = CallClaim.from_wire(response.json())
     assert str(claim.call_id) == call_id and claim.previous_source == point.file
     server.specs[claim.source_spec_sha256] = f"holbuild-version={version}\n"
-    if edit_driver:
+    if version != "0.15.78":
         driver = Path(proof_call_driver.baked_root) / f"v{version}/bin/holbuild"
         driver.parent.mkdir(parents=True)
         driver.write_text("""#!/usr/bin/env python3

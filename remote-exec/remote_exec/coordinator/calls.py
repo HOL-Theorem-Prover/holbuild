@@ -614,8 +614,10 @@ class CallCoordinator:
             kind,
         )
         if edit:
+            goal_differences = request.goal_differences == "true"
             await conn.execute(q.LAST_CLAIM, vars(_Key(call_id)))
         else:
+            goal_differences = False
             result = await conn.execute(q.PROOF_CLAIM, vars(_ProofClaim(call_id, worker)))
             call.control.saver_hold_end_at = call.saver_hold_end(result.scalar_one())
         leased_at = await r.record_grant(conn, grant, self._settings.lease_seconds)
@@ -638,6 +640,7 @@ class CallCoordinator:
             previous_source=anchor.previous_source if edit else None,
             local_spec=anchor.probe_source is not None,
             trace=call.claim_trace(request, leased_at),
+            goal_differences=goal_differences,
         )
 
     async def _claim_anchor(

@@ -1,6 +1,6 @@
 """Call lease data shared by the coordinator and the standalone worker."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal
@@ -98,6 +98,7 @@ class CallClaim:
     previous_source: str | None = None
     local_spec: bool = False
     trace: ClaimTrace | None = None
+    goal_differences: bool = field(default=False, kw_only=True)
 
     @classmethod
     def from_wire(cls, body: JsonValue) -> "CallClaim":
@@ -129,6 +130,13 @@ class CallClaim:
                         wall = None
                     case _:
                         raise FormatError("invalid wall limit in call claim")
+                match body:
+                    case {"goal_differences": bool(goal_differences)}:
+                        pass
+                    case _ if "goal_differences" not in body:
+                        goal_differences = False
+                    case _:
+                        raise FormatError("invalid goal differences flag in call claim")
                 return cls(
                     UUID(call_id),
                     UUID(attempt),
@@ -143,6 +151,7 @@ class CallClaim:
                     _previous_source(body),
                     _local_spec(body),
                     ClaimTrace.from_wire(body),
+                    goal_differences=goal_differences,
                 )
             case _:
                 raise FormatError("invalid call claim")

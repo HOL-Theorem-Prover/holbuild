@@ -456,7 +456,7 @@ fun spec_theory_action root (spec : action_spec) {deps_key, loads} : Base.theory
      extra_outputs = #extra_outputs spec}
   end
 
-fun spec_policy_for_request goal_differences (spec : action_spec) =
+fun spec_policy (spec : action_spec) =
   let val timeout = Actions.effective_tactic_timeout (#proof_steps spec) (#tactic_timeout spec)
   in
   ProofSetup.CheckpointPolicy {checkpoint = not (#skip_checkpoints spec),
@@ -473,10 +473,8 @@ fun spec_policy_for_request goal_differences (spec : action_spec) =
                     promote_preload = #promote_preload spec,
                     check_only = #check_only spec,
                     probe_points = #probe_points spec,
-                    goal_differences = getOpt (goal_differences, #goal_differences spec)}
+                    goal_differences = #goal_differences spec}
   end
-
-val spec_policy = spec_policy_for_request NONE
 
 fun spec_action_here (spec : action_spec) source_file : Base.theory_action =
   let
