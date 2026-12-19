@@ -1813,6 +1813,17 @@ fun scan_candidate e =
   (case !theorem_info_ref of SOME (kind, _, _, _, _, _, _, _, _, _) => kind <> "termination" | NONE => false) andalso
   ordinary_proof_failure e
 
+fun scan_terminal_reason e =
+  case e of
+      TacticTimeout _ => "tactic_timeout"
+    | TacticInterrupted _ => "interrupted"
+    | Interrupt => "interrupted"
+    | _ =>
+        if QUse.hadError () then "ml_error"
+        else case !theorem_info_ref of
+                 SOME ("termination", _, _, _, _, _, _, _, _, _) => "termination_failure"
+               | _ => "ml_error"
+
 fun write_scan_failure name start e suffix ({at, tactic, span, goals} : scan_failure) =
   let
     val prior = rev (!scan_assumptions)
@@ -1856,6 +1867,8 @@ fun scan_diagnostic e diagnostic =
         let
           val at = case !scan_probe_failure_at of SOME at => at | NONE => Time.now ()
           val _ = check_scan_limit at
+          val terminal = scanning () andalso not (scan_candidate e)
+          val _ = if terminal then scan_write "stop" (scan_terminal_reason e) else ()
           val write = write_scan_failure name start e
           val event = OS.Path.concat (dir, Int.toString (length (!scan_assumptions)))
           fun await () =
@@ -1879,13 +1892,13 @@ fun scan_diagnostic e diagnostic =
             handle ex => (scan_reporting := NONE; raise ex));
           Option.app (fn report =>
             let
-              val interrupted = scanning () andalso #interrupted (#goals report)
+              val interrupted = scanning () andalso not terminal andalso #interrupted (#goals report)
             in
               if not (scanning ()) andalso scan_candidate e then print_first_scan_failure kind name e else ();
               if interrupted then scan_write "stop" "interrupted" else ();
               write "" report;
               await ();
-              if interrupted then OS.Process.exit OS.Process.failure else ()
+              if terminal orelse interrupted then OS.Process.exit OS.Process.failure else ()
             end) (!scan_report)
         end
     | _ => diagnostic ()
@@ -2979,11 +2992,7 @@ fun admit_scan_failure name goal e =
   let
     fun fail () =
       if not (scanning ()) then PolyML.Exception.reraise e
-      else stop_scan
-        (case e of TacticTimeout _ => "tactic_timeout"
-           | TacticInterrupted _ => "interrupted" | Interrupt => "interrupted"
-           | _ => if QUse.hadError () then "ml_error"
-                  else if isSome goal then "ml_error" else "termination_failure")
+      else stop_scan (scan_terminal_reason e)
   in
     case (goal, !scan_report, !scan_config) of
         (SOME g, SOME {at, goals, ...}, SOME {limit, ...}) =>

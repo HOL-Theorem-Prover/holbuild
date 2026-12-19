@@ -759,21 +759,35 @@ interrupting_printer = b"""
 val _ = Parse.temp_add_user_printer ("interrupted_scan", ``T``,
   fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => raise Interrupt);
 """
-delayed_reports = []
+timing_out = additional.replace(b'MP_TAC edited >> FAIL_TAC "second failure"',
+                               b"(fn g => (while true do (); ALL_TAC g))")
+timed_seed = action_specs("--probes-may-follow", "--tactic-timeout", "0.5", "BTheory")["editcheck:BTheory"]
+build(timed_seed, "scan", expected=1)
 
+for script, seed, reason, evidence in (
+    (interrupting_printer + additional, b, "interrupted", "goal rendering was interrupted"),
+    (timing_out, timed_seed, "tactic_timeout", "holbuild tactic timeout"),
+):
+    delayed_reports = []
 
-def delay_interrupted_report(report):
-    delayed_reports.append(report)
-    if report["theorem"] == "another":
-        # Keep the bridge ACK pending past the child's five-second deadline.
-        sleep(5.2)
+    def delay_terminal_report(report):
+        delayed_reports.append(report)
+        if report["theorem"] == "another":
+            # Keep the bridge ACK pending past the child's five-second deadline.
+            sleep(5.2)
 
+    stopped = edit(
+        scan_source + script, seed, "scan",
+        request_extra=b"scan_failures=5\n", on_failure=delay_terminal_report,
+    )
+    assert [row["theorem"] for row in delayed_reports] == ["edited", "another"], delayed_reports
+    assert evidence in delayed_reports[-1]["error"] + delayed_reports[-1]["goal_log"], delayed_reports
+    assert stopped["scan_stop"] == reason, stopped
+    assert stopped["additional_failures"] == delayed_reports[1:], stopped
 
-interrupted = edit(
-    scan_source + interrupting_printer + additional, b, "scan",
-    request_extra=b"scan_failures=5\n", on_failure=delay_interrupted_report,
+rejected_spec = subprocess.run(
+    [BINARY, "--remote-cache", REMOTE, "action-spec", "--upload", "--scan-failures", "5", "BTheory"],
+    cwd=PROJECT, capture_output=True, text=True, timeout=30,
 )
-assert [row["theorem"] for row in delayed_reports] == ["edited", "another"], delayed_reports
-assert "goal rendering was interrupted" in delayed_reports[-1]["goal_log"], delayed_reports
-assert interrupted["scan_stop"] == "interrupted", interrupted
-assert interrupted["additional_failures"] == delayed_reports[1:], interrupted
+assert rejected_spec.returncode == 1 and "fleet batch protocol" in rejected_spec.stderr, rejected_spec
+assert not any(line.startswith("action ") for line in rejected_spec.stdout.splitlines()), rejected_spec
