@@ -89,7 +89,7 @@ fun with_modules_using check expected_store remote chain modules launch =
     val recorded = module_set modules
     fun digest path = HolbuildFileUtil.checked_regular_sha256 check {source = path, copy_to = NONE}
     fun inspect store = HolbuildModuleVerification.inspect_with_stamp
-      {store = store, read_id = Actions.module_file_id, read_sha256 = digest}
+      {store = store, read_id = HolbuildModuleVerification.read_id, read_sha256 = digest}
     val inspectors = map (fn store => (store, inspect store)) stores
     fun module_reference (id, path) =
       (let
@@ -99,10 +99,10 @@ fun with_modules_using check expected_store remote chain modules launch =
          val file = Path.file path
          val inspector = if Actions.heap_module_name file
                          then List.find (fn (store, _) => store = Path.dir path) inspectors else NONE
+         val inspected = Option.mapPartial (fn (_, inspect) => inspect file) inspector
          val verified =
-           case inspector of
-               SOME (_, inspect) =>
-                 (case inspect file of SOME (_, value) => value | NONE => unavailable ())
+           case inspected of
+               SOME (_, value) => value
              | NONE => {sha256 = digest path, id = Actions.module_file_id path}
        in
          if #id verified = SOME id
