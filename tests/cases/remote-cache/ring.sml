@@ -37,6 +37,32 @@ val dst = dir ^ "/download";
 fun fetch remote digest = RC.fetch_unlisted_blob remote {hash = digest, dst = dst};
 fun publish remote digest = RC.put_blob remote {hash = digest, src = src};
 
+fun check_cancelled_upload () =
+  let
+    val text = "held upload with a cancellable owner"
+    val digest = HolbuildHash.string_sha256 text
+    val _ = RC.write_text src text
+    val _ = put one "cas-put-key" digest
+    val _ = put one "cas-put-enable" ""
+    val thread = Thread.fork (fn () =>
+      HolbuildProcessGroup.with_cancellation_token (fn _ =>
+        ignore (publish (RC.remote one) digest) handle RC.Unavailable _ => ()), [])
+    fun wait seconds ready =
+      let
+        val deadline = Time.+ (Time.now (), Time.fromSeconds seconds)
+        fun poll () = ready () orelse
+          (Time.< (Time.now (), deadline) andalso (OS.Process.sleep (Time.fromMilliseconds 10); poll ()))
+      in poll () end
+    val started = wait 8 (fn () => HolbuildFileUtil.path_exists (control one "cas-put-count"))
+    val _ = HolbuildProcessGroup.kill_thread_children thread
+    val stopped = wait 3 (fn () => not (Thread.isActive thread))
+    val _ = put one "cas-put-release" ""
+    val _ = assert "the CLI PUT reached the cache gate" started
+    val _ = assert "the cancelled CLI PUT stopped before release" stopped
+    val _ = List.app (clear one) ["cas-put-enable", "cas-put-count", "cas-put-key"]
+  in () end;
+val _ = if env "RING_TRANSPORT" = "cli" then check_cancelled_upload () else ();
+
 (* Expectations come from Python's hashlib against actual node URLs. *)
 val vectors = String.tokens (fn c => c = #"\n") (HolbuildFileUtil.read_text (dir ^ "/vectors"));
 fun check_vector line =

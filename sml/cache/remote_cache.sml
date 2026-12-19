@@ -88,8 +88,20 @@ fun first_token text =
 
 fun remove_file_before result path = (File.remove_file path; result)
 
-fun run program args =
-  HolbuildSpawn.run {program = program, args = args, stderr = HolbuildSpawn.Inherit}
+fun run_with_stderr program args stderr =
+  case HolbuildProcessGroup.current_cancellation_token () of
+      NONE => HolbuildSpawn.run {program = program, args = args, stderr = stderr}
+    | SOME token =>
+        let
+          val redirect = case stderr of
+              HolbuildSpawn.Inherit => ""
+            | HolbuildSpawn.Merge => " 2>&1"
+            | HolbuildSpawn.Discard => " 2>/dev/null"
+          val command = String.concatWith " " (map HolbuildHash.quote (program :: args)) ^ redirect
+          val {status, output} = HolbuildProcessGroup.run_shell_output_cancellable token command
+        in {status = Posix.Process.fromStatus status, output = output} end
+
+fun run program args = run_with_stderr program args HolbuildSpawn.Inherit
 
 fun completed_line text =
   case List.find (String.isSubstring "Completed in") (String.fields (fn c => c = #"\n") text) of
@@ -105,8 +117,7 @@ fun completed_line text =
 fun zstd_compress_cli url src dst =
   if HolbuildStatus.cache_trace_enabled () then
     let
-      val result = HolbuildSpawn.run {program = "zstd", args = ["-1", "-vv", "-f", "-T1", "-o", dst, src],
-                                      stderr = HolbuildSpawn.Merge}
+      val result = run_with_stderr "zstd" ["-1", "-vv", "-f", "-T1", "-o", dst, src] HolbuildSpawn.Merge
       val ok = HolbuildSpawn.succeeded result
     in
       HolbuildStatus.cache_trace
