@@ -283,13 +283,16 @@ for flags in [[], ["--probes-may-follow"]]:
 checkpoint_text = edited_text.replace("fromMilliseconds 50", "fromMilliseconds 2200")
 source.write_text(checkpoint_text)
 machine = [*base, "run-theory", "--holdir", holdir, "--event-fd", "1", "--force=theory",
-           "--tactic-timeout", "none", "--checkpoint-target", "--target", "TargetTheory",
-           "--input-key", plan("--tactic-timeout", "none")["input_key"]]
+           "--tactic-timeout", "none", "--checkpoint-target", "--target", "TargetTheory"]
+machine_key = plan("--tactic-timeout", "none")["input_key"]
 
 
-def machine_verdict(*flags):
-    result = subprocess.run([*machine, *flags], check=True, capture_output=True, text=True, timeout=60)
-    verdict, = [e for e in map(json.loads, result.stdout.splitlines()) if e["type"] == "verdict"]
+def machine_verdict(*flags: str, expected: int = 0):
+    result = subprocess.run([*machine, "--input-key", machine_key, *flags],
+                            capture_output=True, text=True, timeout=60)
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert result.returncode == expected, (events, result.stderr)
+    verdict, = [e for e in events if e["type"] == "verdict"]
     return verdict
 
 
@@ -304,6 +307,32 @@ rows = [line.split("\t") for line in attempt.read_text().splitlines() if line.st
 after = [int(end) - int(start) - int(excluded)
          for _, _, last, start, end, excluded, state in rows if int(last) > offset and state == "finished"]
 assert len(after) == 2 and bounded["required_steps_ms"] == sum(after) // 1000, (rows, bounded)
+
+# The second goal's successful choice ends before the first goal's choice.
+branch_text = edited_text[:edited_text.index("Theorem first")] + r"""Theorem branch_order: T /\ (T /\ T)
+Proof
+  CONJ_TAC >> FIRST [CONJ_TAC, ACCEPT_TAC TRUTH] >> NO_TAC
+QED
+"""
+source.write_text(branch_text)
+machine_key = plan("--tactic-timeout", "none")["input_key"]
+assert machine_verdict(expected=1)["failure"] == "proof"
+prefix_meta, = Path(".holbuild/checkpoints").rglob("branch_order_failed_prefix.save.meta")
+prefix_rows = prefix_meta.read_text().splitlines()
+leaf_ends = [int(line.split("\t", 2)[1]) for line in prefix_rows if line.startswith("leaf=")]
+offset = branch_text.index("ACCEPT_TAC TRUTH")
+relative_offset = offset - branch_text.index("CONJ_TAC >> FIRST")
+assert leaf_ends[-1] <= relative_offset < max(leaf_ends), prefix_rows
+assert machine_verdict(expected=1)["resume_kind"] == "failed_prefix"
+bounded = machine_verdict("--first-changed-byte", str(offset), expected=1)
+assert bounded["resume_kind"] != "failed_prefix", bounded
+rows = [line.split("\t") for line in attempt.read_text().splitlines() if line.startswith("holbuild proof-execution\t")]
+after = [int(end) - int(start) - int(excluded)
+         for _, _, last, start, end, excluded, state in rows
+         if int(last) > offset and state in ("finished", "reported-failure")]
+assert any(int(last) == offset + len("ACCEPT_TAC TRUTH") and state == "finished"
+           for _, _, last, _, _, _, state in rows), rows
+assert bounded["required_steps_ms"] == sum(after) // 1000, (bounded, rows)
 source.write_text(edited_text)
 
 # A marked failure replies with a handle while the saved generation is pending.

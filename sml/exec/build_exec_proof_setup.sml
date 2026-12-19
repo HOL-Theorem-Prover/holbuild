@@ -379,22 +379,45 @@ fun best_replay_candidate requested_timeout base theorem_checkpoints declaration
     | first :: rest => SOME (List.foldl (fn (a, b) => if #boundary a >= #boundary b then a else b) first rest)
 
 fun strict_nonnegative_int text =
-  if text <> "" andalso CharVector.all Char.isDigit text then Int.fromString text else NONE
+  if text <> "" andalso CharVector.all Char.isDigit text then
+    (Int.fromString text handle Overflow => NONE)
+  else NONE
 
-fun failed_prefix_metadata path =
+fun failed_prefix_metadata limit path =
   case Storage.current_metadata (path ^ ".meta") of
       NONE => NONE
     | SOME text =>
-        let val lines = KV.lines text
-            fun value key = KV.find key lines
+        let
+          val lines = KV.lines text
+          fun value key = KV.find key lines
+          fun within_limit step_count prefix_end_text =
+            case limit of
+                NONE => true
+              | SOME max_end =>
+                  let
+                    fun end_fits text =
+                      case strict_nonnegative_int text of SOME offset => offset <= max_end | NONE => false
+                    (* A choice can return to an earlier source span on a later goal. *)
+                    fun leaves_fit seen [] = seen = step_count
+                      | leaves_fit seen (leaf :: rest) =
+                          seen < step_count andalso
+                          (case Substring.fields (fn c => c = #"\t") (Substring.full leaf) of
+                               count :: end_text :: _ :: _ =>
+                                 strict_nonnegative_int (Substring.string count) = SOME (seen + 1) andalso
+                                 end_fits (Substring.string end_text) andalso leaves_fit (seen + 1) rest
+                             | _ => false)
+                  in
+                    end_fits prefix_end_text andalso leaves_fit 0 (KV.values "leaf" lines)
+                  end
         in
           case (value "proof_ir_failed_prefix_version", value "step_count", value "prefix_end",
                 value "path", value "focus", value "prefix_signature", value "history_count") of
-              (SOME version, SOME step_count_text, SOME _, SOME _, SOME _, prefix_signature, SOME _) =>
+              (SOME version, SOME step_count_text, SOME prefix_end_text, SOME _, SOME _, prefix_signature, SOME _) =>
                 if version = "5" then
                   Option.mapPartial
                     (fn step_count =>
-                       if step_count = 0 orelse Option.isSome prefix_signature then SOME step_count
+                       if (step_count = 0 orelse Option.isSome prefix_signature) andalso
+                          within_limit step_count prefix_end_text then SOME step_count
                        else NONE)
                     (strict_nonnegative_int step_count_text)
                 else NONE
@@ -413,10 +436,11 @@ fun checkpoint_ok_text_matches_ordered requested_timeout path expected_text =
                     checkpoint_timeout_satisfies requested_timeout path
      | NONE => false)
 
-fun failed_prefix_checkpoint requested_timeout (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
+fun failed_prefix_checkpoint requested_timeout limit (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   if #in_local checkpoint orelse not (null (#proof_attrs checkpoint)) then NONE
   else if checkpoint_ok_text_matches_ordered requested_timeout (#failed_prefix_path checkpoint) (#failed_prefix_ok checkpoint) then
-    case failed_prefix_metadata (#failed_prefix_path checkpoint) of
+    case failed_prefix_metadata (Option.map (fn offset => offset - #tactic_start checkpoint) limit)
+                                (#failed_prefix_path checkpoint) of
         SOME step_count => SOME {checkpoint = checkpoint, step_count = step_count}
       | NONE => NONE
   else NONE
@@ -449,26 +473,19 @@ fun latest_failed_prefix [] = NONE
   | latest_failed_prefix (first :: rest) = SOME (List.foldl later_failed_prefix_candidate first rest)
 
 fun best_failed_prefix_checkpoint requested_timeout checkpoints =
-  latest_failed_prefix (List.mapPartial (failed_prefix_checkpoint requested_timeout) checkpoints)
+  latest_failed_prefix (List.mapPartial (failed_prefix_checkpoint requested_timeout NONE) checkpoints)
 
 fun best_resumable_failed_prefix_checkpoint requested_timeout heavy_timeout limit checkpoints =
   let
-    fun within_limit (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
-      case limit of
-          NONE => true
-        | SOME offset =>
-            #tactic_start checkpoint <= offset andalso
-            (OS.FileSys.fileSize (#failed_prefix_path checkpoint ^ ".prefix") <=
-               Position.fromInt (offset - #tactic_start checkpoint) handle OS.SysErr _ => false)
     fun resumable {checkpoint, ...} =
-      within_limit checkpoint andalso
-      (not (failed_prefix_repeats_timeout heavy_timeout checkpoint) orelse
-       (HolbuildStatus.message_stdout
+      not (failed_prefix_repeats_timeout heavy_timeout checkpoint) orelse
+      (HolbuildStatus.message_stdout
           ("holbuild resume: not resuming " ^ #name checkpoint ^
            " from its failed-prefix checkpoint: this proof already timed out from it\n");
-        false))
+       false)
   in
-    latest_failed_prefix (List.filter resumable (List.mapPartial (failed_prefix_checkpoint requested_timeout) checkpoints))
+    latest_failed_prefix (List.filter resumable
+      (List.mapPartial (failed_prefix_checkpoint requested_timeout limit) checkpoints))
   end
 
 datatype force_level = ForceNone | ForceTargets | ForceProject | ForceAll
