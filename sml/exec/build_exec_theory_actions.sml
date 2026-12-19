@@ -1999,7 +1999,7 @@ fun run_theory_action check_cancelled retrying observe_child observe_checked on_
         tc root checkpoint_root base_context point action
         sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run point =
-      run_using true point handle RetryCheckedHierarchy => (retrying (); run_using false point)
+      run_using true point handle RetryCheckedHierarchy => run_using false point
     fun usable ({start, chain, timeouts, source_name_key, continuation_ok, ...} : failed_point_resume) =
       not (null chain) andalso
       checkpoint_source_reusable policy action andalso

@@ -713,6 +713,26 @@ installed_names = {state.name for state in installed_states}
 for entry in (installed / "bin").iterdir():
     if entry.name not in installed_names:
         (session_bin / entry.name).symlink_to(entry)
+retry_startup = temp / "reject-native-startup"
+rejected_startup = temp / "rejected-native-startup"
+hol = session_bin / "hol"
+real_hol = hol.resolve()
+hol.rename(session_bin / "hol-original")
+hol.write_text(f"""#!/bin/sh
+if [ -f {shlex.quote(str(retry_startup))} ]; then
+    previous=
+    for arg do
+        if [ "$previous" = --holstate ] && [ "$arg" = "$(cat {shlex.quote(str(retry_startup))})" ]; then
+            touch {shlex.quote(str(rejected_startup))}
+            printf "Couldn't load HOL base-state %s: injected startup failure\n" "$arg" >&2
+            exit 1
+        fi
+        previous=$arg
+    done
+fi
+exec {shlex.quote(str(real_hol))} "$@"
+""")
+hol.chmod(0o755)
 for state in reversed(installed_states):
     shutil.copyfile(state, session_bin / state.name)
 for child, installed_parent in zip(installed_states, installed_states[1:]):
@@ -1111,6 +1131,19 @@ for steps, failing in (('FAIL_TAC "seed"', True),
             assert fallback_code == 0 and resumed["resume_kind"] == "failed_prefix", (fallback, fallback_log)
             assert "resdirectn" not in resumed["timings"] and resumed["ok"], fallback
             assert artifacts() == expected_outputs and fallback[-1]["manifest_sha256"] == events[-1]["manifest_sha256"]
+
+        if failing:
+            retry_startup.write_text(str(leaf.resolve()))
+            try:
+                retry_code, retry_events, retry_log = run_from_seed()
+                assert rejected_startup.exists(), (retry_events, retry_log)
+                retried, = [event for event in retry_events if event["type"] == "verdict"]
+                assert retry_code == code and retried["resume_kind"] == "failed_prefix", (
+                    "a rejected native launch retries the pinned hierarchy", retry_events, retry_log)
+                assert "resdirectn" not in retried["timings"] and proof_failure(retried) == proof_failure(verdict), retried
+                assert_no_dependency_outputs()
+            finally:
+                retry_startup.unlink(missing_ok=True)
 
         if has_modules and failing:
             assert modules, chain
