@@ -540,9 +540,22 @@ release_blob "$second_sml"
 wait_for_log_count "/cas/$second_sml .*retrying in 8 s" "$tmpdir/fill-staggered-retry.log" 1 10 "$fill_pid"
 requests_before_release=$(wc -l < "$request_log")
 release_blob "$first_dat"
-wait_for_log_count 'cone fill .*status=unavailable ' "$tmpdir/fill-staggered-retry.log" 1 6 "$fill_pid"
+wait_for_log_count 'cone fill .*status=unavailable ' "$tmpdir/fill-staggered-retry.log" 1 6 ""
 check_stopped_fill fill-staggered-retry
 rm "$tmpdir/control/cas-get-status-$second_sml"
+
+# The curl command must also respect the stop, even with configured retries.
+printf 'retry = 1\nretry-delay = 1\n' > "$tmpdir/fill-retry.curl"
+HOLBUILD_REMOTE_CACHE_CURL_CONFIG="$tmpdir/fill-retry.curl" start_gated_fill fill-curl-retry
+require_grep 'remote cache: using the curl command' "$tmpdir/fill-curl-retry.log"
+printf '503\n' > "$tmpdir/control/cas-get-status-$first_dat"
+release_blob "$first_dat"
+wait_for_log_count 'cone fill stopping reason=unavailable' "$tmpdir/fill-curl-retry.log" 1 10 "$fill_pid"
+requests_before_release=$(wc -l < "$request_log")
+printf '503\n' > "$tmpdir/control/cas-get-status-$second_sig"
+release_blob "$second_sig"
+check_stopped_fill fill-curl-retry
+rm "$tmpdir/control/cas-get-status-$second_sig"
 
 # Run again on a fresh host, it restores its published entry, installs the
 # dependencies and restores it again against them.

@@ -208,13 +208,15 @@ fun cli_put timeout headers {url, src} =
     else cli_response result
   end
 
-fun get_status_with_headers headers {url, dst, timeout} =
+fun get_status_with_headers active headers {url, dst, timeout} =
   if HolbuildRemoteCacheConfig.uses_libcurl () then
     observe_request url (fn () => HolbuildHttp.get_with_headers {url = url, dst = dst, headers = headers, timeout = timeout})
   else
-    cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers) url
+    cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers @
+                        (if Option.isSome active then ["--retry", "0"] else [])) url
 
-fun get_status request = get_status_with_headers [] request
+fun get_status_using active request = get_status_with_headers active [] request
+val get_status = get_status_using NONE
 
 (* libcurl decodes on one thread. Decode separately to use several. *)
 val decode_threads = 4
@@ -224,7 +226,7 @@ fun trace_decode url how =
 
 fun get_status_parallel_decode active (request as {url, dst, timeout}) =
   if not (HolbuildRemoteCacheConfig.uses_libcurl () andalso HolbuildZstd.available ()) then
-    get_status request
+    get_status_using active request
   else
     let
       val encoded = HolbuildTempPath.near dst ".zstd-get"
@@ -242,14 +244,14 @@ fun get_status_parallel_decode active (request as {url, dst, timeout}) =
              handle HolbuildZstd.Error message =>
                       (remove (); trace_decode url ("fallback: " ^ message);
                        check_request_active active;
-                       Stats.retry (fn () => get_status request))
+                       Stats.retry (fn () => get_status_using active request))
                   | e => (remove (); raise e))
         | (HolbuildHttp.Response 200, HolbuildHttp.Identity) =>
             (Stats.timed Stats.Place (fn () => FS.rename {old = encoded, new = dst}); trace_decode url "identity"; result)
         | (HolbuildHttp.Response 200, HolbuildHttp.OtherEncoding) =>
             (remove (); trace_decode url "fallback: another encoding";
              check_request_active active;
-             Stats.retry (fn () => get_status request))
+             Stats.retry (fn () => get_status_using active request))
         | _ => (remove (); result)
     end
 
@@ -404,7 +406,7 @@ fun reads_revalidate () = Option.getOpt (Thread.getLocal revalidating_tag, false
 fun revalidating f = with_thread_local revalidating_tag false true f
 
 fun action_get () =
-  if reads_revalidate () then get_status_with_headers ["Cache-Control: no-cache"] else get_status
+  if reads_revalidate () then get_status_with_headers NONE ["Cache-Control: no-cache"] else get_status
 
 fun head_status_with revalidate url =
   let val headers = if revalidate then ["Cache-Control: no-cache"] else []
@@ -1261,7 +1263,7 @@ fun fetch_blob_using active cache {hash, dst} =
     | SOME {size, ...} =>
         let
           val large = large_blob size
-          val get = if large then get_status_parallel_decode active else get_status
+          val get = if large then get_status_parallel_decode active else get_status_using active
           val timeout = if large then large_blob_stall_timeout_seconds else stall_timeout_seconds
         in
           fetch_cas_blob active get cache {hash = hash, dst = dst, timeout = timeout, size = SOME size}
