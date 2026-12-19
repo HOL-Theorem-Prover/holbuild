@@ -12,6 +12,7 @@ in
 fun clean_theory_node project plan node =
   (Base.clean_registered_extra_outputs project plan node;
    TheoryCache.remove_failed_cache_outputs false project node;
+   Storage.remove_tool_cache_checkpoint_families (Storage.checkpoint_base project node);
    Base.remove_file (TheoryCache.metadata_path project node);
    Base.remove_file (HolbuildBuildPlan.dependency_cache_path (HolbuildBuildPlan.source_of node)))
 

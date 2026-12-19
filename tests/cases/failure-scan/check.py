@@ -199,6 +199,15 @@ reports, _, _, _ = scan(library_tool_path, force=False)
 assert [report["theorem"] for report in reports] == ["first", "second"], reports
 assert not cache_path.exists(), cache_path
 
+seed = subprocess.run([binary, "build", "--tool-cache", "other", "ATheory"],
+                      text=True, capture_output=True, timeout=20)
+assert seed.returncode == 1 and "first error" in seed.stderr, seed
+checkpoint_root = Path(".holbuild/checkpoints")
+tool_families = list(checkpoint_root.glob("**/AScript.sml.tools-*.theorems"))
+assert len(tool_families) == 2, tool_families
+subprocess.run([binary, "clean", "ATheory"], check=True, capture_output=True, timeout=20)
+assert not list(checkpoint_root.glob("**/AScript.sml.tools-*"))
+
 for tactic in ("TRY (fn _ => raise Interrupt)", "(fn _ => raise Interrupt) ORELSE ALL_TAC"):
     interrupted_step = f"Theorem interrupted_step:\n  T\nProof\n  {tactic} >> simp[]\nQED\n"
     reports, verdict, _, _ = scan(first + interrupted_step + third, "--tactic-timeout", "0")
@@ -224,6 +233,16 @@ for terminal, theorem, kind, error, args in (
     assert verdict["kind"] == kind and "additional_failures" not in verdict, verdict
     [final] = [event for event in events if event["event"] == "error"]
     assert error in final["message"], final
+
+for exception, name in (("Option.Option", "Option"), ("Match", "Match")):
+    terminal = first.replace('FAIL_TAC "first error"', f"(fn _ => raise {exception})")
+    reports, verdict, _, events = scan(terminal + third)
+    [report] = reports
+    assert report["theorem"] == "first" and name in report["error"], reports
+    assert report["assumed"] == [] and report["elapsed_us"] == 0, report
+    assert "additional_failures" not in verdict and "scan_stop" not in verdict, verdict
+    [final] = [event for event in events if event["event"] == "error"]
+    assert name in final["message"], final
 
 compiler_like_termination = termination.replace(
     'FAIL_TAC "first termination failure"',

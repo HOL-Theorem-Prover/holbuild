@@ -1837,19 +1837,19 @@ fun checked_prefix_save () =
         else NONE
     | NONE => NONE
 
-fun ordinary_proof_failure e =
+fun reportable_proof_failure e =
   not (QUse.hadError ()) andalso
-  (case e of Feedback.HOL_ERR _ => true
-     | Fail message => message <> "Static Errors" andalso
+  (case e of Fail message => message <> "Static Errors" andalso
         not (String.isSubstring "fragment did not compile:" message orelse
              String.isPrefix "proof-ir dynamic replay mismatch:" message orelse
              String.isPrefix "failed-prefix proof path is not present" message)
-     | _ => false)
+     | _ => true)
 
 fun scan_candidate e =
   isSome (!scan_config) andalso
   (case !theorem_info_ref of SOME (kind, _, _, _, _, _, _, _, _, _) => kind <> "termination" | NONE => false) andalso
-  ordinary_proof_failure e
+  (case e of Feedback.HOL_ERR _ => true | Fail _ => true | _ => false) andalso
+  reportable_proof_failure e
 
 fun scan_terminal_reason e =
   case e of
@@ -1868,7 +1868,8 @@ fun write_scan_failure name start e suffix ({at, tactic, span, goals} : scan_fai
     val original = getOpt (!scan_started, at)
     val error =
       case e of TacticTimeout detail => detail | TacticInterrupted detail => detail
-              | Interrupt => "interrupted" | _ => Feedback.exn_to_string e
+              | Interrupt => "interrupted"
+              | _ => (Feedback.exn_to_string e handle Match => General.exnName e)
     fun field text =
       String.toString (if size text <= 32768 then text
                        else HolbuildDiagnosticLimits.utf8_prefix text 32752 ^ " ... (truncated)")
@@ -1950,7 +1951,7 @@ fun save_with_failure_diagnostic e probe diagnostic =
       val streams =
         case (!scan_config, !theorem_info_ref) of
             (SOME _, SOME (kind, _, _, _, _, _, _, _, _, _)) =>
-              follows orelse kind = "termination" orelse
+              reportable_proof_failure e orelse kind = "termination" orelse
               (case e of TacticTimeout _ => true | TacticInterrupted _ => true | Interrupt => true | _ => false)
           | _ => false
       val _ = if streams then note_first_scan_failure () else ()

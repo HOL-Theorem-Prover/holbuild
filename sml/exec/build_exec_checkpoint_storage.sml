@@ -77,11 +77,13 @@ fun local_tool_cache_key () =
   if HolbuildActionSandbox.active () then NONE
   else Option.map HolbuildHash.string_sha256 (!Base.tool_cache_dir)
 
+val tool_cache_family_suffix = ".tools-"
+
 fun checkpoint_base_in checkpoint_root package relative_path =
   let
     val name =
       case local_tool_cache_key () of
-          SOME key => relative_path ^ ".tools-" ^ key
+          SOME key => relative_path ^ tool_cache_family_suffix ^ key
         | NONE => relative_path
   in
     Path.concat(Path.concat(checkpoint_root, package), name)
@@ -544,6 +546,17 @@ fun checkpoint_marker_base path =
                    checkpoint_family_dir_suffixes of
         SOME suffix => SOME (Path.concat(Path.dir path, Base.drop_suffix suffix name))
       | NONE => NONE
+  end
+
+fun remove_tool_cache_checkpoint_families base =
+  let
+    val prefix = base ^ tool_cache_family_suffix
+    fun matches family =
+      String.isPrefix prefix family andalso
+      HolbuildHash.valid_sha256 (String.extract (family, size prefix, NONE))
+    val families = List.filter matches (List.mapPartial checkpoint_marker_base (children (Path.dir base)))
+  in
+    List.app remove_checkpoint_family (Base.unique_strings families)
   end
 
 fun checkpoint_family_base root path =
