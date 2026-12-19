@@ -232,8 +232,12 @@ fun deps_heap_from_chain [] = NONE
       let
         fun parent _ [] = NONE
           | parent child (next :: rest) =
-              if Option.getOpt (Option.map is_deps_heap_name (PolyML.SaveState.showParent child), false)
-              then SOME next else parent next rest
+              let val recorded = PolyML.SaveState.showParent child
+                    handle Fail msg => raise Base.Error ("could not read checkpoint parent from " ^ child ^ ": " ^ msg)
+              in
+                if Option.getOpt (Option.map is_deps_heap_name recorded, false)
+                then SOME next else parent next rest
+              end
       in
         case List.find is_deps_heap_name (path :: parents) of
             SOME heap => SOME heap
