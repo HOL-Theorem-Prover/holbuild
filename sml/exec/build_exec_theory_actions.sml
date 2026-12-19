@@ -441,6 +441,11 @@ fun probe_deps_heap generation states =
   end
   handle Base.Error _ => NONE | OS.SysErr _ => NONE | IO.Io _ => NONE
 
+fun restored_probe_deps_heap generation path states =
+  case probe_deps_heap generation states of
+      SOME sha => SOME (path sha)
+    | NONE => deps_heap_from_chain (map path states)
+
 fun write_probe_deps_heap generation deps_heap =
   let val path = probe_deps_path generation
   in
@@ -585,8 +590,7 @@ fun carry_probe_generation store previous family publish_chain reference =
         val paths = map (store_path store previous) states
         val shas = map Path.file (publish_chain paths)
         val metadata = List.filter (not o String.isPrefix "state ") lines
-        val deps_heap = case probe_deps_heap old states of
-            SOME sha => SOME sha | NONE => Option.map Path.file (deps_heap_from_chain paths)
+        val deps_heap = Option.map Path.file (restored_probe_deps_heap old (store_path store previous) states)
         val role = Option.map #2 (List.find (fn (sha, _) => SOME sha = deps_heap) (ListPair.zipEq (states, shas)))
       in (map (fn sha => "state " ^ sha) shas @ metadata, role) end
     val _ = publish_probe_generation generation contents

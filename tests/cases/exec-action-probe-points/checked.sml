@@ -188,8 +188,30 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
         val sha = HolbuildHash.file_sha256 copy
         val _ = OS.FileSys.rename {old = copy, new = Actions.store_path store family sha}
         fun replace line = if line = "state " ^ Path.file child then "state " ^ sha else line
-        val _ = Base.write_text legacy
-          (HolbuildKVCodec.render (map replace (HolbuildKVCodec.lines (Base.read_text original))))
+        val original_text = Base.read_text original
+        val legacy_text = HolbuildKVCodec.render (map replace (HolbuildKVCodec.lines original_text))
+        val _ = Base.write_text legacy legacy_text
+        val role_path = original ^ ".deps-heap"
+        val role = Base.read_text role_path
+        val _ = Base.ensure_parent (#source_file passing_action)
+        val _ = Base.write_text (#source_file passing_action) source
+        val {theorem_checkpoints, ...} = LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
+        fun restore () = (Base.write_text original original_text; Base.write_text role_path role)
+        fun select () =
+          Checked.with_edit_resume slot (HolbuildHash.string_sha256 failed_source)
+            {action = passing_action, source = source, first_changed = #start state,
+             deps_output_key = #deps_output_key state, heap_key = heap_key,
+             declaration_ends = declaration_ends source, requested_timeouts = saved_timeouts,
+             theorem_checkpoints = theorem_checkpoints, parents_match = fn parents => parents = [parent]}
+            (fn result =>
+              case result of
+                  SOME {resume = Actions.CheckedFailedPoint {deps_heap, ...}, ...} =>
+                    assert "selecting a legacy failure preserves the heap before the proof can replace its header"
+                      (Option.map OS.FileSys.fullPath deps_heap = SOME (OS.FileSys.fullPath heap))
+                | _ => raise Fail "the legacy failed point was not selected")
+        val _ = Base.write_text original legacy_text
+        val _ = OS.FileSys.remove role_path
+        val _ = (select () before restore ()) handle e => (restore (); raise e)
         val carried = family ^ "-legacy-copy"
         val publish = Actions.checkpoint_publisher store carried base_state
       in

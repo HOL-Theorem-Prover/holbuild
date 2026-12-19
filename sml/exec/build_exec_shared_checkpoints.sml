@@ -877,7 +877,7 @@ struct
                             then
                               let
                                 val generation = TheoryActions.probe_generation_path store family reference
-                                val deps_heap = Option.map path (TheoryActions.probe_deps_heap generation states)
+                                val deps_heap = TheoryActions.restored_probe_deps_heap generation path states
                               in (start, SOME {resume = TheoryActions.CheckedFailedPoint
                                 {start = start, chain = chain, deps_heap = deps_heap, timeouts = timeouts,
                                  source_name_key = source_name_key, continuation_ok = ok},
