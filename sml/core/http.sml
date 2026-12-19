@@ -7,7 +7,7 @@ structure HolbuildHttp : sig
   val connect_timeout_seconds: int
   val deadline: unit -> Time.time option
   val deadline_elapsed: unit -> bool
-  val get_with_headers: {dst: string, headers: string list, timeout: int, url: string} -> result
+  val get_with_headers: (unit -> unit) option -> {dst: string, headers: string list, timeout: int, url: string} -> result
   val get_zstd: {dst: string, timeout: int, url: string} -> result * encoding
   val head: {headers: string list, timeout: int, url: string} -> result
   val head_refresh_mark: {headers: string list, timeout: int, url: string} -> result * bool
@@ -571,10 +571,11 @@ fun with_file path mode f =
   end
 
 (* Open the files after admission so waiting requests hold no descriptors. *)
-fun request_once {url, timeout, files} =
+fun request_once check_active {url, timeout, files} =
   (HolbuildOffline.require_online "send an HTTP request";
    enter WaitForSlot;
-   (files (fn {output, set_options} =>
+   (Option.app (fn check => check ()) check_active;
+    files (fn {output, set_options} =>
       let
         val handle_ as {easy, ...} = new_handle ()
         val _ =
@@ -595,10 +596,12 @@ fun request_once {url, timeout, files} =
     before leave ())
    handle e => (leave (); raise e))
 
-fun request args =
-  request_once args
+fun request check_active args =
+  request_once check_active args
   handle CaDirectoryNeeded =>
-    (clear_ca_directory := false; HolbuildCacheRequestStats.retry (fn () => request_once args))
+    (clear_ca_directory := false;
+     Option.app (fn check => check ()) check_active;
+     HolbuildCacheRequestStats.retry (fn () => request_once check_active args))
 
 (* The request closes its easy handle before the attached header list is freed. *)
 fun with_header_list headers f =
@@ -608,8 +611,8 @@ fun with_header_list headers f =
     handle e => (slist_free_all header_list; raise e)
   end
 
-fun get_with_headers {url, dst, headers, timeout} =
-  request {url = url, timeout = timeout, files = fn run =>
+fun get_with_headers check_active {url, dst, headers, timeout} =
+  request check_active {url = url, timeout = timeout, files = fn run =>
     with_file dst "wb" (fn output =>
       with_header_list headers (fn header_list =>
         run {output = output, set_options = fn easy =>
@@ -633,7 +636,7 @@ fun get_zstd {url, dst, timeout} =
                check "HEADERDATA" (setopt_ptr (easy, CURLOPT_HEADERDATA, encoding)))
           in
             Foreign.Memory.set8 (encoding, 0w0, 0w0);
-            request {url = url, timeout = timeout, files = fn run =>
+            request NONE {url = url, timeout = timeout, files = fn run =>
               with_file dst "wb" (fn output => run {output = output, set_options = set_options})}
           end)
     in
@@ -646,7 +649,7 @@ fun get_zstd {url, dst, timeout} =
 
 (* Ignore HEAD Content-Length: bazel-remote can return -1 for an S3-only blob. *)
 fun head_with more_options {url, headers, timeout} =
-  request {url = url, timeout = timeout, files = fn run =>
+  request NONE {url = url, timeout = timeout, files = fn run =>
     with_file "/dev/null" "wb" (fn sink =>
       with_header_list headers (fn header_list =>
         run {output = sink, set_options = fn easy =>
@@ -671,7 +674,7 @@ fun head_refresh_mark request =
     end)
 
 fun put {url, src, headers, timeout} =
-  request {url = url, timeout = timeout, files = fn run =>
+  request NONE {url = url, timeout = timeout, files = fn run =>
     with_file src "rb" (fn input =>
       with_file "/dev/null" "wb" (fn sink =>
         with_header_list headers (fn header_list =>

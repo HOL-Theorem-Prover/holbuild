@@ -210,7 +210,8 @@ fun cli_put timeout headers {url, src} =
 
 fun get_status_with_headers active headers {url, dst, timeout} =
   if HolbuildRemoteCacheConfig.uses_libcurl () then
-    observe_request url (fn () => HolbuildHttp.get_with_headers {url = url, dst = dst, headers = headers, timeout = timeout})
+    let val check = Option.map (fn _ => fn () => check_request_active active) active
+    in observe_request url (fn () => HolbuildHttp.get_with_headers check {url = url, dst = dst, headers = headers, timeout = timeout}) end
   else
     cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers @
                         (if Option.isSome active then ["--retry", "0"] else [])) url
