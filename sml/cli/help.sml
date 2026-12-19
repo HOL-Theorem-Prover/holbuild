@@ -129,7 +129,7 @@ fun hol_session_text command intro =
 val theory_run_options =
     "Run options: --holdir PATH, --trknl, --tactic-timeout SECONDS|none,\n\
     \  --skip-proof-steps, --check-only, --skip-checkpoints,\n\
-    \  --no-checkpoint-saves, --probes-may-follow\n\
+    \  --no-checkpoint-saves, --probes-may-follow, --goal-differences\n\
     \"
 
 fun command_text "build" =
@@ -167,6 +167,8 @@ fun command_text "build" =
     \      0 leaves them untimed.\n\
     \  --trace-steps\n\
     \  --repl-on-failure\n\
+    \  --goal-differences\n\
+    \      Show a failed step's later goals as differences from its first goal.\n\
     \  --probes-may-follow\n\
     \      Print a handle for each failing step and each hole (an unqualified\n\
     \      cheat) and save a state at those that are a step of the proof, in the\n\

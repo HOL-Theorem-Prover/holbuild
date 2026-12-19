@@ -106,12 +106,12 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
-         check_failed_point_timing=False):
+         check_failed_point_timing=False, goal_differences=False):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
         record, checkout_root=PROJECT, action=seed.action, attempt=LEASE, invocation=str(identifier),
-        source=source, prepare=True,
+        source=source, prepare=True, goal_differences=goal_differences,
     )
     with tempfile.TemporaryDirectory(dir=ROOT, prefix="edit-") as directory, socket.socket(socket.AF_UNIX) as listener:
         work = Path(directory)
@@ -365,6 +365,28 @@ assert "truncated after 4095 bytes" in full_failure["goal_log"]
 assert len(full_failure["goal_log"].encode()) > 500
 assert full_failure["goal_log"].encode() == ordinary_multi[start_at:end_at]
 assert full_failure["handles"]
+
+diff_source = multi.replace(
+    rb"T /\ T" + b"\nProof\n  CONJ_TAC",
+    rb"T ==> ((0:num) = 0 /\ (1:num) = 1)" + b"\nProof\n  disch_tac >> CONJ_TAC",
+)
+
+def diff_at_verdict(result):
+    assert result["verdict"] == "failed" and "two goals" in result["detail"], result
+    marker, = (ROOT / "wide-goals" / "action").glob(".holbuild/stage/*/*/holbuild-edit-failure-ready")
+    log, = (text for path in marker.parent.glob("*.log") if header in (text := path.read_bytes()))
+    count = log.index(b"holbuild failed tactic input goal count: ", log.index(header))
+    goals = log.index(b"holbuild failed tactic top input goal:\n", count)
+    report = log[log.index(header):log.index(b"\n", count) + 1] + log[goals:log.index(end) + len(end)]
+    assert result["goal_log"].encode() == report
+    assert b"holbuild goal 2 of 2:\nFirst 1 assumptions as in goal 1:\n" in report
+    assert b"1 = 1" in report and b"truncated" not in report
+
+SCRIPT.write_bytes(multi_base)
+edit(diff_source, multi_seed, "wide-goals", previous=multi_base,
+     goal_differences=True, on_verdict=diff_at_verdict)
+SCRIPT.write_bytes(ORIGINAL)
+
 
 # A mutation inside the failing tactic rules out saving its proof state.
 mutated = ORIGINAL.replace(

@@ -242,6 +242,7 @@ class _EditFields(BaseModel, extra="forbid"):
     file: Digest
     source: str
     prepare: Literal["true", "false"]
+    goal_differences: Literal["true", "false"] = "false"
 
 
 class EditRequest(_EditFields):

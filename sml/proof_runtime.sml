@@ -15,6 +15,7 @@ type config = {checkpoint_enabled : bool,
                timeout_marker : string option,
                termination_repl : string option,
                plan_theorem : string option,
+               goal_differences : bool,
                trace_all : bool,
                plan_only_marker : string option}
 
@@ -26,6 +27,7 @@ val heavy_tactic_timeout_ref = ref (NONE : real option)
 val tactic_timeout_marker_ref = ref (NONE : string option)
 val termination_repl_ref = ref (NONE : string option)
 val plan_theorem_ref = ref (NONE : string option)
+val goal_differences_ref = ref false
 val trace_all_ref = ref false
 val plan_only_marker_ref = ref (NONE : string option)
 val plan_active_ref = ref false
@@ -1012,18 +1014,19 @@ fun cached_grammar_term_printer () =
 
 val with_goal_fvs_ref = ref (fn (run : unit -> unit) => run ())
 
-fun install_goal_fv_printer () =
+val goalstack_trace_ref = ref (fn (_ : string) => 0)
+
+fun install_goal_printer_flags () =
   let
-    (* HOL's traces and flags moved from Feedback and refs into HOLFlags.  The
-       source is compiled after this structure has loaded, so old HOL pins
-       never type-check a name from the other API. *)
+    (* Select the flag API at runtime to support older HOL pins. *)
+    val modern = Option.isSome (#lookupStruct PolyML.globalNameSpace "HOLFlags")
+    val with_fvs =
+      if modern then "HOLFlags.with_bflags [(goalStack.print_fvs, true)]"
+      else "Feedback.trace (\"Goalstack.print_goal_fvs\", 1)"
+    val current_trace = if modern then "HOLFlags.current_trace" else "Feedback.current_trace"
     val text =
-      if Option.isSome (#lookupStruct PolyML.globalNameSpace "HOLFlags") then
-        "val _ = HolbuildProofRuntime.with_goal_fvs_ref := (fn run => \
-        \HOLFlags.with_bflags [(goalStack.print_fvs, true)] run ());"
-      else
-        "val _ = HolbuildProofRuntime.with_goal_fvs_ref := (fn run => \
-        \Feedback.trace (\"Goalstack.print_goal_fvs\", 1) run ());"
+      "val _ = (HolbuildProofRuntime.with_goal_fvs_ref := (fn run => " ^ with_fvs ^ " run ()); " ^
+      "HolbuildProofRuntime.goalstack_trace_ref := " ^ current_trace ^ ");"
     val stream = TextIO.openString text
   in
     PolyML.compiler (fn () => TextIO.input1 stream, []) ()
@@ -1062,13 +1065,62 @@ fun render_goal put goal =
     if !final_newline then () else put "\n"
   end
 
+fun render_goal_differences all_limit (put, bytes) numbered first rest =
+  let
+    val reverse_assumptions = (!goalstack_trace_ref) "Goalstack.print_assums_reversed" > 0
+    val visible = (!goalstack_trace_ref) "Goalstack.howmany_printed_assums"
+    fun displayed assumptions = if reverse_assumptions then assumptions else rev assumptions
+    val first = if length first <= visible then displayed first else []
+
+    fun difference count (a :: more) (remaining as b :: suffix) =
+          if Term.identical a b then difference (count + 1) more suffix else (count, remaining)
+      | difference count _ remaining = (count, remaining)
+
+    fun candidate limit render =
+      let
+        val buffer = bounded_goal_output limit
+        val complete = (render (#put buffer); true) handle GoalOutputLimit => false
+      in (#contents buffer (), complete) end
+
+    fun render (goal as (assumptions, conclusion)) =
+      let
+        val (shared, suffix) =
+          if length assumptions <= visible then difference 0 first (displayed assumptions)
+          else (0, [])
+      in
+        if shared = 0 then render_goal put goal
+        else
+          let
+            val left = all_limit - bytes ()
+            val (short, complete) = candidate left (fn emit =>
+              (emit ("First " ^ Int.toString shared ^ " assumptions as in goal 1:\n");
+               render_goal emit (displayed suffix, conclusion)))
+            val full_limit = if complete then size short - 1 else left
+            val (full, full_complete) = candidate full_limit (fn emit => render_goal emit goal)
+          in
+            if full_complete then put full
+            else (put short; if complete then () else raise GoalOutputLimit)
+          end
+      end
+
+    fun loop _ [] = ()
+      | loop index (goal :: remaining) =
+          (numbered index (fn () => render goal); loop (index + 1) remaining)
+  in
+    loop 2 rest
+  end
+
 fun render_failed_goals total goals =
   let
     val top_limit = 1024 * 1024
     val configured_limit = HolbuildDiagnosticLimits.failed_goals ()
     val all_ceiling = 4 * top_limit
-    val all_limit = if configured_limit = 0 then all_ceiling else Int.min (configured_limit, all_ceiling)
+    val differences = !goal_differences_ref
+    val all_limit =
+      if differences then 4096
+      else if configured_limit = 0 then all_ceiling else Int.min (configured_limit, all_ceiling)
     val top = ref NONE
+    val top_overflow = ref false
     val all = bounded_goal_output all_limit
     val restore_printer = ref (fn () => ())
     fun install_printer printer =
@@ -1090,12 +1142,16 @@ fun render_failed_goals total goals =
             let
               val _ = Option.app install_printer (cached_grammar_term_printer ())
               val buffer = bounded_goal_output top_limit
-              val _ = render_goal (#put buffer) goal
-              val text = #contents buffer ()
+              val text = (render_goal (#put buffer) goal; SOME (#contents buffer ()))
+                handle GoalOutputLimit =>
+                  if differences then (top_overflow := true; NONE) else raise GoalOutputLimit
             in
-              top := SOME text;
+              top := text;
               if null rest then ()
-              else (numbered 1 (fn () => #put all text); render_rest 2 rest)
+              else if differences then
+                render_goal_differences all_limit (#put all, #bytes all) numbered
+                  (if !top_overflow then [] else #1 goal) rest
+              else (numbered 1 (fn () => Option.app (#put all) text); render_rest 2 rest)
             end
     val result = capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout NONE 5.0 render ())) ()
     (* The renderer may have been killed before it could restore the printer. *)
@@ -1108,8 +1164,9 @@ fun render_failed_goals total goals =
         | TimeoutException FunctionInterrupted => SOME "goal rendering was interrupted"
         | TimeoutException Interrupt => SOME "goal rendering was interrupted"
         | TimeoutException e => raise e
+    val top_stop = if !top_overflow then SOME "goal rendering reached the byte limit" else stopped
     val top_notice =
-      case (!top, stopped) of
+      case (!top, top_stop) of
           (NONE, SOME why) => "holbuild failed tactic top input goal omitted: " ^ why ^ "\n"
         | _ => ""
     val all_notice =
@@ -3340,11 +3397,11 @@ fun proof_ir_prover ctxt (g, tac) =
              drop_all();
              raise e)
 
-fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, plan_theorem, trace_all, plan_only_marker} : config) =
+fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, plan_theorem, goal_differences, trace_all, plan_only_marker} : config) =
   (General.ignore (Listener.remove_listener Theory.delta_hook "HolbuildProofRuntime.theory_epoch");
    Theory.register_hook ("HolbuildProofRuntime.theory_epoch",
                          fn _ => theory_epoch_ref := Int.+ (!theory_epoch_ref, 1));
-   install_goal_fv_printer ();
+   install_goal_printer_flags ();
    hol_phases_ref := [("holloadend", Time.toMilliseconds (Time.now ()))];
    hol_phase_nested_ms_ref := 0;
    hol_part_end_ref := Time.toMilliseconds (Time.now ());
@@ -3371,6 +3428,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    HolbuildProbePoints.hole_hook := probe_nested_hole;
    termination_repl_ref := termination_repl;
    plan_theorem_ref := plan_theorem;
+   goal_differences_ref := goal_differences;
    trace_all_ref := trace_all;
    plan_only_marker_ref := plan_only_marker;
    plan_active_ref := false;

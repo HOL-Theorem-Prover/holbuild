@@ -39,7 +39,7 @@ local
   fun run_contract (Proof.CheckpointPolicy
         {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target, checkpoint_seconds,
          proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl,
-         promote_preload, check_only, probe_points}) =
+         promote_preload, check_only, probe_points, ...}) =
     let
       val bool = Proof.bool_text
     in

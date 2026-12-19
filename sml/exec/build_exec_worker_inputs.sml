@@ -73,7 +73,7 @@ type action_spec =
    proof_steps : bool, tactic_timeout : real option,
    heavy_tactic_timeout : real option option,
    theorem_checkpoints : bool, checkpoint_target : bool, skip_checkpoints : bool, promote_preload : bool,
-   check_only : bool, no_checkpoint_saves : bool, probe_points : bool,
+   check_only : bool, no_checkpoint_saves : bool, probe_points : bool, goal_differences : bool,
    checkpoint_seconds : real, force : bool, trace_steps : bool,
    pipeline : bool, tool_cache : string option, scratch_inputs : string list, source_load_timing : bool,
    install_dependencies_first : bool, action_text : string}
@@ -251,6 +251,7 @@ fun parse_action_spec bundle text : action_spec =
      check_only = optional_bool "check-only" false,
      no_checkpoint_saves = optional_bool "no-checkpoint-saves" false,
      probe_points = optional_bool "probes-may-follow" false,
+     goal_differences = optional_bool "goal-differences" false,
      checkpoint_seconds =
        (case find_option "checkpoint-seconds" of
             SOME v =>
@@ -455,7 +456,7 @@ fun spec_theory_action root (spec : action_spec) {deps_key, loads} : Base.theory
      extra_outputs = #extra_outputs spec}
   end
 
-fun spec_policy (spec : action_spec) =
+fun spec_policy_for_request goal_differences (spec : action_spec) =
   let val timeout = Actions.effective_tactic_timeout (#proof_steps spec) (#tactic_timeout spec)
   in
   ProofSetup.CheckpointPolicy {checkpoint = not (#skip_checkpoints spec),
@@ -471,8 +472,11 @@ fun spec_policy (spec : action_spec) =
                     trknl = false,
                     promote_preload = #promote_preload spec,
                     check_only = #check_only spec,
-                    probe_points = #probe_points spec}
+                    probe_points = #probe_points spec,
+                    goal_differences = getOpt (goal_differences, #goal_differences spec)}
   end
+
+val spec_policy = spec_policy_for_request NONE
 
 fun spec_action_here (spec : action_spec) source_file : Base.theory_action =
   let

@@ -148,7 +148,7 @@ fun parse_cooperation_options_report report args =
 fun parse_cooperation_options args = parse_cooperation_options_report (fn msg => raise Error msg) args
 
 val theory_run_flags =
-  ["--trknl", "--skip-proof-steps", "--check-only", "--skip-checkpoints", "--no-checkpoint-saves", "--probes-may-follow"]
+  ["--trknl", "--skip-proof-steps", "--check-only", "--skip-checkpoints", "--no-checkpoint-saves", "--probes-may-follow", "--goal-differences"]
 
 fun configure_cooperation dir budget_mb charge_mb maxheap =
   let

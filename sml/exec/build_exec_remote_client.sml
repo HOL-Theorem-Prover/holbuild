@@ -450,6 +450,7 @@ fun action_spec_parts spec_file bundle {root, plan, keys, deps_key, runtime, too
        (if Real.== (ProofSetup.checkpoint_seconds policy, ProofSetup.default_checkpoint_seconds) then []
         else ["option checkpoint-seconds=" ^ Real.toString (ProofSetup.checkpoint_seconds policy)]) @
        (if forced then [bool_option "force" true] else []) @
+       (if ProofSetup.goal_differences policy then [bool_option "goal-differences" true] else []) @
        (if ProofSetup.trace_steps policy then [bool_option "trace-steps" true] else []) @
        (if pipeline then [bool_option "pipeline" true] else []) @
        (if install_dependencies_first then [bool_option "install-dependencies-first" true] else []) @

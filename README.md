@@ -1468,7 +1468,13 @@ holbuild build --skip-checkpoints MyTheory
   replay so their trace covers every proof step.
 - `--repl-on-failure` starts a HOL REPL from the newest useful checkpoint after a
   theory failure. It serialises the build and is not supported with `--json`.
-- `HOLBUILD_FAILED_GOALS_LIMIT` sets the byte limit for the all-input-goals
+- `build --goal-differences` and `run-theory --goal-differences` keep the first
+  failed input goal in full and give the later goals a separate 4096-byte
+  section. Each later goal keeps its original number and shows its shared
+  leading assumptions, remaining assumptions, and conclusion. A goal is
+  shown in full when it has no shared prefix or when that is shorter.
+  The log marks omissions due to the byte limit or printer deadline.
+- `HOLBUILD_FAILED_GOALS_LIMIT` sets the byte limit for the default all-input-goals
   section of `instrumented-failure.log`; `HOLBUILD_GOAL_STATE_LIMIT` separately
   sets the top-goal preview limit in text and JSON diagnostics. Both default to
   `4096`. Set either environment variable to a nonnegative decimal integer to

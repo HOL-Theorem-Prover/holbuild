@@ -96,7 +96,7 @@ fun run_once mode tc cli_jobs prepared
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts,
       reachability, library_warnings, emit_output_hashes, allow_cache_timeout_discrepancy,
-      promote_preload, check_only, probes_may_follow}, targets) =
+      promote_preload, check_only, goal_differences, probes_may_follow}, targets) =
   let
     val project =
       case prepared of
@@ -178,6 +178,7 @@ fun run_once mode tc cli_jobs prepared
        check_only_targets = check_only_targets,
        fail_fast = fail_fast,
        all_checkpoints = all_checkpoints,
+       goal_differences = goal_differences,
        probes_may_follow = probes_may_follow,
        skip_checkpoints = skip_checkpoints,
        no_checkpoint_saves = no_checkpoint_saves,
