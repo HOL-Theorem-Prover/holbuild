@@ -125,6 +125,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val edit_answered = ref false
     val edit_verdict = ref (NONE : (Actions.verdict_event * Time.time) option)
     val edit_passed_at = ref NONE
+    val edit_source_upload = ref (NONE : {await : unit -> unit, close : unit -> unit} option)
     val store_edit_spec = ref (fn () => ())
     val publish_edit_spec = ref (fn () => ())
     val outputs = ref (NONE : string option)
@@ -759,6 +760,34 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       case HolbuildCache.publish_blob cache {hash = HolbuildHash.file_sha256 file, src = file} of
           HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep blob file " ^ file ^ ": " ^ msg)
         | _ => ()
+    fun keep_edit_source ({file = hash, source, ...} : Edit.request) =
+      let
+        val file = HolbuildTempPath.temporary "edit-source"
+        val blob = {hash = hash, src = file}
+        fun publish () =
+          case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.publish_hashed_blob remote blob) of
+              HolbuildCacheBackend.Published => ()
+            | HolbuildCacheBackend.AlreadyPresent => ()
+            | _ => raise Edit.Decline (Edit.SourceUnavailable, "could not keep the submitted source in the shared cache")
+        fun start () =
+          let
+            val _ = Base.write_text file source
+            val _ =
+              case HolbuildCache.publish_blob cache blob of
+                  HolbuildCacheBackend.Conflict msg => raise Edit.Decline (Edit.SourceUnavailable, msg)
+                | _ => ()
+            val {wait, stop, done} = Actions.start_in_background
+              (fn () => HolbuildProcessGroup.with_cancellation_token (fn _ => publish ()))
+            fun await () =
+              let val ((), elapsed) = phase "editsourcewait" wait
+              in phases := ("editsourcepublish", Time.toMilliseconds elapsed) :: !phases end
+            fun close () =
+              (if done () then () else (stop (); ignore (wait ()) handle _ => ());
+               Base.remove_file file)
+          in edit_source_upload := SOME {await = await, close = close} end
+      in
+        start () handle e => (Base.remove_file file; raise e)
+      end
     fun edit_spec parse spec_text (request : Edit.request) =
       let
         val seed = phase "validate" (fn () =>
@@ -780,7 +809,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           let
             val file = HolbuildTempPath.temporary "edit-source"
             fun read () =
-              (Inputs.fetch_spec_blob remote {hash = hash, dst = file}; Base.read_text file)
+              Inputs.fetch_spec_text remote {hash = hash, dst = file}
               handle HolbuildRemoteCache.Unavailable msg => raise Edit.Decline (Edit.SourceUnavailable, msg)
                    | Inputs.ActionFailed (_, msg) => raise Edit.Decline (Edit.SourceUnavailable, msg)
           in
@@ -820,20 +849,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           in
             (Shared.Checked.assemble recipe {source_hash = #file request, source_size = Position.fromInt (size (#source request))}, scanned)
           end)
-        val file = HolbuildTempPath.temporary "edit-source"
-        fun keep () =
-          let
-            val _ = Base.write_text file (#source request)
-            val _ = case HolbuildCache.publish_blob cache {hash = #file request, src = file} of
-                HolbuildCacheBackend.Conflict msg => raise Edit.Decline (Edit.SourceUnavailable, msg) | _ => ()
-          in
-            case HolbuildRemoteCache.required (fn () =>
-                HolbuildRemoteCache.publish_hashed_blob remote {hash = #file request, src = file}) of
-                HolbuildCacheBackend.Published => ()
-              | HolbuildCacheBackend.AlreadyPresent => ()
-              | _ => raise Edit.Decline (Edit.SourceUnavailable, "could not keep the submitted source in the shared cache")
-          end
-        val _ = (keep () before Base.remove_file file) handle e => (Base.remove_file file; raise e)
+        val _ = keep_edit_source request
         val _ = edit_scan := SOME scanned
       in (#spec assembled, tc) end
 
@@ -862,6 +878,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 NONE => 0 | SOME (_, start) => Time.toMilliseconds (Time.- (Time.now (), start))
             val timings =
               [("validate", measured "validate"), ("analyse", measured "analyse"), ("select", measured "select"),
+               ("source_publish", measured "editsourcepublish"), ("source_wait", measured "editsourcewait"),
                ("cone", measured "editcone"), ("parents", measured "editparents"),
                ("parents_precheck", measured "editparentsprecheck"), ("parents_recheck", measured "editparentsrecheck"),
                ("hydrate", measured "hydrate"), ("restore", measured "restore"), ("resume_modules", measured "editmodules"),
@@ -2086,6 +2103,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                      else raise Inputs.ActionFailed result
                   end
                 val _ = Option.app classify failure
+                val _ = Option.app (fn {await, ...} => await ()) (!edit_source_upload)
                 val _ = phase "editparents" (fn () =>
                   let
                     val (old, valid) =
@@ -2692,8 +2710,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       end
     fun attempt () =
       let
+        fun close_source () =
+          (Option.app (fn {close, ...} => close ()) (!edit_source_upload);
+           edit_source_upload := NONE)
+        fun run_with_source () =
+          (run () handle e => (close_source (); raise e)) before close_source ()
         val result =
-          ((run (), NONE)
+          ((run_with_source (), NONE)
            handle Edit.Decline (why, msg) =>
                     (edit_result "declined" (SOME why) msg;
                      ("failed", SOME (Inputs.InputMissing [], msg)))

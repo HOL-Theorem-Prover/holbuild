@@ -176,6 +176,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
     statistics = result["statistics"]
     assert set(statistics["phases_ms"]) == {
         "validate", "analyse", "select", "cone", "parents", "parents_precheck", "parents_recheck",
+        "source_publish", "source_wait",
         "hydrate", "restore", "resume_modules", "admit", "start_hol", "replay", "run", "answer",
     }
     assert statistics["executions"] == len(result["execution_rows"].splitlines())
@@ -285,6 +286,44 @@ failure = edit(below, b, on_verdict=at_verdict)
 assert set(probes.glob("probe-*/*.gen")) - prior_generations
 assert failure["statistics"]["executions"] == 1, failure
 assert parent_reads() == [ac]
+
+def check_source_upload_overlaps_hol() -> None:
+    build(b, "source-gate", expected=1)
+    source = ORIGINAL.replace(b"original failure", b"source publication gate")
+    digest = sha256(source).hexdigest()
+    key = CONTROL / "cas-put-key"
+    held = CONTROL / "cas-put-enable"
+    observed = CONTROL / "cas-put-count"
+    released = CONTROL / "cas-put-release"
+    markers = ROOT / "source-gate" / "action"
+    key.write_text(digest)
+    held.touch()
+
+    def check_verdict(result) -> None:
+        assert (CAS / digest).read_bytes() == source
+        assert result["verdict"] == "failed" and "source publication gate" in result["detail"]
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as calls:
+            pending = calls.submit(edit, source, b, "source-gate", on_verdict=check_verdict)
+            try:
+                deadline = monotonic() + 12
+                while not pending.done() and monotonic() < deadline:
+                    if observed.exists() and any(markers.glob(".holbuild/stage/*/*/holbuild-edit-failure-ready")):
+                        break
+                    sleep(0.01)
+                else:
+                    raise AssertionError("HOL did not reach its verdict with the source upload held")
+                assert not (CAS / digest).exists()
+            finally:
+                released.touch()
+            pending.result()
+    finally:
+        for path in (held, released, observed, key):
+            path.unlink(missing_ok=True)
+
+
+check_source_upload_overlaps_hol()
 
 build(d, "cone-race")
 build(b, "cone-race", expected=1)
