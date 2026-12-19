@@ -30,7 +30,10 @@ val output_spec = Inputs.parse_action_spec blob
    String.extract (passing, header_end, NONE));
 val source = read "project/src/AScript.sml";
 val failed_source = read "failed.sml";
-val _ = HolbuildDependencies.configure_analyser_for_holdir (env "CHECKED_HOLDIR");
+val holdir = env "CHECKED_HOLDIR";
+val tc = {holdir = holdir, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
+val base_state = HolbuildToolchain.base_state tc;
+val _ = HolbuildDependencies.configure_analyser_for_holdir holdir;
 fun declaration_ends text =
   let val path = Path.concat (dir, "checked-declarations.sml")
       val _ = Base.write_text path text
@@ -76,8 +79,6 @@ fun with_context_identity ({input_key, package, logical, relative_path, source_f
 fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Checked.state) family heap_key previous_declarations =
   let
     val replay = Path.concat (dir, "replay")
-    val holdir = env "CHECKED_HOLDIR"
-    val tc = {holdir = holdir, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel}
     val policy = Inputs.spec_policy passing_spec
     val passing_action = Inputs.spec_theory_action replay passing_spec {deps_key = deps_key, loads = []}
     val checkpoint_root = Path.concat (replay, "checkpoints")
@@ -190,6 +191,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
              {action = passing_action, deps_output_key = deps_output_key, handles = handles, continuations = continuations}
       in ignore (Checked.write slot
         {generation = Actions.run_stamp (Time.now ()), carry_previous = true, attempt = "resumed", inputs = SOME inputs, action = passing_action,
+         base_state = base_state,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed_chain = resumed_chain, evidence = Checked.read_evidence declaration_path,
          points = points, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
          prefix_complete = prefix_complete,
@@ -253,18 +255,33 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
         (length declarations >= 4 andalso List.exists (fn d => #kept d andalso #finished d andalso #elapsed_us d > 0) declarations
          andalso List.exists (fn d => not (#finished d)) declarations = failed)
       val dir = Path.concat (store, family)
-      fun check_chain (context : Checked.state) =
+      fun state_files folder (context : Checked.state) =
+        List.mapPartial (fn (name, hash) =>
+          if String.isSuffix ".ok" name then NONE else SOME (Path.concat (folder, hash))) (#files context)
+      fun check_chain copied folder (context : Checked.state) =
         let
-          val files = #files context
-          fun parent_of reference =
-            Option.app (fn path => parent_of (#2 (valOf (List.find (fn (file, _) => file = path) files))))
-              (PolyML.SaveState.showParent (Path.concat (dir, reference)))
+          val states = state_files (OS.FileSys.fullPath folder) context
+          val installed = OS.FileSys.fullPath holdir ^ "/"
+          fun check [] = raise Fail "a checked context has no states"
+            | check [root] = assert "the saved chain reaches its root" (PolyML.SaveState.showParent root = NONE)
+            | check (child :: (ancestors as parent :: _)) =
+                let
+                  val recorded = valOf (PolyML.SaveState.showParent child)
+                  fun same_file () = OS.FileSys.compare (OS.FileSys.fileId recorded, OS.FileSys.fileId parent) = EQUAL
+                in
+                  assert "the header names a retained parent or a byte-identical installed state"
+                    (recorded = parent orelse (copied andalso same_file ()) orelse
+                     String.isPrefix installed (OS.FileSys.fullPath recorded) andalso
+                     HolbuildHash.file_sha256 recorded = Path.file parent);
+                  check ancestors
+                end
         in
           List.app (fn (_, hash) => assert "the stored chain uses content-addressed blobs"
-                      (HolbuildHash.file_sha256 (Path.concat (dir, hash)) = hash)) files;
-          parent_of (#reference context)
+                      (HolbuildHash.file_sha256 (Path.concat (folder, hash)) = hash)) (#files context);
+          assert "the head of the chain is the selected context" (Path.file (hd states) = #reference context);
+          check states
         end
-      val _ = List.app check_chain contexts
+      val _ = List.app (check_chain failed dir) contexts
       val {input_key = assembled_key, action_text, spec = assembled} =
         Checked.assemble inputs {source_hash = HolbuildHash.string_sha256 source,
                                  source_size = Int.toLarge (size source)}
@@ -272,7 +289,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
         (assembled_key = #input_key passing_spec andalso action_text = #action_text passing_spec andalso assembled = passing)
       val source_ends = declaration_ends source
       val failure_ends = declaration_ends failed_source
-      val {boundary, reference, ...} = valOf (Checked.select_context slot record
+      val selected as {boundary, reference, ...} = valOf (Checked.select_context slot record
         {action = action, source = if failed then source else failed_source, first_changed = edit, deps_output_key = cone_key,
          heap_key = heap_key, declaration_ends = if failed then source_ends else failure_ends, requested_timeouts = timeouts})
       val _ = assert "an edit below a checked context selects the unchanged prefix"
@@ -329,6 +346,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
              before restore ()) handle e => (restore (); raise e)
           fun write generation heap new_timeouts text ends = ignore (Checked.write slot
             {generation = StringCvt.padLeft #"0" 24 generation, carry_previous = true, attempt = attempt, inputs = SOME inputs, action = action,
+             base_state = base_state,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed_chain = [], resume_before = edit,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
              points = [], deps_output_key = cone_key, heap_key = heap, timeouts = new_timeouts, preload_family = NONE})
@@ -352,7 +370,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
           val _ = write "879999999999999999999999" heap_key unbounded appended appended_ends
           val _ = assert "an unchanged declaration end can carry forward the saved context"
             (Checked.with_record slot (fn new =>
-              List.exists (fn state => #reference state = #reference last) (#contexts new)) = SOME true)
+              List.exists (fn state => #boundary state = stop andalso #prefix state = #prefix last) (#contexts new)) = SOME true)
           val _ = assert "a matching prefix without a declaration end cannot be selected"
             (Option.map #reference (Checked.select_context slot record
               {action = action, source = extended, first_changed = stop, deps_output_key = cone_key, heap_key = heap_key,
@@ -374,16 +392,18 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
           val _ = write "919999999999999999999999" heap_key unbounded failed_source failure_ends
           val _ = assert "a newer generation replaces the current one"
             (current () = HolbuildHash.string_sha256 failed_source)
-          val _ = assert "the new index still selects a valid context that was not saved again"
-            (Checked.with_record slot (fn new =>
-              Option.map #reference (Checked.select_context slot new
+          val (carried_dir, carried) = valOf (Checked.with_record slot (fn new =>
+              (Path.concat (store, #family new), valOf (Checked.select_context slot new
                 {action = action, source = failed_source, first_changed = edit, deps_output_key = cone_key,
-                 heap_key = heap_key, declaration_ends = failure_ends, requested_timeouts = timeouts})) =
-             SOME (SOME reference))
-          val carried_leaf = valOf (Checked.with_record slot (fn new =>
-            Path.concat (Path.concat (store, #family new), reference)))
-          val _ = assert "retained bytes count a context linked across families once"
-            (WorkerCache.retained_bytes [leaf, carried_leaf] = OS.FileSys.fileSize leaf)
+                 heap_key = heap_key, declaration_ends = failure_ends, requested_timeouts = timeouts}))))
+          val _ = assert "the new index selects the unchanged context and keeps its theory parents"
+            (#boundary carried = boundary andalso #prefix carried = #prefix selected andalso
+             #parents carried = #parents selected)
+          val _ = check_chain false carried_dir carried
+          val original_root = List.last (state_files dir selected)
+          val carried_root = List.last (state_files carried_dir carried)
+          val _ = assert "retained bytes count an unchanged root shared across families once"
+            (WorkerCache.retained_bytes [original_root, carried_root] = OS.FileSys.fileSize original_root)
           val _ = assert "retained bytes count repeated visits to a single-link file once"
             (WorkerCache.retained_bytes [empty_evidence_path, empty_evidence_path] = OS.FileSys.fileSize empty_evidence_path)
           fun rejects_stricter requested_timeouts =
@@ -424,6 +444,7 @@ val _ =
         in
           Checked.write slot
             {generation = "899999999999999999999999", carry_previous = true, attempt = "old", inputs = SOME inputs, action = action,
+             base_state = base_state,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed_chain = [], resume_before = 0,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
              points = [], deps_output_key = "unused", heap_key = "unused", timeouts = timeouts, preload_family = NONE}

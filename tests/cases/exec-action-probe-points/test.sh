@@ -381,7 +381,9 @@ cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$failed_point"
 require_grep "^source=$(sha256sum "$source_file" | cut -d' ' -f1)$" "$index"
 pass_family=$(sed -n 's/^family=//p' "$index")
 point_file=${failed_point##*/}
-cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$pass_family/$point_file"
+carried_point=$cache/checkpoint-store/$pass_family/$point_file
+cmp <(sed '/^state /d' "$tmpdir/failed.gen") <(sed '/^state /d' "$carried_point")
+[[ $(grep -c '^state ' "$tmpdir/failed.gen") == "$(grep -c '^state ' "$carried_point")" ]]
 require_grep '^failed-step ' "$index"
 
 file_bytes=$(exec_action_phase_ms edit-pass keptfilebytes)
@@ -391,7 +393,7 @@ saves=$(exec_action_phase_ms edit-pass checkpointsaves)
 
 index=$(printf '%s\n' "$cache/$checked_indexes"/checked-*/current)
 before_family=$(sed -n 's/^family=//p' "$index")
-context_blob=$(awk '$1 == "context" {print $6; exit}' "$index")
+context_prefix=$(awk '$1 == "context" {print $5; exit}' "$index")
 printf '\nval edit_after_saved_contexts = ();\n' >> "$source_file"
 spec_pass=$(edit_spec carried --checkpoint-seconds=3600)
 HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 run_exec_action_worker carried "$cache" "$spec_pass" "$cwd" --checkout kept
@@ -399,8 +401,10 @@ expect_exec_action carried 0 "status=built"
 # The preload and probe point are new. No theorem context was saved.
 [[ $(exec_action_phase_ms carried checkpointsaves) == 2 ]]
 after_family=$(sed -n 's/^family=//p' "$index")
-[[ $before_family != "$after_family" && -n "$context_blob" ]]
-[[ "$cache/checkpoint-store/$before_family/$context_blob" -ef "$cache/checkpoint-store/$after_family/$context_blob" ]]
+[[ $before_family != "$after_family" && -n "$context_prefix" ]]
+context_blob=$(awk -v prefix="$context_prefix" '$1 == "context" && $5 == prefix {print $6; exit}' "$index")
+[[ -n $context_blob ]]
+require_file "$cache/checkpoint-store/$after_family/$context_blob"
 check_record passed carried
 
 printf '\nval check_only_edit = ();\n' >> "$source_file"
