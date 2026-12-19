@@ -2,6 +2,7 @@ structure HolbuildCliBuildOptions =
 struct
 local
   structure Options = HolbuildCliOptions
+  structure Base = HolbuildBuildExecBase
   structure ProofSetup = HolbuildBuildExecProofSetup
   structure TheoryCache = HolbuildBuildExecTheoryCache
   exception Error = Options.Error
@@ -196,7 +197,7 @@ fun split_action_operands args =
         in
           HolbuildFileUtil.ensure_dir dir;
           TheoryCache.tool_cache_name := SOME name;
-          TheoryCache.tool_cache_dir := SOME (OS.FileSys.fullPath dir)
+          Base.tool_cache_dir := SOME (OS.FileSys.fullPath dir)
         end
       else raise Error ("--tool-cache NAME takes letters, digits, '.', '_' and '-', not " ^
                         HolbuildHash.quote name)

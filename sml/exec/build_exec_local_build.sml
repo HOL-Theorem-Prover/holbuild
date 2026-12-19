@@ -332,7 +332,7 @@ fun build_theory_action cache_allowed policy tc root checkpoint_root base_contex
     generated_metadata
   end
 
-(* Host heap keys omit the checkout root so worktrees can share the heaps. *)
+(* Host heap keys can be shared across worktrees with the same inputs. *)
 fun local_heap_context dat_hash_cache toolchain_key plan keys node =
   let
     fun is_theory dep = #kind (HolbuildBuildPlan.source_of dep) = HolbuildSourceIndex.TheoryScript
@@ -351,14 +351,21 @@ fun local_heap_context dat_hash_cache toolchain_key plan keys node =
   end
 
 fun local_heap_key tc heap_context (action : Base.theory_action) =
-  HolbuildHash.string_sha256
-    (HolbuildKVCodec.render
-       ["holbuild-local-heap-v1",
-        "deps=" ^ HolbuildHash.string_sha256 heap_context,
-        "loads=" ^ HolbuildHash.string_sha256 (HolbuildKVCodec.render (map Base.theory_load_key_line (#loads action))),
-        "toolchain-exact=" ^ Base.exact_toolchain_key tc,
-        "holdir=" ^ OS.FileSys.fullPath (#holdir tc),
-        "runtime=" ^ ProofSetup.heap_runtime_identity ()])
+  let
+    val tools =
+      case Checkpoints.local_tool_cache_key () of
+          SOME key => ["tool-cache-dir=" ^ key]
+        | NONE => []
+  in
+    HolbuildHash.string_sha256
+      (HolbuildKVCodec.render
+         (["holbuild-local-heap-v1",
+           "deps=" ^ HolbuildHash.string_sha256 heap_context,
+           "loads=" ^ HolbuildHash.string_sha256 (HolbuildKVCodec.render (map Base.theory_load_key_line (#loads action))),
+           "toolchain-exact=" ^ Base.exact_toolchain_key tc,
+           "holdir=" ^ OS.FileSys.fullPath (#holdir tc),
+           "runtime=" ^ ProofSetup.heap_runtime_identity ()] @ tools))
+  end
 
 fun host_heap_location store heap =
   {store = store, heap = heap, stored = TheoryActions.store_path store heap "deps_loaded.save"}

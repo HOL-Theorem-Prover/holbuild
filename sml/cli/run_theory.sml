@@ -392,7 +392,7 @@ local
       val _ = Base.speculative_module_cache := null late_nodes
       val _ = Cache.scratch_input_paths := scratch
       val _ = Cache.tool_cache_name := Option.map Path.file tool_cache
-      val _ = Cache.tool_cache_dir := tool_cache
+      val _ = Base.tool_cache_dir := tool_cache
       fun drop_cached text =
         ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key text)
       fun drop_rejected text =

@@ -162,7 +162,6 @@ fun exit_detail status log =
 
 (* Specs carry the tool cache name. Children get its directory through HOLBUILD_TOOL_CACHE_DIR. *)
 val tool_cache_name : string option ref = ref NONE
-val tool_cache_dir : string option ref = ref NONE
 
 (* Specs carry scratch input content hashes for transport, but action keys
    omit them, so scratch contents must not affect build outputs.
@@ -296,7 +295,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
 fun run_hol_files_to_log_with_failure ready monitor observation tc load_context oom_score stage workdir context files log_name current_log error_message =
   run_hol_files_to_log_prepared
     {token = NONE, on_lease = fn _ => (), child_time = fn (started, ended) => ended - started,
-     tools = !tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
+     tools = !Base.tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
      missing_loads = !Base.report_missing_loads, monitor = monitor}
     observation tc oom_score stage workdir (fn () => (load_context, context, files)) log_name current_log error_message
 

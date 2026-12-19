@@ -72,12 +72,7 @@ fun action_stage root (action : Base.theory_action) =
   end
 
 fun action_checkpoint_base checkpoint_root (action : Base.theory_action) =
-  let val base = Storage.checkpoint_base_in checkpoint_root (#package action) (#relative_path action)
-  in
-    case !TheoryCache.tool_cache_dir of
-        SOME dir => if HolbuildActionSandbox.active () then base else base ^ ".tools-" ^ HolbuildHash.string_sha256 dir
-      | NONE => base
-  end
+  Storage.checkpoint_base_in checkpoint_root (#package action) (#relative_path action)
 
 fun action_outputs root ({outputs = {sig_path, sml_path, data_path}, ...} : Base.theory_action) =
   {sig_path = Base.in_root root sig_path, sml_path = Base.in_root root sml_path,
@@ -643,7 +638,7 @@ fun probe_inputs tc (action : Base.theory_action) =
     ("holbuild-probe-inputs-v1" :: Base.exact_toolchain_key tc :: FS.fullPath (#holdir tc) ::
      Option.getOpt (#inputs_key action, "") ::
      Option.getOpt (!TheoryCache.tool_cache_name, "") ::
-     String.concatWith ";" (case !TheoryCache.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
+     String.concatWith ";" (case !Base.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
      map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths))
 
 fun probe_run_inputs tc (action : Base.theory_action) =

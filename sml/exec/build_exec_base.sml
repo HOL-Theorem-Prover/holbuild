@@ -26,6 +26,8 @@ val report_missing_loads_env = "HOLBUILD_REPORT_MISSING_LOADS"
 datatype missing_load_wrappers = DefaultWrappers | InstallWrappers | RequireWrappers
 val checked_load_wrappers = ref DefaultWrappers
 
+val tool_cache_dir : string option ref = ref NONE
+
 (* How HOL says a load or use found no file (tools-poly/poly/poly-init2.ML),
    before the path it was given. *)
 val missing_file_messages = ["Cannot find file ", "Use: non-existent file "]

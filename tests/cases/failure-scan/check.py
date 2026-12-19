@@ -178,6 +178,26 @@ reports, _, _, _ = scan(cached_tool_path)
 assert [report["theorem"] for report in reports] == ["first", "second"], reports
 assert not cache_path.exists(), cache_path
 
+Path("src/cachePathLib.sml").write_text("""
+structure cachePathLib =
+struct
+  val tools = OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR"
+end
+""")
+store = Path(cache, "checkpoint-store")
+stored_heaps = set(store.glob("*/deps_loaded.save"))
+library_tool_path = "Libs cachePathLib\n\n" + cached_tool_path.replace(
+    'OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR"', "cachePathLib.tools"
+)
+source.write_text(header + library_tool_path)
+seed = subprocess.run([binary, "build", "--tool-cache", "persistent", "ATheory"],
+                      text=True, capture_output=True, timeout=20)
+assert seed.returncode == 1 and "at Tactical.FAIL_TAC:" in seed.stderr and "first error" in seed.stderr, seed
+assert set(store.glob("*/deps_loaded.save")) - stored_heaps, seed
+reports, _, _, _ = scan(library_tool_path, force=False)
+assert [report["theorem"] for report in reports] == ["first", "second"], reports
+assert not cache_path.exists(), cache_path
+
 for tactic in ("TRY (fn _ => raise Interrupt)", "(fn _ => raise Interrupt) ORELSE ALL_TAC"):
     interrupted_step = f"Theorem interrupted_step:\n  T\nProof\n  {tactic} >> simp[]\nQED\n"
     reports, verdict, _, _ = scan(first + interrupted_step + third, "--tactic-timeout", "0")

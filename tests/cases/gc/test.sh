@@ -302,13 +302,12 @@ if grep -q "mid-build checkpoint budget was not enforced" "$tmpdir/mid-budget.lo
 fi
 
 protected_project=$tmpdir/protected-active-project
-protected_slow_family="$protected_project/.holbuild/checkpoints/protected-active/src/SlowScript.sml"
+protected_cache=$tmpdir/protected-active-cache
+tool_dir_hash=$(printf %s "$protected_cache/tool-cache/persistent" | sha256sum | cut -d' ' -f1)
+protected_slow_family="$protected_project/.holbuild/checkpoints/protected-active/src/SlowScript.sml.tools-$tool_dir_hash"
 protected_live="$protected_slow_family.deps/live/deps_loaded.save"
-mkdir -p "$protected_slow_family.deps/seed"
 write_simple_project "$protected_project" protected-active
 write_checkpoint_budget "$protected_project" 'jobs = 3'
-printf 'seed\n' > "$protected_slow_family.deps/seed/deps_loaded.save"
-printf 'ok\n' > "$protected_slow_family.deps/seed/deps_loaded.save.ok"
 cat > "$protected_project/src/SlowScript.sml" <<SML
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Slow";
@@ -332,7 +331,8 @@ val _ =
   else
     raise Fail "protected active family was evicted";
 SML
-if (cd "$protected_project" && "$HOLBUILD_BIN" build --force=project --no-cache) > "$tmpdir/protected-active.log" 2>&1; then
+if (cd "$protected_project" && "$HOLBUILD_BIN" --cache-dir "$protected_cache" \
+  build --tool-cache persistent --force=project --no-cache) > "$tmpdir/protected-active.log" 2>&1; then
   echo "protected active family fixture unexpectedly succeeded" >&2
   exit 1
 fi

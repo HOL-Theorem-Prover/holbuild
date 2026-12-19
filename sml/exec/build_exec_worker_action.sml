@@ -362,7 +362,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let val dir = tool_path name
       in
         Base.ensure_dir dir;
-        Cache.tool_cache_dir := SOME dir;
+        Base.tool_cache_dir := SOME dir;
         Cache.tool_cache_name := SOME name;
         dir
       end
