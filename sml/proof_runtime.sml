@@ -1178,7 +1178,7 @@ fun render_failed_goals total goals =
               if null rest then ()
               else (numbered 1 (fn () => #put all text); render_rest 2 rest)
             end
-    val result = capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout NONE 5.0 render ())) ()
+    val result = capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout NONE NONE 5.0 render ())) ()
     (* The renderer may have been killed before it could restore the printer. *)
     val _ = (!restore_printer) ()
     val stopped =
