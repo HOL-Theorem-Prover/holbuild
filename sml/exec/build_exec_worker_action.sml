@@ -1660,8 +1660,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               if isSome scan
               then (Inputs.ProofFailure, msg)
               else Diagnostics.classify_run_failure_with_status status stage log_path oom_before msg
+            val failure_log = if isSome scan then Actions.first_scan_failure_log stage else log_path
           in
-            if failure = Inputs.ProofFailure andalso Diagnostics.lost_restored_file (!resident) root msg log_path then
+            if failure = Inputs.ProofFailure andalso Diagnostics.lost_restored_file (!resident) root msg failure_log then
               (Base.remove_file resident_file;
                (Inputs.InternalFailure, "the action root lost a file the hydrate restored:\n" ^ text))
             else if (failure = Inputs.ProofFailure orelse failure = Inputs.TacticTimeoutFailure) andalso scratch_input_lost () then

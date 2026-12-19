@@ -754,6 +754,15 @@ assert [(row["theorem"], row["assumed"]) for row in scan_reports] == [
 assert scan["additional_failures"] == scan_reports[1:], scan
 assert scan["handles"]
 
+diagnostic = f'\nval _ = print "Cannot find file {scan_objects}/CTheory.ui\\n";\n'.encode()
+after_failure_reports = []
+after_failure = edit(
+    scan_source + diagnostic + additional, b, "scan",
+    request_extra=b"scan_failures=5\n", on_failure=after_failure_reports.append,
+)
+assert after_failure["verdict"] == "failed" and after_failure["scan_stop"] == "end_of_file", after_failure
+assert [report["theorem"] for report in after_failure_reports] == ["edited", "another", "last"]
+
 fork_only_printer = b"""
 val _ =
   let val proof_pid = Posix.ProcEnv.getpid ()

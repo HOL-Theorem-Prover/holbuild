@@ -21,7 +21,7 @@ type config = {checkpoint_enabled : bool,
 val scan_config = ref (NONE : {dir: string, limit_us: LargeInt.int} option)
 val scan_started = ref (NONE : Time.time option)
 val scan_assumptions = ref ([] : string list)
-val scan_probe_failure_at = ref (NONE : Time.time option)
+val scan_failure_at = ref (NONE : Time.time option)
 val scan_probe_interrupted = ref false
 type rendered_goals = {text: string, interrupted: bool}
 type scan_failure = {at: Time.time, tactic: string, span: (int * int) option, goals: rendered_goals}
@@ -1674,11 +1674,13 @@ fun outer_state path proof_step =
 (* OUTER, when given, is the state of the combinator the failed step is in,
    which is where it is saved; NOTE says what the state stands at otherwise
    (nothing, for a step whose own state it is). *)
+fun note_first_scan_failure () =
+  if isSome (!scan_config) andalso not (scanning ()) andalso not (isSome (!scan_failure_at))
+  then scan_failure_at := SOME (Time.now ()) else ()
+
 fun probe_failed_step e note outer ({path, span, goals, application, reported} : failed_step) =
   let
-    val _ =
-      if isSome (!scan_config) andalso not (scanning ()) andalso not (isSome (!scan_probe_failure_at))
-      then scan_probe_failure_at := SOME (Time.now ()) else ()
+    val _ = note_first_scan_failure ()
     val _ = Option.app HolbuildProbePoints.report_failed_execution reported
     val _ = failed_point_emitted_ref := true
     fun save () =
@@ -1885,7 +1887,7 @@ fun scan_diagnostic e diagnostic =
   case (!theorem_info_ref, !scan_config) of
       (SOME (kind, name, _, _, _, _, _, _, _, start), SOME {dir, ...}) =>
         let
-          val at = case !scan_probe_failure_at of SOME at => at | NONE => Time.now ()
+          val at = case !scan_failure_at of SOME at => at | NONE => Time.now ()
           val _ = check_scan_limit at
           val terminal = scanning () andalso not (scan_candidate e)
           val _ = if terminal then scan_write "stop" (scan_terminal_reason e) else ()
@@ -1935,9 +1937,9 @@ fun save_with_failure_diagnostic e probe diagnostic =
               follows orelse kind = "termination" orelse
               (case e of TacticTimeout _ => true | TacticInterrupted _ => true | Interrupt => true | _ => false)
           | _ => false
-      val _ = if streams then scan_diagnostic e diagnostic else ()
+      val _ = if streams then note_first_scan_failure () else ()
       val _ = probe ()
-      fun report () = if streams then () else diagnostic ()
+      fun report () = if streams then scan_diagnostic e diagnostic else diagnostic ()
       fun save_prefix () = timed_hol_phase "holsave" (fn () =>
         (* A standalone prefix save shortens the loaded heap hierarchy. *)
         if follows andalso isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()) then
@@ -3032,7 +3034,7 @@ fun admit_scan_failure name goal e =
               val _ = check_scan_limit (Time.now ())
             in
               scan_report := NONE;
-              scan_probe_failure_at := NONE;
+              scan_failure_at := NONE;
               scan_probe_interrupted := false;
               failed_goal_state_printed_ref := false;
               failed_step_end_ref := NONE;
@@ -3611,7 +3613,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    scan_started := NONE;
    scan_config := NONE;
    scan_assumptions := [];
-   scan_probe_failure_at := NONE;
+   scan_failure_at := NONE;
    scan_probe_interrupted := false;
    scan_report := NONE;
    scan_reporting := NONE;

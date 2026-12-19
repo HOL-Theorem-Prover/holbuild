@@ -74,6 +74,8 @@ fun action_stage root (action : Base.theory_action) =
 fun action_checkpoint_base checkpoint_root (action : Base.theory_action) =
   Storage.checkpoint_base_in checkpoint_root (#package action) (#relative_path action)
 
+fun first_scan_failure_log stage = Path.concat (stage, "holbuild-failure-scan/first.log")
+
 fun action_outputs root ({outputs = {sig_path, sml_path, data_path}, ...} : Base.theory_action) =
   {sig_path = Base.in_root root sig_path, sml_path = Base.in_root root sml_path,
    data_path = Base.in_root root data_path}
@@ -1357,10 +1359,10 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val mldeps_report = Path.concat(stage, "holbuild-theory-mldeps.txt")
     val timeout_marker = Path.concat(stage, "holbuild-tactic-timeout.txt")
     val scan = not speculative andalso isSome (ProofSetup.scan_failures policy)
-    val scan_dir = Path.concat (stage, "holbuild-failure-scan")
+    val scan_primary_log = first_scan_failure_log stage
+    val scan_dir = Path.dir scan_primary_log
     val scan_deadline = Path.concat (scan_dir, "deadline")
     val scan_stop = Path.concat (scan_dir, "stop")
-    val scan_primary_log = Path.concat (scan_dir, "first.log")
     val scan_timed_out = ref false
     val scan_summary = ref (NONE : HolbuildStatus.scan_summary option)
     fun scan_expired () =

@@ -359,3 +359,19 @@ reports, verdict, _, events = scan(goal_printer("(raise Interrupt)") + third, "-
 assert report["theorem"] == "printed_goal", reports
 assert verdict["scan_stop"] == "interrupted" and verdict["additional_failures"] == [], verdict
 assert any("state=saved" in event.get("message", "") for event in events), events
+
+mutating_printer = "val printer_calls = ref 0;\n" + goal_printer(
+    '(printer_calls := !printer_calls + 1; smpp.add_string "printed by scan")',
+).replace("``F``", "``T``").replace("printed_goal:\n  F", "printed_goal:\n  T")
+source.write_text(header + mutating_printer)
+printed = subprocess.run([binary, "--json", "build", "--force=theory", "--scan-failures", "5", "ATheory"],
+                         text=True, capture_output=True, timeout=20)
+assert printed.returncode == 1, printed
+[report] = [event for event in map(json.loads, printed.stdout.splitlines()) if event["event"] == "proof_failure"]
+assert "printed by scan" in report["goal_log"], report
+source.write_text(header + mutating_printer.replace(
+    'FAIL_TAC "goal printer"',
+    '(fn g => if !printer_calls = 0 then ACCEPT_TAC TRUTH g else FAIL_TAC "printer mutated saved prefix" g)',
+))
+resumed = subprocess.run([binary, "build", "ATheory"], text=True, capture_output=True, timeout=20)
+assert resumed.returncode == 0 and "from: failed-prefix checkpoint" in resumed.stdout + resumed.stderr, resumed
