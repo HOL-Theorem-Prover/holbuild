@@ -1646,11 +1646,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val log_dir = Checkpoints.current_log_dir root (#package spec) (#logical spec)
         val oom_before = Diagnostics.cgroup_oom_kills ()
         fun validated_child_failure status log_path msg =
-          if isSome scan_failures andalso String.isSubstring Json.scan_stop_marker msg
-          then (Inputs.ProofFailure, msg)
-          else
           let
-            val (failure, text) = Diagnostics.classify_run_failure_with_status status stage log_path oom_before msg
+            val (failure, text) =
+              if isSome scan_failures andalso String.isSubstring Json.scan_stop_marker msg
+              then (Inputs.ProofFailure, msg)
+              else Diagnostics.classify_run_failure_with_status status stage log_path oom_before msg
           in
             if failure = Inputs.ProofFailure andalso Diagnostics.lost_restored_file (!resident) root msg log_path then
               (Base.remove_file resident_file;

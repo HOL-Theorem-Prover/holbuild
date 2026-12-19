@@ -82,7 +82,9 @@ assert verdict["kind"] == "proof_failure", verdict
 slow_goal = """
 val _ = ignore (Parse.temp_add_user_printer
   ("slow_scan_goal", ``F``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
-     (OS.Process.sleep (Time.fromSeconds 8); raise term_pp_types.UserPP_Failed)));
+     (Thread.setAttributes [Thread.InterruptState Thread.InterruptDefer];
+      OS.Process.sleep (Time.fromSeconds 8);
+      raise term_pp_types.UserPP_Failed)));
 Theorem slow_goal:
   F
 Proof
@@ -90,8 +92,9 @@ Proof
 QED
 """
 reports, verdict, _, _ = scan(first + slow_goal + third, limit="1")
-assert [report["theorem"] for report in reports] == ["first", "slow_goal"], reports
-assert "top input goal omitted" in reports[1]["goal_log"], reports
+assert [report["theorem"] for report in reports] == ["first", "slow_goal"], (reports, verdict)
+assert "goal rendering did not finish" in reports[1]["goal_log"], reports
+assert verdict["additional_failures"] == [{k: v for k, v in reports[1].items() if k != "event"}], verdict
 assert verdict["scan_stop"] == "limit", verdict
 
 stops = (

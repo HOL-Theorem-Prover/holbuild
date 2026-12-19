@@ -973,6 +973,7 @@ local
             end
           val cached =
             if isSome edit_base andalso not (null deps) andalso null late andalso not forced andalso
+               not (isSome (Proof.scan_failures policy)) andalso
                Proof.checkpoint_enabled policy andalso not (requires_dependency_files ())
             then Deps.resolve {cache = cache, project = project, plan = plan, toolchain_key = toolchain_key,
                                deps = deps, input_key = input_key,

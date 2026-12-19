@@ -35,7 +35,16 @@ fun scan_write file text =
 fun stop_scan why =
   (scan_write "stop" why; OS.Process.exit OS.Process.failure)
 
-fun finish_scan () = if scanning () then stop_scan "end_of_file" else ()
+fun scan_deadline () =
+  case (!scan_config, !scan_started) of
+      (SOME {limit, ...}, SOME first) => SOME (Time.+ (first, limit))
+    | _ => NONE
+
+fun check_scan_limit at =
+  Option.app (fn deadline => if Time.>= (at, deadline) then stop_scan "limit" else ()) (scan_deadline ())
+
+fun finish_scan () =
+  if scanning () then (check_scan_limit (Time.now ()); stop_scan "end_of_file") else ()
 
 fun install_scan dir seconds =
   (scan_config := SOME {dir = dir, limit = Time.fromReal seconds};
@@ -44,10 +53,9 @@ fun install_scan dir seconds =
      fn TheoryDelta.ExportTheory _ => finish_scan () | _ => ()))
 
 fun scan_print_budget () =
-  case (!scan_config, !scan_started) of
-      (SOME {limit, ...}, SOME first) =>
-        Real.max (0.0, Real.min (5.0, Time.toReal (Time.- (Time.+ (first, limit), Time.now ()))))
-    | _ => 5.0
+  case scan_deadline () of
+      SOME deadline => Real.max (0.0, Real.min (5.0, Time.toReal (Time.- (deadline, Time.now ()))))
+    | NONE => 5.0
 
 fun save_declaration_context save =
   if scanning () then () else save ()
@@ -924,7 +932,7 @@ fun failed_prefix_save_eligible kind path attrs =
      | "resume" => true
      | _ => false)
 
-fun save_failed_prefix_checkpoint e = timed_hol_phase "holsave" (fn () =>
+fun save_failed_prefix_checkpoint e =
   case !theorem_info_ref of
       NONE => ()
     | SOME (kind, _, tactic_text, _, _, failed_prefix_path, failed_prefix_ok, proof_attrs, depth, start) =>
@@ -971,7 +979,7 @@ fun save_failed_prefix_checkpoint e = timed_hol_phase "holsave" (fn () =>
                    else raise e);
                 save_repl depth
               end
-          end)
+          end
 
 fun restore_failed_prefix_checkpoint_info (kind, name, start, tactic_text, failed_prefix_path, failed_prefix_ok) =
   let val depth = length (PolyML.SaveState.showHierarchy())
@@ -1817,6 +1825,7 @@ fun scan_diagnostic e diagnostic =
       (SOME (kind, name, _, _, _, _, _, _, _, start), SOME {dir, ...}) =>
         let
           val at = Time.now ()
+          val _ = check_scan_limit at
           val write = write_scan_failure name start e
           val event = OS.Path.concat (dir, Int.toString (length (!scan_assumptions)))
           fun await () =
@@ -1852,6 +1861,11 @@ fun save_with_failure_diagnostic e probe diagnostic =
       val _ = if follows then scan_diagnostic e diagnostic else ()
       val _ = probe ()
       fun report () = if follows then () else diagnostic ()
+      fun save_prefix () = timed_hol_phase "holsave" (fn () =>
+        (* A standalone prefix save shortens the loaded heap hierarchy. *)
+        if follows andalso isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()) then
+          HolbuildProbePoints.in_forked_process (fn () => save_failed_prefix_checkpoint e)
+        else save_failed_prefix_checkpoint e)
     in
       if isSome (OS.Process.getEnv "HOLBUILD_EDIT_FAILURE") then
         (if HolbuildProbePoints.recording () andalso not (HolbuildProbePoints.enabled ())
@@ -1859,8 +1873,8 @@ fun save_with_failure_diagnostic e probe diagnostic =
          report ())
       else
         case early_failure_path e of
-            NONE => (save_failed_prefix_checkpoint e; report ())
-          | SOME path => (report (); signal_failure_ready path e; save_failed_prefix_checkpoint e)
+            NONE => (save_prefix (); report ())
+          | SOME path => (report (); signal_failure_ready path e; save_prefix ())
     end
 
 fun emit_step_failure_diagnostic label goals here outer e =
@@ -2940,9 +2954,9 @@ fun admit_scan_failure name goal e =
                    HolbuildProbePoints.finish_declarations ();
                    HolbuildProbePoints.load NONE;
                    scan_started := SOME at;
-                   scan_write "deadline" (LargeInt.toString (Time.toMicroseconds (Time.+ (at, limit))));
-                   if Time.>= (Time.now (), Time.+ (at, limit)) then stop_scan "limit" else ())
+                   scan_write "deadline" (LargeInt.toString (Time.toMicroseconds (Time.+ (at, limit)))))
                 else ()
+              val _ = check_scan_limit (Time.now ())
             in
               scan_report := NONE;
               failed_goal_state_printed_ref := false;

@@ -77,15 +77,14 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
         if tag == b"edit-build":
             registered = json.loads(payload)
             tag, payload = next_frame(b"S" if refuse_build else b"A")
-        if worker_failure:
-            assert tag == b"status" and payload == b"failed", (tag, payload)
-            connection.sendall(b"A")
-            return None, None, registered
-
         while tag == b"edit-failure":
             assert on_failure is not None, payload
             on_failure(json.loads(payload))
             tag, payload = next_frame()
+        if worker_failure:
+            assert tag == b"status" and payload == b"failed", (tag, payload)
+            connection.sendall(b"A")
+            return None, None, registered
         assert tag == b"edit-result", (tag, payload)
         result = json.loads(payload)
         on_verdict(result)
@@ -403,6 +402,11 @@ if shared_memory.is_dir() and os.access(shared_memory, os.W_OK) and shared_memor
         build(scratch_seed, "evicted", expected=1)
         edit(scratch_proof.replace(b"if false then\n", b"if true then\n"), scratch_seed, "evicted",
              previous=scratch_proof, worker_failure="a scratch input left the worker's cache")
+        scratch_reports = []
+        edit(scratch_proof.replace(b"if false then\n", b"if true then\n"), scratch_seed, "evicted",
+             previous=scratch_proof, worker_failure="a scratch input left the worker's cache",
+             request_extra=b"scan_failures=5\n", on_failure=scratch_reports.append)
+        assert [report["theorem"] for report in scratch_reports] == ["edited"], scratch_reports
 
 SCRIPT.write_bytes(PASSED)
 passing_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
