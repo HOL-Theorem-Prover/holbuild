@@ -148,7 +148,7 @@ and `goal_log`, the ordinary goal report including its header and all rendered
 goals. An edit request with `goal_differences=true` shows later goals as
 differences from the first, as with `build --goal-differences`. The field
 defaults to `false`. A request with `goal_differences=true` returns
-`unavailable` if the seed spec names a holbuild release older than 0.15.87.
+`unavailable` if the seed spec names a holbuild release older than 0.15.88.
 An empty list or string denotes absent handles or goal output. Older drivers
 omit these fields. The verdict anchors calls to its revision and
 checkout as soon as the frame arrives. The coordinator holds those calls
@@ -189,6 +189,9 @@ completion endpoints refuse it, and ordinary build hints have no effect.
 
 - Capable workers set `accept_calls: true` on `POST /v1/work/claim` to wait
   for either a build or a proof call and receive at most one lease.
+- Only workers that set `accept_goal_differences: true` alongside
+  `accept_edits: true` on either claim endpoint can claim an edit that sets
+  `goal_differences=true`.
 - `POST /v1/call-work/claim` takes a worker report in the same shape as the
   build claim. Check host memory before asking and report a refusal with
   `host.memory_short: true`. The reply is HTTP 204 when no call can be

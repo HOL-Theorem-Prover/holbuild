@@ -121,17 +121,21 @@ async def call_claim(
     tier: str = "standard",
     worker: str | None = None,
     accept_edits: bool = False,
+    accept_goal_differences: bool = False,
+    via_work: bool = False,
     rank: int = 0,
 ) -> httpx.Response:
     return await http.post(
-        "/v1/call-work/claim",
+        "/v1/work/claim" if via_work else "/v1/call-work/claim",
         json={
             "tier": tier,
             "also_claim": ["standard"] if tier != "standard" else [],
             "worker": worker or f"{host}-{uuid4().hex[:8]}",
             "host": asdict(make_host_report(host, memory_short=memory_short, rank=rank)),
             "kind": kind,
+            "accept_calls": True,
             "accept_edits": accept_edits,
+            **({"accept_goal_differences": True} if accept_goal_differences else {}),
             "host_workers": 32 if kind == "check" else None,
         },
         headers=WORKER,
@@ -1772,9 +1776,9 @@ async def test_worker_reports_source_unavailable(
     [
         ("0.15.78", "", False),
         ("0.15.79", "", True),
-        ("0.15.86", "false", True),
-        ("0.15.86", "true", False),
-        ("0.15.87", "true", True),
+        ("0.15.87", "false", True),
+        ("0.15.87", "true", False),
+        ("0.15.88", "true", True),
     ],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
@@ -1803,7 +1807,18 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
             f"source={text.hex()}\nprepare=false\n{goal_format}"
         ),
     )
-    response = await call_claim(http, worker="edit-worker", accept_edits=True)
+    opted_in = goal_differences == "true"
+    if opted_in:
+        for via_work in (False, True):
+            legacy = await call_claim(http, accept_edits=True, via_work=via_work)
+            assert legacy.status_code == 204
+    response = await call_claim(
+        http,
+        worker="edit-worker",
+        accept_edits=True,
+        accept_goal_differences=opted_in,
+        via_work=opted_in and edit_driver,
+    )
     response.raise_for_status()
     claim = CallClaim.from_wire(response.json())
     assert str(claim.call_id) == call_id and claim.previous_source == point.file

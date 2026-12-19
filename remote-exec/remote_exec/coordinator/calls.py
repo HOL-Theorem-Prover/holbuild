@@ -124,6 +124,7 @@ class _ClaimPage:
     host: str
     checks_only: bool
     accept_edits: bool
+    accept_goal_differences: bool
     rank: int
     ready_at: datetime
     call_id: UUID
@@ -392,11 +393,12 @@ class CallCoordinator:
                 target=anchor.host,
                 producer_wait=producer_wait,
                 edit=edit,
+                goal_differences=edit and request.goal_differences == "true",
                 edit_seed=anchor if edit else None,
                 probe_source=anchor.probe_source,
             ).model_dump_json()
             carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
-            theory = request.theory if isinstance(request, EditRequest) else "call"
+            theory = request.theory if edit else "call"
             await conn.execute(q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control, carrier, theory)))
             if not producer_wait:
                 await conn.execute(q.NOTIFY_READY)
@@ -506,6 +508,7 @@ class CallCoordinator:
         disconnected: Callable[[], Awaitable[bool]],
         *,
         accept_edits: bool = False,
+        accept_goal_differences: bool = False,
     ) -> CallClaim | None:
         host = report.id
         if q.TIER not in tiers or report.memory_short is None or not self._worker_available(host, worker, kind):
@@ -513,7 +516,15 @@ class CallCoordinator:
         reading = r.ClaimReading(host, report.rank, tiers, self._clock(), report.mem_available)
         cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0))
         while not await disconnected():
-            scan = _ClaimPage(host, kind == "check", accept_edits, cursor.rank, cursor.ready_at, cursor.call_id)
+            scan = _ClaimPage(
+                host,
+                kind == "check",
+                accept_edits,
+                accept_goal_differences,
+                cursor.rank,
+                cursor.ready_at,
+                cursor.call_id,
+            )
             async with self._engine.connect() as conn:
                 ready = await conn.execute(q.CALLS_READY, vars(scan))
                 page = [_Ready.model_validate(row) for row in ready.mappings()]
@@ -614,10 +625,8 @@ class CallCoordinator:
             kind,
         )
         if edit:
-            goal_differences = request.goal_differences == "true"
             await conn.execute(q.LAST_CLAIM, vars(_Key(call_id)))
         else:
-            goal_differences = False
             result = await conn.execute(q.PROOF_CLAIM, vars(_ProofClaim(call_id, worker)))
             call.control.saver_hold_end_at = call.saver_hold_end(result.scalar_one())
         leased_at = await r.record_grant(conn, grant, self._settings.lease_seconds)
@@ -640,7 +649,7 @@ class CallCoordinator:
             previous_source=anchor.previous_source if edit else None,
             local_spec=anchor.probe_source is not None,
             trace=call.claim_trace(request, leased_at),
-            goal_differences=goal_differences,
+            goal_differences=call.control.goal_differences,
         )
 
     async def _claim_anchor(
