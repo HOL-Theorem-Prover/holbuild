@@ -149,6 +149,7 @@ goals. An edit request with `goal_differences=true` shows later goals as
 differences from the first, as with `build --goal-differences`. The field
 defaults to `false`. A request with `goal_differences=true` returns
 `unavailable` if the seed spec names a holbuild release older than 0.15.88.
+Follow the [coordinator rollout and rollback order](README.md#rolling-out-edit-check-goal-differences) before sending this field.
 An empty list or string denotes absent handles or goal output. Older drivers
 omit these fields. The verdict anchors calls to its revision and
 checkout as soon as the frame arrives. The coordinator holds those calls
