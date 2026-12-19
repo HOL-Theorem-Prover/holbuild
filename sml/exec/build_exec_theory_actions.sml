@@ -273,15 +273,16 @@ fun checkpoint_publisher store family base =
             val target = Path.concat (directory, sha)
             fun matches file ident = Storage.matches_toolchain_binding scanned file pin ident
             val inherited = from_store andalso getOpt (Option.map (matches real) settled, false)
-            fun verify file =
+            fun verify invalid file =
               if isSome (Storage.state_ident file) andalso HolbuildHash.file_sha256 file = sha then ()
-              else raise Base.Error ("invalid installed checkpoint copy: " ^ sha)
+              else raise invalid ("invalid installed checkpoint copy: " ^ sha)
             fun copy dst =
               (if from_store then immutable dst else Base.copy_binary real dst;
                if from_install andalso not (getOpt (Option.map (Storage.same_state_ident pin) stamp, false))
                then raise Base.Error "the installed HOL state changed while saving the checkpoint" else ();
-               if from_install andalso isSome settled then () else verify dst)
-            val _ = if write_checked_state store family sha copy then () else verify target
+               if from_install andalso isSome settled then ()
+               else verify (if from_store then Storage.UnusableState else Base.Error) dst)
+            val _ = if write_checked_state store family sha copy then () else verify Base.Error target
             fun bind ident =
               if not (matches target ident) andalso
                  (from_install orelse inherited orelse HolbuildHash.file_sha256 pin = sha) andalso
@@ -509,7 +510,7 @@ fun publish_probe_point store family publish_chain {restored, deps_heap} sidecar
     ignore (publish_probe_generation generation contents);
     Base.remove_checkpoint (base ^ ".save");
     Base.remove_file sidecar
-  end handle Storage.UnreadableState msg => raise Base.Error msg
+  end handle Storage.UnusableState msg => raise Base.Error msg
 
 fun publish_probe_reference store family publish_chain ancestry points_dir name announce =
   let val sidecar = Path.concat (points_dir, name ^ ".point")

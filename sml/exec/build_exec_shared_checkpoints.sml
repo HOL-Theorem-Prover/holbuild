@@ -884,7 +884,7 @@ struct
                                modules = modules, parents = parents}) end
                             else best
                         | NONE => best
-                    end handle CheckpointStorage.UnreadableState _ => best
+                    end handle CheckpointStorage.UnusableState _ => best
                              | IO.Io _ => best | OS.SysErr _ => best | Base.Error _ => best)
               | _ => best
           fun select () =
@@ -990,7 +990,7 @@ struct
                   in SOME {start = start, boundary = boundary, prefix = prefix, kind = kind, deps_key = deps_key,
                            deps_output_key = deps_output_key, parents = parents, modules = modules,
                            files = files, reference = reference} end
-                  handle CheckpointStorage.UnreadableState _ => NONE
+                  handle CheckpointStorage.UnusableState _ => NONE
                 fun copy_context (_, files) =
                   let
                     val (sidecars, states) = List.partition (String.isSuffix ".ok" o #1) files
@@ -1011,7 +1011,7 @@ struct
                          checked := Redblackset.add (!checked, sha))
                     fun readable (state : state) =
                       (List.app check (#files state); true)
-                      handle CheckpointStorage.UnreadableState _ => false
+                      handle CheckpointStorage.UnusableState _ => false
                   in (List.filter readable valid, List.filter readable prior_points) end
               in
                 if previous = family then keep_current ()
@@ -1062,7 +1062,7 @@ struct
           (fn () => publish (if carry_previous then read slot else NONE)))
     in
       Option.app (trace_declarations generation) record
-    end handle CheckpointStorage.UnreadableState msg => raise Base.Error msg
+    end handle CheckpointStorage.UnusableState msg => raise Base.Error msg
 end
 
 type shared_context =

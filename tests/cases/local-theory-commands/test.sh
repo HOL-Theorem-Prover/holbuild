@@ -1090,26 +1090,41 @@ for steps, failing in (('FAIL_TAC "seed"', True),
 
         failed_index = index.read_bytes()
         failed_source = second_script.read_bytes()
+        def check_repair(tactic):
+            try:
+                second_script.write_text(edit_source.replace('FAIL_TAC "seed"', tactic))
+                repaired_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+                repaired = session_run(second_root, second_cache, "--edit-base-sha", source_sha,
+                                       session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, env=edit_env)
+                assert repaired["resume_kind"] != "failed_prefix", repaired
+                assert (objects / "src/SessionTheory.dat").is_file()
+                repaired_index = index.read_text()
+                assert f"source={repaired_sha}\n" in repaired_index, repaired_index
+                assert not any(line.startswith("failed-step ") for line in repaired_index.splitlines()), repaired_index
+                second_script.write_bytes(second_script.read_bytes() + b"\nval _ = ();\n")
+                after_repair = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", repaired_sha,
+                                           session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, env=edit_env)
+                assert after_repair["resume_kind"] == "context", after_repair
+            finally:
+                second_script.write_bytes(failed_source)
+                index.write_bytes(failed_index)
+
         legacy_leaf.rename(legacy)
         try:
             legacy_leaf.write_bytes(b"truncated checkpoint")
-            second_script.write_text(edit_source.replace('FAIL_TAC "seed"', "simp[]"))
-            repaired_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
-            repaired = session_run(second_root, second_cache, "--edit-base-sha", source_sha,
-                                   session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, env=edit_env)
-            assert repaired["resume_kind"] != "failed_prefix", repaired
-            assert (objects / "src/SessionTheory.dat").is_file()
-            repaired_index = index.read_text()
-            assert f"source={repaired_sha}\n" in repaired_index, repaired_index
-            assert not any(line.startswith("failed-step ") for line in repaired_index.splitlines()), repaired_index
-            second_script.write_bytes(second_script.read_bytes() + b"\nval _ = ();\n")
-            after_repair = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", repaired_sha,
-                                       session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, env=edit_env)
-            assert after_repair["resume_kind"] == "context", after_repair
+            check_repair("simp[]")
         finally:
             legacy.replace(legacy_leaf)
-            second_script.write_bytes(failed_source)
-            index.write_bytes(failed_index)
+
+        damaged_root = generation.parent / ("a" * 64)
+        legacy_generation = generation.read_text()
+        try:
+            damaged_root.write_bytes(b"truncated installed checkpoint")
+            generation.write_text(legacy_generation.replace(f"state {chain[-1].name}\n", f"state {damaged_root.name}\n"))
+            check_repair("simp[] (* repair with a damaged installed ancestor *)")
+        finally:
+            generation.write_text(legacy_generation)
+            damaged_root.unlink()
 
     if "second edit" in steps or not failing:
         current_index = index.read_bytes()

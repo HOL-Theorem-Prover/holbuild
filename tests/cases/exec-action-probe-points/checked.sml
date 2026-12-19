@@ -96,6 +96,8 @@ fun check_installed_state_publication () =
         val cached = Actions.store_path store previous sha
         val publish = Actions.checkpoint_publisher store next base_state
         val stamp = valOf (Storage.state_ident root)
+        fun rejects_inherited () =
+          (ignore (publish [cached]); false) handle Storage.UnusableState _ => true
       in
         Storage.with_store_family_lease store previous (fn () =>
           Storage.with_store_family_lease store next (fn () =>
@@ -103,7 +105,7 @@ fun check_installed_state_publication () =
              Base.write_text cached "wrong inherited checkpoint contents";
              Storage.bind_toolchain_state cached root stamp;
              assert "a carried installed state is verified even with a matching installed-file stamp"
-               (rejects publish cached andalso not (Storage.file_exists (Actions.store_path store next sha))))))
+               (rejects_inherited () andalso not (Storage.file_exists (Actions.store_path store next sha))))))
       end
   in
     check_carried ();
