@@ -12,85 +12,56 @@ trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
-marker=$tmpdir/suffix-ready
 write_simple_project "$project" failed-prefix-resume-overflow
 
-# A failed prefix's metadata lists, for every successful leaf, the events
-# before it, so it grows with leaves times events.  Here 200 goals each run
-# a TRY (FIRST ...) twice before the failing step: about 600 leaves and 14 MB
-# of metadata.  The resume script used to carry it as a string literal,
-# whose compilation took about 7 s here and, at eight times the size,
-# overflowed the compiler's stack ("Unable to increase stack").
-conjuncts() {
-  local i
-  for ((i = 0; i < 200; i++)); do
-    ((i > 0)) && printf ' /\\ '
-    printf 'f x%d y%d <> 0' "$i" "$i"
-  done
-}
-
-cat > "$project/src/AScript.sml" <<SML
+# Repeating TRY over many goals records thousands of leaves and events.
+# Serializing cumulative history per leaf used hundreds of MB of sidecar
+# metadata and much more heap on resume, before any tactic timeout applied.
+write_script() {
+  cat > "$project/src/AScript.sml" <<SML
 Theory A
 
-Datatype:
-  r = RA num | RB (num option) | RC
-End
-
-Definition f_def:
-  f x y = case x of
-            RA n => if n = 0 then 1 else (case y of NONE => 2 | SOME m => if m = n then 3 else 4)
-          | RB NONE => 5
-          | RB (SOME k) => (if k < 3 then 6 else case y of NONE => 7 | SOME _ => 8)
-          | RC => 9
-End
-
-fun suffix_tac (asl, goal) =
-  if OS.FileSys.access ("$marker", []) then
-    ALL_TAC (asl, goal)
-  else
-    let
-      val out = TextIO.openOut "$marker"
-      val _ = TextIO.closeOut out
-    in
-      raise Fail "seed suffix failure"
-    end;
+val many_tac = HolbuildTacticCompat.lift_tactic (fn g =>
+  (List.tabulate (1000, fn _ => g), fn ths => hd ths));
 
 Theorem many_leaves:
-  $(conjuncts)
+  T
 Proof
-  rpt conj_tac >> simp [f_def] >>
-  TRY (FIRST [CASE_TAC,IF_CASES_TAC]) >> simp [] >>
-  TRY (FIRST [CASE_TAC,IF_CASES_TAC]) >> simp [] >>
-  suffix_tac >>
-  rpt (FIRST [CASE_TAC,IF_CASES_TAC] >> simp [])
+  many_tac >> TRY ALL_TAC >> TRY ALL_TAC >> TRY ALL_TAC >>
+  TRY ALL_TAC >> TRY ALL_TAC >> TRY ALL_TAC >>
+  $1
 QED
 SML
+}
 
+build() {
+  (cd "$project" && timeout 120 "$HOLBUILD_BIN" build --tactic-timeout 2.5 "$@" ATheory)
+}
+
+write_script 'FAIL_TAC "seed suffix failure"'
 seed_log=$tmpdir/seed.log
-if (cd "$project" && "$HOLBUILD_BIN" build ATheory) >"$seed_log" 2>&1; then
+if build >"$seed_log" 2>&1; then
   echo "expected seed build to fail" >&2
   exit 1
 fi
 require_grep "seed suffix failure" "$seed_log"
+checkpoint=$(find "$project/.holbuild/checkpoints" -name 'many_leaves_failed_prefix.save' -print -quit)
+require_file "$checkpoint.meta"
+require_grep '^step_count=6001$' "$checkpoint.meta"
+if (($(wc -c <"$checkpoint.meta") > 4096)); then
+  echo "large proof checkpoint metadata did not stay compact" >&2
+  exit 1
+fi
 
+write_script 'ACCEPT_TAC TRUTH'
 resume_log=$tmpdir/resume.log
-if ! (cd "$project" && "$HOLBUILD_BIN" build ATheory) >"$resume_log" 2>&1; then
+if ! build >"$resume_log" 2>&1; then
   cat "$resume_log" >&2
-  echo "failed-prefix resume with large metadata failed" >&2
   exit 1
 fi
 require_grep "from: failed-prefix checkpoint in many_leaves" "$resume_log"
-
-# holreplay runs from the installed plan to the resumed theorem's call:
-# compiling its declaration, which takes milliseconds without the metadata.
 build_log=$project/.holbuild/logs/current/failed-prefix-resume-overflow/ATheory/build.log
-replay_ms=$(sed -n 's/.* holreplay=\([0-9]*\).*/\1/p' "$build_log" | tail -n 1)
-if [[ -z "$replay_ms" ]]; then
-  cat "$build_log" >&2
-  echo "no holreplay phase in the resumed build's log" >&2
-  exit 1
-fi
-if ((replay_ms > 1000)); then
-  echo "compiling the resumed theorem's declaration took ${replay_ms} ms" >&2
-  exit 1
-fi
+require_grep 'holreplayedn=1[[:space:]]' "$build_log"
+
+# The same proof and tactic budget must succeed without its saved prefix.
+build --force=theory --skip-checkpoints >"$tmpdir/fresh.log" 2>&1

@@ -74,9 +74,21 @@ type leaf_snapshot = {count : int, prefix_end : int, path : HolbuildProofIr.proo
                       sig_text : string * string, prefix_signature : string option,
                       history_count : int}
 val successful_leaf_snapshots_ref = ref ([] : (unit -> leaf_snapshot) list)
-(* Frame stacks are stored innermost-first, matching current_frames_ref push/pop order.
-   Dynamic events are accumulated newest-first internally; metadata stores them in
-   chronological order and resume_events_ref consumes that chronological stream. *)
+type failed_prefix_metadata =
+  {step_count : int, prefix_end : int, path : HolbuildProofIr.proof_path,
+   focus : int list, leaf_signature : (string * string) option,
+   prefix_signature : string option, history_count : int,
+   events : HolbuildProofIr.dynamic_event list, frames : structural_frame list,
+   leaves : leaf_snapshot list}
+
+val saved_prefix_ref = ref (NONE : (string * failed_prefix_metadata) option)
+val failed_point_metadata = ref (NONE : string option)
+
+fun clear_saved_prefix () =
+  (saved_prefix_ref := NONE; failed_point_metadata := NONE)
+
+(* Frames and saved events share the runtime's stack order. Replay consumes events
+   oldest first. *)
 val dynamic_events_ref = ref ([] : HolbuildProofIr.dynamic_event list)
 val resume_events_ref = ref ([] : HolbuildProofIr.dynamic_event list)
 val failed_step_end_ref = ref NONE : int option ref
@@ -591,81 +603,6 @@ fun dynamic_event_text event =
 
 fun int_list_text xs = String.concatWith "," (map Int.toString xs)
 
-fun parse_int_list_text "" = SOME []
-  | parse_int_list_text text =
-      let
-        fun loop [] acc = SOME (rev acc)
-          | loop (part :: rest) acc =
-              case strict_nonnegative_int part of
-                  SOME n => loop rest (n :: acc)
-                | NONE => NONE
-      in loop (String.fields (fn c => c = #",") text) [] end
-
-fun structural_frame_text frame =
-  case frame of
-      EachFrame (path, iter, remaining, prior) =>
-        "each\t" ^ path_text path ^ "\t" ^ Int.toString iter ^ "\t" ^ Int.toString remaining ^ "\t" ^ int_list_text prior
-    | CaseFrame (path, n, remaining, prior) =>
-        "case\t" ^ path_text path ^ "\t" ^ Int.toString n ^ "\t" ^ Int.toString remaining ^ "\t" ^ int_list_text prior
-
-fun parse_path_component text =
-  case text of
-      "select" => SOME HolbuildProofIr.PathSelect
-    | "try" => SOME HolbuildProofIr.PathTry
-    | _ =>
-        (case String.fields (fn c => c = #":") text of
-             ["step", n] => Option.map HolbuildProofIr.PathStep (strict_nonnegative_int n)
-           | ["each", n] => Option.map HolbuildProofIr.PathEach (strict_nonnegative_int n)
-           | ["case", n] => Option.map HolbuildProofIr.PathCase (strict_positive_int n)
-           | ["alternative", n] => Option.map HolbuildProofIr.PathAlternative (strict_positive_int n)
-           | ["repeat", n] => Option.map HolbuildProofIr.PathRepeat (strict_nonnegative_int n)
-           | _ => NONE)
-
-fun parse_path_text "" = SOME []
-  | parse_path_text text =
-      let
-        fun loop [] acc = SOME (rev acc)
-          | loop (part :: rest) acc =
-              case parse_path_component part of
-                  SOME component => loop rest (component :: acc)
-                | NONE => NONE
-      in loop (String.fields (fn c => c = #"/") text) [] end
-
-fun parse_structural_frame_text text =
-  case String.fields (fn c => c = #"\t") text of
-      ["each", path_text', iter_text, remaining_text, prior_text] =>
-        (case (parse_path_text path_text', strict_nonnegative_int iter_text, strict_positive_int remaining_text,
-               parse_int_list_text prior_text) of
-             (SOME path, SOME iter, SOME remaining, SOME prior) => SOME (EachFrame (path, iter, remaining, prior))
-           | _ => NONE)
-    | ["case", path_text', n_text, remaining_text, prior_text] =>
-        (case (parse_path_text path_text', strict_positive_int n_text, strict_positive_int remaining_text,
-               parse_int_list_text prior_text) of
-             (SOME path, SOME n, SOME remaining, SOME prior) => SOME (CaseFrame (path, n, remaining, prior))
-           | _ => NONE)
-    | _ => NONE
-
-fun parse_dynamic_event_text text =
-  case String.fields (fn c => c = #"\t") text of
-      ["choice", path_text', n_text] =>
-        (case (parse_path_text path_text', strict_positive_int n_text) of
-             (SOME path, SOME n) => SOME (HolbuildProofIr.ChoiceEvent (path, n))
-           | _ => NONE)
-    | ["try", path_text', taken_text] =>
-        (case (parse_path_text path_text', taken_text) of
-             (SOME path, "1") => SOME (HolbuildProofIr.TryEvent (path, true))
-           | (SOME path, "0") => SOME (HolbuildProofIr.TryEvent (path, false))
-           | _ => NONE)
-    | ["repeat-iter", path_text', n_text] =>
-        (case (parse_path_text path_text', strict_nonnegative_int n_text) of
-             (SOME path, SOME n) => SOME (HolbuildProofIr.RepeatIterEvent (path, n))
-           | _ => NONE)
-    | ["repeat-stop", path_text', n_text] =>
-        (case (parse_path_text path_text', strict_nonnegative_int n_text) of
-             (SOME path, SOME n) => SOME (HolbuildProofIr.RepeatStopEvent (path, n))
-           | _ => NONE)
-    | _ => NONE
-
 fun path_has_prefix prefix path =
   let
     fun loop [] _ = true
@@ -768,61 +705,6 @@ fun node_at_path plan target =
            | HolbuildProofIr.PathRepeat _ :: rest => step_at_path plan (rev rest)
            | _ => NONE)
 
-fun step_signature_text step =
-  HolbuildProofIr.step_kind step ^ "\t" ^ String.toString (HolbuildProofIr.step_program step)
-
-fun encode_metadata_list xs = String.toString (String.concatWith "|" xs)
-fun decode_metadata_list text =
-  Option.map (fn decoded => if decoded = "" then [] else String.fields (fn c => c = #"|") decoded)
-             (String.fromString text)
-
-fun leaf_snapshot_text ({count, prefix_end, path, focus, frames, events,
-                         sig_text = (kind, program), prefix_signature, history_count} : leaf_snapshot) =
-  String.concat [Int.toString count, "\t", Int.toString prefix_end, "\t",
-                 path_text path, "\t", int_list_text focus, "\t",
-                 encode_metadata_list (map structural_frame_text frames), "\t",
-                 encode_metadata_list (map dynamic_event_text events), "\t",
-                 Option.getOpt(prefix_signature, ""), "\t", Int.toString history_count, "\t",
-                 kind, "\t", String.toString program]
-
-fun parse_step_signature_text text =
-  case String.fields (fn c => c = #"\t") text of
-      kind :: rest => Option.map (fn program => (kind, program)) (String.fromString (String.concatWith "\t" rest))
-    | [] => NONE
-
-fun parse_leaf_snapshot_text text =
-  case String.fields (fn c => c = #"\t") text of
-      count_text :: end_text :: path_text' :: focus_text :: frames_text :: events_text :: prefix_signature :: history_text :: kind :: [program_text] =>
-        (case (strict_positive_int count_text, strict_nonnegative_int end_text,
-               parse_path_text path_text', parse_int_list_text focus_text,
-               decode_metadata_list frames_text, decode_metadata_list events_text,
-               strict_nonnegative_int history_text, String.fromString program_text) of
-             (SOME count, SOME prefix_end, SOME path, SOME focus, SOME frame_texts, SOME event_texts,
-              SOME history_count, SOME program) =>
-               let
-                 fun parse_frames [] acc = SOME (rev acc)
-                   | parse_frames (frame_text :: more) acc =
-                       (case parse_structural_frame_text frame_text of
-                            SOME frame => parse_frames more (frame :: acc)
-                          | NONE => NONE)
-                 fun parse_events [] acc = SOME (rev acc)
-                   | parse_events (event_text :: more) acc =
-                       (case parse_dynamic_event_text event_text of
-                            SOME event => parse_events more (event :: acc)
-                          | NONE => NONE)
-               in
-                 case (parse_frames frame_texts [], parse_events event_texts []) of
-                     (SOME frames, SOME events) =>
-                       SOME ({count = count, prefix_end = prefix_end, path = path,
-                              focus = focus, frames = frames, events = events,
-                              sig_text = (kind, program),
-                              prefix_signature = if prefix_signature = "" then NONE else SOME prefix_signature,
-                              history_count = history_count} : leaf_snapshot)
-                   | _ => NONE
-               end
-           | _ => NONE)
-    | _ => NONE
-
 (* The .meta and .prefix texts of a failed-prefix checkpoint at the current
    step.  Limits the proof history to what the metadata needs, so call it just
    before saving the heap. *)
@@ -830,40 +712,33 @@ fun failed_prefix_texts () =
   let
     val prefix_end = !successful_prefix_end_ref
     val step_count = !successful_step_count_ref
-    val leaf_signature_lines =
-      case (!active_plan_ref, step_count, !successful_path_ref) of
-          (SOME plan, n, path) =>
-            if n = 0 then []
-            else (case step_at_path plan path of
-                      SOME step => ["leaf_signature=" ^ step_signature_text step ^ "\n"]
-                    | NONE => [])
-        | _ => []
-    fun leaf_line snap = "leaf=" ^ leaf_snapshot_text snap ^ "\n"
-    val (prefix_signature_lines, leaf_lines) =
-      case !successful_leaf_snapshots_ref of
-          [] => ([], [])
-        | latest :: rest =>
-            let
-              val snap = latest ()
-              val signature_lines =
-                case #prefix_signature snap of
-                    SOME saved_signature => ["prefix_signature=" ^ saved_signature ^ "\n"]
-                  | NONE => []
-            in
-              (signature_lines,
-               List.foldl (fn (snapshot, lines) => leaf_line (snapshot ()) :: lines)
-                          [leaf_line snap] rest)
-            end
+    val leaves = map (fn snapshot => snapshot ()) (!successful_leaf_snapshots_ref)
+    val _ = successful_leaf_snapshots_ref := map (fn leaf => fn () => leaf) leaves
+    val leaf_signature =
+      case leaves of [] => NONE | leaf :: _ => SOME (#sig_text leaf)
+    val prefix_signature =
+      case leaves of [] => NONE | leaf :: _ => #prefix_signature leaf
+    val metadata : failed_prefix_metadata =
+      {step_count = step_count, prefix_end = prefix_end, path = !successful_path_ref,
+       focus = !successful_branch_tail_counts_ref, leaf_signature = leaf_signature,
+       prefix_signature = prefix_signature, history_count = !history_step_count_ref,
+       events = !dynamic_events_ref, frames = !successful_frames_ref, leaves = rev leaves}
+    val max_prefix_end = List.foldl (fn (leaf, n) => Int.max (#prefix_end leaf, n)) 0 leaves
     val meta_text =
-      String.concat (["proof_ir_failed_prefix_version=5\n",
+      String.concat (["proof_ir_failed_prefix_version=6\n",
                       "step_count=", Int.toString step_count, "\n",
                       "prefix_end=", Int.toString prefix_end, "\n",
-                      "path=", path_text (!successful_path_ref), "\n",
-                      "focus=", int_list_text (!successful_branch_tail_counts_ref), "\n",
-                      "history_count=", Int.toString (!history_step_count_ref), "\n"] @
-                     leaf_signature_lines @ prefix_signature_lines @ leaf_lines @
-                     map (fn frame => "frame=" ^ structural_frame_text frame ^ "\n") (!successful_frames_ref) @
-                     map (fn event => "event=" ^ dynamic_event_text event ^ "\n") (rev (!dynamic_events_ref)))
+                      "max_prefix_end=", Int.toString max_prefix_end, "\n",
+                      "path=", path_text (#path metadata), "\n",
+                      "focus=", int_list_text (#focus metadata), "\n",
+                      "history_count=", Int.toString (#history_count metadata), "\n"] @
+                     (case leaf_signature of
+                          SOME (kind, program) => ["leaf_signature=" ^ kind ^ "\t" ^ String.toString program ^ "\n"]
+                        | NONE => []) @
+                     (case prefix_signature of
+                          SOME signature' => ["prefix_signature=" ^ signature' ^ "\n"]
+                        | NONE => []))
+    val _ = saved_prefix_ref := SOME (meta_text, metadata)
     val _ =
       (case !proof_history_ref of
            NONE => ()
@@ -872,8 +747,6 @@ fun failed_prefix_texts () =
   in
     (meta_text, String.substring(!active_tactic_text_ref, 0, prefix_end))
   end
-
-val failed_point_metadata = ref (NONE : string option)
 
 (* A failed prefix lists, after its version line, the proof inputs (tactic
    text, checkpoint .ok text, whose proof_timeout line holds the step budget,
@@ -908,8 +781,7 @@ fun with_timeout_marker NONE meta = meta
         else String.concat [Substring.string version, "\n", marker, "\n", Substring.string rest]
       end
 
-(* The prefix stays.  Its .meta is streamed, since it can be large, into a
-   renamed copy, since the old file may be a link into a shared store. *)
+(* Replace the sidecar rather than modifying a possible shared-store link. *)
 fun mark_failed_prefix_timeout path marker =
   let
     val meta = path ^ ".meta"
@@ -1086,7 +958,8 @@ fun begin_theorem (kind, name, start, tactic_text, context_path, context_ok,
   end
 
 fun finish_theorem_declaration () =
-  (theorem_info_ref := NONE;
+  (clear_saved_prefix ();
+   theorem_info_ref := NONE;
    active_plan_ref := NONE;
    case !context_info_ref of
        NONE => ()
@@ -2585,7 +2458,7 @@ fun run_built_steps resume_after_path display_index steps =
             (* Share the event list tail and hash the prefix only if saved. *)
             fun snapshot () =
               {count = count, prefix_end = prefix_end, path = path, focus = focus,
-               frames = frames, events = rev events, history_count = history_count,
+               frames = frames, events = events, history_count = history_count,
                sig_text = (HolbuildProofIr.step_kind proof_step, HolbuildProofIr.step_program proof_step),
                prefix_signature =
                  Option.map HolbuildSha256.string_hex
@@ -2891,7 +2764,8 @@ fun run_structural_steps display_index steps = run_structural_steps_with_resume 
 fun run_steps_from_path path display_index steps = run_structural_steps_with_resume (SOME path) display_index steps
 
 fun run_steps steps =
-  (successful_step_count_ref := 0;
+  (clear_saved_prefix ();
+   successful_step_count_ref := 0;
    successful_prefix_end_ref := 0;
    current_path_ref := [];
    successful_path_ref := [];
@@ -2922,6 +2796,12 @@ fun finish_proof name plan run top =
        top () handle e => report_finish_failure name plan e)
   in
     reset_built_leaves ();
+    clear_saved_prefix ();
+    successful_leaf_snapshots_ref := [];
+    dynamic_events_ref := [];
+    successful_frames_ref := [];
+    resume_frames_ref := [];
+    resume_events_ref := [];
     th
   end
   handle e => (reset_built_leaves (); HolbuildProbePoints.abort_declaration ();
@@ -3057,86 +2937,28 @@ fun termination_tactic name start tactic_text plan original_tac factories checkp
     handle e => (clear (); raise e)
   end)
 
-fun metadata_value key lines =
-  let val prefix = key ^ "="
-  in case List.find (String.isPrefix prefix) lines of
-         SOME line => SOME (String.extract(line, size prefix, NONE))
-       | NONE => NONE
-  end
-
-fun parse_failed_prefix_metadata text =
-  let val lines = String.tokens (fn c => c = #"\n") text
-      val event_prefix = "event="
-      val frame_prefix = "frame="
-      val leaf_prefix = "leaf="
-      val event_texts = List.mapPartial (fn line =>
-        if String.isPrefix event_prefix line then SOME (String.extract(line, size event_prefix, NONE)) else NONE) lines
-      val frame_texts = List.mapPartial (fn line =>
-        if String.isPrefix frame_prefix line then SOME (String.extract(line, size frame_prefix, NONE)) else NONE) lines
-      val leaf_texts = List.mapPartial (fn line =>
-        if String.isPrefix leaf_prefix line then SOME (String.extract(line, size leaf_prefix, NONE)) else NONE) lines
-      fun parse_events [] acc = SOME (rev acc)
-        | parse_events (event_text :: rest) acc =
-            case parse_dynamic_event_text event_text of
-                SOME event => parse_events rest (event :: acc)
-              | NONE => NONE
-      fun parse_frames [] acc = SOME (rev acc)
-        | parse_frames (frame_text :: rest) acc =
-            case parse_structural_frame_text frame_text of
-                SOME frame => parse_frames rest (frame :: acc)
-              | NONE => NONE
-      fun parse_leaf_snapshots [] acc = SOME (rev acc)
-        | parse_leaf_snapshots (leaf_text :: rest) acc =
-            case parse_leaf_snapshot_text leaf_text of
-                SOME leaf => parse_leaf_snapshots rest (leaf :: acc)
-              | NONE => NONE
+fun saved_failed_prefix_metadata text =
+  let
+    val saved = !saved_prefix_ref
+    val _ = clear_saved_prefix ()
+    val header = String.concatWith "\n"
+      (List.filter (not o String.isPrefix timeout_marker_key)
+        (String.fields (fn c => c = #"\n") text))
   in
-    case metadata_value "proof_ir_failed_prefix_version" lines of
-        SOME version =>
-          if version = "5" then
-            (case (metadata_value "step_count" lines,
-                   metadata_value "prefix_end" lines,
-                   metadata_value "path" lines,
-                   metadata_value "focus" lines,
-                   metadata_value "prefix_signature" lines,
-                   metadata_value "history_count" lines,
-                   parse_events event_texts [],
-                   parse_frames frame_texts [],
-                   parse_leaf_snapshots leaf_texts []) of
-                 (SOME count_text, SOME end_text, SOME path_text', SOME focus_text,
-                  prefix_signature, SOME history_text, SOME events, SOME frames, SOME leaves) =>
-                   (case (strict_nonnegative_int count_text, strict_nonnegative_int end_text,
-                          parse_path_text path_text', parse_int_list_text focus_text,
-                          strict_nonnegative_int history_text) of
-                        (SOME step_count, SOME prefix_end, SOME path, SOME focus, SOME history_count) =>
-                          let
-                            val leaf_signature =
-                              case metadata_value "leaf_signature" lines of
-                                  SOME text => parse_step_signature_text text
-                                | NONE => NONE
-                          in
-                            if step_count > 0 andalso
-                               (not (Option.isSome leaf_signature) orelse
-                                not (Option.isSome prefix_signature) orelse
-                                List.exists (fn ({prefix_signature, ...} : leaf_snapshot) =>
-                                               not (Option.isSome prefix_signature)) leaves) then NONE
-                            else SOME {step_count = step_count, prefix_end = prefix_end, path = path, focus = focus,
-                                       leaf_signature = leaf_signature, prefix_signature = prefix_signature,
-                                       history_count = history_count,
-                                       events = events, frames = frames, leaves = leaves}
-                          end
-                      | _ => NONE)
-               | _ => NONE)
-          else NONE
-      | _ => NONE
+    case saved of
+        SOME (expected, metadata) =>
+          if header = expected andalso
+             (#step_count metadata = 0 orelse
+              (Option.isSome (#leaf_signature metadata) andalso
+               Option.isSome (#prefix_signature metadata) andalso
+               List.all (fn ({prefix_signature, ...} : leaf_snapshot) =>
+                            Option.isSome prefix_signature) (#leaves metadata)))
+          then metadata
+          else raise Fail "invalid proof-ir failed-prefix metadata: header or signatures do not match saved state"
+      | NONE => raise Fail "invalid proof-ir failed-prefix metadata: missing saved state"
   end
 
-fun validate_failed_prefix_metadata plan (metadata : {step_count : int, prefix_end : int, path : HolbuildProofIr.proof_path,
-                                               focus : int list, leaf_signature : (string * string) option,
-                                               prefix_signature : string option, history_count : int,
-                                               events : HolbuildProofIr.dynamic_event list,
-                                               frames : structural_frame list,
-                                               leaves : leaf_snapshot list}) =
+fun validate_failed_prefix_metadata plan (metadata : failed_prefix_metadata) =
   let
     val path = #path metadata
     val _ = if #step_count metadata >= 0 andalso #prefix_end metadata >= 0 andalso
@@ -3383,10 +3205,7 @@ fun resume_failed_prefix kind name start metadata_text tactic_text failed_prefix
         let
           val _ = active_tactic_text_ref := tactic_text
           val plan = case !active_plan_ref of SOME p => p | NONE => raise Fail "internal error: proof-IR plan is not installed"
-          val metadata =
-            case parse_failed_prefix_metadata metadata_text of
-                SOME m => m
-              | NONE => raise Fail "invalid proof-ir failed-prefix metadata"
+          val metadata = saved_failed_prefix_metadata metadata_text
           val _ = ensure_history_limit (Int.max(HolbuildProofIr.display_step_count plan + 1,
                                                   #history_count metadata + 1))
           val _ =
@@ -3433,8 +3252,8 @@ fun resume_failed_prefix kind name start metadata_text tactic_text failed_prefix
              else [])
           val _ = branch_tail_count_ref := #focus metadata
           val _ = successful_branch_tail_counts_ref := #focus metadata
-          val _ = dynamic_events_ref := rev (#events metadata)
-          val _ = resume_events_ref := #events metadata
+          val _ = dynamic_events_ref := #events metadata
+          val _ = resume_events_ref := rev (#events metadata)
           val th =
             finish_proof name plan
               (fn () =>
@@ -3450,12 +3269,9 @@ fun resume_failed_prefix kind name start metadata_text tactic_text failed_prefix
     result
   end
 
-(* The resumed theorem's call: the gap since the last part, from the plan
-   to here, is the theorem's declaration (holreplay), and the resume's own
-   work outside its parts is holresume.  The metadata comes from the
-   checkpoint's .meta file, not a string literal in the script: it grows
-   with the steps times the events before each, and compiling it took
-   seconds and, past some size, overflowed the compiler's stack. *)
+(* The gap since the last part is the theorem's declaration (holreplay).
+   The rest of resume preparation is holresume. The sidecar binds the
+   restored heap's saved proof metadata. *)
 fun finish_saved_prefix metadata kind name start tactic_text failed_prefix_path failed_prefix_ok =
   (end_gap "holreplay";
    timed_hol_phase "holresume" (fn () =>
