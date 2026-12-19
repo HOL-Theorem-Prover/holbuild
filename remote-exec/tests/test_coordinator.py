@@ -4194,6 +4194,20 @@ async def test_batch_status_shows_each_actions_phase_timings_and_memory_peaks(ht
     }
 
 
+async def test_batch_status_returns_the_stored_spec_digest_for_each_action(
+    http: httpx.AsyncClient, coordinator: Coordinator,
+) -> None:
+    batch_id = await submit(http, ["a", "b"])
+    async with coordinator.engine.connect() as conn:
+        rows = await conn.execute(
+            sa.select(records.action_key, records.action_spec).where(records.action_batch == UUID(batch_id))
+        )
+        stored = dict(rows.tuples().all())
+
+    status = await batch(http, batch_id)
+    assert {action["input_key"]: action["spec_sha256"] for action in status["actions"]} == stored
+
+
 async def test_batch_status_reads_as_the_batch_s_fields(http: httpx.AsyncClient, coordinator: Coordinator) -> None:
     batch_id = await submit(http, ["a", "b"])
     token = await claim_named(http, "a", worker="w1")
