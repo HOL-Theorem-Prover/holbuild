@@ -774,11 +774,31 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let
         val file = HolbuildTempPath.temporary "edit-source"
         val blob = {hash = hash, src = file}
+        datatype put_clock = Pending | Started of LargeInt.int | Closed
+        val clock = ref Pending
+        val clock_mutex = Mutex.mutex ()
+        fun with_clock f =
+          (Mutex.lock clock_mutex; (f () before Mutex.unlock clock_mutex)
+           handle e => (Mutex.unlock clock_mutex; raise e))
+        fun finish_put () =
+          with_clock (fn () =>
+            let val previous = !clock
+                val _ = clock := Closed
+            in case previous of Started start => Json.edit_check_timing "put" start | _ => () end)
         fun publish () =
           case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.publish_hashed_blob remote blob) of
               HolbuildCacheBackend.Published => ()
             | HolbuildCacheBackend.AlreadyPresent => ()
             | _ => raise Edit.Decline (Edit.SourceUnavailable, "could not keep the submitted source in the shared cache")
+        fun timed_put () =
+          let val begun = with_clock (fn () =>
+                case !clock of
+                    Pending => (clock := Started (Time.toMicroseconds (Time.now ())); true)
+                  | _ => false)
+          in
+            if begun then ((publish () before finish_put ()) handle e => (finish_put (); raise e))
+            else raise Thread.Interrupt
+          end
         fun start () =
           let
             val _ = Base.write_text file source
@@ -791,7 +811,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               let
                 val result =
                   (HolbuildProcessGroup.with_cancellation_token
-                     (fn _ => (check_cancelled (); time_edit_source "put" publish));
+                     (fn _ => (check_cancelled (); timed_put ()));
                    HolbuildDependencies.Done ())
                   handle e => HolbuildDependencies.Failed e
               in result before Base.remove_file file end)
@@ -805,7 +825,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             fun close () =
               if !measured then ()
               else if done () then record (#2 (wait ()))
-              else (Base.remove_file file; stop (); record (Time.- (Time.now (), started)))
+              else (finish_put (); Base.remove_file file; stop (); record (Time.- (Time.now (), started)))
           in edit_source_upload := SOME {await = await, close = close} end
       in
         start () handle e => (Base.remove_file file; raise e)

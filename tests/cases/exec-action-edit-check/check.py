@@ -26,6 +26,8 @@ PROJECT = ROOT / "project"
 SCRIPT = PROJECT / "src/BScript.sml"
 CAS = ROOT / "remote" / "cas"
 CONTROL = ROOT / "control"
+WORKER_TMP = ROOT / "worker-tmp"
+WORKER_TMP.mkdir()
 READS = CONTROL / "no-cache-gets"
 ORIGINAL = SCRIPT.read_bytes()
 PASSED = ORIGINAL.replace(b'FAIL_TAC "original failure"', b"simp[]")
@@ -126,8 +128,8 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         listener.bind(str(work / "bridge"))
         listener.listen(1)
         env = {**os.environ, "HOLBUILD_CACHE": str(ROOT / cache), "HOLBUILD_PROBE_LEASE": str(identifier),
-               "HOLBUILD_COMMAND_RECORD": str(work / "command.json"), "TMPDIR": str(work)}
-        if check_failed_point_timing:
+               "HOLBUILD_COMMAND_RECORD": str(work / "command.json"), "TMPDIR": str(WORKER_TMP)}
+        if check_failed_point_timing or refuse_build:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
             env["HOLBUILD_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
         argv = [BINARY, "--remote-cache", REMOTE, "exec-call", seed.spec, str(LEASE), "--cache-limit-gb", "100"]
@@ -158,6 +160,9 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                              if line.startswith(TIMING_PREFIX)]
                     checked, = (row for row in trace if row["event"] == "checked")
                     assert checked["declarations"] > 0 and not checked["prefix_complete"], trace
+                if check_failed_point_timing or refuse_build:
+                    output.seek(0)
+                    lines = output.readlines()
                     timings = [json.loads(line.removeprefix(EDIT_TIMING_PREFIX)) for line in lines
                                if line.startswith(EDIT_TIMING_PREFIX)]
                     assert len(timings) >= 3 and timings[0]["event"] == "exec" and timings[-1]["event"] == "put", timings
@@ -340,6 +345,7 @@ def check_source_upload_overlaps_hol(cache: str, *, reject: bool) -> None:
                     raise AssertionError("HOL did not reach its verdict with the source upload held")
                 assert not (CAS / digest).exists()
                 assert any(ROOT.glob("edit-*/holbuild-*/remote-cache-zstd-put-*"))
+                assert not any(WORKER_TMP.iterdir())
             finally:
                 released.touch()
             pending.result()
@@ -467,7 +473,30 @@ if shared_memory.is_dir() and os.access(shared_memory, os.W_OK) and shared_memor
 
 SCRIPT.write_bytes(PASSED)
 passing_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
-busy = edit(PASSED, Seed(failure["action"], b.spec), previous=below, refuse_build=True)
+busy_source = PASSED + b"\n(* publication lease refused *)\n"
+busy_key = CONTROL / "cas-put-key"
+busy_gate = CONTROL / "cas-put-enable"
+busy_seen = CONTROL / "cas-put-count"
+busy_key.write_text(sha256(busy_source).hexdigest())
+busy_gate.touch()
+
+
+def await_busy_put():
+    deadline = monotonic() + 12
+    while monotonic() < deadline:
+        if busy_seen.exists() and busy_seen.read_text() == "1":
+            return
+        sleep(0.01)
+    raise AssertionError("the edited-source PUT did not reach the store before the build refusal")
+
+
+try:
+    busy = edit(busy_source, Seed(failure["action"], b.spec), previous=below,
+                refuse_build=True, on_registered=await_busy_put)
+finally:
+    (CONTROL / "cas-put-release").touch()
+    for path in (busy_key, busy_gate, busy_seen):
+        path.unlink(missing_ok=True)
 assert busy["verdict"] == "declined" and busy["reason"] == "build_in_flight", busy
 assert not (ROOT / "remote" / "ac" / cache_key(passing_spec.action)).exists()
 
