@@ -863,6 +863,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             val timings =
               [("validate", measured "validate"), ("analyse", measured "analyse"), ("select", measured "select"),
                ("cone", measured "editcone"), ("parents", measured "editparents"),
+               ("parents_precheck", measured "editparentsprecheck"), ("parents_recheck", measured "editparentsrecheck"),
                ("admit", admit_ms + #2 (Cache.admission_since edit_admission_before)), ("start_hol", measured "holload"),
                ("replay", measured "holreplay"), ("run", measured "holscript"), ("answer", answer_ms)]
             val body = "{" ^ String.concatWith ","
@@ -2057,8 +2058,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     (fn (parent, result) => result := check_parent parent) results
               in List.all (fn (_, result) => !result) results end
             fun start_parent_checks parents =
-              let val {wait, stop, ...} = Actions.start_in_background (fn () => check_all parents)
-              in chosen_parents := SOME (parents, #1 o wait, stop) end
+              let
+                val {wait, stop, ...} = Actions.start_in_background (fn () => check_all parents)
+                (* Only the verdict's parent check is awaited here. Work abandoned
+                   with a light rerun stays in the round-trip wall time. *)
+                fun await_check () =
+                  let val (valid, elapsed) = wait ()
+                  in phases := ("editparentsprecheck", Time.toMilliseconds elapsed) :: !phases; valid end
+              in chosen_parents := SOME (parents, await_check, stop) end
             fun stop_parent_checks () =
               (Option.app (fn (_, _, stop) => stop ()) (!chosen_parents); chosen_parents := NONE)
             fun report_edit (event as {log, parents, failure, ...} : Actions.verdict_event) =
@@ -2086,7 +2093,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     fun new (name, _) = not (isSome (previous name))
                     fun agrees (name, hash) =
                       case previous name of NONE => true | SOME (_, old_hash) => old_hash = hash
-                    val all_valid = check_all (List.filter new parents) andalso valid andalso List.all agrees parents
+                    val rechecked = phase "editparentsrecheck" (fn () => check_all (List.filter new parents))
+                    val all_valid = rechecked andalso valid andalso List.all agrees parents
                   in
                     if all_valid then verified_edit_parents := old @ List.filter new parents
                     else
