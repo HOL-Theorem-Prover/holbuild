@@ -52,6 +52,9 @@ per line.
   to supply the SHA-256 producer key, its output name, and the file name.
   The coordinator waits for an in-flight producer and reads its cached
   manifest before admitting the call. It sends the worker the output hash.
+  For compiled modules, produce the output with `run-action --toolchain-exact`
+  using the marked build action's `toolchain_exact`. The producer key then
+  selects output compiled for that HOL executable and base state.
   Workers that support explicit loads can receive repeated `load=MODULE`
   lines in load order. The coordinator forwards these lines unchanged.
 - `cores` defaults to one. `limits` is the solver's limit text. `wall`
@@ -162,7 +165,9 @@ worker streams an `edit-publication` frame. Its JSON content has an
 - `ready` means the theory was published. The `outputs` object contains
   the normalized theory data digest, hashes of the four theory interface
   files, and hashes of any declared extra outputs. Marked ordinary builds
-  report the same output identities.
+  report the same output identities. The optional `toolchain_exact` digest
+  identifies the HOL executable and base state. A waiting build completed by
+  the publication reports the edit lease, its proof source and the digest.
 - `not_stored` carries an `error`. The proof verdict and checked states
   remain available after an export or storage failure.
 

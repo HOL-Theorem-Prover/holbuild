@@ -481,10 +481,9 @@ assert local_entry.read_bytes() != previous_manifest
 passing_entry.unlink()
 ordinary_result = ROOT / "passing-ordinary.result"
 build(passing_spec, "ordinary", options=("--result", str(ordinary_result)))
-ordinary_outputs = json.loads(next(
-    line.removeprefix("outputs=") for line in ordinary_result.read_text().splitlines() if line.startswith("outputs=")
-))
-assert ordinary_outputs == passed["publication"]["outputs"]
+ordinary = dict(line.split("=", 1) for line in ordinary_result.read_text().splitlines()[1:])
+assert json.loads(ordinary["outputs"]) == passed["publication"]["outputs"]
+assert ordinary["toolchain-exact"] == passed["publication"]["toolchain_exact"]
 assert passing_entry.is_file()
 
 # Lose an unused dependency's signature after the proof passes. Publication

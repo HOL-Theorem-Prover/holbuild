@@ -9,7 +9,7 @@ local
   val run_action_usage =
     "usage: holbuild run-action [--remote-exec URL [--remote-only] [--prefer-host HOST]] --outputs-dir D [--profile P]\n\
     \       --script S [--support F]... [--load L]... [--stage T]... [--input SHA256|RUN_KEY:OUTPUT]... (--output N... | --streams) [--option timeout=SECONDS]\n\
-    \       [--closure] TARGET...\n\
+    \       [--toolchain-exact SHA256] [--closure] TARGET...\n\
     \   or: holbuild run-action --fetch-only --outputs-dir D --script S ... TARGET...\n\
     \   or: holbuild run-action --export-only --script S ... TARGET..."
 
@@ -58,9 +58,14 @@ fun parse (tc : HolbuildToolchain.t) args =
     val held = ref NONE
     val inputs = ref []
     val preferred_host = ref NONE
+    val toolchain_exact = ref NONE
     fun push r x = r := x :: !r
     fun once flag r value =
       if isSome (!r) then raise Error ("run-action takes one " ^ flag) else r := SOME value
+    fun set_toolchain_exact text =
+      if HolbuildHash.valid_sha256 text andalso String.map Char.toLower text = text
+      then once "--toolchain-exact" toolchain_exact text
+      else raise Error "run-action: --toolchain-exact requires a lowercase SHA-256"
     fun timeout_option text =
       let
         val value = if String.isPrefix "timeout=" text then String.extract (text, size "timeout=", NONE) else ""
@@ -90,6 +95,8 @@ fun parse (tc : HolbuildToolchain.t) args =
           | ("--stage", NONE) => read (push stages)
           | ("--input", NONE) => read (fn text => push inputs (HolbuildRunInputs.parse text))
           | ("--prefer-host", NONE) => read (once flag preferred_host o query_name flag)
+          | ("--toolchain-exact", NONE) => read set_toolchain_exact
+          | ("--toolchain-exact", SOME key) => (set_toolchain_exact key; Options.Consume ())
           | ("--output", NONE) => read (push outputs)
           | ("--streams", NONE) => Options.set_flag streams
           | ("--option", NONE) => read (fn value => timeout := SOME (timeout_option value))
@@ -127,7 +134,7 @@ fun parse (tc : HolbuildToolchain.t) args =
       Client.run_request (#holdir tc)
         {targets = targets, script = script, supports = rev (!supports), loads = rev (!loads),
          outputs = rev (!outputs), timeout = !timeout, closure = !closure, streams = !streams,
-         stages = rev (!stages), inputs = rev (!inputs)}
+         stages = rev (!stages), inputs = rev (!inputs), toolchain_exact = !toolchain_exact}
     val mode =
       if !export_only then Export request
       else
