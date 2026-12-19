@@ -250,7 +250,7 @@ fun wait_for what condition deadline =
 fun in_10s () = Time.+ (Time.now (), Time.fromSeconds 10)
 
 fun get {url, dst, timeout} =
-  HolbuildHttp.get_with_headers {url = url, dst = dst, timeout = timeout, headers = []}
+  HolbuildHttp.get_with_headers NONE {url = url, dst = dst, timeout = timeout, headers = []}
 val fast = get {url = url ^ "/fast", dst = dir ^ "/fast.out", timeout = 30}
 val _ = assert "GET sends the credentials and returns the HTTP status" (fast = HolbuildHttp.Response 200)
 val () = if OS.Process.getEnv "HOLBUILD_TEST_HTTP_EXIT_CHECK" = SOME "1"
@@ -605,7 +605,7 @@ run_unit() {
 }
 run_unit "$SCRIPT_DIR/curl-config.sml" "$tmpdir/curl-config.log"
 run_unit "$SCRIPT_DIR/cache-client.sml" "$tmpdir/cache-client.log" \
-  env HOLBUILD_REMOTE_CACHE_CURL_CONFIG="$tmpdir/user.curl"
+  env HOLBUILD_REMOTE_CACHE_CURL_CONFIG="$tmpdir/user.curl" CURL_CA_BUNDLE="$tmpdir/unrelated-cert.pem"
 run_unit "$tmpdir/http-test.sml" "$tmpdir/http-test.log" env HOLBUILD_TEST_HTTP_IDLE_MS=3000
 # An idle connection must let the client process exit promptly.
 run_unit "$tmpdir/http-test.sml" "$tmpdir/http-exit.log" \
