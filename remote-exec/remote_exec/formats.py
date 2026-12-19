@@ -243,6 +243,7 @@ class Result:
     log_inline: bytes | None = None
     proof_attempt: str | None = None
     proof_source: ProofSource | None = None
+    toolchain_exact: str | None = None
     # What the action's last HOL run started from, and the shared dependency heap's key, which holbuild adds.
     deps_heap: str | None = None
     heap_key: str | None = None
@@ -445,20 +446,24 @@ def _optional_pattern(fields: dict[str, str], name: str, pattern: re.Pattern[str
     return _expect(pattern, value, name) if value else None
 
 
-def _proof_attempt(fields: dict[str, str], log_sha256: str | None, *, cached: bool) -> str | None:
-    proof_attempt = _optional_pattern(fields, "proof-attempt", re.compile(r"[0-9A-F]{16}"))
-    if proof_attempt is not None and log_sha256 is None and not cached:
+def _proof_receipt(
+    fields: dict[str, str], log_sha256: str | None, *, cached: bool
+) -> tuple[str | None, ProofSource | None, str | None]:
+    attempt = _optional_pattern(fields, "proof-attempt", re.compile(r"[0-9A-F]{16}"))
+    if attempt is not None and log_sha256 is None and not cached:
         raise FormatError("proof-attempt requires a log")
-    return proof_attempt
-
-
-def _proof_source(fields: dict[str, str], proof_attempt: str | None) -> ProofSource | None:
+    toolchain_exact = (
+        _expect(SHA256, fields["toolchain-exact"], "toolchain-exact") if "toolchain-exact" in fields else None
+    )
     if "proof-source" not in fields:
-        return None
-    file, _, deps = fields["proof-source"].partition(" ")
-    if proof_attempt is None:
+        if toolchain_exact is not None:
+            raise FormatError("toolchain-exact requires a proof-source")
+        return attempt, None, None
+    if attempt is None:
         raise FormatError("proof-source requires a proof-attempt")
-    return ProofSource(_expect(SHA256, file, "proof source"), _expect(SHA256, deps, "proof dependencies"))
+    file, _, deps = fields["proof-source"].partition(" ")
+    source = ProofSource(_expect(SHA256, file, "proof source"), _expect(SHA256, deps, "proof dependencies"))
+    return attempt, source, toolchain_exact
 
 
 def parse_result(text: str) -> Result:
@@ -479,7 +484,7 @@ def parse_result(text: str) -> Result:
     peak = _unsigned(fields, "peak-rss-mb", ascii_only=False)
     log = fields.get("log")
     log_sha256 = _expect(SHA256, log.split(" ")[0], "log") if log else None
-    proof_attempt = _proof_attempt(fields, log_sha256, cached=status == "cached")
+    proof_attempt, proof_source, toolchain_exact = _proof_receipt(fields, log_sha256, cached=status == "cached")
     outputs = TheoryOutputs.parse(fields["outputs"]) if "outputs" in fields else None
     return Result(
         spec_sha256=_expect(SHA256, fields.get("spec", ""), "spec"),
@@ -502,7 +507,8 @@ def parse_result(text: str) -> Result:
         start_memory=_start_memory(fields["start-memory"]) if "start-memory" in fields else None,
         log_inline=_log_inline(fields["log-inline"], failure, log_sha256) if "log-inline" in fields else None,
         proof_attempt=proof_attempt,
-        proof_source=_proof_source(fields, proof_attempt),
+        proof_source=proof_source,
+        toolchain_exact=toolchain_exact,
         deps_heap=_optional_pattern(fields, "deps-heap", DEPS_HEAP),
         heap_key=_optional_pattern(fields, "heap-key", SHA256),
         outputs=outputs,

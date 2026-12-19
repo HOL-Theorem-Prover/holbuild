@@ -478,7 +478,7 @@ fun startup_load text =
 type run_spec =
   {version : string, runtime : string,
    toolchain : {git : string, rev : string, kernel : string},
-   run_key : string,
+   run_key : string, toolchain_exact : string option,
    context : string,  (* <package>:<logical>, or HOL:<logical> for the toolchain's *)
    context_theory : {target : string, stem : string, key : string} option,
    deps : WorkerInputs.spec_deps,
@@ -554,6 +554,12 @@ fun parse_run_spec text : run_spec =
     val (context, context_theory) =
       case !context of SOME c => c | NONE => WorkerInputs.reject_spec "spec has no context"
     val text_values = WorkerInputs.text_values run_text
+    val toolchain_exact =
+      case text_values "toolchain-exact=" of
+          [] => NONE
+        | [key] => if WorkerInputs.sha256_text key then SOME key
+                   else WorkerInputs.reject_spec "the run text has a malformed toolchain-exact SHA-256"
+        | _ => WorkerInputs.reject_spec "the run text has more than one toolchain-exact"
     val startup =
       case text_values "start=" of
           [] => NONE
@@ -576,7 +582,7 @@ fun parse_run_spec text : run_spec =
   in
     {version = value "holbuild-version", runtime = value "holbuild-runtime",
      toolchain = (case !toolchain of SOME t => t | NONE => WorkerInputs.reject_spec "spec has no toolchain"),
-     run_key = value "run-key", context = context, context_theory = context_theory,
+     run_key = value "run-key", toolchain_exact = toolchain_exact, context = context, context_theory = context_theory,
      deps = {libraries = rev (!libraries), deps = rev (!deps), libs = rev (!libs), orders = rev (!orders)},
      context_scripts = rev (!context_scripts), inputs = rev (!inputs),
      script = (case !script of SOME s => s | NONE => WorkerInputs.reject_spec "spec has no script"),
@@ -750,6 +756,13 @@ fun toolchain_theory_script holdir theory =
     if Storage.file_exists script then script else ""
   end
   handle OS.SysErr _ => ""
+
+fun require_exact_toolchain tc NONE = ()
+  | require_exact_toolchain tc (SOME expected) =
+      let val actual = Base.exact_toolchain_key tc in
+        if actual = expected then ()
+        else WorkerInputs.reject_spec ("run requires exact HOL toolchain " ^ expected ^ ", worker has " ^ actual)
+      end
 
 fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spec) log
     {output_dir, chain, token, record_usage, on_streams, on_outputs} =

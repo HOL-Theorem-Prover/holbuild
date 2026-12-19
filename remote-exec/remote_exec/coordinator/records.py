@@ -13,7 +13,7 @@ from sqlalchemy.sql.dml import Insert, ReturningInsert, ReturningUpdate, Update
 from sqlalchemy.sql.elements import ColumnClause
 from sqlalchemy.sql.selectable import FromClause
 
-from remote_exec.call_work import ClaimTrace
+from remote_exec.call_work import ClaimTrace, JsonValue
 from remote_exec.formats import DepsHeapReport, InlineBlob, WorkerKind
 
 
@@ -77,6 +77,7 @@ action_remaining = sa.column("remaining_deps", integer)
 action_theory = sa.column("theory", string)
 action_tier = sa.column("tier", string)
 action_display_timings = sa.column("display_timings", JSONB())
+PROOF_TOOLCHAIN_SUFFIX = "/toolchain-exact"
 action_failure = sa.column("last_failure", string)
 action_failure_detail = sa.column("failure_detail", string)
 action_log = sa.column("log_sha256", string)
@@ -98,6 +99,7 @@ actions = sa.table(
     action_depth,
     action_last_claimed,
     action_finished,
+    sa.column("timings", JSONB()),
     action_display_timings,
     action_failure,
     action_failure_detail,
@@ -1406,6 +1408,14 @@ async def record_memory_retry(conn: AsyncConnection, batch: UUID, key: str, retr
 
 async def set_failure_detail(conn: AsyncConnection, batch: UUID, key: str, detail: str) -> None:
     await conn.execute(actions.update().where(action_batch == batch, action_key == key).values(failure_detail=detail))
+
+
+def proof_source_display(
+    lease: sa.ColumnElement[str], source: sa.ClauseElement, toolchain_exact: sa.ColumnElement[str]
+) -> sa.ColumnElement[JsonValue]:
+    return sa.func.jsonb_build_object(
+        lease, source, "proof_lease", lease, lease + PROOF_TOOLCHAIN_SUFFIX, toolchain_exact
+    )
 
 
 def set_action_state(
