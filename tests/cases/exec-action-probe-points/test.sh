@@ -209,6 +209,8 @@ struct
     in case arguments of
         "find" => found ()
       | "wait" => (found (); OS.Process.sleep (Time.fromSeconds 30))
+      | "exit" => (TextIO.output (TextIO.stdErr, "fixture child failed\\n");
+                   TextIO.flushOut TextIO.stdErr; OS.Process.exit OS.Process.failure)
       | "ACCEPT_TAC TRUTH" =>
           if null goals then raise Fail "no goals were restored"
           else

@@ -284,7 +284,8 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
                 | _ => case required "state" text of
                            "done" => Worker.Completed
                          | "cancelled" => Worker.Cancelled
-                         | _ => Worker.Failed "the fleet solver did not finish"
+                         | _ => Worker.Failed (Option.getOpt (HTTP.json_string_field "detail" text,
+                                                             "the fleet solver did not finish"))
             fun consume line =
               case HTTP.json_string_field "type" line of
                   SOME "frame" =>

@@ -8,7 +8,9 @@ from uuid import UUID
 
 from .formats import SHA256, FormatError
 
-__all__ = ["CallClaim", "ClaimTrace", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
+__all__ = ["CALL_DETAIL_LIMIT", "CallClaim", "ClaimTrace", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
+
+CALL_DETAIL_LIMIT = 8192
 
 type FinishOutcome = Literal["done", "failed", "cancelled", "stale_handle", "unavailable", "memory_refused"]
 type FrameKind = Literal[
