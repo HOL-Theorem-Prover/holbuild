@@ -114,3 +114,63 @@ else:
     assert ("goal rendering timed out" if mode == "slow" else "byte limit") in text
 PY
 done
+
+for mode in shared unshared capped; do
+  project=$tmpdir/$mode
+  write_simple_project "$project" "$mode"
+  cp "$SCRIPT_DIR/GoalDifferencesScript.sml" "$project/src/"
+  output=$tmpdir/$mode.log
+
+  if (cd "$project" && GOAL_PRINT_MODE=$mode "$HOLBUILD_BIN" -j1 build \
+    --goal-differences GoalDifferencesTheory) > "$output" 2>&1; then
+    echo "goal differences fixture unexpectedly succeeded" >&2
+    exit 1
+  fi
+  require_grep 'three failed goals' "$output"
+  instrumented_log=$project/.holbuild/logs/current/$mode/GoalDifferencesTheory/instrumented-failure.log
+  python3 - "$mode" "$instrumented_log" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+mode, log = sys.argv[1:]
+text = Path(log).read_text()
+top, end, _ = text.split("holbuild failed tactic top input goal:\n", 1)[1].partition(
+    "holbuild end failed tactic top input goal\n")
+assert end and "x" * 6000 in top and "local_context First" in top, top
+assert "Free variables:" in top and "shared_variable_191" in top, top
+goals, end, _ = text.split("holbuild all failed tactic input goals:\n", 1)[1].partition(
+    "holbuild end all failed tactic input goals\n")
+assert end and len(goals.encode()) <= 4096 and "truncated" not in goals, goals
+entries = re.split(r"holbuild goal ([0-9]+) of 3:\n", goals)
+assert entries[0] == "" and entries[1::2] == ["2", "3"], goals
+for entry, branch in zip(entries[2::2], ("Second", "Third")):
+    assert f"result {branch}" in entry, entry
+    shared = mode != "unshared" or branch == "Third"
+    assert ("First 1 assumptions as in goal 1:" in entry) == shared, entry
+    assert (f"local_context {branch}" in entry) == shared, entry
+    if shared:
+        number = 2 if mode == "capped" else 1
+        assert re.search(rf"^ *{number}\. +local_context {branch}$", entry, re.M), entry
+        assert "Free variables:" in entry, entry
+    assert "shared_context" not in entry, entry
+    assert "shared_variable_" not in entry, entry
+PY
+done
+
+for mode in top second; do
+  project=$tmpdir/$mode
+  if (cd "$project" && GOAL_PRINT_MODE=$mode "$HOLBUILD_BIN" -j1 build \
+    --goal-differences BoundedGoalTheory) > "$tmpdir/$mode-differences.log" 2>&1; then
+    echo "bounded goal fixture unexpectedly succeeded" >&2
+    exit 1
+  fi
+  log=$project/.holbuild/logs/current/$mode/BoundedGoalTheory/instrumented-failure.log
+  require_grep 'holbuild goal 2 of 2:' "$log"
+  if [[ $mode == top ]]; then
+    require_grep 'holbuild failed tactic top input goal omitted:' "$log"
+    require_grep '^T$' "$log"
+  else
+    require_grep 'holbuild failed tactic input goals truncated after 4096 bytes' "$log"
+  fi
+done

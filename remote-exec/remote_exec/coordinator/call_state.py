@@ -62,6 +62,7 @@ class CallControl(BaseModel):
     outcome: Outcome | None = None
     off_host: bool = False
     edit: bool = False
+    goal_differences: bool = False
     edit_seed: CallAnchor | None = None
     edit_receipt: StoredEditReceipt | None = None
     edit_build: EditBuild | None = None

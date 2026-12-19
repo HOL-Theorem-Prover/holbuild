@@ -195,7 +195,7 @@ must name that toolchain's directory.
 Run options are
 .BR \-\-trknl ", " \-\-tactic\-timeout " \fISECONDS\fR|none, "
 .BR \-\-skip\-proof\-steps ", " \-\-check\-only ", " \-\-skip\-checkpoints ", "
-.BR \-\-no\-checkpoint\-saves ", and " \-\-probes\-may\-follow .
+.BR \-\-no\-checkpoint\-saves ", " \-\-probes\-may\-follow ", and " \-\-goal\-differences .
 .TP
 .B run\-theory \-\-target \fITHEORY\fR \-\-input\-key \fISHA256\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
 Run one theory locally. The supplied input key must match the plan and the
@@ -1259,6 +1259,17 @@ By default they get twice the tactic timeout.
 It applies only where steps are timed at all.
 Also accepted as
 .BR \-\-heavy\-tactic\-timeout=\fISECONDS .
+.TP
+.B \-\-goal\-differences
+Show a failed step's later goals against its full first goal.
+Each later goal gives its original number, any shared leading assumptions,
+the remaining assumptions, and the conclusion. The printer shows the full goal
+when that is shorter. Later goals share a separate 4096-byte budget.
+The log marks omissions.
+Enables proof steps under
+.B \-\-trknl
+and conflicts with
+.BR \-\-skip\-proof\-steps .
 .TP
 .B \-\-trace\-steps
 Execute and record proof-step traces for theories in the proof scope,

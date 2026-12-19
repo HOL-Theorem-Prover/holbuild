@@ -154,6 +154,8 @@ CALLS_READY = (
         _runnable,
         _probe_source.is_(None) | _home,
         sa.bindparam("accept_edits", type_=sa.Boolean()) | (r.action_key == ACTION),
+        sa.bindparam("accept_goal_differences", type_=sa.Boolean())
+        | sa.func.jsonb_extract_path_text(_control, "goal_differences").is_distinct_from("true"),
         ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused),
         sa.tuple_(*_ready_key)
         > sa.tuple_(

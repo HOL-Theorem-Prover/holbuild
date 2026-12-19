@@ -1558,6 +1558,19 @@ and any rows in it.
 
 [Proof calls over HTTP](CALLS.md) documents the versioned call protocol.
 
+### Rolling out edit-check goal differences
+
+Upgrade every coordinator replica to a version that accepts the
+`goal_differences` field, then upgrade the edit workers before enabling the
+field on clients. Use a seed built by holbuild 0.15.88 or later for the opt-in.
+Clients using the default format can omit the field throughout the rollout.
+
+Before rolling back any coordinator to a version without this field, stop
+clients from sending it. Let every unfinished edit carrying the field finish
+or [cancel it](CALLS.md#follow-cancel-and-collect) and wait for a terminal
+state. Older coordinators reject the stored field while selecting edit work,
+which can also prevent them from offering build leases.
+
 ## Local test fleet
 
 `local-fleet` runs a command against a private fleet built from one holbuild

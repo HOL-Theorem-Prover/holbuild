@@ -124,6 +124,7 @@ class _ClaimPage:
     host: str
     checks_only: bool
     accept_edits: bool
+    accept_goal_differences: bool
     rank: int
     ready_at: datetime
     call_id: UUID
@@ -315,7 +316,7 @@ class CallCoordinator:
         clock: Callable[[], datetime],
         room_released: Callable[[UUID, bool], None],
         rollback_grant: Callable[[UUID], None],
-        ordinary_allowed: Callable[[r.ClaimReading, int, bool], bool],
+        ordinary_allowed: Callable[[r.ClaimReading, int, CallControl], bool],
         producers: RunProducers,
         edit_settled: Callable[[UUID, EditBuild, TheoryReady | None], Awaitable[None]],
     ) -> None:
@@ -392,11 +393,12 @@ class CallCoordinator:
                 target=anchor.host,
                 producer_wait=producer_wait,
                 edit=edit,
+                goal_differences=edit and request.goal_differences == "true",
                 edit_seed=anchor if edit else None,
                 probe_source=anchor.probe_source,
             ).model_dump_json()
             carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
-            theory = request.theory if isinstance(request, EditRequest) else "call"
+            theory = request.theory if edit else "call"
             await conn.execute(q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control, carrier, theory)))
             if not producer_wait:
                 await conn.execute(q.NOTIFY_READY)
@@ -506,6 +508,7 @@ class CallCoordinator:
         disconnected: Callable[[], Awaitable[bool]],
         *,
         accept_edits: bool = False,
+        accept_goal_differences: bool = False,
     ) -> CallClaim | None:
         host = report.id
         if q.TIER not in tiers or report.memory_short is None or not self._worker_available(host, worker, kind):
@@ -513,7 +516,15 @@ class CallCoordinator:
         reading = r.ClaimReading(host, report.rank, tiers, self._clock(), report.mem_available)
         cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0))
         while not await disconnected():
-            scan = _ClaimPage(host, kind == "check", accept_edits, cursor.rank, cursor.ready_at, cursor.call_id)
+            scan = _ClaimPage(
+                host,
+                kind == "check",
+                accept_edits,
+                accept_goal_differences,
+                cursor.rank,
+                cursor.ready_at,
+                cursor.call_id,
+            )
             async with self._engine.connect() as conn:
                 ready = await conn.execute(q.CALLS_READY, vars(scan))
                 page = [_Ready.model_validate(row) for row in ready.mappings()]
@@ -576,7 +587,7 @@ class CallCoordinator:
         if anchor is None:
             return None
         if (
-            (anchor.probe_source is None and not await self._fits_packing(conn, reading, kind, edit=call.control.edit))
+            (anchor.probe_source is None and not await self._fits_packing(conn, reading, kind, call.control))
             or await disconnected()
             or not self._worker_available(host, worker, kind)
         ):
@@ -638,6 +649,7 @@ class CallCoordinator:
             previous_source=anchor.previous_source if edit else None,
             local_spec=anchor.probe_source is not None,
             trace=call.claim_trace(request, leased_at),
+            goal_differences=call.control.goal_differences,
         )
 
     async def _claim_anchor(
@@ -658,15 +670,19 @@ class CallCoordinator:
         return not self._hosts.draining(host, worker) and self._hosts.quarantine(host, self._clock, kind=kind) is None
 
     async def _fits_packing(
-        self, conn: AsyncConnection, reading: r.ClaimReading, kind: WorkerKind, *, edit: bool
+        self,
+        conn: AsyncConnection,
+        reading: r.ClaimReading,
+        kind: WorkerKind,
+        control: CallControl,
     ) -> bool:
         if kind != "ordinary" or reading.tiers[0] == q.TIER:
             return True
-        carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
+        carrier = r.EDIT_CALL_ACTION if control.edit else r.CALL_ACTION
         ready = _count.validate_python(
             await conn.scalar(q.COUNT_OPEN, dict(hold_cutoff=self._clock() - _hold, carrier=carrier))
         )
-        return self._ordinary_allowed(reading, max(1, ready), edit)
+        return self._ordinary_allowed(reading, max(1, ready), control)
 
     async def _has_call_memory(
         self, conn: AsyncConnection, call: _Call, report: HostReport, kind: WorkerKind, now: datetime

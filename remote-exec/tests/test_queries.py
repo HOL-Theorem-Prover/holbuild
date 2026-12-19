@@ -813,7 +813,7 @@ STATEMENTS = [
     Statement(calls.ATTEMPT_EXISTS, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN}, 8),
     Statement(calls.BATCH_END, lambda f: {"call_id": READY_CALL, "state": "done", "failure": None}, 8),
     Statement(calls.CALLS_READY,
-              lambda f: {"host": "saver", "checks_only": False, "accept_edits": True, "rank": 0,
+              lambda f: {"host": "saver", "checks_only": False, "accept_edits": True, "accept_goal_differences": False, "rank": 0,
                          "ready_at": datetime.min.replace(tzinfo=UTC), "call_id": UUID(int=0)}, 24),
     Statement(calls.CARRIER_END, lambda f: {"call_id": READY_CALL, "state": "done"}, 8),
     Statement(calls.COLLECT_FRAMES, lambda f: {"call_id": RETAINED_CALL}, 8),

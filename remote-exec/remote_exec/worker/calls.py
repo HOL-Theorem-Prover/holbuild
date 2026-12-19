@@ -30,6 +30,7 @@ _DRAIN_GRACE = 8.0
 _FRAME_TIMEOUT = 4.0
 _FIRST_CALL_DRIVER_RELEASE = (0, 15, 76)
 _FIRST_EDIT_DRIVER_RELEASE = (0, 15, 79)
+_FIRST_GOAL_DIFFERENCES_DRIVER_RELEASE = (0, 15, 88)
 _CALL_PHASE = re.compile(rb"^phase\tname=(call-[a-z-]{1,59})\tstatus=(?:ok|fail)\tms=([0-9]{1,12})(?:\t|$)")
 
 
@@ -276,6 +277,8 @@ def _drive(
         )
         check_preparing()
         minimum = _FIRST_CALL_DRIVER_RELEASE if previous_source is None else _FIRST_EDIT_DRIVER_RELEASE
+        if attempt.claim.goal_differences:
+            minimum = _FIRST_GOAL_DIFFERENCES_DRIVER_RELEASE
         if RELEASE.fullmatch(head.version) and tuple(map(int, head.version.split("."))) < minimum:
             return "unavailable"
         holbuild = releases.holbuild(head.version)
