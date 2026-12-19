@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, sleep, time_ns
 from uuid import uuid4
 
 from holbuild_checkout import (
@@ -26,11 +26,14 @@ PROJECT = ROOT / "project"
 SCRIPT = PROJECT / "src/BScript.sml"
 CAS = ROOT / "remote" / "cas"
 CONTROL = ROOT / "control"
+WORKER_TMP = ROOT / "worker-tmp"
+WORKER_TMP.mkdir()
 READS = CONTROL / "no-cache-gets"
 ORIGINAL = SCRIPT.read_bytes()
 PASSED = ORIGINAL.replace(b'FAIL_TAC "original failure"', b"simp[]")
 LEASE = uuid4()
 TIMING_PREFIX = "holbuild-preparation-v1 "
+EDIT_TIMING_PREFIX = "holbuild-edit-timing-v1 "
 
 
 @dataclass(frozen=True)
@@ -62,7 +65,7 @@ def build(seed, cache="worker", expected=0, options=()):
             "--cache-limit-gb", "100", *options, expected=expected)
 
 
-def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build):
+def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered):
     with listener.accept()[0] as connection, connection.makefile("rb") as frames:
         connection.settimeout(30)
 
@@ -76,6 +79,7 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
         registered = None
         if tag == b"edit-build":
             registered = json.loads(payload)
+            on_registered()
             tag, payload = next_frame(b"S" if refuse_build else b"A")
         if worker_failure:
             assert tag == b"status" and payload == b"failed", (tag, payload)
@@ -106,7 +110,7 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
-         check_failed_point_timing=False):
+         check_failed_point_timing=False, on_registered=lambda: None):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -124,9 +128,10 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         listener.bind(str(work / "bridge"))
         listener.listen(1)
         env = {**os.environ, "HOLBUILD_CACHE": str(ROOT / cache), "HOLBUILD_PROBE_LEASE": str(identifier),
-               "HOLBUILD_COMMAND_RECORD": str(work / "command.json")}
-        if check_failed_point_timing:
+               "HOLBUILD_COMMAND_RECORD": str(work / "command.json"), "TMPDIR": str(WORKER_TMP)}
+        if check_failed_point_timing or refuse_build:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
+            env["HOLBUILD_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
         argv = [BINARY, "--remote-cache", REMOTE, "exec-call", seed.spec, str(LEASE), "--cache-limit-gb", "100"]
         with (work / "output").open("w+") as output, subprocess.Popen(
             ["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "exec-call", *argv],
@@ -134,7 +139,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         ) as process:
             try:
                 result, publication, registered = read_edit_frames(
-                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
+                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered,
                 )
                 if lose_worker:
                     return result
@@ -150,10 +155,22 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                     ), "the worker did not restore the dependency heap from the shared store"
                 if check_failed_point_timing:
                     output.seek(0)
-                    trace = [json.loads(line.removeprefix(TIMING_PREFIX)) for line in output
+                    lines = output.readlines()
+                    trace = [json.loads(line.removeprefix(TIMING_PREFIX)) for line in lines
                              if line.startswith(TIMING_PREFIX)]
                     checked, = (row for row in trace if row["event"] == "checked")
                     assert checked["declarations"] > 0 and not checked["prefix_complete"], trace
+                if check_failed_point_timing or refuse_build:
+                    output.seek(0)
+                    lines = output.readlines()
+                    timings = [json.loads(line.removeprefix(EDIT_TIMING_PREFIX)) for line in lines
+                               if line.startswith(EDIT_TIMING_PREFIX)]
+                    assert len(timings) >= 3 and timings[0]["event"] == "exec" and timings[-1]["event"] == "put", timings
+                    assert all(row["event"] == "pull" for row in timings[1:-1]), timings
+                    assert all(row["attempt"] == str(identifier) and row["start_us"] <= row["end_us"]
+                               for row in timings), timings
+                    assert all(left["end_us"] <= right["start_us"]
+                               for left, right in zip(timings, timings[1:])), timings
             except BaseException:
                 process.kill()
                 output.seek(0)
@@ -176,6 +193,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
     statistics = result["statistics"]
     assert set(statistics["phases_ms"]) == {
         "validate", "analyse", "select", "cone", "parents", "parents_precheck", "parents_recheck",
+        "source_publish", "source_wait",
         "hydrate", "restore", "resume_modules", "admit", "start_hol", "replay", "run", "print_goal", "answer",
     }
     assert statistics["executions"] == len(result["execution_rows"].splitlines())
@@ -285,6 +303,59 @@ failure = edit(below, b, on_verdict=at_verdict)
 assert set(probes.glob("probe-*/*.gen")) - prior_generations
 assert failure["statistics"]["executions"] == 1, failure
 assert parent_reads() == [ac]
+
+def check_source_upload_overlaps_hol(cache: str, *, reject: bool) -> None:
+    build(b, cache, expected=1)
+    marker_text = f"source publication gate {cache}"
+    source = ORIGINAL.replace(b"original failure", marker_text.encode())
+    digest = sha256(source).hexdigest()
+    key = CONTROL / "cas-put-key"
+    held = CONTROL / "cas-put-enable"
+    observed = CONTROL / "cas-put-count"
+    released = CONTROL / "cas-put-release"
+    refusal = CONTROL / f"cas-put-status-{digest}"
+    markers = ROOT / cache / "action"
+    key.write_text(digest)
+    held.touch()
+    if reject:
+        refusal.write_text("403")
+
+    def check_verdict(result) -> None:
+        assert result["statistics"]["phases_ms"]["source_publish"] > 0, result
+        if reject:
+            assert result["verdict"] == "declined" and result["reason"] == "source_unavailable", result
+            assert not (CAS / digest).exists()
+        else:
+            assert (CAS / digest).read_bytes() == source
+            assert result["verdict"] == "failed" and marker_text in result["detail"], result
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as calls:
+            pending = calls.submit(
+                edit, source, b, cache, on_verdict=check_verdict,
+                on_registered=(ROOT / cache / "blobs" / digest).unlink,
+            )
+            try:
+                deadline = monotonic() + 12
+                while not pending.done() and monotonic() < deadline:
+                    if observed.exists() and any(markers.glob(".holbuild/stage/*/*/holbuild-edit-failure-ready")):
+                        break
+                    sleep(0.01)
+                else:
+                    raise AssertionError("HOL did not reach its verdict with the source upload held")
+                assert not (CAS / digest).exists()
+                assert any(ROOT.glob("edit-*/holbuild-*/remote-cache-zstd-put-*"))
+                assert not any(WORKER_TMP.iterdir())
+            finally:
+                released.touch()
+            pending.result()
+    finally:
+        for path in (held, released, observed, key, refusal):
+            path.unlink(missing_ok=True)
+
+
+check_source_upload_overlaps_hol("source-gate", reject=False)
+check_source_upload_overlaps_hol("source-refusal", reject=True)
 
 build(d, "cone-race")
 build(b, "cone-race", expected=1)
@@ -402,7 +473,30 @@ if shared_memory.is_dir() and os.access(shared_memory, os.W_OK) and shared_memor
 
 SCRIPT.write_bytes(PASSED)
 passing_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
-busy = edit(PASSED, Seed(failure["action"], b.spec), previous=below, refuse_build=True)
+busy_source = PASSED + b"\n(* publication lease refused *)\n"
+busy_key = CONTROL / "cas-put-key"
+busy_gate = CONTROL / "cas-put-enable"
+busy_seen = CONTROL / "cas-put-count"
+busy_key.write_text(sha256(busy_source).hexdigest())
+busy_gate.touch()
+
+
+def await_busy_put():
+    deadline = monotonic() + 12
+    while monotonic() < deadline:
+        if busy_seen.exists() and busy_seen.read_text() == "1":
+            return
+        sleep(0.01)
+    raise AssertionError("the edited-source PUT did not reach the store before the build refusal")
+
+
+try:
+    busy = edit(busy_source, Seed(failure["action"], b.spec), previous=below,
+                refuse_build=True, on_registered=await_busy_put)
+finally:
+    (CONTROL / "cas-put-release").touch()
+    for path in (busy_key, busy_gate, busy_seen):
+        path.unlink(missing_ok=True)
 assert busy["verdict"] == "declined" and busy["reason"] == "build_in_flight", busy
 assert not (ROOT / "remote" / "ac" / cache_key(passing_spec.action)).exists()
 
