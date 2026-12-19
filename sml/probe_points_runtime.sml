@@ -513,6 +513,9 @@ datatype execution_end = Finished | Failed | Retried
 val execution_count = ref 0
 val failed_execution : int option ref = ref NONE
 
+fun measuring_executions () =
+  case !config_ref of SOME {tactic_spans, ...} => Binarymap.numItems tactic_spans > 0 | NONE => false
+
 fun execution_span decl relative =
   Option.map (fn (first, last) =>
     case relative of

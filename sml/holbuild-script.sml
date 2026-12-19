@@ -209,6 +209,7 @@ use "sml/cli/machine_output.sml";
 use "sml/cli/machine_plan.sml";
 use "sml/cli/build.sml";
 use "sml/cli/theory_control.sml";
+use "sml/cli/run_theory_seed.sml";
 use "sml/cli/run_theory.sml";
 use "sml/cli/run_script.sml";
 use "sml/cli/archive.sml";

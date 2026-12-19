@@ -91,6 +91,9 @@ structure HolbuildBuildPlan : sig
   val root_nodes: t -> node list
   val selected_closure: t -> node list -> node list
   val selected_nodes: t -> node list
+  val self_action_parts_with: t -> (node -> string list) -> string -> node ->
+    {head: string list, tail: string list}
+  val self_input_key_of: {head: string list, tail: string list} -> string -> string
   val self_input_key: t -> (node -> string list) -> string -> node -> string
   val sort_by_load_order: ('a -> load_order) -> 'a list -> 'a list
   val sort_pairs: ('a * 'a -> order) -> 'a list -> 'a list
@@ -1572,10 +1575,6 @@ fun action_lines_of {head, tail} source_hash = head @ ["source-sha256=" ^ source
 
 fun action_text_of parts source_hash = HolbuildKVCodec.render (action_lines_of parts source_hash)
 
-fun action_lines_with plan config_lines_for_node toolchain_key dep_text input_lines node =
-  action_lines_of (action_lines_around plan config_lines_for_node toolchain_key dep_text input_lines node)
-    (source_hash_of (analysis_state plan) node)
-
 fun action_parts_with plan config_lines_for_node toolchain_key keys node =
   let
     val input_lines = extra_input_lines plan node
@@ -1590,19 +1589,21 @@ fun action_text_with plan config_lines_for_node toolchain_key keys node =
   #text (action_parts_with plan config_lines_for_node toolchain_key keys node)
 
 (* Name project dependencies without their keys so cutoff can compare a node apart from its dependencies. *)
-fun self_input_key plan config_lines_for_node toolchain_key node =
+fun self_action_parts_with plan config_lines_for_node toolchain_key node =
   let
     val input_lines =
       case extra_inputs_key plan node of
           NONE => []
         | SOME key => ["extra_inputs=" ^ key]
     fun dep_text dep = package dep ^ ":" ^ logical_name dep
-  in
-    hash_text
-      (HolbuildKVCodec.render
-         ("holbuild-self-input-v1" ::
-          action_lines_with plan config_lines_for_node toolchain_key dep_text input_lines node))
-  end
+  in action_lines_around plan config_lines_for_node toolchain_key dep_text input_lines node end
+
+fun self_input_key_of parts source_hash =
+  hash_text (HolbuildKVCodec.render ("holbuild-self-input-v1" :: action_lines_of parts source_hash))
+
+fun self_input_key plan config_lines_for_node toolchain_key node =
+  self_input_key_of (self_action_parts_with plan config_lines_for_node toolchain_key node)
+    (source_hash_of (analysis_state plan) node)
 
 (* The caller that installs a known key vouches for the source and extra-input bytes. *)
 fun input_key_with (plan as {known_input_keys, extra_inputs_key_cache, ...} : t)

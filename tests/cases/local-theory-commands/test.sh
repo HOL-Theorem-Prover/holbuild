@@ -1366,7 +1366,6 @@ Theorem revised: T
 Proof
   simp[]
 QED
-val _ = Theory.export_theory ();
 """)
     target = "ExportGateTheory"
     export = plan_theory(target, marked)
@@ -1473,6 +1472,14 @@ val _ = new_theory "Registry";
 val _ = export_theory ();
 """)
 registry = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+
+registry_source = registry_script.read_text()
+registry_script.write_text(registry_source + 'val _ = raise Fail "trailing ML failure";\n')
+trailing = plan_theory("RegistryTheory", "--probes-may-follow")
+events = run("RegistryTheory", trailing["input_key"], "--probes-may-follow", expected=1)
+verdict, = [event for event in events if event["type"] == "verdict"]
+assert not verdict["ok"] and verdict["failure"] == "proof" and events[-1]["kind"] == "proof", events
+registry_script.write_text(registry_source)
 
 # A script that exits cleanly without its declared output fails for good.
 unwritten = run("RegistryTheory", registry["input_key"], expected=1)

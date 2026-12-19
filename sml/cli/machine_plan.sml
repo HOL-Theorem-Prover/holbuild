@@ -1,6 +1,9 @@
 structure HolbuildCliMachinePlan : sig
   val build_flags : string list -> string list * string list
   val toolchain : (unit -> unit) option -> string option -> int option -> string list -> HolbuildToolchain.t
+  val run_contract_lines : HolbuildBuildExecProofSetup.checkpoint_policy -> string list
+  val run_contract : HolbuildBuildExecProofSetup.checkpoint_policy -> string
+  val self_key : string -> string list -> string
   val render : HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
                (HolbuildBuildExecProofSetup.build_options * HolbuildBuildPlan.t *
                 (string, string) Binarymap.dict) option -> string
@@ -36,21 +39,28 @@ local
         SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource source, ...}) => source
       | _ => raise Options.Error "machine commands require a git dependencies.hol"
 
-  fun run_contract (Proof.CheckpointPolicy
+in
+
+fun run_contract_lines (Proof.CheckpointPolicy
         {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target, checkpoint_seconds,
          proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl,
          promote_preload, check_only, probe_points}) =
     let
       val bool = Proof.bool_text
     in
-      HolbuildHash.string_sha256 (HolbuildKVCodec.render
-        ["holbuild-run-contract-v1", bool checkpoint, bool theorem_checkpoints,
+      ["holbuild-run-contract-v1", bool checkpoint, bool theorem_checkpoints,
          bool checkpoint_saves, bool (checkpoint andalso checkpoint_saves andalso checkpoint_target), Real.toString checkpoint_seconds,
          bool proof_steps, Cache.timeout_text tactic_timeout, Cache.timeout_text heavy_tactic_timeout,
          bool trace_steps, bool repl_on_failure, bool trknl, bool promote_preload,
-         bool check_only, bool probe_points])
+         bool check_only, bool probe_points]
     end
-in
+
+fun run_contract policy =
+  HolbuildHash.string_sha256 (HolbuildKVCodec.render (run_contract_lines policy))
+
+fun self_key self library_lines =
+  if null library_lines then self
+  else HolbuildHash.string_sha256 (HolbuildKVCodec.render (self :: library_lines))
 
 fun build_flags args =
   let
@@ -145,10 +155,7 @@ fun render_nodes tc project options plan theory_key keys =
         val (dependency_lines, libraries) = fold_dependencies node ([], [])
         val libraries = rev libraries
         val self = Plan.self_input_key plan config theory_key node
-        val self_key =
-          if null libraries then self
-          else HolbuildHash.string_sha256 (HolbuildKVCodec.render
-                 (self :: map #self_line libraries))
+        val self_key = self_key self (map #self_line libraries)
         (* Local libraries' extra inputs are in the key through their self keys. *)
         val inputs =
           Plan.unique_strings (input_paths node @ List.concat (map #input_paths libraries))

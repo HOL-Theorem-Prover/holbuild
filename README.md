@@ -493,7 +493,8 @@ An explicit SML or signature target must be a dependency of a planned theory.
 `plan --json`. The matching HOL toolchain must already be ready in the cache.
 If supplied, `--holdir` must point to that toolchain.
 It sends newline-delimited JSON to `--event-fd`. In an
-ordinary run, a passing `verdict` arrives before HOL exports the theory.
+ordinary run, a passing `verdict` arrives after all script declarations finish
+and before automatic export.
 A pipelined run can stage an outline first. It sends the verdict after
 verifying the final parents and before installing the theory. Wait for
 `outputs` before using the theory. A subsequent `failed` event means the
@@ -501,6 +502,31 @@ run did not finish storing its outputs.
 The verdict's `hol_start_ms` measures the HOL load phase. Its
 `hol_started_at_ms` gives the HOL child's start time in Unix milliseconds
 when a child ran.
+
+A full run can save its dependency and key inputs with `--write-seed FILE`.
+The seed is written atomically once those dependencies are ready, including
+when the theory later fails. Seed contents are private to the driver format.
+A caller with a verified single-script edit can run in its own artifact root
+with `--incremental-seed FILE --cone-parents FILE --control-fd N` and an
+explicit `--holdir PATH`, omitting `--input-key`. Supply the edited script
+and its declared extra inputs at their recorded paths. The cone file is a
+JSON object with the seed's `deps_output_key` and a `parents` object mapping
+project theory names without the `Theory` suffix to their normalized
+40-digit `dat_digest`. HOL checks its installed toolchain parents separately.
+
+The incremental command emits `keys` with the edited `input_key`, `self_key`
+and `run_contract`. Send `{"type":"admit_run","input_key":"..."}` on the
+control descriptor to permit execution. A `cancel` message or EOF before
+admission abandons the run. An `incremental_fallback` event with exit status 3
+asks the caller to rerun with a full plan and precedes any verdict.
+After a passing verdict, the runner publishes the theory from its saved
+dependency state. An export or parent mismatch at this stage is a
+publication failure. Use the `outputs` receipt and the published cache
+entry to materialize the theory in other roots.
+
+Pass `--first-changed-byte N` to bound saved-state selection and compute
+`required_steps_ms` from accepted execution intervals ending after that
+byte. Without an offset, all accepted intervals count.
 
 Use `--session-checkpoints DIR` to retain checked states when a theory runs,
 using the same session directory on subsequent edits. With `--probes-may-follow` omitted, an eligible

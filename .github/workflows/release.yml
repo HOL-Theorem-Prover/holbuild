@@ -17,6 +17,7 @@ on:
       - sml/cli/machine_plan.sml
       - sml/cli/theory_handoff.sml
       - sml/cli/theory_control.sml
+      - sml/cli/run_theory_seed.sml
       - sml/cli/run_theory.sml
       - sml/cache/cache_maintenance.sml
       - sml/driver_main.c

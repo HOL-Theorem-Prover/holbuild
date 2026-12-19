@@ -4,6 +4,7 @@ structure HolbuildTheoryControl : sig
     | ParentFinal of string
     | ModuleReady of {key : string, found : bool}
     | ToolCacheReady of {key : string, found : bool}
+    | AdmitRun of string
   exception Rejected of string
   exception Cancelled
   exception Closed
@@ -21,6 +22,7 @@ datatype message =
   | ParentFinal of string
   | ModuleReady of {key : string, found : bool}
   | ToolCacheReady of {key : string, found : bool}
+  | AdmitRun of string
 
 exception Rejected of string
 exception Cancelled
@@ -64,6 +66,7 @@ fun decode line =
       | JSON.STRING "parent_final" => SOME (ParentFinal (key "input_key"))
       | JSON.STRING "module_ready" => SOME (ModuleReady (answer ()))
       | JSON.STRING "tool_cache_ready" => SOME (ToolCacheReady (answer ()))
+      | JSON.STRING "admit_run" => SOME (AdmitRun (key "input_key"))
       | JSON.STRING "cancel" => NONE
       | _ => raise Rejected "unknown control message type"
   end
