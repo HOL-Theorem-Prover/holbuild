@@ -252,9 +252,11 @@ fun checkout_status run holdir =
     fun unchanged () =
       let
         val paths = map (fn line => String.extract (line, 3, NONE)) lines
-        (* Use the whole diff for C-quoted paths or an oversized command. *)
+        (* Apostrophes expand at each shell quoting layer. *)
         val pathspecs =
-          if size status > 16384 orelse List.exists (String.isPrefix "\"") paths then ""
+          if size status > 16384 orelse
+             List.exists (fn path => String.isPrefix "\"" path orelse String.isSubstring "'" path) paths
+          then ""
           else String.concat (map (fn path => " " ^ quote path) paths)
       in
         run_git (" --literal-pathspecs -c diff.autoRefreshIndex=false diff --patch --unified=0" ^
