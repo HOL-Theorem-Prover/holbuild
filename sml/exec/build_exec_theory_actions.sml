@@ -1566,7 +1566,10 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
           else (OS.Process.sleep (Time.fromMilliseconds 1); watch ())
         val _ = watch () handle e => (#stop child (); ignore (#wait child () handle _ => ((), Time.zeroTime)); raise e)
         val _ = #wait child ()
-      in if !passed then () else raise ScriptFailure "HOL exited before reaching the end of the script" end
+      in
+        if !passed then ()
+        else (finish_probe_points false; raise ScriptFailure "HOL exited before reaching the end of the script")
+      end
     (* Only a normal child on a checkpoint is eligible. A cold child can
        be waiting for the deps-heap capture during the same run. *)
     val on_ready =

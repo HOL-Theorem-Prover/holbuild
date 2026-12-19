@@ -1560,18 +1560,19 @@ fun fork_edit_failure path save =
           in (prepared, finish) end
   end
 
-fun save_edit_failure e save =
+fun save_edit_failure e {save, report_location} =
   case OS.Process.getEnv "HOLBUILD_EDIT_FAILURE" of
       NONE => Option.app (fn run => run ()) save
     | SOME path =>
         if not (!edit_failure_open) orelse not (reportable_failure e) orelse isSome (!pending_edit_failure) then ()
         else
           let
+            val capture =
+              if !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ())
+              then save else report_location
             val (prepared, finish) =
-              case save of
-                  SOME run =>
-                    if !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ())
-                    then fork_edit_failure path run else (fn () => (), fn _ => ())
+              case capture of
+                  SOME run => fork_edit_failure path run
                 | NONE => (fn () => (), fn _ => ())
           in
             pending_edit_failure := SOME (path, prepared, finish);
@@ -1716,7 +1717,12 @@ fun probe_failed_step e note outer ({path, span, goals, application, reported} :
         | SOME (state as {path = outer_path, goals = outer_goals, focus, ...}) =>
             (probe_point "failed" path span "outer-combinator" NONE (length goals) goals;
              probe_point "continuation" outer_path NONE "" (SOME state) focus (take_goals focus outer_goals))
-  in if HolbuildProbePoints.enabled () then save_edit_failure e (SOME save) else () end
+    fun report_location () = probe_point "failed" path span note NONE (length goals) goals
+  in
+    if HolbuildProbePoints.enabled ()
+    then save_edit_failure e {save = SOME save, report_location = SOME report_location}
+    else ()
+  end
 
 fun reports_step_failure () =
   HolbuildProbePoints.enabled () orelse HolbuildProbePoints.measuring_executions ()
@@ -1832,7 +1838,7 @@ fun checked_prefix_save () =
 fun save_with_failure_diagnostic e diagnostic =
   if isSome (OS.Process.getEnv "HOLBUILD_EDIT_FAILURE") then
     (if HolbuildProbePoints.recording () andalso not (HolbuildProbePoints.enabled ())
-     then save_edit_failure e (checked_prefix_save ()) else ();
+     then save_edit_failure e {save = checked_prefix_save (), report_location = NONE} else ();
      diagnostic ())
   else
     case early_failure_path e of

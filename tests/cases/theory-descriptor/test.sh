@@ -140,12 +140,17 @@ assert loaded_heap(full) == loaded_heap(warm) == loaded_heap(initial), (full, wa
 assert full[-1]["cutoff"]["dat_digest"] == output["cutoff"]["dat_digest"], full
 assert full[-1]["cutoff"] == warm[-1]["cutoff"]
 assert manifest.read_bytes() == warm_manifest
-for extension in (".sig", ".sml", ".dat", ".ui", ".uo"):
-    paths = sorted((minimal / ".holbuild/obj").rglob("TargetTheory" + extension))
-    assert paths
-    for path in paths:
-        cold = (Path.cwd() / path.relative_to(minimal)).read_bytes()
-        assert path.read_bytes().replace(bytes(minimal), bytes(Path.cwd())) == cold, path
+def target_artifacts(root):
+    obj = root / ".holbuild/obj"
+    paths = [*obj.rglob("TargetTheory.*"), *obj.rglob("TargetScript.uo")]
+    return {path.relative_to(root): path.read_bytes().replace(bytes(root), b"<root>") for path in paths}
+
+
+warm_artifacts = target_artifacts(minimal)
+assert {path.name for path in warm_artifacts} >= {
+    "TargetTheory.sig", "TargetTheory.sml", "TargetTheory.dat", "TargetTheory.ui", "TargetTheory.uo", "TargetScript.uo"
+}, warm_artifacts.keys()
+assert target_artifacts(Path.cwd()) == warm_artifacts
 
 
 def fallback(node, reason, *args, **options):
@@ -300,6 +305,12 @@ accepted = [line.split("\t") for line in log_path.read_text().splitlines()
 duration = sum(int(end) - int(start) - int(excluded) for _, _, _, start, end, excluded, _ in accepted)
 assert duration > 0 and verdict["required_steps_ms"] == duration // 1000, (verdict, accepted)
 
+source.write_text(edited_text + "\nval _ = OS.Process.exit OS.Process.success;\n")
+events = run_full(plan(), expected=1)
+verdict, = [event for event in events if event["type"] == "verdict"]
+assert verdict["failure"] == "proof" and "before reaching the end of the script" in verdict["detail"], events
+assert verdict["required_steps_ms"] > 0, events
+
 passing_text = edited_text.replace("ACCEPT_TAC TRUTH", "TRY NO_TAC >> simp[]")
 source.write_text(passing_text)
 (minimal / source).write_text(passing_text)
@@ -380,5 +391,12 @@ marked_without_checkpoints = ("--skip-checkpoints", "--probes-may-follow")
 events = run_full(plan(*marked_without_checkpoints), *marked_without_checkpoints, expected=1)
 verdict, = [event for event in events if event["type"] == "verdict"]
 assert verdict["failure"] == "proof" and verdict["probe_points"], events
+
+source.write_text(edited_text.replace("slow (ACCEPT_TAC TRUTH)",
+    'slow (fn goal => (Theory.new_type ("unsaved", 0); FAIL_TAC "failure after theory mutation" goal))'))
+events = run_full(plan("--probes-may-follow"), "--probes-may-follow", expected=1)
+verdict, = [event for event in events if event["type"] == "verdict"]
+failed, = [point for point in verdict["probe_points"] if "\tkind=failed\t" in point]
+assert verdict["failure"] == "proof" and "\tstate=none\t" in failed, events
 
 PY

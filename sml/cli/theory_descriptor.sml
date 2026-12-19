@@ -5,7 +5,8 @@ structure HolbuildTheoryDescriptor : sig
     {root : string, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
      exact_toolchain : string, heap_runtime : string, source_sha256 : string, install_dependencies_first : bool,
      preload_order_lines : string list, dependency_timeouts : string, policy : HolbuildBuildExecProofSetup.checkpoint_policy,
-     input_hash : string -> string, extra_output_path : string -> string, theory_ui : string, theory_uo : string}
+     input_hash : string -> string, extra_output_path : string -> string, theory_ui : string, theory_uo : string,
+     script_uo : string, script_loads : HolbuildBuildExecBase.theory_load list}
   val render : description -> string option
   val dependency_timeout_line : HolbuildBuildExecProofSetup.checkpoint_policy -> HolbuildBuildPlan.node -> string
   val dependency_timeout_key : string list -> string
@@ -44,14 +45,15 @@ struct
     {root : string, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
      exact_toolchain : string, heap_runtime : string, source_sha256 : string, install_dependencies_first : bool,
      preload_order_lines : string list, dependency_timeouts : string, policy : HolbuildBuildExecProofSetup.checkpoint_policy,
-     input_hash : string -> string, extra_output_path : string -> string, theory_ui : string, theory_uo : string}
+     input_hash : string -> string, extra_output_path : string -> string, theory_ui : string, theory_uo : string,
+     script_uo : string, script_loads : Base.theory_load list}
 
   type t =
     {action : Base.theory_action, toolchain_key : string, exact_toolchain : string, heap_runtime : string,
      source_sha256 : string, requires_files : bool, preloads : string list, dependency_timeouts : string,
      policy : Proof.checkpoint_policy,
      input_digests : (string * string) list, destinations : (string * string) list,
-     theory_ui : string, theory_uo : string}
+     theory_ui : string, theory_uo : string, script_uo : string, script_loads : Base.theory_load list}
 
   fun run_contract_lines (Proof.CheckpointPolicy
         {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target, checkpoint_seconds,
@@ -86,7 +88,7 @@ struct
 
   fun render ({root, action, toolchain_key, exact_toolchain, heap_runtime, source_sha256,
                install_dependencies_first, preload_order_lines, dependency_timeouts, policy, input_hash, extra_output_path,
-               theory_ui, theory_uo} : description) =
+               theory_ui, theory_uo, script_uo, script_loads} : description) =
     let
       val {sig_path, sml_path, data_path} = #outputs action
       val checked = map Record.check_text
@@ -97,6 +99,7 @@ struct
       fun input {path, from} =
         if portable path then Record.parts [path, relative from, input_hash from]
         else raise Nonportable
+      fun loads entries = Record.items (map Base.theory_load_key_line entries)
     in
       SOME (String.concat
         [format ^ "\n", Record.line "T" ["", toolchain_key, exact_toolchain, heap_runtime],
@@ -105,9 +108,9 @@ struct
                       relative (#source_file action), #source_name action, #script_dir action,
                       Proof.bool_text install_dependencies_first]),
          Record.line "P" ["", Record.items (run_contract_lines policy)],
-         Record.line "L" ["", Record.items preload_order_lines, Record.items (map Base.theory_load_key_line (#loads action))],
+         Record.line "L" ["", Record.items preload_order_lines, loads (#loads action), loads script_loads],
          Record.line "I" ["", Record.items (map input (#inputs action))],
-         Record.line "O" ("" :: checked [sig_path, sml_path, data_path, relative theory_ui, relative theory_uo] @
+         Record.line "O" ("" :: checked [sig_path, sml_path, data_path, relative theory_ui, relative theory_uo, relative script_uo] @
                           [Record.items (map extra (#extra_outputs action))]),
          "E\n"])
     end handle Nonportable => NONE | Record.Unencodable _ => NONE
@@ -119,14 +122,15 @@ struct
       val heap_runtime = Proof.heap_runtime_identity ()
       fun describe {node, deps_key, preloads, dependency_timeouts, policy} =
         if isSome (Base.cache_only_restriction node) then NONE
-        else let val {theory_ui, theory_uo, ...} = Base.theory_outputs node
+        else let val {theory_ui, theory_uo, script_uo, ...} = Base.theory_outputs node
         in
           render {root = root, action = Actions.theory_action root plan keys toolchain_key deps_key node,
                   toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
                   source_sha256 = Plan.source_hash plan node, install_dependencies_first = install_dependencies_first plan node,
                   preload_order_lines = preloads, dependency_timeouts = dependency_timeouts, policy = policy,
                   input_hash = Plan.input_hash plan,
-                  extra_output_path = Plan.extra_output_path node, theory_ui = theory_ui, theory_uo = theory_uo}
+                  extra_output_path = Plan.extra_output_path node, theory_ui = theory_ui, theory_uo = theory_uo,
+                  script_uo = script_uo, script_loads = Cache.theory_script_loads plan node (Base.root_relative root o Base.load_stem)}
         end
     in describe end
 
@@ -185,8 +189,8 @@ struct
           [[version], ["T", toolchain_key, exact_toolchain, heap_runtime],
            ["K", input_key, deps_key, source_sha256, inputs_key, dependency_timeouts],
            ["N", package, logical, relative_path, source_file, source_name, script_dir, install],
-           ["P", policy], ["L", preloads, loads], ["I", inputs],
-           ["O", sig_path, sml_path, data_path, theory_ui, theory_uo, extras], ["E"], [""]] =>
+           ["P", policy], ["L", preloads, loads, script_loads], ["I", inputs],
+           ["O", sig_path, sml_path, data_path, theory_ui, theory_uo, script_uo, extras], ["E"], [""]] =>
             let
               val _ = if version = format then () else bad "format"
               val script_dir = if script_dir = "" orelse script_dir = "." then script_dir else relative script_dir
@@ -210,7 +214,8 @@ struct
                requires_files = (case install of "true" => true | "false" => false | _ => bad "dependency policy"),
                preloads = split preloads, dependency_timeouts = digest dependency_timeouts, policy = read_policy (split policy),
                input_digests = map (fn ({from, ...}, hash) => (from, hash)) inputs,
-               destinations = destinations, theory_ui = absolute theory_ui, theory_uo = absolute theory_uo}
+               destinations = destinations, theory_ui = absolute theory_ui, theory_uo = absolute theory_uo,
+               script_uo = absolute script_uo, script_loads = map load (split script_loads)}
             end
         | _ => bad "rows"
     end
@@ -241,13 +246,16 @@ struct
     HolbuildActionAuxKeys.tool_cache_key (#toolchain_key descriptor) (#deps_key (#action descriptor)) name
 
   fun install_outputs (descriptor : t) stage resolve metadata =
-    let val {sig_path, sml_path, ...} = #outputs (#action descriptor)
+    let val {source_file, outputs = {sig_path, sml_path, ...}, ...} = #action descriptor
         val root = OS.FileSys.getDir ()
+        fun script_load (Base.LoadObject stem) = Base.in_root root stem
+          | script_load load = Base.load_name load
     in
       List.app (fn (name, dst) =>
         (Base.ensure_parent dst; Base.copy_binary (Base.staged_extra_output_path stage name) dst)) (#destinations descriptor);
       Base.write_object_manifest (#theory_ui descriptor) [Base.in_root root sig_path];
       Base.write_object_manifest (#theory_uo descriptor)
-        (Cache.generated_theory_loads resolve metadata @ [Base.in_root root sml_path])
+        (Cache.generated_theory_loads resolve metadata @ [Base.in_root root sml_path]);
+      Base.write_object_manifest (#script_uo descriptor) (map script_load (#script_loads descriptor) @ [source_file])
     end
 end

@@ -654,6 +654,7 @@ local
                 else needed) (Binaryset.empty String.compare) deps
       fun is_late dep = pipelined andalso named_late dep andalso
                          not (Binaryset.member (needed_by_finished, Plan.key dep))
+      val has_pending_parents = List.exists is_late theory_deps
       val late_nodes = List.filter (fn dep => is_late dep andalso Binaryset.member (preloaded, Plan.key dep)) theory_deps
       val late_loaded = node_keys late_nodes
       val dat_cache = Storage.new_file_hash_cache ()
@@ -1251,10 +1252,11 @@ local
                   val dat = Storage.staged_theory_file stage target ".dat"
                   val _ = if Actions.dat_parent_hashes_match (Storage.new_file_hash_cache ()) plan node dat then ()
                           else abandon "staged theory no longer matches its final parents"
-                  val phases = observed_phases false log
+                  val attempt_log = Cache.stage_build_output stage
+                  val phases = observed_phases false attempt_log
                   val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
-                  val _ = if null late then () else index_cone ()
-                  val rows = getOpt (Base.proof_execution_rows (Base.read_text log), [])
+                  val _ = if has_pending_parents then index_cone () else ()
+                  val rows = getOpt (Base.proof_execution_rows (Base.read_text attempt_log), [])
                   val _ = send_verdict phases [] rows NONE ""
                   val export_started = Time.now ()
                   val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
@@ -1294,7 +1296,7 @@ local
                                allow_timeout_discrepancy = allow_timeout_discrepancy}
             else NONE
           val _ = if isSome cached andalso not (isSome write_cone) then check () else restore_deps ()
-          val _ = if null late then index_cone () else ()
+          val _ = if has_pending_parents then () else index_cone ()
           fun plain_build cached = with_checkpoint_root (plain edit_base cached false)
           fun retry rejected =
             (observe (ref Cache.unstarted_child); check (); restore_deps ();
@@ -1325,7 +1327,7 @@ local
                 fun fallback e =
                   (check ();
                    if !verdict <> AwaitingVerdict then raise e
-                   else if List.exists is_late theory_deps then
+                   else if has_pending_parents then
                      raise LocalBuild.AheadAbandoned ("speculative run failed: " ^ Schedule.build_error_message e)
                    else plain_build NONE)
               in speculative () handle e as Base.Error _ => fallback e

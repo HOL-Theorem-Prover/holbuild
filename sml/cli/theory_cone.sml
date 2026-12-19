@@ -21,6 +21,7 @@ struct
   structure Proof = HolbuildBuildExecProofSetup
   structure Plan = HolbuildBuildPlan
   structure Record = HolbuildPlanRecord
+  structure Stat = HolbuildStatCache
   structure Path = OS.Path
   structure FS = OS.FileSys
 
@@ -82,26 +83,42 @@ struct
   fun write directory {project, plan, node, tc, toolchain_key, keys, policy} =
     let
       val deps_key = Proof.dependency_input_context_key toolchain_key plan keys node
+      val deps = Plan.transitive_project_deps plan node
+      val theories = List.filter (HolbuildNames.is_theory_source o Plan.source_of) deps
+      fun output_paths dep =
+        map #2 (#2 (Proof.output_digest_parts (fn _ => true) toolchain_key plan dep))
+      val paths = map (Cache.metadata_path project) theories @ List.concat (map output_paths deps)
+      val snapshot = map (fn path => (path, Stat.regular_ident path)) paths
+      fun unchanged (path, before_read) =
+        case (before_read, Stat.regular_ident path) of
+            (SOME a, SOME b) => Stat.same_ident (a, b)
+          | (NONE, NONE) => true
+          | _ => false
+      fun confirm_snapshot () =
+        if List.all unchanged snapshot then ()
+        else raise Invalid "dependency outputs changed while indexing their cone"
+      fun satisfies dep =
+        let val text = Base.read_text (Cache.metadata_path project dep)
+        in Actions.metadata_input_key_matches (Plan.input_key_for keys dep) text andalso
+           Actions.metadata_timeout_satisfies false (policy dep) dep text end
+        handle IO.Io _ => false | OS.SysErr _ => false
+      val verified_timeouts = List.all satisfies theories
+      val digests = Proof.output_digests project toolchain_key plan deps
+      val by_key = List.foldl (fn ((dep, hash), acc) => Binarymap.insert (acc, Plan.key dep, hash))
+        (Binarymap.mkDict String.compare) digests
       val deps_output_key =
-        case Proof.deps_output_key project toolchain_key plan node of
+        case Proof.render_deps_output_key deps (fn dep => Binarymap.peek (by_key, Plan.key dep)) of
             SOME key => key
           | NONE => raise Invalid "cannot index unverified dependency outputs"
       val path = Path.concat (directory, deps_key ^ "-" ^ deps_output_key)
-      val deps = Plan.transitive_project_deps plan node
-      fun theory dep = HolbuildNames.is_theory_source (Plan.source_of dep)
-      val theories = List.filter theory deps
       val root = Base.project_artifact_root project
-      fun certify_timeouts () =
+      fun certify_timeouts dir =
         let
-          fun satisfies dep =
-            let val text = Base.read_text (Cache.metadata_path project dep)
-            in Actions.metadata_timeout_satisfies false (policy dep) dep text end
-            handle IO.Io _ => false | OS.SysErr _ => false
           val key = Descriptor.dependency_timeout_key
             (map (fn dep => Descriptor.dependency_timeout_line (policy dep) dep) theories)
-          val certificate = member path "timeouts" key
+          val certificate = member dir "timeouts" key
         in
-          if Storage.file_exists certificate orelse not (List.all satisfies theories) then ()
+          if Storage.file_exists certificate orelse not verified_timeouts then ()
           else (Base.ensure_parent certificate; Base.write_text certificate "")
         end
       fun verify () =
@@ -137,6 +154,8 @@ struct
                     (Actions.read_dat_parents (#data_path (Base.theory_outputs dep)))) then ()
                 else raise Invalid "dependency outputs have inconsistent parents"
               val _ = List.app confirm theories
+              val _ = confirm_snapshot ()
+              val _ = certify_timeouts tmp
             in FS.rename {old = tmp, new = path} end
         in
           FS.mkDir tmp;
@@ -145,7 +164,9 @@ struct
     in
       Base.ensure_dir directory;
       HolbuildFileLock.with_exclusive_path_wait {path = path ^ ".lock"} (fn () =>
-        (if Storage.file_exists (meta path) then verify () else publish (); certify_timeouts ()));
+        if Storage.file_exists (meta path) then (verify (); confirm_snapshot (); certify_timeouts path)
+        else publish ());
+      List.app (fn (dep, hash) => Plan.remember_output_digest plan dep hash) digests;
       {path = path, deps_output_key = deps_output_key}
     end
 end

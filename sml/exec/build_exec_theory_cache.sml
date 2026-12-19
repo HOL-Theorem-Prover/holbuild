@@ -1176,11 +1176,14 @@ fun theory_load_manifests plan node generated_metadata =
      (theory_uo, generated_theory_loads (plan_load_stem plan) generated_metadata @ [sml_path])]
   end
 
+fun theory_script_loads plan node object =
+  Base.ordered_loads plan node object (HolbuildBuildPlan.direct_project_deps plan node)
+
 fun write_local_theory_manifests plan node generated_metadata =
   let
     val {script_uo, ...} = Base.theory_outputs node
     val script_loads =
-      map Base.load_name (Base.ordered_loads plan node Base.load_stem (HolbuildBuildPlan.direct_project_deps plan node))
+      map Base.load_name (theory_script_loads plan node Base.load_stem)
   in
     List.app (fn (path, lines) => Base.write_object_manifest path lines)
       (theory_load_manifests plan node generated_metadata);

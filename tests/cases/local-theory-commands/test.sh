@@ -1583,10 +1583,24 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     assert not (cache / "actions" / middle / "manifest").exists(), events
 
     parent_manifest.write_bytes(manifest)
-    code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
-                                    early=(early_outline,), react=finish_parent)
+    middle_log = prior_log.parent.parent / "MiddleTheory/build.log"
+
+    def finish_without_current_log(event, send):
+        if event["type"] == "deps_loaded":
+            middle_log.unlink(missing_ok=True)
+            middle_log.mkdir()
+        finish_parent(event, send)
+
+    try:
+        code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                        early=(early_outline,), react=finish_without_current_log)
+    finally:
+        if middle_log.is_dir():
+            for transient in middle_log.iterdir():
+                transient.unlink()
+            middle_log.rmdir()
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
-    assert event_types(events)[-2:] == ["verdict", "outputs"] and events[-2]["ok"], events
+    assert event_types(events)[-2:] == ["verdict", "outputs"] and events[-2]["proof_exec_us"] > 0, events
     published = (cache / "actions" / middle / "manifest").read_bytes()
     assert events[-1]["manifest_sha256"] == hashlib.sha256(published).hexdigest(), events
 
@@ -1606,6 +1620,11 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
                                     early=(final_parent,), react=miss)
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
     assert event_types(events)[-1] == "outputs", events
+
+code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory", "--force=theory",
+                                "--write-cone-index", str(temp / "forced-cones"), early=(final_parent,), react=miss)
+assert code == 0 and event_types(events).count("cone_index") == 1, (events, details)
+assert event_types(events)[-2:] == ["verdict", "outputs"], events
 
 ordered_script = Path("src/OrderedScript.sml")
 ordered_script.write_text("""open HolKernel Parse boolLib bossLib;
