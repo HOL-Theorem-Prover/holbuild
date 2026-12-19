@@ -854,6 +854,7 @@ STATEMENTS = [
     Statement(calls.PRODUCER_WAITERS, lambda f: {}, 24),
     Statement(calls.PUT_REQUEST, lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "request": b"body"}, 8),
     Statement(calls.READ_CALL, lambda f: {"call_id": READY_CALL}, 8),
+    Statement(calls.READ_CALL_ATTEMPTS, lambda f: {"call_id": RETAINED_EDIT}, 8),
     Statement(calls.READ_REQUEST, lambda f: {"call_id": READY_CALL, "request_sha": REQUEST_SHA}, 8),
     Statement(calls.REQUEUE, lambda f: {"call_id": READY_CALL, "control": CALL_CONTROL}, 8),
     Statement(calls.RESULT_COUNT, lambda f: {}, 8),
