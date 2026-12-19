@@ -99,6 +99,7 @@ actions = sa.table(
     action_depth,
     action_last_claimed,
     action_finished,
+    sa.column("timings", JSONB()),
     action_display_timings,
     action_failure,
     action_failure_detail,

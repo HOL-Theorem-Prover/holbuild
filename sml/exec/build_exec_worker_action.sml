@@ -909,6 +909,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                              "\"outputs\":" ^ valOf (!outputs),
                              Json.json_string_field "proof_attempt" attempt_id,
                              Json.json_string_field "proof_deps" (#2 (valOf (!Base.proof_source)))] @
+                            Json.json_optional_string_field "toolchain_exact"
+                              (Option.map Base.exact_toolchain_key (!marked_toolchain)) @
                             Json.json_optional_string_field "heap_key" (!result_heap_key) @
                             Json.json_optional_string_field "log" (Option.map #1 (!published_log))
             in

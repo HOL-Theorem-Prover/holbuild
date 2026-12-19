@@ -676,7 +676,7 @@ MAKE_READY = (
     )
 )
 # Mark done the copies of :keys in batch :batch_id, each with its log of :logs, that no claim took; see
-# Coordinator._finish_peers.
+# Coordinator._finish_peers. An earlier local attempt's timings do not describe this completion.
 _peer_fields = (
     ("keys", "input_key"), ("logs", "log"), ("proof_attempts", "proof_attempt"),
     ("heap_keys", "heap_key"), ("outputs", "outputs"), ("proof_receipts", "proof_receipt"),
@@ -703,7 +703,7 @@ FINISH_PEERS = (
         r.action_state.in_(("waiting", "ready")),
     )
     .values(
-        state="done", log_sha256=_peer.log, last_failure=None, failure_detail=None, display_log=None,
+        state="done", log_sha256=_peer.log, last_failure=None, failure_detail=None, display_log=None, timings=sa.null(),
         display_timings=sa.func.coalesce(r.action_display_timings, _empty_display)
         .op("-")(postgresql.array(["proof_attempt", "proof_lease", "deps_heap", "heap_key", "outputs"], type_=r.string))
         .op("||")(sa.func.jsonb_strip_nulls(sa.func.jsonb_build_object(

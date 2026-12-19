@@ -48,7 +48,7 @@ from .locality import edit_key, theory_key
 from .models import HostReport, QueueCounts, ReadyCheck, Settings
 from .producers import ProducerUnavailable, RunProducers
 
-__all__ = ["CallCoordinator", "CallMetrics"]
+__all__ = ["CallCoordinator", "CallMetrics", "EditBuildRelease"]
 
 _NAMESPACE = UUID("814277ba-db71-4e7b-8d55-5cc05848cc47")
 _hold = timedelta(seconds=LOCALITY_HOLD_SECONDS)
@@ -65,6 +65,14 @@ _publication = TypeAdapter(EditPublication)
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class EditBuildRelease:
+    build: EditBuild
+    lease: UUID
+    publication: TheoryReady | None = None
+    proof_source: ProofSource | None = None
+
+
 class _Call(CallStatus):
     call_id: UUID
     request_sha: str
@@ -76,6 +84,15 @@ class _Call(CallStatus):
     @property
     def carrier(self) -> str:
         return r.EDIT_CALL_ACTION if self.control.edit else r.CALL_ACTION
+
+    def edit_build_release(self, build: EditBuild | None, token: UUID) -> EditBuildRelease | None:
+        if build is None:
+            return None
+        publication = self.control.publication
+        receipt = self.control.edit_receipt
+        if isinstance(publication, TheoryReady) and receipt is not None:
+            return EditBuildRelease(build, token, publication, ProofSource(receipt.file, publication.proof_deps))
+        return EditBuildRelease(build, token)
 
     def claim_trace(self, request: CallRequest | EditRequest, leased: datetime) -> ClaimTrace:
         edit = request if isinstance(request, EditRequest) else None
@@ -318,7 +335,7 @@ class CallCoordinator:
         rollback_grant: Callable[[UUID], None],
         ordinary_allowed: Callable[[r.ClaimReading, int, bool], bool],
         producers: RunProducers,
-        edit_settled: Callable[[UUID, EditBuild, TheoryReady | None], Awaitable[None]],
+        edit_settled: Callable[[UUID, EditBuildRelease], Awaitable[None]],
     ) -> None:
         self._engine = engine
         self._settings = settings
@@ -892,7 +909,7 @@ class CallCoordinator:
                 await self._end_edit_build(conn, call, build, expiry=None)
             await self._finish_attempt(conn, call, token, finish)
         self._room_released(ended, finish.outcome != "memory_refused")
-        await self.build_released(call_id, build, call.control.publication)
+        await self.build_released(call_id, call.edit_build_release(build, token))
         return call.tail()
 
     async def _end_edit_build(
@@ -914,9 +931,9 @@ class CallCoordinator:
             await conn.execute(q.END_EDIT_BUILD, dict(**params, end_state=state))
         await r.release_keys(conn, [r.BuildRelease(call.call_id, build.input_key, build.spec_sha256, expiry)])
 
-    async def build_released(self, call_id: UUID, build: EditBuild | None, publication: EditPublication | None) -> None:
-        if build is not None:
-            await self._edit_settled(call_id, build, publication if isinstance(publication, TheoryReady) else None)
+    async def build_released(self, call_id: UUID, release: EditBuildRelease | None) -> None:
+        if release is not None:
+            await self._edit_settled(call_id, release)
 
     async def _finish_attempt(self, conn: AsyncConnection, call: _Call, token: UUID, finish: CallFinish) -> None:
         if call.control.edit_receipt is not None:
@@ -980,7 +997,7 @@ class CallCoordinator:
         token: UUID,
         reason: Literal["give_back", "expired", "unheld"],
         expiry: datetime | None,
-    ) -> tuple[EditBuild | None, EditPublication | None]:
+    ) -> EditBuildRelease | None:
         """The ordinary sweeper already locked the batch and deleted this lease."""
         call = await self._locked(conn, call_id)
         return await self._lost(conn, call, token, reason, expiry)
@@ -995,8 +1012,8 @@ class CallCoordinator:
                 call = await self._read(conn, batch_id, lock=True)
                 if call is None or call.control.pending or call.control.latest != token:
                     continue
-                build, publication = await self._lost(conn, call, token, "expired", None)
-            await self.build_released(batch_id, build, publication)
+                release = await self._lost(conn, call, token, "expired", None)
+            await self.build_released(batch_id, release)
 
     async def fail_overdue(self, age: timedelta) -> None:
         async with self._engine.connect() as conn:
@@ -1037,7 +1054,7 @@ class CallCoordinator:
         token: UUID,
         reason: Literal["give_back", "expired", "unheld"],
         expiry: datetime | None,
-    ) -> tuple[EditBuild | None, EditPublication | None]:
+    ) -> EditBuildRelease | None:
         charged: r.Counted = "none"
         build = call.control.edit_build
         if call.state == "running":
@@ -1063,7 +1080,7 @@ class CallCoordinator:
                 await self._save(conn, call, reset_hold=reason != "give_back")
                 await conn.execute(q.NOTIFY_READY)
         await r.close_attempts(conn, [token], r.AttemptEnd(reason, charged, call.state, expired=expiry), release=False)
-        return build, call.control.publication
+        return call.edit_build_release(build, token)
 
     async def cancel(self, call_id: UUID) -> CallTail:
         async with self._turns.enter(call_id), self._engine.begin() as conn:

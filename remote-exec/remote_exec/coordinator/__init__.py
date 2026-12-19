@@ -44,14 +44,12 @@ from .call_protocol import (
     Collected,
     Cursor,
     CursorAck,
-    EditBuild,
     EditCallReceipt,
     PinQuery,
     PinRelease,
-    TheoryReady,
 )
 from .call_receipt import read_call_receipt
-from .calls import CallCoordinator, CallMetrics
+from .calls import CallCoordinator, CallMetrics, EditBuildRelease
 from .database import BatchTurns, DatabaseAuth, create_database_engine, is_auth_failure
 from .holds import LOCALITY_HOLD_SECONDS, CheckRouting, Holds, publication_cap
 from .hosts import (
@@ -4512,14 +4510,14 @@ class Coordinator:
         action: records.ActionIdentity,
         result: Result,
         *,
-        token: UUID | None = None,
+        token: UUID,
     ) -> None:
         if result.status == "failed":
             self._wake_peers(peers)
             return
         receipt = (
             ProofSourceReceipt(token, result.proof_source, result.toolchain_exact)
-            if token is not None and result.proof_source is not None
+            if result.proof_source is not None
             else None
         )
         # Marked done by a release, a transaction per batch for all the keys completed meanwhile: one per copy here
@@ -4530,7 +4528,8 @@ class Coordinator:
             )
             self.request_release(peer.batch_id)
 
-    async def _edit_build_settled(self, batch_id: UUID, build: EditBuild, publication: TheoryReady | None) -> None:
+    async def _edit_build_settled(self, batch_id: UUID, release: EditBuildRelease) -> None:
+        build, publication = release.build, release.publication
         action = records.ActionIdentity(input_key=build.input_key, spec_sha256=build.spec_sha256, action_class="build")
         peers = await self._peers(batch_id, action)
         if publication is None:
@@ -4548,9 +4547,12 @@ class Coordinator:
                     peak_rss_mb=None,
                     log_sha256=publication.log,
                     proof_attempt=publication.proof_attempt,
+                    proof_source=release.proof_source,
+                    toolchain_exact=publication.toolchain_exact,
                     heap_key=publication.heap_key,
                     outputs=publication.outputs,
                 ),
+                token=release.lease,
             )
 
     def _request_producer_release(self) -> None:
@@ -4823,10 +4825,10 @@ class Coordinator:
             expired_at = lease.expires_at if outcome == "expired" else None
             if lease.call_work:
                 action = None
-                edit_build, edit_publication = await self.calls.lost(conn, batch_id, token, outcome, expired_at)
+                edit_release = await self.calls.lost(conn, batch_id, token, outcome, expired_at)
             else:
                 action = await self._expiring_build_or_run(conn, batch_id, token, lease.input_key, expired_at)
-                edit_build, edit_publication = None, None
+                edit_release = None
             if action is not None:
                 expiry = await self._end_build_or_run(
                     conn, batch_id, token, lease, action, outcome, expired_at, given_back=given_back, unheld=unheld
@@ -4835,7 +4837,7 @@ class Coordinator:
                 expiry = None
         if action is None or expiry is None:
             self._stopped_child(token, placement)
-            await self.calls.build_released(batch_id, edit_build, edit_publication)
+            await self.calls.build_released(batch_id, edit_release)
             return
         if expiry.counted == "attempt":
             self.memory_log.retry_outcome(batch_id, action, "failed", "lease-expired")

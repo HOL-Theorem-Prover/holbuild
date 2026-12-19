@@ -165,7 +165,9 @@ worker streams an `edit-publication` frame. Its JSON content has an
 - `ready` means the theory was published. The `outputs` object contains
   the normalized theory data digest, hashes of the four theory interface
   files, and hashes of any declared extra outputs. Marked ordinary builds
-  report the same output identities.
+  report the same output identities. The optional `toolchain_exact` digest
+  identifies the HOL executable and base state. A waiting build completed by
+  the publication reports the edit lease, its proof source and the digest.
 - `not_stored` carries an `error`. The proof verdict and checked states
   remain available after an export or storage failure.
 
