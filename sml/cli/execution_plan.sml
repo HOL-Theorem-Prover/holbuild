@@ -129,8 +129,14 @@ fun parse_proof_steps fieldss =
                    else raise Error "proof-ir alternative outside choice"
                | ["proof-step", "step", a, b, label, program] =>
                    parse_body stops more (HolbuildProofIr.StepTactic {start_pos = int_field a, end_pos = int_field b, label = label, program = program} :: acc)
-               | ["proof-step", "list-step", a, b, label, program] =>
-                   parse_body stops more (HolbuildProofIr.StepList {start_pos = int_field a, end_pos = int_field b, label = label, program = program} :: acc)
+               | "proof-step" :: "list-step" :: a :: b :: label :: program :: span_fields =>
+                   let val replay_span =
+                     case span_fields of
+                         [] => NONE
+                       | [first, last] => SOME (int_field first, int_field last)
+                       | _ => raise Error "bad proof-ir list-step response"
+                   in parse_body stops more (HolbuildProofIr.StepList {start_pos = int_field a, end_pos = int_field b,
+                     label = label, program = program, replay_span = replay_span} :: acc) end
                | ["proof-step", "each", a, b] =>
                    let val (body, rest') = parse_body ["end"] more []
                    in parse_body stops rest' (HolbuildProofIr.StepEach {start_pos = int_field a, end_pos = int_field b, body = body} :: acc) end

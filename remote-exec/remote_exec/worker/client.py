@@ -186,6 +186,7 @@ class _CallFinish:
     replayed: bool
     saved: bool
     phase_ms: dict[str, int] | None
+    detail: str | None
 
 
 @dataclass(frozen=True)
@@ -470,10 +471,11 @@ class Coordinator:
         replayed: bool = False,
         saved: bool = False,
         phase_ms: dict[str, int] | None = None,
+        detail: str | None = None,
     ) -> None:
         reply = self._post_json(
             f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/finish",
-            _CallFinish(outcome, replayed, saved, phase_ms),
+            _CallFinish(outcome, replayed, saved, phase_ms, detail),
             timeout,
         )
         if reply.status not in (200, 404):

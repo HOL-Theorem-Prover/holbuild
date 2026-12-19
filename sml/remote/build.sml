@@ -385,6 +385,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                           (String.tokens (fn c => c = #"\n") batch)
         fun build_checked settled failed options =
           Scheduling.build_checked settled failed options tc project plan keys toolchain_key jobs
+            (HolbuildBuildExecRemoteClient.prepare_local_replay HolbuildCommandSummary.observe_local_action
+               options tc project plan keys toolchain_key)
         fun restore_options only = Scheduling.remote_restore_options only build_options
         fun observe_local_verdict run =
           if record_checkout then HolbuildResubmit.on_local_failure plan write_checkout run else run ()

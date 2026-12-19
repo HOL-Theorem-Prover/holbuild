@@ -3,12 +3,14 @@ structure HolbuildCallRequest : sig
 
   type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
   datatype visit_kind = Step | Hole | FailedVisit
-  datatype location = Visit of {declaration : int, path : string, span : string, visit : int, kind : visit_kind}
+  datatype address = ExactPath of string * string | SourceSpan of int * int
+  datatype location = Visit of {declaration : int, address : address, visit : int, kind : visit_kind}
                     | Before of int
                     | End
   datatype target = Saved of point
                   | Replay of {file : string, deps : string, locations : location list,
-                               placeholders : bool, statement : string option}
+                               placeholders : bool, statement : string option,
+                               origin : {action : string, attempt : string} option}
   type blob = {input : HolbuildRunInputs.t, name : string}
   type t =
     {target : target, entry : string, arguments : string, modules : blob list,
@@ -27,12 +29,14 @@ structure KV = HolbuildKVCodec
 
 type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
 datatype visit_kind = Step | Hole | FailedVisit
-datatype location = Visit of {declaration : int, path : string, span : string, visit : int, kind : visit_kind}
+datatype address = ExactPath of string * string | SourceSpan of int * int
+datatype location = Visit of {declaration : int, address : address, visit : int, kind : visit_kind}
                   | Before of int
                   | End
 datatype target = Saved of point
                 | Replay of {file : string, deps : string, locations : location list,
-                             placeholders : bool, statement : string option}
+                             placeholders : bool, statement : string option,
+                               origin : {action : string, attempt : string} option}
 type blob = {input : HolbuildRunInputs.t, name : string}
 type t =
   {target : target, entry : string, arguments : string, modules : blob list,
@@ -114,6 +118,16 @@ fun integer minimum what text =
 val natural = integer 1
 val offset = integer 0 "source byte offset"
 
+fun address "-" span =
+      (case if span = "-" then [] else String.fields (fn c => c = #"-") span of
+           [first, last] =>
+             let val start = offset first
+                 val finish = offset last
+             in if start < finish then SourceSpan (start, finish)
+                else raise Error ("invalid source span: " ^ span) end
+         | _ => raise Error ("a wildcard proof path requires a source span: " ^ span))
+  | address path span = ExactPath (path, span)
+
 fun family (Saved {family, ...}) = family
   | family (Replay {file, deps, ...}) = HolbuildBuildExecTheoryActions.probe_family deps file
 
@@ -122,7 +136,7 @@ fun location "end" = End
       case String.tokens Char.isSpace text of
           ["before", byte] => Before (offset byte)
         | [kind, decl, path, span, visit] =>
-            Visit {declaration = offset decl, path = path, span = span, visit = natural "visit" visit,
+            Visit {declaration = offset decl, address = address path span, visit = natural "visit" visit,
                    kind = case kind of "step" => Step | "hole" => Hole
                                     | _ => raise Error ("invalid proof point kind: " ^ kind)}
         | _ => raise Error ("invalid replay location: " ^ text)
@@ -140,7 +154,11 @@ fun parse_target fields =
         | SOME "false" => false
         | SOME "true" => true
         | SOME text => raise Error ("invalid placeholders value: " ^ text)
-    fun replay places =
+    fun origin source attempt =
+      case (optional source "action", attempt) of
+          (SOME action, SOME attempt) => SOME {action = hash action, attempt = attempt}
+        | _ => NONE
+    fun replay origin places =
       let
         fun before_locations prev [] = true
           | before_locations prev (Before next :: rest) = next > prev andalso before_locations next rest
@@ -148,7 +166,8 @@ fun parse_target fields =
         val boundaries = before_locations ~1 places
         val _ = if boundaries orelse (length places = 1 andalso not (isSome statement) andalso not placeholders)
                 then () else raise Error "statements, placeholders and batches require ordered before-declaration locations"
-      in Replay {file = file, deps = deps, locations = places, placeholders = placeholders, statement = statement} end
+      in Replay {file = file, deps = deps, locations = places, placeholders = placeholders,
+                  statement = statement, origin = origin} end
   in
     case (optional fields "handle", locations) of
         (SOME line, []) =>
@@ -168,13 +187,13 @@ fun parse_target fields =
                   | "step" => Step
                   | other => raise Error ("invalid replay handle kind: " ^ other)
               in
-                replay [Visit {declaration = offset (field "decl_start"), path = field "path",
-                               span = field "span", visit = natural "visit" (field "visit"), kind = kind}]
+                replay (origin handle_fields (optional handle_fields "attempt")) [Visit {declaration = offset (field "decl_start"), address = address (field "path") (field "span"),
+                               visit = natural "visit" (field "visit"), kind = kind}]
               end
           end
       | (NONE, _ :: _) =>
           if hash (required fields "checked-file") = file andalso hash (required fields "checked-deps") = deps
-          then replay locations else raise Error "the checked replay location is stale"
+          then replay (origin fields (optional fields "attempt")) locations else raise Error "the checked replay location is stale"
       | _ => raise Error "a call requires a handle or replay locations"
   end
 

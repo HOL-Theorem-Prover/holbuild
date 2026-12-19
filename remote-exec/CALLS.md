@@ -32,8 +32,13 @@ per line.
 - To address a location directly, supply `location` as
   `hole DECL_START PATH SPAN VISIT`, `step DECL_START PATH SPAN VISIT`,
   `before DECL_START`, or `end`. Declaration starts are byte offsets in
-  the source and visits start at one. Use the handle's proof path and span
-  format. A span of `-` matches any span.
+  the source and visits start at one. A span uses byte offsets relative to
+  the tactic text, in the same `START-END` format as a handle. To replay from
+  source without a dynamic proof path, use `PATH=-` with an explicit span.
+  It matches the first executed step at that start byte that ends within
+  the span, counting visits across dynamic paths. A selector's point sees
+  the goals it selected. A span inside an unsplit tactic is unavailable.
+  With an exact path, a span of `-` matches any span.
   Supply `action` (the marked build action's `input_key`), `attempt` (its
   `proof_lease`), and `checked-file` and `checked-deps` (its `proof_source`
   digests). Supply the caller's expected `file` and `deps` as with a handle.
@@ -77,6 +82,8 @@ Cursors increase in database commit order across all attempts of the call.
 The terminal line has `type: "tail"`, `cursor`, `state`, `outcome`,
 `off_host` and `collected`. The state is `done`, `failed` or `cancelled`.
 A successful call that used no replay has a null outcome when its saver host is unknown.
+A failed proof call can include `detail`, the bounded failure diagnostic
+from its completing worker. Older workers may omit it.
 For a proof call, `ready_at` is when the request became claimable after
 resolving any producer inputs. Its batch status records the number of grants
 in `attempts` and the most recent grant's `worker` and `last_claimed_at`.
@@ -196,7 +203,8 @@ completion endpoints refuse it, and ordinary build hints have no effect.
 - `POST /v1/call-work/{call_id}/{attempt_token}/finish` takes `outcome`
   (`done`, `failed`, `cancelled`, `stale_handle`, `unavailable` or `memory_refused`)
   and optional booleans `replayed` and `saved`. A proof call worker can also
-  send its `phase_ms` summary. A save must come from a
+  send its `phase_ms` summary. For `failed`, it may send a `detail` string
+  of at most 8192 characters. A save must come from a
   replay. Send finish after draining the child. The newest attempt may set the
   call's status while it holds a lease. A finish without that lease returns
   the current tail. `unavailable` reports that the named generation cannot be

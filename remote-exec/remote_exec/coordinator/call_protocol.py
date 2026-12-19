@@ -9,7 +9,7 @@ from uuid import UUID
 
 from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, PrivateAttr, model_validator
 
-from remote_exec.call_work import EditDecline, FinishOutcome, FrameKind
+from remote_exec.call_work import CALL_DETAIL_LIMIT, EditDecline, FinishOutcome, FrameKind
 from remote_exec.formats import MAX_PG_INT, SHA256, RunOutput, TheoryOutputs
 
 __all__ = [
@@ -432,11 +432,14 @@ class CallFinish(BaseModel):
     replayed: bool = False
     saved: bool = False
     phase_ms: CallPhaseMilliseconds | None = None
+    detail: Annotated[str, Field(max_length=CALL_DETAIL_LIMIT, pattern=r"^[^\x00]*$")] | None = None
 
     @model_validator(mode="after")
-    def save_requires_replay(self) -> "CallFinish":
+    def validate_finish(self) -> "CallFinish":
         if self.saved and not self.replayed:
             raise ValueError("only a replay can save a state")
+        if self.detail is not None and self.outcome != "failed":
+            raise ValueError("only a failed call can carry a failure diagnostic")
         return self
 
 

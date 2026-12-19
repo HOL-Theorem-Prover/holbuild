@@ -59,6 +59,12 @@ class Handler(BaseHTTPRequestHandler):
         if state["mode"] == "unavailable":
             self.answer(200, b'{"type":"tail","cursor":0,"state":"failed","outcome":"unavailable"}\n')
             return
+        if state["mode"] in ("failed", "legacy-failed"):
+            tail = {"type": "tail", "cursor": 0, "state": "failed", "outcome": "failed"}
+            if state["mode"] == "failed":
+                tail["detail"] = 'HOL exited before the solver finished\r\n\x1b[31mwrapper: could not start "HOL" λ\x1b[0m'
+            self.answer(200, json.dumps(tail, ensure_ascii=False).encode() + b"\n")
+            return
         if state["mode"] == "collected":
             self.answer(200, b'{"type":"tail","cursor":1,"state":"done","collected":true}\n')
             return
@@ -188,6 +194,8 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
 
     for mode, expected in [
         ("unavailable", b"unavailable the saved generation is absent"),
+        ("failed", 'failed HOL exited before the solver finished\r\n\x1b[31mwrapper: could not start "HOL" λ\x1b[0m'.encode()),
+        ("legacy-failed", b"failed the fleet solver did not finish"),
         ("collected", b"did not return all result frames"),
     ]:
         requests.clear()
@@ -196,7 +204,7 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
         assert response.returncode != 0 and expected in response.stderr, response.stderr.decode()
         assert requests == [("/v1/calls", TOKEN), (f"/v1/calls/{ID}/follow?cursor=0", TOKEN)]
         result = (WORK / "results").read_bytes()
-        status = expected if mode == "unavailable" else b"failed the call coordinator " + expected
+        status = b"failed the call coordinator " + expected if mode == "collected" else expected
         assert result == b"invocation 11\nclient-teststatus %d\n" % len(status) + status
         assert not list(temp.iterdir())
         summary = json.loads((WORK / "results.command.json").read_bytes())

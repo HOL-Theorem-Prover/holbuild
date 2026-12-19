@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind
+from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FinishOutcome, FrameKind
 
 from .call_pins import CallPins
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
@@ -100,6 +100,7 @@ class _Attempt:
         self.replayed = False
         self.saved = False
         self.phase_ms: dict[str, int] | None = None
+        self.detail: str | None = None
 
     def heartbeat(self, draining: bool) -> bool:
         response = self.coordinator.heartbeat_call(self.claim, draining=draining)
@@ -170,6 +171,24 @@ class _Attempt:
             return True
         return False
 
+    def terminal(self, status: bytes) -> FinishOutcome:
+        match status.split(b" ", 1):
+            case [b"completed"]:
+                return "done"
+            case [b"stale"]:
+                return "stale_handle"
+            case [b"unavailable", _]:
+                return "unavailable"
+            case [b"cancelled"] | [b"interrupted"]:
+                return "cancelled"
+            case [b"memory-refused"]:
+                return "memory_refused"
+            case [b"failed", detail]:
+                self.detail = detail[:CALL_DETAIL_LIMIT].decode(errors="replace").replace("\x00", "\ufffd") or None
+                return "failed"
+            case _:
+                return "failed"
+
     def finish(self, outcome: FinishOutcome) -> None:
         deadline = time.monotonic() + self.claim.lease_s
         drain = self.coordinator.drain
@@ -180,7 +199,13 @@ class _Attempt:
             timeout = max(0.1, min(_FRAME_TIMEOUT, left - time.monotonic()))
             try:
                 self.coordinator.finish_call(
-                    self.claim, outcome, timeout, replayed=self.replayed, saved=self.saved, phase_ms=self.phase_ms
+                    self.claim,
+                    outcome,
+                    timeout,
+                    replayed=self.replayed,
+                    saved=self.saved,
+                    phase_ms=self.phase_ms,
+                    detail=self.detail if outcome == "failed" else None,
                 )
                 return
             except COORDINATOR_ERRORS:
@@ -189,22 +214,6 @@ class _Attempt:
                     raise
                 delay_index = min(delay_index + 1, len(COMPLETE_RETRY_DELAYS) - 1)
                 time.sleep(delay)
-
-
-def _outcome(status: bytes) -> FinishOutcome:
-    match status.split(b" ", 1):
-        case [b"completed"]:
-            return "done"
-        case [b"stale"]:
-            return "stale_handle"
-        case [b"unavailable", _]:
-            return "unavailable"
-        case [b"cancelled"] | [b"interrupted"]:
-            return "cancelled"
-        case [b"memory-refused"]:
-            return "memory_refused"
-        case _:
-            return "failed"
 
 
 def _serve(
@@ -240,7 +249,7 @@ def _serve(
                     return "failed"
                 bridge.answer()
             case "status":
-                status = _outcome(frame.body)
+                status = attempt.terminal(frame.body)
                 bridge.answer()
             case _:
                 raise ValueError("unknown proof call worker frame")

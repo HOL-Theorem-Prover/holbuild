@@ -130,6 +130,7 @@ class Claim:
 @dataclass(frozen=True)
 class ActionStatus:
     input_key: str
+    spec_sha256: str
     theory: str
     state: str
     tier: str

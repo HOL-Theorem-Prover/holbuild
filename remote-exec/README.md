@@ -1201,6 +1201,7 @@ remain unmarked regardless of the parameter.
     "actions": [
       {
         "input_key": "<sha256>",
+        "spec_sha256": "<sha256 of the stored action spec>",
         "theory": "<package>:<theory>",
         "state": "waiting|ready|running|done|failed|cancelled",
         "tier": "standard|high",
@@ -1292,7 +1293,7 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   stream with nothing to send for `REMOTE_EXEC_EVENTS_KEEPALIVE_SECONDS` sends
   an empty line, which clients skip, so a proxy doesn't close it as idle:
   ```json
-  {"type": "action", "input_key": "…", "theory": "…", "state": "…", "tier": "…", "attempts": 1, "interruptions": 0, "last_failure": null, "log_sha256": null, "failure_detail": null, "last_claimed_at": null, "finished_at": null, "worker": null, "timings": null, "log_inline": null, "deps_heap": null, "heap_key": null, "held_by": null, "held_since": null}
+  {"type": "action", "input_key": "…", "spec_sha256": "…", "theory": "…", "state": "…", "tier": "…", "attempts": 1, "interruptions": 0, "last_failure": null, "log_sha256": null, "failure_detail": null, "last_claimed_at": null, "finished_at": null, "worker": null, "timings": null, "log_inline": null, "deps_heap": null, "heap_key": null, "held_by": null, "held_since": null}
   {"type": "batch", "state": "done|failed|cancelled", "failure": "<message>|null"}
   ```
   A client detaches by closing the connection and reattaches by opening the

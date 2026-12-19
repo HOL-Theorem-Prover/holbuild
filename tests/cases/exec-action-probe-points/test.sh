@@ -155,6 +155,77 @@ HOLBUILD_PROBE_LEASE=8615a317-7aff-4d47-91ae-26aa82cfb98b worker replay "$spec_r
 expect_exec_action replay 1 "status=failed" "failure=proof"
 block_of replay > "$tmpdir/replay.handles"
 
+cat > "$project/src/PassingScript.sml" <<'SML'
+Theory Passing
+Ancestors bool
+
+Theorem single_branch:
+  T /\ (0 = 0)
+Proof
+  conj_tac >- simp[] >- simp[]
+QED
+
+Theorem branch_chain:
+  T /\ (0 = 0)
+Proof
+  conj_tac >- (ALL_TAC >> simp[]) >- simp[]
+QED
+
+Theorem chain_segment:
+  T /\ T
+Proof
+  ALL_TAC >> conj_tac >> ALL_TAC >> simp[]
+QED
+
+Theorem each_visit:
+  (P ==> P /\ T) /\ (Q ==> Q /\ T)
+Proof
+  conj_tac >> (strip_tac >> CONJ_TAC >- FIRST_ASSUM ACCEPT_TAC >> ACCEPT_TAC TRUTH)
+QED
+
+Theorem each_after_solved:
+  T /\ (T /\ T)
+Proof
+  CONJ_TAC >> (TRY (ACCEPT_TAC TRUTH) >> simp[])
+QED
+
+Theorem selected_each:
+  T /\ T
+Proof
+  CONJ_TAC >>~- ([`T`], ACCEPT_TAC TRUTH)
+QED
+
+Theorem selected_each_choice:
+  T /\ T
+Proof
+  CONJ_TAC >>~- ([`T`], ACCEPT_TAC TRUTH ORELSE NO_TAC)
+QED
+
+Theorem selected_each_cases:
+  (T /\ T) /\ (T /\ T)
+Proof
+  CONJ_TAC >>~- ([`T /\ T`],
+    (CONJ_TAC >| [ALL_TAC, ALL_TAC]) >> ACCEPT_TAC TRUTH)
+QED
+
+Theorem list_operand:
+  T /\ T
+Proof
+  CONJ_TAC >>> ROTATE_LT 1 >>> ALLGOALS (ACCEPT_TAC TRUTH)
+QED
+
+Theorem unsplit:
+  T
+Proof
+  REPEAT (ALL_TAC THEN cheat)
+QED
+SML
+HOLBUILD_TEST_DEPS_BUNDLE_BYTES=1 exec_action_client action-spec --upload --probes-may-follow PassingTheory > "$tmpdir/passing.batch"
+spec_passing=$(action_field "$tmpdir/passing.batch" marked:PassingTheory 4)
+HOLBUILD_PROBE_LEASE=2048d81c-1c07-4cb9-93f4-ae07fbf10e12 worker passing "$spec_passing"
+expect_exec_action passing 0 "status=built"
+block_of passing > "$tmpdir/passing.handles"
+
 cat > "$project/src/RecallScript.sml" <<'SML'
 Theory Recall
 Ancestors A
@@ -182,6 +253,9 @@ cat > "$tmpdir/compile-call.sml" <<SML
 use "$HOLBUILD_ROOT/sml/call_runtime.sml";
 structure FleetTest =
 struct
+  fun inspect ({goals, emit, ...} : HolbuildCall.input) =
+    emit {checked = false, text = String.concatWith "," (map (fn {goal = (_, g), focused} =>
+      Parse.term_to_string g ^ (if focused then "*" else "")) goals)}
   fun describe ({goals, statement = (_, term), emit, ...} : HolbuildCall.input) =
     emit {checked = false, text = Int.toString (length goals) ^ ":" ^ Parse.term_to_string term}
   val observation = ref 0
@@ -211,6 +285,8 @@ struct
     in case arguments of
         "find" => found ()
       | "wait" => (found (); OS.Process.sleep (Time.fromSeconds 30))
+      | "exit" => (TextIO.output (TextIO.stdErr, "fixture child failed\\n");
+                   TextIO.flushOut TextIO.stdErr; OS.Process.exit OS.Process.failure)
       | "ACCEPT_TAC TRUTH" =>
           if null goals then raise Fail "no goals were restored"
           else
@@ -229,8 +305,8 @@ SML
 use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
-  timeout 120 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
-    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained"
+  timeout 180 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
+    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing"
 
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"
