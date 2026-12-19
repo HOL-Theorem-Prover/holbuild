@@ -516,6 +516,9 @@ val _ =
     in
       assert "large listed restore returns decoded content"
         (RC.fetch_blob heap_cache {hash = hash, dst = dst} = CB.Hit andalso
+         HolbuildHash.file_sha256 dst = hash);
+      assert "large guarded restore returns decoded content"
+        (RC.fetch_blob_while (fn () => true) heap_cache {hash = hash, dst = dst} = CB.Hit andalso
          HolbuildHash.file_sha256 dst = hash)
     end
   else ();

@@ -686,7 +686,11 @@ cold = run("EditTheory", edited["input_key"], marked, "--edit-base-sha", "0" * 6
 assert next(event for event in cold if event["type"] == "verdict")["resume_kind"] in (None, "deps"), cold
 edit_script.unlink()
 
-# Give both attempts one private view of the installed HOL theory data.
+def poly_state(code):
+    return subprocess.run(["poly", "-q", "--error-exit"], input=code, text=True,
+                          check=True, capture_output=True, timeout=15).stdout
+
+# Give both attempts one private view of the installed HOL states and theory data.
 installed = Path(holdir).resolve()
 session_toolchains = temp / "session-toolchains"
 session_hol = temp / "session-install" / installed.parent.name / "hol"
@@ -697,8 +701,43 @@ for entry in installed.parent.iterdir():
     if entry.name not in ("hol", "last-used"):
         (session_hol.parent / entry.name).symlink_to(entry)
 for entry in installed.iterdir():
-    if entry.name not in ("sigobj", "src"):
+    if entry.name not in ("bin", "sigobj", "src"):
         (session_hol / entry.name).symlink_to(entry)
+installed_states = [installed / "bin/hol.state"]
+while installed_parent := poly_state(
+        f'val _ = print (getOpt (PolyML.SaveState.showParent {json.dumps(str(installed_states[-1]))}, ""));'):
+    installed_states.append(Path(installed_parent))
+session_bin = session_hol / "bin"
+session_bin.mkdir()
+installed_names = {state.name for state in installed_states}
+for entry in (installed / "bin").iterdir():
+    if entry.name not in installed_names:
+        (session_bin / entry.name).symlink_to(entry)
+retry_startup = temp / "reject-native-startup"
+rejected_startup = temp / "rejected-native-startup"
+hol = session_bin / "hol"
+real_hol = hol.resolve()
+hol.rename(session_bin / "hol-original")
+hol.write_text(f"""#!/bin/sh
+if [ -f {shlex.quote(str(retry_startup))} ]; then
+    previous=
+    for arg do
+        if [ "$previous" = --holstate ] && [ "$arg" = "$(cat {shlex.quote(str(retry_startup))})" ]; then
+            touch {shlex.quote(str(rejected_startup))}
+            printf "Couldn't load HOL base-state %s: injected startup failure\n" "$arg" >&2
+            exit 1
+        fi
+        previous=$arg
+    done
+fi
+exec {shlex.quote(str(real_hol))} "$@"
+""")
+hol.chmod(0o755)
+for state in reversed(installed_states):
+    shutil.copyfile(state, session_bin / state.name)
+for child, installed_parent in zip(installed_states, installed_states[1:]):
+    poly_state(f'val _ = PolyML.SaveState.renameParent {{child = {json.dumps(str(session_bin / child.name))}, '
+               f'newParent = {json.dumps(str(session_bin / installed_parent.name))}}};')
 for directory in ("sigobj", "src"):
     (session_hol / directory).mkdir()
     for entry in (installed / directory).iterdir():
@@ -717,14 +756,18 @@ assert not parent_uo.with_suffix(".dat").exists()
 session_roots = [temp / name for name in ("session-first", "session-second")]
 session_caches = [temp / name for name in ("cache-first", "cache-second")]
 session = temp / "session"
+session.mkdir()
+session_store = temp / "session-store"
+session_store.mkdir()
+(session / "checkpoint-store").symlink_to(session_store, target_is_directory=True)
 worker_cache = temp / "worker-cache"
 shared_stores = ("theory-modules", "checkpoint-store")
 for name in shared_stores:
     (worker_cache / name).mkdir(parents=True)
 
-def session_command(root, attempt_cache, *args):
+def session_command(root, attempt_cache, *args, env=None):
     return subprocess.run([bin_path, "--cache-dir", str(attempt_cache), *args],
-                          cwd=root, capture_output=True, text=True, timeout=90)
+                          cwd=root, capture_output=True, text=True, timeout=90, env=env)
 
 def session_plan(root, attempt_cache, *extra, mark=True):
     marker = (marked,) if mark else ()
@@ -735,7 +778,7 @@ def session_plan(root, attempt_cache, *extra, mark=True):
     return keys["SessionTheory"]
 
 def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol),
-                handoff=None, session_dir=session, mark=True):
+                handoff=None, session_dir=session, mark=True, env=None):
     target_key = session_plan(root, attempt_cache, mark=mark)
     marker = (marked,) if mark else ()
     session_flags = ("--session-checkpoints", str(session_dir)) if session_dir is not None else ()
@@ -743,7 +786,7 @@ def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(ses
         extra = (*extra, "--plan", str(handoff))
     result = session_command(root, attempt_cache, "run-theory", "--holdir", selected_holdir,
                              "--target", "SessionTheory", "--input-key", target_key,
-                             "--event-fd", "1", *marker, *session_flags, *extra)
+                             "--event-fd", "1", *marker, *session_flags, *extra, env=env)
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == expected, (result.returncode, events, result.stderr)
     if expected:
@@ -932,9 +975,26 @@ def assert_no_dependency_outputs():
 edit_session = temp / "unmarked-edits"
 save_pause = temp / "unmarked-save-pause"
 save_pause.mkdir()
-edit_env = {**os.environ, "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE": str(save_pause)}
+edit_env = {**os.environ, "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE": str(save_pause),
+            "HOLBUILD_CHECKPOINT_EVERY_CONTEXT": "1"}
 edit_source = session_source.replace("ACCEPT_TAC parent_true", "cheat").replace(
     "conj_tac >- simp[] >- cheat", 'conj_tac >> FAIL_TAC "seed"')
+session_base = session_bin / "hol.state"
+base_stamp = session_base.stat()
+
+def continuation_generation(index_text):
+    name = next(line.split("=", 1)[1] for line in index_text.splitlines() if line.startswith("family="))
+    family = edit_session / "checkpoint-store" / name
+    generation, = family.glob("*.gen")
+    return generation
+
+def continuation(index_text):
+    generation = continuation_generation(index_text)
+    family = generation.parent
+    rows = generation.read_text().splitlines()
+    return [family / line.split()[1] for line in rows if line.startswith("state ")], [
+        line.split()[-1] for line in rows if line.startswith("module ")]
+
 previous_sha = None
 for steps, failing in (('FAIL_TAC "seed"', True),
                        ('TRY (FAIL_TAC "one") >> FAIL_TAC "first edit"', True),
@@ -977,8 +1037,12 @@ for steps, failing in (('FAIL_TAC "seed"', True),
     verdicts = [event for event in events if event["type"] == "verdict"]
     assert len(verdicts) == 1, (code, events, log)
     verdict = verdicts[0]
+    current_base = session_base.stat()
+    assert (current_base.st_ctime_ns, current_base.st_nlink) == (base_stamp.st_ctime_ns, base_stamp.st_nlink)
     if previous_sha is not None:
         assert verdict["resume_kind"] == "failed_prefix" and verdict["timings"]["resfpn"] == 1, events
+        assert verdict["timings"].get("resdirectn", 0) == (0 if "first edit" in steps else 1), (events, log)
+        assert verdict["timings"].get("rstdepskb", 0) > 0, (events, log)
         assert verdict["timings"].get("holrewoundn", 0) == 0, events
     if failing:
         if previous_sha is not None:
@@ -992,6 +1056,171 @@ for steps, failing in (('FAIL_TAC "seed"', True),
     generations = list(edit_session.glob("checkpoint-store/*/*.gen"))
     assert generations and all("continuation=true\n" in gen.read_text() for gen in generations)
     assert not list(edit_session.rglob("handles")) and "holbuild probe-point\t" not in log, log
+
+    if previous_sha is None:
+        chain, modules = continuation(index.read_text())
+        assert has_modules == bool(modules), modules
+        recorded = poly_state("\n".join(
+            f'val _ = print (getOpt (PolyML.SaveState.showParent {json.dumps(str(path))}, "") ^ "\\n");'
+            for path in chain)).splitlines()
+        assert len(chain) >= 4 and recorded[-1] == "", recorded
+        assert recorded[0] == str(chain[1]) and recorded[1] == str(chain[2]), recorded
+        for name, parent_state in zip(recorded[:-1], chain[1:], strict=True):
+            assert Path(name).is_file() and ".holbuild/stage" not in name, recorded
+            if Path(name).parent == chain[0].parent:
+                assert Path(name).samefile(parent_state), recorded
+            else:
+                assert Path(name).parent == session_bin and not Path(name).samefile(parent_state), recorded
+                assert hashlib.sha256(Path(name).read_bytes()).hexdigest() == parent_state.name
+
+        generation = continuation_generation(index.read_text())
+        heap_binding = generation.with_suffix(".gen.deps-heap")
+        heap_sha = heap_binding.read_text().strip()
+        child = next(child for child, parent in zip(chain, chain[1:]) if parent.name == heap_sha)
+        legacy = temp / "legacy.save"
+        missing_parent = temp / "old-stage" / "deps_loaded.save"
+        shutil.copyfile(child, legacy)
+        poly_state(f'val _ = PolyML.SaveState.renameParent {{child = {json.dumps(str(legacy))}, '
+                   f'newParent = {json.dumps(str(missing_parent))}}};')
+        legacy_sha = hashlib.sha256(legacy.read_bytes()).hexdigest()
+        legacy_leaf = generation.parent / legacy_sha
+        legacy.rename(legacy_leaf)
+        generation.write_text(generation.read_text().replace(f"state {child.name}\n", f"state {legacy_sha}\n"))
+        heap_binding.unlink()
+
+        failed_index = index.read_bytes()
+        failed_source = second_script.read_bytes()
+        def check_repair(tactic):
+            try:
+                second_script.write_text(edit_source.replace('FAIL_TAC "seed"', tactic))
+                repaired_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+                repaired = session_run(second_root, second_cache, "--edit-base-sha", source_sha,
+                                       session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, env=edit_env)
+                assert repaired["resume_kind"] != "failed_prefix", repaired
+                assert (objects / "src/SessionTheory.dat").is_file()
+                repaired_index = index.read_text()
+                assert f"source={repaired_sha}\n" in repaired_index, repaired_index
+                assert not any(line.startswith("failed-step ") for line in repaired_index.splitlines()), repaired_index
+                second_script.write_bytes(second_script.read_bytes() + b"\nval _ = ();\n")
+                after_repair = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", repaired_sha,
+                                           session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, env=edit_env)
+                assert after_repair["resume_kind"] == "context", after_repair
+            finally:
+                second_script.write_bytes(failed_source)
+                index.write_bytes(failed_index)
+
+        legacy_leaf.rename(legacy)
+        try:
+            legacy_leaf.write_bytes(b"truncated checkpoint")
+            check_repair("simp[]")
+        finally:
+            legacy.replace(legacy_leaf)
+
+        damaged_root = generation.parent / ("a" * 64)
+        legacy_generation = generation.read_text()
+        try:
+            damaged_root.write_bytes(b"truncated installed checkpoint")
+            generation.write_text(legacy_generation.replace(f"state {chain[-1].name}\n", f"state {damaged_root.name}\n"))
+            check_repair("simp[] (* repair with a damaged installed ancestor *)")
+        finally:
+            generation.write_text(legacy_generation)
+            damaged_root.unlink()
+
+    if "second edit" in steps or not failing:
+        current_index = index.read_bytes()
+        chain, modules = continuation(previous_index.decode())
+
+        def run_from_seed():
+            index.write_bytes(previous_index)
+            try:
+                return streamed("SessionTheory", target_key, command=command, cwd=second_root, env=edit_env,
+                                react=lambda event, send: send("module_ready", key=event["key"], found=False)
+                                if event["type"] == "module_need" else None)
+            finally:
+                index.write_bytes(current_index)
+
+        def artifacts():
+            return [(objects / "src" / f"SessionTheory.{ext}").read_bytes() for ext in ("sig", "sml", "dat")]
+
+        def proof_failure(event):
+            return [line for line in event["detail"].splitlines()
+                    if not line.startswith("theory modules: cache not enabled:")]
+
+        expected_outputs = None if failing else artifacts()
+        leaf = chain[0]
+        intact = leaf.with_suffix(".original")
+        leaf.rename(intact)
+        try:
+            shutil.copyfile(intact, leaf)
+            wrong_parent = leaf.with_suffix(".missing") if failing else chain[-1]
+            poly_state(f'val _ = PolyML.SaveState.renameParent {{child = {json.dumps(str(leaf))}, '
+                       f'newParent = {json.dumps(str(wrong_parent))}}};')
+            fallback_code, fallback, fallback_log = run_from_seed()
+            resumed, = [event for event in fallback if event["type"] == "verdict"]
+            assert fallback_code == code and resumed["resume_kind"] == "failed_prefix", (fallback, fallback_log)
+            assert "resdirectn" not in resumed["timings"] and resumed["ok"] == verdict["ok"], fallback
+            if failing:
+                assert proof_failure(resumed) == proof_failure(verdict), (resumed, verdict)
+            else:
+                assert artifacts() == expected_outputs
+                for field in ("manifest_sha256", "cutoff"):
+                    assert fallback[-1][field] == events[-1][field], (fallback, events)
+        finally:
+            intact.replace(leaf)
+
+        if not failing:
+            completed = second_script.read_bytes()
+            try:
+                second_script.write_bytes(completed + b"\nval _ = ();\n")
+                after_repair = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", source_sha,
+                                           session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, env=edit_env)
+                assert after_repair["resume_kind"] == "context", after_repair
+                assert after_repair["timings"]["resctxn"] == 1, after_repair
+                assert after_repair["timings"].get("rstdepskb", 0) > 0, after_repair
+            finally:
+                second_script.write_bytes(completed)
+                index.write_bytes(current_index)
+
+            replacement = session_bin / "hol.state.replacement"
+            shutil.copyfile(session_base, replacement)
+            replacement.replace(session_base)
+            assert session_base.stat().st_ino != base_stamp.st_ino
+            fallback_code, fallback, fallback_log = run_from_seed()
+            resumed, = [event for event in fallback if event["type"] == "verdict"]
+            assert fallback_code == 0 and resumed["resume_kind"] == "failed_prefix", (fallback, fallback_log)
+            assert "resdirectn" not in resumed["timings"] and resumed["ok"], fallback
+            assert artifacts() == expected_outputs and fallback[-1]["manifest_sha256"] == events[-1]["manifest_sha256"]
+
+        if failing:
+            retry_startup.write_text(str(leaf.resolve()))
+            try:
+                retry_code, retry_events, retry_log = run_from_seed()
+                assert rejected_startup.exists(), (retry_events, retry_log)
+                retried, = [event for event in retry_events if event["type"] == "verdict"]
+                assert retry_code == code and retried["resume_kind"] == "failed_prefix", (
+                    "a rejected native launch retries the pinned hierarchy", retry_events, retry_log)
+                assert "resdirectn" not in retried["timings"] and proof_failure(retried) == proof_failure(verdict), retried
+                assert_no_dependency_outputs()
+            finally:
+                retry_startup.unlink(missing_ok=True)
+
+        if has_modules and failing:
+            assert modules, chain
+            module, = worker_cache.glob(f"theory-modules/*/{modules[0]}")
+            intact = temp / "edit-module-original"
+            module.rename(intact)
+            try:
+                for changed in (False, True):
+                    if changed:
+                        module.write_bytes(intact.read_bytes() + b"\0")
+                    else:
+                        module.unlink(missing_ok=True)
+                    fallback_code, fallback, fallback_log = run_from_seed()
+                    resumed, = [event for event in fallback if event["type"] == "verdict"]
+                    assert fallback_code == code and resumed["failure"] == verdict["failure"], (fallback, fallback_log)
+                    assert "resdirectn" not in resumed["timings"] and resumed["timings"]["rstmodrejn"] >= 1, fallback
+            finally:
+                intact.replace(module)
     previous_sha = source_sha
 
 # Simulate a resume-rejection diagnostic in the child, then succeed on replay.
@@ -1240,13 +1469,13 @@ if sys.platform == "linux":
                    "--target", "SessionTheory", "--input-key", key, "--event-fd", "1",
                    marked, "--session-checkpoints", str(session), "--check-only", "--edit-base-sha", base_sha]
         try:
-            saved_generations = set(session.rglob("*.gen"))
+            saved_generations = set(session_store.rglob("*.gen"))
             code, events, diagnostics = streamed("SessionTheory", key, cwd=second_root, command=command,
                                                  react=remove_live_manifest)
             assert code == 3 and [event["type"] for event in events] == ["deps_loaded", "failed"], (events, diagnostics)
             assert events[-1]["missing"] == ["theory " + parent_key], events
             assert list(objects.rglob("LocalLib.uo")), "verdict revalidation did not fall back to restore"
-            assert set(session.rglob("*.gen")) == saved_generations, "rejected resume published a probe"
+            assert set(session_store.rglob("*.gen")) == saved_generations, "rejected resume published a probe"
             assert index.read_text() == baseline_index, "rejected resume replaced the checked state"
         finally:
             if held.exists():
@@ -1263,6 +1492,14 @@ assert (second_cache / "actions" / export_key / "manifest").is_file(), "warm edi
 
 assert resumed["resume_kind"] == "context" and resumed["timings"]["resctxn"] == 1, resumed
 assert resumed["timings"]["resboundary"] > 0 and resumed["timings"]["rstdepskb"] > 0, resumed
+
+edited_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+second_script.write_text(passing + "\nval _ = ();\n")
+remove_dependency_outputs()
+resumed_again = session_run(second_root, second_cache, "--edit-base-sha", edited_sha)
+assert resumed_again["resume_kind"] == "context" and resumed_again["timings"]["resctxn"] == 1, resumed_again
+assert resumed_again["timings"]["resboundary"] > resumed["timings"]["resboundary"], resumed_again
+assert resumed_again["timings"].get("rstdepskb", 0) > 0, resumed_again
 
 edited_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
 second_script.write_text("(* Edit before the first declaration. *)\n" + passing)

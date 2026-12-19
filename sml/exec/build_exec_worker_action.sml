@@ -1408,8 +1408,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       fun publish deps preload_family =
                         Shared.Checked.write slot
                           {generation = generation, carry_previous = true, attempt = attempt_id, inputs = SOME (Shared.Checked.inputs (!marked_spec) spec deps),
-                           action = action, source = source, source_hash = #sha256 (#source spec), context_paths = [],
-                           resumed_chain = [], resume_before = size source, prefix_complete = true,
+                           action = action, base_state = HolbuildToolchain.base_state tc,
+                           source = source, source_hash = #sha256 (#source spec), context_paths = [],
+                           resumed = NONE, resume_before = size source, prefix_complete = true,
                            declaration_ends = map #2 (#spans (#declarations checkpoints)),
                            theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
                            points = [], deps_output_key = deps_output_key, heap_key = heap_key, timeouts = ProofSetup.proof_timeouts policy,
@@ -1952,7 +1953,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     else NONE
                 | _ => NONE
             val verified_edit_parents = ref ([] : (string * string) list)
-            fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, continuations,
+            fun observe_checked {publishable, context_paths, resumed, declaration_path, handles, continuations,
                                  resume_before, prefix_complete, source_hash, saves_before_contexts} =
               (checked_saves := !checked_saves + length context_paths + saves_before_contexts;
                finish_checked false;
@@ -1961,6 +1962,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 val store = Checkpoints.share_store cache
                 val family = Actions.probe_family (#deps_key action) source_hash
                 val identity = {package = #package action, relative_path = #relative_path action}
+                val previous =
+                  case getOpt (Option.map Actions.resume_chain resumed, []) of
+                      leaf :: _ => SOME (OS.Path.file (OS.Path.dir leaf))
+                    | [] => NONE
+                fun release () =
+                  (Option.app (Checkpoints.release_store_family store) previous;
+                   Checkpoints.release_store_family store family)
                 fun retain_heap source placed sha =
                   if Shared.retain_checked_deps_heap local_heap
                        {deps_loaded = deps_loaded, source = source, deps_key = #deps_key action, sha = sha, placed = placed,
@@ -1996,8 +2004,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                 SOME preload_family => Shared.Checked.write slot
                                   {generation = Actions.run_stamp start, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints))),
-                                   action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
-                                   resumed_chain = resumed_chain, resume_before = resume_before, prefix_complete = prefix_complete,
+                                   action = action, base_state = HolbuildToolchain.base_state tc,
+                                   source = original_source, source_hash = source_hash, context_paths = context_paths,
+                                   resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
@@ -2009,8 +2018,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   | finish true =
                       (Shared.Checked.with_slot cache checkout identity publish
                        handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e))
+                val _ = Checkpoints.lease_store_family store family
+                val _ = Option.app (Checkpoints.lease_store_family store) previous
+                  handle e => (Checkpoints.release_store_family store family; raise e)
               in
-                Checkpoints.lease_store_family store family;
                 (let
                    val points = {store = store, family = family, handles = handles, stop = check_cancelled}
                    fun report_ready emit offered =
@@ -2031,10 +2042,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                           (report_ready emit offered; if null offered then () else publish_spec ())
                       | _ => ());
                    HolbuildRemoteCallState.publish remote tc points
-                 end handle e => (Checkpoints.release_store_family store family; raise e));
+                 end handle e => (release (); raise e));
                 pending_checked := (fn accepted =>
-                  (finish accepted before Checkpoints.release_store_family store family)
-                  handle e => (Checkpoints.release_store_family store family; raise e))
+                  (finish accepted before release ())
+                  handle e => (release (); raise e))
               end)
             fun reset_checked () =
               (finish_checked false; active_child := NONE; preload_timing := NONE;

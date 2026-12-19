@@ -54,16 +54,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         return False
 
-    def gate_download(self):
+    def gate_download(self, digest: str | None = None) -> None:
         if control is None or "/cas/" not in self.path:
             return
-        if not (control / "download-enable").exists():
+        if digest is None:
+            stem = "download"
+            key = control / "download-key"
+            if key.exists() and self.path != f"/cas/{key.read_text().strip()}":
+                return
+        else:
+            stem = f"download-gate-{digest}"
+        if not (control / f"{stem}-enable").exists():
             return
-        key = control / "download-key"
-        if key.exists() and self.path != f"/cas/{key.read_text().strip()}":
-            return
-        (control / "download-event").write_text("observed\n", encoding="utf-8")
-        while not (control / "download-release").exists():
+        (control / f"{stem}-event").write_text("observed\n", encoding="utf-8")
+        while not (control / f"{stem}-release").exists():
             time.sleep(0.01)
 
     def gate_action_put(self, sequence, position):
@@ -248,6 +252,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
         if control is not None and self.path.startswith("/cas/"):
             digest = urllib.parse.urlparse(self.path).path.rsplit("/", 1)[-1]
+            self.gate_download(digest)
             status = control / f"cas-get-status-{digest}"
             if status.exists():
                 self.send_response(int(status.read_text()))

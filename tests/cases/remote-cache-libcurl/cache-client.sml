@@ -31,3 +31,22 @@ val _ = assert "the remote cache reads a 500 as corrupt"
                (case HolbuildRemoteCache.curl_get {url = url ^ "/error", dst = dir ^ "/error.out"} of
                     HolbuildCacheBackend.Corrupt message => String.isSubstring "HTTP 500" message
                   | _ => false)
+
+(* Stop once the TLS server accepts the first connection. Its certificate is
+   untrusted, so a CA-directory fallback must consult the guard again. *)
+val tls_cache = HolbuildRemoteCache.remote (valOf (OS.Process.getEnv "HTTPS_TEST_URL"))
+val tls_hash = HolbuildHash.string_sha256 "ok\n"
+val _ = HolbuildRemoteCache.remember_blob tls_cache {sha256 = tls_hash, size = "3"}
+fun tls_accepted () =
+  let val path = dir ^ "/tls-accepted"
+  in
+    if HolbuildFileUtil.path_exists path then valOf (Int.fromString (HolbuildFileUtil.read_text path)) else 0
+  end
+val before_connect = tls_accepted ()
+val _ = HolbuildRemoteCache.fail_closed := true
+val _ = assert "a stopped guarded fetch does not succeed"
+  ((ignore (HolbuildRemoteCache.fetch_blob_while (fn () => tls_accepted () = before_connect)
+      tls_cache {hash = tls_hash, dst = dir ^ "/tls-guarded.out"}); false)
+   handle HolbuildRemoteCache.Unavailable _ => true)
+val _ = assert ("a stopped guarded fetch connects once, got " ^ Int.toString (tls_accepted () - before_connect))
+  (tls_accepted () = before_connect + 1)

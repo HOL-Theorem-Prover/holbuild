@@ -87,8 +87,10 @@ for mode in ordinary marked; do
   require_grep '^script-lines: 101,101,200,0$' <(log_of "location-$mode")
 done
 
+base_stamp=$(stat -c '%h %z' "$HOLDIR/bin/hol.state")
 HOLBUILD_PROBE_LEASE=31fae0b5-7beb-4730-a417-65d837036cac worker built "$spec_a" --checkout kept
 expect_exec_action built 0 "status=built"
+[[ $(stat -c '%h %z' "$HOLDIR/bin/hol.state") == "$base_stamp" ]]
 [[ $(log_of built | tail -n 1) == "holbuild probe-points-end" ]]
 [[ $(log_of built | tail -n 2 | head -n 1) == $'holbuild probe-point\t'*$'\tstate=saved\t'* ]]
 [[ $(log_of built | grep -c $'^holbuild probe-point\t') == 1 ]]
@@ -457,7 +459,9 @@ cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$failed_point"
 require_grep "^source=$(sha256sum "$source_file" | cut -d' ' -f1)$" "$index"
 pass_family=$(sed -n 's/^family=//p' "$index")
 point_file=${failed_point##*/}
-cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$pass_family/$point_file"
+carried_point=$cache/checkpoint-store/$pass_family/$point_file
+cmp <(sed '/^state /d' "$tmpdir/failed.gen") <(sed '/^state /d' "$carried_point")
+[[ $(grep -c '^state ' "$tmpdir/failed.gen") == "$(grep -c '^state ' "$carried_point")" ]]
 require_grep '^failed-step ' "$index"
 
 file_bytes=$(exec_action_phase_ms edit-pass keptfilebytes)
@@ -467,7 +471,7 @@ saves=$(exec_action_phase_ms edit-pass checkpointsaves)
 
 index=$(printf '%s\n' "$cache/$checked_indexes"/checked-*/current)
 before_family=$(sed -n 's/^family=//p' "$index")
-context_blob=$(awk '$1 == "context" {print $6; exit}' "$index")
+context_prefix=$(awk '$1 == "context" {print $5; exit}' "$index")
 printf '\nval edit_after_saved_contexts = ();\n' >> "$source_file"
 spec_pass=$(edit_spec carried --checkpoint-seconds=3600)
 HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 run_exec_action_worker carried "$cache" "$spec_pass" "$cwd" --checkout kept
@@ -475,8 +479,10 @@ expect_exec_action carried 0 "status=built"
 # The preload and probe point are new. No theorem context was saved.
 [[ $(exec_action_phase_ms carried checkpointsaves) == 2 ]]
 after_family=$(sed -n 's/^family=//p' "$index")
-[[ $before_family != "$after_family" && -n "$context_blob" ]]
-[[ "$cache/checkpoint-store/$before_family/$context_blob" -ef "$cache/checkpoint-store/$after_family/$context_blob" ]]
+[[ $before_family != "$after_family" && -n "$context_prefix" ]]
+context_blob=$(awk -v prefix="$context_prefix" '$1 == "context" && $5 == prefix {print $6; exit}' "$index")
+[[ -n $context_blob ]]
+require_file "$cache/checkpoint-store/$after_family/$context_blob"
 check_record passed carried
 
 printf '\nval check_only_edit = ();\n' >> "$source_file"
@@ -718,7 +724,9 @@ heap_key=$(sed -n 's/^holbuild shared-heap publish .* heap=\([0-9a-f]*\) result=
 require_grep "^heap_key=$heap_key$" "$dependent_index"
 preload=$cache/checkpoint-store/probe-deps-$heap_key/deps_loaded.save
 require_file "$preload"
-file_bytes=$(find "$file_family" "$preload" -type f -printf '%D %i %s\n' | sort -u | awk '{bytes += $3} END {printf "%.0f\n", bytes}')
+# The host-only toolchain identity sidecars are counted in kepthostbytes.
+file_bytes=$(find "$file_family" "$preload" -type f ! -name '*.toolchain' -printf '%D %i %s\n' |
+  sort -u | awk '{bytes += $3} END {printf "%.0f\n", bytes}')
 [[ $(exec_action_phase_ms marked-check-only-failure keptfilebytes) == "$file_bytes" ]]
 standalone=$(grep -rl '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac")
 diff -u <(printf '%s\n' leaf 'sidecar .meta' 'sidecar .ok' 'sidecar .prefix') \
