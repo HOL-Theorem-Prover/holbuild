@@ -72,7 +72,12 @@ fun action_stage root (action : Base.theory_action) =
   end
 
 fun action_checkpoint_base checkpoint_root (action : Base.theory_action) =
-  Storage.checkpoint_base_in checkpoint_root (#package action) (#relative_path action)
+  let val base = Storage.checkpoint_base_in checkpoint_root (#package action) (#relative_path action)
+  in
+    case !TheoryCache.tool_cache_dir of
+        SOME dir => if HolbuildActionSandbox.active () then base else base ^ ".tools-" ^ HolbuildHash.string_sha256 dir
+      | NONE => base
+  end
 
 fun action_outputs root ({outputs = {sig_path, sml_path, data_path}, ...} : Base.theory_action) =
   {sig_path = Base.in_root root sig_path, sml_path = Base.in_root root sml_path,
@@ -900,7 +905,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
   end
 
 fun failure_detail policy (action : Base.theory_action) source_text boundaries termination_diagnostics failure_output
-                   {message = msg, statement_source_matches, primary_log} =
+                   {message = msg, statement_source_matches, primary_log, proof_reported} =
   let
     val source_file = #source_file action
     val failure_output_path =
@@ -913,7 +918,7 @@ fun failure_detail policy (action : Base.theory_action) source_text boundaries t
     val plan_position = Option.mapPartial HolbuildTheoryDiagnostics.plan_position_summary failure_output_path
     val trace_context = if ProofSetup.trace_steps policy then Option.mapPartial HolbuildTheoryDiagnostics.summarize_trace_steps failure_output_path else NONE
     val static_error =
-      if isSome primary_log then NONE
+      if proof_reported then NONE
       else Option.mapPartial (fn path => HolbuildTheoryDiagnostics.static_error_summary source_file source_text
         (String.fields (fn c => c = #"\n") (Base.read_text path))) failure_output_path
     val source_context = Option.mapPartial
@@ -1313,7 +1318,7 @@ fun write_probe_config policy (action : Base.theory_action)
 
 type verdict_event =
   {log : string, handles : string list, executions : string, parents : (string * string) list,
-   failure : string option}
+   failure : string option, scan : HolbuildStatus.scan_summary option}
 type verdict_observer =
   {edit : bool, report_parents : bool, report : verdict_event -> unit, scan_report : (string list -> unit) option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
@@ -1362,7 +1367,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val scan_stop = Path.concat (scan_dir, "stop")
     val scan_primary_log = Path.concat (scan_dir, "first.log")
     val scan_timed_out = ref false
-    val scan_summary = ref ""
+    val scan_summary = ref (NONE : HolbuildStatus.scan_summary option)
     fun scan_expired () =
       if not (Storage.file_exists scan_deadline) then false
       else
@@ -1582,14 +1587,19 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     fun checkpoint_failure_error msg =
       let
         val failure_output = TheoryCache.checkpoint_failure_output log_dir stage
+        val proof_reported = scan andalso Storage.file_exists scan_primary_log
+        val continued = isSome (!scan_summary)
         val primary_log =
-          if !scan_summary <> "" andalso Storage.file_exists scan_primary_log then SOME scan_primary_log else NONE
+          if continued andalso proof_reported then SOME scan_primary_log else NONE
         val detail = failure_detail policy action source_text boundaries termination_diagnostics failure_output
-                       {message = if !scan_summary = "" then msg else "hol run failed while building theory script",
-                        statement_source_matches = fn () => true, primary_log = primary_log}
+                       {message = if continued then "hol run failed while building theory script" else msg,
+                        statement_source_matches = fn () => true, primary_log = primary_log,
+                        proof_reported = proof_reported}
       in
-        TheoryCache.error_with_captured_output (detail ^ !scan_summary)
-          failure_output
+        if continued then
+          Base.ErrorWithDebugArtifacts
+            (detail, {log = #log (TheoryCache.captured_output_debug_artifacts failure_output), scan = !scan_summary})
+        else TheoryCache.error_with_captured_output detail failure_output
       end
     val build_log = Path.concat(stage, "holbuild-build.log")
     val validate = Option.mapPartial #validate on_verdict
@@ -1752,6 +1762,9 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               not (HolbuildTheoryDiagnostics.has_child_parse_error source_file msg)
       then Base.Error msg
       else checkpoint_failure_error msg
+    fun failure_message_text (Base.Error msg) = msg
+      | failure_message_text (Base.ErrorWithDebugArtifacts (msg, _)) = msg
+      | failure_message_text e = General.exnMessage e
     fun check_extra_outputs () =
       List.app
         (fn (declaration, staged) =>
@@ -1796,7 +1809,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             val record = location ^ "\t" ^ row
             val fields = HolbuildStatus.scan_failure_fields record
             val _ = if !scan_index = 0 then Base.copy_binary build_log scan_primary_log
-                    else scan_rows := (HolbuildStatus.scan_failure_marker ^ record ^ "\n") :: !scan_rows
+                    else scan_rows := record :: !scan_rows
             val _ = case Option.mapPartial #scan_report on_verdict of
                         SOME report => report fields
                       | NONE => if HolbuildStatus.json_mode () then HolbuildStatus.emit_json "proof_failure" fields
@@ -1832,7 +1845,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               val _ = validate_attempt true edit_parents
               val (handles, executions) = prepare_probe_footer ()
               val _ = report {log = build_log, handles = handles, executions = executions,
-                              parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE}
+                              parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE, scan = NONE}
             in passed := true; Base.remove_file ready end
           else if Option.isSome failure_ready andalso Storage.file_exists (valOf failure_ready) then
             let
@@ -1844,11 +1857,11 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                   let
                     val parents = marker ^ ".parents"
                     val _ = validate_attempt false (SOME parents)
-                    val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
+                    val detail = failure_message_text (describe_failure msg)
                     val (handles, executions) = failure_footer (SOME (marker ^ ".handles"))
                   in
                     report {log = build_log, handles = handles, executions = executions,
-                            parents = current_parents parents, failure = SOME detail};
+                            parents = current_parents parents, failure = SOME detail, scan = NONE};
                     failed_reported := true
                   end
             in Base.remove_file marker end
@@ -1920,11 +1933,11 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             else if isSome (Option.mapPartial (TheoryCache.death_signal o #status)
                          (Option.mapPartial (fn child => #outcome (!child)) (!running_child))) then "interrupted"
             else "ml_error"
-          val summary = String.concat (rev (!scan_rows)) ^ HolbuildStatus.scan_stop_marker ^ reason ^ "\n"
+          val summary = SOME {reason = reason, failures = rev (!scan_rows)}
           val out = TextIO.openAppend build_log
         in
           scan_summary := summary;
-          (HolbuildBoundedOutput.text (out, "\n" ^ summary) before TextIO.closeOut out)
+          (HolbuildBoundedOutput.text (out, "\n" ^ HolbuildStatus.scan_summary_text summary) before TextIO.closeOut out)
             handle e => (TextIO.closeOut out handle _ => (); raise e);
           refresh_current_log ()
         end
@@ -2000,11 +2013,11 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
              (script_failed () orelse (Storage.file_exists script_finished andalso child_exited_with_error ()))
            fun report_failure ({report, ...} : verdict_observer, path) =
              let
-               val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
+               val detail = failure_message_text (describe_failure msg)
                val (handles, executions) = failure_footer NONE
              in
                report {log = build_log, handles = handles, executions = executions,
-                       parents = current_parents path, failure = SOME detail}
+                       parents = current_parents path, failure = SOME detail, scan = !scan_summary}
              end
          in
            (if !passed orelse invalid_state orelse invalid_resume orelse isSome invalid_prefix then ()

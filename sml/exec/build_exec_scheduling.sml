@@ -239,7 +239,7 @@ fun raise_build_failures failures =
         let
           val msg = Int.toString (length failures) ^ " build failures:\n\n" ^
                     String.concatWith "\n\n" (map (fn (name, e) => name ^ ": " ^ build_error_message e) failures)
-          val artifacts = build_error_debug_artifacts first
+          val artifacts = {log = #log (build_error_debug_artifacts first), scan = NONE}
         in
           if HolbuildStatus.debug_artifacts_empty artifacts then raise Base.Error msg
           else raise Base.ErrorWithDebugArtifacts (msg, artifacts)

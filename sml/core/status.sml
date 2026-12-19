@@ -1,5 +1,6 @@
 structure HolbuildStatus : sig
-  type debug_artifacts = {log: string option}
+  type scan_summary = {reason : string, failures : string list}
+  type debug_artifacts = {log : string option, scan : scan_summary option}
   type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool}
   type node_identity = {key: string, label: string, source_path: string}
   datatype outcome = Built | Restored | RestoredRemote | UpToDate
@@ -8,7 +9,7 @@ structure HolbuildStatus : sig
   val cache_trace: string -> unit
   val cache_trace_enabled: unit -> bool
   val clear_to_eol: string
-  val command_failure: (string * string -> unit) ref
+  val command_failure: (string * string * debug_artifacts -> unit) ref
   val command_outcome: (outcome -> unit) ref
   val count_project_work: unit -> unit
   val create: {jobs: int, total: int} -> t
@@ -18,7 +19,7 @@ structure HolbuildStatus : sig
   val fail_with_debug_artifacts: t -> node_identity -> string -> debug_artifacts -> unit
   val failure_brief: string -> string
   val failure_error: string -> string
-  val failure_kind: string -> string
+  val failure_kind: debug_artifacts -> string -> string
   val failure_printed: unit -> bool
   val find_substring: string -> string -> int option
   val finish: t -> unit
@@ -53,9 +54,8 @@ structure HolbuildStatus : sig
   val set_waiting_for_memory: string option -> unit
   val skip: t -> node_identity -> string -> unit
   val scan_failure_fields : string -> string list
-  val scan_summary_fields : string -> string list
-  val scan_failure_marker : string
-  val scan_stop_marker : string
+  val scan_summary_fields : scan_summary option -> string list
+  val scan_summary_text : scan_summary option -> string
   val source_location_from_lines: string list -> {file: string, line: int} option
   val start_node: t -> node_identity -> unit
   val suppressing_failures: (unit -> 'a) -> 'a
@@ -73,7 +73,10 @@ struct
 datatype outcome = Built | UpToDate | Restored | RestoredRemote
 
 val command_outcome = ref (fn (_ : outcome) => ())
-val command_failure = ref (fn (_ : string, _ : string) => ())
+type scan_summary = {reason : string, failures : string list}
+type debug_artifacts = {log : string option, scan : scan_summary option}
+
+val command_failure = ref (fn (_ : string, _ : string, _ : debug_artifacts) => ())
 
 type node_identity = {key : string, label : string, source_path : string}
 
@@ -106,9 +109,7 @@ val verbosity_ref = ref Normal
 val retain_debug_artifacts_ref = ref false
 val json_mutex = Mutex.mutex ()
 
-type debug_artifacts = {log : string option}
-
-val no_debug_artifacts : debug_artifacts = {log = NONE}
+val no_debug_artifacts : debug_artifacts = {log = NONE, scan = NONE}
 
 val clear_to_eol = "\027[0K"
 
@@ -224,11 +225,11 @@ val json_optional_string_field = json_optional_field json_string_field
 val json_optional_int_field = json_optional_field json_int_field
 val json_optional_bool_field = json_optional_field json_bool_field
 
-fun json_debug_artifacts_fields ({log} : debug_artifacts) =
+fun json_debug_artifacts_fields ({log, ...} : debug_artifacts) =
   let val fields = json_optional_string_field "log" log
   in if null fields then [] else [json_object_field "debug_artifacts" fields] end
 
-fun debug_artifacts_empty artifacts = null (json_debug_artifacts_fields artifacts)
+fun debug_artifacts_empty ({log, scan} : debug_artifacts) = not (isSome log orelse isSome scan)
 
 fun short_hash text = String.substring(HolbuildHash.string_sha256 text, 0, 12)
 
@@ -354,15 +355,8 @@ fun without_source_excerpts detail =
 val scan_failure_marker = "holbuild scanned failure: "
 val scan_stop_marker = "holbuild failure scan stopped: "
 
-fun without_scan_rows message =
-  if not (String.isSubstring scan_failure_marker message) then message
-  else
-    String.concatWith "\n" (List.filter (not o String.isPrefix scan_failure_marker)
-      (String.fields (fn c => c = #"\n") message))
-
-fun classify_failure message =
-  if String.isPrefix scan_stop_marker message orelse
-     String.isSubstring ("\n" ^ scan_stop_marker) message then "proof_failure"
+fun classify_failure ({scan, ...} : debug_artifacts) message =
+  if isSome scan then "proof_failure"
   else if String.isSubstring "tactic timed out" message then "tactic_timeout"
   else if String.isSubstring "termination condition goal" message orelse
           String.isSubstring "\ntermination: " message orelse String.isPrefix "termination: " message then
@@ -385,7 +379,7 @@ fun classify_failure message =
     "child_failure"
   else Option.getOpt (remote_failure_kind message, "unknown")
 
-fun failure_kind detail = classify_failure (without_scan_rows (without_source_excerpts detail))
+fun failure_kind artifacts detail = classify_failure artifacts (without_source_excerpts detail)
 
 fun theorem_from_lines lines =
   Option.map (fn text => take_before " (line " text)
@@ -450,31 +444,23 @@ fun scan_failure_fields row =
       | _ => []
   end
 
-fun scan_summary_fields message =
-  let
-    val lines = String.fields (fn c => c = #"\n") message
-    val aggregate = case lines of heading :: _ => String.isSuffix " build failures:" heading | [] => false
-    fun strip prefix line =
-      if String.isPrefix prefix line then SOME (String.extract (line, size prefix, NONE)) else NONE
-  in
-    (* Each node_failed event already carries its theory's own scan summary. *)
-    case if aggregate then NONE else first_some (strip scan_stop_marker) lines of
-        NONE => []
-      | SOME reason =>
-          let
-            val failures = List.mapPartial (strip scan_failure_marker) lines
-            val records = List.mapPartial (fn row =>
-              case scan_failure_fields row of [] => NONE | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")) failures
-          in
-            [json_string_field "scan_stop" reason,
-             "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"]
-          end
-  end
+fun scan_summary_fields NONE = []
+  | scan_summary_fields (SOME ({reason, failures} : scan_summary)) =
+      let
+        val records = List.mapPartial (fn row =>
+          case scan_failure_fields row of [] => NONE | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")) failures
+      in
+        [json_string_field "scan_stop" reason,
+         "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"]
+      end
 
-fun json_failure_fields source_override message =
+fun scan_summary_text NONE = ""
+  | scan_summary_text (SOME ({reason, failures} : scan_summary)) =
+      String.concat (map (fn row => scan_failure_marker ^ row ^ "\n") failures) ^ scan_stop_marker ^ reason ^ "\n"
+
+fun json_failure_fields source_override (artifacts : debug_artifacts) message =
   let
-    val summary = scan_summary_fields message
-    val message = without_scan_rows (without_source_excerpts message)
+    val message = without_source_excerpts message
     val lines = String.fields (fn c => c = #"\n") message
     val source_location = source_location_from_lines lines
     val source_file =
@@ -483,14 +469,14 @@ fun json_failure_fields source_override message =
         | NONE => Option.map #file source_location
     val source_line = Option.map #line source_location
   in
-    [json_string_field "kind" (classify_failure message)] @
+    [json_string_field "kind" (classify_failure artifacts message)] @
     json_optional_string_field "theorem" (theorem_from_lines lines) @
     json_optional_string_field "source_file" source_file @
     json_optional_int_field "source_line" source_line @
     json_optional_string_field "plan_position" (plan_position_from_lines lines) @
     json_optional_int_field "input_goal_count" (input_goal_count_from_lines lines) @
     json_optional_bool_field "top_goal_truncated" (top_goal_truncated message) @
-    json_evidence_limit_fields message @ summary
+    json_evidence_limit_fields message @ scan_summary_fields (#scan artifacts)
   end
 
 fun utf8_prefix limit text =
@@ -532,10 +518,6 @@ fun failure_brief message =
     (if error = hd lines then "" else ": " ^ error) ^
     " (full diagnostic above)"
   end
-
-fun json_failure_field message = [json_object_field "failure" (json_failure_fields NONE message)]
-fun json_failure_field_for_node key message =
-  [json_object_field "failure" (json_failure_fields (json_node_source key) message)]
 
 fun json_fields fields = "{" ^ String.concatWith "," fields ^ "}\n"
 
@@ -591,8 +573,8 @@ fun json_message stream_name text =
 
 fun error_with_debug_artifacts msg artifacts =
   emit_json "error"
-    (json_string_field "message" msg ::
-     json_failure_field msg @
+    ([json_string_field "message" (msg ^ scan_summary_text (#scan artifacts)),
+      json_object_field "failure" (json_failure_fields NONE artifacts msg)] @
      json_debug_artifacts_fields artifacts)
 
 fun error msg = error_with_debug_artifacts msg no_debug_artifacts
@@ -949,7 +931,7 @@ fun failure_printed () = not (json_mode () orelse failures_suppressed ())
 fun emit_node_failure (identity : node_identity) msg artifacts =
   emit_json "node_failed"
     (json_node_fields identity @
-     json_failure_field_for_node (#key identity) msg @
+     [json_object_field "failure" (json_failure_fields (json_node_source (#key identity)) artifacts msg)] @
      json_debug_artifacts_fields artifacts)
 
 fun fail_with_debug_artifacts status (identity as {key, label, ...} : node_identity) msg artifacts =
@@ -971,15 +953,16 @@ fun fail_with_debug_artifacts status (identity as {key, label, ...} : node_ident
                  TextIO.flushOut TextIO.stdOut)
               else ())
          end);
-   if failures_suppressed () then () else !command_failure (label, msg);
+   if failures_suppressed () then () else !command_failure (label, msg, artifacts);
    (* A diagnostic of several lines starts on a line of its own, as a remote
       one does, so that its "theorem: T (line N)" line stands alone. *)
    if failure_printed () then
-     message_stderr (label ^ " failed:" ^ (if CharVector.exists (fn c => c = #"\n") msg then "\n" else " ") ^ msg ^ "\n")
+     message_stderr (label ^ " failed:" ^ (if CharVector.exists (fn c => c = #"\n") msg then "\n" else " ") ^
+                     msg ^ scan_summary_text (#scan artifacts) ^ "\n")
    else ())
 
 fun report_remote_failure (identity as {label, ...} : node_identity) msg artifacts =
-  (!command_failure (label, msg);
+  (!command_failure (label, msg, artifacts);
    if json_mode () then
      emit_node_failure identity msg artifacts
    else ())

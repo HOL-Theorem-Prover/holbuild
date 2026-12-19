@@ -18,7 +18,7 @@ type config = {checkpoint_enabled : bool,
                trace_all : bool,
                plan_only_marker : string option}
 
-val scan_config = ref (NONE : {dir: string, limit: Time.time} option)
+val scan_config = ref (NONE : {dir: string, limit_us: LargeInt.int} option)
 val scan_started = ref (NONE : Time.time option)
 val scan_assumptions = ref ([] : string list)
 val scan_probe_failure_at = ref (NONE : Time.time option)
@@ -41,11 +41,11 @@ fun stop_scan why =
 
 fun scan_deadline () =
   case (!scan_config, !scan_started) of
-      (SOME {limit, ...}, SOME first) => SOME (Time.+ (first, limit))
+      (SOME {limit_us, ...}, SOME first) => SOME (Time.toMicroseconds first + limit_us)
     | _ => NONE
 
 fun check_scan_limit at =
-  Option.app (fn deadline => if Time.>= (at, deadline) then stop_scan "limit" else ()) (scan_deadline ())
+  Option.app (fn deadline => if Time.toMicroseconds at >= deadline then stop_scan "limit" else ()) (scan_deadline ())
 
 fun finish_scan () =
   if scanning () then (check_scan_limit (Time.now ()); stop_scan "end_of_file") else ()
@@ -62,17 +62,25 @@ fun is_scan_export_rejection (Feedback.HOL_ERR err) =
   | is_scan_export_rejection _ = false
 
 fun install_scan dir seconds =
-  (scan_config := SOME {dir = dir, limit = Time.fromReal seconds};
+  let
+    val {whole, frac} = Real.split seconds
+    val limit_us = Real.toLargeInt IEEEReal.TO_ZERO whole * 1000000 +
+                   Real.toLargeInt IEEEReal.TO_ZERO (frac * 1000000.0)
+  in
+  (scan_config := SOME {dir = dir, limit_us = limit_us};
    HolbuildRuntime.is_scan_export_rejection := is_scan_export_rejection;
    HolbuildRuntime.on_scan_interrupt := (fn () => if scanning () then scan_write "stop" "interrupted" else ());
    ignore (Listener.remove_listener Theory.delta_hook scan_export_hook);
    Theory.register_hook (scan_export_hook,
      fn TheoryDelta.ExportTheory _ => if scanning () then raise Fail "failure scan cannot export" else ()
       | _ => ()))
+  end
 
 fun scan_print_budget () =
   case scan_deadline () of
-      SOME deadline => Real.max (0.0, Real.min (5.0, Time.toReal (Time.- (deadline, Time.now ()))))
+      SOME deadline =>
+        let val remaining_us = LargeInt.max (0, LargeInt.min (5000000, deadline - Time.toMicroseconds (Time.now ())))
+        in Real.fromLargeInt remaining_us / 1000000.0 end
     | NONE => 5.0
 
 fun save_declaration_context save =
@@ -3007,7 +3015,7 @@ fun admit_scan_failure name goal e =
       else stop_scan (scan_terminal_reason e)
   in
     case (goal, !scan_report, !scan_config) of
-        (SOME g, SOME {at, goals, ...}, SOME {limit, ...}) =>
+        (SOME g, SOME {at, goals, ...}, SOME {limit_us, ...}) =>
           if not (scan_candidate e) then fail ()
           else
             let
@@ -3019,7 +3027,7 @@ fun admit_scan_failure name goal e =
                    HolbuildProbePoints.load NONE;
                    if #interrupted goals orelse !scan_probe_interrupted then stop_scan "interrupted" else ();
                    scan_started := SOME at;
-                   scan_write "deadline" (LargeInt.toString (Time.toMicroseconds (Time.+ (at, limit)))))
+                   scan_write "deadline" (LargeInt.toString (Time.toMicroseconds at + limit_us)))
                 else ()
               val _ = check_scan_limit (Time.now ())
             in

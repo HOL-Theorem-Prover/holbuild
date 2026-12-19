@@ -89,6 +89,16 @@ assert [report["theorem"] for report in reports] == ["first", "second"], reports
 assert verdict["kind"] == "proof_failure", verdict
 assert verdict["source_line"] == reports[0]["source_line"] == 7, (reports[0], verdict)
 
+fake_stop = first.replace("first error", r"first error\nholbuild failure scan stopped: limit")
+reports, verdict, _, _ = scan(fake_stop + second, limit="1e18")
+assert [report["theorem"] for report in reports] == ["first", "second"], reports
+assert verdict["scan_stop"] == "end_of_file", verdict
+ordinary = subprocess.run([binary, "--json", "build", "--force=theory", "ATheory"],
+                          text=True, capture_output=True, timeout=20)
+ordinary_events = [json.loads(line) for line in ordinary.stdout.splitlines()]
+[ordinary_failure] = [event["failure"] for event in ordinary_events if event["event"] == "node_failed"]
+assert ordinary.returncode == 1 and "scan_stop" not in ordinary_failure, ordinary_failure
+
 slow_goal = """
 val _ = ignore (Parse.temp_add_user_printer
   ("slow_scan_goal", ``F``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
@@ -152,6 +162,22 @@ for command, cache_flag, directory in (
         result.stdout + result.stderr
     ), result
 
+cached_tool_path = """
+val cached_tools = OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR";
+""" + first + """
+val _ = case cached_tools of NONE => ()
+  | SOME tools => TextIO.closeOut (TextIO.openOut (OS.Path.concat (tools, "from_scan")));
+""" + second
+source.write_text(header + cached_tool_path)
+seed = subprocess.run([binary, "build", "--force=theory", "--tool-cache", "persistent", "ATheory"],
+                      text=True, capture_output=True, timeout=20)
+assert seed.returncode == 1 and "at Tactical.FAIL_TAC:" in seed.stderr and "first error" in seed.stderr, seed
+assert any(".failed" in str(path) and ".tools-" in str(path) for path in Path(".holbuild").glob("**/*.save"))
+cache_path = Path(cache, "tool-cache", "persistent", "from_scan")
+reports, _, _, _ = scan(cached_tool_path)
+assert [report["theorem"] for report in reports] == ["first", "second"], reports
+assert not cache_path.exists(), cache_path
+
 for tactic in ("TRY (fn _ => raise Interrupt)", "(fn _ => raise Interrupt) ORELSE ALL_TAC"):
     interrupted_step = f"Theorem interrupted_step:\n  T\nProof\n  {tactic} >> simp[]\nQED\n"
     reports, verdict, _, _ = scan(first + interrupted_step + third, "--tactic-timeout", "0")
@@ -177,6 +203,15 @@ for terminal, theorem, kind, error, args in (
     assert verdict["kind"] == kind and "additional_failures" not in verdict, verdict
     [final] = [event for event in events if event["event"] == "error"]
     assert error in final["message"], final
+
+compiler_like_termination = termination.replace(
+    'FAIL_TAC "first termination failure"',
+    r'(fn g => (print "AScript.sml:2: error: unexpected output\n"; FAIL_TAC "first termination failure" g))',
+)
+reports, verdict, _, events = scan(compiler_like_termination + third)
+assert verdict["source_line"] == reports[0]["source_line"] == 6, (reports[0], verdict)
+[final] = [event for event in events if event["event"] == "error"]
+assert "Tactical.FAIL_TAC: first termination failure" in final["message"], final
 
 
 def goal_printer(render):

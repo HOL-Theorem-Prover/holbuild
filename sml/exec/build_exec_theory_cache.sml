@@ -466,7 +466,7 @@ fun captured_output_debug_artifacts output =
     HolbuildStatus.no_debug_artifacts
   else
     case output of
-        SOME (RetainedLog path) => {log = SOME path}
+        SOME (RetainedLog path) => {log = SOME path, scan = NONE}
       | _ => HolbuildStatus.no_debug_artifacts
 
 fun error_with_captured_output message output =

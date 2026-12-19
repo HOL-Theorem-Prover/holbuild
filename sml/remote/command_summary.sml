@@ -245,11 +245,11 @@ fun record_failure label diagnosed detail = locked (fn () =>
     else ()
   end)
 
-fun observe_failure (label, message) =
+fun observe_failure (label, message, artifacts) =
   let val lines = String.fields (fn c => c = #"\n") message
   in
     record_failure label true
-      (J.json_string_field "kind" (J.failure_kind message) ::
+      (J.json_string_field "kind" (J.failure_kind artifacts message) ::
        J.json_optional_string_field "theorem" (J.theorem_from_lines lines) @
        J.json_optional_int_field "line" (Option.map #line (J.source_location_from_lines lines)) @
        [J.json_string_field "error" (J.failure_error message)])

@@ -1830,7 +1830,7 @@ async def test_worker_reports_source_unavailable(
 
 @pytest.mark.parametrize(
     ("version", "edit_driver", "scan_requested"),
-    [("0.15.78", False, False), ("0.15.79", True, False), ("0.15.87", False, True)],
+    [("0.15.78", False, False), ("0.15.79", True, False), ("0.15.88", False, True)],
     ids=["old-release", "supported-release", "scan-on-old-release"],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
@@ -1926,7 +1926,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
             (tail,) = rows
             if scan_requested:
                 assert tail["outcome"] == "failed"
-                assert "failure scan" in tail["detail"] and "0.15.88" in tail["detail"]
+                assert "failure scan" in tail["detail"] and "0.15.89" in tail["detail"]
             else:
                 assert tail["outcome"] == "unavailable"
     finally:

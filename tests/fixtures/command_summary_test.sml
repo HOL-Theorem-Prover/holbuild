@@ -1,4 +1,5 @@
 use "sml/holbuild-script.sml";
+val _ = HolbuildCommandSummary.initialize ();
 
 fun reset () = (HolbuildCommandSummary.actions := Binarymap.mkDict String.compare;
                 HolbuildCommandSummary.batches := Binaryset.empty String.compare);
@@ -10,6 +11,8 @@ fun result state attempt started failure = event state attempt
   (",\"last_failure\":\"" ^ failure ^ "\",\"timings\":{\"started\":" ^ Int.toString started ^
    ",\"finished\":" ^ Int.toString (started + 500) ^ "}");
 fun observe line = HolbuildCommandSummary.observe_action ("batch", line);
+fun observe_failure (theory, detail) =
+  !HolbuildStatus.command_failure (theory, detail, HolbuildStatus.no_debug_artifacts);
 fun entries kind = List.filter (fn line => HolbuildRemoteExec.json_string_field "observation" line = SOME kind)
   (map #2 (Binarymap.listItems (!HolbuildCommandSummary.actions)));
 fun assert condition message = if condition then () else raise Fail message;
@@ -102,8 +105,8 @@ val diagnostic =
   "proof: line 7\nfragment: b_thm / simp[]\n" ^
   "source: /p/src/BScript.sml:7:3-9\n  7 | simp[]\nchild failure:\nException raised at boolLib.store_thm_at:\n" ^
   "no solution found\n\ninstrumented log: /p/build.log\n";
-val _ = HolbuildCommandSummary.observe_failure ("BTheory", diagnostic);
-val _ = HolbuildCommandSummary.observe_failure ("BTheory", "later report");
+val _ = observe_failure ("BTheory", diagnostic);
+val _ = observe_failure ("BTheory", "later report");
 val _ = observe (failed "BTheory");
 val _ = assert (failures () =
                   ["{\"theory\":\"BTheory\",\"kind\":\"proof_failure\",\"theorem\":\"b_thm\",\"line\":7," ^
@@ -121,7 +124,7 @@ fun failed_kind theory kind =
   "\",\"state\":\"failed\",\"attempts\":1,\"last_failure\":\"" ^ kind ^ "\"}";
 val _ = reset ();
 val _ = reset_failures ();
-val _ = HolbuildCommandSummary.observe_failure
+val _ = observe_failure
           ("MemoryTheory", "MemoryTheory failed on a remote worker: memory");
 val _ = assert (failures () =
                   ["{\"theory\":\"MemoryTheory\",\"kind\":\"memory\",\"error\":" ^
@@ -129,7 +132,7 @@ val _ = assert (failures () =
   "remote worker kind was not retained in the summary";
 val _ = reset ();
 val _ = reset_failures ();
-val _ = HolbuildCommandSummary.observe_failure
+val _ = observe_failure
           ("MissingLogTheory", "could not fetch the failed theory's build log: MissingLogTheory (publish)");
 val _ = assert (failures () =
                   ["{\"theory\":\"MissingLogTheory\",\"kind\":\"publish\",\"error\":" ^
@@ -138,7 +141,7 @@ val _ = assert (failures () =
 val _ = reset ();
 val _ = reset_failures ();
 val _ = observe (failed_kind "UnknownDiagnosticTheory" "memory");
-val _ = HolbuildCommandSummary.observe_failure
+val _ = observe_failure
           ("UnknownDiagnosticTheory", "unrecognized diagnostic");
 val _ = assert (failures () =
                   ["{\"theory\":\"UnknownDiagnosticTheory\",\"kind\":\"memory\",\"error\":\"unrecognized diagnostic\"}"])

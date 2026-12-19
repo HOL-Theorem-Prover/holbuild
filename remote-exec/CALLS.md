@@ -159,7 +159,7 @@ returns HTTP 409 with `probe_publication_failed` on submission, or an
 verdict in the same checkout and theory makes the handles stale.
 
 An edit request may set `scan_failures` to a duration in seconds. Its seed
-must use a holbuild driver at version 0.15.88 or later. A worker
+must use a holbuild driver at version 0.15.89 or later. A worker
 streams an `edit-failure` JSON frame for each failed proof it finds during
 the scan, starting with the original failure. Later frames name the earlier
 failed theorems that were assumed and carry elapsed time in microseconds
