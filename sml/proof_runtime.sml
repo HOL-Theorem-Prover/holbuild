@@ -1564,7 +1564,11 @@ fun save_edit_failure e {save, report_location} =
   case OS.Process.getEnv "HOLBUILD_EDIT_FAILURE" of
       NONE => Option.app (fn run => run ()) save
     | SOME path =>
-        if not (!edit_failure_open) orelse not (reportable_failure e) orelse isSome (!pending_edit_failure) then ()
+        if not (!edit_failure_open) orelse isSome (!pending_edit_failure) then ()
+        else if not (reportable_failure e) then
+          (case e of IO.Io _ => Option.app (fn report => report ()) report_location
+                   | OS.SysErr _ => Option.app (fn report => report ()) report_location
+                   | _ => ())
         else
           let
             val capture =

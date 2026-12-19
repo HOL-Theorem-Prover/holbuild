@@ -1,10 +1,14 @@
 structure HolbuildTheoryDescriptor : sig
   type t
   exception Invalid of string
+  type load_index = {key : string, entries : (string * string) list}
+  val plan_load_index : string -> HolbuildBuildPlan.t -> load_index
+  val load_index_key : t -> string
   type description =
     {root : string, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
      exact_toolchain : string, heap_runtime : string, source_sha256 : string, install_dependencies_first : bool,
-     preload_order_lines : string list, dependency_timeouts : string, policy : HolbuildBuildExecProofSetup.checkpoint_policy,
+     preload_order_lines : string list, dependency_timeouts : string, load_index_key : string,
+     policy : HolbuildBuildExecProofSetup.checkpoint_policy,
      input_hash : string -> string, extra_output_path : string -> string, theory_ui : string, theory_uo : string,
      script_uo : string, script_loads : HolbuildBuildExecBase.theory_load list}
   val render : description -> string option
@@ -40,17 +44,19 @@ struct
   exception Invalid of string
   exception Nonportable
   val format = "holbuild-theory-descriptor-v1"
+  type load_index = {key : string, entries : (string * string) list}
 
   type description =
     {root : string, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
      exact_toolchain : string, heap_runtime : string, source_sha256 : string, install_dependencies_first : bool,
-     preload_order_lines : string list, dependency_timeouts : string, policy : HolbuildBuildExecProofSetup.checkpoint_policy,
+     preload_order_lines : string list, dependency_timeouts : string, load_index_key : string,
+     policy : HolbuildBuildExecProofSetup.checkpoint_policy,
      input_hash : string -> string, extra_output_path : string -> string, theory_ui : string, theory_uo : string,
      script_uo : string, script_loads : Base.theory_load list}
 
   type t =
     {action : Base.theory_action, toolchain_key : string, exact_toolchain : string, heap_runtime : string,
-     source_sha256 : string, requires_files : bool, preloads : string list, dependency_timeouts : string,
+     source_sha256 : string, requires_files : bool, preloads : string list, dependency_timeouts : string, load_index_key : string,
      policy : Proof.checkpoint_policy,
      input_digests : (string * string) list, destinations : (string * string) list,
      theory_ui : string, theory_uo : string, script_uo : string, script_loads : Base.theory_load list}
@@ -76,6 +82,19 @@ struct
   fun dependency_timeout_key lines =
     Hash.string_sha256 (HolbuildKVCodec.render ("holbuild-dependency-timeouts-v1" :: lines))
 
+  fun plan_load_index root plan : load_index =
+    let
+      val names = Plan.sort_strings (Plan.unique_strings (map Base.logical_name (Plan.universe_nodes plan)))
+      fun entry name =
+        Option.map (fn (stem, {tier, package, dir, file}) =>
+          (Record.check_text name, Record.line "L" ("" :: map Record.check_text
+            [Base.root_relative root stem, Int.toString tier, package, dir, file])))
+          (Cache.plan_load_stem plan name)
+      val entries = List.mapPartial entry names
+      val key = Hash.string_sha256 ("holbuild-plan-load-index-v1\n" ^
+        String.concat (map (fn (name, row) => Record.line "N" ["", name] ^ row) entries))
+    in {key = key, entries = entries} end
+
   fun portable path =
     path <> "" andalso Path.mkCanonical path = path andalso not (Path.isAbsolute path) andalso
     path <> "." andalso not (List.exists (fn arc => arc = "..") (#arcs (Path.fromString path)))
@@ -87,7 +106,7 @@ struct
       | SOME pkg => HolbuildProject.package_install_dependencies_first pkg
 
   fun render ({root, action, toolchain_key, exact_toolchain, heap_runtime, source_sha256,
-               install_dependencies_first, preload_order_lines, dependency_timeouts, policy, input_hash, extra_output_path,
+               install_dependencies_first, preload_order_lines, dependency_timeouts, load_index_key, policy, input_hash, extra_output_path,
                theory_ui, theory_uo, script_uo, script_loads} : description) =
     let
       val {sig_path, sml_path, data_path} = #outputs action
@@ -103,7 +122,8 @@ struct
     in
       SOME (String.concat
         [format ^ "\n", Record.line "T" ["", toolchain_key, exact_toolchain, heap_runtime],
-         Record.line "K" ["", #input_key action, #deps_key action, source_sha256, getOpt (#inputs_key action, ""), dependency_timeouts],
+         Record.line "K" ["", #input_key action, #deps_key action, source_sha256, getOpt (#inputs_key action, ""),
+                          dependency_timeouts, load_index_key],
          Record.line "N" ("" :: checked [#package action, #logical action, #relative_path action,
                       relative (#source_file action), #source_name action, #script_dir action,
                       Proof.bool_text install_dependencies_first]),
@@ -120,18 +140,23 @@ struct
       val root = Base.project_artifact_root project
       val exact_toolchain = Base.exact_toolchain_key tc
       val heap_runtime = Proof.heap_runtime_identity ()
+      val load_index_key = SOME (#key (plan_load_index root plan)) handle Record.Unencodable _ => NONE
       fun describe {node, deps_key, preloads, dependency_timeouts, policy} =
-        if isSome (Base.cache_only_restriction node) then NONE
-        else let val {theory_ui, theory_uo, script_uo, ...} = Base.theory_outputs node
-        in
-          render {root = root, action = Actions.theory_action root plan keys toolchain_key deps_key node,
-                  toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
-                  source_sha256 = Plan.source_hash plan node, install_dependencies_first = install_dependencies_first plan node,
-                  preload_order_lines = preloads, dependency_timeouts = dependency_timeouts, policy = policy,
-                  input_hash = Plan.input_hash plan,
-                  extra_output_path = Plan.extra_output_path node, theory_ui = theory_ui, theory_uo = theory_uo,
-                  script_uo = script_uo, script_loads = Cache.theory_script_loads plan node (Base.root_relative root o Base.load_stem)}
-        end
+        case load_index_key of
+            NONE => NONE
+          | SOME key =>
+              if isSome (Base.cache_only_restriction node) then NONE
+              else
+                let val {theory_ui, theory_uo, script_uo, ...} = Base.theory_outputs node
+                in
+                  render {root = root, action = Actions.theory_action root plan keys toolchain_key deps_key node,
+                          toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
+                          source_sha256 = Plan.source_hash plan node, install_dependencies_first = install_dependencies_first plan node,
+                          preload_order_lines = preloads, dependency_timeouts = dependency_timeouts, load_index_key = key, policy = policy,
+                          input_hash = Plan.input_hash plan,
+                          extra_output_path = Plan.extra_output_path node, theory_ui = theory_ui, theory_uo = theory_uo,
+                          script_uo = script_uo, script_loads = Cache.theory_script_loads plan node (Base.root_relative root o Base.load_stem)}
+                end
     in describe end
 
   fun bad field = raise Invalid ("invalid theory descriptor " ^ field)
@@ -187,7 +212,7 @@ struct
     in
       case Record.lines_fields text of
           [[version], ["T", toolchain_key, exact_toolchain, heap_runtime],
-           ["K", input_key, deps_key, source_sha256, inputs_key, dependency_timeouts],
+           ["K", input_key, deps_key, source_sha256, inputs_key, dependency_timeouts, load_index_key],
            ["N", package, logical, relative_path, source_file, source_name, script_dir, install],
            ["P", policy], ["L", preloads, loads, script_loads], ["I", inputs],
            ["O", sig_path, sml_path, data_path, theory_ui, theory_uo, script_uo, extras], ["E"], [""]] =>
@@ -212,7 +237,8 @@ struct
                toolchain_key = digest toolchain_key, exact_toolchain = digest exact_toolchain,
                heap_runtime = digest heap_runtime, source_sha256 = digest source_sha256,
                requires_files = (case install of "true" => true | "false" => false | _ => bad "dependency policy"),
-               preloads = split preloads, dependency_timeouts = digest dependency_timeouts, policy = read_policy (split policy),
+               preloads = split preloads, dependency_timeouts = digest dependency_timeouts, load_index_key = digest load_index_key,
+               policy = read_policy (split policy),
                input_digests = map (fn ({from, ...}, hash) => (from, hash)) inputs,
                destinations = destinations, theory_ui = absolute theory_ui, theory_uo = absolute theory_uo,
                script_uo = absolute script_uo, script_loads = map load (split script_loads)}
@@ -224,6 +250,7 @@ struct
   fun policy (descriptor : t) = #policy descriptor
   fun requires_files (descriptor : t) = #requires_files descriptor
   fun dependency_timeouts (descriptor : t) = #dependency_timeouts descriptor
+  fun load_index_key (descriptor : t) = #load_index_key descriptor
 
   fun validate (descriptor : t) tc source_sha256 =
     let

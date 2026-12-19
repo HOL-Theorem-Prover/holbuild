@@ -224,7 +224,7 @@ local
 
   datatype verdict_state = AwaitingVerdict | PassingVerdict | FailingVerdict of Failure.action_failure
 
-  fun verdict_reporter {send, observation, metrics, log, operation, first_changed, verdict} =
+  fun verdict_reporter {send, observation, metrics, attempt_log, operation, first_changed, verdict} =
     let
       fun observed_phases early path =
         let val {started, outcome, ...} = !(!observation)
@@ -271,9 +271,10 @@ local
         end
       fun recorded_verdict failure detail =
         let
-          val text = if isSome (#started (!(!observation))) then (Base.read_text log handle IO.Io _ => "") else ""
+          val log = if isSome (#started (!(!observation))) then attempt_log () else NONE
+          val text = getOpt (Option.map (fn path => Base.read_text path handle IO.Io _ => "") log, "")
         in
-          send_verdict (observed_phases false log) (getOpt (Base.probe_handle_block text, []))
+          send_verdict (getOpt (Option.map (observed_phases false) log, [])) (getOpt (Base.probe_handle_block text, []))
             (getOpt (Base.proof_execution_rows text, [])) failure detail
         end
     in {observed_phases = observed_phases, send_verdict = send_verdict, recorded_verdict = recorded_verdict} end
@@ -410,6 +411,8 @@ local
         let val index = Cone.read cone deps_key
         in Cone.check_timeouts index (Descriptor.dependency_timeouts descriptor); index end
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
+      val resolve_load = Cone.load_resolver cone (Descriptor.load_index_key descriptor)
+        handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
       val scan = HolbuildTheorySpans.scan_with_proof_ir_plans true source_file source
       val deps_output_key = Cone.deps_output_key cone
@@ -424,6 +427,7 @@ local
       val stage = Actions.action_stage root action
       val stage_root = Storage.stage_root_at root input_key
       val log = Storage.current_build_log (Storage.current_log_dir root (#package action) target)
+      val metadata_path = Base.build_metadata_path_at root {package = package, source = relative_path}
       val observation = ref (ref Cache.unstarted_child)
       fun observe child = observation := child
       val verdict = ref AwaitingVerdict
@@ -434,7 +438,7 @@ local
       val finish_tools = Option.map (fn dir => prepare_tool_cache send control (Descriptor.tool_key descriptor (Path.file dir)) dir)
                                     (#tool_cache request)
       val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter
-        {send = send, observation = observation, metrics = metrics, log = log,
+        {send = send, observation = observation, metrics = metrics, attempt_log = fn () => SOME (Cache.stage_build_output stage),
          operation = #operation request, first_changed = #first_changed request, verdict = verdict}
       fun missing_state detail = raise IncrementalFallback (MissingState, detail)
       fun validate selected {log, parents, declaration_path, passed} =
@@ -467,6 +471,9 @@ local
                     in (SOME cause, msg) end
           in
             send_verdict (observed_phases true log) handles (String.tokens (fn c => c = #"\n") executions) failed detail;
+            if isSome failed orelse Proof.checks_only policy then ()
+            else (OS.FileSys.remove metadata_path
+                  handle e as OS.SysErr (_, code) => if code = SOME Posix.Error.noent then () else raise e);
             if isSome failed then () else export_start := SOME (Time.now ())
           end
       fun verify_dat path =
@@ -551,7 +558,7 @@ local
               let
                 val paths = Actions.action_outputs root action
                 val parents = verify_dat (#data_path paths)
-                val _ = Descriptor.install_outputs descriptor stage (Cone.load_stem cone) metadata
+                val _ = Descriptor.install_outputs descriptor stage resolve_load metadata
                 val extras = map (fn name => (name, Base.staged_extra_output_path stage name)) (#extra_outputs action)
                 val manifest = publish_outputs input_key policy target source_file paths parents extras metadata
               in send "outputs" (output_fields start input_key paths verify_dat manifest (Option.map millis (!export_start))) end
@@ -582,8 +589,7 @@ local
                  val _ = if !verdict = AwaitingVerdict andalso (code = 1 orelse code = 2)
                          then recorded_verdict (SOME failure) detail else ()
                in failed emit (kind failure) detail [] (!Diagnostics.memory_cause); code end)
-      val lock = Path.concat (Path.concat (root, ".holbuild/dep"),
-        Path.concat (#package action, #relative_path action ^ ".key.run.lock"))
+      val lock = metadata_path ^ ".run.lock"
     in
       HolbuildFileLock.with_exclusive_path_wait {path = lock} (fn () =>
         ((build () handle e => report_failure e) before Base.remove_tree stage_root)
@@ -616,9 +622,11 @@ local
         if Position.fromInt offset <= OS.FileSys.fileSize (Base.source_file node) then ()
         else raise Options.Error "--first-changed-byte exceeds script size") (#first_changed request)
       val policy = Actions.checkpoint_policy_for_node options project node
+      val load_index = if isSome descriptor orelse isSome write_cone then SOME (Descriptor.plan_load_index root plan) else NONE
       val _ = Option.app (fn expected =>
         if Descriptor.run_contract (Descriptor.policy expected) = Descriptor.run_contract policy andalso
-           #deps_key (Descriptor.action expected) = Proof.dependency_input_context_key toolchain_key plan keys node
+           #deps_key (Descriptor.action expected) = Proof.dependency_input_context_key toolchain_key plan keys node andalso
+           Option.map #key load_index = SOME (Descriptor.load_index_key expected)
         then Descriptor.validate expected tc (Plan.source_hash plan node)
         else raise Options.Error "theory descriptor does not match the full plan") descriptor
       val check_only = Proof.checks_only policy
@@ -667,6 +675,7 @@ local
       fun count name value = metric name (LargeInt.fromInt value)
       val log_dir = Storage.current_log_dir root (Base.package node) target
       val log = Storage.current_build_log log_dir
+      val attempt_log = ref NONE
       val observation = ref (ref Cache.unstarted_child)
       fun observe value = observation := value
       val notified = ref false
@@ -736,11 +745,11 @@ local
           val _ = check ()
           val {path, deps_output_key} = Cone.write directory
             {project = project, plan = plan, node = node, tc = tc, toolchain_key = toolchain_key, keys = keys,
-             policy = Actions.checkpoint_policy_for_node options project}
+             load_index = valOf load_index, policy = Actions.checkpoint_policy_for_node options project}
         in send "cone_index" [Status.json_string_field "path" path,
                               Status.json_string_field "deps_output_key" deps_output_key] end) write_cone
       val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter
-        {send = send, observation = observation, metrics = restore_metrics, log = log,
+        {send = send, observation = observation, metrics = restore_metrics, attempt_log = fn () => !attempt_log,
          operation = operation, first_changed = #first_changed request, verdict = verdict}
       fun outputs manifest export_ms =
         let val fields = Base.theory_outputs node
@@ -922,6 +931,7 @@ local
               | NONE => Proof.dependency_context_key project toolchain_key plan keys node
           val action = Actions.theory_action root plan keys toolchain_key heap_key node
           val stage = Actions.action_stage root action
+          val _ = attempt_log := SOME (Cache.stage_build_output stage)
           val marker = Path.concat (stage, Base.deps_loaded_marker)
           val _ = Base.remove_file marker
           val source = Base.read_text (#source_file action)
@@ -1223,6 +1233,7 @@ local
             handle e as Wire.EventOutput _ => (HolbuildToolchain.cleanup_active_children (); raise e)
           fun launch action stage log_dir run =
             let
+              val _ = attempt_log := SOME (Cache.stage_build_output stage)
               val f = if null late_nodes then run else fn () =>
                 Schedule.load_ahead_locally {tc = tc, root = root, plan = plan, base_context = context,
                   view = view, dir = ahead_dir, late = late_nodes, stand_in = stem_at ahead_dir,
@@ -1457,7 +1468,9 @@ fun run interrupted holdir maxheap jobs args =
                          NONE => HolbuildCliBuild.PlanHere
                        | SOME path => HolbuildCliBuild.ReadPlan {path = path, target = #target request}
                  in
-                   HolbuildCliBuild.with_theory_plan transfer execute_plan (#checkpoint_target request)
+                   HolbuildCliBuild.with_theory_plan transfer execute_plan
+                     {checkpoint_target = #checkpoint_target request,
+                      check_only = getOpt (Option.map (Proof.checks_only o Descriptor.policy) descriptor, true)}
                      tc jobs parsed
                  end;
                  !result

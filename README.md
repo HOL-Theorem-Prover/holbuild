@@ -509,7 +509,8 @@ target and input key. Supply the same build flags as the plan for a full
 run. A full run can also take
 `--write-cone-index DIR` to index the verified dependency outputs and emit
 a `cone_index` event with the completed index's path. Keep that index on
-the worker that holds the saved states.
+the worker that holds the saved states, alongside the shared load index
+used to resolve generated ML dependencies.
 
 A run with `--descriptor FILE --cone-index PATH --holdir PATH` can use a
 disposable artifact root holding just the script and its declared inputs.

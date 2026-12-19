@@ -1266,11 +1266,13 @@ fun theory_outputs node =
 
 fun project_artifact_root project = HolbuildProject.artifact_root project
 
-fun build_metadata_root project =
-  Path.concat(project_artifact_root project, ".holbuild/dep")
+fun build_metadata_root_at root = Path.concat(root, ".holbuild/dep")
+val build_metadata_root = build_metadata_root_at o project_artifact_root
 
-fun build_metadata_path project {package, source} =
-  Path.concat(Path.concat(build_metadata_root project, package), source ^ ".key")
+fun build_metadata_path_at root {package, source} =
+  Path.concat(Path.concat(build_metadata_root_at root, package), source ^ ".key")
+
+val build_metadata_path = build_metadata_path_at o project_artifact_root
 
 datatype extra_output_owner = ExtraOutputOwner of
   {package : string, source : string, logical : string}

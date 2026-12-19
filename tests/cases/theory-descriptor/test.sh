@@ -18,6 +18,8 @@ printf '%s\n' fixture > data/value
 cat > src/LocalLib.sml <<'SML'
 structure LocalLib = struct val used = true end
 SML
+mkdir -p src/generated
+printf '%s\n' 'structure OffGraph = struct end' > src/generated/OffGraph.sml
 cat > src/TargetScript.sml <<'SML'
 Theory Target
 Ancestors Parent
@@ -29,6 +31,7 @@ val true = LocalLib.used;
 val delayed_load = load;
 fun slow tac goal = (OS.Process.sleep (Time.fromMilliseconds 50); tac goal);
 val _ = TextIO.closeIn (TextIO.openIn "../data/value");
+val _ = Theory.add_ML_dependency ("Off" ^ "Graph");
 
 Theorem first: T
 Proof
@@ -68,9 +71,9 @@ def command(node, *args, cache_dir=cache):
     return [binary, "--cache-dir", str(cache_dir), *common, "--descriptor", str(descriptor), *args]
 
 
-def run_saved(node, *args, cone_path=None, cache_dir=cache):
+def run_saved(node, *args, cone_path=None, cache_dir=cache, cwd=None):
     result = subprocess.run(command(node, "--cone-index", str(cone_path or cone), *args, cache_dir=cache_dir),
-                            text=True, capture_output=True, timeout=60, cwd=minimal)
+                            text=True, capture_output=True, timeout=60, cwd=cwd or minimal)
     return result.returncode, [json.loads(line) for line in result.stdout.splitlines()], result.stderr
 
 
@@ -104,6 +107,9 @@ cone_root = work / "cones"
 parent_descriptor = plan(target="ParentTheory")
 assert not parent_descriptor["target"]
 assert run_full(parent_descriptor, "--write-cone-index", str(cone_root))[-1]["type"] == "outputs"
+check_parent = plan("--check-only", target="ParentTheory")
+assert run_full(check_parent, "--check-only", "--force=theory",
+                "--session-checkpoints", str(work / "check-parent-session"))[-1]["type"] == "outputs"
 initial = run_full(original, "--write-cone-index", str(cone_root))
 receipt = emitted_cone(initial)
 cone = Path(receipt["path"])
@@ -151,6 +157,9 @@ assert {path.name for path in warm_artifacts} >= {
     "TargetTheory.sig", "TargetTheory.sml", "TargetTheory.dat", "TargetTheory.ui", "TargetTheory.uo", "TargetScript.uo"
 }, warm_artifacts.keys()
 assert target_artifacts(Path.cwd()) == warm_artifacts
+target_loads = [text for path, text in warm_artifacts.items() if path.name == "TargetTheory.uo"]
+assert all(any(line.endswith(b"/src/generated/OffGraph") for line in text.splitlines()) for text in target_loads)
+assert len(list((cone_root / "loads").glob("*/OffGraph"))) == 1
 
 
 def fallback(node, reason, *args, **options):
@@ -186,10 +195,13 @@ fallback(missing, "missing_load", "--edit-base-sha", digest(edited_text))
 source.write_text(edited_text)
 (minimal / source).write_text(edited_text)
 
-wrong_cone = work / "wrong-cone"
+wrong_cone = cone_root / "wrong-cone"
 shutil.copytree(cone, wrong_cone)
 (wrong_cone / "parents/Parent").write_text("0" * 40)
 fallback(edited, "invalid_cone", "--edit-base-sha", digest(edited_text), cone_path=wrong_cone)
+detached_cone = work / "detached-cone"
+shutil.copytree(cone, detached_cone)
+fallback(edited, "invalid_cone", cone_path=detached_cone)
 
 empty_cache = work / "empty"
 empty_cache.mkdir()
@@ -292,14 +304,20 @@ code, events, log = run_saved(failed_node, "--edit-base-sha", digest(edited_text
 assert code == 1 and events[-1]["kind"] == "proof", (events, log)
 
 # The ordinary machine run has neither a session nor a parent observer.
-result = subprocess.run([*base, "run-theory", "--holdir", holdir, "--event-fd", "1",
-                         "--target", "TargetTheory", "--input-key", failed_node["input_key"]],
-                        text=True, capture_output=True, timeout=60)
+log_path, = Path(".holbuild/logs/current").rglob("TargetTheory/build.log")
+log_path.unlink()
+log_path.mkdir()
+try:
+    result = subprocess.run([*base, "run-theory", "--holdir", holdir, "--event-fd", "1",
+                             "--target", "TargetTheory", "--input-key", failed_node["input_key"]],
+                            text=True, capture_output=True, timeout=60)
+finally:
+    shutil.rmtree(log_path)
 events = [json.loads(line) for line in result.stdout.splitlines()]
 verdict, = [event for event in events if event["type"] == "verdict"]
 assert result.returncode == 1 and verdict["failure"] == "proof", (events, result.stderr)
-log_path, = Path(".holbuild/logs/current").rglob("TargetTheory/build.log")
-accepted = [line.split("\t") for line in log_path.read_text().splitlines()
+attempt_log, = (Path(".holbuild/stage") / failed_node["input_key"]).rglob("holbuild-build.log")
+accepted = [line.split("\t") for line in attempt_log.read_text().splitlines()
             if line.startswith("holbuild proof-execution\t") and
             line.split("\t")[-1] in ("finished", "reported-failure")]
 duration = sum(int(end) - int(start) - int(excluded) for _, _, _, start, end, excluded, _ in accepted)
@@ -346,9 +364,18 @@ assert code == 0 and events[-1]["type"] == "outputs", (events, log)
 extra_manifest = cache / "actions" / extra["input_key"] / "manifest"
 extra_bytes = extra_manifest.read_bytes()
 extra_manifest.unlink()
-run_full(extra, "--force=theory")
+full_extra = run_full(extra, "--force=theory")[-1]
 assert (minimal / "src/result.txt").read_bytes() == Path("src/result.txt").read_bytes() == b"saved\n"
 assert extra_manifest.read_bytes() == extra_bytes
+source.write_text(extra_text.replace('"saved\\n"', '"changed\\n"'))
+code, events, log = run_saved(plan(), cwd=Path.cwd())
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+assert events[-1]["cutoff"]["dat_digest"] == full_extra["cutoff"]["dat_digest"]
+assert Path("src/result.txt").read_bytes() == b"changed\n"
+assert not metadata.exists()
+source.write_text(extra_text)
+subprocess.run([*base, "build", "TargetTheory"], check=True, capture_output=True, timeout=60)
+assert Path("src/result.txt").read_bytes() == b"saved\n"
 
 # A parseable export with a wrong parent must fail publication even though HOL
 # ran every declaration and reported the correct parents for the live theory.
@@ -392,11 +419,15 @@ events = run_full(plan(*marked_without_checkpoints), *marked_without_checkpoints
 verdict, = [event for event in events if event["type"] == "verdict"]
 assert verdict["failure"] == "proof" and verdict["probe_points"], events
 
-source.write_text(edited_text.replace("slow (ACCEPT_TAC TRUTH)",
-    'slow (fn goal => (Theory.new_type ("unsaved", 0); FAIL_TAC "failure after theory mutation" goal))'))
-events = run_full(plan("--probes-may-follow"), "--probes-may-follow", expected=1)
-verdict, = [event for event in events if event["type"] == "verdict"]
-failed, = [point for point in verdict["probe_points"] if "\tkind=failed\t" in point]
-assert verdict["failure"] == "proof" and "\tstate=none\t" in failed, events
+for failing_tactic in (
+    'Theory.new_type ("unsaved", 0); FAIL_TAC "failure after theory mutation" goal',
+    'TextIO.closeIn (TextIO.openIn "absent.txt"); ALL_TAC goal',
+    'ignore (OS.FileSys.fileSize "absent.txt"); ALL_TAC goal',
+):
+    source.write_text(edited_text.replace("slow (ACCEPT_TAC TRUTH)", f"slow (fn goal => ({failing_tactic}))"))
+    events = run_full(plan("--probes-may-follow"), "--probes-may-follow", expected=1)
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    failed, = [point for point in verdict["probe_points"] if "\tkind=failed\t" in point]
+    assert verdict["failure"] == "proof" and "\tstate=none\t" in failed, events
 
 PY
