@@ -400,41 +400,81 @@ writer_metadata, = Path(".holbuild/dep").rglob("WriterScript.sml.key")
 takeover = Path("src/takeover.txt")
 assert takeover.read_bytes() == b"writer\n" and writer_metadata.is_file()
 release = work / "release-takeover-export"
-takeover_text = edited_text + extra_text[len(edited_text):].replace("result.txt", "takeover.txt")
+automatic_export = edited_text.replace(
+    "Theory Target\nAncestors Parent\nLibs LocalLib",
+    'open HolKernel Parse boolLib bossLib ParentTheory;\nval _ = new_theory "Target";',
+)
+source.write_text(automatic_export)
+takeover_cone = Path(emitted_cone(run_full(plan(), "--write-cone-index", str(cone_root)))["path"])
+takeover_text = automatic_export + extra_text[len(edited_text):].replace("result.txt", "takeover.txt")
 source.write_text(takeover_text)
-code, events, log = run_saved(plan(), cwd=Path.cwd())
+code, events, log = run_saved(plan(), cone_path=takeover_cone, cwd=Path.cwd())
 assert code == 3 and events[-1]["type"] == "incremental_fallback", (events, log)
 assert events[-1]["reason"] == "dependencies_changed" and "already owned" in events[-1]["detail"], events
 assert not any(event["type"] == "verdict" for event in events), events
 writer_source.write_text("Theory Writer\nAncestors bool\n")
 takeover_node = plan()
 receipt_path = work / "takeover-events"
-with receipt_path.open("w") as sink, subprocess.Popen(
-    command(takeover_node, "--cone-index", str(cone)), stdout=sink, stderr=subprocess.PIPE, text=True,
-    env={**os.environ, "HOLBUILD_TEST_TAKEOVER_EXPORT_RELEASE": str(release)},
-) as proc:
-    try:
-        ready = release.with_suffix(".ready")
-        deadline = time.monotonic() + 30
-        while not ready.is_file() and proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert ready.is_file() and proc.poll() is None, receipt_path.read_text()
-        competing_build = subprocess.run([*base, "build", "WriterTheory"], capture_output=True, text=True, timeout=30)
-        assert competing_build.returncode != 0 and "already being modified" in competing_build.stderr, competing_build
-    finally:
-        release.touch()
+
+
+def pause_export(node, compete):
+    release.unlink(missing_ok=True)
+    ready = release.with_suffix(".ready")
+    ready.unlink(missing_ok=True)
+    with receipt_path.open("w") as sink, subprocess.Popen(
+        command(node, "--cone-index", str(takeover_cone)), stdout=sink, stderr=subprocess.PIPE, text=True,
+        env={**os.environ, "HOLBUILD_TEST_TAKEOVER_EXPORT_RELEASE": str(release)},
+    ) as proc:
         try:
-            _, log = proc.communicate(timeout=20)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            raise
-assert proc.returncode == 0 and takeover.read_bytes() == b"saved\n", (receipt_path.read_text(), log)
+            deadline = time.monotonic() + 30
+            while not ready.is_file() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.is_file() and proc.poll() is None, receipt_path.read_text()
+            verdict = [e for e in map(json.loads, receipt_path.read_text().splitlines()) if e["type"] == "verdict"]
+            assert len(verdict) == 1 and verdict[0]["ok"], receipt_path.read_text()
+            compete()
+        finally:
+            release.touch()
+            try:
+                _, log = proc.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise
+    return proc.returncode, [json.loads(line) for line in receipt_path.read_text().splitlines()], log
+
+
+def ordinary_build():
+    competing = subprocess.run([*base, "build", "WriterTheory"], capture_output=True, text=True, timeout=30)
+    assert competing.returncode != 0 and "already being modified" in competing.stderr, competing
+
+
+code, events, log = pause_export(takeover_node, ordinary_build)
+assert code == 0 and takeover.read_bytes() == b"saved\n", (events, log)
 assert not writer_metadata.exists()
 writer_source.write_text(writer_text)
 source.write_text(edited_text)
 subprocess.run([*base, "build", "WriterTheory"], check=True, capture_output=True, timeout=60)
 assert takeover.read_bytes() == b"writer\n"
+
+
+def writer_takeover(flags):
+    source.write_text(edited_text)
+    writer_source.write_text(writer_text)
+    document = json.loads(subprocess.check_output([*base, "plan", "--json", "WriterTheory"]))
+    writer = next(node for node in document["nodes"] if node["id"] == "WriterTheory")
+    assert run_full(writer, *flags)[-1]["type"] == "outputs"
+    assert takeover.read_bytes() == b"writer\n" and writer_metadata.is_file()
+
+
+for flags in ((), ("--force=theory",)):
+    writer_source.write_text("Theory Writer\nAncestors bool\n")
+    source.write_text(takeover_text)
+    code, events, log = pause_export(plan(), lambda: writer_takeover(flags))
+    assert code != 0 and [e["type"] for e in events] == ["deps_loaded", "verdict", "failed"], (events, log)
+    assert events[1]["ok"] and events[-1]["kind"] == "publish", (events, log)
+    assert "ownership changed" in events[-1]["detail"], (events, log)
+    assert takeover.read_bytes() == b"writer\n" and writer_metadata.is_file()
 
 # A parseable export with a wrong parent must fail publication even though HOL
 # ran every declaration and reported the correct parents for the live theory.

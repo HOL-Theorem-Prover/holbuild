@@ -13,7 +13,8 @@ structure HolbuildTheoryCone : sig
   val parents_match : HolbuildToolchain.t -> t -> (string * string) list -> bool
   val resolver : t -> string ->
     {load_stem : string -> (string * HolbuildBuildPlan.load_order) option,
-     owner_declares : HolbuildBuildExecBase.extra_output_owner -> string -> bool}
+     owner_declares : HolbuildBuildExecBase.extra_output_owner -> string -> bool,
+     extra_output_dir : HolbuildBuildExecBase.extra_output_owner -> string}
 end =
 struct
   structure Descriptor = HolbuildTheoryDescriptor
@@ -90,24 +91,30 @@ struct
                    [["L", stem, tier, package, dir, file], [""]] =>
                      SOME (Base.in_root root stem, {tier = Record.parse_int tier, package = package, dir = dir, file = file})
                  | _ => raise Invalid "invalid dependency cone load")
-      fun owner_declares owner output =
+      fun owner_paths owner =
         case optional_read (Path.concat (owners, Base.extra_output_owner_key owner)) of
-            NONE => false
+            NONE => NONE
           | SOME row =>
               (case Record.lines_fields row of
-                   [["O", script, dir], [""]] =>
-                     let val script = Base.in_root root script
-                         val dir = Base.in_root root dir
-                         val _ = if Storage.file_exists script then ()
-                                 else raise Invalid "previous extra-output owner's source is unavailable"
-                     in
-                       List.exists (fn declaration => Path.mkCanonical (Path.concat (dir, declaration)) = output)
-                         (HolbuildSourceIndex.extra_output_declarations script)
-                     end
-                 | _ => raise Invalid "previous extra-output owner is outside the run root")
+                   [["O", script, dir], [""]] => SOME (Base.in_root root script, Base.in_root root dir)
+                 | _ => raise Invalid "extra-output owner is outside the run root")
+        handle IO.Io _ => raise Invalid "extra-output owner record cannot be read"
+             | OS.SysErr _ => raise Invalid "extra-output owner record cannot be read"
+      fun owner_declares owner output =
+        case owner_paths owner of
+            NONE => false
+          | SOME (script, dir) =>
+              if Storage.file_exists script then
+                List.exists (fn declaration => Path.mkCanonical (Path.concat (dir, declaration)) = output)
+                  (HolbuildSourceIndex.extra_output_declarations script)
+              else raise Invalid "previous extra-output owner's source is unavailable"
         handle IO.Io _ => raise Invalid "previous extra-output owner cannot be read"
              | OS.SysErr _ => raise Invalid "previous extra-output owner cannot be read"
-    in {load_stem = load_stem, owner_declares = owner_declares} end
+      fun extra_output_dir owner =
+        case owner_paths owner of
+            SOME (_, dir) => Path.mkCanonical dir
+          | NONE => raise Invalid "extra-output directory is missing from the theory load index"
+    in {load_stem = load_stem, owner_declares = owner_declares, extra_output_dir = extra_output_dir} end
 
   fun publish_directory path populate =
     let

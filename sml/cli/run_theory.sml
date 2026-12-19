@@ -410,7 +410,7 @@ local
         let val index = Cone.read cone deps_key
         in Cone.check_timeouts index (Descriptor.dependency_timeouts descriptor); index end
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
-      val {load_stem, owner_declares} = Cone.resolver cone (Descriptor.load_index_key descriptor)
+      val {load_stem, owner_declares, extra_output_dir} = Cone.resolver cone (Descriptor.load_index_key descriptor)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
       val scan = HolbuildTheorySpans.scan_with_proof_ir_plans true source_file source
@@ -429,6 +429,16 @@ local
       val metadata_path = Base.build_metadata_path_at root {package = package, source = relative_path}
       val owner = Base.ExtraOutputOwner {package = package, source = relative_path, logical = logical}
       val extra_paths = Descriptor.extra_output_paths descriptor
+      fun extra_scope () =
+        if String.isPrefix ".holbuild/obj/" (#data_path outputs) then SOME root
+        else
+          let
+            val dir = extra_output_dir owner
+            val overlay = Path.concat (root, Path.concat (".holbuild/packages", Path.concat (package, "extra-outputs")))
+          in
+            if dir = overlay orelse String.isPrefix (overlay ^ "/") dir then SOME dir
+            else raise Cone.Invalid "dependency extra-output directory is outside its package overlay"
+          end
       val observation = ref (ref Cache.unstarted_child)
       fun observe child = observation := child
       val verdict = ref AwaitingVerdict
@@ -563,10 +573,9 @@ local
               let
                 val paths = Actions.action_outputs root action
                 val parents = verify_dat (#data_path paths)
-                val _ = Descriptor.install_outputs descriptor stage load_stem metadata
-                val previous = List.filter (String.isPrefix (root ^ "/") o Path.mkCanonical)
-                                 (Base.recorded_extra_outputs_at root owner)
-                val _ = Base.record_materialized_extra_outputs_at root owner previous extra_paths
+                val _ = Base.materialize_extra_outputs_at root owner extra_scope extra_paths
+                  (fn () => Descriptor.install_extra_outputs descriptor stage)
+                val _ = Descriptor.install_manifests descriptor load_stem metadata
                 val extras = map (fn name => (name, Base.staged_extra_output_path stage name)) (#extra_outputs action)
                 val manifest = publish_outputs input_key policy target source_file paths parents extras metadata
               in send "outputs" (output_fields start input_key paths verify_dat manifest (Option.map millis (!export_start))) end
@@ -723,8 +732,9 @@ local
                   Cache.CacheMiss => missing (input_key dep) ("missing cached dependency " ^ Base.logical_name dep)
                 | Cache.CacheRestored {proof_timeout, ...} =>
                     (verify_parents NONE dep (#data_path (Base.theory_outputs dep));
-                     Actions.write_metadata false dep_policy proof_timeout
-                       project plan keys (input_key dep) toolchain_key dep))
+                     Base.with_owned_extra_outputs project plan dep (fn () =>
+                       Actions.write_metadata false dep_policy proof_timeout
+                         project plan keys (input_key dep) toolchain_key dep)))
               handle Cache.NonportableTheorySml msg => missing (input_key dep) msg
                    | Actions.DatParentHeaderError msg => missing (input_key dep) msg
             end)
@@ -1362,7 +1372,8 @@ local
           val _ = if isSome published then () else check ()
           val _ =
             if check_only then ()
-            else Actions.write_metadata false policy built_timeout project plan keys key toolchain_key node
+            else Base.with_owned_extra_outputs project plan node (fn () =>
+              Actions.write_metadata false policy built_timeout project plan keys key toolchain_key node)
           val _ = if !verdict <> AwaitingVerdict then () else recorded_verdict NONE ""
           val _ = Option.app (send "outputs") outputs
         in

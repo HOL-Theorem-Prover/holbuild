@@ -29,7 +29,8 @@ structure HolbuildTheoryDescriptor : sig
   val validate : t -> HolbuildToolchain.t -> string -> unit
   val heap_key : t -> string -> string
   val tool_key : t -> string -> string
-  val install_outputs : t -> string -> (string -> (string * HolbuildBuildPlan.load_order) option) ->
+  val install_extra_outputs : t -> string -> unit
+  val install_manifests : t -> (string -> (string * HolbuildBuildPlan.load_order) option) ->
     {parents : string list, mldeps : string list} -> unit
 end =
 struct
@@ -287,14 +288,16 @@ struct
   fun tool_key (descriptor : t) name =
     HolbuildActionAuxKeys.tool_cache_key (#toolchain_key descriptor) (#deps_key (#action descriptor)) name
 
-  fun install_outputs (descriptor : t) stage resolve metadata =
+  fun install_extra_outputs (descriptor : t) stage =
+    List.app (fn (name, dst) => Base.copy_binary (Base.staged_extra_output_path stage name) dst)
+      (#destinations descriptor)
+
+  fun install_manifests (descriptor : t) resolve metadata =
     let val {source_file, outputs = {sig_path, sml_path, ...}, ...} = #action descriptor
         val root = OS.FileSys.getDir ()
         fun script_load (Base.LoadObject stem) = Base.in_root root stem
           | script_load load = Base.load_name load
     in
-      List.app (fn (name, dst) =>
-        (Base.ensure_parent dst; Base.copy_binary (Base.staged_extra_output_path stage name) dst)) (#destinations descriptor);
       Base.write_object_manifest (#theory_ui descriptor) [Base.in_root root sig_path];
       Base.write_object_manifest (#theory_uo descriptor)
         (Cache.generated_theory_loads resolve metadata @ [Base.in_root root sml_path]);

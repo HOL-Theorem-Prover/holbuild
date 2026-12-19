@@ -1367,12 +1367,19 @@ fun recorded_extra_outputs_at root owner =
     else parse_extra_output_action path owner (read_text path)
   end
 
+fun scoped_extra_outputs scope outputs =
+  if null outputs then []
+  else case scope () of
+      NONE => outputs
+    | SOME dir => List.filter (String.isPrefix (dir ^ "/") o normalize_path) outputs
+
+fun extra_output_scope project node () =
+  if package node = HolbuildProject.root_package_name project then NONE
+  else SOME (HolbuildBuildPlan.extra_output_path node ".")
+
 fun recorded_extra_outputs project node =
-  let val outputs = recorded_extra_outputs_at (project_artifact_root project) (extra_output_owner node)
-  in
-    if package node = HolbuildProject.root_package_name project then outputs
-    else List.filter (String.isPrefix (HolbuildBuildPlan.extra_output_path node "." ^ "/") o normalize_path) outputs
-  end
+  scoped_extra_outputs (extra_output_scope project node)
+    (recorded_extra_outputs_at (project_artifact_root project) (extra_output_owner node))
 
 fun member_string value values = List.exists (fn existing => existing = value) values
 
@@ -1456,8 +1463,8 @@ fun claim_extra_outputs_at root owner still_declares outputs =
 fun claim_extra_outputs project plan node =
   claim_extra_outputs_at (project_artifact_root project) (extra_output_owner node) (owner_declares plan)
 
-fun release_extra_output root owner strict output =
-  with_claim_lock root (fn () =>
+local
+  fun release root owner strict output =
     let val claim_path = extra_output_claim_path root output
     in
       case read_extra_output_claim claim_path output of
@@ -1469,23 +1476,56 @@ fun release_extra_output root owner strict output =
             if strict andalso extra_output_registry_path_exists output then
               raise Error ("extra output has no ownership record; refusing to remove: " ^ output)
             else ()
-    end)
+    end
 
-end
+  fun require_claims root owner outputs =
+    let
+      fun require output =
+        case read_extra_output_claim (extra_output_claim_path root output) output of
+            SOME existing =>
+              if same_extra_output_owner (owner, existing) then ()
+              else raise Error ("extra-output ownership changed before install: " ^ output)
+          | NONE => raise Error ("extra-output claim disappeared before install: " ^ output)
+    in List.app require outputs end
+in
 
-fun record_materialized_extra_outputs_at root owner previous outputs =
+fun release_extra_output root owner strict output =
+  with_claim_lock root (fn () => release root owner strict output)
+
+fun with_owned_extra_outputs project plan node f =
   let
-    val obsolete = List.filter (fn output => not (member_string output outputs)) previous
-    val _ = List.app (release_extra_output root owner true) obsolete
-    val action_path = extra_output_action_path root owner
+    val outputs = source_extra_output_paths plan node
+    val root = project_artifact_root project
   in
-    if null outputs then remove_file action_path
-    else write_text action_path (extra_output_action_text owner outputs)
+    if null outputs then f ()
+    else with_claim_lock root (fn () => (require_claims root (extra_output_owner node) outputs; f ()))
   end
 
-fun record_materialized_extra_outputs project node =
-  record_materialized_extra_outputs_at (project_artifact_root project) (extra_output_owner node)
-    (recorded_extra_outputs project node)
+fun materialize_extra_outputs_at root owner scope outputs install =
+  let
+    val recorded = recorded_extra_outputs_at root owner
+    val previous = scoped_extra_outputs scope recorded
+  in
+    if null recorded andalso null outputs then install ()
+    else with_claim_lock root (fn () =>
+      let
+        val _ = require_claims root owner outputs
+        val _ = install ()
+        val obsolete = List.filter (fn output => not (member_string output outputs)) previous
+        val _ = List.app (release root owner true) obsolete
+        val action_path = extra_output_action_path root owner
+      in
+        if null outputs then remove_file action_path
+        else write_text action_path (extra_output_action_text owner outputs)
+      end)
+  end
+
+end
+end
+
+fun materialize_extra_outputs project node =
+  materialize_extra_outputs_at (project_artifact_root project) (extra_output_owner node)
+    (extra_output_scope project node)
 
 (* Drops the ownership claims and action records of the theories of
    PACKAGES, whose extra-output roots were just emptied

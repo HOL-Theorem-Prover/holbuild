@@ -1308,16 +1308,28 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
     val copy_blob = install_blob (HolbuildCache.fetch_blob root)
     val extra_output_paths = Base.source_extra_output_paths plan node
     val _ = Base.claim_extra_outputs project plan node extra_output_paths
-    fun install_extra (declaration, hash) =
-      let val destination = HolbuildBuildPlan.extra_output_path node declaration
+    fun materialize_extras () =
+      let
+        val extras = #extra_hashes (#blobs entry)
+        fun install staged () =
+          List.app (fn (path, hash, source) =>
+            if Base.existing_extra_output_hash path = SOME hash then ()
+            else Base.rename_replace {old = source, new = path}) staged
+        fun record staged = Base.materialize_extra_outputs project node extra_output_paths (install staged)
       in
-        if Base.existing_extra_output_hash destination <> SOME hash then
-          copy_blob hash destination
-        else if HolbuildCache.verify_blob root hash then ()
-        else raise Base.Error ("cache blob missing or corrupt: " ^ hash)
+        if null extras then record []
+        else
+          let
+            val staged = map (fn (name, hash) =>
+              let val path = HolbuildBuildPlan.extra_output_path node name
+              in (path, hash, Base.temp_near path) end) extras
+            fun clean () = List.app (Base.remove_file o #3) staged
+            fun restore () =
+              (List.app (fn (_, hash, source) => copy_blob hash source) staged; record staged)
+          in (restore () before clean ()) handle e => (clean (); raise e) end
       end
     fun write_manifests metadata =
-      (Base.record_materialized_extra_outputs project node extra_output_paths;
+      (materialize_extras ();
        write_local_theory_manifests plan node metadata)
     val {proof_timeout, ...} = (install_cache_entry
            {theory_blob = install_blob (HolbuildCache.restore_blob root),
@@ -1326,7 +1338,7 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
             refresh = fn () => HolbuildCache.touch_action root input_key}
            input_key subject entry
            {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
-            install_extra = install_extra,
+            install_extra = fn _ => (),
             write_manifests = write_manifests}
       handle e as NonportableTheorySml _ => raise e
            | e => (remove_failed_cache_outputs keep_checkpoints project node; raise e))
