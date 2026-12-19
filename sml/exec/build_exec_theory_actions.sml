@@ -87,7 +87,7 @@ fun touch_dir dir = Posix.FileSys.utime (dir, NONE) handle OS.SysErr _ => ()
 
 (* Only Poly/ML states are linked: the run writes a failed prefix's .meta and
    .prefix in place. *)
-fun write_store_blob store heap sha write =
+fun write_store_blob_using install store heap sha write =
   let
     val dst = store_path store heap sha
   in
@@ -97,12 +97,19 @@ fun write_store_blob store heap sha write =
       in
         (Base.ensure_parent tmp;
          write tmp;
-         (Posix.FileSys.link {old = tmp, new = dst}
-          handle e as OS.SysErr (_, err) => if err = SOME Posix.Error.exist then () else raise e);
-         Base.remove_file tmp)
+         install {old = tmp, new = dst})
         handle e => (Base.remove_file tmp; raise e)
       end
   end
+
+val write_store_blob = write_store_blob_using FS.rename
+
+fun install_checked_state (paths as {old, ...}) =
+  ((Posix.FileSys.link paths
+    handle e as OS.SysErr (_, err) => if err = SOME Posix.Error.exist then () else raise e);
+   Base.remove_file old)
+
+val write_checked_state = write_store_blob_using install_checked_state
 
 fun store_put store heap {sha, src, save} =
   write_store_blob store heap sha (if save then Base.link_or_copy_file src else Base.copy_binary src)
@@ -199,13 +206,13 @@ fun checkpoint_publisher store family base =
         val retained = Path.dir (Path.dir real) = store andalso HolbuildHash.valid_sha256 (Path.file real)
         fun install content write =
           let val sha = HolbuildHash.file_sha256 content
-          in write_store_blob store family sha write; Path.concat (directory, sha) end
+          in write_checked_state store family sha write; Path.concat (directory, sha) end
         fun immutable dst = Posix.FileSys.link {old = real, new = dst}
                             handle OS.SysErr _ => Base.copy_binary real dst
         fun link () =
           if retained then
             let val sha = Path.file real
-            in write_store_blob store family sha immutable; Path.concat (directory, sha) end
+            in write_checked_state store family sha immutable; Path.concat (directory, sha) end
           else
             let val pinned = case installed of SOME pin => Storage.same_state (pin, real) | NONE => false
             in install path (if pinned then immutable else Base.link_or_copy_file real) end
