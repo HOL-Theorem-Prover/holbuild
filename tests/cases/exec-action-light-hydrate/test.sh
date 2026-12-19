@@ -461,7 +461,7 @@ start_direct_fill() {
   local name=$1 budget=$2
   shift 2
   FILL_KEYS="$*" FILL_CACHE="$tmpdir/$name-cache" FILL_REMOTE="$url" FILL_BUDGET="$budget" \
-    HOLBUILD_CACHE_TRACE=1 HOLBUILD_TEST_CACHE_RETRY_DELAYS= \
+    HOLBUILD_CACHE_TRACE=1 HOLBUILD_TEST_CACHE_RETRY_DELAYS=${HOLBUILD_TEST_CACHE_RETRY_DELAYS:-} \
     "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/cone-fill.sml" \
     > "$tmpdir/$name.log" 2>&1 &
   fill_pid=$!
@@ -493,26 +493,56 @@ require_fill_times fill-thread-deadline
 # Both gated workers are in flight when the third publishes. A 503 then
 # stops the remaining worker before it can publish its manifest.
 t_key=$(sed -n 's/^input_key=//p' "$tmpdir/resume-pass.entry")
-gate_blob "$first_dat"
-gate_blob "$second_dat"
-start_direct_fill fill-parallel-unavailable 30 "$first_key" "$second_key" "$t_key"
-wait_blob "$first_dat"
-wait_blob "$second_dat"
-wait_for_exec_action_marker "$tmpdir/fill-parallel-unavailable-cache/actions/$t_key/manifest" "$fill_pid"
+second_sig=$(awk '$1 == "blob" && $2 == "sig" { print $3 }' "$tmpdir/$second_key.manifest")
+start_gated_fill() {
+  local name=$1
+  gate_blob "$first_dat"
+  gate_blob "$second_sig"
+  start_direct_fill "$name" 40 "$first_key" "$second_key" "$t_key"
+  wait_blob "$first_dat"
+  wait_blob "$second_sig"
+  wait_for_exec_action_marker "$tmpdir/$name-cache/actions/$t_key/manifest" "$fill_pid"
+}
+check_stopped_fill() {
+  local name=$1
+  wait "$fill_pid"
+  fill_pid=""
+  [[ $(wc -l < "$request_log") == "$requests_before_release" ]]
+  rm "$tmpdir/control/cas-get-status-$first_dat"
+  require_grep 'cone fill .*status=unavailable .*installed=1 skipped=0 failed=0 ' "$tmpdir/$name.log"
+  cmp "$worker_cache/actions/$t_key/manifest" "$tmpdir/$name-cache/actions/$t_key/manifest"
+  require_no_file "$tmpdir/$name-cache/actions/$first_key/manifest"
+  require_no_file "$tmpdir/$name-cache/actions/$second_key/manifest"
+  require_fill_times "$name"
+}
+start_gated_fill fill-parallel-unavailable
 printf '503\n' > "$tmpdir/control/cas-get-status-$first_dat"
 release_blob "$first_dat"
 wait_for_log_count 'cone fill stopping reason=unavailable' "$tmpdir/fill-parallel-unavailable.log" 1 10 "$fill_pid"
 requests_before_release=$(wc -l < "$request_log")
-release_blob "$second_dat"
-wait "$fill_pid"
-fill_pid=""
-[[ $(wc -l < "$request_log") == "$requests_before_release" ]]
-rm "$tmpdir/control/cas-get-status-$first_dat"
-require_grep 'cone fill .*status=unavailable .*installed=1 skipped=0 failed=0 ' "$tmpdir/fill-parallel-unavailable.log"
-cmp "$worker_cache/actions/$t_key/manifest" "$tmpdir/fill-parallel-unavailable-cache/actions/$t_key/manifest"
-require_no_file "$tmpdir/fill-parallel-unavailable-cache/actions/$first_key/manifest"
-require_no_file "$tmpdir/fill-parallel-unavailable-cache/actions/$second_key/manifest"
-require_fill_times fill-parallel-unavailable
+release_blob "$second_sig"
+check_stopped_fill fill-parallel-unavailable
+
+# The first worker exhausts its retry window while the second is waiting
+# for its next attempt. The shared stop must prevent that later request.
+second_sml=$(awk '$1 == "blob" && $2 == "sml" { print $3 }' "$tmpdir/$second_key.manifest")
+gate_blob "$second_sml"
+HOLBUILD_TEST_CACHE_RETRY_DELAYS=8,8 start_gated_fill fill-staggered-retry
+printf '503\n' > "$tmpdir/control/cas-get-status-$first_dat"
+release_blob "$first_dat"
+wait_for_log_count "/cas/$first_dat .*retrying in 8 s" "$tmpdir/fill-staggered-retry.log" 1 10 "$fill_pid"
+gate_blob "$first_dat"
+wait_blob "$first_dat"
+release_blob "$second_sig"
+wait_blob "$second_sml"
+printf '503\n' > "$tmpdir/control/cas-get-status-$second_sml"
+release_blob "$second_sml"
+wait_for_log_count "/cas/$second_sml .*retrying in 8 s" "$tmpdir/fill-staggered-retry.log" 1 10 "$fill_pid"
+requests_before_release=$(wc -l < "$request_log")
+release_blob "$first_dat"
+wait_for_log_count 'cone fill .*status=unavailable ' "$tmpdir/fill-staggered-retry.log" 1 6 "$fill_pid"
+check_stopped_fill fill-staggered-retry
+rm "$tmpdir/control/cas-get-status-$second_sml"
 
 # Run again on a fresh host, it restores its published entry, installs the
 # dependencies and restores it again against them.

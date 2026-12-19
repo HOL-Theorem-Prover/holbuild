@@ -895,7 +895,8 @@ fun copy_hinted_cache_entry {active, downloaded, fetch_time, lock_time, publish_
     fun fetch (request as {dst, ...}) =
       if not (active ()) then HolbuildCacheBackend.Miss
       else
-        case timed fetch_time (fn () => fetch_required_blob remote request) of
+        case timed fetch_time (fn () =>
+          HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_blob_while active remote request)) of
             HolbuildCacheBackend.Hit =>
               (downloaded (OS.FileSys.fileSize dst); HolbuildCacheBackend.Hit)
           | result => result

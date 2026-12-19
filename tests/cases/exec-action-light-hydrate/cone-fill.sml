@@ -2,7 +2,10 @@ val () = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
 use "sml/holbuild-script.sml";
 
 val cache = valOf (OS.Process.getEnv "FILL_CACHE");
-val remote = HolbuildRemoteCache.remote (valOf (OS.Process.getEnv "FILL_REMOTE"));
+val url = valOf (OS.Process.getEnv "FILL_REMOTE");
+val () = HolbuildRemoteCacheConfig.set_url url;
+val () = HolbuildRemoteCacheConfig.setup_client ();
+val remote = HolbuildRemoteCache.remote url;
 val keys = String.tokens Char.isSpace (valOf (OS.Process.getEnv "FILL_KEYS"));
 val budget = Time.fromSeconds (valOf (LargeInt.fromString (valOf (OS.Process.getEnv "FILL_BUDGET"))));
 val () = HolbuildRemoteCache.fail_closed := true;
