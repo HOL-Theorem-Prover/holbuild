@@ -252,7 +252,7 @@ fun checkpoint_publisher store family base =
               (if from_store then immutable dst else Base.copy_binary real dst;
                if from_install andalso not (getOpt (Option.map (Storage.same_state_ident pin) stamp, false))
                then raise Base.Error "the installed HOL state changed while saving the checkpoint" else ();
-               if inherited orelse (from_install andalso isSome settled) then () else verify dst)
+               if from_install andalso isSome settled then () else verify dst)
             val _ = if write_checked_state store family sha copy then () else verify target
             fun bind ident =
               if not (matches target ident) andalso
@@ -333,7 +333,8 @@ fun store_checked_contexts store family publish source {restored, deps_heap}
     fun module_digest path = digest module_hashes ignore path
     fun keep path =
       digest paths (fn sha => store_put store family {sha = sha, src = path, save = false}) path
-    val deps_heap = Option.map FS.fullPath deps_heap
+    val contexts = List.filter (fn {path, ...} => Storage.checkpoint_exists path) contexts
+    val deps_heap = if null contexts then NONE else Option.map FS.fullPath deps_heap
     fun chain_files name ((path, stored) :: rest) =
           let
             val name = if identifies_deps_heap deps_heap path then "deps_loaded.save" else name
@@ -342,7 +343,6 @@ fun store_checked_contexts store family publish source {restored, deps_heap}
             val parents = if null rest then [] else chain_files (valOf (PolyML.SaveState.showParent path)) rest
           in (name, Path.file stored) :: (ok @ parents) end
       | chain_files _ [] = []
-    val contexts = List.filter (fn {path, ...} => Storage.checkpoint_exists path) contexts
     val prefixes = HolbuildHash.prefix_sha256s source (map #boundary contexts)
     fun context ({start, boundary, path}, prefix) =
       let
@@ -413,6 +413,14 @@ fun probe_deps_heap generation states =
   end
   handle Base.Error _ => NONE | OS.SysErr _ => NONE | IO.Io _ => NONE
 
+fun write_probe_deps_heap generation deps_heap =
+  let val path = probe_deps_path generation
+  in
+    case deps_heap of
+        SOME sha => HolbuildFileUtil.write_text_atomic path (sha ^ "\n")
+      | NONE => Base.remove_file path
+  end
+
 fun probe_pending_path generation = generation ^ ".pending"
 
 fun probe_generation_reference fields =
@@ -435,10 +443,7 @@ fun publish_probe_generation generation contents =
         else
           let
             val (rows, deps_heap) = contents ()
-            val role = probe_deps_path generation
-            val _ = case deps_heap of
-                        SOME sha => HolbuildFileUtil.write_text_atomic role (sha ^ "\n")
-                      | NONE => Base.remove_file role
+            val _ = write_probe_deps_heap generation deps_heap
           in HolbuildFileUtil.write_text_atomic generation (KV.render rows) end
     in
       (publish () handle e => (HolbuildFileLock.release lock; raise e))

@@ -138,7 +138,7 @@ fun file_id path =
 
 fun share_store cache = Path.concat(cache, "checkpoint-store")
 
-fun state_toolchain base = Path.dir (Path.dir (FS.fullPath base))
+fun state_toolchain base = FS.fullPath (Path.dir (Path.dir base))
 
 fun same_state (a, b) = FS.compare (FS.fileId a, FS.fileId b) = EQUAL
 

@@ -73,8 +73,12 @@ fun check_installed_state_publication () =
   let
     val fixture = Path.concat (dir, "installed-state-publication")
     val installed = Path.concat (fixture, "hol/bin/root.state")
-    val root = List.last (Actions.saved_chain [] base_state)
+    val root = OS.FileSys.fullPath (List.last (Actions.saved_chain [] base_state))
     val _ = Base.ensure_parent installed
+    val linked = Path.concat (Path.dir installed, "linked.state")
+    val _ = Posix.FileSys.symlink {old = root, new = linked}
+    val _ = assert "the installed parent root comes from HOLDIR through a state symlink"
+      (Storage.state_toolchain linked = OS.FileSys.fullPath (Path.concat (fixture, "hol")))
     val _ = Base.copy_binary root installed
     val store = Path.concat (fixture, "checkpoint-store")
     val sha = HolbuildHash.file_sha256 installed
@@ -82,15 +86,33 @@ fun check_installed_state_publication () =
     val target = Actions.store_path store family sha
     val publish = Actions.checkpoint_publisher store family installed
     val future = Time.+ (Time.now (), Time.fromSeconds 60)
+    fun rejects publish path =
+      (ignore (publish [path]); false)
+      handle Base.Error msg => String.isPrefix "invalid installed checkpoint copy:" msg
+    fun check_carried () =
+      let
+        val previous = "probe-damaged-copy"
+        val next = "probe-inherited-copy"
+        val cached = Actions.store_path store previous sha
+        val publish = Actions.checkpoint_publisher store next base_state
+        val stamp = valOf (Storage.state_ident root)
+      in
+        Storage.with_store_family_lease store previous (fn () =>
+          Storage.with_store_family_lease store next (fn () =>
+            (Base.ensure_parent cached;
+             Base.write_text cached "wrong inherited checkpoint contents";
+             Storage.bind_toolchain_state cached root stamp;
+             assert "a carried installed state is verified even with a matching installed-file stamp"
+               (rejects publish cached andalso not (Storage.file_exists (Actions.store_path store next sha))))))
+      end
   in
+    check_carried ();
     Storage.with_store_family_lease store family (fn () =>
       let
         val _ = Base.ensure_parent target
         val _ = Base.write_text target "wrong checkpoint contents"
-        val rejected = (ignore (publish [installed]); false)
-          handle Base.Error msg => String.isPrefix "invalid installed checkpoint copy:" msg
         val _ = assert "publication rejects an existing installed state with the wrong digest"
-          (rejected andalso Base.read_text target = "wrong checkpoint contents")
+          (rejects publish installed andalso Base.read_text target = "wrong checkpoint contents")
         val _ = OS.FileSys.remove target
         val _ = OS.FileSys.setTime (installed, SOME future)
         val [stored] = publish [installed]

@@ -1933,6 +1933,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 val store = Checkpoints.share_store cache
                 val family = Actions.probe_family (#deps_key action) source_hash
                 val identity = {package = #package action, relative_path = #relative_path action}
+                val previous =
+                  case getOpt (Option.map Actions.resume_chain resumed, []) of
+                      leaf :: _ => SOME (OS.Path.file (OS.Path.dir leaf))
+                    | [] => NONE
+                fun release () =
+                  (Option.app (Checkpoints.release_store_family store) previous;
+                   Checkpoints.release_store_family store family)
                 fun retain_heap source placed sha =
                   if Shared.retain_checked_deps_heap local_heap
                        {deps_loaded = deps_loaded, source = source, deps_key = #deps_key action, sha = sha, placed = placed,
@@ -1982,8 +1989,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   | finish true =
                       (Shared.Checked.with_slot cache checkout identity publish
                        handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e))
+                val _ = Checkpoints.lease_store_family store family
+                val _ = Option.app (Checkpoints.lease_store_family store) previous
+                  handle e => (Checkpoints.release_store_family store family; raise e)
               in
-                Checkpoints.lease_store_family store family;
                 (let
                    val points = {store = store, family = family, handles = handles, stop = check_cancelled}
                    fun report_ready emit offered =
@@ -2004,10 +2013,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                           (report_ready emit offered; if null offered then () else publish_spec ())
                       | _ => ());
                    HolbuildRemoteCallState.publish remote tc points
-                 end handle e => (Checkpoints.release_store_family store family; raise e));
+                 end handle e => (release (); raise e));
                 pending_checked := (fn accepted =>
-                  (finish accepted before Checkpoints.release_store_family store family)
-                  handle e => (Checkpoints.release_store_family store family; raise e))
+                  (finish accepted before release ())
+                  handle e => (release (); raise e))
               end)
             fun reset_checked () =
               (finish_checked false; active_child := NONE; preload_timing := NONE;

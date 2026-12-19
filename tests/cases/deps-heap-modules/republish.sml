@@ -25,7 +25,7 @@ val store = OS.Path.concat (tmp, "probe-store");
 val family = "probe-republish";
 val publish_chain = Actions.checkpoint_publisher store family (HolbuildToolchain.base_state tc);
 val _ = Base.copy_binary heap (stem ^ ".save");
-val _ = Actions.publish_probe_point store family publish_chain {restored = [], deps_heap = NONE} (stem ^ ".point")
+val _ = Actions.publish_probe_point store family publish_chain {restored = [], deps_heap = SOME (stem ^ ".save")} (stem ^ ".point")
   ["continuation=false", "proof_timeout=none", "source_name_key=" ^ point];
 val _ = OS.FileSys.remove module_path;
 
@@ -36,7 +36,9 @@ val receiver = Cache.remote url;
 val restored = OS.Path.concat (tmp, "restored-probe-store");
 val true = HolbuildRemoteCallState.restore receiver
   {store = restored, family = family, reference = reference, attempt = env "HOLBUILD_PROBE_LEASE", stop = fn () => ()};
-val {modules, ...} = Actions.probe_generation restored family reference;
+val {modules, states, ...} = Actions.probe_generation restored family reference;
+val generation = Actions.probe_generation_path restored family reference;
+val true = Actions.probe_deps_heap generation states = SOME (hd states);
 val module_copy = OS.Path.concat (OS.Path.concat (Base.module_stores (), "republished"), OS.Path.file module_path);
 val true = HolbuildRemoteCallState.restore_modules receiver (fn () => ()) [(module_id, module_copy)] modules;
 val true = HolbuildHash.file_sha256 module_copy = module_digest;
