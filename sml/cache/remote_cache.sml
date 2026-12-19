@@ -94,20 +94,8 @@ fun first_token text =
 
 fun remove_file_before result path = (File.remove_file path; result)
 
-fun run_with_stderr program args stderr =
-  case HolbuildProcessGroup.current_cancellation_token () of
-      NONE => HolbuildSpawn.run {program = program, args = args, stderr = stderr}
-    | SOME token =>
-        let
-          val redirect = case stderr of
-              HolbuildSpawn.Inherit => ""
-            | HolbuildSpawn.Merge => " 2>&1"
-            | HolbuildSpawn.Discard => " 2>/dev/null"
-          val command = String.concatWith " " (map HolbuildHash.quote (program :: args)) ^ redirect
-          val {status, output} = HolbuildProcessGroup.run_shell_output_cancellable token command
-        in {status = Posix.Process.fromStatus status, output = output} end
-
-fun run program args = run_with_stderr program args HolbuildSpawn.Inherit
+fun run program args =
+  HolbuildProcessGroup.run_output {program = program, args = args, stderr = HolbuildSpawn.Inherit}
 
 fun completed_line text =
   case List.find (String.isSubstring "Completed in") (String.fields (fn c => c = #"\n") text) of
@@ -123,7 +111,8 @@ fun completed_line text =
 fun zstd_compress_cli url src dst =
   if HolbuildStatus.cache_trace_enabled () then
     let
-      val result = run_with_stderr "zstd" ["-1", "-vv", "-f", "-T1", "-o", dst, src] HolbuildSpawn.Merge
+      val result = HolbuildProcessGroup.run_output
+        {program = "zstd", args = ["-1", "-vv", "-f", "-T1", "-o", dst, src], stderr = HolbuildSpawn.Merge}
       val ok = HolbuildSpawn.succeeded result
     in
       HolbuildStatus.cache_trace
@@ -799,9 +788,10 @@ fun with_write_urls [] _ = (NONE, HolbuildCacheBackend.Skipped)
 fun curl_put_urls_at headers {urls, src} =
   let
     val observed = ref NONE
+    val active = Option.map (fn token => fn () => not (!token)) (HolbuildProcessGroup.current_cancellation_token ())
     fun put url = put_status (fn result => observed := SOME result) headers {url = url, src = src}
   in
-    case send_urls_using NONE (fn _ => !observed) (fn _ => true) "PUT" urls src put of
+    case send_urls_using active (fn _ => !observed) (fn _ => true) "PUT" urls src put of
         NONE => (NONE, HolbuildCacheBackend.Skipped)
       | SOME (url, HolbuildHttp.Failed message) =>
           (SOME url, HolbuildCacheBackend.Conflict ("PUT " ^ redact_userinfo url ^ " failed: " ^ message))

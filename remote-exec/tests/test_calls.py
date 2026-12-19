@@ -1812,7 +1812,6 @@ from pathlib import Path
 if sys.argv[1:] == ["sandbox-check"]:
     sys.exit(0)
 cooperate_dir = Path(sys.argv[sys.argv.index("--cooperate-dir") + 1])
-assert Path(os.environ["TMPDIR"]) == Path.cwd()
 assert Path("call-attempt").read_text() == os.environ["HOLBUILD_PROBE_LEASE"]
 assert len(Path("previous-source").read_text()) == 64
 fields = dict(line.split("=", 1) for line in Path("request").read_text().splitlines()[1:])

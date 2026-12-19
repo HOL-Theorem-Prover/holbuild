@@ -41,27 +41,32 @@ fun check_cancelled_upload () =
   let
     val text = "held upload with a cancellable owner"
     val digest = HolbuildHash.string_sha256 text
+    val [primary, backup] = RC.ranked_urls cache digest
     val _ = RC.write_text src text
-    val _ = put one "cas-put-key" digest
-    val _ = put one "cas-put-enable" ""
+    val _ = put primary "cas-put-key" digest
+    val _ = put primary "cas-put-enable" ""
+    val _ = put primary ("cas-put-status-" ^ digest) "503"
     val thread = Thread.fork (fn () =>
       HolbuildProcessGroup.with_cancellation_token (fn _ =>
-        ignore (publish (RC.remote one) digest) handle RC.Unavailable _ => ()), [])
+        ignore (publish cache digest) handle RC.Unavailable _ => ()), [])
     fun wait seconds ready =
       let
         val deadline = Time.+ (Time.now (), Time.fromSeconds seconds)
         fun poll () = ready () orelse
           (Time.< (Time.now (), deadline) andalso (OS.Process.sleep (Time.fromMilliseconds 10); poll ()))
       in poll () end
-    val started = wait 8 (fn () => HolbuildFileUtil.path_exists (control one "cas-put-count"))
+    fun finished () = not (Thread.isActive thread)
+    val started = wait 8 (fn () => HolbuildFileUtil.path_exists (control primary "cas-put-count"))
     val _ = HolbuildProcessGroup.kill_thread_children thread
-    val stopped = wait 3 (fn () => not (Thread.isActive thread))
-    val _ = put one "cas-put-release" ""
-    val _ = assert "the CLI PUT reached the cache gate" started
+    val stopped = env "RING_TRANSPORT" <> "cli" orelse wait 3 finished
+    val _ = put primary "cas-put-release" ""
+    val _ = assert "the PUT reached the cache gate" started
     val _ = assert "the cancelled CLI PUT stopped before release" stopped
-    val _ = List.app (clear one) ["cas-put-enable", "cas-put-count", "cas-put-key"]
+    val _ = assert "the cancelled upload returned" (wait 5 finished)
+    val _ = assert "the cancelled PUT reached the backup" (not (HolbuildFileUtil.path_exists (stored backup "cas" digest)))
+    val _ = List.app (clear primary) ["cas-put-enable", "cas-put-count", "cas-put-key", "cas-put-status-" ^ digest]
   in () end;
-val _ = if env "RING_TRANSPORT" = "cli" then check_cancelled_upload () else ();
+val _ = check_cancelled_upload ();
 
 (* Expectations come from Python's hashlib against actual node URLs. *)
 val vectors = String.tokens (fn c => c = #"\n") (HolbuildFileUtil.read_text (dir ^ "/vectors"));

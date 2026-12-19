@@ -46,6 +46,7 @@ fun drive maxheap (limit, floor) spec_digest attempt =
       if Channel.disconnected channel then raise Error "the call worker disconnected" else ()
     fun edit_check channel =
       let
+        val _ = HolbuildTempPath.set_root cwd
         val request = Edit.parse
           {text = body, previous_source = HolbuildFileUtil.read_regular_text "previous-source",
            attempt = HolbuildFileUtil.read_regular_text "call-attempt"}

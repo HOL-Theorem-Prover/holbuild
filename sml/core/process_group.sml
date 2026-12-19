@@ -380,6 +380,19 @@ fun run_shell_output_checking check script =
 fun run_shell_output_cancellable token script =
   run_shell_process_checked (SOME token) NONE NONE script reap_with_output
 
+fun run_output (request as {program, args, stderr}) : HolbuildSpawn.result =
+  case current_cancellation_token () of
+      NONE => HolbuildSpawn.run request
+    | SOME token =>
+        let
+          val redirect = case stderr of
+              HolbuildSpawn.Inherit => ""
+            | HolbuildSpawn.Merge => " 2>&1"
+            | HolbuildSpawn.Discard => " 2>/dev/null"
+          val command = "exec " ^ String.concatWith " " (map HolbuildHash.quote (program :: args)) ^ redirect
+          val {status, output} = run_shell_output_cancellable token command
+        in {status = Posix.Process.fromStatus status, output = output} end
+
 fun run_shell_with_mutation_lease {lease_path, script} =
   run_shell_process (SOME lease_path) NONE script
     (fn (process, reap) => (copy_child_stdout process; reap ()))
