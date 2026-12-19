@@ -648,7 +648,9 @@ heap_key=$(sed -n 's/^holbuild shared-heap publish .* heap=\([0-9a-f]*\) result=
 require_grep "^heap_key=$heap_key$" "$dependent_index"
 preload=$cache/checkpoint-store/probe-deps-$heap_key/deps_loaded.save
 require_file "$preload"
-file_bytes=$(find "$file_family" "$preload" -type f -printf '%D %i %s\n' | sort -u | awk '{bytes += $3} END {printf "%.0f\n", bytes}')
+# The host-only toolchain identity sidecars are counted in kepthostbytes.
+file_bytes=$(find "$file_family" "$preload" -type f ! -name '*.toolchain' -printf '%D %i %s\n' |
+  sort -u | awk '{bytes += $3} END {printf "%.0f\n", bytes}')
 [[ $(exec_action_phase_ms marked-check-only-failure keptfilebytes) == "$file_bytes" ]]
 standalone=$(grep -rl '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac")
 diff -u <(printf '%s\n' leaf 'sidecar .meta' 'sidecar .ok' 'sidecar .prefix') \
