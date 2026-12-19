@@ -982,10 +982,15 @@ edit_source = session_source.replace("ACCEPT_TAC parent_true", "cheat").replace(
 session_base = session_bin / "hol.state"
 base_stamp = session_base.stat()
 
-def continuation(index_text):
+def continuation_generation(index_text):
     name = next(line.split("=", 1)[1] for line in index_text.splitlines() if line.startswith("family="))
     family = edit_session / "checkpoint-store" / name
     generation, = family.glob("*.gen")
+    return generation
+
+def continuation(index_text):
+    generation = continuation_generation(index_text)
+    family = generation.parent
     rows = generation.read_text().splitlines()
     return [family / line.split()[1] for line in rows if line.startswith("state ")], [
         line.split()[-1] for line in rows if line.startswith("module ")]
@@ -1036,7 +1041,8 @@ for steps, failing in (('FAIL_TAC "seed"', True),
     assert (current_base.st_ctime_ns, current_base.st_nlink) == (base_stamp.st_ctime_ns, base_stamp.st_nlink)
     if previous_sha is not None:
         assert verdict["resume_kind"] == "failed_prefix" and verdict["timings"]["resfpn"] == 1, events
-        assert verdict["timings"]["resdirectn"] == 1, (events, log)
+        assert verdict["timings"].get("resdirectn", 0) == (0 if "first edit" in steps else 1), (events, log)
+        assert verdict["timings"].get("rstdepskb", 0) > 0, (events, log)
         assert verdict["timings"].get("holrewoundn", 0) == 0, events
     if failing:
         if previous_sha is not None:
@@ -1066,6 +1072,20 @@ for steps, failing in (('FAIL_TAC "seed"', True),
             else:
                 assert Path(name).parent == session_bin and not Path(name).samefile(parent_state), recorded
                 assert hashlib.sha256(Path(name).read_bytes()).hexdigest() == parent_state.name
+
+        generation = continuation_generation(index.read_text())
+        heap_binding = generation.with_suffix(".gen.deps-heap")
+        heap_sha = heap_binding.read_text().strip()
+        child = next(child for child, parent in zip(chain, chain[1:]) if parent.name == heap_sha)
+        legacy = temp / "legacy.save"
+        missing_parent = temp / "old-stage" / "deps_loaded.save"
+        shutil.copyfile(child, legacy)
+        poly_state(f'val _ = PolyML.SaveState.renameParent {{child = {json.dumps(str(legacy))}, '
+                   f'newParent = {json.dumps(str(missing_parent))}}};')
+        legacy_sha = hashlib.sha256(legacy.read_bytes()).hexdigest()
+        legacy.rename(generation.parent / legacy_sha)
+        generation.write_text(generation.read_text().replace(f"state {child.name}\n", f"state {legacy_sha}\n"))
+        heap_binding.unlink()
 
     if "second edit" in steps or not failing:
         current_index = index.read_bytes()
