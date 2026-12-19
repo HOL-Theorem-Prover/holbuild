@@ -1,5 +1,6 @@
 """Check the failure scan through the build command and its live JSON output."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -384,3 +385,38 @@ for args, render, evidence in (
     ))
     resumed = subprocess.run([binary, "build", "ATheory"], text=True, capture_output=True, timeout=20)
     assert resumed.returncode == 0 and "from: failed-prefix checkpoint" in resumed.stdout + resumed.stderr, resumed
+
+checked_source = Path("src/CheckedToolsScript.sml")
+saved_source = "Theory CheckedTools\nAncestors bool\n" + cached_tool_path.replace(
+    first, "Theorem saved_context:\n  T\nProof\n  simp[]\nQED\n\n" + first,
+)
+checked_source.write_text(saved_source)
+tools = Path.cwd() / "checked-tools"
+tools.mkdir()
+checked_target = "CheckedToolsTheory"
+checked_flags = ["--check-only", "--probes-may-follow"]
+
+
+def checked_run(*args):
+    plan = json.loads(subprocess.check_output([binary, "plan", "--json", *checked_flags, checked_target]))
+    key = next(node["input_key"] for node in plan["nodes"] if node["id"] == checked_target)
+    command = [binary, "run-theory", "--target", checked_target, "--input-key", key, "--event-fd", "1"]
+    result = subprocess.run([*command, *checked_flags, *args], text=True, capture_output=True, timeout=20)
+    assert result.returncode == 1, result
+    return list(map(json.loads, result.stdout.splitlines()))
+
+
+checked_run("--tool-cache-dir", str(tools) + "/")
+assert not list(tools.iterdir()), tools
+checked_source.write_text(saved_source.replace("first error", "edited first error"))
+events = checked_run("--edit-base-sha", hashlib.sha256(saved_source.encode()).hexdigest(), "--scan-failures", "5")
+assert [report["theorem"] for report in events if report["type"] == "proof_failure"] == ["first", "second"], events
+assert not (tools / "from_scan").exists(), tools
+
+source.write_text(header + first + termination + "Theorem unfinished:\n  T\nProof\n  simp[]\n")
+incomplete = subprocess.run([binary, "--json", "build", "--force=theory", "--scan-failures", "5", "ATheory"],
+                            text=True, capture_output=True, timeout=20)
+events = list(map(json.loads, incomplete.stdout.splitlines()))
+assert incomplete.returncode == 1 and not any(event["event"] == "proof_failure" for event in events), events
+[final] = [event for event in events if event["event"] == "error"]
+assert "termination instrumentation is unavailable" in final["message"] and "QED" in final["message"], final

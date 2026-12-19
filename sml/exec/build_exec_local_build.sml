@@ -189,15 +189,18 @@ fun termination_proof_plans_for_action policy (action : Base.theory_action) plan
       (reject_unenforced_tactic_timeout policy action msg;
        raise Base.Error ("could not create termination proof plans for " ^ #logical action ^ "\n" ^ msg))
 
+fun require_scan_instrumentation policy logical kind msg =
+  if isSome (ProofSetup.scan_failures policy)
+  then raise Base.Error ("cannot scan failures while building " ^ logical ^
+                         " because " ^ kind ^ " instrumentation is unavailable\n" ^ msg)
+  else ()
+
 (* The analyser's span request failed, or was killed: build the theory
    without proof steps rather than run the analyser over the whole source
    again, which would fail or be killed the same way. *)
 fun source_spans_unavailable policy (action : Base.theory_action) msg =
   (reject_unenforced_tactic_timeout policy action msg;
-   if isSome (ProofSetup.scan_failures policy)
-   then raise Base.Error ("cannot scan failures while building " ^ #logical action ^
-                          " because theorem instrumentation is unavailable\n" ^ msg)
-   else ();
+   require_scan_instrumentation policy (#logical action) "theorem" msg;
    if ProofSetup.probe_points_enabled policy
    then raise Base.Error ("cannot report probe points while building " ^ #logical action ^
                           " because theorem instrumentation is unavailable\n" ^ msg)
@@ -206,9 +209,12 @@ fun source_spans_unavailable policy (action : Base.theory_action) msg =
          "; building without proof steps/checkpoints for this theory\n" ^ msg);
    {source_boundaries = NONE, termination_diagnostics = []})
 
-fun without_termination_diagnostics (action : Base.theory_action) NONE terminations = terminations
-  | without_termination_diagnostics action (SOME msg) _ =
-      (Base.warn ("could not safely instrument termination diagnostics for " ^ #logical action ^
+fun available_termination_diagnostics policy (action : Base.theory_action) error terminations =
+  case error of
+      NONE => terminations
+    | SOME msg =>
+      (require_scan_instrumentation policy (#logical action) "termination" msg;
+       Base.warn ("could not safely instrument termination diagnostics for " ^ #logical action ^
              "; building without termination goal diagnostics for this theory\n" ^ msg);
        [])
 
@@ -223,7 +229,7 @@ fun source_spans_for_action policy (action : Base.theory_action) source_text =
     in
       {source_boundaries = SOME {boundaries = #boundaries combined, errors = #errors combined},
        termination_diagnostics =
-         without_termination_diagnostics action (#termination_error combined) (#terminations combined)}
+         available_termination_diagnostics policy action (#termination_error combined) (#terminations combined)}
     end
     handle Base.Error msg => source_spans_unavailable policy action msg
   else
@@ -264,7 +270,7 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
         in
           (SOME scanned,
            {source_boundaries = SOME {boundaries = boundaries, errors = errors},
-            termination_diagnostics = without_termination_diagnostics action termination_error terminations})
+            termination_diagnostics = available_termination_diagnostics policy action termination_error terminations})
         end
         handle HolbuildTheoryCheckpoints.Error msg => (NONE, source_spans_unavailable policy action msg)
       else (NONE, source_spans_for_action policy action source_text)
