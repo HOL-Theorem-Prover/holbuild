@@ -109,6 +109,7 @@ stops = (
     ('val _ = raise Fail "ML failure";\n', "ml_error", ()),
     ('Theorem stuck:\n  T\nProof\n  (fn g => (while true do (); ALL_TAC g))\nQED\n',
      "tactic_timeout", ("--tactic-timeout", "0.2")),
+    ('val _ = raise Interrupt;\n', "interrupted", ()),
     ('val _ = OS.Process.sleep (Time.fromSeconds 8);\n', "limit", ()),
 )
 for blocker, reason, args in stops:
@@ -166,6 +167,16 @@ reports, verdict, _, _ = scan(first + goal_printer('smpp.add_string (CharVector.
 assert [report["theorem"] for report in reports] == ["first", "printed_goal"], reports
 assert "x" * 24000 in reports[1]["goal_log"], reports[1]["goal_log"][-256:]
 assert verdict["additional_failures"][0]["goal_log"] == reports[1]["goal_log"], verdict
+
+invalid_bytes = third.replace(
+    '"third error"', r'("caf\195\169 " ^ str (Char.chr 255))',
+)
+for prefix in ("", first):
+    reports, verdict, _, _ = scan(prefix + invalid_bytes)
+    report = reports[-1]
+    assert "caf\u00e9 \ufffd" in report["error"], report
+    if prefix:
+        assert verdict["additional_failures"] == [{k: v for k, v in report.items() if k != "event"}], verdict
 
 for prefix, expected in (("", ["printed_goal"]), (first, ["first", "printed_goal"])):
     reports, verdict, _, _ = scan(prefix + goal_printer("(raise Interrupt)") + third)

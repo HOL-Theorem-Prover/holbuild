@@ -1178,6 +1178,9 @@ fun write_theory_script_start scan verdict_target edit_parents time_declarations
     val failure_report = Option.map (fn path => edit_parent_event path ^ "; " ^ phase_mark_expression "holscriptend") edit_parents
     val failure_event = if isSome edit_parents then edit_failure_event ^ "; " else ""
     val pending_failure = if isSome edit_parents then "(!HolbuildRuntime.on_edit_exception) e; " else ""
+    val scan_interrupt =
+      if scan then "(case e of Interrupt => (!HolbuildRuntime.on_scan_interrupt) () | _ => ()); "
+      else ""
     val compile = "PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ()"
     val compile_one =
       if time_declarations orelse scan then
@@ -1229,7 +1232,7 @@ fun write_theory_script_start scan verdict_target edit_parents time_declarations
      "   handle e => (",
      "     ((TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\");",
      "       TextIO.flushOut TextIO.stdErr) handle IO.Io _ => () | OS.SysErr _ => ());",
-     "     " ^ pending_failure ^ failure_event ^ "PolyML.Exception.reraise e));",
+     "     " ^ scan_interrupt ^ pending_failure ^ failure_event ^ "PolyML.Exception.reraise e));",
      "  if marked then OS.FileSys.rename {old = active, new = " ^ HolbuildToolchain.sml_string script_finished_file ^ "} else ();",
      "  HOLFileSys.closeIn input",
      "end;", ""]))

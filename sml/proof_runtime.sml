@@ -63,6 +63,7 @@ fun is_scan_export_rejection (Feedback.HOL_ERR err) =
 fun install_scan dir seconds =
   (scan_config := SOME {dir = dir, limit = Time.fromReal seconds};
    HolbuildRuntime.is_scan_export_rejection := is_scan_export_rejection;
+   HolbuildRuntime.on_scan_interrupt := (fn () => if scanning () then scan_write "stop" "interrupted" else ());
    ignore (Listener.remove_listener Theory.delta_hook scan_export_hook);
    Theory.register_hook (scan_export_hook,
      fn TheoryDelta.ExportTheory _ => if scanning () then raise Fail "failure scan cannot export" else ()
