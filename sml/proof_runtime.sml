@@ -1885,9 +1885,12 @@ fun save_with_failure_diagnostic e probe diagnostic =
   else
     let
       val follows = scan_candidate e
-      val streams = isSome (!scan_config) andalso isSome (!theorem_info_ref) andalso
-        (case e of TacticTimeout _ => true | TacticInterrupted _ => true | Interrupt => true
-         | _ => ordinary_proof_failure e)
+      val streams =
+        case (!scan_config, !theorem_info_ref) of
+            (SOME _, SOME (kind, _, _, _, _, _, _, _, _, _)) =>
+              follows orelse kind = "termination" orelse
+              (case e of TacticTimeout _ => true | TacticInterrupted _ => true | Interrupt => true | _ => false)
+          | _ => false
       val _ = if streams then scan_diagnostic e diagnostic else ()
       val _ = probe ()
       fun report () = if streams then () else diagnostic ()
@@ -2972,7 +2975,7 @@ fun admit_scan_failure name goal e =
                   else if isSome goal then "ml_error" else "termination_failure")
   in
     case (goal, !scan_report, !scan_config) of
-        (SOME g, SOME {at, ...}, SOME {limit, ...}) =>
+        (SOME g, SOME {at, goals, ...}, SOME {limit, ...}) =>
           if not (scan_candidate e) then fail ()
           else
             let
@@ -2982,6 +2985,7 @@ fun admit_scan_failure name goal e =
                    (!HolbuildRuntime.on_edit_script_failure) ();
                    HolbuildProbePoints.finish_declarations ();
                    HolbuildProbePoints.load NONE;
+                   if #interrupted goals then stop_scan "interrupted" else ();
                    scan_started := SOME at;
                    scan_write "deadline" (LargeInt.toString (Time.toMicroseconds (Time.+ (at, limit)))))
                 else ()

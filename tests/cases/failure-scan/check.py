@@ -140,6 +140,8 @@ End
 for terminal, theorem, kind, args in (
     (timeout, "stuck", "tactic_timeout", stops[1][2]),
     (termination, "test_def", "termination_failure", ()),
+    (termination.replace('FAIL_TAC "first termination failure"', "(fn _ => raise Option.Option)"),
+     "test_def", "termination_failure", ()),
 ):
     reports, verdict, _, _ = scan(terminal + third, *args)
     assert [report["theorem"] for report in reports] == [theorem], reports
@@ -155,7 +157,7 @@ val _ = ignore (Parse.temp_add_user_printer
 Theorem printed_goal:
   F
 Proof
-  FAIL_TAC "goal printer"
+  ALL_TAC >> FAIL_TAC "goal printer"
 QED
 """
 
@@ -165,10 +167,15 @@ assert [report["theorem"] for report in reports] == ["first", "printed_goal"], r
 assert "x" * 24000 in reports[1]["goal_log"], reports[1]["goal_log"][-256:]
 assert verdict["additional_failures"][0]["goal_log"] == reports[1]["goal_log"], verdict
 
-reports, verdict, _, _ = scan(first + goal_printer("(raise Interrupt)") + third)
-assert [report["theorem"] for report in reports] == ["first", "printed_goal"], reports
-assert "goal rendering was interrupted" in reports[1]["goal_log"], reports
-assert verdict["scan_stop"] == "interrupted", verdict
+for prefix, expected in (("", ["printed_goal"]), (first, ["first", "printed_goal"])):
+    reports, verdict, _, _ = scan(prefix + goal_printer("(raise Interrupt)") + third)
+    assert [report["theorem"] for report in reports] == expected, reports
+    assert "goal rendering was interrupted" in reports[-1]["goal_log"], reports
+    assert verdict["scan_stop"] == "interrupted", verdict
+    if not prefix:
+        assert verdict["additional_failures"] == [], verdict
+        assert any(".failed" in str(path) and "printed_goal" in str(path)
+                   for path in Path(".holbuild").glob("**/*.save"))
 
 unfinished = "Theorem unfinished:\n  F\nProof\n  ALL_TAC\nQED\n"
 reports, verdict, _, _ = scan(first + unfinished + third)

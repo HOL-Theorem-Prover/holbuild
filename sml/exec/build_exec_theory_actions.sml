@@ -1681,7 +1681,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
            SOME {status, ...} =>
              (case Posix.Process.fromStatus status of Posix.Process.W_EXITSTATUS code => code <> 0w0 | _ => false)
          | NONE => false)
-    fun scan_failed () = scan andalso Storage.file_exists scan_deadline
+    fun scan_failed () = scan andalso (Storage.file_exists scan_deadline orelse Storage.file_exists scan_stop)
     fun script_failed () =
       scan_failed () orelse
       (Storage.file_exists script_active andalso not (Storage.file_exists probe_failure) andalso child_exited_with_error ())
