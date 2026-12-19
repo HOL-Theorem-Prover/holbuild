@@ -206,6 +206,8 @@ use "sml/cli/run_action.sml";
 use "sml/cli/project_context.sml";
 use "sml/cli/library_warnings.sml";
 use "sml/cli/machine_output.sml";
+use "sml/cli/theory_descriptor.sml";
+use "sml/cli/theory_cone.sml";
 use "sml/cli/machine_plan.sml";
 use "sml/cli/build.sml";
 use "sml/cli/theory_control.sml";

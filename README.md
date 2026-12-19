@@ -493,7 +493,8 @@ An explicit SML or signature target must be a dependency of a planned theory.
 `plan --json`. The matching HOL toolchain must already be ready in the cache.
 If supplied, `--holdir` must point to that toolchain.
 It sends newline-delimited JSON to `--event-fd`. In an
-ordinary run, a passing `verdict` arrives before HOL exports the theory.
+ordinary run, a passing `verdict` arrives after all script declarations finish
+and before automatic export.
 A pipelined run can stage an outline first. It sends the verdict after
 verifying the final parents and before installing the theory. Wait for
 `outputs` before using the theory. A subsequent `failed` event means the
@@ -502,10 +503,32 @@ The verdict's `hol_start_ms` measures the HOL load phase. Its
 `hol_started_at_ms` gives the HOL child's start time in Unix milliseconds
 when a child ran.
 
+`plan --json` includes each portable theory's opaque `descriptor` string.
+Write that string to a file and pass `--descriptor FILE` to use the plan's
+target and input key. Supply the same build flags as the plan for a full
+run. A full run can also take
+`--write-cone-index DIR` to index the verified dependency outputs and emit
+a `cone_index` event with the completed index's path. Keep that index on
+the worker that holds the saved states.
+
+A run with `--descriptor FILE --cone-index PATH --holdir PATH` can use a
+disposable artifact root holding just the script and its declared inputs.
+It checks the normalized parent digests in the index and the toolchain
+before a verdict. An `incremental_fallback` event with exit status 3 asks
+the caller to rerun with the full dependency installation. After a
+passing verdict, it exports and materializes the theory in the artifact
+root and publishes its cache entry. An export or parent mismatch at this
+stage is a publication failure.
+
+Pass `--first-changed-byte N` to bound saved-state selection and compute
+`required_steps_ms` from accepted execution intervals ending after that
+byte. Without an offset, all accepted intervals count.
+
 Use `--session-checkpoints DIR` to retain checked states when a theory runs,
-using the same session directory on subsequent edits. With `--probes-may-follow` omitted, an eligible
-proof failure can send its verdict before saving the continuation. Wait for
-the terminal `failed` event before starting the next edit in that session.
+using the same session directory on subsequent edits. An eligible proof
+failure can send its verdict before saving the continuation, including when
+`--probes-may-follow` requests probe handles. Wait for the terminal `failed`
+event before starting the next edit in that session.
 Use `--probes-may-follow` to also retain proof points and receive their
 handles in the verdict. On a later edit, pass the SHA-256 of the previously
 checked script bytes to `--edit-base-sha`. If the matching state is

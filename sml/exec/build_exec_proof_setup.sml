@@ -278,14 +278,17 @@ fun preload_order_lines plan node =
 fun dependency_input_line keys dep =
   "project " ^ HolbuildBuildPlan.key dep ^ " " ^ HolbuildBuildPlan.input_key_for keys dep
 
-fun dependency_input_digest toolchain_key plan node project_lines =
+fun dependency_input_digest_for_order toolchain_key project_lines preload_order =
   HolbuildToolchain.hash_text
     (KV.render
        (* Deps heaps contain the heap runtime, so they are keyed on it.
           Artifact action keys don't depend on it. *)
        (["holbuild-dependency-context-v4",
          "toolchain_key=" ^ toolchain_key,
-         "runtime=" ^ heap_runtime_identity ()] @ project_lines @ preload_order_lines plan node))
+         "runtime=" ^ heap_runtime_identity ()] @ project_lines @ preload_order))
+
+fun dependency_input_digest toolchain_key plan node project_lines =
+  dependency_input_digest_for_order toolchain_key project_lines (preload_order_lines plan node)
 
 (* The dependency context keyed on the dependencies' input keys.  Remote
    action specs and key dumps use this one: it is known before anything is
@@ -854,6 +857,11 @@ fun deps_output_key project toolchain_key plan node =
 fun probe_deps_output_key project toolchain_key plan node =
   deps_output_key_with (output_digests project toolchain_key plan) plan node
 
+fun dependency_output_digest toolchain_key preload_order outputs_key =
+  HolbuildToolchain.hash_text (KV.render
+    (["holbuild-dependency-context-v5", "toolchain_key=" ^ toolchain_key,
+      "runtime=" ^ heap_runtime_identity (), "deps_output_key=" ^ outputs_key] @ preload_order))
+
 fun dependency_context_key_for_outputs toolchain_key plan keys node outputs =
   case outputs of
       NONE => dependency_input_context_key toolchain_key plan keys node
@@ -865,13 +873,7 @@ fun dependency_context_key_for_outputs toolchain_key plan keys node outputs =
               SOME key => key
             | NONE =>
                 let
-                  val key =
-                    HolbuildToolchain.hash_text
-                      (KV.render
-                         (["holbuild-dependency-context-v5",
-                           "toolchain_key=" ^ toolchain_key,
-                           "runtime=" ^ heap_runtime_identity (),
-                           "deps_output_key=" ^ outputs_key] @ preload_order_lines plan node))
+                  val key = dependency_output_digest toolchain_key (preload_order_lines plan node) outputs_key
                 in
                   HolbuildBuildPlan.remember_dependency_context_key plan node context_id key;
                   key

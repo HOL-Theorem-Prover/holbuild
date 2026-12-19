@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOLBUILD_BIN=$1
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../../lib.sh
+source "$SCRIPT_DIR/../../lib.sh"
+
+tmp=$(make_temp_dir)
+trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
+write_simple_project "$tmp/project" theory-descriptor
+link_hol_toolchain_cache "$tmp/cache"
+cd "$tmp/project"
+
+write_action_theorem "$PWD" Parent "bool" parent_true "simp[]"
+mkdir data
+printf '%s\n' fixture > data/value
+cat > src/LocalLib.sml <<'SML'
+structure LocalLib = struct val used = true end
+SML
+cat > src/TargetScript.sml <<'SML'
+Theory Target
+Ancestors Parent
+Libs LocalLib
+
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["../data/value"];
+val true = LocalLib.used;
+val delayed_load = load;
+fun slow tac goal = (OS.Process.sleep (Time.fromMilliseconds 50); tac goal);
+val _ = TextIO.closeIn (TextIO.openIn "../data/value");
+
+Theorem first: T
+Proof
+  slow (simp[])
+QED
+
+Theorem last: T
+Proof
+  slow (simp[])
+QED
+SML
+
+holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol)
+"$HOLBUILD_BIN" --cache-dir "$tmp/cache" build ParentTheory
+python3 - "$HOLBUILD_BIN" "$tmp" "$holdir" <<'PY'
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+binary, work, holdir = sys.argv[1:]
+work = Path(work)
+cache = work / "cache"
+descriptor = work / "descriptor"
+session = work / "session"
+source = Path("src/TargetScript.sml")
+base = [binary, "--cache-dir", str(cache)]
+common = ["run-theory", "--holdir", holdir, "--event-fd", "1", "--session-checkpoints", str(session)]
+
+
+def command(node, *args, cache_dir=cache):
+    descriptor.write_text(node["descriptor"])
+    return [binary, "--cache-dir", str(cache_dir), *common, "--descriptor", str(descriptor), *args]
+
+
+def run_saved(node, *args, cone_path=None, cache_dir=cache):
+    result = subprocess.run(command(node, "--cone-index", str(cone_path or cone), *args, cache_dir=cache_dir),
+                            text=True, capture_output=True, timeout=60, cwd=minimal)
+    return result.returncode, [json.loads(line) for line in result.stdout.splitlines()], result.stderr
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def plan(*flags):
+    document = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "TargetTheory"]))
+    return document["nodes"][-1]
+
+
+def run_full(node, *args, expected=0):
+    result = subprocess.run(command(node, *args), capture_output=True, text=True, timeout=60)
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert result.returncode == expected, (events, result.stderr)
+    return events
+
+
+def emitted_cone(events):
+    return next(event for event in events if event["type"] == "cone_index")
+
+
+def loaded_heap(events):
+    return next(event["heap_key"] for event in events if event["type"] == "deps_loaded")
+
+
+original_text = source.read_text()
+original = plan()
+cone_root = work / "cones"
+initial = run_full(original, "--write-cone-index", str(cone_root))
+receipt = emitted_cone(initial)
+cone = Path(receipt["path"])
+metadata, = Path(".holbuild").rglob("TargetScript.sml.key")
+assert f'deps_output_key={receipt["deps_output_key"]}' in metadata.read_text().splitlines()
+assert (cone / "keys").read_text().splitlines()[1:] == [original["deps_key"], receipt["deps_output_key"]]
+output = initial[-1]
+parent, = [entry for entry in output["cutoff"]["dat_parents"] if entry["name"] == "Parent"]
+assert (cone / "parents/Parent").read_text() == parent["digest"]
+cone_stamp = (cone / "keys").stat().st_mtime_ns
+
+edited_text = original_text.replace("Theorem last: T\nProof\n  slow (simp[])",
+                                    "Theorem last: T\nProof\n  slow (ACCEPT_TAC TRUTH)")
+assert edited_text != original_text
+source.write_text(edited_text)
+edited = plan()
+assert edited["input_key"] != original["input_key"] and edited["self_key"] != original["self_key"]
+assert edited["deps_key"] == original["deps_key"] and edited["run_contract"] == original["run_contract"]
+minimal = work / "minimal"
+for leaf in (source, Path("data/value")):
+    dest = minimal / leaf
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(leaf.read_bytes())
+code, warm, log = run_saved(edited, "--edit-base-sha", digest(original_text))
+assert code == 0 and [event["type"] for event in warm] == ["deps_loaded", "verdict", "outputs"], (warm, log)
+assert warm[1]["resume_kind"] == "context", warm
+assert not list(minimal.rglob("ParentTheory.dat"))
+manifest = cache / "actions" / edited["input_key"] / "manifest"
+warm_manifest = manifest.read_bytes()
+manifest.unlink()
+full = run_full(edited, "--force=theory", "--write-cone-index", str(cone_root))
+assert emitted_cone(full) == receipt and (cone / "keys").stat().st_mtime_ns == cone_stamp
+assert loaded_heap(full) == loaded_heap(warm) == loaded_heap(initial), (full, warm)
+assert full[-1]["cutoff"]["dat_digest"] == output["cutoff"]["dat_digest"], full
+assert full[-1]["cutoff"] == warm[-1]["cutoff"]
+assert manifest.read_bytes() == warm_manifest
+for extension in (".sig", ".sml", ".dat", ".ui", ".uo"):
+    paths = sorted((minimal / ".holbuild/obj").rglob("TargetTheory" + extension))
+    assert paths
+    for path in paths:
+        cold = (Path.cwd() / path.relative_to(minimal)).read_bytes()
+        assert path.read_bytes().replace(bytes(minimal), bytes(Path.cwd())) == cold, path
+
+
+def fallback(node, reason, *args, **options):
+    code, events, log = run_saved(node, *args, **options)
+    assert code == 3 and events[-1]["type"] == "incremental_fallback", (events, log)
+    assert events[-1]["reason"] == reason and not any(e["type"] == "verdict" for e in events), (events, log)
+
+
+(minimal / "data/value").write_text("changed\n")
+fallback(edited, "invalid_descriptor")
+(minimal / "data/value").write_bytes(Path("data/value").read_bytes())
+(minimal / source).write_text(edited_text.replace("Ancestors Parent", "Ancestors Parent bool"))
+fallback(edited, "invalid_descriptor")
+(minimal / source).write_text(edited_text + 'val _ = delayed_load ("noSuch" ^ "Lib") handle Fail _ => ();\n')
+source.write_text((minimal / source).read_text())
+missing = plan()
+fallback(missing, "missing_load", "--edit-base-sha", digest(edited_text))
+source.write_text(edited_text)
+(minimal / source).write_text(edited_text)
+
+wrong_cone = work / "wrong-cone"
+shutil.copytree(cone, wrong_cone)
+(wrong_cone / "parents/Parent").write_text("0" * 40)
+fallback(edited, "invalid_cone", "--edit-base-sha", digest(edited_text), cone_path=wrong_cone)
+
+empty_cache = work / "empty"
+empty_cache.mkdir()
+(empty_cache / "hol-toolchains").symlink_to(cache / "hol-toolchains", target_is_directory=True)
+fallback(edited, "missing_saved_state", "--session-checkpoints", str(work / "empty-session"),
+         cache_dir=empty_cache)
+
+index, = session.glob("checkpoint-store/checked-index.lease/*/current")
+rows = index.read_text().splitlines()
+family, = [row.removeprefix("family=") for row in rows if row.startswith("family=")]
+latest = max((row.split() for row in rows if row.startswith("context ")), key=lambda row: int(row[3]))
+saved = session / "checkpoint-store" / family / latest[5]
+held = saved.with_suffix(".held")
+saved.rename(held)
+try:
+    saved.write_bytes(b"invalid saved state")
+    fallback(edited, "missing_saved_state", "--edit-base-sha", digest(edited_text))
+finally:
+    held.replace(saved)
+
+source.write_text(edited_text + 'val _ = delayed_load ("noSuch" ^ "Lib") handle Fail _ => ();\n')
+assert run_full(missing, "--force=theory")[-1]["type"] == "outputs"
+source.write_text(edited_text)
+
+project = Path("holproject.toml")
+config = project.read_text()
+project.write_text(config.replace("[build]\n", "[build]\ninstall_dependencies_first = true\n"))
+install = plan()
+assert run_full(install, "--force=theory", "--write-cone-index", str(cone_root))[-1]["type"] == "outputs"
+fallback(install, "dependencies_changed")
+project.write_text(config)
+
+# Replay from a saved dependency heap so both sides of the edit execute.
+for flags in [[], ["--probes-may-follow"]]:
+    label = "marked" if flags else "unmarked"
+    timed_text = f"(* {label} timing *)\n" + edited_text
+    source.write_text(timed_text)
+    run_full(plan(*flags), *flags)
+    first_changed = timed_text.index("slow (ACCEPT_TAC")
+    for text, expected in [(timed_text, 0), (timed_text.replace("ACCEPT_TAC TRUTH", "NO_TAC"), 1)]:
+        source.write_text(text)
+        (minimal / source).write_text(text)
+        node = plan(*flags)
+        offset = [] if expected == 0 else ["--first-changed-byte", str(first_changed)]
+        code, events, log = run_saved(node, "--edit-base-sha", "0" * 64, *offset)
+        assert code == expected, (events, log)
+        verdict, = [event for event in events if event["type"] == "verdict"]
+        assert verdict["resume_kind"] == "deps" and verdict["ok"] == (expected == 0), verdict
+        build_log, = (minimal / ".holbuild/logs/current").rglob("build.log")
+        executions = [line.split("\t") for line in build_log.read_text().splitlines()
+                      if line.startswith("holbuild proof-execution\t")]
+        accepted = [row for row in executions if row[-1] in ("finished", "reported-failure")]
+        assert {int(row[2]) > first_changed for row in accepted} == {False, True}, accepted
+        bound = first_changed if offset else 0
+        expected_us = sum(int(end) - int(start) - int(excluded)
+                          for _, _, last, start, end, excluded, _ in accepted if int(last) > bound)
+        assert expected_us > 0 and verdict["required_steps_ms"] == expected_us // 1000, verdict
+        assert (expected_us < verdict["proof_exec_us"]) == bool(offset), verdict
+    source.write_text(edited_text)
+    (minimal / source).write_text(edited_text)
+
+# A marked failure replies with a handle while the saved generation is pending.
+marked_failure = edited_text.replace("ACCEPT_TAC TRUTH", "FAIL_TAC \"proof failure\"")
+source.write_text(marked_failure)
+(minimal / source).write_text(marked_failure)
+marked_node = plan("--probes-may-follow")
+pause = work / "marked-save-pause"
+pause.mkdir()
+events_path = work / "marked-events"
+with events_path.open("w") as sink, subprocess.Popen(
+    command(marked_node, "--cone-index", str(cone), "--edit-base-sha", "0" * 64),
+    cwd=minimal, stdout=sink, stderr=subprocess.PIPE, text=True,
+    env={**os.environ, "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE": str(pause)},
+) as proc:
+    try:
+        deadline = time.monotonic() + 30
+        while not (pause / "reached").is_file() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert (pause / "reached").is_file() and proc.poll() is None, events_path.read_text()
+        early = [json.loads(line) for line in events_path.read_text().splitlines()]
+        verdict, = [event for event in early if event["type"] == "verdict"]
+        assert not verdict["ok"] and verdict["failure"] == "proof", early
+        assert any("\tstate=saved" in point for point in verdict["probe_points"]), early
+    finally:
+        (pause / "release").touch()
+        try:
+            _, log = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+events = [json.loads(line) for line in events_path.read_text().splitlines()]
+assert proc.returncode == 1 and [e["type"] for e in events] == ["deps_loaded", "verdict", "failed"], (events, log)
+
+failed_text = edited_text.replace("ACCEPT_TAC TRUTH", "NO_TAC")
+source.write_text(failed_text)
+(minimal / source).write_text(failed_text)
+failed_node = plan()
+code, events, log = run_saved(failed_node, "--edit-base-sha", digest(edited_text))
+assert code == 1 and events[-1]["kind"] == "proof", (events, log)
+
+passing_text = edited_text.replace("ACCEPT_TAC TRUTH", "TRY NO_TAC >> simp[]")
+source.write_text(passing_text)
+(minimal / source).write_text(passing_text)
+passing = plan()
+code, events, log = run_saved(passing, "--edit-base-sha", digest(failed_text))
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+assert passing["self_key"] != failed_node["self_key"]
+
+source.write_text(failed_text)
+events = run_full(failed_node, expected=1)
+assert events[-1]["kind"] == "proof", events
+
+
+trailing_text = edited_text + 'val _ = Theory.export_theory ();\nval _ = raise Fail "trailing failure";\n'
+source.write_text(trailing_text)
+(minimal / source).write_text(trailing_text)
+trailing = plan()
+code, events, log = run_saved(trailing, "--edit-base-sha", digest(edited_text))
+assert code == 1 and [e["type"] for e in events] == ["deps_loaded", "verdict", "failed"], (events, log)
+assert not events[-2]["ok"] and events[-1]["kind"] == "proof" and "trailing failure" in events[-2]["detail"], events
+
+extra_text = edited_text + r"""
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["result.txt"];
+val _ = let val out = TextIO.openOut "result.txt"
+        in TextIO.output (out, "saved\n"); TextIO.closeOut out end;
+"""
+source.write_text(extra_text)
+(minimal / source).write_text(extra_text)
+extra = plan()
+code, events, log = run_saved(extra)
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+extra_manifest = cache / "actions" / extra["input_key"] / "manifest"
+extra_bytes = extra_manifest.read_bytes()
+extra_manifest.unlink()
+run_full(extra, "--force=theory")
+assert (minimal / "src/result.txt").read_bytes() == Path("src/result.txt").read_bytes() == b"saved\n"
+assert extra_manifest.read_bytes() == extra_bytes
+
+# A parseable export with a wrong parent must fail publication even though HOL
+# ran every declaration and reported the correct parents for the live theory.
+corruptible = edited_text + r"""
+val _ = Theory.export_theory ();
+fun read name =
+  let val input = TextIO.openIn name in TextIO.inputAll input before TextIO.closeIn input end;
+fun substitute old replacement text =
+  let val (prefix, rest) = Substring.position old (Substring.full text)
+  in if Substring.isEmpty rest then raise Fail "target not found"
+     else Substring.string prefix ^ replacement ^ Substring.string (Substring.triml (size old) rest)
+  end;
+val _ =
+  if "intact" = "corrupt" then
+    let
+      val datPath = ".hol/objs/TargetTheory.dat"
+      val smlPath = ".hol/objs/TargetTheory.sml"
+      val dat = read datPath
+      val corrupt = substitute (Theory.hash "Parent") (String.implode (List.tabulate (40, fn _ => #"0"))) dat
+      val sml = substitute (HolbuildRuntime.sha1_string dat) (HolbuildRuntime.sha1_string corrupt) (read smlPath)
+    in
+      HolbuildRuntime.write_hol_file datPath corrupt;
+      HolbuildRuntime.write_hol_file smlPath sml
+    end
+  else ();
+"""
+source.write_text(corruptible)
+run_full(plan())
+corrupt_text = corruptible.replace('"intact"', '"corrupt"')
+source.write_text(corrupt_text)
+(minimal / source).write_text(corrupt_text)
+corrupt_node = plan()
+code, events, log = run_saved(corrupt_node, "--edit-base-sha", digest(corruptible))
+assert code == 3 and [event["type"] for event in events] == ["deps_loaded", "verdict", "failed"], (events, log)
+assert events[-2]["ok"] and events[-1]["kind"] == "publish" and "verified cone" in events[-1]["detail"], events
+
+PY

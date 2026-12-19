@@ -120,7 +120,9 @@ def plan(file):
     nodes = graph["nodes"]
     for node in nodes:
         assert set(node) == {"id", "stem", "input_key", "self_key", "deps_key",
-                             "run_contract", "target", "edges", "pipeline", "reuse", "sources", "extra_inputs"}
+                             "run_contract", "target", "edges", "pipeline", "reuse", "sources", "extra_inputs",
+                             "descriptor"}
+        assert node["descriptor"].splitlines()[0] == "holbuild-theory-descriptor-v1"
         assert set(node["reuse"]) == {"proof_timeout", "extra_outputs", "require_trace"}
         assert isinstance(node["pipeline"], bool) and isinstance(node["target"], bool)
         assert all(0 <= index < len(nodes) for index in node["edges"])
@@ -264,7 +266,7 @@ import sys
 temp, key = Path(sys.argv[1]), sys.argv[2]
 events = [json.loads(line) for line in (temp / "events").read_text().splitlines()]
 assert events[-2]["type"] == "verdict" and events[-2]["ok"], events
-assert events[-2]["hol_start_ms"] is not None and events[-2]["proof_exec_us"] is None, events
+assert events[-2]["hol_start_ms"] is not None and events[-2]["proof_exec_us"] >= 0, events
 assert any(event["type"] == "deps_loaded" for event in events), events
 outputs = events[-1]
 assert outputs["type"] == "outputs" and outputs["input_key"] == key, events
@@ -1366,7 +1368,6 @@ Theorem revised: T
 Proof
   simp[]
 QED
-val _ = Theory.export_theory ();
 """)
     target = "ExportGateTheory"
     export = plan_theory(target, marked)
@@ -1473,6 +1474,14 @@ val _ = new_theory "Registry";
 val _ = export_theory ();
 """)
 registry = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+
+registry_source = registry_script.read_text()
+registry_script.write_text(registry_source + 'val _ = raise Fail "trailing ML failure";\n')
+trailing = plan_theory("RegistryTheory", "--probes-may-follow")
+events = run("RegistryTheory", trailing["input_key"], "--probes-may-follow", expected=1)
+verdict, = [event for event in events if event["type"] == "verdict"]
+assert not verdict["ok"] and verdict["failure"] == "proof" and events[-1]["kind"] == "proof", events
+registry_script.write_text(registry_source)
 
 # A script that exits cleanly without its declared output fails for good.
 unwritten = run("RegistryTheory", registry["input_key"], expected=1)

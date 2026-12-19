@@ -251,7 +251,7 @@ fun command_text "build" =
   | command_text "run-theory" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] run-theory --target THEORY\n\
-    \    --input-key SHA256 --event-fd N [--control-fd M] [--plan FILE] [RUN OPTIONS]\n\
+    \    --input-key SHA256 --event-fd N [--control-fd M] [--plan FILE] [--write-cone-index DIR] [RUN OPTIONS]\n\
     \Run one planned theory against the local cache. Events use the named\n\
     \descriptor (1 for stdout). The control descriptor receives JSON lines.\n\
     \The matching HOL toolchain must be ready in the cache. If supplied,\n\
@@ -261,6 +261,8 @@ fun command_text "build" =
     \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
     \  --scratch-input FILE (repeatable), --edit-base-sha SHA256.\n\
+    \Use --descriptor FILE --cone-index DIR --holdir PATH for a saved run.\n\
+    \Use --first-changed-byte N to count only proof steps reaching past the edit.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
     \Use --probe-point HANDLE --probe-script FILE to run a script at a saved point.\n\
     \" ^ theory_run_options ^

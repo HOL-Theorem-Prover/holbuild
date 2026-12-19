@@ -2101,7 +2101,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             fun execute resume =
               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
-                (Option.map (fn _ => {edit = true, report_parents = true, report = report_edit, validate = NONE}) edit)
+                (Option.map (fn _ => {edit = true, report_parents = true, time_steps = false, report = report_edit, validate = NONE}) edit)
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root base_context resume action
                 {original_source = original_source, script_source = source_text} checkpoints

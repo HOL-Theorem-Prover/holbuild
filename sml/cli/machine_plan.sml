@@ -36,21 +36,13 @@ local
         SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource source, ...}) => source
       | _ => raise Options.Error "machine commands require a git dependencies.hol"
 
-  fun run_contract (Proof.CheckpointPolicy
-        {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target, checkpoint_seconds,
-         proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl,
-         promote_preload, check_only, probe_points}) =
-    let
-      val bool = Proof.bool_text
-    in
-      HolbuildHash.string_sha256 (HolbuildKVCodec.render
-        ["holbuild-run-contract-v1", bool checkpoint, bool theorem_checkpoints,
-         bool checkpoint_saves, bool (checkpoint andalso checkpoint_saves andalso checkpoint_target), Real.toString checkpoint_seconds,
-         bool proof_steps, Cache.timeout_text tactic_timeout, Cache.timeout_text heavy_tactic_timeout,
-         bool trace_steps, bool repl_on_failure, bool trknl, bool promote_preload,
-         bool check_only, bool probe_points])
-    end
 in
+
+val run_contract = HolbuildTheoryDescriptor.run_contract
+
+fun self_key self library_lines =
+  if null library_lines then self
+  else HolbuildHash.string_sha256 (HolbuildKVCodec.render (self :: library_lines))
 
 fun build_flags args =
   let
@@ -90,6 +82,8 @@ fun render_nodes tc project options plan theory_key keys =
     val source_root = #root project
     val hol_prefix = OS.Path.mkCanonical (#holdir tc) ^ "/"
     val config = Actions.build_config_lines_for_node options project
+    val descriptor = HolbuildTheoryDescriptor.from_plan
+      {project = project, plan = plan, tc = tc, toolchain_key = theory_key, keys = keys}
     val pipeline = LocalBuild.pipeline_enabled options andalso LocalBuild.has_context_tactics tc
     val all = Plan.selected_nodes plan
     val targets = Binaryset.addList (Binaryset.empty String.compare, map Plan.key (Plan.root_nodes plan))
@@ -144,11 +138,10 @@ fun render_nodes tc project options plan theory_key keys =
         val policy = Actions.checkpoint_policy_for_node options project node
         val (dependency_lines, libraries) = fold_dependencies node ([], [])
         val libraries = rev libraries
+        val preloads = Proof.preload_order_lines plan node
+        val deps_key = Proof.dependency_input_digest_for_order theory_key (rev dependency_lines) preloads
         val self = Plan.self_input_key plan config theory_key node
-        val self_key =
-          if null libraries then self
-          else HolbuildHash.string_sha256 (HolbuildKVCodec.render
-                 (self :: map #self_line libraries))
+        val self_key = self_key self (map #self_line libraries)
         (* Local libraries' extra inputs are in the key through their self keys. *)
         val inputs =
           Plan.unique_strings (input_paths node @ List.concat (map #input_paths libraries))
@@ -160,7 +153,8 @@ fun render_nodes tc project options plan theory_key keys =
            JSON.json_string_field "stem" (relative (Base.root_relative root (Base.load_stem node))),
            JSON.json_string_field "input_key" (Plan.input_key_for keys node),
            JSON.json_string_field "self_key" self_key,
-           JSON.json_string_field "deps_key" (Proof.dependency_input_digest theory_key plan node (rev dependency_lines)),
+           JSON.json_string_field "deps_key" deps_key,
+           Schema.field "descriptor" (Schema.nullable Schema.string (descriptor {node = node, deps_key = deps_key, preloads = preloads, policy = policy})),
            JSON.json_string_field "run_contract" (run_contract policy),
            JSON.json_bool_field "target" (Binaryset.member (targets, Plan.key node)),
            Schema.field "edges" (Schema.array (map Int.toString (direct node))),

@@ -82,23 +82,32 @@ fun with_modules_using check expected_store remote chain modules launch =
         else if isSome remote andalso Path.dir dir = root then dir
         else local_store ()
       end
-    val stores = Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, map store loaded))
+    val located = map (fn entry => (entry, store entry)) loaded
+    val stores = Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, map #2 located))
+    fun read_sha256 source = HolbuildFileUtil.checked_regular_sha256 check {source = source, copy_to = NONE}
     fun module_set references =
       Redblackset.addList (Redblackset.empty String.compare,
         map (fn {id, digest, file} => id ^ " " ^ digest ^ " " ^ file) references)
     val recorded = module_set modules
-    fun module_reference (id, path) =
+    fun module_reference inspectors ((id, path), store) =
       (let
          val _ = if isSome remote andalso Path.dir (Path.dir (full_path unavailable path)) <> full_path unavailable root
                  then unavailable () else ()
-         val digest = HolbuildFileUtil.checked_regular_sha256 check {source = path, copy_to = NONE}
+         val file = Path.file path
+         val inspect = #2 (valOf (List.find (fn (name, _) => name = store) inspectors))
        in
-         if Actions.module_file_id path = SOME id
-         then {id = Actions.module_id_hex id, digest = digest, file = Path.file path}
-         else unavailable ()
+         case inspect file of
+             SOME (_, {id = SOME actual, sha256}) =>
+               if actual = id then {id = Actions.module_id_hex id, digest = sha256, file = file}
+               else unavailable ()
+           | _ => unavailable ()
        end)
       handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()
-    fun verify () = Redblackset.equal (recorded, module_set (map module_reference loaded))
+    fun verify () =
+      let
+        val inspectors = map (fn store => (store, HolbuildModuleVerification.inspect_with_stamp
+          {store = store, read_id = HolbuildModuleVerification.read_id, read_sha256 = read_sha256})) stores
+      in Redblackset.equal (recorded, module_set (map (module_reference inspectors) located)) end
     fun pin [] =
           let val valid = verify () handle Unavailable _ => false
           in check (); if valid then SOME (launch stores) else NONE end

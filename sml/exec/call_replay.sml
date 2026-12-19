@@ -101,7 +101,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, loc
     val cache = HolbuildCache.cache_root ()
     val store = Storage.share_store cache
     val generation = Base.probe_attempt_id ()
-    val _ = Actions.write_probe_config policy action
+    val _ = Actions.write_probe_config policy false action
       {probe_config = Path.concat (stage, Base.probe_config_file), probe_store = store,
        probe_points_dir = points, family = family, source_hash = file,
        probe_inputs = generation, plumbing = [], depth = "", boundaries = boundaries,
