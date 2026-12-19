@@ -15,7 +15,7 @@ use_case_cache "$tmpdir/cache"
 # subgoals in the same order as a clean run: the subgoals of branches that
 # finished before the checkpoint come first.
 check_goal_order() {
-  local name=$1 block=$2 frame_pattern=$3
+  local name=$1 block=$2 path_pattern=$3
   local project=$tmpdir/$name marker=$tmpdir/$name-ready
   write_simple_project "$project" "$name"
 
@@ -49,7 +49,7 @@ SML
   checkpoint=$(find "$project/.holbuild/checkpoints" -name 'goal_order_failed_prefix.save' -print -quit)
   require_file "$checkpoint"
   # The checkpoint is inside the block, after an earlier branch left two subgoals.
-  require_grep "$frame_pattern" "$checkpoint.meta"
+  require_grep "$path_pattern" "$checkpoint.meta"
 
   local resume_log=$tmpdir/$name-resume.log
   if ! (cd "$project" && "$HOLBUILD_BIN" build ATheory) >"$resume_log" 2>&1; then
@@ -67,8 +67,8 @@ SML
 
 # The failure is in case 2, after case 1 left two subgoals.
 check_goal_order cases '(CONJ_TAC >| [CONJ_TAC, CONJ_TAC >> fail_on_3_once])' \
-  $'^frame=case\t.*\t2\t1\t2$'
+  '^path=.*case:2/'
 # The failure is in the second goal of the `>>`, after the first left two
 # subgoals.  The TRY makes the parenthesized suffix a per-goal block.
 check_goal_order each '(CONJ_TAC >> (CONJ_TAC >> fail_on_3_once >> TRY ALL_TAC))' \
-  $'^frame=each\t.*\t1\t1\t2$'
+  '^path=.*each:1/'

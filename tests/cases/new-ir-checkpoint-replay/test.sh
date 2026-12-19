@@ -577,18 +577,8 @@ if (cd "$all_tac_span_project" && "$HOLBUILD_BIN" build ATheory) > "$all_tac_spa
 fi
 all_tac_span_meta=$(find "$all_tac_span_project/.holbuild/checkpoints" -name '*all_tac_span_replay_failed_prefix.save.meta' -print -quit)
 require_file "$all_tac_span_meta"
-python3 - "$all_tac_span_meta" <<'PY'
-import sys
-from pathlib import Path
-lines = Path(sys.argv[1]).read_text().splitlines()
-all_tac_leaves = [line for line in lines if line.startswith('leaf=') and 'ALL_TAC' in line]
-if not all_tac_leaves:
-    raise SystemExit('failed-prefix metadata did not record the ALL_TAC leaf')
-for line in all_tac_leaves:
-    fields = line[len('leaf='):].split('\t')
-    if len(fields) >= 2 and fields[1] == '0':
-        raise SystemExit(f'ALL_TAC leaf recorded source end 0: {line}')
-PY
+require_grep $'^leaf_signature=step\tALL_TAC$' "$all_tac_span_meta"
+require_grep '^prefix_end=[1-9][0-9]*$' "$all_tac_span_meta"
 
 by_chain_resume_project=$tmpdir/by-chain-resume-project
 by_chain_resume_counter=$tmpdir/by-chain-resume-count.txt
