@@ -765,12 +765,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep blob file " ^ file ^ ": " ^ msg)
         | _ => ()
     val hydrate_source = Option.map (fn ({file, source, ...} : Edit.request) => (file, source)) edit_request
+    fun edit_scratch label =
+      HolbuildTempPath.near (OS.Path.concat (OS.FileSys.getDir (), label)) ".tmp"
+    fun time_edit_source event f =
+      let
+        val start = Time.toMicroseconds (Time.now ())
+        fun record () = Json.edit_check_timing event start
+      in (f () before record ()) handle e => (record (); raise e) end
     fun keep_edit_source ({file = hash, source, ...} : Edit.request) =
       let
-        val call_dir = OS.FileSys.getDir ()
-        fun scratch label = HolbuildTempPath.near (OS.Path.concat (call_dir, label)) ".tmp"
-        fun compressed label = scratch ("remote-cache-" ^ label)
-        val file = scratch "edit-source"
+        fun compressed label = edit_scratch ("remote-cache-" ^ label)
+        val file = edit_scratch "edit-source"
         val blob = {hash = hash, src = file}
         fun publish () =
           case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.put_blob_using compressed remote blob) of
@@ -788,7 +793,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             val {wait, stop, done} = Actions.start_in_background (fn () =>
               let
                 val result =
-                  (HolbuildProcessGroup.with_cancellation_token (fn _ => (check_cancelled (); publish ()));
+                  (HolbuildProcessGroup.with_cancellation_token
+                     (fn _ => (check_cancelled (); time_edit_source "put" publish));
                    HolbuildDependencies.Done ())
                   handle e => HolbuildDependencies.Failed e
               in result before Base.remove_file file end)
@@ -826,19 +832,20 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val source_file = Base.in_root root (Inputs.action_source_path (#package identity) (#relative_path identity))
         fun old_text hash =
           let
-            val file = HolbuildTempPath.temporary "edit-source"
+            val file = edit_scratch "edit-previous"
             fun read () =
               Inputs.fetch_spec_text remote {hash = hash, dst = file}
               handle HolbuildRemoteCache.Unavailable msg => raise Edit.Decline (Edit.SourceUnavailable, msg)
                    | Inputs.ActionFailed (_, msg) => raise Edit.Decline (Edit.SourceUnavailable, msg)
           in
-            (read () before Base.remove_file file) handle e => (Base.remove_file file; raise e)
+            (time_edit_source "pull" read before Base.remove_file file)
+            handle e => (Base.remove_file file; raise e)
           end
         val previous = old_text (#previous_source request)
         val _ = first_changed := Edit.first_change previous (#source request)
         fun scan source =
           let
-            val scratch = HolbuildTempPath.temporary "edit-analysis"
+            val scratch = edit_scratch "edit-analysis"
             val path = OS.Path.concat (scratch, OS.Path.file source_file)
             fun analyse () =
               (Base.write_text path source; HolbuildTheorySpans.scan_with_proof_ir_plans true path source)
@@ -1035,7 +1042,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             val hash = HolbuildHash.string_sha256 spec_text
             fun with_spec use =
               let
-                val file = HolbuildTempPath.temporary "edit-spec"
+                val file = edit_scratch "edit-spec"
                 fun place () = (Base.write_text file spec_text; use {hash = hash, src = file})
               in (place () before Base.remove_file file) handle e => (Base.remove_file file; raise e) end
             fun require result =

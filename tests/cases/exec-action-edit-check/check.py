@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic, sleep, time_ns
 from uuid import uuid4
 
 from holbuild_checkout import (
@@ -31,6 +31,7 @@ ORIGINAL = SCRIPT.read_bytes()
 PASSED = ORIGINAL.replace(b'FAIL_TAC "original failure"', b"simp[]")
 LEASE = uuid4()
 TIMING_PREFIX = "holbuild-preparation-v1 "
+EDIT_TIMING_PREFIX = "holbuild-edit-timing-v1 "
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                "HOLBUILD_COMMAND_RECORD": str(work / "command.json")}
         if check_failed_point_timing:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
+            env["HOLBUILD_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
         argv = [BINARY, "--remote-cache", REMOTE, "exec-call", seed.spec, str(LEASE), "--cache-limit-gb", "100"]
         with (work / "output").open("w+") as output, subprocess.Popen(
             ["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "exec-call", *argv],
@@ -151,10 +153,19 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                     ), "the worker did not restore the dependency heap from the shared store"
                 if check_failed_point_timing:
                     output.seek(0)
-                    trace = [json.loads(line.removeprefix(TIMING_PREFIX)) for line in output
+                    lines = output.readlines()
+                    trace = [json.loads(line.removeprefix(TIMING_PREFIX)) for line in lines
                              if line.startswith(TIMING_PREFIX)]
                     checked, = (row for row in trace if row["event"] == "checked")
                     assert checked["declarations"] > 0 and not checked["prefix_complete"], trace
+                    timings = [json.loads(line.removeprefix(EDIT_TIMING_PREFIX)) for line in lines
+                               if line.startswith(EDIT_TIMING_PREFIX)]
+                    assert len(timings) >= 3 and timings[0]["event"] == "exec" and timings[-1]["event"] == "put", timings
+                    assert all(row["event"] == "pull" for row in timings[1:-1]), timings
+                    assert all(row["attempt"] == str(identifier) and row["start_us"] <= row["end_us"]
+                               for row in timings), timings
+                    assert all(left["end_us"] <= right["start_us"]
+                               for left, right in zip(timings, timings[1:])), timings
             except BaseException:
                 process.kill()
                 output.seek(0)
