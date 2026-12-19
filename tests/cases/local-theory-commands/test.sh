@@ -1507,7 +1507,7 @@ for override in ("cache = false", "always_reexecute = true"):
     config.write_text(original_config + f"\n[actions.ParentTheory]\n{override}\n")
     restricted_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
     restricted_parent = restricted_plan["nodes"][-1]
-    assert not restricted_parent["pipeline"], restricted_parent
+    assert not restricted_parent["pipeline"] and restricted_parent["descriptor"] is None, restricted_parent
     rejected = run("ParentTheory", restricted_parent["input_key"], expected=4)
     assert rejected[-1]["kind"] == "rejected" and override.split()[0] in rejected[-1]["detail"], rejected
 config.write_text(original_config)
@@ -1552,6 +1552,8 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     parent_manifest.unlink()
     code, events, details = streamed("ParentTheory", parent, react=miss)
     assert code == 0, (events, details)
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    assert verdict["proof_exec_us"] > 0 and verdict["required_steps_ms"] == verdict["proof_exec_us"] // 1000, events
     outline = next(event for event in events if event["type"] == "outline_ready")
     assert outline == {"type": "outline_ready", "outline_key": outline_key,
                        "manifest_sha256": hashlib.sha256(outline_path.read_bytes()).hexdigest()}, outline

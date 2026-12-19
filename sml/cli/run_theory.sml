@@ -141,13 +141,16 @@ local
           else raise Options.Error ("invalid --scratch-input " ^ HolbuildHash.quote path)
         end
       val scratch = map scratch_path (rev (!scratch))
+      val checkpoint_target =
+        case descriptor of
+            SOME planned => Proof.checkpoint_target_enabled (Descriptor.policy planned)
+          | NONE => !checkpoint_target orelse isSome (!session_checkpoints) orelse
+                    List.exists (fn flag => flag = "--probes-may-follow") flags
     in
       {target = target, source = source, control_fd = !control_fd, late = rev (!late),
        tool_cache = Option.map HolbuildProject.absolute_from_cwd (!tool_cache), scratch = scratch,
        session_checkpoints = Option.map HolbuildProject.absolute_from_cwd (!session_checkpoints),
-       checkpoint_target = !checkpoint_target orelse isSome (!session_checkpoints) orelse
-                           Option.getOpt (Option.map (Proof.checkpoint_target_enabled o Descriptor.policy) descriptor, false) orelse
-                           List.exists (fn flag => flag = "--probes-may-follow") flags,
+       checkpoint_target = checkpoint_target,
        first_changed = !first_changed, flags = flags, operation = operation}
     end
 
@@ -383,13 +386,13 @@ local
       val {input_key, deps_key, inputs_key, package, logical, relative_path, source_file,
            source_name, script_dir, inputs, loads, outputs, extra_outputs} = Descriptor.action descriptor
       val policy = Descriptor.policy descriptor
+      fun check () = (Control.check control; if !interrupted then raise Control.Cancelled else ())
       val holdir = case holdir of
-          SOME path => (OS.FileSys.fullPath path
-            handle OS.SysErr _ => raise IncrementalFallback (InvalidDescriptor, "HOL toolchain is unavailable"))
+          SOME path => (HolbuildHolSharedCache.require_ready_holdir check path
+            handle HolbuildHolSharedCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail))
         | NONE => raise Options.Error "--cone-index requires --holdir"
       val tc = {holdir = holdir, maxheap = maxheap,
                 kernel_variant = if Proof.trknl_enabled policy then Toolchain.TracingKernel else Toolchain.StandardKernel}
-      fun check () = (Control.check control; if !interrupted then raise Control.Cancelled else ())
       val _ = check ()
       val _ = if Descriptor.requires_files descriptor
               then raise IncrementalFallback (ChangedDependencies, "install_dependencies_first is set") else ()
@@ -401,10 +404,12 @@ local
         handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
       val offset = getOpt (#first_changed request, size source)
       val _ = if offset <= size source then () else raise Options.Error "--first-changed-byte exceeds script size"
+      val cone =
+        let val index = Cone.read cone deps_key
+        in Cone.check_timeouts index (Descriptor.dependency_timeouts descriptor); index end
+        handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
       val scan = HolbuildTheorySpans.scan_with_proof_ir_plans true source_file source
-      val cone = Cone.read cone deps_key
-        handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val deps_output_key = Cone.deps_output_key cone
       val action : Base.theory_action =
         {input_key = input_key, deps_key = Descriptor.heap_key descriptor deps_output_key, inputs_key = inputs_key,
@@ -727,7 +732,8 @@ local
         let
           val _ = check ()
           val {path, deps_output_key} = Cone.write directory
-            {project = project, plan = plan, node = node, tc = tc, toolchain_key = toolchain_key, keys = keys}
+            {project = project, plan = plan, node = node, tc = tc, toolchain_key = toolchain_key, keys = keys,
+             policy = Actions.checkpoint_policy_for_node options project}
         in send "cone_index" [Status.json_string_field "path" path,
                               Status.json_string_field "deps_output_key" deps_output_key] end) write_cone
       val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter
@@ -1246,7 +1252,8 @@ local
                   val phases = observed_phases false log
                   val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
                   val _ = if null late then () else index_cone ()
-                  val _ = send_verdict phases [] [] NONE ""
+                  val rows = getOpt (Base.proof_execution_rows (Base.read_text log), [])
+                  val _ = send_verdict phases [] rows NONE ""
                   val export_started = Time.now ()
                   val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
                   val _ = Actions.install_theory_stage check false policy

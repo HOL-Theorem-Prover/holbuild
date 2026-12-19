@@ -513,7 +513,8 @@ the worker that holds the saved states.
 
 A run with `--descriptor FILE --cone-index PATH --holdir PATH` can use a
 disposable artifact root holding just the script and its declared inputs.
-It checks the normalized parent digests in the index and the toolchain
+It requires a cone verified under the planned dependency timeouts and
+checks the normalized parent digests in the index and the toolchain
 before a verdict. An `incremental_fallback` event with exit status 3 asks
 the caller to rerun with the full dependency installation. After a
 passing verdict, it exports and materializes the theory in the artifact

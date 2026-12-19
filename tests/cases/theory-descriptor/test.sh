@@ -78,9 +78,9 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def plan(*flags):
+def plan(*flags, target="TargetTheory"):
     document = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "TargetTheory"]))
-    return document["nodes"][-1]
+    return next(node for node in document["nodes"] if node["id"] == target)
 
 
 def run_full(node, *args, expected=0):
@@ -101,6 +101,9 @@ def loaded_heap(events):
 original_text = source.read_text()
 original = plan()
 cone_root = work / "cones"
+parent_descriptor = plan(target="ParentTheory")
+assert not parent_descriptor["target"]
+assert run_full(parent_descriptor, "--write-cone-index", str(cone_root))[-1]["type"] == "outputs"
 initial = run_full(original, "--write-cone-index", str(cone_root))
 receipt = emitted_cone(initial)
 cone = Path(receipt["path"])
@@ -150,6 +153,21 @@ def fallback(node, reason, *args, **options):
     assert code == 3 and events[-1]["type"] == "incremental_fallback", (events, log)
     assert events[-1]["reason"] == reason and not any(e["type"] == "verdict" for e in events), (events, log)
 
+
+assert len(list((cone / "timeouts").iterdir())) == 1
+strict = plan("--tactic-timeout", "1")
+assert strict["deps_key"] == edited["deps_key"]
+fallback(strict, "invalid_cone")
+rejected = run_full(strict, "--tactic-timeout", "1", expected=3)
+assert rejected[-1]["type"] == "failed"
+assert "missing cached dependency ParentTheory" in rejected[-1]["detail"], rejected
+
+relaxed = plan("--tactic-timeout", "3")
+assert relaxed["deps_key"] == edited["deps_key"]
+fallback(relaxed, "invalid_cone")
+assert emitted_cone(run_full(relaxed, "--tactic-timeout", "3", "--write-cone-index", str(cone_root))) == receipt
+code, events, log = run_saved(relaxed)
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
 
 (minimal / "data/value").write_text("changed\n")
 fallback(edited, "invalid_descriptor")
@@ -267,6 +285,20 @@ source.write_text(failed_text)
 failed_node = plan()
 code, events, log = run_saved(failed_node, "--edit-base-sha", digest(edited_text))
 assert code == 1 and events[-1]["kind"] == "proof", (events, log)
+
+# The ordinary machine run has neither a session nor a parent observer.
+result = subprocess.run([*base, "run-theory", "--holdir", holdir, "--event-fd", "1",
+                         "--target", "TargetTheory", "--input-key", failed_node["input_key"]],
+                        text=True, capture_output=True, timeout=60)
+events = [json.loads(line) for line in result.stdout.splitlines()]
+verdict, = [event for event in events if event["type"] == "verdict"]
+assert result.returncode == 1 and verdict["failure"] == "proof", (events, result.stderr)
+log_path, = Path(".holbuild/logs/current").rglob("TargetTheory/build.log")
+accepted = [line.split("\t") for line in log_path.read_text().splitlines()
+            if line.startswith("holbuild proof-execution\t") and
+            line.split("\t")[-1] in ("finished", "reported-failure")]
+duration = sum(int(end) - int(start) - int(excluded) for _, _, _, start, end, excluded, _ in accepted)
+assert duration > 0 and verdict["required_steps_ms"] == duration // 1000, (verdict, accepted)
 
 passing_text = edited_text.replace("ACCEPT_TAC TRUTH", "TRY NO_TAC >> simp[]")
 source.write_text(passing_text)

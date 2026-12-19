@@ -3,14 +3,17 @@ structure HolbuildTheoryCone : sig
   exception Invalid of string
   val write : string ->
     {project : HolbuildProject.t, plan : HolbuildBuildPlan.t, node : HolbuildBuildPlan.node,
-     tc : HolbuildToolchain.t, toolchain_key : string, keys : (string, string) Binarymap.dict} ->
+     tc : HolbuildToolchain.t, toolchain_key : string, keys : (string, string) Binarymap.dict,
+     policy : HolbuildBuildPlan.node -> HolbuildBuildExecProofSetup.checkpoint_policy} ->
     {path : string, deps_output_key : string}
   val read : string -> string -> t
+  val check_timeouts : t -> string -> unit
   val deps_output_key : t -> string
   val parents_match : HolbuildToolchain.t -> t -> (string * string) list -> bool
   val load_stem : t -> string -> (string * HolbuildBuildPlan.load_order) option
 end =
 struct
+  structure Descriptor = HolbuildTheoryDescriptor
   structure Base = HolbuildBuildExecBase
   structure Storage = HolbuildBuildExecCheckpointStorage
   structure Actions = HolbuildBuildExecTheoryActions
@@ -48,6 +51,10 @@ struct
 
   fun deps_output_key (cone : t) = #deps_output_key cone
 
+  fun check_timeouts ({path, ...} : t) key =
+    if Storage.file_exists (member path "timeouts" key) then ()
+    else raise Invalid "dependency cone was not verified with the requested proof timeouts"
+
   fun optional_read path =
     SOME (Base.read_text path)
     handle exn as IO.Io {cause = OS.SysErr (_, SOME code), ...} =>
@@ -72,7 +79,7 @@ struct
                  SOME (Base.in_root (FS.getDir ()) stem, {tier = Record.parse_int tier, package = package, dir = dir, file = file})
              | _ => raise Invalid "invalid dependency cone load")
 
-  fun write directory {project, plan, node, tc, toolchain_key, keys} =
+  fun write directory {project, plan, node, tc, toolchain_key, keys, policy} =
     let
       val deps_key = Proof.dependency_input_context_key toolchain_key plan keys node
       val deps_output_key =
@@ -81,7 +88,22 @@ struct
           | NONE => raise Invalid "cannot index unverified dependency outputs"
       val path = Path.concat (directory, deps_key ^ "-" ^ deps_output_key)
       val deps = Plan.transitive_project_deps plan node
+      fun theory dep = HolbuildNames.is_theory_source (Plan.source_of dep)
+      val theories = List.filter theory deps
       val root = Base.project_artifact_root project
+      fun certify_timeouts () =
+        let
+          fun satisfies dep =
+            let val text = Base.read_text (Cache.metadata_path project dep)
+            in Actions.metadata_timeout_satisfies false (policy dep) dep text end
+            handle IO.Io _ => false | OS.SysErr _ => false
+          val key = Descriptor.dependency_timeout_key
+            (map (fn dep => Descriptor.dependency_timeout_line (policy dep) dep) theories)
+          val certificate = member path "timeouts" key
+        in
+          if Storage.file_exists certificate orelse not (List.all satisfies theories) then ()
+          else (Base.ensure_parent certificate; Base.write_text certificate "")
+        end
       fun verify () =
         if #deps_output_key (read path deps_key) = deps_output_key then ()
         else raise Invalid "dependency cone output key changed"
@@ -93,15 +115,13 @@ struct
               val _ = FS.mkDir (Path.concat (tmp, "parents"))
               val _ = FS.mkDir (Path.concat (tmp, "loads"))
               fun add dep =
-                if HolbuildNames.is_theory_source (Plan.source_of dep) then
-                  let val {data_path, sml_path, ...} = Base.theory_outputs dep
-                      val dat = Storage.written_dat_hash data_path (Base.read_text sml_path)
-                  in
-                    if digest dat then Base.write_text (member tmp "parents"
-                      (Actions.theory_name_from_logical (Base.logical_name dep))) dat
-                    else raise Invalid "invalid normalized dependency digest"
-                  end
-                else ()
+                let val {data_path, sml_path, ...} = Base.theory_outputs dep
+                    val dat = Storage.written_dat_hash data_path (Base.read_text sml_path)
+                in
+                  if digest dat then Base.write_text (member tmp "parents"
+                    (Actions.theory_name_from_logical (Base.logical_name dep))) dat
+                  else raise Invalid "invalid normalized dependency digest"
+                end
               fun load key =
                 case Cache.plan_load_stem plan key of
                     NONE => ()
@@ -109,16 +129,14 @@ struct
                       Base.write_text (member tmp "loads" key)
                         (Record.line "L" ("" :: map Record.check_text
                           [Base.root_relative root stem, Int.toString tier, package, dir, file]))
-              val _ = List.app add deps
+              val _ = List.app add theories
               val _ = List.app load (Base.unique_strings (map Base.logical_name deps))
               val _ = Base.write_text (meta tmp) (HolbuildKVCodec.render [format, deps_key, deps_output_key])
               fun confirm dep =
-                if HolbuildNames.is_theory_source (Plan.source_of dep) then
-                  if List.all (parent_matches tc tmp) (map (fn {thy, hash} => (thy, hash))
-                      (Actions.read_dat_parents (#data_path (Base.theory_outputs dep)))) then ()
-                  else raise Invalid "dependency outputs have inconsistent parents"
-                else ()
-              val _ = List.app confirm deps
+                if List.all (parent_matches tc tmp) (map (fn {thy, hash} => (thy, hash))
+                    (Actions.read_dat_parents (#data_path (Base.theory_outputs dep)))) then ()
+                else raise Invalid "dependency outputs have inconsistent parents"
+              val _ = List.app confirm theories
             in FS.rename {old = tmp, new = path} end
         in
           FS.mkDir tmp;
@@ -127,7 +145,7 @@ struct
     in
       Base.ensure_dir directory;
       HolbuildFileLock.with_exclusive_path_wait {path = path ^ ".lock"} (fn () =>
-        if Storage.file_exists (meta path) then verify () else publish ());
+        (if Storage.file_exists (meta path) then verify () else publish (); certify_timeouts ()));
       {path = path, deps_output_key = deps_output_key}
     end
 end

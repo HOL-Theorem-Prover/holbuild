@@ -1105,7 +1105,9 @@ type verdict_observer =
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
 
-fun run_theory_action_once check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context resume (action : Base.theory_action)
+fun run_theory_action_once check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure
+      (speculative_log : {log_dir : string, time_steps : bool} option) cache_allowed policy tc root checkpoint_root base_context resume
+      (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
@@ -1130,7 +1132,8 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
     val failed_reported = ref false
     val marked = ProofSetup.probe_points_enabled policy
     val checked_evidence = ProofSetup.checked_evidence_enabled policy
-    val time_steps = Option.map #time_steps on_verdict = SOME true
+    val time_steps = Option.map #time_steps on_verdict = SOME true orelse
+                     Option.map #time_steps speculative_log = SOME true
     val preparation_timing = not checked_evidence andalso (ProofSetup.preparation_recheck () orelse time_steps)
     val recording = checked_evidence orelse preparation_timing
     val staged_source = Path.concat(stage, Path.file source_file)
@@ -1143,7 +1146,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
     val timeout_marker = Path.concat(stage, "holbuild-tactic-timeout.txt")
     val script_active = Path.concat(stage, Base.script_active_file)
     val script_finished = Path.concat(stage, Base.script_finished_file)
-    val log_dir = getOpt (speculative_log, Storage.current_log_dir root (#package action) logical)
+    val log_dir = getOpt (Option.map #log_dir speculative_log, Storage.current_log_dir root (#package action) logical)
     val checkpoint_base = action_checkpoint_base checkpoint_root action
     val deps_key = #deps_key action
     val deps_loaded = Storage.deps_loaded_path checkpoint_base deps_key
@@ -1502,8 +1505,9 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
             append_footer footer;
             Base.proof_source := SOME (source_hash, deps_key))) (!prepared_probe_footer))
       else
-        (if time_steps then Option.app (fn executions =>
-           if executions = "" then () else append_footer (Base.proof_execution_block "" executions)) (!accepted_executions)
+        (if time_steps then
+           let val executions = read_executions ()
+           in if executions = "" then () else append_footer (Base.proof_execution_block "" executions) end
          else ();
          if isSome observe_checked andalso checked then
            let

@@ -8,6 +8,7 @@ end =
 struct
 local
   structure Options = HolbuildCliOptions
+  structure Descriptor = HolbuildTheoryDescriptor
   structure Plan = HolbuildBuildPlan
   structure Base = HolbuildBuildExecBase
   structure Proof = HolbuildBuildExecProofSetup
@@ -38,7 +39,7 @@ local
 
 in
 
-val run_contract = HolbuildTheoryDescriptor.run_contract
+val run_contract = Descriptor.run_contract
 
 fun self_key self library_lines =
   if null library_lines then self
@@ -82,7 +83,7 @@ fun render_nodes tc project options plan theory_key keys =
     val source_root = #root project
     val hol_prefix = OS.Path.mkCanonical (#holdir tc) ^ "/"
     val config = Actions.build_config_lines_for_node options project
-    val descriptor = HolbuildTheoryDescriptor.from_plan
+    val descriptor = Descriptor.from_plan
       {project = project, plan = plan, tc = tc, toolchain_key = theory_key, keys = keys}
     val pipeline = LocalBuild.pipeline_enabled options andalso LocalBuild.has_context_tactics tc
     val all = Plan.selected_nodes plan
@@ -121,25 +122,30 @@ fun render_nodes tc project options plan theory_key keys =
       end
     fun source dep = file (Base.source_file dep) (Plan.source_hash plan dep)
     fun input_paths node = map #from (#inputs (Actions.theory_inputs plan node))
+    val node_policy = Actions.checkpoint_policy_for_node options project
     fun dependency node =
-      (Proof.dependency_input_line keys node,
-       if is_theory node then NONE
-       else SOME {self_line = "lib " ^ Plan.self_input_key plan config theory_key node,
-                  source = source node, input_paths = input_paths node})
+      let val line = Proof.dependency_input_line keys node
+      in
+        if is_theory node then (line, SOME (Descriptor.dependency_timeout_line (node_policy node) node), NONE)
+        else (line, NONE, SOME {self_line = "lib " ^ Plan.self_input_key plan config theory_key node,
+                               source = source node, input_paths = input_paths node})
+      end
     val dependencies = Vector.fromList (map dependency all)
+    fun prepend NONE rest = rest
+      | prepend (SOME value) rest = value :: rest
     val fold_dependencies = Plan.project_dependency_fold plan
-      (fn (id, (lines, libraries)) =>
-        case Vector.sub (dependencies, id) of
-            (line, NONE) => (line :: lines, libraries)
-          | (line, SOME library) => (line :: lines, library :: libraries))
+      (fn (id, (lines, timeouts, libraries)) =>
+        let val (line, timeout, library) = Vector.sub (dependencies, id)
+        in (line :: lines, prepend timeout timeouts, prepend library libraries) end)
     fun json_real value = String.map (fn #"~" => #"-" | c => c) (Real.toString value)
     fun node_json node =
       let
-        val policy = Actions.checkpoint_policy_for_node options project node
-        val (dependency_lines, libraries) = fold_dependencies node ([], [])
+        val policy = node_policy node
+        val (dependency_lines, timeouts, libraries) = fold_dependencies node ([], [], [])
         val libraries = rev libraries
         val preloads = Proof.preload_order_lines plan node
         val deps_key = Proof.dependency_input_digest_for_order theory_key (rev dependency_lines) preloads
+        val dependency_timeouts = Descriptor.dependency_timeout_key (rev timeouts)
         val self = Plan.self_input_key plan config theory_key node
         val self_key = self_key self (map #self_line libraries)
         (* Local libraries' extra inputs are in the key through their self keys. *)
@@ -154,7 +160,9 @@ fun render_nodes tc project options plan theory_key keys =
            JSON.json_string_field "input_key" (Plan.input_key_for keys node),
            JSON.json_string_field "self_key" self_key,
            JSON.json_string_field "deps_key" deps_key,
-           Schema.field "descriptor" (Schema.nullable Schema.string (descriptor {node = node, deps_key = deps_key, preloads = preloads, policy = policy})),
+           Schema.field "descriptor" (Schema.nullable Schema.string
+             (descriptor {node = node, deps_key = deps_key, preloads = preloads,
+                          dependency_timeouts = dependency_timeouts, policy = policy})),
            JSON.json_string_field "run_contract" (run_contract policy),
            JSON.json_bool_field "target" (Binaryset.member (targets, Plan.key node)),
            Schema.field "edges" (Schema.array (map Int.toString (direct node))),
