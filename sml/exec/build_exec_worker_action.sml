@@ -1381,7 +1381,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                           {generation = generation, carry_previous = true, attempt = attempt_id, inputs = SOME (Shared.Checked.inputs (!marked_spec) spec deps),
                            action = action, base_state = HolbuildToolchain.base_state tc,
                            source = source, source_hash = #sha256 (#source spec), context_paths = [],
-                           resumed_chain = [], resume_before = size source, prefix_complete = true,
+                           resumed = NONE, resume_before = size source, prefix_complete = true,
                            declaration_ends = map #2 (#spans (#declarations checkpoints)),
                            theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
                            points = [], deps_output_key = deps_output_key, heap_key = heap_key, timeouts = ProofSetup.proof_timeouts policy,
@@ -1924,7 +1924,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     else NONE
                 | _ => NONE
             val verified_edit_parents = ref ([] : (string * string) list)
-            fun observe_checked {publishable, context_paths, resumed_chain, declaration_path, handles, continuations,
+            fun observe_checked {publishable, context_paths, resumed, declaration_path, handles, continuations,
                                  resume_before, prefix_complete, source_hash, saves_before_contexts} =
               (checked_saves := !checked_saves + length context_paths + saves_before_contexts;
                finish_checked false;
@@ -1970,7 +1970,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                    inputs = SOME (Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints))),
                                    action = action, base_state = HolbuildToolchain.base_state tc,
                                    source = original_source, source_hash = source_hash, context_paths = context_paths,
-                                   resumed_chain = resumed_chain, resume_before = resume_before, prefix_complete = prefix_complete,
+                                   resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),

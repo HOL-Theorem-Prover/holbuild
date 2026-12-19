@@ -623,7 +623,7 @@ local
             handle IO.Io _ => () | OS.SysErr _ => ()
                  | Base.Error msg => Base.warn msg
                  | HolbuildFileLock.Error msg => Base.warn msg
-          fun record {publishable, context_paths, resumed_chain, declaration_path, handles, continuations, resume_before,
+          fun record {publishable, context_paths, resumed, declaration_path, handles, continuations, resume_before,
                       prefix_complete, source_hash, saves_before_contexts = _} =
             if not publishable then ()
             else Option.app (fn deps_key =>
@@ -641,7 +641,7 @@ local
                     {generation = Actions.run_stamp start, carry_previous = not replay,
                      attempt = "", inputs = NONE, action = action, base_state = Toolchain.base_state tc,
                      source = source, source_hash = source_hash, context_paths = context_paths,
-                     resumed_chain = resumed_chain, resume_before = resume_before, prefix_complete = prefix_complete,
+                     resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                      declaration_ends = declaration_ends,
                      theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence, points = points,
                      deps_output_key = deps_key, heap_key = valOf checked_key, timeouts = Proof.proof_timeouts policy,
@@ -737,11 +737,11 @@ local
                 | _ => run checkpoint_root checkpoints
             end
           fun resume_edit NONE = execute (SOME Actions.ReplayEdit)
-            | resume_edit (SOME ({resume, modules, deps_heap, parents} : Checked.edit_state)) =
+            | resume_edit (SOME ({resume, modules, parents} : Checked.edit_state)) =
                 let
                   val _ = selected_parents := SOME parents
                   fun run () =
-                    (Option.app (fn file => restored_heap file (map #file modules)) deps_heap;
+                    (Option.app (fn file => restored_heap file (map #file modules)) (Actions.resume_deps_heap resume);
                      execute (SOME resume))
                 in
                   SavedPoint.with_modules check session_modules (Actions.resume_chain resume) modules run

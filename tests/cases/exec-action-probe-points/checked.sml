@@ -163,8 +163,9 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
     val resumed_failure = ref false
     fun fail_again (point : Actions.failed_point_resume) =
       (resumed_failure := false;
-       ignore (run policy edited_action still_failing point (SOME (fn {resume_before, resumed_chain, ...} =>
-         resumed_failure := (resume_before = #start point andalso resumed_chain = #chain point))));
+       ignore (run policy edited_action still_failing point (SOME (fn {resume_before, resumed, ...} =>
+         resumed_failure := (resume_before = #start point andalso
+           Option.map Actions.resume_chain resumed = SOME (#chain point)))));
        raise Fail "the resumed proof should fail again")
       handle Base.Error msg =>
         assert ("resuming must preserve the proof failure: " ^ msg)
@@ -184,7 +185,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
       (List.exists (String.isSuffix ".gen") (Storage.children edit_dir))
     val ends = declaration_ends source
     val {theorem_checkpoints, ...} = LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
-    fun observe {publishable, context_paths, resumed_chain, declaration_path, handles, continuations,
+    fun observe {publishable, context_paths, resumed, declaration_path, handles, continuations,
                  resume_before, prefix_complete, source_hash, saves_before_contexts = _} =
       let val _ = assert "the completed continuation can update the index" publishable
           val points = Checked.read_points store (Actions.probe_family deps_key source_hash)
@@ -192,7 +193,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
       in ignore (Checked.write slot
         {generation = Actions.run_stamp (Time.now ()), carry_previous = true, attempt = "resumed", inputs = SOME inputs, action = passing_action,
          base_state = base_state,
-         source = source, source_hash = source_hash, context_paths = context_paths, resumed_chain = resumed_chain, evidence = Checked.read_evidence declaration_path,
+         source = source, source_hash = source_hash, context_paths = context_paths, resumed = resumed, evidence = Checked.read_evidence declaration_path,
          points = points, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
          prefix_complete = prefix_complete,
          declaration_ends = ends, theorem_checkpoints = theorem_checkpoints, timeouts = timeouts,
@@ -347,7 +348,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
           fun write generation heap new_timeouts text ends = ignore (Checked.write slot
             {generation = StringCvt.padLeft #"0" 24 generation, carry_previous = true, attempt = attempt, inputs = SOME inputs, action = action,
              base_state = base_state,
-             source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed_chain = [], resume_before = edit,
+             source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed = NONE, resume_before = edit,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
              points = [], deps_output_key = cone_key, heap_key = heap, timeouts = new_timeouts, preload_family = NONE})
           fun current () = valOf (Checked.with_record slot #source_hash)
@@ -446,7 +447,7 @@ val _ =
           Checked.write slot
             {generation = "899999999999999999999999", carry_previous = true, attempt = "old", inputs = SOME inputs, action = action,
              base_state = base_state,
-             source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed_chain = [], resume_before = 0,
+             source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed = NONE, resume_before = 0,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
              points = [], deps_output_key = "unused", heap_key = "unused", timeouts = timeouts, preload_family = NONE}
         end)

@@ -1386,6 +1386,14 @@ assert resumed["resume_kind"] == "context" and resumed["timings"]["resctxn"] == 
 assert resumed["timings"]["resboundary"] > 0 and resumed["timings"]["rstdepskb"] > 0, resumed
 
 edited_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+second_script.write_text(passing + "\nval _ = ();\n")
+remove_dependency_outputs()
+resumed_again = session_run(second_root, second_cache, "--edit-base-sha", edited_sha)
+assert resumed_again["resume_kind"] == "context" and resumed_again["timings"]["resctxn"] == 1, resumed_again
+assert resumed_again["timings"]["resboundary"] > resumed["timings"]["resboundary"], resumed_again
+assert resumed_again["timings"].get("rstdepskb", 0) > 0, resumed_again
+
+edited_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
 second_script.write_text("(* Edit before the first declaration. *)\n" + passing)
 remove_dependency_outputs()
 preloaded = session_run(second_root, second_cache, "--edit-base-sha", edited_sha)

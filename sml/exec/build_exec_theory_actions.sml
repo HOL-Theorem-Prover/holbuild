@@ -104,18 +104,31 @@ fun write_store_blob_using install store heap sha write =
 
 val write_store_blob = write_store_blob_using FS.rename
 
-fun install_checked_state (paths as {old, ...}) =
-  ((Posix.FileSys.link paths
-    handle e as OS.SysErr (_, err) => if err = SOME Posix.Error.exist then () else raise e);
-   Base.remove_file old)
+local
+  val publish_mutex = Mutex.mutex ()
+in
+fun install_checked_state (paths as {old, new}) =
+  let
+    fun install () =
+      HolbuildFileLock.with_exclusive_path_wait {path = new ^ ".lock"} (fn () =>
+        if Storage.file_exists new then Base.remove_file old else FS.rename paths)
+  in
+    Mutex.lock publish_mutex;
+    (install () handle e => (Mutex.unlock publish_mutex; raise e))
+    before Mutex.unlock publish_mutex
+  end
+end
 
 val write_checked_state = write_store_blob_using install_checked_state
 
 fun store_put store heap {sha, src, save} =
   write_store_blob store heap sha (if save then Base.link_or_copy_file src else Base.copy_binary src)
 
-fun link_store_blob store previous family sha =
-  write_store_blob store family sha (fn dst => Posix.FileSys.link {old = store_path store previous sha, new = dst})
+fun copy_immutable_state src dst =
+  Posix.FileSys.link {old = src, new = dst} handle OS.SysErr _ => Base.copy_binary src dst
+
+fun carry_checked_blob store previous family sha =
+  write_checked_state store family sha (copy_immutable_state (store_path store previous sha))
 
 fun store_add store heap entry = (Storage.lease_store_family store heap; store_put store heap entry)
 
@@ -207,8 +220,7 @@ fun checkpoint_publisher store family base =
         fun install content write =
           let val sha = HolbuildHash.file_sha256 content
           in write_checked_state store family sha write; Path.concat (directory, sha) end
-        fun immutable dst = Posix.FileSys.link {old = real, new = dst}
-                            handle OS.SysErr _ => Base.copy_binary real dst
+        val immutable = copy_immutable_state real
         fun link () =
           if retained then
             let val sha = Path.file real
@@ -296,7 +308,8 @@ fun referenced_modules digest chain =
 type context_reference =
   {start : int, boundary : int, prefix : string, state : string, files : (string * string) list, modules : module_reference list}
 
-fun store_checked_contexts store family publish source restored (contexts : {start : int, boundary : int, path : string} list) =
+fun store_checked_contexts store family publish source {restored, deps_heap}
+                           (contexts : {start : int, boundary : int, path : string} list) =
   let
     val paths = ref (Binarymap.mkDict String.compare)
     val module_hashes = ref (Binarymap.mkDict String.compare)
@@ -314,6 +327,7 @@ fun store_checked_contexts store family publish source restored (contexts : {sta
       digest paths (fn sha => store_put store family {sha = sha, src = path, save = false}) path
     fun chain_files name ((path, stored) :: rest) =
           let
+            val name = if deps_heap = SOME path then "deps_loaded.save" else name
             val ok_path = Base.checkpoint_ok_path path
             val ok = if Storage.file_exists ok_path then [(Base.checkpoint_ok_path name, keep ok_path)] else []
             val parents = if null rest then [] else chain_files (valOf (PolyML.SaveState.showParent path)) rest
@@ -672,13 +686,16 @@ type failed_point_resume = {start : int, chain : string list, timeouts : ProofSe
                             source_name_key : string, continuation_ok : string}
 
 datatype edit_resume =
-  CheckedContext of {boundary : int, chain : string list}
+  CheckedContext of {boundary : int, chain : string list, deps_heap : string option}
 | CheckedFailedPoint of failed_point_resume
 | ReplayEdit
 
 fun resume_chain (CheckedContext {chain, ...}) = chain
   | resume_chain (CheckedFailedPoint {chain, ...}) = chain
   | resume_chain ReplayEdit = []
+
+fun resume_deps_heap (CheckedContext {deps_heap, ...}) = deps_heap
+  | resume_deps_heap _ = NONE
 
 fun failed_point_matches action (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) requested_timeouts
                          {start, timeouts, source_name_key, continuation_ok} =
@@ -1530,7 +1547,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     fun observe publishable handles continuations point_saves =
       Option.app (fn record => record
         {publishable = publishable, context_paths = written_contexts (),
-         resumed_chain = resumed_chain, handles = handles, continuations = continuations,
+         resumed = resume, handles = handles, continuations = continuations,
          resume_before = #resume_before run_spec, prefix_complete = #prefix_complete run_spec, source_hash = source_hash,
          declaration_path = declaration_path,
          saves_before_contexts = point_saves +
