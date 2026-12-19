@@ -10,7 +10,7 @@ val () = HolbuildRemoteCacheConfig.setup_client ();
 val () = if HolbuildRemoteCacheConfig.uses_libcurl () then () else raise Fail "libcurl required";
 
 fun hold_slot () =
-  ignore (HolbuildHttp.get_with_headers {url = coordinator ^ path, dst = "/dev/null", headers = [], timeout = 60});
+  ignore (HolbuildHttp.get_with_headers NONE {url = coordinator ^ path, dst = "/dev/null", headers = [], timeout = 60});
 val () = List.app (fn () => ignore (Thread.fork (hold_slot, []))) (List.tabulate (slots, fn _ => ()));
 
 fun wait_for_pool () =

@@ -663,6 +663,6 @@ for transport in libcurl cli; do
   require_grep 'cache ring passed' "$ring_dir/$transport.log"
   require_grep 'remote cache entry unusable for replica-timeout-contract: .*source cache blob missing:' "$ring_dir/$transport.log"
   if [[ "$transport" == libcurl ]]; then
-    require_grep "remote cache decode .*/cas/$large_listed_hash zstd threads=4" "$ring_dir/$transport.log"
+    [[ $(grep -c "remote cache decode .*/cas/$large_listed_hash zstd threads=4" "$ring_dir/$transport.log") == 1 ]]
   fi
 done
