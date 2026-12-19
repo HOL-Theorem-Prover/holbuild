@@ -87,14 +87,26 @@ fun with_modules_using check expected_store remote chain modules launch =
       Redblackset.addList (Redblackset.empty String.compare,
         map (fn {id, digest, file} => id ^ " " ^ digest ^ " " ^ file) references)
     val recorded = module_set modules
+    fun digest path = HolbuildFileUtil.checked_regular_sha256 check {source = path, copy_to = NONE}
+    fun inspect store = HolbuildModuleVerification.inspect_with_stamp
+      {store = store, read_id = Actions.module_file_id, read_sha256 = digest}
+    val inspectors = map (fn store => (store, inspect store)) stores
     fun module_reference (id, path) =
       (let
+         val _ = check ()
          val _ = if isSome remote andalso Path.dir (Path.dir (full_path unavailable path)) <> full_path unavailable root
                  then unavailable () else ()
-         val digest = HolbuildFileUtil.checked_regular_sha256 check {source = path, copy_to = NONE}
+         val file = Path.file path
+         val inspector = if Actions.heap_module_name file
+                         then List.find (fn (store, _) => store = Path.dir path) inspectors else NONE
+         val verified =
+           case inspector of
+               SOME (_, inspect) =>
+                 (case inspect file of SOME (_, value) => value | NONE => unavailable ())
+             | NONE => {sha256 = digest path, id = Actions.module_file_id path}
        in
-         if Actions.module_file_id path = SOME id
-         then {id = Actions.module_id_hex id, digest = digest, file = Path.file path}
+         if #id verified = SOME id
+         then {id = Actions.module_id_hex id, digest = #sha256 verified, file = file}
          else unavailable ()
        end)
       handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()

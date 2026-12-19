@@ -864,6 +864,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               [("validate", measured "validate"), ("analyse", measured "analyse"), ("select", measured "select"),
                ("cone", measured "editcone"), ("parents", measured "editparents"),
                ("parents_precheck", measured "editparentsprecheck"), ("parents_recheck", measured "editparentsrecheck"),
+               ("hydrate", measured "hydrate"), ("restore", measured "restore"), ("resume_modules", measured "editmodules"),
                ("admit", admit_ms + #2 (Cache.admission_since edit_admission_before)), ("start_hol", measured "holload"),
                ("replay", measured "holreplay"), ("run", measured "holscript"), ("answer", answer_ms)]
             val body = "{" ^ String.concatWith ","
@@ -2124,9 +2125,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     case picked of
                         NONE => replay ()
                       | SOME ({resume, modules, parents, ...} : Shared.Checked.edit_state) =>
-                          (HolbuildSavedPoint.with_modules check_cancelled NONE (Actions.resume_chain resume) modules
-                            (fn () => (start_parent_checks parents; execute (SOME resume)))
-                           handle HolbuildSavedPoint.Unavailable _ => replay ())
+                          let
+                            val started = Time.now ()
+                            fun record_modules () = phases :=
+                              ("editmodules", Time.toMilliseconds (Time.- (Time.now (), started))) :: !phases
+                          in
+                            HolbuildSavedPoint.with_modules check_cancelled NONE (Actions.resume_chain resume) modules
+                              (fn () => (record_modules (); start_parent_checks parents; execute (SOME resume)))
+                            handle HolbuildSavedPoint.Unavailable _ => (record_modules (); replay ())
+                          end
                   end
                 fun choose () =
                   if not (ProofSetup.checkpoint_enabled policy andalso Actions.checkpoint_source_reusable policy action) then select NONE
