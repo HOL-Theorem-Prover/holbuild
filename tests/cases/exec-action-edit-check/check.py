@@ -754,6 +754,33 @@ assert [(row["theorem"], row["assumed"]) for row in scan_reports] == [
 assert scan["additional_failures"] == scan_reports[1:], scan
 assert scan["handles"]
 
+fork_only_printer = b"""
+val _ =
+  let val proof_pid = Posix.ProcEnv.getpid ()
+  in ignore (Parse.temp_add_user_printer ("fork_only_interrupt", ``T``,
+       fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+         if Posix.ProcEnv.getpid () = proof_pid then smpp.add_string "rendered in proof process"
+         else raise Interrupt))
+  end;
+"""
+preview_source = ORIGINAL.replace(b"Theorem edited:", fork_only_printer + b"Theorem edited:")
+preview_base = preview_source.replace(b"else raise Interrupt", b'else smpp.add_string "seed probe preview"')
+SCRIPT.write_bytes(preview_base)
+preview_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+build(preview_seed, "scan", expected=1)
+SCRIPT.write_bytes(ORIGINAL)
+preview_reports = []
+preview_stopped = edit(
+    preview_source + additional, preview_seed, "scan", previous=preview_base,
+    request_extra=b"scan_failures=5\n", on_failure=preview_reports.append,
+)
+assert [report["theorem"] for report in preview_reports] == ["edited"], (preview_stopped, preview_reports)
+[preview_report] = preview_reports
+assert "rendered in proof process" in preview_report["goal_log"], preview_report
+assert preview_stopped["verdict"] == "failed" and preview_stopped["scan_stop"] == "interrupted", preview_stopped
+assert preview_stopped["additional_failures"] == [], preview_stopped
+assert any("\tstate=saved\t" in handle for handle in preview_stopped["handles"]), preview_stopped
+
 interrupting_printer = b"""
 val _ = Parse.temp_add_user_printer ("interrupted_scan", ``T``,
   fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => raise Interrupt);

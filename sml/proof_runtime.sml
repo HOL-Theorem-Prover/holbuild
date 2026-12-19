@@ -1465,11 +1465,13 @@ fun discard_edit_failure () =
      | SOME (_, _, finish) => (pending_edit_failure := NONE; finish false))
 
 (* Prepare handles while the parent renders the failure. EOF discards the
-   retained state. The verdict acknowledgement releases the save. *)
+   retained state. The verdict acknowledgement releases the save. On the
+   preview pipe, a byte instead of EOF reports an interrupted preview. *)
 fun fork_edit_failure path save =
   let
     val {infd, outfd} = Posix.IO.pipe ()
     val preview = if HolbuildProbePoints.enabled () then SOME (Posix.IO.pipe ()) else NONE
+    val signal_byte = Word8VectorSlice.full (Byte.stringToBytes "1")
     fun prepare () =
       case preview of
           NONE => save
@@ -1478,6 +1480,7 @@ fun fork_edit_failure path save =
               val _ = Posix.IO.close infd
               val (handles, persist) = HolbuildProbePoints.prepare_failure_points save
               val _ = HolbuildCheckpointSaveRuntime.write_text_atomically (path ^ ".handles") handles
+              val _ = if !scan_probe_interrupted then ignore (Posix.IO.writeVec (outfd, signal_byte)) else ()
             in Posix.IO.close outfd; persist end
   in
     case Posix.Process.fork () of
@@ -1496,11 +1499,11 @@ fun fork_edit_failure path save =
             val _ = Posix.IO.close infd
             val _ = Posix.IO.setfd (outfd, Posix.IO.FD.cloexec)
             val readfd = Option.map (fn {infd, outfd} => (Posix.IO.close outfd; infd)) preview
-            fun prepared () = Option.app (fn fd => ignore (Posix.IO.readVec (fd, 1))) readfd
+            fun prepared () = Option.app (fn fd =>
+              if Word8Vector.length (Posix.IO.readVec (fd, 1)) > 0 then scan_probe_interrupted := true else ()) readfd
             fun finish accepted =
               (Option.app Posix.IO.close readfd;
-               if accepted then ignore (Posix.IO.writeVec (outfd, Word8VectorSlice.full (Byte.stringToBytes "1")))
-               else ();
+               if accepted then ignore (Posix.IO.writeVec (outfd, signal_byte)) else ();
                Posix.IO.close outfd;
                case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
                    (_, Posix.Process.W_EXITED) => ()
