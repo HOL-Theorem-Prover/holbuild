@@ -115,13 +115,14 @@ else:
 PY
 done
 
-for mode in shared unshared; do
+for mode in shared unshared capped; do
   project=$tmpdir/$mode
   write_simple_project "$project" "$mode"
   cp "$SCRIPT_DIR/GoalDifferencesScript.sml" "$project/src/"
   output=$tmpdir/$mode.log
 
-  if (cd "$project" && GOAL_PRINT_MODE=$mode "$HOLBUILD_BIN" -j1 build     --goal-differences GoalDifferencesTheory) > "$output" 2>&1; then
+  if (cd "$project" && GOAL_PRINT_MODE=$mode "$HOLBUILD_BIN" -j1 build \
+    --goal-differences GoalDifferencesTheory) > "$output" 2>&1; then
     echo "goal differences fixture unexpectedly succeeded" >&2
     exit 1
   fi
@@ -144,9 +145,12 @@ entries = re.split(r"holbuild goal ([0-9]+) of 3:\n", goals)
 assert entries[0] == "" and entries[1::2] == ["2", "3"], goals
 for entry, branch in zip(entries[2::2], ("Second", "Third")):
     assert f"result {branch}" in entry, entry
-    shared = mode == "shared" or branch == "Third"
+    shared = mode != "unshared" or branch == "Third"
     assert ("First 1 assumptions as in goal 1:" in entry) == shared, entry
     assert (f"local_context {branch}" in entry) == shared, entry
+    if shared:
+        number = 2 if mode == "capped" else 1
+        assert re.search(rf"^ *{number}\. +local_context {branch}$", entry, re.M), entry
     assert "shared_context" not in entry, entry
 PY
 done

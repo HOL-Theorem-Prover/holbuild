@@ -2,6 +2,20 @@ open HolKernel Parse boolLib bossLib;
 
 val _ = new_theory "GoalDifferences";
 
+val capped = OS.Process.getEnv "GOAL_PRINT_MODE" = SOME "capped";
+val _ =
+  if capped then
+    let
+      val flags =
+        if Option.isSome (#lookupStruct PolyML.globalNameSpace "HOLFlags") then
+          "HOLFlags"
+        else "Feedback"
+    in
+      CompilerSpecific.quietbind
+        ("val _ = " ^ flags ^ ".set_trace \"Goalstack.howmany_printed_assums\" 2;")
+    end
+  else ();
+
 Datatype:
   branch = First | Second | Third
 End
@@ -23,6 +37,7 @@ fun vary_assumptions (goal as (_, conclusion)) =
 Theorem difference_failure:
   !branch : branch. shared_context ==> local_context branch ==> result branch
 Proof
-  gen_tac >> disch_tac >> Cases_on `branch` >> disch_tac >>
+  gen_tac >> (if capped then ASSUME_TAC TRUTH else ALL_TAC) >>
+  disch_tac >> Cases_on `branch` >> disch_tac >>
   vary_assumptions >> FAIL_TAC "three failed goals"
 QED

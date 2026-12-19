@@ -1015,6 +1015,7 @@ fun cached_grammar_term_printer () =
 val with_goal_fvs_ref = ref (fn (run : unit -> unit) => run ())
 
 val goalstack_trace_ref = ref (fn (_ : string) => 0)
+val with_goalstack_trace_ref = ref (fn (_ : string * int) => fn (run : unit -> unit) => run ())
 
 fun install_goal_printer_flags () =
   let
@@ -1023,10 +1024,12 @@ fun install_goal_printer_flags () =
     val with_fvs =
       if modern then "HOLFlags.with_bflags [(goalStack.print_fvs, true)]"
       else "Feedback.trace (\"Goalstack.print_goal_fvs\", 1)"
-    val current_trace = if modern then "HOLFlags.current_trace" else "Feedback.current_trace"
+    val flags = if modern then "HOLFlags" else "Feedback"
     val text =
       "val _ = (HolbuildProofRuntime.with_goal_fvs_ref := (fn run => " ^ with_fvs ^ " run ()); " ^
-      "HolbuildProofRuntime.goalstack_trace_ref := " ^ current_trace ^ ");"
+      "HolbuildProofRuntime.goalstack_trace_ref := " ^ flags ^ ".current_trace; " ^
+      "HolbuildProofRuntime.with_goalstack_trace_ref := (fn flag => fn run => " ^
+        flags ^ ".trace flag run ()));"
     val stream = TextIO.openString text
   in
     PolyML.compiler (fn () => TextIO.input1 stream, []) ()
@@ -1068,9 +1071,12 @@ fun render_goal put goal =
 fun render_goal_differences all_limit (put, bytes) numbered first rest =
   let
     val reverse_assumptions = (!goalstack_trace_ref) "Goalstack.print_assums_reversed" > 0
-    val visible = (!goalstack_trace_ref) "Goalstack.howmany_printed_assums"
-    fun displayed assumptions = if reverse_assumptions then assumptions else rev assumptions
-    val first = if length first <= visible then displayed first else []
+    val assumption_limit = "Goalstack.howmany_printed_assums"
+    val visible = (!goalstack_trace_ref) assumption_limit
+    fun displayed assumptions =
+      let val shown = List.take (assumptions, Int.min (length assumptions, visible))
+      in if reverse_assumptions then shown else rev shown end
+    val first = displayed first
 
     fun difference count (a :: more) (remaining as b :: suffix) =
           if Term.identical a b then difference (count + 1) more suffix else (count, remaining)
@@ -1084,17 +1090,21 @@ fun render_goal_differences all_limit (put, bytes) numbered first rest =
 
     fun render (goal as (assumptions, conclusion)) =
       let
-        val (shared, suffix) =
-          if length assumptions <= visible then difference 0 first (displayed assumptions)
-          else (0, [])
+        val (shared, suffix) = difference 0 first (displayed assumptions)
       in
         if shared = 0 then render_goal put goal
         else
           let
             val left = all_limit - bytes ()
+            (* HOL takes the newest assumptions and numbers from the oldest.
+               Keep hidden older entries so the visible numbers still agree. *)
+            val remaining =
+              if reverse_assumptions then List.drop (assumptions, shared)
+              else assumptions
             val (short, complete) = candidate left (fn emit =>
               (emit ("First " ^ Int.toString shared ^ " assumptions as in goal 1:\n");
-               render_goal emit (displayed suffix, conclusion)))
+               (!with_goalstack_trace_ref) (assumption_limit, length suffix)
+                 (fn () => render_goal emit (remaining, conclusion))))
             val full_limit = if complete then size short - 1 else left
             val (full, full_complete) = candidate full_limit (fn emit => render_goal emit goal)
           in
