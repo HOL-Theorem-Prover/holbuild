@@ -155,9 +155,10 @@ fun same_state_ident path ident =
 fun toolchain_binding state path ident =
   (state ^ ".toolchain", HolbuildKVCodec.render [String.toString path, HolbuildStatCache.ident_text ident])
 
-fun matches_toolchain_binding state path ident =
-  let val (file, text) = toolchain_binding state path ident
-  in Base.read_probe_sidecar_if_present file (size text) "invalid toolchain state binding" = SOME text end
+fun matches_toolchain_binding scanned state path ident =
+  not (HolbuildStatCache.racy_at scanned ident) andalso
+  (let val (file, text) = toolchain_binding state path ident
+   in Base.read_probe_sidecar_if_present file (size text) "invalid toolchain state binding" = SOME text end)
   handle Base.Error _ => false | IO.Io _ => false | OS.SysErr _ => false
 
 fun bind_toolchain_state state path ident =
@@ -168,12 +169,14 @@ fun owned_parent {family, holdir} child parent =
   case PolyML.SaveState.showParent child of
       NONE => false
     | SOME recorded =>
-        let val installed = String.isPrefix (holdir ^ "/") recorded
+        let
+          val installed = String.isPrefix (holdir ^ "/") recorded
+          val scanned = Time.toNanoseconds (Time.now ())
         in
           (Path.dir recorded = family orelse installed) andalso FS.fullPath recorded = recorded andalso
           (case state_ident recorded of
                SOME ident => same_state (recorded, parent) orelse
-                 (installed andalso matches_toolchain_binding parent recorded ident)
+                 (installed andalso matches_toolchain_binding scanned parent recorded ident)
              | NONE => false)
         end
 

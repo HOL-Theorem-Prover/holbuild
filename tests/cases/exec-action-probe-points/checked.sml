@@ -69,6 +69,43 @@ val _ =
       OS.Process.exit OS.Process.success
     end;
 
+fun check_installed_state_publication () =
+  let
+    val fixture = Path.concat (dir, "installed-state-publication")
+    val installed = Path.concat (fixture, "hol/bin/root.state")
+    val root = List.last (Actions.saved_chain [] base_state)
+    val _ = Base.ensure_parent installed
+    val _ = Base.copy_binary root installed
+    val store = Path.concat (fixture, "checkpoint-store")
+    val sha = HolbuildHash.file_sha256 installed
+    val family = "probe-publisher"
+    val target = Actions.store_path store family sha
+    val publish = Actions.checkpoint_publisher store family installed
+    val future = Time.+ (Time.now (), Time.fromSeconds 60)
+  in
+    Storage.with_store_family_lease store family (fn () =>
+      let
+        val _ = Base.ensure_parent target
+        val _ = Base.write_text target "wrong checkpoint contents"
+        val rejected = (ignore (publish [installed]); false)
+          handle Base.Error msg => String.isPrefix "invalid installed checkpoint copy:" msg
+        val _ = assert "publication rejects an existing installed state with the wrong digest"
+          (rejected andalso Base.read_text target = "wrong checkpoint contents")
+        val _ = OS.FileSys.remove target
+        val _ = OS.FileSys.setTime (installed, SOME future)
+        val [stored] = publish [installed]
+        val _ = assert "a racy installed state is copied without a verified identity"
+          (HolbuildHash.file_sha256 stored = sha andalso not (Storage.file_exists (stored ^ ".toolchain")))
+        val ident = valOf (Storage.state_ident installed)
+        val _ = Storage.bind_toolchain_state stored installed ident
+      in
+        assert "a racy installed-state binding cannot authorize direct loading"
+          (not (Storage.matches_toolchain_binding (Time.toNanoseconds (Time.now ())) stored installed ident))
+      end)
+  end;
+
+val _ = if failed then check_installed_state_publication () else ();
+
 fun with_context_identity ({input_key, package, logical, relative_path, source_file, script_dir,
                            inputs, loads, outputs, extra_outputs, ...} : Base.theory_action)
                          deps_key inputs_key source_name : Base.theory_action =
@@ -88,14 +125,15 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
           fun path line = Option.map (fn sha => Path.concat (blobs, sha)) (HolbuildKVCodec.strip_prefix "state " line)
       in List.mapPartial path (HolbuildKVCodec.lines (Base.read_text generation)) end
     val saved_chain = chain family state
-    val reference = #reference state
-    val generation = Actions.probe_generation_path store family reference
-    val {source_name_key, continuation_ok, states, ...} = Actions.probe_generation store family reference
-    val deps_heap = Option.map (Actions.store_path store family) (Actions.probe_deps_heap generation states)
-    fun resume start chain =
-      {start = start, chain = chain, deps_heap = deps_heap, timeouts = saved_timeouts,
-       source_name_key = source_name_key, continuation_ok = valOf continuation_ok}
-    val point = resume (#start state) saved_chain
+    fun resume family (saved : Checked.state) start chain =
+      let
+        val reference = #reference saved
+        val generation = Actions.probe_generation_path store family reference
+        val {source_name_key, continuation_ok, states, ...} = Actions.probe_generation store family reference
+        val deps_heap = Option.map (Actions.store_path store family) (Actions.probe_deps_heap generation states)
+      in {start = start, chain = chain, deps_heap = deps_heap, timeouts = saved_timeouts,
+          source_name_key = source_name_key, continuation_ok = valOf continuation_ok} end
+    val point = resume family state (#start state) saved_chain
     val deps_output_key = #deps_output_key state
     val children = ref 0
     fun run policy (action : Base.theory_action) text (point : Actions.failed_point_resume) observe =
@@ -146,9 +184,9 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
     val _ = check_from_source "a changed declaration above the point requires replaying the source" 1
       policy passing_action (replace source "val tail_value = 1;" "val tail_value = 2;") point
     val _ = check_from_source "an unusable point retries from source" 2 policy passing_action source
-      (resume (#start state) (chain family hole))
+      (resume family state (#start state) (chain family hole))
     val _ = check_from_source "a point whose state vanished retries from source" 2 policy passing_action source
-      (resume (#start state) [Path.concat (replay, "missing-point.save")])
+      (resume family state (#start state) [Path.concat (replay, "missing-point.save")])
     val _ =
       let
         val text = source ^ "\nval _ = TextIO.closeOut (TextIO.openOut \"kept-extra.txt\");\n"
@@ -210,7 +248,13 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
     val _ = assert "the passing index counts the carried generation and chain"
       (Checked.with_retained_paths slot (fn paths =>
         List.all (fn path => List.exists (fn retained => retained = path) paths) (generation :: kept_chain)) = SOME true)
-    val _ = fail_again (resume (#start kept) kept_chain)
+    val carried = resume pass_family kept (#start kept) kept_chain
+    val _ = assert "a carried failure identifies the corresponding heap in its own chain"
+      (case (#deps_heap point, #deps_heap carried) of
+           (SOME original, SOME carried) => List.exists (fn pair => pair = (original, carried))
+             (ListPair.zipEq (saved_chain, kept_chain))
+         | _ => false)
+    val _ = fail_again carried
     val _ = assert "the next failure resumed from the point kept by the passing check" (!resumed_failure)
   in
     assert "the worker indexes a context after finishing an immutable failed point"

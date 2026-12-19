@@ -87,11 +87,11 @@ fun touch_dir dir = Posix.FileSys.utime (dir, NONE) handle OS.SysErr _ => ()
 
 (* Only Poly/ML states are linked: the run writes a failed prefix's .meta and
    .prefix in place. *)
-fun write_store_blob_using install store heap sha write =
+fun write_store_blob_using install existing store heap sha write =
   let
     val dst = store_path store heap sha
   in
-    if Storage.file_exists dst then ()
+    if Storage.file_exists dst then existing
     else
       let val tmp = store_temp dst
       in
@@ -102,7 +102,7 @@ fun write_store_blob_using install store heap sha write =
       end
   end
 
-val write_store_blob = write_store_blob_using FS.rename
+val write_store_blob = write_store_blob_using FS.rename ()
 
 local
   val publish_mutex = Mutex.mutex ()
@@ -111,7 +111,7 @@ fun install_checked_state (paths as {old, new}) =
   let
     fun install () =
       HolbuildFileLock.with_exclusive_path_wait {path = new ^ ".lock"} (fn () =>
-        if Storage.file_exists new then Base.remove_file old else FS.rename paths)
+        if Storage.file_exists new then (Base.remove_file old; false) else (FS.rename paths; true))
   in
     Mutex.lock publish_mutex;
     (install () handle e => (Mutex.unlock publish_mutex; raise e))
@@ -119,7 +119,7 @@ fun install_checked_state (paths as {old, new}) =
   end
 end
 
-val write_checked_state = write_store_blob_using install_checked_state
+val write_checked_state = write_store_blob_using install_checked_state false
 
 fun store_put store heap {sha, src, save} =
   write_store_blob store heap sha (if save then Base.link_or_copy_file src else Base.copy_binary src)
@@ -128,7 +128,7 @@ fun copy_immutable_state src dst =
   Posix.FileSys.link {old = src, new = dst} handle OS.SysErr _ => Base.copy_binary src dst
 
 fun carry_checked_blob store previous family sha =
-  write_checked_state store family sha (copy_immutable_state (store_path store previous sha))
+  ignore (write_checked_state store family sha (copy_immutable_state (store_path store previous sha)))
 
 fun store_add store heap entry = (Storage.lease_store_family store heap; store_put store heap entry)
 
@@ -180,8 +180,7 @@ fun module_id_hex id =
 (* Probe points (probe_points_runtime.sml).  A marked build's points of one
    source and its deps heap share a store family, which the store evicts as
    a whole.  A point's state goes there as its own file and its whole parent
-   chain, hard-linked and named by content, since a later build replaces the
-   tree's checkpoints, whose files a saved state names as its parents.  A
+   chain, named by content with stable parent paths. A
    generation is the file POINT.GENERATION.gen naming the states that chain from
    its first and the theory modules (id, digest, name) they load, from which a
    loader can restore a module the worker's store evicted; a point visited again in the same generation adds no state. *)
@@ -228,39 +227,39 @@ fun checkpoint_publisher store family base =
         val retained = Path.dir (Path.dir real) = store andalso HolbuildHash.valid_sha256 (Path.file real)
         fun install content write =
           let val sha = HolbuildHash.file_sha256 content
-          in write_checked_state store family sha write; Path.concat (directory, sha) end
+          in ignore (write_checked_state store family sha write); Path.concat (directory, sha) end
         val immutable = copy_immutable_state real
         fun link () =
           if retained then
             let val sha = Path.file real
-            in write_checked_state store family sha immutable; Path.concat (directory, sha) end
+            in ignore (write_checked_state store family sha immutable); Path.concat (directory, sha) end
           else install path (Base.link_or_copy_file real)
         fun keep_installed pin =
           let
+            val scanned = Time.toNanoseconds (Time.now ())
             val stamp = Storage.state_ident pin
+            val settled = Option.mapPartial (Option.filter (not o HolbuildStatCache.racy_at scanned)) stamp
             val from_install = Storage.same_state (pin, real)
-            val sha = if retained andalso not from_install then Path.file real else HolbuildHash.file_sha256 real
+            val from_store = retained andalso not from_install
+            val sha = if from_store then Path.file real else HolbuildHash.file_sha256 real
             val target = Path.concat (directory, sha)
-            val present = Storage.file_exists target
+            fun matches file ident = Storage.matches_toolchain_binding scanned file pin ident
+            val inherited = from_store andalso getOpt (Option.map (matches real) settled, false)
+            fun verify file =
+              if isSome (Storage.state_ident file) andalso HolbuildHash.file_sha256 file = sha then ()
+              else raise Base.Error ("invalid installed checkpoint copy: " ^ sha)
             fun copy dst =
-              if retained andalso not from_install then immutable dst
-              else
-                (Base.copy_binary real dst;
-                 if not from_install orelse Option.getOpt (Option.map (Storage.same_state_ident pin) stamp, false)
-                 then () else raise Base.Error "the installed HOL state changed while saving the checkpoint")
-            val _ = write_checked_state store family sha copy
+              (if from_store then immutable dst else Base.copy_binary real dst;
+               if from_install andalso not (getOpt (Option.map (Storage.same_state_ident pin) stamp, false))
+               then raise Base.Error "the installed HOL state changed while saving the checkpoint" else ();
+               if inherited orelse (from_install andalso isSome settled) then () else verify dst)
+            val _ = if write_checked_state store family sha copy then () else verify target
             fun bind ident =
-              if Storage.matches_toolchain_binding target pin ident then ()
-              else
-                let
-                  val verified_source = from_install orelse Storage.matches_toolchain_binding real pin ident
-                in
-                  if (verified_source orelse HolbuildHash.file_sha256 pin = sha) andalso
-                     ((verified_source andalso not present) orelse HolbuildHash.file_sha256 target = sha) andalso
-                     Storage.same_state_ident pin ident
-                  then Storage.bind_toolchain_state target pin ident else ()
-                end
-            val _ = Option.app bind stamp
+              if not (matches target ident) andalso
+                 (from_install orelse inherited orelse HolbuildHash.file_sha256 pin = sha) andalso
+                 Storage.same_state_ident pin ident
+              then Storage.bind_toolchain_state target pin ident else ()
+            val _ = Option.app bind settled
           in target end
         fun reparent parent =
           let
