@@ -83,6 +83,7 @@ managed_holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol | tail -n 1)
 plan() {
   "$HOLBUILD_BIN" plan --json --cache-dir "$tmp/cache" --skip-checkpoints "$@"
 }
+plan --goal-differences > "$tmp/goal-differences.json"
 plan --context 'hol:*' --load boolLib > "$tmp/toolchain.json"
 plan --context hol:bool --stage hol:list --stage Unavailable > "$tmp/no-stage.json"
 plan --context hol:bool --stage Middle --load ParentFacts --load boolLib > "$tmp/staged.json"
@@ -133,6 +134,13 @@ def plan(file):
     return {n["id"]: n for n in nodes}, nodes
 
 initial, order = plan("plan.json")
+differences, _ = plan("goal-differences.json")
+assert differences.keys() == initial.keys()
+for name, node in differences.items():
+    original = initial[name]
+    assert node["run_contract"] != original["run_contract"], (name, node["run_contract"])
+    assert node["input_key"] == original["input_key"], name
+
 assert plan("toolchain.json")[1] == plan("no-stage.json")[1] == []
 assert json.loads((temp / "toolchain.json").read_text())["toolchain"] == \
        json.loads((temp / "plan.json").read_text())["toolchain"]
