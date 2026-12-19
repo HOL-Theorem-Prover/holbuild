@@ -36,7 +36,7 @@ fun record_field text name =
         | NONE => Substring.triml (Substring.size input) input
     fun decode input acc =
       let
-        fun invalid () = raise Error "invalid string in the build command record"
+        fun invalid () = raise Error ("invalid JSON string in " ^ name)
         val (plain, rest) = Substring.splitl (fn c => c <> #"\"" andalso c <> #"\\") input
         val acc = Substring.string plain :: acc
         fun escape (c, following) =
@@ -284,7 +284,7 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
                 | _ => case required "state" text of
                            "done" => Worker.Completed
                          | "cancelled" => Worker.Cancelled
-                         | _ => Worker.Failed (Option.getOpt (HTTP.json_string_field "detail" text,
+                         | _ => Worker.Failed (Option.getOpt (record_field text "detail",
                                                              "the fleet solver did not finish"))
             fun consume line =
               case HTTP.json_string_field "type" line of
