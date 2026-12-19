@@ -202,9 +202,9 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
     assert call(local_selector(record, locations[3]), b"completed") == ["Q ⇒ Q ∧ T*".encode()]
     assert not call(local_selector(record, locations[4]), b"unavailable")
     assert not call(local_selector(record, locations[4].replace("step ", "hole ", 1)), b"unavailable")
-    statement = put_blob(cache / "blobs", b"T")
+    statement = put_blob(cache / "blobs", b"F")
     decl = locations[0].split()[1]
-    assert call(f"statement={statement}\n" + local_selector(record, f"before {decl}"), b"completed") == [b""]
+    assert call(f"statement={statement}\n" + local_selector(record, f"before {decl}"), b"completed") == [b"F*"]
     call(local_selector(record, locations[0].rsplit(" ", 2)[0] + " - 1"), b"parse-error")
 
     build()
