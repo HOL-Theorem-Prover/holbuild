@@ -16,47 +16,80 @@ struct
 
 fun fill_cone_hints {cache, remote, hints, deadline, cancelled, attempt} =
   let
-    val started = Time.now ()
+    val timer = Timer.startRealTimer ()
     val local_cache = HolbuildFSCacheBackend.filesystem cache
+    val mutex = Mutex.mutex ()
+    val stop_reason = ref NONE
     val bytes = ref (0 : Position.int)
+    val blobs = ref 0
     val installed = ref 0
     val skipped = ref 0
     val failed = ref 0
-    fun active () = not (cancelled ()) andalso Time.< (Time.now (), deadline)
-    fun stopped () = if cancelled () then "cancelled" else "deadline"
-    fun downloaded n = bytes := !bytes + n
-    exception Stopped of string
+    val fetch_time = ref Time.zeroTime
+    val lock_time = ref Time.zeroTime
+    val publish_time = ref Time.zeroTime
+    fun with_lock f =
+      (Mutex.lock mutex; (f () before Mutex.unlock mutex) handle e => (Mutex.unlock mutex; raise e))
+    fun update f =
+      let
+        val (result, noted) = with_lock (fn () =>
+          let
+            val was_stopped = isSome (!stop_reason)
+            val _ = if was_stopped then ()
+                    else if cancelled () then stop_reason := SOME "cancelled"
+                    else if Time.>= (Time.now (), deadline) then stop_reason := SOME "deadline"
+                    else ()
+            val result = f ()
+          in (result, if was_stopped then NONE else !stop_reason) end)
+      in
+        Option.app (fn reason => HolbuildStatus.cache_trace ("holbuild: cone fill stopping reason=" ^ reason)) noted;
+        result
+      end
+    fun active () = update (fn () => not (isSome (!stop_reason)))
+    fun stopped () = update (fn () => Option.getOpt (!stop_reason, "done"))
+    exception Stopped
+    fun stop reason =
+      (update (fn () => if isSome (!stop_reason) then () else stop_reason := SOME reason);
+       raise Stopped)
+    fun count_if_active counter =
+      if update (fn () => if isSome (!stop_reason) then false else (counter := !counter + 1; true))
+      then () else raise Stopped
+    fun downloaded n = with_lock (fn () => (bytes := !bytes + n; blobs := !blobs + 1))
+    fun add_time counter elapsed = with_lock (fn () => counter := Time.+ (!counter, elapsed))
     fun copy_failed message =
-      if not (active ()) then raise Stopped (stopped ())
-      else if String.isSubstring HolbuildCacheTransfer.no_space message then raise Stopped "disk-full"
-      else failed := !failed + 1
+      if String.isSubstring HolbuildCacheTransfer.no_space message then stop "disk-full"
+      else count_if_active failed
     fun copy (key, {text, reason = _}) =
-      if not (active ()) then raise Stopped (stopped ())
-      else if HolbuildCacheTransfer.below_disk_floor cache then raise Stopped "disk-full"
+      if not (active ()) then raise Stopped
+      else if HolbuildCacheTransfer.below_disk_floor cache then stop "disk-full"
       else
-        (if HolbuildBuildExecTheoryCache.copy_hinted_cache_entry {active = active, downloaded = downloaded}
+        (if HolbuildBuildExecTheoryCache.copy_hinted_cache_entry
+              {active = active, downloaded = downloaded, fetch_time = add_time fetch_time,
+               lock_time = add_time lock_time, publish_time = add_time publish_time}
              local_cache remote {key = key, text = text}
-         then installed := !installed + 1
-         else skipped := !skipped + 1)
+         then with_lock (fn () => installed := !installed + 1)
+         else count_if_active skipped)
         handle HolbuildCacheTransfer.Error msg => copy_failed msg
              | HolbuildFSCacheBackend.Error msg => copy_failed msg
              | HolbuildFileLock.Error msg => copy_failed msg
              | HolbuildRemoteCache.Error msg => copy_failed msg
-             | HolbuildRemoteCache.Unavailable _ => raise Stopped (if active () then "unavailable" else stopped ())
+             | HolbuildRemoteCache.Unavailable _ => stop "unavailable"
              | HolbuildHttp.Error msg => copy_failed msg
              | OS.SysErr (msg, _) => copy_failed msg
              | IO.Io {cause, ...} => copy_failed (General.exnMessage cause)
     fun log fields =
       HolbuildStatus.message_stderr ("holbuild: exec-action cone fill attempt=" ^ attempt ^ " " ^ fields ^ "\n")
+    fun worker entry =
+      HolbuildHttp.with_deadline (SOME deadline) (fn () =>
+        HolbuildRemoteCache.retrying_within deadline (fn () => copy entry))
     fun fill () =
       (log "status=started";
-       HolbuildHttp.with_deadline (SOME deadline) (fn () =>
-         HolbuildRemoteCache.retrying_within deadline (fn () => Binarymap.app copy hints));
-       if active () then "done" else stopped ())
-      handle Stopped reason => reason
+       HolbuildBuildExecScheduling.transfer_all worker (Binarymap.listItems hints);
+       stopped ())
+      handle Stopped => stopped ()
     val status =
       if not (active ()) then stopped ()
-      else if HolbuildCacheTransfer.below_disk_floor cache then "disk-full"
+      else if HolbuildCacheTransfer.below_disk_floor cache then (stop "disk-full" handle Stopped => stopped ())
       else
         case HolbuildFileLock.try_acquire_path
                {path = OS.Path.concat (HolbuildCache.locks_dir cache, "cone-fill.lock"), obsolete_kind = NONE} of
@@ -65,9 +98,13 @@ fun fill_cone_hints {cache, remote, hints, deadline, cancelled, attempt} =
               ((fill () before HolbuildFileLock.release lock)
                handle e => (HolbuildFileLock.release lock; raise e))
   in
-    log ("status=" ^ status ^ " ms=" ^ IntInf.toString (Time.toMilliseconds (Time.- (Time.now (), started))) ^
+    log ("status=" ^ status ^ " ms=" ^ IntInf.toString (Time.toMilliseconds (Timer.checkRealTimer timer)) ^
          " installed=" ^ Int.toString (!installed) ^ " skipped=" ^ Int.toString (!skipped) ^
-         " failed=" ^ Int.toString (!failed) ^ " downloaded_bytes=" ^ Position.toString (!bytes))
+         " failed=" ^ Int.toString (!failed) ^ " downloaded_bytes=" ^ Position.toString (!bytes) ^
+         " downloaded_blobs=" ^ Int.toString (!blobs) ^
+         " thread_fetch_ms=" ^ IntInf.toString (Time.toMilliseconds (!fetch_time)) ^
+         " thread_lock_ms=" ^ IntInf.toString (Time.toMilliseconds (!lock_time)) ^
+         " thread_publish_ms=" ^ IntInf.toString (Time.toMilliseconds (!publish_time)))
   end
   handle HolbuildFileLock.Error msg => HolbuildBuildExecBase.warn ("cone fill lock failed: " ^ msg)
 

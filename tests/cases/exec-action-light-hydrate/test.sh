@@ -216,7 +216,7 @@ c_manifest_read_once first
 sed 's/^blob sml /blob sml-template /' "$worker_cache/actions/$c_key/manifest" > "$tmpdir/retired-c"
 require_grep '^blob sml-template ' "$tmpdir/retired-c"
 
-# Pause the second dependency's data fetch after the first entry is complete.
+# Pause one dependency's data fetch while the other entry completes.
 a_key=$(cd "$project" && "$HOLBUILD_BIN" build --dry-run ATheory | awk '/input_key:/ {print $2; exit}')
 mapfile -t fill_keys < <(printf '%s\n' "$a_key" "$c_key" | LC_ALL=C sort)
 first_key=${fill_keys[0]}
@@ -287,6 +287,7 @@ install_test_entry() {
 rm -rf "$worker_cache"
 link_hol_toolchain_cache "$worker_cache"
 pause_fill fill-interrupted
+wait_for_exec_action_marker "$worker_cache/actions/$first_key/manifest" "$fill_pid"
 cmp "$tmpdir/$first_key.manifest" "$worker_cache/actions/$first_key/manifest"
 [[ $(awk -v path="/ac/$first_remote" '$1 == "GET" && $2 == path { n++ } END { print n+0 }' "$request_log") == 1 ]]
 python3 - "$worker_cache" <<'PY'
@@ -358,14 +359,18 @@ finish_fill fill-rejected-hint
 exec_action_phases fill-rejected-hint | grep -qx "conewrite:1"
 rm -f "$tmpdir/control/ac-stale-$first_remote"
 
-# A store outage while copying the first entry stops before the second.
+# A store outage leaves an existing resident and the verdict intact.
+rm -rf "$worker_cache"
+link_hol_toolchain_cache "$worker_cache"
+install_test_entry "$worker_cache" "$second_key" "$tmpdir/$second_key.manifest"
 first_dat=$(awk '$1 == "blob" && $2 == "dat" { print $3 }' "$tmpdir/$first_key.manifest")
 printf '503\n' > "$tmpdir/control/cas-get-status-$first_dat"
 write_t 'ALL_TAC >> FAIL_TAC "fill-unavailable"'
-HOLBUILD_TEST_CACHE_RETRY_DELAYS= HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 worker fill-unavailable
+HOLBUILD_TEST_CACHE_RETRY_DELAYS= HOLBUILD_TEST_DEPS_BUNDLE_BYTES=0 worker fill-unavailable keep
 expect_exec_action fill-unavailable 1 "status=failed" "failure=proof"
 require_grep "cone fill .*status=unavailable " "$tmpdir/fill-unavailable.log"
-require_no_file "$worker_cache/actions/$second_key/manifest"
+require_no_file "$worker_cache/actions/$first_key/manifest"
+cmp "$tmpdir/$second_key.manifest" "$worker_cache/actions/$second_key/manifest"
 rm "$tmpdir/control/cas-get-status-$first_dat"
 
 write_t 'ALL_TAC >> FAIL_TAC "fill-disk"'
@@ -450,6 +455,65 @@ hydrated resume-pass 2 2
 exec_action_phases resume-pass | grep -qx 'cacheinstallblobokn:[1-9][0-9]*'
 c_manifest_read_once resume-pass
 outputs resume-pass
+
+# Exercise the fill's public interface against actual theory entries.
+start_direct_fill() {
+  local name=$1 budget=$2
+  shift 2
+  FILL_KEYS="$*" FILL_CACHE="$tmpdir/$name-cache" FILL_REMOTE="$url" FILL_BUDGET="$budget" \
+    HOLBUILD_CACHE_TRACE=1 HOLBUILD_TEST_CACHE_RETRY_DELAYS= \
+    "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/cone-fill.sml" \
+    > "$tmpdir/$name.log" 2>&1 &
+  fill_pid=$!
+}
+gate_blob() {
+  rm -f "$tmpdir/control/download-gate-$1-release"
+  touch "$tmpdir/control/download-gate-$1-enable"
+}
+wait_blob() { wait_for_exec_action_marker "$tmpdir/control/download-gate-$1-event" "$fill_pid"; }
+release_blob() {
+  touch "$tmpdir/control/download-gate-$1-release"
+  rm "$tmpdir/control/download-gate-$1-enable" "$tmpdir/control/download-gate-$1-event"
+}
+require_fill_times() {
+  require_grep 'thread_fetch_ms=[0-9][0-9]* thread_lock_ms=[0-9][0-9]* thread_publish_ms=[0-9][0-9]*' "$tmpdir/$1.log"
+}
+
+# The held GET must time out in a forked transfer worker.
+gate_blob "$second_dat"
+start_direct_fill fill-thread-deadline 5 "$first_key" "$second_key"
+wait_blob "$second_dat"
+wait "$fill_pid"
+fill_pid=""
+release_blob "$second_dat"
+require_grep 'cone fill .*status=deadline .*failed=0 ' "$tmpdir/fill-thread-deadline.log"
+require_no_file "$tmpdir/fill-thread-deadline-cache/actions/$second_key/manifest"
+require_fill_times fill-thread-deadline
+
+# Both gated workers are in flight when the third publishes. A 503 then
+# stops the remaining worker before it can publish its manifest.
+t_key=$(sed -n 's/^input_key=//p' "$tmpdir/resume-pass.entry")
+gate_blob "$first_dat"
+gate_blob "$second_dat"
+start_direct_fill fill-parallel-unavailable 30 "$first_key" "$second_key" "$t_key"
+wait_blob "$first_dat"
+wait_blob "$second_dat"
+wait_for_exec_action_marker "$tmpdir/fill-parallel-unavailable-cache/actions/$t_key/manifest" "$fill_pid"
+printf '503\n' > "$tmpdir/control/cas-get-status-$first_dat"
+release_blob "$first_dat"
+wait_for_log_count 'cone fill stopping reason=unavailable' "$tmpdir/fill-parallel-unavailable.log" 1 10 "$fill_pid"
+requests_before_release=$(wc -l < "$request_log")
+release_blob "$second_dat"
+wait "$fill_pid"
+fill_pid=""
+[[ $(wc -l < "$request_log") == "$requests_before_release" ]]
+rm "$tmpdir/control/cas-get-status-$first_dat"
+require_grep 'cone fill .*status=unavailable .*installed=1 skipped=0 failed=0 ' "$tmpdir/fill-parallel-unavailable.log"
+cmp "$worker_cache/actions/$t_key/manifest" "$tmpdir/fill-parallel-unavailable-cache/actions/$t_key/manifest"
+require_no_file "$tmpdir/fill-parallel-unavailable-cache/actions/$first_key/manifest"
+require_no_file "$tmpdir/fill-parallel-unavailable-cache/actions/$second_key/manifest"
+require_fill_times fill-parallel-unavailable
+
 # Run again on a fresh host, it restores its published entry, installs the
 # dependencies and restores it again against them.
 run_spec resume-cached

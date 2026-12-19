@@ -120,7 +120,7 @@ fun below_disk_floor dir =
 
 (* Whether the filesystem holding dir can't take a small write (1 MB). *)
 fun out_of_space dir =
-  let val probe = Path.concat(dir, ".holbuild-space-probe")
+  let val probe = HolbuildTempPath.near (Path.concat(dir, "holbuild-space-probe")) ".tmp"
   in
     (let val out = BinIO.openOut probe
      in

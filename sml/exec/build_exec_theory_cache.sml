@@ -845,12 +845,12 @@ local
 fun fetch_required_blob remote request =
   HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_blob remote request)
 
-fun copy_remote_manifest fits local_cache fetch_blob key manifest =
+fun copy_remote_manifest destination local_cache fetch_blob key manifest =
   (HolbuildFSCacheBackend.ensure_layout local_cache;
    note_remote_copy key;
    case #action (HolbuildCacheTransfer.copy_entry
                    {source = {get_action = fn _ => SOME manifest, fetch_blob = fetch_blob},
-                    destination = fs_cache_destination_if fits local_cache,
+                    destination = destination,
                     stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache} key) of
        HolbuildCacheBackend.Skipped => false
      | _ => true)
@@ -862,7 +862,8 @@ fun copy_remote_cache_entry_with preferred fits usable root remote key =
     val local_cache = HolbuildFSCacheBackend.filesystem root
     val restorable = current_theory_manifest key usable
     fun lookup () = HolbuildRemoteCache.get_action_using restorable remote key
-    fun copy_manifest manifest = copy_remote_manifest fits local_cache (fetch_required_blob remote) key manifest
+    fun copy_manifest manifest =
+      copy_remote_manifest (fs_cache_destination_if fits local_cache) local_cache (fetch_required_blob remote) key manifest
     fun first () =
       case preferred of
           SOME manifest => if restorable manifest then preferred else lookup ()
@@ -884,19 +885,43 @@ fun copy_remote_cache_entry_with preferred fits usable root remote key =
     if remote_entry_expected key then HolbuildRemoteCache.required copy else copy ()
   end
 
-fun copy_hinted_cache_entry {active, downloaded} local_cache remote {key, text} =
+fun copy_hinted_cache_entry {active, downloaded, fetch_time, lock_time, publish_time} local_cache remote {key, text} =
   let
     fun fits () = active () andalso not (HolbuildFSCacheBackend.action_present local_cache key)
+    fun timed note f =
+      let val timer = Timer.startRealTimer ()
+          fun finish () = note (Timer.checkRealTimer timer)
+      in (f () before finish ()) handle e => (finish (); raise e) end
     fun fetch (request as {dst, ...}) =
       if not (active ()) then HolbuildCacheBackend.Miss
       else
-        case fetch_required_blob remote request of
+        case timed fetch_time (fn () => fetch_required_blob remote request) of
             HolbuildCacheBackend.Hit =>
               (downloaded (OS.FileSys.fileSize dst); HolbuildCacheBackend.Hit)
           | result => result
+    fun put policy entry =
+      let
+        val timer = Timer.startRealTimer ()
+        val waited = ref NONE
+        fun locked_fits () = (waited := SOME (Timer.checkRealTimer timer); fits ())
+        fun finish () =
+          let val elapsed = Timer.checkRealTimer timer
+          in
+            case !waited of
+                NONE => lock_time elapsed
+              | SOME wait => (lock_time wait; publish_time (Time.- (elapsed, wait)))
+          end
+      in
+        (HolbuildFSCacheBackend.put_action_if locked_fits local_cache policy entry before finish ())
+        handle e => (finish (); raise e)
+      end
+    val destination : HolbuildCacheTransfer.destination =
+      {has_blob = HolbuildFSCacheBackend.verify_blob local_cache,
+       put_action = put,
+       publish_blob = fn request => timed publish_time (fn () => HolbuildFSCacheBackend.consume_verified_blob local_cache request)}
   in
     fits () andalso current_theory_manifest key (fn _ => true) text andalso
-    copy_remote_manifest fits local_cache fetch key text
+    copy_remote_manifest destination local_cache fetch key text
   end
 end
 
