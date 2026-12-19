@@ -114,6 +114,23 @@ fun check_installed_state_publication () =
         val _ = assert "publication rejects an existing installed state with the wrong digest"
           (rejects publish installed andalso Base.read_text target = "wrong checkpoint contents")
         val _ = OS.FileSys.remove target
+        val _ =
+          let
+            val regular = Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr]
+            fun create tmp =
+              (Base.write_text tmp "replacement";
+               Base.write_text target "already retained";
+               Posix.FileSys.chmod (target, Posix.FileSys.S.flags []))
+            val refused =
+              (ignore (Actions.write_checked_state store family sha create);
+               OS.FileSys.access (target, [OS.FileSys.A_READ]))
+              handle Base.Error msg => String.isPrefix "checked state is not a readable regular file:" msg
+            val _ = Posix.FileSys.chmod (target, regular)
+          in
+            assert "checked publication cannot replace an unreadable state"
+              (refused andalso Base.read_text target = "already retained");
+            OS.FileSys.remove target
+          end
         val _ = OS.FileSys.setTime (installed, SOME future)
         val [stored] = publish [installed]
         val _ = assert "a racy installed state is copied without a verified identity"
@@ -156,6 +173,37 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
       in {start = start, chain = chain, deps_heap = deps_heap, timeouts = saved_timeouts,
           source_name_key = source_name_key, continuation_ok = valOf continuation_ok} end
     val point = resume family state (#start state) saved_chain
+    val _ =
+      let
+        val reference = #reference state ^ ".legacy"
+        val original = Actions.probe_generation_path store family (#reference state)
+        val legacy = Actions.probe_generation_path store family reference
+        val copy = legacy ^ ".save"
+        val heap = valOf (#deps_heap point)
+        val staged = Path.concat (Path.dir legacy, "old-staging/deps_loaded.save")
+        val child = #1 (valOf (List.find (fn (_, parent) => parent = heap)
+          (ListPair.zip (saved_chain, tl saved_chain))))
+        val _ = Base.copy_binary child copy
+        val _ = PolyML.SaveState.renameParent {child = copy, newParent = staged}
+        val sha = HolbuildHash.file_sha256 copy
+        val _ = OS.FileSys.rename {old = copy, new = Actions.store_path store family sha}
+        fun replace line = if line = "state " ^ Path.file child then "state " ^ sha else line
+        val _ = Base.write_text legacy
+          (HolbuildKVCodec.render (map replace (HolbuildKVCodec.lines (Base.read_text original))))
+        val carried = family ^ "-legacy-copy"
+        val publish = Actions.checkpoint_publisher store carried base_state
+      in
+        Storage.with_store_family_lease store carried (fn () =>
+          let
+            val states = Actions.carry_probe_generation store family carried publish reference
+            val generation = Actions.probe_generation_path store carried reference
+            val pairs = ListPair.zipEq (saved_chain, states)
+          in
+            assert "carrying a legacy failed point preserves the dependency heap from its recorded parent"
+              (Actions.probe_deps_heap generation states =
+                 Option.map #2 (List.find (fn (path, _) => path = heap) pairs))
+          end)
+      end
     val deps_output_key = #deps_output_key state
     val children = ref 0
     fun run policy (action : Base.theory_action) text (point : Actions.failed_point_resume) observe =

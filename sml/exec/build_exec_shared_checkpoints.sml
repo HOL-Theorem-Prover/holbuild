@@ -855,11 +855,8 @@ struct
                 then SOME state else best
               fun resume ({boundary, files, modules, parents, ...} : state) : edit_state =
                 let
-                  val chain = List.mapPartial
-                    (fn (name, sha) => if String.isSuffix ".ok" name then NONE else SOME (path sha)) files
-                  val deps_heap = Option.map (path o #2)
-                    (List.find (fn (name, _) => Path.file name = "deps_loaded.save") files)
-                in {resume = TheoryActions.CheckedContext {boundary = boundary, chain = chain, deps_heap = deps_heap},
+                  val {restored, deps_heap} = TheoryActions.checked_context_ancestry path files
+                in {resume = TheoryActions.CheckedContext {boundary = boundary, chain = restored, deps_heap = deps_heap},
                     modules = modules, parents = parents}
                 end
             in Option.map resume (List.foldl deepest NONE candidates) end

@@ -87,11 +87,11 @@ fun touch_dir dir = Posix.FileSys.utime (dir, NONE) handle OS.SysErr _ => ()
 
 (* Only Poly/ML states are linked: the run writes a failed prefix's .meta and
    .prefix in place. *)
-fun write_store_blob_using install existing store heap sha write =
+fun write_store_blob_using exists install existing store heap sha write =
   let
     val dst = store_path store heap sha
   in
-    if Storage.file_exists dst then existing
+    if exists dst then existing
     else
       let val tmp = store_temp dst
       in
@@ -102,7 +102,15 @@ fun write_store_blob_using install existing store heap sha write =
       end
   end
 
-val write_store_blob = write_store_blob_using FS.rename ()
+val write_store_blob = write_store_blob_using Storage.file_exists FS.rename ()
+
+fun checked_state_exists path =
+  let val stat = Posix.FileSys.lstat path
+  in
+    if Posix.FileSys.ST.isReg stat andalso FS.access (path, [FS.A_READ]) then true
+    else raise Base.Error ("checked state is not a readable regular file: " ^ path)
+  end
+  handle e as OS.SysErr _ => if HolbuildFileUtil.missing_entry e then false else raise e
 
 local
   val publish_mutex = Mutex.mutex ()
@@ -111,7 +119,7 @@ fun install_checked_state (paths as {old, new}) =
   let
     fun install () =
       HolbuildFileLock.with_exclusive_path_wait {path = new ^ ".lock"} (fn () =>
-        if Storage.file_exists new then (Base.remove_file old; false) else (FS.rename paths; true))
+        if checked_state_exists new then (Base.remove_file old; false) else (FS.rename paths; true))
   in
     Mutex.lock publish_mutex;
     (install () handle e => (Mutex.unlock publish_mutex; raise e))
@@ -119,7 +127,7 @@ fun install_checked_state (paths as {old, new}) =
   end
 end
 
-val write_checked_state = write_store_blob_using install_checked_state false
+val write_checked_state = write_store_blob_using checked_state_exists install_checked_state false
 
 fun store_put store heap {sha, src, save} =
   write_store_blob store heap sha (if save then Base.link_or_copy_file src else Base.copy_binary src)
@@ -212,10 +220,30 @@ fun saved_chain restored point =
       end
   in descend point end
 
+fun is_deps_heap_name path = Path.file path = "deps_loaded.save"
+
 fun identifies_deps_heap deps_heap path =
   case deps_heap of
       SOME real => FS.fullPath path = real
-    | NONE => Path.file path = "deps_loaded.save"
+    | NONE => is_deps_heap_name path
+
+fun deps_heap_from_chain [] = NONE
+  | deps_heap_from_chain (path :: parents) =
+      let
+        fun parent _ [] = NONE
+          | parent child (next :: rest) =
+              if Option.getOpt (Option.map is_deps_heap_name (PolyML.SaveState.showParent child), false)
+              then SOME next else parent next rest
+      in
+        case List.find is_deps_heap_name (path :: parents) of
+            SOME heap => SOME heap
+          | NONE => parent path parents
+      end
+
+fun checked_context_ancestry path files =
+  {restored = List.mapPartial (fn (name, sha) =>
+     if String.isSuffix ".ok" name then NONE else SOME (path sha)) files,
+   deps_heap = Option.map (path o #2) (List.find (is_deps_heap_name o #1) files)}
 
 fun checkpoint_publisher store family base =
   let
@@ -458,7 +486,8 @@ fun publish_probe_point store family publish_chain {restored, deps_heap} sidecar
       let
         val chain = saved_chain restored (base ^ ".save")
         val shas = map Path.file (publish_chain chain)
-        val deps_heap = Option.map FS.fullPath deps_heap
+        val deps_heap = Option.map FS.fullPath (case deps_heap of
+            SOME heap => SOME heap | NONE => deps_heap_from_chain chain)
         val role = Option.map #2
           (List.find (identifies_deps_heap deps_heap o #1) (ListPair.zipEq (chain, shas)))
         val modules =
@@ -556,7 +585,8 @@ fun carry_probe_generation store previous family publish_chain reference =
         val paths = map (store_path store previous) states
         val shas = map Path.file (publish_chain paths)
         val metadata = List.filter (not o String.isPrefix "state ") lines
-        val deps_heap = probe_deps_heap old states
+        val deps_heap = case probe_deps_heap old states of
+            SOME sha => SOME sha | NONE => Option.map Path.file (deps_heap_from_chain paths)
         val role = Option.map #2 (List.find (fn (sha, _) => SOME sha = deps_heap) (ListPair.zipEq (states, shas)))
       in (map (fn sha => "state " ^ sha) shas @ metadata, role) end
     val _ = publish_probe_generation generation contents

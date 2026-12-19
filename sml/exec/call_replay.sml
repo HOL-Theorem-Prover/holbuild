@@ -160,7 +160,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
     val start = Path.concat (stage, Base.script_start_file)
     val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
     val generated = Path.concat (stage, Base.generated_script_file)
-    fun run boundary chain =
+    fun run boundary chain deps_heap =
       let
         val _ = check ()
         val _ = Base.write_plain_preload (map (Base.theory_load_line root) (#loads action)) preload
@@ -185,7 +185,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
               val lines = if Storage.file_exists handles then List.filter saved (Base.probe_handles
                 (Base.read_probe_sidecar handles Base.proof_log_footer_limit Base.proof_log_footer_overflow)) else []
               val publish_chain = Actions.checkpoint_publisher store family (TC.base_state tc)
-              val ancestry = {restored = rev chain, deps_heap = NONE}
+              val ancestry = {restored = rev chain, deps_heap = deps_heap}
               val _ = List.app (Actions.publish_probe_handle store family publish_chain ancestry points) lines
               val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc
                 {store = store, family = family, handles = lines, stop = check} attempt) remote
@@ -198,7 +198,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         val present = OS.FileSys.isDir resident_root handle OS.SysErr _ => false
       in
         case if present then cutoff else NONE of
-            NONE => run 0 []
+            NONE => run 0 [] NONE
           | SOME cone =>
               let
                 val heap_key = Shared.shared_heap_key tc resident_root action
@@ -209,13 +209,14 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                   let
                     fun try_state ({boundary, files, modules, ...} : Checked.state) =
                       let
-                        val chain = List.rev (List.mapPartial (fn (name, sha) =>
-                          if String.isSuffix ".ok" name then NONE else SOME (Actions.store_path store (#family record) sha)) files)
+                        val {restored, deps_heap} =
+                          Actions.checked_context_ancestry (Actions.store_path store (#family record)) files
+                        val chain = rev restored
                         val launched = ref false
                       in
                         SOME (HolbuildSavedPoint.with_modules check NONE chain modules
                           (fn () => (launched := true;
-                            TC.time_phase "call-replay-context" (fn () => run boundary chain))))
+                            TC.time_phase "call-replay-context" (fn () => run boundary chain deps_heap))))
                         handle RestoreFailed => NONE
                              | e as HolbuildSavedPoint.Unavailable _ => if !launched then raise e else NONE
                       end
@@ -235,9 +236,9 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                   in
                     HolbuildCache.with_module_store_pin (Base.module_store tc) check (fn () =>
                       case Local.restore_local_heap ignore location base checkpoints action of
-                          SOME _ => (TC.time_phase "call-replay-deps" (fn () => run 0 (rev (Actions.saved_chain [] path)))
-                                     handle RestoreFailed => run 0 [])
-                        | NONE => run 0 [])
+                          SOME _ => (TC.time_phase "call-replay-deps" (fn () => run 0 (rev (Actions.saved_chain [] path)) (SOME path))
+                                     handle RestoreFailed => run 0 [] NONE)
+                        | NONE => run 0 [] NONE)
                   end
               in
                 if placeholders then from_deps ()
