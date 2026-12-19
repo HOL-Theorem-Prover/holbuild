@@ -865,7 +865,7 @@ run\-action [\-\-remote\-exec URL [\-\-remote\-only] [\-\-prefer\-host HOST]]
     \-\-outputs\-dir D [\-\-profile P] \-\-script S [\-\-support F]...
     [\-\-input SHA256|RUN_KEY:OUTPUT]... [\-\-load L]... [\-\-stage T]...
     (\-\-output N... | \-\-streams) [\-\-option timeout=SECONDS]
-    [\-\-closure] [\-\-priority N] TARGET...
+    [\-\-toolchain\-exact SHA256] [\-\-closure] [\-\-priority N] TARGET...
 run\-action \-\-fetch\-only \-\-outputs\-dir D \-\-script S ... TARGET...
 run\-action \-\-export\-only \-\-script S ... TARGET...
 .fi
@@ -951,6 +951,13 @@ The coordinator's memory profile for the batch.
 .TP
 .BI \-\-prefer\-host " HOST"
 Prefer a fleet worker on this host.
+.TP
+.BI \-\-toolchain\-exact " SHA256"
+Include the target HOL executable and base state digest in the run key.
+On a cache miss, the worker must have that exact toolchain.
+Use the digest from
+.B plan \-\-json
+or from a fleet marked-build action receipt.
 .TP
 .B \-\-fetch\-only
 Fetch cached outputs without running the script.

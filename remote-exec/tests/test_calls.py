@@ -499,11 +499,15 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
     assert incomplete.status_code == 409 and incomplete.json()["detail"] == "receipt_not_terminal"
 
 
-@pytest.mark.parametrize("settle", ["ready", "export_error", "lease_lost", "build_in_flight"])
+@pytest.mark.parametrize(
+    "settle", ["ready", "legacy_ready", "ready_expired", "export_error", "lease_lost", "build_in_flight"]
+)
 async def test_passing_edit_holds_only_its_ordinary_spec(
     http: httpx.AsyncClient, cache, coordinator: Coordinator, settle: str
 ) -> None:
     checkout = sha256(b"checkout").hexdigest()
+    published = settle in ("ready", "legacy_ready", "ready_expired")
+    runtime = None if settle == "legacy_ready" else spec("edit-runtime")
     record = sha256(b"record").hexdigest()
     seed = await save_point(http, cache, "seed", checkout=checkout)
     source = b"Theory edited\n"
@@ -572,14 +576,14 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
     same = await submit_text(http, text)
     assert await claim(http) is None
     assert (await batch(http, same))["actions"][0]["held_by"] == call_id
-    if settle == "ready":
+    if published:
         other = await submit_text(http, text.replace(descriptor, spec("dependency spec")))
         claim_other = await claim(http)
         assert claim_other is not None and claim_other["batch_id"] == other
         assert await claim(http) is None
 
     times = {"export": 5, "publish": 2}
-    if settle == "ready":
+    if published:
         times["passed_to_ready"] = 10
     outputs = {
         "dat_digest": "f" * 40,
@@ -589,7 +593,7 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
         "uo_sha256": "4" * 64,
         "extras": {"extra": "5" * 64},
     }
-    if settle == "ready":
+    if published:
         cache.keys.add(ac_key("edited"))
         assert (
             await post(
@@ -604,11 +608,15 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
                     "proof_attempt": "F" * 16,
                     "proof_deps": "b" * 64,
                     "heap_key": "c" * 64,
+                    **({"toolchain_exact": runtime} if runtime is not None else {}),
                 },
             )
         ).is_success
         assert (await batch(http, same))["actions"][0]["held_by"] == call_id
-        assert (await finish(http, call_id, attempt)).is_success
+        if settle == "ready_expired":
+            await expire(coordinator, attempt, previous_image=False)
+        else:
+            assert (await finish(http, call_id, attempt)).is_success
     elif settle == "export_error":
         assert (
             await post(
@@ -654,26 +662,31 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
     assert (receipt["state"], receipt["outcome"], receipt["verdict"]) == ("done", "on_host", "passed")
     assert (receipt["input_key"], receipt["spec_sha256"]) == (key, descriptor)
     assert receipt["target_host"] == receipt["answering_host"] == "saver"
-    assert receipt["outputs"] == (outputs if settle == "ready" else None)
+    assert receipt["outputs"] == (outputs if published else None)
     (attempt_receipt,) = receipt["attempts"]
     assert attempt_receipt["attempt_token"] == attempt
     assert attempt_receipt["host"] == "saver"
-    assert attempt_receipt["outcome"] == ("expired" if settle == "lease_lost" else "done")
+    assert attempt_receipt["outcome"] == ("expired" if settle in ("ready_expired", "lease_lost") else "done")
     assert attempt_receipt["leased_seconds"] >= 0
     assert (await collect(http, call_id, tail["cursor"])).json()["collected"]
     assert (await http.get(receipt_path, headers=CLIENT)).json() == receipt
-    if settle == "ready":
+    if published:
         assert publication["status"] == "ready"
         assert publication["outputs"] == outputs
         await coordinator.released()
         peer = (await batch(http, same))["actions"][0]
         assert (peer["state"], peer["attempts"], peer["outputs"]) == ("done", 0, outputs)
         assert peer["heap_key"] == "c" * 64
-        point = Point(call_id, attempt, "edited", file=file)
+        assert peer["toolchain_exact"] == runtime
+        assert peer["proof_lease"] == attempt
+        assert peer["proof_source"] == {"file": file, "deps": "b" * 64}
+        point = Point(call_id, peer["proof_lease"], "edited", file=peer["proof_source"]["file"])
         followup = await start_call(http, point.request(str(uuid4())))
         grant = await call_claim(http)
         assert grant.json()["call_id"] == followup
         assert grant.json()["source_spec_sha256"] == descriptor
+        assert (await finish(http, followup, grant.json()["attempt_token"])).is_success
+        assert (await follow(http, followup))[-1]["state"] == "done"
     else:
         assert publication["status"] == "not_stored"
         assert publication["error"] and "outputs" not in publication
@@ -1559,6 +1572,47 @@ async def test_call_demand_starts_and_keeps_burst_capacity_without_warm_workers(
     assert running.counts.running_standard == running.desired_burst_workers == 1
     await finish(http, call_id, granted.json()["attempt_token"])
     assert (await coordinator.queue()).counts.running_standard == 0
+
+
+@pytest.mark.parametrize("status", ["built", "cached"])
+async def test_marked_result_exposes_the_runtime_of_its_proof_source(
+    http, coordinator: Coordinator, status: str
+) -> None:
+    copy = await submit(http, ["point"])
+    retried = await claim(http)
+    assert retried is not None
+    batch_id = await submit(http, ["point"], priority=1)
+    retry = result("point", "failed", "internal", phase_ms="started:1,finished:10")
+    assert (await complete(http, retried["attempt_token"], retry)).is_success
+    [waiting] = (await batch(http, copy))["actions"]
+    assert waiting["state"] == "ready" and waiting["timings"]["started"] == 1
+    lease = await claim(http)
+    assert lease is not None and lease["batch_id"] == batch_id
+    assert await claim(http) is None
+    point = Point(batch_id, lease["attempt_token"])
+    runtime = spec("exact-toolchain")
+    record = result(
+        "point",
+        status,
+        toolchain_exact=runtime,
+        proof_attempt="4EE47A86620A764F",
+        proof_source=f"{point.file} {point.deps}",
+    )
+    if status == "cached":
+        record = record.split("log=")[0]
+    assert (await complete(http, point.attempt, record)).status_code == 200
+    await coordinator.released()
+    for completed in (batch_id, copy):
+        [action] = (await batch(http, completed))["actions"]
+        assert action["state"] == "done"
+        assert action["proof_attempt"] == "4EE47A86620A764F"
+        assert action["proof_lease"] == point.attempt
+        assert action["toolchain_exact"] == runtime
+        assert action["proof_source"] == {"file": point.file, "deps": point.deps}
+    assert action["timings"] is None
+    request = replace(point, attempt=action["proof_lease"]).request("exact-toolchain")
+    call_id = await start_call(http, request)
+    await take_call(http, call_id)
 
 
 async def test_a_revoked_source_result_preserves_the_identity_of_its_saved_point(http) -> None:

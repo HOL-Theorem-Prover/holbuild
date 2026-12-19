@@ -202,7 +202,23 @@ def batch_page(since: datetime, until: datetime) -> sa.Select[tuple[str, str, bo
 
 
 def action_page(ids: list[UUID]) -> sa.Select[tuple[str]]:
-    return sa.select(r.actions).where(r.action_batch.in_(ids)).order_by(r.action_batch, r.action_key)
+    return (
+        sa.select(
+            r.action_batch,
+            r.action_key,
+            r.action_ac_key,
+            r.action_spec,
+            r.action_theory,
+            r.action_class,
+            r.action_tier,
+            r.action_depth,
+            r.action_descendants,
+            r.action_state,
+            r.action_ready,
+        )
+        .where(r.action_batch.in_(ids))
+        .order_by(r.action_batch, r.action_key)
+    )
 
 
 def edge_page(ids: list[UUID]) -> sa.Select[tuple[str]]:

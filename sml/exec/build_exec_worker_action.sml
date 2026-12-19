@@ -189,6 +189,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val log_required = ref false
     val marked_checkout = ref (NONE : {package : string, relative_path : string} option)
     val marked_spec = ref ""
+    val marked_toolchain = ref NONE
     val fallback = ref NONE
     (* The records of the dependencies a light hydrate didn't install,
        until they are. *)
@@ -706,12 +707,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           [("started", Time.toMilliseconds start),
            ("finished", Time.toMilliseconds finished)] @
           (if !theory_action then [("rebuilt", if status = "built" then 1 else 0)] else [])
+        val proof = if status = "cached" orelse isSome log then !Base.proof_source else NONE
+        val toolchain_exact = if isSome proof then Option.map Base.exact_toolchain_key (!marked_toolchain) else NONE
         val text =
           Diagnostics.result_text (spec_sha256, !input_key)
             {status = status, failure = failure, memory_cause = !Diagnostics.memory_cause, wall_ms = wall_ms, phases = phases,
              peak = !peak, log = log, log_inline = inline_log_hex failure log log_path, log_error = !log_error,
              fallback = !fallback, pending = pending,
-             proof = if status = "cached" orelse isSome log then !Base.proof_source else NONE,
+             proof = proof, toolchain_exact = toolchain_exact,
              proof_attempt = attempt_id, heap_key = !result_heap_key,
              deps_heap = !launched_deps_heap, outputs = if isSome failure then NONE else !outputs}
       in
@@ -744,7 +747,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
        empty_writable true;
        List.app Base.ensure_dir (root :: checkpoint_root :: writable_dirs);
        Base.write_text resident_marker "")
-    fun verified_toolchain resolve expected kind =
+    fun verified_toolchain resolve exact expected kind =
       let
         val tc = resolve ()
           handle e as HolbuildRemoteCache.Unavailable _ => raise e
@@ -752,6 +755,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                (* Host trust or launch failures are retryable. *)
                | HolbuildActionSandbox.Error msg => raise Inputs.action_failed Inputs.InternalFailure msg
                | e => raise Inputs.action_failed Inputs.ToolchainFailure (General.exnMessage e)
+        val _ = Run.require_exact_toolchain tc exact
       in
         if HolbuildToolchain.action_toolchain_key tc Base.exact_toolchain_key = expected () then tc
         else raise Inputs.ActionFailed (Inputs.ToolchainFailure, "the toolchain's identity does not match the " ^ kind ^ " text")
@@ -772,7 +776,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               then raise Edit.Decline (Edit.StaleSeed, "the seed is for a different theory")
               else ()
           in spec end)
-        val tc = verified_toolchain (fn () => toolchain (#toolchain seed))
+        val tc = verified_toolchain (fn () => toolchain (#toolchain seed)) NONE
                    (fn () => Inputs.action_text_value seed "toolchain") "edit seed"
         val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
         val identity = {package = #package seed, relative_path = #path (#source seed)}
@@ -907,6 +911,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                              "\"outputs\":" ^ valOf (!outputs),
                              Json.json_string_field "proof_attempt" attempt_id,
                              Json.json_string_field "proof_deps" (#2 (valOf (!Base.proof_source)))] @
+                            Json.json_optional_string_field "toolchain_exact"
+                              (Option.map Base.exact_toolchain_key (!marked_toolchain)) @
                             Json.json_optional_string_field "heap_key" (!result_heap_key) @
                             Json.json_optional_string_field "log" (Option.map #1 (!published_log))
             in
@@ -970,7 +976,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           let
             val _ = check_cancelled ()
             val tc = verified_toolchain
-              (fn () => toolchain (#toolchain spec)) (fn () => Run.run_text_value spec "toolchain") "run"
+              (fn () => toolchain (#toolchain spec)) (#toolchain_exact spec)
+              (fn () => Run.run_text_value spec "toolchain") "run"
             val log = OS.Path.concat(root, ".holbuild/run.log")
             fun record_usage {cpu_ms, peak_mb} =
               (peak := SOME peak_mb; phases := ("holcpu", cpu_ms) :: !phases)
@@ -1029,8 +1036,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val tc = case prepared of
             SOME (_, tc) => tc
           | NONE => verified_toolchain
-          (fn () => phase "toolchain" (fn () => toolchain (#toolchain spec)))
+          (fn () => phase "toolchain" (fn () => toolchain (#toolchain spec))) NONE
           (fn () => Inputs.action_text_value spec "toolchain") "action"
+        val _ = if #probe_points spec then marked_toolchain := SOME tc else ()
         (* The client marks what only it knows (targets, --all-checkpoints);
            what the spec shows is checked here too, so an ineligible spec builds plain. *)
         val pipelined =

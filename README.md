@@ -2187,6 +2187,7 @@ the same specs, then removes its local copies. The run key is the SHA-256 of the
 ```text
 holbuild-run-v1
 toolchain=<semantic toolchain key>
+toolchain-exact=<SHA256>                 (only with --toolchain-exact)
 context=<package>:<logical>@<input_key>   (or context=HOL:<logical>)
 context-input-layout=package-v1          (only contexts declaring extra inputs)
 script=<sha256>
@@ -2201,7 +2202,8 @@ The toolchain key fixes HOL's own theories and libraries, so they carry no
 key of their own. Options such as the timeout stay out of the key: a longer
 timeout doesn't make a new run. The input-layout marker distinguishes runs
 with staged declared inputs from earlier runs that could not read those files.
-Input-free and HOL context run keys are unchanged. A run's result is stored, like a theory's,
+Input-free and HOL context run keys are unchanged when no exact digest is given.
+A run's result is stored, like a theory's,
 under `ac-key = sha256("holbuild-remote-ac-v1\n" ^ run_key ^ "\n")`.
 
 A run spec names no path on the exporting machine:
@@ -3142,7 +3144,7 @@ holbuild --remote-cache https://cache.example.org run-action \
   --remote-exec https://exec.example.org [--remote-only] --outputs-dir out \
   [--profile P] --script run.sml [--support F]... [--load L]... [--stage T]... \
   [--input SHA256|RUN_KEY:OUTPUT]... [--prefer-host HOST] \
-  (--output N... | --streams) [--option timeout=SECONDS] [--closure] \
+  [--toolchain-exact SHA256] (--output N... | --streams) [--option timeout=SECONDS] [--closure] \
   [--held FILE] [--priority N] TARGET...
 ```
 
@@ -3158,6 +3160,15 @@ The coordinator waits for named producers and joins concurrent submissions
 of the same output-producing run. Both waits happen before taking a worker
 slot. `--prefer-host` gives the named worker host a short head start to
 claim the run. Another host fetches its inputs by hash.
+
+For outputs tied to the installed HOL runtime, such as a Poly/ML
+dependent module, pass `--toolchain-exact SHA256` with the digest of
+the toolchain that will load the output. Use `toolchain.exact_key` from
+`holbuild plan --json` for a local toolchain or `toolchain_exact` from
+a fleet marked-build action receipt. The digest enters the run key in
+all modes, including `--export-only` and `--fetch-only`. A cache miss
+requires a worker with that exact toolchain. With a fleet receipt,
+`--prefer-host` can give the originating host a head start.
 
 Without a coordinator, `run-action` uses the same keys and script runner
 with the local cache. Concurrent local submissions sharing that cache
