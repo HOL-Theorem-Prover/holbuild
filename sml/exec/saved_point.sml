@@ -83,10 +83,9 @@ fun with_modules_using check expected_store remote chain modules launch =
         else local_store ()
       end
     val stores = Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, map store loaded))
-    fun module_set references =
-      Redblackset.addList (Redblackset.empty String.compare,
-        map (fn {id, digest, file} => id ^ " " ^ digest ^ " " ^ file) references)
-    val recorded = module_set modules
+    fun module_key id digest file = id ^ " " ^ digest ^ " " ^ file
+    fun module_set keys = Redblackset.addList (Redblackset.empty String.compare, keys)
+    val recorded = module_set (map (fn {id, digest, file} => module_key id digest file) modules)
     fun digest path = HolbuildFileUtil.checked_regular_sha256 check {source = path, copy_to = NONE}
     fun inspect store = HolbuildModuleVerification.inspect_with_stamp
       {store = store, read_id = HolbuildModuleVerification.read_id, read_sha256 = digest}
@@ -100,15 +99,18 @@ fun with_modules_using check expected_store remote chain modules launch =
          val inspector = if Actions.heap_module_name file
                          then List.find (fn (store, _) => store = Path.dir path) inspectors else NONE
          val inspected = Option.mapPartial (fn (_, inspect) => inspect file) inspector
-         fun read_direct () = {sha256 = digest path, id = Actions.module_file_id path}
-         val verified =
-           case inspected of
-               SOME (_, value) => if #id value = SOME id then value else read_direct ()
-             | NONE => read_direct ()
+         val id_hex = Actions.module_id_hex id
+         fun read_direct () =
+           let val sha256 = digest path
+           in if Actions.module_file_id path = SOME id
+              then module_key id_hex sha256 file else unavailable () end
        in
-         if #id verified = SOME id
-         then {id = Actions.module_id_hex id, digest = #sha256 verified, file = file}
-         else unavailable ()
+         case inspected of
+             SOME (_, {id = found, sha256}) =>
+               let val key = module_key id_hex sha256 file
+               in if found = SOME id andalso Redblackset.member (recorded, key)
+                  then key else read_direct () end
+           | NONE => read_direct ()
        end)
       handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()
     fun verify () = Redblackset.equal (recorded, module_set (map module_reference loaded))
