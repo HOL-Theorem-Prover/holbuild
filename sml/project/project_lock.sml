@@ -6,6 +6,7 @@ structure HolbuildProjectLock : sig
   val with_lock: HolbuildProject.t -> string -> (unit -> 'a) -> 'a
   val with_machine_plan:
      HolbuildProject.t -> (unit -> 'a) -> ('a -> 'b) -> 'b
+  val with_machine_run_at: string -> (unit -> unit) -> (unit -> 'a) -> 'a
 end =
 struct
 
@@ -24,8 +25,8 @@ val current_pid_namespace = HolbuildFileLock.current_pid_namespace
 val current_boot_id = HolbuildFileLock.current_boot_id
 val proc_starttime = HolbuildFileLock.proc_starttime
 val owner_summary = HolbuildFileLock.owner_summary
-fun project_lock_path (project : HolbuildProject.t) =
-  Path.concat(Path.concat(HolbuildProject.artifact_root project, ".holbuild/locks"), "project.lock")
+fun project_lock_path_at root = Path.concat(Path.concat(root, ".holbuild/locks"), "project.lock")
+val project_lock_path = project_lock_path_at o HolbuildProject.artifact_root
 
 fun project_lock_owner_path lock = lock ^ ".owner"
 
@@ -91,6 +92,13 @@ fun with_held_lock lock f =
      raise e)
 
 fun with_lock project command f = with_held_lock (acquire project command) f
+
+fun with_machine_run_at root check run =
+  let
+    val path = project_lock_path_at root
+    val _ = Lock.remove_obsolete_lock_dir "project" path
+    val lock = Lock.acquire_shared_path_wait_checked check {path = path}
+  in (run () before Lock.release lock) handle e => (Lock.release lock; raise e) end
 
 fun with_machine_plan project prepare run =
   let

@@ -20,6 +20,15 @@ structure LocalLib = struct val used = true end
 SML
 mkdir -p src/generated
 printf '%s\n' 'structure OffGraph = struct end' > src/generated/OffGraph.sml
+cat > src/WriterScript.sml <<'SML'
+Theory Writer
+Ancestors bool
+
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["takeover.txt"];
+val _ = let val out = TextIO.openOut "takeover.txt"
+        in TextIO.output (out, "writer\n"); TextIO.closeOut out end;
+SML
 cat > src/TargetScript.sml <<'SML'
 Theory Target
 Ancestors Parent
@@ -32,6 +41,12 @@ val delayed_load = load;
 fun slow tac goal = (OS.Process.sleep (Time.fromMilliseconds 50); tac goal);
 val _ = TextIO.closeIn (TextIO.openIn "../data/value");
 val _ = Theory.add_ML_dependency ("Off" ^ "Graph");
+val _ = Theory.register_hook ("wait before export", fn TheoryDelta.ExportTheory "Target" =>
+  (case OS.Process.getEnv "HOLBUILD_TEST_TAKEOVER_EXPORT_RELEASE" of
+      NONE => ()
+    | SOME path => (TextIO.closeOut (TextIO.openOut (path ^ ".ready"));
+                    while not (OS.FileSys.access (path, [])) do OS.Process.sleep (Time.fromMilliseconds 10)))
+  | _ => ());
 
 Theorem first: T
 Proof
@@ -102,7 +117,8 @@ def loaded_heap(events):
 
 
 original_text = source.read_text()
-original = plan()
+handoff = work / "target.handoff"
+original = plan("--plan-out", str(handoff))
 cone_root = work / "cones"
 parent_descriptor = plan(target="ParentTheory")
 assert not parent_descriptor["target"]
@@ -110,7 +126,7 @@ assert run_full(parent_descriptor, "--write-cone-index", str(cone_root))[-1]["ty
 check_parent = plan("--check-only", target="ParentTheory")
 assert run_full(check_parent, "--check-only", "--force=theory",
                 "--session-checkpoints", str(work / "check-parent-session"))[-1]["type"] == "outputs"
-initial = run_full(original, "--write-cone-index", str(cone_root))
+initial = run_full(original, "--plan", str(handoff), "--write-cone-index", str(cone_root))
 receipt = emitted_cone(initial)
 cone = Path(receipt["path"])
 metadata, = Path(".holbuild").rglob("TargetScript.sml.key")
@@ -159,7 +175,7 @@ assert {path.name for path in warm_artifacts} >= {
 assert target_artifacts(Path.cwd()) == warm_artifacts
 target_loads = [text for path, text in warm_artifacts.items() if path.name == "TargetTheory.uo"]
 assert all(any(line.endswith(b"/src/generated/OffGraph") for line in text.splitlines()) for text in target_loads)
-assert len(list((cone_root / "loads").glob("*/OffGraph"))) == 1
+assert len(list((cone_root / "loads").glob("*/modules/OffGraph"))) == 1
 
 
 def fallback(node, reason, *args, **options):
@@ -376,6 +392,49 @@ assert not metadata.exists()
 source.write_text(extra_text)
 subprocess.run([*base, "build", "TargetTheory"], check=True, capture_output=True, timeout=60)
 assert Path("src/result.txt").read_bytes() == b"saved\n"
+
+writer_source = Path("src/WriterScript.sml")
+writer_text = writer_source.read_text()
+subprocess.run([*base, "build", "WriterTheory"], check=True, capture_output=True, timeout=60)
+writer_metadata, = Path(".holbuild/dep").rglob("WriterScript.sml.key")
+takeover = Path("src/takeover.txt")
+assert takeover.read_bytes() == b"writer\n" and writer_metadata.is_file()
+release = work / "release-takeover-export"
+takeover_text = edited_text + extra_text[len(edited_text):].replace("result.txt", "takeover.txt")
+source.write_text(takeover_text)
+code, events, log = run_saved(plan(), cwd=Path.cwd())
+assert code == 3 and events[-1]["type"] == "incremental_fallback", (events, log)
+assert events[-1]["reason"] == "dependencies_changed" and "already owned" in events[-1]["detail"], events
+assert not any(event["type"] == "verdict" for event in events), events
+writer_source.write_text("Theory Writer\nAncestors bool\n")
+takeover_node = plan()
+receipt_path = work / "takeover-events"
+with receipt_path.open("w") as sink, subprocess.Popen(
+    command(takeover_node, "--cone-index", str(cone)), stdout=sink, stderr=subprocess.PIPE, text=True,
+    env={**os.environ, "HOLBUILD_TEST_TAKEOVER_EXPORT_RELEASE": str(release)},
+) as proc:
+    try:
+        ready = release.with_suffix(".ready")
+        deadline = time.monotonic() + 30
+        while not ready.is_file() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.is_file() and proc.poll() is None, receipt_path.read_text()
+        competing_build = subprocess.run([*base, "build", "WriterTheory"], capture_output=True, text=True, timeout=30)
+        assert competing_build.returncode != 0 and "already being modified" in competing_build.stderr, competing_build
+    finally:
+        release.touch()
+        try:
+            _, log = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+assert proc.returncode == 0 and takeover.read_bytes() == b"saved\n", (receipt_path.read_text(), log)
+assert not writer_metadata.exists()
+writer_source.write_text(writer_text)
+source.write_text(edited_text)
+subprocess.run([*base, "build", "WriterTheory"], check=True, capture_output=True, timeout=60)
+assert takeover.read_bytes() == b"writer\n"
 
 # A parseable export with a wrong parent must fail publication even though HOL
 # ran every declaration and reported the correct parents for the live theory.

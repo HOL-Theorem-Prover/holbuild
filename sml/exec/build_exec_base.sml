@@ -1267,7 +1267,6 @@ fun theory_outputs node =
 fun project_artifact_root project = HolbuildProject.artifact_root project
 
 fun build_metadata_root_at root = Path.concat(root, ".holbuild/dep")
-val build_metadata_root = build_metadata_root_at o project_artifact_root
 
 fun build_metadata_path_at root {package, source} =
   Path.concat(Path.concat(build_metadata_root_at root, package), source ^ ".key")
@@ -1294,21 +1293,18 @@ fun extra_output_owner_text (ExtraOutputOwner {package, source, logical}) =
 fun extra_output_registry_path_exists path =
   FS.access(path, []) handle OS.SysErr _ => false
 
-fun extra_output_registry_root project =
-  Path.concat(project_artifact_root project, ".holbuild/extra-outputs")
+fun extra_output_registry_root root = Path.concat(root, ".holbuild/extra-outputs")
 
-fun extra_output_claim_path project output =
-  Path.concat(Path.concat(extra_output_registry_root project, "owners"),
+fun extra_output_claim_path root output =
+  Path.concat(Path.concat(extra_output_registry_root root, "owners"),
               HolbuildHash.string_sha256 output ^ ".owner")
 
-fun extra_output_action_path project node =
-  let
-    val ExtraOutputOwner {package, source, ...} = extra_output_owner node
-    val identity = package ^ "\000" ^ source
-  in
-    Path.concat(Path.concat(extra_output_registry_root project, "actions"),
-                HolbuildHash.string_sha256 identity ^ ".outputs")
-  end
+fun extra_output_owner_key (ExtraOutputOwner {package, source, ...}) =
+  HolbuildHash.string_sha256 (package ^ "\000" ^ source)
+
+fun extra_output_action_path root owner =
+  Path.concat(Path.concat(extra_output_registry_root root, "actions"),
+              extra_output_owner_key owner ^ ".outputs")
 
 fun extra_output_owner_fields (ExtraOutputOwner {package, source, logical}) =
   [package, source, logical]
@@ -1364,18 +1360,18 @@ fun parse_extra_output_action path expected_owner text =
            | _ => raise Error ("invalid extra-output action record: " ^ path))
     | _ => raise Error ("invalid extra-output action record: " ^ path)
 
-fun recorded_extra_outputs project node =
-  let val path = extra_output_action_path project node
+fun recorded_extra_outputs_at root owner =
+  let val path = extra_output_action_path root owner
   in
     if not (extra_output_registry_path_exists path) then []
-    else
-      let val outputs = parse_extra_output_action path (extra_output_owner node) (read_text path)
-      in
-        if package node = HolbuildProject.root_package_name project then outputs
-        else
-          List.filter (String.isPrefix (HolbuildBuildPlan.extra_output_path node "." ^ "/") o normalize_path)
-            outputs
-      end
+    else parse_extra_output_action path owner (read_text path)
+  end
+
+fun recorded_extra_outputs project node =
+  let val outputs = recorded_extra_outputs_at (project_artifact_root project) (extra_output_owner node)
+  in
+    if package node = HolbuildProject.root_package_name project then outputs
+    else List.filter (String.isPrefix (HolbuildBuildPlan.extra_output_path node "." ^ "/") o normalize_path) outputs
   end
 
 fun member_string value values = List.exists (fn existing => existing = value) values
@@ -1383,10 +1379,10 @@ fun member_string value values = List.exists (fn existing => existing = value) v
 local
   val claim_mutex = Mutex.mutex ()
 
-  fun with_claim_lock project f =
+  fun with_claim_lock root f =
     (Mutex.lock claim_mutex;
      (HolbuildFileLock.with_exclusive_path_wait
-        {path = Path.concat (extra_output_registry_root project, "registry.lock")} f
+        {path = Path.concat (extra_output_registry_root root, "registry.lock")} f
       handle e => (Mutex.unlock claim_mutex; raise e))
      before Mutex.unlock claim_mutex)
 
@@ -1401,10 +1397,10 @@ local
 
   (* Once another theory can replace these bytes, the old theory must restore
      its outputs if it returns with the same input key. *)
-  fun invalidate_owner_metadata project (ExtraOutputOwner {package, source, ...}) =
+  fun invalidate_owner_metadata root (ExtraOutputOwner {package, source, ...}) =
     let
-      val path = normalize_path (build_metadata_path project {package = package, source = source})
-      val root = normalize_path (build_metadata_root project)
+      val path = normalize_path (build_metadata_path_at root {package = package, source = source})
+      val root = normalize_path (build_metadata_root_at root)
     in
       if String.isPrefix (root ^ "/") path then
         (FS.remove path handle e => if HolbuildFileUtil.missing_entry e then () else raise e)
@@ -1412,17 +1408,16 @@ local
     end
 in
 
-fun claim_extra_outputs project plan node outputs =
+fun claim_extra_outputs_at root owner still_declares outputs =
   let
-    val owner = extra_output_owner node
     fun change output =
-      let val path = extra_output_claim_path project output
+      let val path = extra_output_claim_path root output
       in
         case read_extra_output_claim path output of
             NONE => SOME (path, output, NONE)
           | SOME existing =>
               if same_extra_output_owner (owner, existing) then NONE
-              else if owner_declares plan existing output then
+              else if still_declares existing output then
                 raise Error ("extra output is already owned: " ^ output ^ " by " ^
                              extra_output_owner_text existing)
               else SOME (path, output, SOME existing)
@@ -1432,7 +1427,7 @@ fun claim_extra_outputs project plan node outputs =
         val changes = List.mapPartial change remaining
         val applied = ref []
         fun apply (entry as (path, output, previous)) =
-          (Option.app (invalidate_owner_metadata project) previous;
+          (Option.app (invalidate_owner_metadata root) previous;
            write_text path (extra_output_claim_text owner output);
            applied := entry :: !applied)
         fun undo (path, _, NONE) = remove_file path
@@ -1447,20 +1442,23 @@ fun claim_extra_outputs project plan node outputs =
       | scan (remaining as output :: rest) =
           let
             val already_owned =
-              case read_extra_output_claim (extra_output_claim_path project output) output of
+              case read_extra_output_claim (extra_output_claim_path root output) output of
                   SOME existing => same_extra_output_owner (owner, existing)
                 | NONE => false
           in
             if already_owned then scan rest
-            else with_claim_lock project (fn () => update remaining)
+            else with_claim_lock root (fn () => update remaining)
           end
   in
     scan outputs
   end
 
-fun release_extra_output project owner strict output =
-  with_claim_lock project (fn () =>
-    let val claim_path = extra_output_claim_path project output
+fun claim_extra_outputs project plan node =
+  claim_extra_outputs_at (project_artifact_root project) (extra_output_owner node) (owner_declares plan)
+
+fun release_extra_output root owner strict output =
+  with_claim_lock root (fn () =>
+    let val claim_path = extra_output_claim_path root output
     in
       case read_extra_output_claim claim_path output of
           SOME existing =>
@@ -1475,17 +1473,19 @@ fun release_extra_output project owner strict output =
 
 end
 
-fun record_materialized_extra_outputs project node outputs =
+fun record_materialized_extra_outputs_at root owner previous outputs =
   let
-    val owner = extra_output_owner node
-    val previous = recorded_extra_outputs project node
     val obsolete = List.filter (fn output => not (member_string output outputs)) previous
-    val _ = List.app (release_extra_output project owner true) obsolete
-    val action_path = extra_output_action_path project node
+    val _ = List.app (release_extra_output root owner true) obsolete
+    val action_path = extra_output_action_path root owner
   in
     if null outputs then remove_file action_path
     else write_text action_path (extra_output_action_text owner outputs)
   end
+
+fun record_materialized_extra_outputs project node =
+  record_materialized_extra_outputs_at (project_artifact_root project) (extra_output_owner node)
+    (recorded_extra_outputs project node)
 
 (* Drops the ownership claims and action records of the theories of
    PACKAGES, whose extra-output roots were just emptied
@@ -1524,7 +1524,7 @@ fun drop_extra_output_records project packages =
         handle OS.SysErr (msg, _) => raise Error ("could not drop the extra-output records in " ^ dir ^ ": " ^ msg)
              | IO.Io {name, cause, ...} =>
                  raise Error ("could not read " ^ name ^ ": " ^ General.exnMessage cause)
-    val root = extra_output_registry_root project
+    val root = extra_output_registry_root (project_artifact_root project)
   in
     drop_in (Path.concat(root, "owners"));
     drop_in (Path.concat(root, "actions"))
@@ -1559,14 +1559,15 @@ fun reset_extra_output_roots project graph =
 
 fun clean_registered_extra_outputs project plan node =
   let
+    val root = project_artifact_root project
     val owner = extra_output_owner node
     val recorded = recorded_extra_outputs project node
     val current = source_extra_output_paths plan node
     val unrecorded = List.filter (fn output => not (member_string output recorded)) current
-    val _ = List.app (release_extra_output project owner true) recorded
-    val _ = List.app (release_extra_output project owner false) unrecorded
+    val _ = List.app (release_extra_output root owner true) recorded
+    val _ = List.app (release_extra_output root owner false) unrecorded
   in
-    remove_file (extra_output_action_path project node)
+    remove_file (extra_output_action_path root owner)
   end
 
 end

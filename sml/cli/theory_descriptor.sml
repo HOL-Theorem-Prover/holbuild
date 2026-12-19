@@ -1,9 +1,10 @@
 structure HolbuildTheoryDescriptor : sig
   type t
   exception Invalid of string
-  type load_index = {key : string, entries : (string * string) list}
+  type load_index = {key : string, modules : (string * string) list, owners : (string * string) list}
   val plan_load_index : string -> HolbuildBuildPlan.t -> load_index
   val load_index_key : t -> string
+  val extra_output_paths : t -> string list
   type description =
     {root : string, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
      exact_toolchain : string, heap_runtime : string, source_sha256 : string, install_dependencies_first : bool,
@@ -44,7 +45,7 @@ struct
   exception Invalid of string
   exception Nonportable
   val format = "holbuild-theory-descriptor-v1"
-  type load_index = {key : string, entries : (string * string) list}
+  type load_index = {key : string, modules : (string * string) list, owners : (string * string) list}
 
   type description =
     {root : string, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
@@ -82,22 +83,35 @@ struct
   fun dependency_timeout_key lines =
     Hash.string_sha256 (HolbuildKVCodec.render ("holbuild-dependency-timeouts-v1" :: lines))
 
+  fun portable path =
+    path <> "" andalso Path.mkCanonical path = path andalso not (Path.isAbsolute path) andalso
+    path <> "." andalso not (List.exists (fn arc => arc = "..") (#arcs (Path.fromString path)))
+
   fun plan_load_index root plan : load_index =
     let
-      val names = Plan.sort_strings (Plan.unique_strings (map Base.logical_name (Plan.universe_nodes plan)))
+      val nodes = Plan.universe_nodes plan
+      val names = Binaryset.listItems (Binaryset.addList (Binaryset.empty String.compare, map Base.logical_name nodes))
       fun entry name =
         Option.map (fn (stem, {tier, package, dir, file}) =>
           (Record.check_text name, Record.line "L" ("" :: map Record.check_text
             [Base.root_relative root stem, Int.toString tier, package, dir, file])))
           (Cache.plan_load_stem plan name)
-      val entries = List.mapPartial entry names
-      val key = Hash.string_sha256 ("holbuild-plan-load-index-v1\n" ^
-        String.concat (map (fn (name, row) => Record.line "N" ["", name] ^ row) entries))
-    in {key = key, entries = entries} end
-
-  fun portable path =
-    path <> "" andalso Path.mkCanonical path = path andalso not (Path.isAbsolute path) andalso
-    path <> "." andalso not (List.exists (fn arc => arc = "..") (#arcs (Path.fromString path)))
+      fun relative path = Path.mkRelative {path = path, relativeTo = root}
+      fun owner (node, acc) =
+        if HolbuildNames.is_theory_source (Plan.source_of node) then
+          let
+            val script = relative (Base.source_file node)
+            val dir = relative (Plan.extra_output_path node ".")
+            val row = if portable script andalso (dir = "." orelse portable dir)
+                      then Record.line "O" ("" :: map Record.check_text [script, dir])
+                      else "X\n"
+          in Binarymap.insert (acc, Base.extra_output_owner_key (Base.extra_output_owner node), row) end
+        else acc
+      val modules = List.mapPartial entry names
+      val owners = Binarymap.listItems (List.foldl owner (Binarymap.mkDict String.compare) nodes)
+      fun rows tag entries = String.concat (map (fn (name, row) => Record.line tag ["", name] ^ row) entries)
+      val key = Hash.string_sha256 ("holbuild-plan-load-index-v1\n" ^ rows "M" modules ^ rows "S" owners)
+    in {key = key, modules = modules, owners = owners} end
 
   fun install_dependencies_first plan node =
     case List.find (fn pkg => HolbuildProject.package_name pkg = Base.package node)
@@ -251,6 +265,7 @@ struct
   fun requires_files (descriptor : t) = #requires_files descriptor
   fun dependency_timeouts (descriptor : t) = #dependency_timeouts descriptor
   fun load_index_key (descriptor : t) = #load_index_key descriptor
+  fun extra_output_paths (descriptor : t) = map #2 (#destinations descriptor)
 
   fun validate (descriptor : t) tc source_sha256 =
     let

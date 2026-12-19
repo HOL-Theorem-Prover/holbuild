@@ -382,10 +382,9 @@ local
     | fallback_reason MissingState = "missing_saved_state"
     | fallback_reason MissingLoad = "missing_load"
 
-  fun execute_saved emit interrupted control (request : request) holdir maxheap {descriptor, cone} =
+  fun execute_saved root emit interrupted control (request : request) holdir maxheap {descriptor, cone} =
     let
       val start = Time.now ()
-      val root = OS.FileSys.getDir ()
       val {input_key, deps_key, inputs_key, package, logical, relative_path, source_file,
            source_name, script_dir, inputs, loads, outputs, extra_outputs} = Descriptor.action descriptor
       val policy = Descriptor.policy descriptor
@@ -411,7 +410,7 @@ local
         let val index = Cone.read cone deps_key
         in Cone.check_timeouts index (Descriptor.dependency_timeouts descriptor); index end
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
-      val resolve_load = Cone.load_resolver cone (Descriptor.load_index_key descriptor)
+      val {load_stem, owner_declares} = Cone.resolver cone (Descriptor.load_index_key descriptor)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
       val scan = HolbuildTheorySpans.scan_with_proof_ir_plans true source_file source
@@ -428,6 +427,8 @@ local
       val stage_root = Storage.stage_root_at root input_key
       val log = Storage.current_build_log (Storage.current_log_dir root (#package action) target)
       val metadata_path = Base.build_metadata_path_at root {package = package, source = relative_path}
+      val owner = Base.ExtraOutputOwner {package = package, source = relative_path, logical = logical}
+      val extra_paths = Descriptor.extra_output_paths descriptor
       val observation = ref (ref Cache.unstarted_child)
       fun observe child = observation := child
       val verdict = ref AwaitingVerdict
@@ -469,11 +470,15 @@ local
                 | SOME detail =>
                     let val (cause, msg) = Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
                     in (SOME cause, msg) end
+            val installs = not (isSome failed orelse Proof.checks_only policy)
+            val _ = if not installs then ()
+                    else (Base.claim_extra_outputs_at root owner owner_declares extra_paths
+                          handle Cone.Invalid detail => raise IncrementalFallback (ChangedDependencies, detail)
+                               | Base.Error detail => raise IncrementalFallback (ChangedDependencies, detail))
           in
             send_verdict (observed_phases true log) handles (String.tokens (fn c => c = #"\n") executions) failed detail;
-            if isSome failed orelse Proof.checks_only policy then ()
-            else (OS.FileSys.remove metadata_path
-                  handle e as OS.SysErr (_, code) => if code = SOME Posix.Error.noent then () else raise e);
+            if installs then (OS.FileSys.remove metadata_path
+                              handle e => if HolbuildFileUtil.missing_entry e then () else raise e) else ();
             if isSome failed then () else export_start := SOME (Time.now ())
           end
       fun verify_dat path =
@@ -558,7 +563,10 @@ local
               let
                 val paths = Actions.action_outputs root action
                 val parents = verify_dat (#data_path paths)
-                val _ = Descriptor.install_outputs descriptor stage resolve_load metadata
+                val _ = Descriptor.install_outputs descriptor stage load_stem metadata
+                val previous = List.filter (String.isPrefix (root ^ "/") o Path.mkCanonical)
+                                 (Base.recorded_extra_outputs_at root owner)
+                val _ = Base.record_materialized_extra_outputs_at root owner previous extra_paths
                 val extras = map (fn name => (name, Base.staged_extra_output_path stage name)) (#extra_outputs action)
                 val manifest = publish_outputs input_key policy target source_file paths parents extras metadata
               in send "outputs" (output_fields start input_key paths verify_dat manifest (Option.map millis (!export_start))) end
@@ -591,7 +599,7 @@ local
                in failed emit (kind failure) detail [] (!Diagnostics.memory_cause); code end)
       val lock = metadata_path ^ ".run.lock"
     in
-      HolbuildFileLock.with_exclusive_path_wait {path = lock} (fn () =>
+      HolbuildFileLock.with_exclusive_path_wait_checked check {path = lock} (fn () =>
         ((build () handle e => report_failure e) before Base.remove_tree stage_root)
         handle e => (Base.remove_tree stage_root; raise e))
     end
@@ -1479,10 +1487,14 @@ fun run interrupted holdir maxheap jobs args =
              (case #source request of
                  Full full => execute_full full
                | Saved saved =>
-                   let fun resume () = execute_saved emit interrupted control request holdir maxheap saved
-                   in case #session_checkpoints request of
-                          SOME path => Base.with_session_checkpoints path resume
-                        | NONE => resume ()
+                   let
+                     val root = OS.FileSys.getDir ()
+                     fun resume () = execute_saved root emit interrupted control request holdir maxheap saved
+                   in
+                     HolbuildProjectLock.with_machine_run_at root check (fn () =>
+                       case #session_checkpoints request of
+                           SOME path => Base.with_session_checkpoints path resume
+                         | NONE => resume ())
                    end)
              handle e => (check (); raise e)
            end

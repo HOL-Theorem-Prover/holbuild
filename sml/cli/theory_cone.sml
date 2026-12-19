@@ -11,7 +11,9 @@ structure HolbuildTheoryCone : sig
   val check_timeouts : t -> string -> unit
   val deps_output_key : t -> string
   val parents_match : HolbuildToolchain.t -> t -> (string * string) list -> bool
-  val load_resolver : t -> string -> string -> (string * HolbuildBuildPlan.load_order) option
+  val resolver : t -> string ->
+    {load_stem : string -> (string * HolbuildBuildPlan.load_order) option,
+     owner_declares : HolbuildBuildExecBase.extra_output_owner -> string -> bool}
 end =
 struct
   structure Descriptor = HolbuildTheoryDescriptor
@@ -71,22 +73,41 @@ struct
     (#deps_output_key (read path deps_key) = deps_output_key andalso List.all (parent_matches tc path) parents)
     handle IO.Io _ => false | OS.SysErr _ => false | Invalid _ => false
 
-  fun load_resolver ({path, ...} : t) index_key =
+  fun resolver ({path, ...} : t) index_key =
     let
       val index = member (Path.dir path) "loads" index_key
-      val _ = if Storage.file_exists index andalso FS.isDir index then ()
-              else raise Invalid "theory load index is unavailable"
+      val modules = Path.concat (index, "modules")
+      val owners = Path.concat (index, "owners")
+      val _ = if List.all (fn dir => Storage.file_exists dir andalso FS.isDir dir) [modules, owners]
+              then () else raise Invalid "theory load index is unavailable"
       val root = FS.getDir ()
-      fun resolve key =
+      fun load_stem key =
         if invalid_name key then NONE
-        else case optional_read (Path.concat (index, key)) of
+        else case optional_read (Path.concat (modules, key)) of
             NONE => NONE
           | SOME text =>
               (case Record.lines_fields text of
                    [["L", stem, tier, package, dir, file], [""]] =>
                      SOME (Base.in_root root stem, {tier = Record.parse_int tier, package = package, dir = dir, file = file})
                  | _ => raise Invalid "invalid dependency cone load")
-    in resolve end
+      fun owner_declares owner output =
+        case optional_read (Path.concat (owners, Base.extra_output_owner_key owner)) of
+            NONE => false
+          | SOME row =>
+              (case Record.lines_fields row of
+                   [["O", script, dir], [""]] =>
+                     let val script = Base.in_root root script
+                         val dir = Base.in_root root dir
+                         val _ = if Storage.file_exists script then ()
+                                 else raise Invalid "previous extra-output owner's source is unavailable"
+                     in
+                       List.exists (fn declaration => Path.mkCanonical (Path.concat (dir, declaration)) = output)
+                         (HolbuildSourceIndex.extra_output_declarations script)
+                     end
+                 | _ => raise Invalid "previous extra-output owner is outside the run root")
+        handle IO.Io _ => raise Invalid "previous extra-output owner cannot be read"
+             | OS.SysErr _ => raise Invalid "previous extra-output owner cannot be read"
+    in {load_stem = load_stem, owner_declares = owner_declares} end
 
   fun publish_directory path populate =
     let
@@ -94,15 +115,20 @@ struct
       val _ = FS.mkDir tmp
     in (populate tmp; FS.rename {old = tmp, new = path}) handle e => (Base.remove_tree tmp; raise e) end
 
-  fun write_load_index directory ({key, entries} : Descriptor.load_index) =
+  fun write_load_index directory ({key, modules, owners} : Descriptor.load_index) =
     let
       val path = member directory "loads" key
       val _ = Base.ensure_parent path
+      fun table parent kind entries =
+        let val dir = Path.concat (parent, kind)
+        in
+          FS.mkDir dir;
+          List.app (fn (key, row) => Base.write_text (Path.concat (dir, name key)) row) entries
+        end
     in
       HolbuildFileLock.with_exclusive_path_wait {path = path ^ ".lock"} (fn () =>
         if not (Storage.file_exists path) then
-          publish_directory path (fn tmp =>
-            List.app (fn (key, row) => Base.write_text (Path.concat (tmp, name key)) row) entries)
+          publish_directory path (fn tmp => (table tmp "modules" modules; table tmp "owners" owners))
         else ())
     end
 
