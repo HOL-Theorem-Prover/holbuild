@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from itertools import islice
 from uuid import UUID
 
 import asyncpg
@@ -113,12 +114,14 @@ async def test_a_ready_wave_wakes_only_the_hosts_needed_before_the_first_lease(
             await asyncio.gather(lost, return_exceptions=True)
             assert coordinator.made_ready == generation
         dispatched = [
-            (task, waiter.rank.host_id) for task, waiter in requests if waiter.wake.done() and not task.cancelled()
+            waiter.rank.host_id for task, waiter in requests if waiter.wake.done() and not task.cancelled()
         ]
-        assert Counter(host for _, host in dispatched) == expected
+        assert Counter(dispatched) == expected
         assert coordinator.ahead_changes == ahead_changes
         let_claim.set()
-        claims = await asyncio.wait_for(asyncio.gather(*(task for task, _ in dispatched)), 5)
+        # A lease can wake another waiter that wins a remaining build.
+        active = [task for task in tasks.values() if not task.cancelled()]
+        claims = [await done for done in islice(asyncio.as_completed(active, timeout=5), len(dispatched))]
         assert {claimed.theory for claimed in claims if claimed is not None} == {f"pkg:{name}" for name in builds}
 
 
