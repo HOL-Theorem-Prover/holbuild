@@ -224,9 +224,9 @@ val decode_threads = 4
 fun trace_decode url how =
   HolbuildStatus.cache_trace ("remote cache decode " ^ redact_userinfo url ^ " " ^ how)
 
-fun get_status_parallel_decode active (request as {url, dst, timeout}) =
+fun get_status_parallel_decode (request as {url, dst, timeout}) =
   if not (HolbuildRemoteCacheConfig.uses_libcurl () andalso HolbuildZstd.available ()) then
-    get_status_using active request
+    get_status request
   else
     let
       val encoded = HolbuildTempPath.near dst ".zstd-get"
@@ -243,15 +243,13 @@ fun get_status_parallel_decode active (request as {url, dst, timeout}) =
               result)
              handle HolbuildZstd.Error message =>
                       (remove (); trace_decode url ("fallback: " ^ message);
-                       check_request_active active;
-                       Stats.retry (fn () => get_status_using active request))
+                       Stats.retry (fn () => get_status request))
                   | e => (remove (); raise e))
         | (HolbuildHttp.Response 200, HolbuildHttp.Identity) =>
             (Stats.timed Stats.Place (fn () => FS.rename {old = encoded, new = dst}); trace_decode url "identity"; result)
         | (HolbuildHttp.Response 200, HolbuildHttp.OtherEncoding) =>
             (remove (); trace_decode url "fallback: another encoding";
-             check_request_active active;
-             Stats.retry (fn () => get_status_using active request))
+             Stats.retry (fn () => get_status request))
         | _ => (remove (); result)
     end
 
@@ -1263,7 +1261,9 @@ fun fetch_blob_using active cache {hash, dst} =
     | SOME {size, ...} =>
         let
           val large = large_blob size
-          val get = if large then get_status_parallel_decode active else get_status_using active
+          (* Guarded reads run inside the fill's bounded transfer pool. *)
+          val get = if large andalso not (Option.isSome active) then get_status_parallel_decode
+                    else get_status_using active
           val timeout = if large then large_blob_stall_timeout_seconds else stall_timeout_seconds
         in
           fetch_cas_blob active get cache {hash = hash, dst = dst, timeout = timeout, size = SOME size}
@@ -1273,7 +1273,7 @@ val fetch_blob = fetch_blob_using NONE
 fun fetch_blob_while active = fetch_blob_using (SOME active)
 
 fun fetch_unlisted_blob_within timeout cache {hash, dst} =
-  fetch_cas_blob NONE (get_status_parallel_decode NONE) cache {hash = hash, dst = dst, timeout = timeout, size = NONE}
+  fetch_cas_blob NONE get_status_parallel_decode cache {hash = hash, dst = dst, timeout = timeout, size = NONE}
 
 fun fetch_unlisted_blob cache (request as {hash, ...}) =
   fetch_unlisted_blob_within (blob_stall_timeout cache hash) cache request
