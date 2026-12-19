@@ -105,8 +105,9 @@ fun run_once mode tc cli_jobs prepared
     val resolution = Project.resolution_for_toolchain tc
     val saves_plan_record = case mode of UsePlan _ => false | _ => true
     val trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)
-    val debug_proof_steps = trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse repl_on_failure orelse
-                            proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
+    val debug_proof_steps =
+      trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
+      repl_on_failure orelse goal_differences orelse proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
     val (skip_checkpoints, proof_steps) =
       if trknl then
         (skip_checkpoints orelse not repl_on_failure,

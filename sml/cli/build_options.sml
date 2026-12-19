@@ -138,6 +138,10 @@ fun parse_flags build args =
             if String.isPrefix "--" arg then raise Error ("unknown build option: " ^ arg)
             else Options.Keep ()
     val ((), targets) = Options.split_options parse () args
+    val _ =
+      if !goal_differences andalso not (!proof_steps) then
+        raise Error "--goal-differences requires proof steps and conflicts with --skip-proof-steps"
+      else ()
   in
     ({dry_run = !dry_run, watch = !watch, force = !force, use_cache = !use_cache,
       skip_checkpoints = !skip_checkpoints,

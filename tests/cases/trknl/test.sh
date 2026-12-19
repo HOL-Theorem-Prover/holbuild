@@ -118,6 +118,18 @@ require_file "$trace"
 require_file "$remapped"
 require_no_checkpoints "--trknl --trace-steps build"
 
+cp "$SCRIPT_DIR/../failed-goal-printer/GoalDifferencesScript.sml" "$project/src/"
+differences_status=0
+(cd "$project" && trknl_holbuild build --trknl --goal-differences GoalDifferencesTheory) \
+  > "$tmpdir/differences.log" 2>&1 || differences_status=$?
+[[ $differences_status == 1 ]] || { cat "$tmpdir/differences.log" >&2; exit 1; }
+require_grep 'three failed goals' "$tmpdir/differences.log"
+instrumented_log=$project/.holbuild/logs/current/trknl/GoalDifferencesTheory/instrumented-failure.log
+require_file "$instrumented_log"
+require_grep 'holbuild goal 2 of 3:' "$instrumented_log"
+require_grep 'holbuild goal 3 of 3:' "$instrumented_log"
+require_no_checkpoints "--trknl --goal-differences build"
+
 hash_log=$tmpdir/output-hashes.log
 (cd "$project" && trknl_holbuild build --force --emit-output-hashes --trknl ATheory) > "$hash_log" 2>&1
 metadata="$project/.holbuild/dep/trknl/src/AScript.sml.key"

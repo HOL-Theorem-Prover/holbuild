@@ -191,6 +191,7 @@ reject_plan() {
 }
 
 reject_plan 'unknown build target: MissingTheory' MissingTheory
+reject_plan 'goal-differences requires proof steps' --skip-proof-steps --goal-differences ParentTheory
 reject_plan 'build target path is not a known source' src/MissingScript.sml
 reject_plan 'unknown group' @missing
 reject_plan 'No planned theory loads: ParentFacts' ParentFacts
