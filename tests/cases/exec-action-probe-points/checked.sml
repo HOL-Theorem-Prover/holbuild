@@ -88,10 +88,13 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
           fun path line = Option.map (fn sha => Path.concat (blobs, sha)) (HolbuildKVCodec.strip_prefix "state " line)
       in List.mapPartial path (HolbuildKVCodec.lines (Base.read_text generation)) end
     val saved_chain = chain family state
-    val {source_name_key, continuation_ok, ...} = Actions.probe_generation store family (#reference state)
+    val reference = #reference state
+    val generation = Actions.probe_generation_path store family reference
+    val {source_name_key, continuation_ok, states, ...} = Actions.probe_generation store family reference
+    val deps_heap = Option.map (Actions.store_path store family) (Actions.probe_deps_heap generation states)
     fun resume start chain =
-      {start = start, chain = chain, timeouts = saved_timeouts, source_name_key = source_name_key,
-       continuation_ok = valOf continuation_ok}
+      {start = start, chain = chain, deps_heap = deps_heap, timeouts = saved_timeouts,
+       source_name_key = source_name_key, continuation_ok = valOf continuation_ok}
     val point = resume (#start state) saved_chain
     val deps_output_key = #deps_output_key state
     val children = ref 0

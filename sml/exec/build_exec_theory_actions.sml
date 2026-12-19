@@ -198,16 +198,25 @@ fun probe_family deps_key file_hash =
    toolchain's base state. *)
 fun saved_chain restored point =
   let
-    val real = FS.fullPath point
-    fun ancestry [] = NONE
-      | ancestry (stored :: parents) = if real = stored then SOME parents else ancestry parents
-  in
-    point :: (case ancestry restored of
-                  SOME parents => parents
-                | NONE => case PolyML.SaveState.showParent real of
-                              SOME parent => saved_chain restored parent
-                            | NONE => [])
-  end
+    val pinned = map (fn path => (FS.fullPath path, path)) restored
+    fun ancestry real [] = NONE
+      | ancestry real ((path, _) :: parents) =
+          if real = path then SOME (map #2 parents) else ancestry real parents
+    fun descend path =
+      let val real = FS.fullPath path
+      in
+        path :: (case ancestry real pinned of
+                     SOME parents => parents
+                   | NONE => case PolyML.SaveState.showParent real of
+                                 SOME parent => descend parent
+                               | NONE => [])
+      end
+  in descend point end
+
+fun identifies_deps_heap deps_heap path =
+  case deps_heap of
+      SOME real => FS.fullPath path = real
+    | NONE => Path.file path = "deps_loaded.save"
 
 fun checkpoint_publisher store family base =
   let
@@ -325,9 +334,10 @@ fun store_checked_contexts store family publish source {restored, deps_heap}
     fun module_digest path = digest module_hashes ignore path
     fun keep path =
       digest paths (fn sha => store_put store family {sha = sha, src = path, save = false}) path
+    val deps_heap = Option.map FS.fullPath deps_heap
     fun chain_files name ((path, stored) :: rest) =
           let
-            val name = if deps_heap = SOME path then "deps_loaded.save" else name
+            val name = if identifies_deps_heap deps_heap path then "deps_loaded.save" else name
             val ok_path = Base.checkpoint_ok_path path
             val ok = if Storage.file_exists ok_path then [(Base.checkpoint_ok_path name, keep ok_path)] else []
             val parents = if null rest then [] else chain_files (valOf (PolyML.SaveState.showParent path)) rest
@@ -392,6 +402,18 @@ fun parse_probe_metadata path lines =
 
 fun probe_generation_path store family reference = store_path store family (reference ^ ".gen")
 
+fun probe_deps_path generation = generation ^ ".deps-heap"
+
+fun probe_deps_heap generation states =
+  let
+    val text = Base.read_probe_sidecar (probe_deps_path generation) 65 "invalid probe dependency heap"
+  in
+    case KV.lines text of
+        [sha] => if List.exists (fn state => state = sha) states then SOME sha else NONE
+      | _ => NONE
+  end
+  handle Base.Error _ => NONE | OS.SysErr _ => NONE | IO.Io _ => NONE
+
 fun probe_pending_path generation = generation ^ ".pending"
 
 fun probe_generation_reference fields =
@@ -411,13 +433,20 @@ fun publish_probe_generation generation contents =
       val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = path}
       fun publish () =
         if FS.access (generation, []) then ()
-        else HolbuildFileUtil.write_text_atomic generation (KV.render (contents ()))
+        else
+          let
+            val (rows, deps_heap) = contents ()
+            val role = probe_deps_path generation
+            val _ = case deps_heap of
+                        SOME sha => HolbuildFileUtil.write_text_atomic role (sha ^ "\n")
+                      | NONE => Base.remove_file role
+          in HolbuildFileUtil.write_text_atomic generation (KV.render rows) end
     in
       (publish () handle e => (HolbuildFileLock.release lock; raise e))
       before HolbuildFileLock.release lock
     end
 
-fun publish_probe_point store family publish_chain restored sidecar metadata =
+fun publish_probe_point store family publish_chain {restored, deps_heap} sidecar metadata =
   let
     val base = Base.drop_suffix ".point" sidecar
     val generation = probe_generation_path store family (Path.file base)
@@ -425,12 +454,15 @@ fun publish_probe_point store family publish_chain restored sidecar metadata =
       let
         val chain = saved_chain restored (base ^ ".save")
         val shas = map Path.file (publish_chain chain)
+        val deps_heap = Option.map FS.fullPath deps_heap
+        val role = Option.map #2
+          (List.find (identifies_deps_heap deps_heap o #1) (ListPair.zipEq (chain, shas)))
         val modules =
           Redblackset.listItems
             (Redblackset.addList (Redblackset.empty String.compare,
                map (fn {id, digest, file} => String.concatWith " " ["module", id, digest, file])
                    (referenced_modules HolbuildHash.file_sha256 chain)))
-      in map (fn sha => "state " ^ sha) shas @ modules @ metadata end
+      in (map (fn sha => "state " ^ sha) shas @ modules @ metadata, role) end
   in
     (* A generation, once recorded, names its states for good: a handle already
        printed for it must keep resolving to them.  Of two builds that record
@@ -441,7 +473,7 @@ fun publish_probe_point store family publish_chain restored sidecar metadata =
     Base.remove_file sidecar
   end
 
-fun publish_probe_reference store family publish_chain restored points_dir name announce =
+fun publish_probe_reference store family publish_chain ancestry points_dir name announce =
   let val sidecar = Path.concat (points_dir, name ^ ".point")
   in
     case Base.read_probe_sidecar_if_present sidecar Base.probe_metadata_limit
@@ -458,22 +490,22 @@ fun publish_probe_reference store family publish_chain restored points_dir name 
               {path = probe_pending_path (probe_generation_path store family name)}
             fun release () = HolbuildFileLock.release lock
           in
-            ((announce (); publish_probe_point store family publish_chain restored sidecar metadata)
+            ((announce (); publish_probe_point store family publish_chain ancestry sidecar metadata)
              handle e => (release (); raise e))
             before release ()
           end
   end
 
-fun publish_probe_handle store family publish_chain restored points_dir line =
+fun publish_probe_handle store family publish_chain ancestry points_dir line =
   let
     val fields = String.fields (fn c => c = #"\t") line
     fun announce () = HolbuildStatus.message_stdout (line ^ "\n")
   in
     if KV.find "state" fields <> SOME "saved" then announce ()
-    else publish_probe_reference store family publish_chain restored points_dir (probe_generation_reference fields) announce
+    else publish_probe_reference store family publish_chain ancestry points_dir (probe_generation_reference fields) announce
   end
 
-fun publish_continuations store family publish_chain restored points_dir =
+fun publish_continuations store family publish_chain ancestry points_dir =
   let
     val rows = Base.read_probe_sidecar (Path.concat (points_dir, "continuations"))
                  Base.probe_metadata_limit "checked continuation evidence exceeds 16 MiB"
@@ -483,7 +515,7 @@ fun publish_continuations store family publish_chain restored points_dir =
             (case (Int.fromString start, String.fields (fn c => c = #".") name) of
                  (SOME offset, [point, gen]) =>
                    if offset >= 0 andalso HolbuildHash.valid_sha256 point andalso HolbuildHash.valid_sha256 gen
-                   then (publish_probe_reference store family publish_chain restored points_dir name (fn () => ()); (offset, name))
+                   then (publish_probe_reference store family publish_chain ancestry points_dir name (fn () => ()); (offset, name))
                    else raise Base.Error "invalid checked continuation reference"
                | _ => raise Base.Error "invalid checked continuation reference")
         | _ => raise Base.Error "invalid checked continuation row"
@@ -516,9 +548,13 @@ fun carry_probe_generation store previous family publish_chain reference =
       let
         val old = probe_generation_path store previous reference
         val lines = KV.lines (HolbuildFileUtil.read_regular_text old)
-        val paths = map (store_path store previous) (List.mapPartial (KV.strip_prefix "state ") lines)
+        val states = List.mapPartial (KV.strip_prefix "state ") lines
+        val paths = map (store_path store previous) states
+        val shas = map Path.file (publish_chain paths)
         val metadata = List.filter (not o String.isPrefix "state ") lines
-      in map (fn path => "state " ^ Path.file path) (publish_chain paths) @ metadata end
+        val deps_heap = probe_deps_heap old states
+        val role = Option.map #2 (List.find (fn (sha, _) => SOME sha = deps_heap) (ListPair.zipEq (states, shas)))
+      in (map (fn sha => "state " ^ sha) shas @ metadata, role) end
     val _ = publish_probe_generation generation contents
   in #states (probe_generation store family reference) end
 
@@ -682,7 +718,8 @@ fun ensure_theorem_checkpoint_parents (checkpoints : HolbuildTheoryCheckpoints.c
        Base.ensure_parent failed_prefix_path))
     checkpoints
 
-type failed_point_resume = {start : int, chain : string list, timeouts : ProofSetup.proof_timeouts,
+type failed_point_resume = {start : int, chain : string list, deps_heap : string option,
+                            timeouts : ProofSetup.proof_timeouts,
                             source_name_key : string, continuation_ok : string}
 
 datatype edit_resume =
@@ -695,7 +732,12 @@ fun resume_chain (CheckedContext {chain, ...}) = chain
   | resume_chain ReplayEdit = []
 
 fun resume_deps_heap (CheckedContext {deps_heap, ...}) = deps_heap
-  | resume_deps_heap _ = NONE
+  | resume_deps_heap (CheckedFailedPoint {deps_heap, ...}) = deps_heap
+  | resume_deps_heap ReplayEdit = NONE
+
+fun resume_ancestry resume =
+  {restored = getOpt (Option.map resume_chain resume, []),
+   deps_heap = Option.mapPartial resume_deps_heap resume}
 
 fun failed_point_matches action (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) requested_timeouts
                          {start, timeouts, source_name_key, continuation_ok} =
@@ -1327,7 +1369,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val capture = !capture_deps_heap andalso ProofSetup.saves_progress policy
     val run_spec = write_theory_script capture (if speculative andalso ProofSetup.proof_steps_enabled policy then SOME (ProofSetup.has_suspension_pruning tc) else NONE) policy root checkpoint_root base_context action source_text
                                     theorem_checkpoints declaration_checkpoints termination_diagnostics declarations script_start preload timeout_marker resume
-    val resumed_chain = getOpt (Option.map resume_chain resume, [])
+    val ancestry as {restored = resumed_chain, ...} = resume_ancestry resume
     val point_load_failure = "could not load checked state"
     val direct_leaf = if direct_resume then Storage.direct_checkpoint_leaf (HolbuildToolchain.base_state tc) resumed_chain else NONE
     val run_context = getOpt (Option.map TheoryCache.HolState direct_leaf, #context run_spec)
@@ -1605,7 +1647,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               val execution_block = Base.proof_execution_block probe_attempt executions
               val handles =
                 (let val handles = read_probe_handles execution_block NONE
-                 in List.app (publish_probe_handle probe_store family publish_chain resumed_chain probe_points_dir) handles;
+                 in List.app (publish_probe_handle probe_store family publish_chain ancestry probe_points_dir) handles;
                     handles end
                  handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
             in (handles, executions, execution_block ^ Base.probe_block handles) end
@@ -1633,7 +1675,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       else if isSome observe_checked andalso checked then
         let
           val saves = point_saves ()
-          val continuations = publish_continuations probe_store family publish_chain resumed_chain probe_points_dir
+          val continuations = publish_continuations probe_store family publish_chain ancestry probe_points_dir
         in observe checked [] continuations saves end
         handle IO.Io _ => () | OS.SysErr _ => () | Base.Error msg => Base.warn msg
              | HolbuildFileLock.Error msg => Base.warn msg
@@ -1916,7 +1958,7 @@ fun run_theory_action check_cancelled retrying observe_child observe_checked on_
         sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run point =
       run_using true point handle RetryCheckedHierarchy => (retrying (); run_using false point)
-    fun usable ({start, chain, timeouts, source_name_key, continuation_ok} : failed_point_resume) =
+    fun usable ({start, chain, timeouts, source_name_key, continuation_ok, ...} : failed_point_resume) =
       not (null chain) andalso
       checkpoint_source_reusable policy action andalso
       ProofSetup.checkpoint_enabled policy andalso ProofSetup.proof_steps_enabled policy andalso

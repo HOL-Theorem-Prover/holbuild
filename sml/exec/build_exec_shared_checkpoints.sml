@@ -658,8 +658,16 @@ struct
     end
 
   fun with_retained_paths (slot as {store, ...} : slot) f =
-    Option.map (fn record => CheckpointStorage.with_store_family_lease store (#family record)
-                              (fn () => with_record_paths store record f)) (read slot)
+    let
+      fun retain ({family, points, ...} : record) paths =
+        let
+          fun role point =
+            TheoryActions.probe_deps_path (TheoryActions.probe_generation_path store family (#reference point))
+        in f (map role points @ paths) end
+    in
+      Option.map (fn record => CheckpointStorage.with_store_family_lease store (#family record)
+                                (fn () => with_record_paths store record (retain record))) (read slot)
+    end
 
   fun prefix_key (action : Base.theory_action) =
     ProofSetup.script_prefix_key (#inputs_key action) (ProofSetup.nondefault_source_name action)
@@ -869,9 +877,14 @@ struct
                             if not (null chain) andalso List.all CheckpointStorage.file_exists chain andalso
                                parents_match parents andalso TheoryActions.failed_point_matches action theorem_checkpoints requested_timeouts
                                  {start = start, timeouts = timeouts, source_name_key = source_name_key, continuation_ok = ok}
-                            then (start, SOME {resume = TheoryActions.CheckedFailedPoint
-                              {start = start, chain = chain, timeouts = timeouts, source_name_key = source_name_key,
-                                 continuation_ok = ok}, modules = modules, parents = parents})
+                            then
+                              let
+                                val generation = TheoryActions.probe_generation_path store family reference
+                                val deps_heap = Option.map path (TheoryActions.probe_deps_heap generation states)
+                              in (start, SOME {resume = TheoryActions.CheckedFailedPoint
+                                {start = start, chain = chain, deps_heap = deps_heap, timeouts = timeouts,
+                                 source_name_key = source_name_key, continuation_ok = ok},
+                               modules = modules, parents = parents}) end
                             else best
                         | NONE => best
                     end handle IO.Io _ => best | OS.SysErr _ => best | Base.Error _ => best)
@@ -958,8 +971,7 @@ struct
           val _ = Base.ensure_dir directory
           val publish_chain = TheoryActions.checkpoint_publisher store family base_state
           val completed = List.filter (fn {start, ...} => isSome (Binarymap.peek (context_parents, start))) context_paths
-          val ancestry = {restored = getOpt (Option.map TheoryActions.resume_chain resumed, []),
-                          deps_heap = Option.mapPartial TheoryActions.resume_deps_heap resumed}
+          val ancestry = TheoryActions.resume_ancestry resumed
           val fresh = map context (TheoryActions.store_checked_contexts store family publish_chain source ancestry completed)
           val fresh_boundaries = Redblackset.addList (Redblackset.empty Int.compare, map #boundary fresh)
           fun carried (prior as {family = previous, ...} : record) =

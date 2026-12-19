@@ -736,14 +736,18 @@ assert not parent_uo.with_suffix(".dat").exists()
 session_roots = [temp / name for name in ("session-first", "session-second")]
 session_caches = [temp / name for name in ("cache-first", "cache-second")]
 session = temp / "session"
+session.mkdir()
+session_store = temp / "session-store"
+session_store.mkdir()
+(session / "checkpoint-store").symlink_to(session_store, target_is_directory=True)
 worker_cache = temp / "worker-cache"
 shared_stores = ("theory-modules", "checkpoint-store")
 for name in shared_stores:
     (worker_cache / name).mkdir(parents=True)
 
-def session_command(root, attempt_cache, *args):
+def session_command(root, attempt_cache, *args, env=None):
     return subprocess.run([bin_path, "--cache-dir", str(attempt_cache), *args],
-                          cwd=root, capture_output=True, text=True, timeout=90)
+                          cwd=root, capture_output=True, text=True, timeout=90, env=env)
 
 def session_plan(root, attempt_cache, *extra, mark=True):
     marker = (marked,) if mark else ()
@@ -754,7 +758,7 @@ def session_plan(root, attempt_cache, *extra, mark=True):
     return keys["SessionTheory"]
 
 def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(session_hol),
-                handoff=None, session_dir=session, mark=True):
+                handoff=None, session_dir=session, mark=True, env=None):
     target_key = session_plan(root, attempt_cache, mark=mark)
     marker = (marked,) if mark else ()
     session_flags = ("--session-checkpoints", str(session_dir)) if session_dir is not None else ()
@@ -762,7 +766,7 @@ def session_run(root, attempt_cache, *extra, expected=0, selected_holdir=str(ses
         extra = (*extra, "--plan", str(handoff))
     result = session_command(root, attempt_cache, "run-theory", "--holdir", selected_holdir,
                              "--target", "SessionTheory", "--input-key", target_key,
-                             "--event-fd", "1", *marker, *session_flags, *extra)
+                             "--event-fd", "1", *marker, *session_flags, *extra, env=env)
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == expected, (result.returncode, events, result.stderr)
     if expected:
@@ -1086,6 +1090,18 @@ for steps, failing in (('FAIL_TAC "seed"', True),
             intact.replace(leaf)
 
         if not failing:
+            completed = second_script.read_bytes()
+            try:
+                second_script.write_bytes(completed + b"\nval _ = ();\n")
+                after_repair = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", source_sha,
+                                           session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, env=edit_env)
+                assert after_repair["resume_kind"] == "context", after_repair
+                assert after_repair["timings"]["resctxn"] == 1, after_repair
+                assert after_repair["timings"].get("rstdepskb", 0) > 0, after_repair
+            finally:
+                second_script.write_bytes(completed)
+                index.write_bytes(current_index)
+
             replacement = session_bin / "hol.state.replacement"
             shutil.copyfile(session_base, replacement)
             replacement.replace(session_base)
@@ -1361,13 +1377,13 @@ if sys.platform == "linux":
                    "--target", "SessionTheory", "--input-key", key, "--event-fd", "1",
                    marked, "--session-checkpoints", str(session), "--check-only", "--edit-base-sha", base_sha]
         try:
-            saved_generations = set(session.rglob("*.gen"))
+            saved_generations = set(session_store.rglob("*.gen"))
             code, events, diagnostics = streamed("SessionTheory", key, cwd=second_root, command=command,
                                                  react=remove_live_manifest)
             assert code == 3 and [event["type"] for event in events] == ["deps_loaded", "failed"], (events, diagnostics)
             assert events[-1]["missing"] == ["theory " + parent_key], events
             assert list(objects.rglob("LocalLib.uo")), "verdict revalidation did not fall back to restore"
-            assert set(session.rglob("*.gen")) == saved_generations, "rejected resume published a probe"
+            assert set(session_store.rglob("*.gen")) == saved_generations, "rejected resume published a probe"
             assert index.read_text() == baseline_index, "rejected resume replaced the checked state"
         finally:
             if held.exists():

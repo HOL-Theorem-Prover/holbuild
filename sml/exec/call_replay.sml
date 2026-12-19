@@ -185,7 +185,8 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
               val lines = if Storage.file_exists handles then List.filter saved (Base.probe_handles
                 (Base.read_probe_sidecar handles Base.proof_log_footer_limit Base.proof_log_footer_overflow)) else []
               val publish_chain = Actions.checkpoint_publisher store family (TC.base_state tc)
-              val _ = List.app (Actions.publish_probe_handle store family publish_chain (rev chain) points) lines
+              val ancestry = {restored = rev chain, deps_heap = NONE}
+              val _ = List.app (Actions.publish_probe_handle store family publish_chain ancestry points) lines
               val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc
                 {store = store, family = family, handles = lines, stop = check} attempt) remote
             in lines end
