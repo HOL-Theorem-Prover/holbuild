@@ -1194,7 +1194,8 @@ from pathlib import Path
 
 record, ancestor = Path(sys.argv[1]), Path(sys.argv[2])
 st = ancestor.stat()
-stamp = "\x03".join(map(str, (f"{st.st_dev:X}", f"{st.st_ino:X}", st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
+times = tuple((ns + 500) // 1000 * 1000 for ns in (st.st_mtime_ns, st.st_ctime_ns))
+stamp = "\x03".join(map(str, (f"{st.st_dev:X}", f"{st.st_ino:X}", st.st_size, *times)))
 lines = os.fsdecode(record.read_bytes()).split("\n")
 for i, line in enumerate(lines):
     if line.startswith(f"f{ancestor}\x01"):
