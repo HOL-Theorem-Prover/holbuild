@@ -1604,6 +1604,9 @@ with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
         assert bridge.recv(1) == b"A"
 
     emit("family", family.encode())
+    if "invocation=wrapper-failure\\n" in request:
+        emit("status", b'failed HOL exited before the solver finished\\nwrapper: could not start "HOL"\\n' + b'x' * 10000)
+        sys.exit(1)
     if "invocation=lost-lease\\n" in request:
         def stopped(*_):
             emit("status", b"cancelled")
@@ -1687,6 +1690,46 @@ async def worker_claim(
     assert str(claim.call_id) == call_id
     server.specs[claim.source_spec_sha256] = f"holbuild-version={version}\n"
     return claim
+
+
+async def test_worker_relays_failed_wrapper_detail_to_client(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+) -> None:
+    claim = await worker_claim(http, server, point.request("wrapper-failure"))
+    finish_path = f"{attempt_path(str(claim.call_id), str(claim.attempt_token))}/finish"
+    oversized = await http.post(finish_path, json={"outcome": "failed", "detail": "x" * 8193}, headers=WORKER)
+    assert oversized.status_code == 422
+    worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, worker)
+    try:
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+            proof_call_driver,
+            Protection(None, None),
+            claim,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        [tail] = await follow(http, str(claim.call_id))
+        assert tail["state"] == tail["outcome"] == "failed"
+        assert tail["cursor"] == 0
+        expected = 'HOL exited before the solver finished\nwrapper: could not start "HOL"\n' + "x" * 10000
+        assert tail["detail"] == expected[:8192]
+        assert (await follow(replica, str(claim.call_id)))[-1] == tail
+        path = f"/v1/calls/{claim.call_id}/follow"
+        assert (await http.get(path)).status_code == 401
+        assert (await http.get(path, headers=WORKER)).status_code == 401
+    finally:
+        await asyncio.to_thread(pins.close)
+        worker.close()
 
 
 @pytest.mark.parametrize("source_missing", [False, True], ids=["old-release", "missing-spec"])

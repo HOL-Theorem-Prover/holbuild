@@ -933,7 +933,7 @@ class CallCoordinator:
                 outcome = None
             await self._end(conn, call, "done", outcome)
         else:
-            await self._end(conn, call, "failed", finish.outcome)
+            await self._end(conn, call, "failed", finish.outcome, detail=finish.detail)
         await r.close_attempts(
             conn,
             [token],

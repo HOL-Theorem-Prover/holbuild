@@ -86,12 +86,13 @@ class CallCoordinator(Coordinator):
 
     def finish_call(
         self, claim: CallClaim, outcome: FinishOutcome, timeout: float, *, replayed: bool = False, saved: bool = False,
-        phase_ms: dict[str, int] | None = None,
+        phase_ms: dict[str, int] | None = None, detail: str | None = None,
     ) -> None:
         self.outcome = outcome
         self.replayed = replayed
         self.saved = saved
         self.phase_ms = phase_ms
+        self.detail = detail
 
     def call_pins_to_release(self, call_ids: list[UUID]) -> list[UUID]:
         return []
@@ -235,6 +236,10 @@ def main(
         worker.sweep = None
         call(pins, point, tactic.decode())
         assert worker.outcome == "done" and worker.frames == [("checked", tactic)]
+        assert worker.detail is None
+        call(pins, point, "exit")
+        assert worker.outcome == "failed" and not worker.frames
+        assert worker.detail is not None and "fixture child failed" in worker.detail, worker.detail
         call(pins, point, "wait", wall_s=5)
         assert worker.frames == [("candidate", tactic)]
         assert worker.outcome == "failed", worker.outcome
