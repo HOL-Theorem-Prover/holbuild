@@ -1663,7 +1663,7 @@ fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_t
    no_checkpoint_saves = no_checkpoint_saves, checkpoint_seconds = checkpoint_seconds,
    proof_steps = proof_steps, proof_scope = proof_scope,
    node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = heavy_tactic_timeout,
-   trace_steps = false, repl_on_failure = repl_on_failure,
+   trace_steps = false, repl_on_failure = repl_on_failure, scan_failures = NONE,
    emit_output_hashes = emit_output_hashes,
    allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy, trknl = trknl,
    restore_only = restore_only, fail_fast = if restore_only then false else fail_fast,

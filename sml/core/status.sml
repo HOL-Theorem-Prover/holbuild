@@ -45,12 +45,17 @@ structure HolbuildStatus : sig
   val quiet_mode: unit -> bool
   val report_remote_failure: node_identity -> string -> debug_artifacts -> unit
   val reporting_finished_only: (unit -> 'a) -> 'a
+  val replace_invalid_utf8: string -> string
   val retain_debug_artifacts: unit -> bool
   val set_json_mode: bool -> unit
   val set_retain_debug_artifacts: bool -> unit
   val set_verbosity: verbosity -> unit
   val set_waiting_for_memory: string option -> unit
   val skip: t -> node_identity -> string -> unit
+  val scan_failure_fields : string -> string list
+  val scan_summary_fields : string -> string list
+  val scan_failure_marker : string
+  val scan_stop_marker : string
   val source_location_from_lines: string list -> {file: string, line: int} option
   val start_node: t -> node_identity -> unit
   val suppressing_failures: (unit -> 'a) -> 'a
@@ -149,6 +154,43 @@ fun hex_digit n =
 fun unicode_escape code =
   String.implode [#"\\", #"u", #"0", #"0", hex_digit (code div 16), hex_digit (code mod 16)]
 
+(* Diagnostic output can contain arbitrary bytes. Keep valid UTF-8 runs intact. *)
+fun replace_invalid_utf8 text =
+  let
+    val n = size text
+    fun byte i = Char.ord (String.sub (text, i))
+    fun in_range i lo hi =
+      i < n andalso (let val b = byte i in lo <= b andalso b <= hi end)
+    fun continuation i = in_range i 0x80 0xBF
+    fun width i =
+      let val lead = byte i
+      in
+        if lead < 0x80 then 1
+        else if lead < 0xC2 then 0
+        else if lead < 0xE0 then
+          if continuation (i + 1) then 2 else 0
+        else if lead < 0xF0 then
+          if in_range (i + 1) (if lead = 0xE0 then 0xA0 else 0x80)
+                               (if lead = 0xED then 0x9F else 0xBF)
+             andalso continuation (i + 2) then 3 else 0
+        else if lead <= 0xF4 then
+          if in_range (i + 1) (if lead = 0xF0 then 0x90 else 0x80)
+                               (if lead = 0xF4 then 0x8F else 0xBF)
+             andalso continuation (i + 2) andalso continuation (i + 3) then 4 else 0
+        else 0
+      end
+    fun scan start i parts =
+      if i = n then
+        if start = 0 then text
+        else String.concat (rev (String.extract (text, start, NONE) :: parts))
+      else
+        case width i of
+            0 => scan (i + 1) (i + 1) ("\239\191\189" :: String.substring (text, start, i - start) :: parts)
+          | len => scan start (i + len) parts
+  in
+    scan 0 0 []
+  end
+
 fun json_escape s =
   String.translate
     (fn #"\\" => "\\\\"
@@ -159,7 +201,7 @@ fun json_escape s =
       | #"\b" => "\\b"
       | #"\f" => "\\f"
       | c => if Char.ord c < 32 then unicode_escape (Char.ord c) else String.str c)
-    s
+    (replace_invalid_utf8 s)
 
 fun json_string_field name value =
   "\"" ^ name ^ "\":\"" ^ json_escape value ^ "\""
@@ -309,8 +351,19 @@ fun without_source_excerpts detail =
     else detail
   end
 
+val scan_failure_marker = "holbuild scanned failure: "
+val scan_stop_marker = "holbuild failure scan stopped: "
+
+fun without_scan_rows message =
+  if not (String.isSubstring scan_failure_marker message) then message
+  else
+    String.concatWith "\n" (List.filter (not o String.isPrefix scan_failure_marker)
+      (String.fields (fn c => c = #"\n") message))
+
 fun classify_failure message =
-  if String.isSubstring "tactic timed out" message then "tactic_timeout"
+  if String.isPrefix scan_stop_marker message orelse
+     String.isSubstring ("\n" ^ scan_stop_marker) message then "proof_failure"
+  else if String.isSubstring "tactic timed out" message then "tactic_timeout"
   else if String.isSubstring "termination condition goal" message orelse
           String.isSubstring "\ntermination: " message orelse String.isPrefix "termination: " message then
     "termination_failure"
@@ -332,7 +385,7 @@ fun classify_failure message =
     "child_failure"
   else Option.getOpt (remote_failure_kind message, "unknown")
 
-fun failure_kind detail = classify_failure (without_source_excerpts detail)
+fun failure_kind detail = classify_failure (without_scan_rows (without_source_excerpts detail))
 
 fun theorem_from_lines lines =
   Option.map (fn text => take_before " (line " text)
@@ -380,9 +433,48 @@ fun source_location_from_line line =
 
 fun source_location_from_lines lines = first_some source_location_from_line lines
 
+fun scan_failure_fields row =
+  let
+    val quote = fn text => "\"" ^ json_escape text ^ "\""
+    fun int name text =
+      case LargeInt.fromString text of SOME n => ["\"" ^ name ^ "\":" ^ LargeInt.toString n] | NONE => []
+  in
+    case List.mapPartial String.fromString (String.fields (fn c => c = #"\t") row) of
+        file :: line :: column :: name :: decl :: left :: right :: tactic :: error :: goals :: at :: elapsed :: assumptions =>
+          [json_string_field "source_file" file,
+           json_string_field "theorem" name, json_string_field "tactic" tactic,
+           json_string_field "error" error, json_string_field "goal_log" goals,
+           "\"assumed\":[" ^ String.concatWith "," (map quote assumptions) ^ "]"] @
+          int "source_line" line @ int "source_column" column @ int "declaration_start" decl @
+          int "tactic_start" left @ int "tactic_end" right @ int "timestamp_us" at @ int "elapsed_us" elapsed
+      | _ => []
+  end
+
+fun scan_summary_fields message =
+  let
+    val lines = String.fields (fn c => c = #"\n") message
+    val aggregate = case lines of heading :: _ => String.isSuffix " build failures:" heading | [] => false
+    fun strip prefix line =
+      if String.isPrefix prefix line then SOME (String.extract (line, size prefix, NONE)) else NONE
+  in
+    (* Each node_failed event already carries its theory's own scan summary. *)
+    case if aggregate then NONE else first_some (strip scan_stop_marker) lines of
+        NONE => []
+      | SOME reason =>
+          let
+            val failures = List.mapPartial (strip scan_failure_marker) lines
+            val records = List.mapPartial (fn row =>
+              case scan_failure_fields row of [] => NONE | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")) failures
+          in
+            [json_string_field "scan_stop" reason,
+             "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"]
+          end
+  end
+
 fun json_failure_fields source_override message =
   let
-    val message = without_source_excerpts message
+    val summary = scan_summary_fields message
+    val message = without_scan_rows (without_source_excerpts message)
     val lines = String.fields (fn c => c = #"\n") message
     val source_location = source_location_from_lines lines
     val source_file =
@@ -398,7 +490,7 @@ fun json_failure_fields source_override message =
     json_optional_string_field "plan_position" (plan_position_from_lines lines) @
     json_optional_int_field "input_goal_count" (input_goal_count_from_lines lines) @
     json_optional_bool_field "top_goal_truncated" (top_goal_truncated message) @
-    json_evidence_limit_fields message
+    json_evidence_limit_fields message @ summary
   end
 
 fun utf8_prefix limit text =

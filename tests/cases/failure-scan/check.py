@@ -1,0 +1,269 @@
+"""Check the failure scan through the build command and its live JSON output."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from time import monotonic
+
+binary, cache = sys.argv[1:]
+source = Path("src/AScript.sml")
+header = "Theory A\nAncestors bool\n"
+first = 'Theorem first:\n  T\nProof\n  ALL_TAC >> FAIL_TAC "first error"\nQED\n'
+second = 'Triviality second:\n  T\nProof\n  MP_TAC first >> FAIL_TAC "second error"\nQED\n'
+third = 'Theorem third:\n  T\nProof\n  ALL_TAC >> FAIL_TAC "third error"\nQED\n'
+
+
+def scan(script, *args, limit="5", targets=("ATheory",), force=True):
+    source.write_text(header + script)
+    env = {**os.environ, "HOLBUILD_CHECKPOINT_EVERY_CONTEXT": "1", "HOLBUILD_CACHE_TRACE": "1"}
+    command = [binary, "--json", "-j3", "build", "--scan-failures", limit]
+    if force:
+        command.append("--force=theory")
+    command += [*args, *targets]
+    events = []
+    first_seen = None
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, env=env) as process:
+        assert process.stdout is not None
+        for line in process.stdout:
+            event = json.loads(line)
+            events.append(event)
+            if first_seen is None and event["event"] == "proof_failure":
+                first_seen = monotonic()
+            if event["event"] == "proof_failure":
+                Path(f"reported-{event['theorem']}").touch()
+        assert process.wait(timeout=5) != 0, events
+    assert first_seen is not None, events
+    assert not list(Path(".").glob("**/ATheory.dat"))
+    manifests = list(Path(cache, "actions").glob("*/manifest"))
+    if "--probes-may-follow" in args:
+        assert all(path.read_text().startswith("holbuild-local-replay-v1\n") for path in manifests), manifests
+    else:
+        assert not manifests, manifests
+    failures = [event for event in events if event["event"] == "proof_failure"]
+    [verdict] = [event["failure"] for event in events if event["event"] == "node_failed"]
+    return failures, verdict, monotonic() - first_seen, events
+
+
+def wait_for_event(name):
+    # The driver must deliver the failure while the check is still running.
+    return f'''
+val _ =
+  let fun wait 0 = raise Fail "the previous failure was not streamed"
+        | wait n =
+            if OS.FileSys.access ("{Path.cwd()}/reported-{name}", []) then ()
+            else (OS.Process.sleep (Time.fromMilliseconds 5); wait (n - 1))
+  in wait 400 end;
+'''
+
+
+reports, verdict, _, _ = scan(first + wait_for_event("first") + second + wait_for_event("second") + third)
+assert [report["theorem"] for report in reports] == ["first", "second", "third"], reports
+assert [report["assumed"] for report in reports] == [[], ["first"], ["first", "second"]], reports
+assert [source.read_text().splitlines()[report["source_line"] - 1].strip()
+        for report in reports] == [
+    'ALL_TAC >> FAIL_TAC "first error"',
+    'MP_TAC first >> FAIL_TAC "second error"',
+    'ALL_TAC >> FAIL_TAC "third error"',
+], reports
+assert reports[0]["elapsed_us"] == 0 < reports[1]["elapsed_us"] <= reports[2]["elapsed_us"]
+assert "second error" in reports[1]["error"] and "second error" in reports[1]["tactic"], reports
+assert "holbuild failed tactic top input goal:" in reports[1]["goal_log"], reports
+assert verdict["additional_failures"] == [{k: v for k, v in row.items() if k != "event"} for row in reports[1:]]
+assert verdict["scan_stop"] == "end_of_file", verdict
+saved = [path for path in Path(".holbuild").glob("**/*.save") if ".failed" in str(path)]
+assert len(saved) == 1 and "first" in str(saved[0]), saved
+
+unsolved = "Theorem unsolved:\n  T /\\ T\nProof\n  CONJ_TAC >- ALL_TAC\nQED\n"
+compiler_like = third.replace("third error", "solver: error: unsupported input")
+reports, verdict, _, _ = scan(first + unsolved + compiler_like)
+assert [report["theorem"] for report in reports] == ["first", "unsolved", "third"], reports
+assert reports[2]["assumed"] == ["first", "unsolved"], reports
+assert verdict["kind"] == "proof_failure", verdict
+
+reports, verdict, _, _ = scan(first.replace("first error", "solver: error: unsupported input") + second)
+assert [report["theorem"] for report in reports] == ["first", "second"], reports
+assert verdict["kind"] == "proof_failure", verdict
+
+slow_goal = """
+val _ = ignore (Parse.temp_add_user_printer
+  ("slow_scan_goal", ``F``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+     (Thread.setAttributes [Thread.InterruptState Thread.InterruptDefer];
+      OS.Process.sleep (Time.fromSeconds 8);
+      raise term_pp_types.UserPP_Failed)));
+Theorem slow_goal:
+  F
+Proof
+  FAIL_TAC "slow goal"
+QED
+"""
+reports, verdict, _, _ = scan(first + slow_goal + third, limit="1")
+assert [report["theorem"] for report in reports] == ["first", "slow_goal"], (reports, verdict)
+assert "goal rendering did not finish" in reports[1]["goal_log"], reports
+assert verdict["additional_failures"] == [{k: v for k, v in reports[1].items() if k != "event"}], verdict
+assert verdict["scan_stop"] == "limit", verdict
+
+stops = (
+    ('val _ = raise Fail "ML failure";\n', "ml_error", ()),
+    ('Theorem stuck:\n  T\nProof\n  (fn g => (while true do (); ALL_TAC g))\nQED\n',
+     "tactic_timeout", ("--tactic-timeout", "0.2")),
+    ('val _ = raise Interrupt;\n', "interrupted", ()),
+    ('val _ = OS.Process.sleep (Time.fromSeconds 8);\n', "limit", ()),
+)
+for blocker, reason, args in stops:
+    reports, verdict, elapsed, _ = scan(first + blocker + third, *args, limit="1")
+    expected = ["first", "stuck"] if reason == "tactic_timeout" else ["first"]
+    assert [report["theorem"] for report in reports] == expected, reports
+    assert all(report["assumed"] == ["first"] for report in reports[1:]), reports
+    assert verdict["scan_stop"] == reason, verdict
+    assert elapsed < 4, (reason, elapsed)
+
+plan = json.loads(subprocess.check_output([binary, "plan", "--json", "ATheory"]))
+key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ATheory")
+result = subprocess.run(
+    [binary, "run-theory", "--target", "ATheory", "--input-key", key, "--event-fd", "1",
+     "--force=theory", "--scan-failures", "1"],
+    text=True, capture_output=True, timeout=20,
+)
+events = [json.loads(line) for line in result.stdout.splitlines()]
+[verdict] = [event for event in events if event["type"] == "verdict"]
+assert result.returncode == 1 and not verdict["ok"] and verdict["scan_stop"] == "limit", events
+
+timeout = stops[1][0].replace("(fn g", "TRY (fn g", 1)
+termination = """Definition test_def:
+  test n = if n = 0 then 0 else test (n - 1)
+Termination
+  FAIL_TAC "first termination failure"
+End
+"""
+for terminal, theorem, kind, args in (
+    (timeout, "stuck", "tactic_timeout", stops[1][2]),
+    (termination, "test_def", "termination_failure", ()),
+    (termination.replace('FAIL_TAC "first termination failure"', "(fn _ => raise Option.Option)"),
+     "test_def", "termination_failure", ()),
+):
+    reports, verdict, _, _ = scan(terminal + third, *args)
+    assert [report["theorem"] for report in reports] == [theorem], reports
+    assert reports[0]["assumed"] == [] and reports[0]["elapsed_us"] == 0, reports
+    assert verdict["kind"] == kind and "additional_failures" not in verdict, verdict
+
+
+def goal_printer(render):
+    return f"""
+val _ = ignore (Parse.temp_add_user_printer
+  ("scan_goal", ``F``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+    {render}));
+Theorem printed_goal:
+  F
+Proof
+  ALL_TAC >> FAIL_TAC "goal printer"
+QED
+"""
+
+
+reports, verdict, _, _ = scan(first + goal_printer('smpp.add_string (CharVector.tabulate (24000, fn _ => #"x"))'))
+assert [report["theorem"] for report in reports] == ["first", "printed_goal"], reports
+assert "x" * 24000 in reports[1]["goal_log"], reports[1]["goal_log"][-256:]
+assert verdict["additional_failures"][0]["goal_log"] == reports[1]["goal_log"], verdict
+
+invalid_bytes = third.replace(
+    '"third error"', r'("caf\195\169 " ^ str (Char.chr 255))',
+)
+for prefix in ("", first):
+    reports, verdict, _, _ = scan(prefix + invalid_bytes)
+    report = reports[-1]
+    assert "caf\u00e9 \ufffd" in report["error"], report
+    if prefix:
+        assert verdict["additional_failures"] == [{k: v for k, v in report.items() if k != "event"}], verdict
+
+for prefix, expected in (("", ["printed_goal"]), (first, ["first", "printed_goal"])):
+    reports, verdict, _, _ = scan(prefix + goal_printer("(raise Interrupt)") + third)
+    assert [report["theorem"] for report in reports] == expected, reports
+    assert "goal rendering was interrupted" in reports[-1]["goal_log"], reports
+    assert verdict["scan_stop"] == "interrupted", verdict
+    if not prefix:
+        assert verdict["additional_failures"] == [], verdict
+        assert any(".failed" in str(path) and "printed_goal" in str(path)
+                   for path in Path(".holbuild").glob("**/*.save"))
+
+unfinished = "Theorem unfinished:\n  F\nProof\n  ALL_TAC\nQED\n"
+reports, verdict, _, _ = scan(first + unfinished + third)
+assert [report["theorem"] for report in reports] == ["first", "unfinished", "third"], reports
+finish = reports[1]
+assert source.read_text().splitlines()[finish["source_line"] - 1] == "QED", finish
+assert finish["source_column"] == 1, finish
+assert verdict["additional_failures"][0]["source_line"] == finish["source_line"], verdict
+
+reports, verdict, _, _ = scan(first + "val _ = Theory.export_theory ();\n" + second + stops[0][0] + third)
+assert [report["theorem"] for report in reports] == ["first", "second"], reports
+assert verdict["scan_stop"] == "ml_error", verdict
+
+source.write_text(header + first + second)
+other_source = Path("src/BScript.sml")
+other_source.write_text(header.replace("Theory A", "Theory B") + first + third + stops[0][0])
+result = subprocess.run(
+    [binary, "--json", "-j3", "build", "--scan-failures", "5", "--force=theory", "ATheory", "BTheory"],
+    capture_output=True, text=True, timeout=20,
+)
+events = [json.loads(line) for line in result.stdout.splitlines()]
+assert result.returncode == 1, events
+scans = {event["failure"]["scan_stop"]: event["failure"]["additional_failures"]
+         for event in events if event["event"] == "node_failed"}
+assert {reason: [row["theorem"] for row in rows] for reason, rows in scans.items()} == {
+    "end_of_file": ["second"], "ml_error": ["third"],
+}, events
+[aggregate] = [event["failure"] for event in events if event["event"] == "error"]
+assert "scan_stop" not in aggregate and "additional_failures" not in aggregate, aggregate
+other_source.unlink()
+
+pipeline = Path("../pipeline")
+(pipeline / "src").mkdir(parents=True)
+shutil.copyfile("holproject.toml", pipeline / "holproject.toml")
+os.chdir(pipeline)
+Path("src/BScript.sml").write_text("Theory B\nAncestors A\nTheorem b:\n  T\nProof\n  simp[]\nQED\n")
+reports, verdict, _, events = scan(first + second + third, "--proof-scope=all", targets=("BTheory",), force=False)
+assert [report["theorem"] for report in reports] == ["first", "second", "third"], events
+first_report = events.index(reports[0])
+assert any("attempt failed: ATheory" in event.get("message", "") for event in events[:first_report]), events
+assert verdict["scan_stop"] == "end_of_file", verdict
+
+source.write_text(header + r"""Theorem multi_goal:
+  T /\ T
+Proof
+  CONJ_TAC >> FAIL_TAC "multi goal failure"
+QED
+""")
+for args in ((), ("--scan-failures", "5")):
+    result = subprocess.run([binary, "build", "--force=theory", *args, "ATheory"], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+    assert result.returncode == 1, result.stdout
+    assert "all failed tactic input goals are in the instrumented log" in result.stdout, result.stdout
+
+printer_started = Path.cwd() / "printer-started"
+construction = f"""
+val _ = ignore (Parse.temp_add_user_printer
+  ("scan_probe_time", ``T``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+     (if OS.FileSys.access ("{printer_started}", []) then ()
+      else let val out = TextIO.openOut "{printer_started}"
+           in TextIO.output (out, LargeInt.toString (Time.toMicroseconds (Time.now ())));
+              TextIO.closeOut out
+           end;
+      raise term_pp_types.UserPP_Failed)));
+Theorem unbuilt:
+  T
+Proof
+  (let val _ = raise Fail "construction failed" in ALL_TAC end)
+QED
+"""
+reports, verdict, _, _ = scan(construction, "--probes-may-follow")
+[report] = reports
+assert report["theorem"] == "unbuilt" and verdict["scan_stop"] == "end_of_file", verdict
+assert report["timestamp_us"] <= int(printer_started.read_text()), report
+
+reports, verdict, _, events = scan(goal_printer("(raise Interrupt)") + third, "--probes-may-follow")
+[report] = reports
+assert report["theorem"] == "printed_goal", reports
+assert verdict["scan_stop"] == "interrupted" and verdict["additional_failures"] == [], verdict
+assert any("state=saved" in event.get("message", "") for event in events), events

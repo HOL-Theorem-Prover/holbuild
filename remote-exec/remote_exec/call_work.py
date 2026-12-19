@@ -20,6 +20,7 @@ type FrameKind = Literal[
     "replay-us",
     "refused",
     "edit-result",
+    "edit-failure",
     "edit-build",
     "edit-publication",
     "edit-probes-ready",

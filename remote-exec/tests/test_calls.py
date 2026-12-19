@@ -284,13 +284,16 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     async def fail_edit(name: str, action: str, attempt: str) -> tuple[Point, str, JsonValue]:
         source = name.encode()
         digest = sha256(source).hexdigest()
+        seconds = "1_0" if burst else "10 "
         call_id = await start_call(
             http,
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:seed\n"
             f"action={action}\nattempt={attempt}\n"
-            f"checkout={checkout}\nrecord={record}\nfile={digest}\nsource={source.hex()}\nprepare=false\n",
+            f"checkout={checkout}\nrecord={record}\nfile={digest}\nsource={source.hex()}\n"
+            f"prepare=false\nscan_failures={seconds}\n",
         )
         lease = (await claim_on_edit_host(accept_edits=True)).json()
+        assert "scan_failures=10.0\n" in lease["request"]
         point = Point(call_id, lease["attempt_token"], name, file=digest)
         descriptor = spec(name)
         path = attempt_path(call_id, point.attempt)
@@ -317,7 +320,8 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
             "execution_rows": "",
             "statistics": {"phases_ms": {}, "executions": 0},
         }
-        await post(1, "edit-result", verdict)
+        await post(1, "edit-failure", {"theorem": name, "assumed": []})
+        await post(2, "edit-result", verdict)
         return point, descriptor, verdict
 
     point, descriptor, verdict = await fail_edit("failed", input_key(seed.name), seed.attempt)
@@ -349,9 +353,9 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
 
     if publication == "ready":
         response = await http.post(
-            f"{path}/frames/2", headers=WORKER, json={"kind": "edit-probes-ready", "content": ""}
+            f"{path}/frames/3", headers=WORKER, json={"kind": "edit-probes-ready", "content": ""}
         )
-        assert response.status_code == 200 and response.json()["cursor"] == 1
+        assert response.status_code == 200 and response.json()["cursor"] == 2
     else:
         (await finish(http, point.batch, point.attempt)).raise_for_status()
 
@@ -377,7 +381,10 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     (await finish(http, probe, lease["attempt_token"])).raise_for_status()
 
     (await finish(http, point.batch, point.attempt)).raise_for_status()
-    frame, tail = await follow(http, point.batch)
+    failure, frame, tail = await follow(http, point.batch)
+    assert failure["frame"]["kind"] == "edit-failure"
+    assert json.loads(b64decode(failure["frame"]["content"])) == {"theorem": point.name, "assumed": []}
+    assert frame["frame"]["kind"] == "edit-result"
     assert json.loads(b64decode(frame["frame"]["content"])) == verdict
     receipt = (await http.get(f"/v1/calls/{point.batch}/receipt", headers=CLIENT)).json()
     assert (receipt["state"], receipt["verdict"], receipt["input_key"], receipt["spec_sha256"]) == (
@@ -1768,7 +1775,9 @@ async def test_worker_reports_source_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("version", "edit_driver"), [("0.15.78", False), ("0.15.79", True)], ids=["old-release", "supported-release"]
+    ("version", "edit_driver", "scan_requested"),
+    [("0.15.78", False, False), ("0.15.79", True, False), ("0.15.87", False, True)],
+    ids=["old-release", "supported-release", "scan-on-old-release"],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
     http: httpx.AsyncClient,
@@ -1780,6 +1789,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     monkeypatch: pytest.MonkeyPatch,
     version: str,
     edit_driver: bool,
+    scan_requested: bool,
 ) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "edit", checkout=checkout)
@@ -1791,7 +1801,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
             f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
             f"checkout={checkout}\nrecord={spec('record')}\nfile={digest}\n"
-            f"source={text.hex()}\nprepare=false\n"
+            f"source={text.hex()}\nprepare=false\n" + ("scan_failures=1\n" if scan_requested else "")
         ),
     )
     response = await call_claim(http, worker="edit-worker", accept_edits=True)
@@ -1860,7 +1870,11 @@ with socket.socket(socket.AF_UNIX) as bridge:
             assert tail["state"] == "done"
         else:
             (tail,) = rows
-            assert tail["outcome"] == "unavailable"
+            if scan_requested:
+                assert tail["outcome"] == "failed"
+                assert "failure scan" in tail["detail"] and "0.15.88" in tail["detail"]
+            else:
+                assert tail["outcome"] == "unavailable"
     finally:
         await asyncio.to_thread(pins.close)
         worker.close()

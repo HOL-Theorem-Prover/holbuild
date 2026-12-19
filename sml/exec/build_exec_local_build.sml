@@ -1683,6 +1683,7 @@ fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout
                     checkpoint_seconds = ProofSetup.default_checkpoint_seconds, proof_steps = proof_steps,
                     tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
+                    scan_failures = NONE,
                     trace_steps = false, repl_on_failure = false, trknl = false,
                     promote_preload = promote_preload, check_only = false, probe_points = false}
 
@@ -1692,13 +1693,14 @@ fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout
    sharing nothing.  Proof steps and their timeouts stay as the spec says. *)
 fun unshared_checkpoints_policy save_heap
       (ProofSetup.CheckpointPolicy {checkpoint, checkpoint_saves, checkpoint_target, checkpoint_seconds,
-         proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure,
+         proof_steps, tactic_timeout, heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure,
          trknl, promote_preload, check_only, probe_points, ...}) =
   ProofSetup.CheckpointPolicy {checkpoint = checkpoint andalso save_heap, theorem_checkpoints = false,
                     checkpoint_saves = checkpoint_saves, checkpoint_target = checkpoint_target,
                     checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps,
                     tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
+                    scan_failures = scan_failures,
                     trace_steps = trace_steps, repl_on_failure = repl_on_failure, trknl = trknl,
                     promote_preload = promote_preload, check_only = check_only, probe_points = probe_points}
 

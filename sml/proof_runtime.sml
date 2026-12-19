@@ -18,6 +18,65 @@ type config = {checkpoint_enabled : bool,
                trace_all : bool,
                plan_only_marker : string option}
 
+val scan_config = ref (NONE : {dir: string, limit: Time.time} option)
+val scan_started = ref (NONE : Time.time option)
+val scan_assumptions = ref ([] : string list)
+val scan_probe_failure_at = ref (NONE : Time.time option)
+type rendered_goals = {text: string, interrupted: bool}
+type scan_failure = {at: Time.time, tactic: string, span: (int * int) option, goals: rendered_goals}
+val scan_report = ref (NONE : scan_failure option)
+val scan_reporting = ref (NONE : ({tactic: string, span: (int * int) option} -> rendered_goals -> unit) option)
+
+fun scanning () = isSome (!scan_started)
+
+fun scan_write file text =
+  case !scan_config of
+      NONE => ()
+    | SOME {dir, ...} =>
+        HolbuildCheckpointSaveRuntime.write_text_atomically (OS.Path.concat (dir, file)) text
+
+fun stop_scan why =
+  (scan_write "stop" why; OS.Process.exit OS.Process.failure)
+
+fun scan_deadline () =
+  case (!scan_config, !scan_started) of
+      (SOME {limit, ...}, SOME first) => SOME (Time.+ (first, limit))
+    | _ => NONE
+
+fun check_scan_limit at =
+  Option.app (fn deadline => if Time.>= (at, deadline) then stop_scan "limit" else ()) (scan_deadline ())
+
+fun finish_scan () =
+  if scanning () then (check_scan_limit (Time.now ()); stop_scan "end_of_file") else ()
+
+val scan_export_hook = "holbuild failure scan"
+
+(* HOL wraps a rejecting export listener in a Theory error. *)
+fun is_scan_export_rejection (Feedback.HOL_ERR err) =
+      scanning () andalso
+      (case Feedback.origins_of err of
+           {origin_structure = "Theory", origin_function = "hooks_or_abort", ...} :: _ =>
+             String.isPrefix ("Hook " ^ scan_export_hook ^ " failed on event ") (Feedback.message_of err)
+         | _ => false)
+  | is_scan_export_rejection _ = false
+
+fun install_scan dir seconds =
+  (scan_config := SOME {dir = dir, limit = Time.fromReal seconds};
+   HolbuildRuntime.is_scan_export_rejection := is_scan_export_rejection;
+   HolbuildRuntime.on_scan_interrupt := (fn () => if scanning () then scan_write "stop" "interrupted" else ());
+   ignore (Listener.remove_listener Theory.delta_hook scan_export_hook);
+   Theory.register_hook (scan_export_hook,
+     fn TheoryDelta.ExportTheory _ => if scanning () then raise Fail "failure scan cannot export" else ()
+      | _ => ()))
+
+fun scan_print_budget () =
+  case scan_deadline () of
+      SOME deadline => Real.max (0.0, Real.min (5.0, Time.toReal (Time.- (deadline, Time.now ()))))
+    | NONE => 5.0
+
+fun save_declaration_context save =
+  if scanning () then () else save ()
+
 val checkpoint_enabled_ref = ref false
 val context_checkpoints_ref = ref false
 val share_failed_prefix_ref = ref false
@@ -235,7 +294,8 @@ fun print_hol_phases early =
   end
 
 fun write_timeout_marker label seconds =
-  case !tactic_timeout_marker_ref of
+  if scanning () then ()
+  else case !tactic_timeout_marker_ref of
       NONE => ()
     | SOME path =>
         let val out = TextIO.openOut path
@@ -518,7 +578,7 @@ fun tactic_timeout span label program f x =
           val name = Option.getOpt (active_theorem_name (), !trace_current_theorem_ref)
           val position = !failed_plan_position_ref
           val epoch = !theory_epoch_ref
-          fun can_retry () = epoch = !theory_epoch_ref
+          fun can_retry () = not (scanning ()) andalso epoch = !theory_epoch_ref
           fun attempt seconds retrying = measure_execution span retrying (fn clock => timeout clock seconds f)
           val result = capture_timeout (fn () =>
             attempt seconds can_retry x
@@ -889,7 +949,7 @@ fun failed_prefix_save_eligible kind path attrs =
      | "resume" => true
      | _ => false)
 
-fun save_failed_prefix_checkpoint e = timed_hol_phase "holsave" (fn () =>
+fun save_failed_prefix_checkpoint e =
   case !theorem_info_ref of
       NONE => ()
     | SOME (kind, _, tactic_text, _, _, failed_prefix_path, failed_prefix_ok, proof_attrs, depth, start) =>
@@ -936,7 +996,7 @@ fun save_failed_prefix_checkpoint e = timed_hol_phase "holsave" (fn () =>
                    else raise e);
                 save_repl depth
               end
-          end)
+          end
 
 fun restore_failed_prefix_checkpoint_info (kind, name, start, tactic_text, failed_prefix_path, failed_prefix_ok) =
   let val depth = length (PolyML.SaveState.showHierarchy())
@@ -965,7 +1025,7 @@ fun finish_theorem_declaration () =
        NONE => ()
      | SOME (context_path, context_ok, depth) =>
          (context_info_ref := NONE;
-          if not (!checkpoint_enabled_ref andalso !context_checkpoints_ref) then ()
+          if scanning () orelse not (!checkpoint_enabled_ref andalso !context_checkpoints_ref) then ()
           else
             timed_hol_phase "holsave" (fn () =>
               HolbuildCheckpointSaveRuntime.save_context_checkpoint
@@ -1097,16 +1157,16 @@ fun render_failed_goals total goals =
               if null rest then ()
               else (numbered 1 (fn () => #put all text); render_rest 2 rest)
             end
-    val result = capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout NONE 5.0 render ())) ()
+    val result = capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout NONE (scan_print_budget ()) render ())) ()
     (* The renderer may have been killed before it could restore the printer. *)
     val _ = (!restore_printer) ()
-    val stopped =
+    val (stopped, interrupted) =
       case result of
-          TimeoutResult () => NONE
-        | TimeoutException GoalOutputLimit => SOME "goal rendering reached the byte limit"
-        | TimeoutException FunctionTimeout => SOME "goal rendering timed out"
-        | TimeoutException FunctionInterrupted => SOME "goal rendering was interrupted"
-        | TimeoutException Interrupt => SOME "goal rendering was interrupted"
+          TimeoutResult () => (NONE, false)
+        | TimeoutException GoalOutputLimit => (SOME "goal rendering reached the byte limit", false)
+        | TimeoutException FunctionTimeout => (SOME "goal rendering timed out", false)
+        | TimeoutException FunctionInterrupted => (SOME "goal rendering was interrupted", true)
+        | TimeoutException Interrupt => (SOME "goal rendering was interrupted", true)
         | TimeoutException e => raise e
     val top_notice =
       case (!top, stopped) of
@@ -1126,8 +1186,9 @@ fun render_failed_goals total goals =
       else String.concat ["holbuild all failed tactic input goals:\n", #contents all (), all_notice,
                           "holbuild end all failed tactic input goals\n"]
   in
-    String.concat ["holbuild failed tactic top input goal:\n", getOpt (!top, ""),
-                   "holbuild end failed tactic top input goal\n", top_notice, all_text]
+    {text = String.concat ["holbuild failed tactic top input goal:\n", getOpt (!top, ""),
+                           "holbuild end failed tactic top input goal\n", top_notice, all_text],
+     interrupted = interrupted}
   end
 
 fun failed_declaration_lines () =
@@ -1258,9 +1319,19 @@ fun print_goal_state label goals = timed_hol_phase "holprint" (fn () =>
                      "\nholbuild failed tactic input goal count: ", Int.toString total, "\n"]
   in
     failed_goal_state_printed_ref := true;
-    HolbuildBoundedOutput.text (TextIO.stdErr, header);
-    TextIO.flushOut TextIO.stdErr;
-    HolbuildBoundedOutput.text (TextIO.stdErr, render_failed_goals total goals)
+    if not (scanning ()) then
+      (HolbuildBoundedOutput.text (TextIO.stdErr, header); TextIO.flushOut TextIO.stdErr)
+    else ();
+    if not (scanning ()) orelse isSome (!scan_reporting) then
+      let
+        val report = Option.map (fn capture => capture
+          {tactic = diagnostic_fragment_label label, span = !failed_step_span_ref}) (!scan_reporting)
+        val rendered = render_failed_goals total goals
+        val _ = if scanning () then () else HolbuildBoundedOutput.text (TextIO.stdErr, #text rendered)
+      in
+        Option.app (fn record => record rendered) report
+      end
+    else ()
   end)
 
 fun print_current_goal_state label =
@@ -1365,7 +1436,7 @@ fun signal_failure_ready path e =
 val pending_edit_failure = ref (NONE : (string * (unit -> unit) * (bool -> unit)) option)
 val edit_failure_open = ref true
 
-fun finish_edit_failure uncaught =
+fun finish_edit_failure wait uncaught =
   case !pending_edit_failure of
       NONE => ()
     | SOME (path, prepared, finish) =>
@@ -1377,11 +1448,11 @@ fun finish_edit_failure uncaught =
                (String.concat (map (fn thy => thy ^ " " ^ Theory.hash thy ^ "\n") (Theory.parents "-")));
              add_hol_phase "holscriptend" (Time.toMilliseconds (Time.now ()));
              prepared ();
-             wait_failure_ready NONE path)
+             if wait then wait_failure_ready NONE path else true)
           val accepted = acknowledge () handle e => (finish false; raise e)
         in finish accepted end
 
-val _ = HolbuildRuntime.on_edit_exception := (fn e => finish_edit_failure (SOME e))
+val _ = HolbuildRuntime.on_edit_exception := (fn e => finish_edit_failure true (SOME e))
 
 fun discard_edit_failure () =
   (edit_failure_open := false;
@@ -1448,7 +1519,7 @@ fun save_edit_failure e save =
                 | NONE => (fn () => (), fn _ => ())
           in
             pending_edit_failure := SOME (path, prepared, finish);
-            OS.Process.atExit (fn () => finish_edit_failure NONE)
+            OS.Process.atExit (fn () => finish_edit_failure true NONE)
           end
 
 fun take_goals n goals =
@@ -1494,12 +1565,18 @@ fun probe_point_at live_failure kind path span note saved count goals =
     | SOME (proof_kind, name, _, _, _, prefix_path, prefix_ok, attrs, depth, start) =>
         let
           val buffer = bounded_goal_output 65536
-          val _ = (case goals of
-                       goal :: _ => render_goal (#put buffer) goal
-                     | [] => #put buffer "<no open goals>\n")
-                  handle GoalOutputLimit => ()
-                       | Interrupt => raise Interrupt
-                       | e => HolbuildProbePoints.end_run e
+          val interrupted =
+            case !scan_report of SOME {goals = {interrupted, ...}, ...} => interrupted | NONE => false
+          val _ =
+            if interrupted andalso not live_failure andalso (kind = "failed" orelse kind = "continuation")
+            then #put buffer "<goal rendering interrupted>\n"
+            else
+              (case goals of
+                   goal :: _ => render_goal (#put buffer) goal
+                 | [] => #put buffer "<no open goals>\n")
+              handle GoalOutputLimit => ()
+                   | Interrupt => raise Interrupt
+                   | e => HolbuildProbePoints.end_run e
           val continuation_ok =
             if not live_failure andalso (kind = "failed" orelse kind = "continuation") andalso
                Option.isSome (!active_plan_ref) andalso
@@ -1580,6 +1657,9 @@ fun outer_state path proof_step =
    (nothing, for a step whose own state it is). *)
 fun probe_failed_step e note outer ({path, span, goals, application, reported} : failed_step) =
   let
+    val _ =
+      if isSome (!scan_config) andalso not (scanning ()) andalso not (isSome (!scan_probe_failure_at))
+      then scan_probe_failure_at := SOME (Time.now ()) else ()
     val _ = Option.app HolbuildProbePoints.report_failed_execution reported
     val _ = failed_point_emitted_ref := true
     fun save () =
@@ -1720,19 +1800,144 @@ fun checked_prefix_save () =
         else NONE
     | NONE => NONE
 
-fun save_with_failure_diagnostic e diagnostic =
-  if isSome (OS.Process.getEnv "HOLBUILD_EDIT_FAILURE") then
-    (if HolbuildProbePoints.recording () andalso not (HolbuildProbePoints.enabled ())
-     then save_edit_failure e (checked_prefix_save ()) else ();
-     diagnostic ())
+fun ordinary_proof_failure e =
+  not (QUse.hadError ()) andalso
+  (case e of Feedback.HOL_ERR _ => true
+     | Fail message => message <> "Static Errors" andalso
+        not (String.isSubstring "fragment did not compile:" message orelse
+             String.isPrefix "proof-ir dynamic replay mismatch:" message orelse
+             String.isPrefix "failed-prefix proof path is not present" message)
+     | _ => false)
+
+fun scan_candidate e =
+  isSome (!scan_config) andalso
+  (case !theorem_info_ref of SOME (kind, _, _, _, _, _, _, _, _, _) => kind <> "termination" | NONE => false) andalso
+  ordinary_proof_failure e
+
+fun scan_terminal_reason e =
+  case e of
+      TacticTimeout _ => "tactic_timeout"
+    | TacticInterrupted _ => "interrupted"
+    | Interrupt => "interrupted"
+    | _ =>
+        if QUse.hadError () then "ml_error"
+        else case !theorem_info_ref of
+                 SOME ("termination", _, _, _, _, _, _, _, _, _) => "termination_failure"
+               | _ => "ml_error"
+
+fun write_scan_failure name start e suffix ({at, tactic, span, goals} : scan_failure) =
+  let
+    val prior = rev (!scan_assumptions)
+    val original = getOpt (!scan_started, at)
+    val error =
+      case e of TacticTimeout detail => detail | TacticInterrupted detail => detail
+              | Interrupt => "interrupted" | _ => Feedback.exn_to_string e
+    fun field text =
+      String.toString (if size text <= 32768 then text
+                       else HolbuildDiagnosticLimits.utf8_prefix text 32752 ^ " ... (truncated)")
+    val (left, right) = getOpt (span, (0, 0))
+  in
+    scan_write (Int.toString (length prior) ^ suffix) (String.concatWith "\t"
+      (map field [name, Int.toString start, Int.toString left, Int.toString right, tactic, error] @
+       [String.toString (#text goals)] @ map field
+         ([LargeInt.toString (Time.toMicroseconds at),
+           LargeInt.toString (Time.toMicroseconds (Time.- (at, original)))] @ prior)))
+  end
+
+fun print_first_scan_failure kind name e =
+  let
+    val raised =
+      case e of
+          Feedback.HOL_ERR err =>
+            if kind = "theorem" andalso not (!failed_prefix_resume_active_ref) then
+              Feedback.wrap_exn "boolLib" "store_thm_at"
+                (Feedback.HOL_ERR (Feedback.set_message
+                  ("Failed to prove theorem " ^ Lib.quote name ^ ":\n" ^ Feedback.message_of err) err))
+            else e
+        | _ => e
+  in
+    (case raised of
+         Feedback.HOL_ERR _ => HolbuildBoundedOutput.text (TextIO.stdErr, Feedback.exn_to_string raised ^ "\n")
+       | _ => print_failure_exception raised);
+    TextIO.flushOut TextIO.stdErr
+  end
+
+fun scan_diagnostic e diagnostic =
+  case (!theorem_info_ref, !scan_config) of
+      (SOME (kind, name, _, _, _, _, _, _, _, start), SOME {dir, ...}) =>
+        let
+          val at = case !scan_probe_failure_at of SOME at => at | NONE => Time.now ()
+          val _ = check_scan_limit at
+          val terminal = scanning () andalso not (scan_candidate e)
+          val _ = if terminal then scan_write "stop" (scan_terminal_reason e) else ()
+          val write = write_scan_failure name start e
+          val event = OS.Path.concat (dir, Int.toString (length (!scan_assumptions)))
+          fun await () =
+            if failure_marker_exists event then (OS.Process.sleep (Time.fromMilliseconds 1); await ())
+            else ()
+          fun capture {tactic, span} =
+            let
+              fun report goals = {at = at, tactic = tactic, span = span, goals = goals}
+              val omitted = report
+                {text = "holbuild failed tactic top input goal omitted: goal rendering did not finish\n",
+                 interrupted = false}
+              val _ = if scanning () then write ".pending" omitted else ()
+            in
+              scan_report := SOME omitted;
+              fn goals => scan_report := SOME (report goals)
+            end
+        in
+          scan_report := NONE;
+          scan_reporting := SOME capture;
+          ((diagnostic () before scan_reporting := NONE)
+            handle ex => (scan_reporting := NONE; raise ex));
+          Option.app (fn report =>
+            let
+              val interrupted = scanning () andalso not terminal andalso #interrupted (#goals report)
+            in
+              if not (scanning ()) andalso scan_candidate e then print_first_scan_failure kind name e else ();
+              if interrupted then scan_write "stop" "interrupted" else ();
+              write "" report;
+              await ();
+              if terminal orelse interrupted then OS.Process.exit OS.Process.failure else ()
+            end) (!scan_report)
+        end
+    | _ => diagnostic ()
+
+fun save_with_failure_diagnostic e probe diagnostic =
+  if scanning () then
+    scan_diagnostic e diagnostic
   else
-    case early_failure_path e of
-        NONE => (save_failed_prefix_checkpoint e; diagnostic ())
-      | SOME path => (diagnostic (); signal_failure_ready path e; save_failed_prefix_checkpoint e)
+    let
+      val follows = scan_candidate e
+      val streams =
+        case (!scan_config, !theorem_info_ref) of
+            (SOME _, SOME (kind, _, _, _, _, _, _, _, _, _)) =>
+              follows orelse kind = "termination" orelse
+              (case e of TacticTimeout _ => true | TacticInterrupted _ => true | Interrupt => true | _ => false)
+          | _ => false
+      val _ = if streams then scan_diagnostic e diagnostic else ()
+      val _ = probe ()
+      fun report () = if streams then () else diagnostic ()
+      fun save_prefix () = timed_hol_phase "holsave" (fn () =>
+        (* A standalone prefix save shortens the loaded heap hierarchy. *)
+        if follows andalso isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()) then
+          HolbuildProbePoints.in_forked_process (fn () => save_failed_prefix_checkpoint e)
+        else save_failed_prefix_checkpoint e)
+    in
+      if isSome (OS.Process.getEnv "HOLBUILD_EDIT_FAILURE") then
+        (if HolbuildProbePoints.recording () andalso not (HolbuildProbePoints.enabled ())
+         then save_edit_failure e (checked_prefix_save ()) else ();
+         report ())
+      else
+        case early_failure_path e of
+            NONE => (save_prefix (); report ())
+          | SOME path => (report (); signal_failure_ready path e; save_prefix ())
+    end
 
 fun emit_step_failure_diagnostic label goals here outer e =
-  (Option.app (probe_failed_step e "" outer) here;
-   save_with_failure_diagnostic e (fn () => print_step_failure_goal_state label goals))
+  save_with_failure_diagnostic e (fn () => Option.app (probe_failed_step e "" outer) here)
+    (fn () => print_step_failure_goal_state label goals)
 
 (* A timeout inside a TRY, ORELSE or repeat body is reported at once, since no
    combinator recovers from it.  It saves no failed-prefix checkpoint inside
@@ -1743,16 +1948,14 @@ fun report_step_failure_with_goals label goals e =
   let val here = if HolbuildProbePoints.enabled () then SOME (failed_step_now goals) else NONE
       val _ = step_failure_reported_ref := true
       val _ = case e of Interrupt => () | _ => Option.app (replay_failure "") here
+      fun terminal_body_failure () =
+        (scan_diagnostic e (fn () => print_step_failure_goal_state label goals);
+         failed_leaf_ref := here;
+         raise e)
   in
     case (e, !suppress_expected_failure_diagnostics_ref) of
-        (TacticTimeout _, true) =>
-          (print_step_failure_goal_state label goals;
-           failed_leaf_ref := here;
-           raise e)
-      | (TacticInterrupted _, true) =>
-          (print_step_failure_goal_state label goals;
-           failed_leaf_ref := here;
-           raise e)
+        (TacticTimeout _, true) => terminal_body_failure ()
+      | (TacticInterrupted _, true) => terminal_body_failure ()
       | (_, true) =>
           (suppressed_failure_diagnostic_ref := SOME (fn outer => emit_step_failure_diagnostic label goals here outer e);
            raise e)
@@ -1772,14 +1975,14 @@ fun report_finish_failure name plan e =
          HolbuildBoundedOutput.text (TextIO.stdErr,
            String.concat ["holbuild failed to print goal state: ", General.exnMessage print_e, "\n"]))
     val last = length plan - 1
-    val _ =
+    fun probe () =
       if HolbuildProbePoints.enabled () andalso last >= 0 andalso not (!failed_point_emitted_ref)
       then probe_failed_step e "after-failure" NONE
              {path = [HolbuildProofIr.PathStep last], span = SOME (0, size (!active_tactic_text_ref)),
               goals = (history_top_goals () handle _ => []), application = "finish " ^ name, reported = NONE}
       else ()
   in
-    save_with_failure_diagnostic e diagnostic;
+    save_with_failure_diagnostic e probe diagnostic;
     raise e
   end
 
@@ -2228,7 +2431,7 @@ fun raise_body_timeout saved path proof_step e =
                         suppressed_failure_diagnostic_ref := NONE)
                   else ());
            failed_leaf_ref := NONE;
-           save_with_failure_diagnostic e (fn () => ())
+           save_with_failure_diagnostic e (fn () => ()) (fn () => ())
          end);
    raise e)
 
@@ -2786,7 +2989,44 @@ fun run_steps steps =
 (* Runs a proof's steps and returns its theorem.  The leaves stay built until
    it returns: a failed-prefix checkpoint that report_finish_failure saves
    needs their boundaries to resume. *)
-fun finish_proof name plan run top =
+fun admit_scan_failure name goal e =
+  let
+    fun fail () =
+      if not (scanning ()) then PolyML.Exception.reraise e
+      else stop_scan (scan_terminal_reason e)
+  in
+    case (goal, !scan_report, !scan_config) of
+        (SOME g, SOME {at, goals, ...}, SOME {limit, ...}) =>
+          if not (scan_candidate e) then fail ()
+          else
+            let
+              val _ =
+                if not (scanning ()) then
+                  (finish_edit_failure false NONE;
+                   (!HolbuildRuntime.on_edit_script_failure) ();
+                   HolbuildProbePoints.finish_declarations ();
+                   HolbuildProbePoints.load NONE;
+                   if #interrupted goals then stop_scan "interrupted" else ();
+                   scan_started := SOME at;
+                   scan_write "deadline" (LargeInt.toString (Time.toMicroseconds (Time.+ (at, limit)))))
+                else ()
+              val _ = check_scan_limit (Time.now ())
+            in
+              scan_report := NONE;
+              scan_probe_failure_at := NONE;
+              failed_goal_state_printed_ref := false;
+              failed_step_end_ref := NONE;
+              failed_step_span_ref := NONE;
+              failed_plan_position_ref := NONE;
+              failed_point_emitted_ref := false;
+              step_failure_reported_ref := false;
+              scan_assumptions := name :: !scan_assumptions;
+              Thm.mk_oracle_thm "holbuild_diagnostic_admit" g
+            end
+      | _ => fail ()
+  end
+
+fun finish_proof name goal plan run top =
   let
     val th =
       (run ()
@@ -2794,6 +3034,7 @@ fun finish_proof name plan run top =
          if !failed_goal_state_printed_ref then raise e
          else report_finish_failure name plan e;
        top () handle e => report_finish_failure name plan e)
+      handle e => admit_scan_failure name goal e
   in
     reset_built_leaves ();
     clear_saved_prefix ();
@@ -2821,7 +3062,8 @@ fun drop_all () = clear_history ()
 fun atomic_prove label g tac =
   with_step_timeout TacticExecution NONE label ""
     (fn () => HolbuildTacticCompat.tac_proof (current_proof_context ()) (g, tac)) ()
-  handle e => (init_history Lib.I g 15; report_step_failure label e)
+  handle e => (init_history Lib.I g 15; report_step_failure label e
+               handle failure => admit_scan_failure label (SOME g) failure)
 
 fun with_theorem_trace name f =
   let
@@ -2872,7 +3114,7 @@ fun proof_ir_prove name g original_tac tactic_text =
       with_proof_factories factories (fn () =>
         with_proof_ir_execution ctxt (fn () =>
           (init_history Lib.I goal (HolbuildProofIr.display_step_count plan + 1);
-           finish_proof name plan (fn () => run_steps plan) (fn () => history_top_thm goal))))
+           finish_proof name (SOME goal) plan (fn () => run_steps plan) (fn () => history_top_thm goal))))
     (* HOL's supplied tactic owns the native modifier and its lexical scope.
        The injected entry consumes this hook before running any nested proof. *)
     val _ = plan_runner_ref := SOME run
@@ -2925,7 +3167,7 @@ fun termination_tactic name start tactic_text plan original_tac factories checkp
         val _ = trace_plan name plan
         val _ = stop_after_plan_if_requested ()
         val _ = init_history termination_finalizer g (HolbuildProofIr.display_step_count plan + 1)
-        val th = finish_proof name plan (fn () => run_steps plan) (fn () => history_top_thm g)
+        val th = finish_proof name NONE plan (fn () => run_steps plan) (fn () => history_top_thm g)
         val _ = drop_all ()
         val _ = clear ()
       in
@@ -3255,7 +3497,8 @@ fun resume_failed_prefix kind name start metadata_text tactic_text failed_prefix
           val _ = dynamic_events_ref := #events metadata
           val _ = resume_events_ref := rev (#events metadata)
           val th =
-            finish_proof name plan
+            finish_proof name
+              (if kind = "termination" then NONE else SOME (project_history goalStack.initial_goal)) plan
               (fn () =>
                  if #step_count metadata = 0 then run_structural_steps 0 plan
                  else run_steps_from_path (#path metadata) 0 plan)
@@ -3309,6 +3552,7 @@ fun finish_failed_point kind name start tactic_text failed_prefix_path failed_pr
 
 fun prove_outer_theorem ctxt (g, tac) (_, name, tactic_text, _, _, _, _, _, _, _) =
   let
+    val _ = if isSome (!scan_config) then scan_report := NONE else ()
     val atomic = tactic_text = ""
     val th =
       with_proof_ir_execution ctxt (fn () =>
@@ -3344,6 +3588,12 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
   (General.ignore (Listener.remove_listener Theory.delta_hook "HolbuildProofRuntime.theory_epoch");
    Theory.register_hook ("HolbuildProofRuntime.theory_epoch",
                          fn _ => theory_epoch_ref := Int.+ (!theory_epoch_ref, 1));
+   scan_started := NONE;
+   scan_config := NONE;
+   scan_assumptions := [];
+   scan_probe_failure_at := NONE;
+   scan_report := NONE;
+   scan_reporting := NONE;
    install_goal_fv_printer ();
    hol_phases_ref := [("holloadend", Time.toMilliseconds (Time.now ()))];
    hol_phase_nested_ms_ref := 0;
