@@ -408,7 +408,7 @@ fun bundle_checkout_parts (parts as {runtime, toolchain_line, deps_key, target, 
            SOME blob)
   end
 
-fun action_spec_parts spec_file bundle {root, plan, keys, action_toolchain_key, runtime, toolchain_line} policy
+fun action_spec_parts spec_file bundle {root, plan, keys, deps_key, runtime, toolchain_line} policy
                       {theorem_checkpoints, forced, skip_checkpoints, pipeline, install_dependencies_first}
                       (action : Base.theory_action) node : spec_parts =
   let
@@ -424,7 +424,7 @@ fun action_spec_parts spec_file bundle {root, plan, keys, action_toolchain_key, 
         (library_lines @ dep_lines @ lib_lines @ map (theory_load_spec_line token) (#loads action))
   in
     {runtime = runtime, toolchain_line = toolchain_line,
-     deps_key = ProofSetup.dependency_input_context_key action_toolchain_key plan keys node,
+     deps_key = deps_key,
      target = ["target " ^ token context, "source " ^ token (#package action) ^ " " ^ token (#relative_path action)],
      body =
        input_lines @
@@ -711,12 +711,17 @@ fun drop_local_cache_entries keys =
              keys
   end
 
-fun spec_toolchain_line (tc : HolbuildToolchain.t) project =
+fun git_toolchain_line (tc : HolbuildToolchain.t) project =
   case HolbuildProject.resolved_hol_dependency_with {kernel_variant = #kernel_variant tc} project of
       SOME (HolbuildProject.Dependency {source = HolbuildProject.GitSource {git, rev}, ...}) =>
-        "toolchain git=" ^ spec_token "the HOL dependency" git ^ " rev=" ^ spec_token "the HOL dependency" rev ^
-        " kernel=" ^ HolbuildToolchain.kernel_variant_name (#kernel_variant tc)
-    | _ => raise Base.Error "action-spec: the project has no git dependencies.hol"
+        SOME ("toolchain git=" ^ spec_token "the HOL dependency" git ^ " rev=" ^ spec_token "the HOL dependency" rev ^
+              " kernel=" ^ HolbuildToolchain.kernel_variant_name (#kernel_variant tc))
+    | _ => NONE
+
+fun spec_toolchain_line tc project =
+  case git_toolchain_line tc project of
+      SOME line => line
+    | NONE => raise Base.Error "action-spec: the project has no git dependencies.hol"
 
 fun failing_on_pool remote jobs doing items_name pred items =
   let
@@ -860,7 +865,8 @@ fun checkout_action (plan_record : HolbuildPlanRecord.t) options tc project plan
   let
     val root = Base.project_artifact_root project
     val action_toolchain_key = #action_toolchain_key plan_record
-    val context = {root = root, plan = plan, keys = keys, action_toolchain_key = action_toolchain_key,
+    val context = {root = root, plan = plan, keys = keys,
+                   deps_key = ProofSetup.dependency_input_context_key action_toolchain_key plan keys node,
                    runtime = ProofSetup.runtime_identity (), toolchain_line = spec_toolchain_line tc project}
     val action = TheoryActions.theory_action root plan keys toolchain_key "" node
     val config = TheoryActions.build_config_lines_for_node options project
@@ -884,6 +890,113 @@ fun checkout_action (plan_record : HolbuildPlanRecord.t) options tc project plan
   in
     {node = node, action_parts = parts, spec_parts = spec_parts}
   end
+fun local_replay_key {action, attempt} =
+  HolbuildHash.string_sha256 (KV.render ["holbuild-local-replay-v1", action, attempt])
+
+type replay_parent_file = {path : string, sha256 : string}
+
+fun local_replay_spec identity =
+  let
+    fun parent line =
+      case String.tokens Char.isSpace line of
+          ["parent", path, sha256] => SOME {path = path, sha256 = sha256}
+        | _ => NONE
+    fun read manifest =
+      let val lines = KV.lines manifest
+      in Option.map (fn spec => {spec = spec, parents = List.mapPartial parent lines}) (KV.find "spec" lines) end
+  in
+    Option.mapPartial read (HolbuildCache.get_action (HolbuildCache.cache_root ()) (local_replay_key identity))
+  end
+
+fun local_replay_parent root staging put node =
+  let
+    val {sig_path, sml_path, data_path, theory_ui, theory_uo, ...} = Base.theory_outputs node
+    fun relative path = spec_token (Base.logical_name node) (Base.root_relative root path)
+    fun payload path : replay_parent_file = {path = relative path, sha256 = put path}
+    fun manifest source : replay_parent_file =
+      let
+        val path = relative source
+        val staged = Path.concat (staging, path)
+        fun relocate line = if Path.isAbsolute line then Base.root_relative root line else line
+        val _ = Base.write_manifest staged (map relocate (KV.lines (Base.read_text source)))
+      in {path = path, sha256 = put staged} end
+  in
+    map payload [sig_path, sml_path, data_path] @ map manifest [theory_ui, theory_uo]
+  end
+
+fun prepare_local_replay record (options : ProofSetup.build_options) tc project plan keys toolchain_key =
+  if #restore_only options orelse not (#probes_may_follow options andalso #use_cache options)
+  then fn _ => NONE
+  else
+    let
+      val root = Base.project_artifact_root project
+      val cache = HolbuildCache.cache_root ()
+      val action_toolchain_key = HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)
+      val runtime = ProofSetup.runtime_identity ()
+      val config = TheoryActions.build_config_lines_for_node options project
+      val installs_first = installs_dependencies_first plan
+      val {hash, ...} = export_file_hash (scratch_input_seed root)
+      fun publish node policy =
+        let
+          val attempt = HolbuildTempPath.new_token ()
+          val deps = ProofSetup.dependency_context_key project toolchain_key plan keys node
+          val action = TheoryActions.theory_action root plan keys toolchain_key deps node
+          val key = #input_key action
+          val toolchain_line = getOpt (git_toolchain_line tc project,
+            "toolchain git=local rev=local kernel=" ^ HolbuildToolchain.kernel_variant_name (#kernel_variant tc))
+          val context = {root = root, plan = plan, keys = keys, deps_key = deps,
+                         runtime = runtime, toolchain_line = toolchain_line}
+          val {text = action_text, ...} = HolbuildBuildPlan.action_parts_with plan config action_toolchain_key keys node
+          val flags = action_spec_flags options project plan false false installs_first policy node
+          val staging = HolbuildTempPath.temporary "local-replay"
+          val spec_file = Path.concat (staging, "spec")
+          fun put path =
+            let val sha = hash path
+            in
+              case HolbuildCache.publish_blob cache {hash = sha, src = path} of
+                  HolbuildCacheBackend.Published => sha
+                | HolbuildCacheBackend.AlreadyPresent => sha
+                | HolbuildCacheBackend.Conflict msg => raise Base.Error ("could not store replay input: " ^ msg)
+                | HolbuildCacheBackend.Skipped => raise Base.Error "could not store replay input"
+            end
+          fun save () =
+            let
+              val {text, files, ...} =
+                action_spec_text hash (bundled_deps staging) context policy flags action node action_text
+              val _ = Base.write_text spec_file text
+              val spec = put spec_file
+              val parents = List.concat (map (local_replay_parent root staging put)
+                (List.filter is_theory_node (HolbuildBuildPlan.transitive_project_deps plan node)))
+              val blobs = Base.unique_strings (spec :: map put files @ map #sha256 parents)
+              val rows = map (fn {path, sha256} => "parent " ^ path ^ " " ^ sha256) parents
+            in
+              HolbuildCache.write_action cache
+                {key = local_replay_key {action = key, attempt = attempt},
+                 text = KV.render (["holbuild-local-replay-v1", "spec=" ^ spec] @ rows @
+                                    map (fn sha => "blob input " ^ sha) blobs)};
+              record {action = key, attempt = attempt, theory = #package action ^ ":" ^ #logical action,
+                      file = hash (#source_file action), deps = deps};
+              SOME attempt
+            end
+        in
+          ((save () before Base.remove_tree staging)
+           handle e => (Base.remove_tree staging; raise e))
+        end
+      fun prepare node =
+        if is_theory_node node andalso TheoryActions.probe_target options node then
+          let
+            val policy = TheoryActions.checkpoint_policy_for_node options project node
+            fun unavailable msg = (Base.warn ("cannot record local replay for " ^ Base.logical_name node ^ ": " ^ msg); NONE)
+          in
+            if not (ProofSetup.probe_points_enabled policy) then NONE
+            else publish node policy
+                 handle Base.Error msg => unavailable msg
+                      | e as IO.Io _ => unavailable (General.exnMessage e)
+                      | e as OS.SysErr _ => unavailable (General.exnMessage e)
+          end
+        else NONE
+    in prepare end
+
 fun export_action_specs (options : ProofSetup.build_options) tc project plan keys toolchain_key jobs
       {upload, keep_specs, local_resumable, forced, submit, skip, defer, publish, ledger, named_targets} =
   let
@@ -1055,8 +1168,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
     val uncached = uncached_in uncached_actions
     val toolchain_line = spec_toolchain_line tc project
     val spec_dir = Path.concat(root, ".holbuild/action-specs")
-    val context = {root = root, plan = plan, keys = keys, action_toolchain_key = action_toolchain_key,
-                   runtime = ProofSetup.runtime_identity (), toolchain_line = toolchain_line}
+    val runtime = ProofSetup.runtime_identity ()
     (* Not pipeline_enabled: --remote-only builds nothing locally (restore_only)
        but has the workers build, and pipelinable checks the rest per theory. *)
     val pipelining = LocalBuild.pipeline_switched_on ()
@@ -1073,6 +1185,9 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
           if HolbuildToolchain.hash_text action_text = #input_key action then ()
           else raise Base.Error ("internal error: action text of " ^ Base.logical_name node ^ " does not hash to its input key")
         val policy = TheoryActions.checkpoint_policy_for_node options project node
+        val context = {root = root, plan = plan, keys = keys,
+                       deps_key = ProofSetup.dependency_input_context_key action_toolchain_key plan keys node,
+                       runtime = runtime, toolchain_line = toolchain_line}
         val {parts = spec_parts, text, files} =
           action_spec_text hash_file (bundled_deps root) context policy
             (action_spec_flags options project plan named_targets pipelining install_first policy node)

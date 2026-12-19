@@ -497,29 +497,36 @@ fun run_once mode tc cli_jobs prepared
           (fn () => HolbuildBuildPlan.describe (HolbuildBuildExecTheoryActions.build_config_lines_for_node build_options project)
                       (HolbuildRemoteBuild.action_toolchain_key tc toolchain_key) plan)
       end
+    fun execute_local options plan toolchain_key keys =
+      let
+        val prepare = HolbuildBuildExecRemoteClient.prepare_local_replay HolbuildCommandSummary.observe_local_action
+          options tc project plan keys toolchain_key
+      in
+        time "build.execute" (fn () =>
+          HolbuildBuildExecScheduling.build_checked NONE [] options tc project plan keys toolchain_key jobs prepare)
+      end
+    fun execute options plan toolchain_key =
+      execute_local options plan toolchain_key (HolbuildBuildPlan.input_keys
+        (HolbuildBuildExecTheoryActions.build_config_lines_for_node options project)
+        (HolbuildRemoteBuild.action_toolchain_key tc toolchain_key) plan)
     fun build_theory_locally (build_options : HolbuildBuildExecProofSetup.build_options) toolchain_key logical =
       let
         val {index, components} = Project.prepare_source_index "build" resolution project
         val theory_plan = HolbuildBuildPlan.plan_targets components (#holdir tc) index [logical]
         val entry_plan = entry_plan index (HolbuildBuildPlan.plan_targets components (#holdir tc) index)
       in
-        time "build.execute"
-          (fn () => HolbuildBuildExecScheduling.build (build_options_for index entry_plan theory_plan targets (#checkpoint_targets build_options)
-                                               (#check_only_targets build_options))
-                      tc project theory_plan toolchain_key jobs)
+        execute (build_options_for index entry_plan theory_plan targets (#checkpoint_targets build_options)
+                   (#check_only_targets build_options)) theory_plan toolchain_key
       end
     fun execute_build () =
       let
-        fun execute (options, plan, toolchain_key) =
-          time "build.execute"
-            (fn () => HolbuildBuildExecScheduling.build options tc project plan toolchain_key jobs)
         val initial as ({plan, ...}, _, _) = plan_build_with false
         val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, actual_keys), _) =
-          plan_after_source_owners false execute initial
+          plan_after_source_owners false (fn (options, plan, key) => execute options plan key) initial
           handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
         val _ = HolbuildCommandSummary.observe_plan project actual
       in
-        let fun run () = execute (actual_options, actual, actual_key)
+        let fun run () = execute_local actual_options actual actual_key (actual_keys ())
         in
           (if not probes_may_follow then run ()
           else

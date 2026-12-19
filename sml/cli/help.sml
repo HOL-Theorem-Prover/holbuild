@@ -29,7 +29,7 @@ fun show_global () = print
   \  run-script --context T     Execute a HOL script locally\n\
   \  execution-plan T:[KIND:]NAME Inspect proof-step execution plan\n\
   \  check SELECTOR ...          Check for cheats, oracles, axioms and hypotheses\n\
-  \  call --request F --results F  Run a solver entry at a saved proof point\n\
+  \  call --request F --results F  Run a solver entry at a proof point\n\
   \  buildhol                    Build/reuse declared HOL and print its path\n\
   \  heap NAME                   Build a configured heap\n\
   \  executable NAME             Build a configured executable heap\n\
@@ -297,7 +297,7 @@ fun command_text "build" =
     \the call ended. A local call needs the project that printed the handle.\n\
     \Use --remote-exec URL or --build-record FILE to call a fleet. The build record\n\
     \supplies the coordinator and header file from the marked build.\n\
-    \See README.md, \"Calls at a saved proof point\".\n\n\
+    \See README.md, \"Calls at proof points\".\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "check" =
     "Usage:\n\

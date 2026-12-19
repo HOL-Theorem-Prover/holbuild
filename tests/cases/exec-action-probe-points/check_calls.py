@@ -94,13 +94,17 @@ class CallCoordinator(Coordinator):
         self.phase_ms = phase_ms
         self.detail = detail
 
+    def candidate(self) -> bytes:
+        body, = (body for kind, body in self.frames if kind == "candidate")
+        return body
+
     def call_pins_to_release(self, call_ids: list[UUID]) -> list[UUID]:
         return []
 
 
-def put_blob(remote: Path, body: bytes) -> str:
+def put_blob(directory: Path, body: bytes) -> str:
     digest = sha256(body).hexdigest()
-    (remote / "cas" / digest).write_bytes(body)
+    (directory / digest).write_bytes(body)
     return digest
 
 
@@ -113,6 +117,157 @@ def check_default_timing(worker: CallCoordinator, call: Callable[[], None], tact
     assert {
         "call-inputs", "call-start-hol", "call-load-state", "call-first-result", "call-deliver-result"
     } <= worker.phase_ms.keys()
+
+
+def span_visit(source: bytes, theorem: str, tactic: bytes, *, count: int = 1) -> str:
+    declaration = source.index(f"Theorem {theorem}:".encode())
+    proof = source.index(b"Proof", declaration) + len(b"Proof")
+    body = source[proof:source.index(b"QED", proof)].lstrip()
+    span_start = body.index(tactic)
+    return f"step {declaration} - {span_start}-{span_start + len(tactic)} {count}"
+
+
+def read_frames(path: Path) -> list[tuple[bytes, bytes]]:
+    with path.open("rb") as stream:
+        frames = []
+        for header in stream:
+            tag, size = header.split()
+            frames.append((tag, stream.read(int(size))))
+        return frames
+
+
+def handle_selector(handle: str) -> str:
+    point = Point("", handle)
+    assert point.field("state") == "none"
+    return f"handle={handle}\nfile={point.field('file')}\ndeps={point.field('deps')}\n"
+
+
+def local_selector(record: Path, location: str) -> str:
+    row, = json.loads(record.read_text())["local_actions"]
+    action = row["action"]
+    file = action["proof_source"]["file"]
+    deps = action["proof_source"]["deps"]
+    return (
+        f"location={location}\naction={action['input_key']}\nattempt={action['proof_lease']}\n"
+        f"checked-file={file}\nchecked-deps={deps}\nfile={file}\ndeps={deps}\n"
+    )
+
+
+def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], parity: tuple[bytes, bytes]) -> None:
+    project = root / "project"
+    cache = root / "local-replay"
+    cache.mkdir()
+    (cache / "hol-toolchains").symlink_to((Path(os.environ["HOLBUILD_CACHE"]) / "hol-toolchains").resolve())
+    (cache / "blobs").mkdir()
+    common = (
+        f"entry=FleetTest.inspect\narguments={put_blob(cache / "blobs", b'find')}\n"
+        f"module={put_blob(cache / "blobs", (root / 'FleetTest.pmo').read_bytes())} FleetTest.pmo\n"
+    )
+    env = {**os.environ, "HOLBUILD_CACHE": str(cache), "HOLBUILD_TEST_DEPS_BUNDLE_BYTES": "1"}
+    for variable in ("HOLBUILD_REMOTE_CACHE_URL", "HOLBUILD_REMOTE_CACHE_DISCOVERY_URL",
+                     "HOLBUILD_REMOTE_CACHE_ALLOWED_URLS", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG",
+                     "HOLBUILD_TIMING_LOG"):
+        env.pop(variable, None)
+    record = root / "local-build.json"
+    env["HOLBUILD_COMMAND_RECORD"] = str(record)
+    request, results = root / "local.request", root / "local.results"
+
+    def build(*options: str) -> str:
+        run = subprocess.run(
+            ["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "build",
+             binary, "build", "--probes-may-follow", *options, "PassingTheory"],
+            cwd=project, env=env, capture_output=True, text=True, timeout=90,
+        )
+        assert run.returncode == 0, run.stdout + run.stderr
+        return run.stdout
+
+    def call(selector: str, expected: bytes) -> list[bytes]:
+        request.write_text(f"holbuild-call-request-v1\ninvocation={uuid4()}\n{common}{selector}")
+        run = subprocess.run([binary, "call", "--request", request, "--results", results],
+                             cwd=project, env=env, capture_output=True, timeout=30)
+        if expected == b"parse-error":
+            assert run.returncode != 0 and b"requires a source span" in run.stderr, run.stderr
+            return []
+        frames = read_frames(results)
+        assert frames[-1][0] == b"status" and frames[-1][1].startswith(expected), (run.stderr, frames)
+        assert (run.returncode == 0) == (expected == b"completed")
+        return [body for tag, body in frames if tag == b"candidate"]
+
+    handle, = (line for line in build().splitlines() if line.startswith("holbuild probe-point\t"))
+    first = local_selector(record, locations[0])
+    assert call(first, b"completed") == [parity[0]]
+    assert call(handle_selector(handle), b"completed") == [parity[1]]
+    assert call(local_selector(record, locations[1]), b"completed") == [b"T*"]
+    assert call(local_selector(record, locations[2]), b"completed") == ["T ∧ T*".encode()]
+    assert call(local_selector(record, locations[3]), b"completed") == ["Q ⇒ Q ∧ T*".encode()]
+    assert not call(local_selector(record, locations[4]), b"unavailable")
+    assert not call(local_selector(record, locations[4].replace("step ", "hole ", 1)), b"unavailable")
+    statement = put_blob(cache / "blobs", b"T")
+    decl = locations[0].split()[1]
+    assert call(f"statement={statement}\n" + local_selector(record, f"before {decl}"), b"completed") == [b""]
+    call(local_selector(record, locations[0].rsplit(" ", 2)[0] + " - 1"), b"parse-error")
+
+    build()
+    assert json.loads(record.read_text())["local_outcomes"]["up_to_date"] > 0
+    assert call(local_selector(record, locations[0]), b"completed") == [parity[0]]
+    subprocess.run([binary, "clean", "PassingTheory"], cwd=project, env=env, check=True, capture_output=True, timeout=30)
+    build()
+    assert json.loads(record.read_text())["local_outcomes"]["restored_local"] > 0
+    assert call(local_selector(record, locations[0]), b"completed") == [parity[0]]
+
+    handle, = (line for line in build("--force", "--no-cache").splitlines()
+               if line.startswith("holbuild probe-point\t"))
+    assert not json.loads(record.read_text())["local_actions"]
+    assert not call(handle_selector(handle), b"unavailable")
+
+    for manifest in (cache / "actions").glob("*/manifest"):
+        if manifest.read_text().startswith("holbuild-local-replay-v1\n"):
+            manifest.unlink()
+    assert not call(first, b"unavailable")
+
+    script = project / "src" / "PassingScript.sml"
+    source = script.read_bytes()
+    build()
+    first_nonempty = span_visit(source, "each_after_solved", b"simp[]")
+    assert call(local_selector(record, first_nonempty), b"completed") == ["T ∧ T*".encode()]
+    extra_visit = span_visit(source, "each_after_solved", b"simp[]", count=2)
+    assert not call(local_selector(record, extra_visit), b"unavailable")
+    for theorem, continuation, goal in (
+        ("selected_each", b"ACCEPT_TAC TRUTH", b"T*"),
+        ("selected_each_choice", b"ACCEPT_TAC TRUTH ORELSE NO_TAC", b"T*"),
+        ("selected_each_cases", b"CONJ_TAC >| [ALL_TAC, ALL_TAC]", "T ∧ T*".encode()),
+    ):
+        for visit in (1, 2):
+            location = span_visit(source, theorem, continuation, count=visit)
+            assert call(local_selector(record, location), b"completed") == [goal]
+        third = span_visit(source, theorem, continuation, count=3)
+        assert not call(local_selector(record, third), b"unavailable")
+    rotate = span_visit(source, "list_operand", b"ROTATE_LT 1")
+    allgoals = span_visit(source, "list_operand", b"ALLGOALS (ACCEPT_TAC TRUTH)")
+    inner = span_visit(source, "list_operand", b"ACCEPT_TAC TRUTH")
+    assert call(local_selector(record, rotate), b"completed") == [b"T*,T*"]
+    assert call(local_selector(record, allgoals), b"completed") == [b"T*,T*"]
+    assert not call(local_selector(record, inner), b"unavailable")
+
+    manifest = project / "holproject.toml"
+    config = manifest.read_text()
+    try:
+        script.write_bytes(source.replace(b"Ancestors bool", b"Ancestors A", 1))
+        manifest.write_text(config + "\n[actions.ATheory]\ncache = false\n"
+                            "[actions.PassingTheory]\ncache = false\nalways_reexecute = true\n")
+        build()
+        location = span_visit(script.read_bytes(), "single_branch", b"simp[]")
+        selector = local_selector(record, location)
+        subprocess.run([binary, "clean", "ATheory"], cwd=project, env=env, check=True, capture_output=True, timeout=30)
+        assert call(selector, b"completed") == [b"T*"]
+
+        manifest.write_text(config + '\n[actions.PassingTheory]\nextra_deps = ["input table.txt"]\n')
+        (project / "input table.txt").touch()
+        build()
+        assert not json.loads(record.read_text())["local_actions"]
+    finally:
+        manifest.write_text(config)
+        script.write_bytes(source)
 
 
 def check_waiting_reservation(root: Path, args: argparse.Namespace, call: Callable[[], None]) -> None:
@@ -167,7 +322,7 @@ def check_waiting_reservation(root: Path, args: argparse.Namespace, call: Callab
 
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
-    retained_spec: str,
+    retained_spec: str, passing_spec: str,
 ) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
@@ -178,8 +333,8 @@ def main(
     executable = baked / f"v{version}" / "bin" / "holbuild"
     executable.parent.mkdir(parents=True)
     executable.symlink_to(Path(binary).resolve())
-    module = put_blob(remote, (root / "FleetTest.pmo").read_bytes())
-    data = put_blob(remote, b"call input")
+    module = put_blob(remote / "cas", (root / "FleetTest.pmo").read_bytes())
+    data = put_blob(remote / "cas", b"call input")
     worker = CallCoordinator(url)
     releases = Releases(str(root / "releases"), "", url, None, baked_root=str(baked), drain=worker.drain)
     worker_args = argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=0, cache_min_free_gb=0)
@@ -189,7 +344,7 @@ def main(
         input_sha: str = data, selector: str | None = None, entry: str = "FleetTest.run",
         checkout: str | None = None,
     ) -> None:
-        argument_sha = put_blob(remote, arguments.encode())
+        argument_sha = put_blob(remote / "cas", arguments.encode())
         if selector is None:
             selector = f"handle={saved.handle}\n"
         request = (
@@ -244,7 +399,7 @@ def main(
         assert worker.frames == [("candidate", tactic)]
         assert worker.outcome == "failed", worker.outcome
 
-        failing_input = put_blob(remote, b"input for the cancelled call")
+        failing_input = put_blob(remote / "cas", b"input for the cancelled call")
         retry_marker = root / "cache-control" / ("cas-get-status-" + failing_input)
         retry_marker.write_text("503")
         requests = root / "server" / "requests.log"
@@ -286,6 +441,10 @@ def main(
         assert any(kind == "replay-us" and int(value) > 0 for kind, value in worker.frames)
         replayed = Point(unrelated.spec, next(value.decode().strip() for kind, value in worker.frames if kind == "saved"))
         assert replayed.generation(cache).is_file()
+        call(pins, unrelated, "find", selector=location(unrelated,
+             f"hole {unrelated.field('decl_start')} - {unrelated.field('span')} 1"), entry="FleetTest.describe")
+        assert worker.outcome == "done", worker.frames
+        assert worker.saved, worker.frames
         call(pins, replayed, "find", entry="FleetTest.describe")
         assert worker.outcome == "done" and not worker.replayed, worker.frames
         call(pins, unrelated, "find", selector=location(unrelated, "end"), entry="FleetTest.describe")
@@ -294,7 +453,7 @@ def main(
         assert worker.outcome == "stale_handle", worker.outcome
         call(pins, unrelated, "find",
              selector=location(unrelated, f"step {unrelated.field('decl_start')} step:999 - 1"))
-        assert worker.outcome == "failed" and all(kind != "refused" for kind, _ in worker.frames), worker.frames
+        assert worker.outcome == "unavailable" and all(kind != "refused" for kind, _ in worker.frames), worker.frames
         handles = (root / "replay.handles").read_text().splitlines()
         repeated = [
             Point(replay_spec, line)
@@ -320,9 +479,13 @@ def main(
         source = (root / "project" / "src" / "ReplayScript.sml").read_bytes()
         before_changes = source.index(b"Theorem changes_state:")
         before_after = source.index(b"Theorem after_failure:")
-        statement = put_blob(remote, b"~F")
+        statement = put_blob(remote / "cas", b"~F")
         header = f"statement={statement}\n"
         base = repeated[0]
+        inner = f"hole {base.field('decl_start')} - {base.field('span')} 1"
+        call(pins, base, "find", selector=location(base, inner))
+        assert worker.outcome == "unavailable", worker.frames
+        assert ("refused", b"changes_state") not in worker.frames, worker.frames
         # Stop at a real declaration boundary before the failing tactic changes the ref.
         call(pins, base, "find", selector=header + location(base, f"before {before_changes}"),
              entry="FleetTest.observe")
@@ -343,20 +506,42 @@ def main(
              entry="FleetTest.describe")
         assert worker.outcome == "done" and worker.saved, worker.frames
 
+        passing = Point(passing_spec, (root / "passing.handles").read_text().strip())
+        source = (root / "project" / "src" / "PassingScript.sml").read_bytes()
+        locations = (
+            span_visit(source, "single_branch", b"simp[]"),
+            span_visit(source, "branch_chain", b"ALL_TAC >> simp[]"),
+            span_visit(source, "chain_segment", b"conj_tac >> ALL_TAC"),
+            span_visit(source, "each_visit", b"strip_tac >> CONJ_TAC", count=2),
+            span_visit(source, "unsplit", b"cheat"),
+        )
+        call(pins, passing, "find", selector=location(passing, locations[0]), entry="FleetTest.inspect")
+        assert worker.outcome == "done", worker.frames
+        step = worker.candidate()
+        assert step == b"T*"
+        call(pins, passing, "find", entry="FleetTest.inspect")
+        assert worker.outcome == "done", worker.frames
+        hole_result = worker.candidate()
+
     kept = root / "worker-retained"
     retained = Point(retained_spec, (root / "retained.handles").read_text().strip())
     worker_args.cache_limit_gb = 1000
 
     with patch.dict(os.environ, HOLBUILD_CACHE=str(kept)), closing(CallPins(kept, worker)) as pins:
-        def call_end() -> str:
+        def replay_retained(place: str, outcome: str) -> str:
             timing.unlink()
-            call(pins, retained, "find", selector=location(retained, "end"),
+            call(pins, retained, "find", selector=location(retained, place),
                  entry="FleetTest.describe", checkout="kept")
-            assert worker.outcome == "done" and worker.replayed, worker.frames
+            assert worker.outcome == outcome and worker.replayed, worker.frames
             return timing.read_text()
 
-        phases = call_end()
+        phases = replay_retained("end", "done")
         assert "name=call-replay-context\tstatus=ok" in phases, phases
+        recall = (root / "project" / "src" / "RecallScript.sml").read_bytes()
+        miss = span_visit(recall, "recall", b"cheat", count=2)
+        phases = replay_retained(miss, "unavailable")
+        assert "name=call-replay-deps\tstatus=ok" in phases, phases
+        assert phases.count("name=call-start-hol\t") == 1, phases
         store = kept / "checkpoint-store"
         index, = (store / "checked-index.lease").glob("checked-*/current")
         evidence = index.read_text().splitlines()
@@ -366,14 +551,15 @@ def main(
         # A readable state with the wrong parent passes module inspection but cannot load in the hierarchy.
         context_file.unlink()
         context_file.hardlink_to(store / preload_family / "deps_loaded.save")
-        phases = call_end()
+        phases = replay_retained("end", "done")
         assert "name=call-replay-context\tstatus=fail" in phases, phases
         assert "name=call-replay-deps\tstatus=ok" in phases, phases
 
     worker.close()
+    check_local_replay(binary, root, locations, (step, hole_result))
 
 
 if __name__ == "__main__":
-    binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec, retained_spec = sys.argv[1:]
+    binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec, retained_spec, passing_spec = sys.argv[1:]
     main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle),
-         replay_spec, changed_spec, retained_spec)
+         replay_spec, changed_spec, retained_spec, passing_spec)
