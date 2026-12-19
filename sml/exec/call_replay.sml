@@ -140,12 +140,13 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
        lease = if isSome remote then attempt else ""}
     val statement_path = Path.concat (dir, "statement")
     val _ = Option.app (fn sha => Inputs.fetch_spec_blob_from remote {hash = sha, dst = statement_path}) statement
-    val statement_code =
+    val (statement_code, goals_code, focus) =
       case statement of
-          NONE => "boolSyntax.T"
+          NONE => ("boolSyntax.T", "[]", 0)
         | SOME _ =>
-            "let val input = TextIO.openIn " ^ TC.sml_string statement_path ^
-            " val text = TextIO.inputAll input before TextIO.closeIn input in Parse.Term [QUOTE text] end"
+            ("let val input = TextIO.openIn " ^ TC.sml_string statement_path ^
+             " val text = TextIO.inputAll input before TextIO.closeIn input in Parse.Term [QUOTE text] end",
+             "[statement]", 1)
     val setup = Path.concat (dir, "location.sml")
     val _ = Base.write_text setup
       ("val _ = HolbuildProbePoints.install_replay [" ^ String.concatWith ", " (map location_code locations) ^ "] " ^
@@ -153,7 +154,9 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
        " (fn saved => (HolbuildCallEntry.replay_ready (); HolbuildCallEntry.solve (fn () => " ^
        "(HolbuildProbePoints.replay := NONE; HolbuildProbePoints.saved_ref := " ^
        "(case saved of SOME point => SOME point | NONE => " ^
-       "SOME {statement = ([], " ^ statement_code ^ "), path = \"\", goals = [], focus = 0, application = \"\"}))))) " ^
+       "let val statement = ([], " ^ statement_code ^ ") in " ^
+       "SOME {statement = statement, path = \"\", goals = " ^ goals_code ^
+       ", focus = " ^ Int.toString focus ^ ", application = \"\"} end))))) " ^
        "HolbuildCallEntry.finish_replay HolbuildCallEntry.unavailable_replay HolbuildCallEntry.refuse_replay;\n")
     val child_policy = Path.concat (stage, "holbuild-child-policy.sml")
     val preload = Path.concat (stage, "holbuild-preload.sml")
