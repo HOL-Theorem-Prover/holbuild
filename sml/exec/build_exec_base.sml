@@ -140,6 +140,11 @@ fun existing_extra_output_hash path =
     (SOME (HolbuildHash.file_sha256 path) handle IO.Io _ => NONE | OS.SysErr _ => NONE)
   else NONE
 
+fun install_staged_extra_output staged destination =
+  case existing_extra_output_hash destination of
+      SOME hash => if HolbuildHash.file_sha256 staged = hash then () else copy_binary staged destination
+    | NONE => copy_binary staged destination
+
 fun logical_name node = HolbuildBuildPlan.logical_name node
 fun package node = HolbuildBuildPlan.package node
 

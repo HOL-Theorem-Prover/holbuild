@@ -279,6 +279,33 @@ for flags in [[], ["--probes-may-follow"]]:
     source.write_text(edited_text)
     (minimal / source).write_text(edited_text)
 
+# Ordinary machine runs use the local checkpoint tree without session storage.
+checkpoint_text = edited_text.replace("fromMilliseconds 50", "fromMilliseconds 2200")
+source.write_text(checkpoint_text)
+machine = [*base, "run-theory", "--holdir", holdir, "--event-fd", "1", "--force=theory",
+           "--tactic-timeout", "none", "--checkpoint-target", "--target", "TargetTheory",
+           "--input-key", plan("--tactic-timeout", "none")["input_key"]]
+
+
+def machine_verdict(*flags):
+    result = subprocess.run([*machine, *flags], check=True, capture_output=True, text=True, timeout=60)
+    verdict, = [e for e in map(json.loads, result.stdout.splitlines()) if e["type"] == "verdict"]
+    return verdict
+
+
+assert machine_verdict()["ok"]
+replayed = machine_verdict()
+offset = checkpoint_text.index("Theorem first")
+assert replayed["resume_kind"] == "context" and replayed["timings"]["resboundary"] > offset, replayed
+bounded = machine_verdict("--first-changed-byte", str(offset))
+assert bounded["timings"].get("resboundary", 0) <= offset, bounded
+attempt, = Path(".holbuild/logs/current").rglob("TargetTheory/build.log")
+rows = [line.split("\t") for line in attempt.read_text().splitlines() if line.startswith("holbuild proof-execution\t")]
+after = [int(end) - int(start) - int(excluded)
+         for _, _, last, start, end, excluded, state in rows if int(last) > offset and state == "finished"]
+assert len(after) == 2 and bounded["required_steps_ms"] == sum(after) // 1000, (rows, bounded)
+source.write_text(edited_text)
+
 # A marked failure replies with a handle while the saved generation is pending.
 marked_failure = edited_text.replace("ACCEPT_TAC TRUTH", "FAIL_TAC \"proof failure\"")
 source.write_text(marked_failure)
@@ -377,6 +404,12 @@ source.write_text(extra_text)
 extra = plan()
 code, events, log = run_saved(extra)
 assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+warm_extra_path = minimal / "src/result.txt"
+before = warm_extra_path.stat()
+code, events, log = run_saved(extra)
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+after = warm_extra_path.stat()
+assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
 extra_manifest = cache / "actions" / extra["input_key"] / "manifest"
 extra_bytes = extra_manifest.read_bytes()
 extra_manifest.unlink()
@@ -475,6 +508,19 @@ for flags in ((), ("--force=theory",)):
     assert events[1]["ok"] and events[-1]["kind"] == "publish", (events, log)
     assert "ownership changed" in events[-1]["detail"], (events, log)
     assert takeover.read_bytes() == b"writer\n" and writer_metadata.is_file()
+
+export_load_text = automatic_export + r"""
+val _ = Theory.register_hook ("load during export", fn TheoryDelta.ExportTheory "Target" =>
+  (delayed_load ("unavailable" ^ "ExportLib") handle Fail _ => ())
+  | _ => ());
+"""
+source.write_text(export_load_text)
+(minimal / source).write_text(export_load_text)
+export_load = plan()
+code, events, log = run_saved(export_load, cone_path=takeover_cone)
+assert code == 3 and [e["type"] for e in events] == ["deps_loaded", "verdict", "failed"], (events, log)
+assert events[1]["ok"] and events[-1]["kind"] == "publish" and "missing during theory export" in events[-1]["detail"], events
+assert not (cache / "actions" / export_load["input_key"] / "manifest").exists()
 
 # A parseable export with a wrong parent must fail publication even though HOL
 # ran every declaration and reported the correct parents for the live theory.

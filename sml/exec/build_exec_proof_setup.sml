@@ -451,14 +451,22 @@ fun latest_failed_prefix [] = NONE
 fun best_failed_prefix_checkpoint requested_timeout checkpoints =
   latest_failed_prefix (List.mapPartial (failed_prefix_checkpoint requested_timeout) checkpoints)
 
-fun best_resumable_failed_prefix_checkpoint requested_timeout heavy_timeout checkpoints =
+fun best_resumable_failed_prefix_checkpoint requested_timeout heavy_timeout limit checkpoints =
   let
+    fun within_limit (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
+      case limit of
+          NONE => true
+        | SOME offset =>
+            #tactic_start checkpoint <= offset andalso
+            (OS.FileSys.fileSize (#failed_prefix_path checkpoint ^ ".prefix") <=
+               Position.fromInt (offset - #tactic_start checkpoint) handle OS.SysErr _ => false)
     fun resumable {checkpoint, ...} =
-      not (failed_prefix_repeats_timeout heavy_timeout checkpoint) orelse
-      (HolbuildStatus.message_stdout
-         ("holbuild resume: not resuming " ^ #name checkpoint ^
-          " from its failed-prefix checkpoint: this proof already timed out from it\n");
-       false)
+      within_limit checkpoint andalso
+      (not (failed_prefix_repeats_timeout heavy_timeout checkpoint) orelse
+       (HolbuildStatus.message_stdout
+          ("holbuild resume: not resuming " ^ #name checkpoint ^
+           " from its failed-prefix checkpoint: this proof already timed out from it\n");
+        false))
   in
     latest_failed_prefix (List.filter resumable (List.mapPartial (failed_prefix_checkpoint requested_timeout) checkpoints))
   end

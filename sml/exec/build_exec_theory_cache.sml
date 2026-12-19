@@ -1322,7 +1322,7 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
           let
             val staged = map (fn (name, hash) =>
               let val path = HolbuildBuildPlan.extra_output_path node name
-              in (path, hash, Base.temp_near path) end) extras
+              in (path, hash, Base.temp_near (Path.concat (Path.dir path, "extra-output"))) end) extras
             fun clean () = List.app (Base.remove_file o #3) staged
             fun restore () =
               (List.app (fn (_, hash, source) => copy_blob hash source) staged; record staged)

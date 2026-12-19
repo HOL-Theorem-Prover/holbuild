@@ -565,10 +565,11 @@ datatype edit_resume =
   CheckedContext of {boundary : int, chain : string list}
 | CheckedFailedPoint of failed_point_resume
 | ReplayEdit
+| ResumeAtOrBefore of int
 
 fun resume_chain (CheckedContext {chain, ...}) = chain
   | resume_chain (CheckedFailedPoint {chain, ...}) = chain
-  | resume_chain ReplayEdit = []
+  | resume_chain _ = []
 
 fun failed_point_matches action (checkpoints : HolbuildTheoryCheckpoints.checkpoint list) requested_timeouts
                          {start, timeouts, source_name_key, continuation_ok} =
@@ -651,15 +652,22 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
       fun failed_prefix_at_least_as_late failed NONE = true
         | failed_prefix_at_least_as_late failed (SOME replay) =
             #boundary (#checkpoint failed) >= #boundary replay
-      val resumes = not (isSome resume) andalso resumes_from_checkpoints policy action
+      val (local_resume, limit) =
+        case resume of
+            NONE => (true, NONE)
+          | SOME (ResumeAtOrBefore offset) => (true, SOME offset)
+          | _ => (false, NONE)
+      val resumes = local_resume andalso resumes_from_checkpoints policy action
+      fun bounded boundary items =
+        case limit of NONE => items | SOME offset => List.filter (fn item => boundary item <= offset) items
       val failed_prefix =
         if resumes andalso ProofSetup.proof_steps_enabled policy then
           ProofSetup.best_resumable_failed_prefix_checkpoint (ProofSetup.tactic_timeout policy)
-            (ProofSetup.heavy_tactic_timeout policy) checkpoints
+            (ProofSetup.heavy_tactic_timeout policy) limit checkpoints
         else NONE
       val replay =
-        if resumes then
-          ProofSetup.best_replay_candidate (ProofSetup.tactic_timeout policy) base checkpoints declaration_checkpoints
+        if resumes then ProofSetup.best_replay_candidate (ProofSetup.tactic_timeout policy) base
+          (bounded #boundary checkpoints) (bounded #boundary declaration_checkpoints)
         else NONE
     in
       case resume of

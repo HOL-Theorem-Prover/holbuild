@@ -289,7 +289,7 @@ struct
     HolbuildActionAuxKeys.tool_cache_key (#toolchain_key descriptor) (#deps_key (#action descriptor)) name
 
   fun install_extra_outputs (descriptor : t) stage =
-    List.app (fn (name, dst) => Base.copy_binary (Base.staged_extra_output_path stage name) dst)
+    List.app (fn (name, dst) => Base.install_staged_extra_output (Base.staged_extra_output_path stage name) dst)
       (#destinations descriptor)
 
   fun install_manifests (descriptor : t) resolve metadata =

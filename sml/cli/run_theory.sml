@@ -503,6 +503,10 @@ local
       val _ = Cache.tool_cache_dir := #tool_cache request
       val _ = Base.report_missing_loads := true
       val _ = Base.checked_load_wrappers := Base.RequireWrappers
+      val _ = Base.after_child_passed := (fn log =>
+        if Diagnostics.log_names_missing_file (fn _ => true) log then
+          publication "a dependency file was missing during theory export"
+        else ())
       val _ = Base.before_fresh_preload := (fn () => missing_state "a cold load needs dependency files")
       val session = isSome (Base.session_checkpoints ())
       val checkout = checked_checkout session marked root
@@ -1077,9 +1081,9 @@ local
                    | NONE => run checkpoint_root checkpoints)
             in
               case resume of
-                  NONE => with_preload ()
-                | SOME Actions.ReplayEdit => with_preload ()
-                | _ => run checkpoint_root checkpoints
+                  SOME (Actions.CheckedContext _) => run checkpoint_root checkpoints
+                | SOME (Actions.CheckedFailedPoint _) => run checkpoint_root checkpoints
+                | _ => with_preload ()
             end
           fun resume_edit NONE = execute (SOME Actions.ReplayEdit)
             | resume_edit (SOME ({resume, modules, deps_heap, parents} : Checked.edit_state)) =
@@ -1125,7 +1129,7 @@ local
                          resume_edit)
                    else execute (SOME Actions.ReplayEdit)
                | (SOME _, NONE) => execute (SOME Actions.ReplayEdit)
-               | (NONE, _) => execute NONE)
+               | (NONE, _) => execute (Option.map Actions.ResumeAtOrBefore (#first_changed request)))
              before reset_load_policy ())
             handle e =>
               (reset_load_policy ();
@@ -1139,7 +1143,11 @@ local
                   then Proof.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ()
           val _ = finish_aux ()
           val _ = LocalBuild.finish_theory project plan node action policy metadata
-          val published = if check_only then NONE else SOME (publish cached (Plan.extra_output_path node) metadata)
+          fun clean_stage () = Base.remove_tree (Storage.stage_root_at root (#input_key action))
+          fun publish_stage () =
+            if check_only then NONE
+            else SOME (publish cached (Base.staged_extra_output_path stage) metadata)
+          val published = (publish_stage () before clean_stage ()) handle e => (clean_stage (); raise e)
         in
           Option.map (fn manifest => (manifest, Option.map millis (!export_start))) published
         end
