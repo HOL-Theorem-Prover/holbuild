@@ -250,3 +250,9 @@ reports, verdict, _, _ = scan(construction, "--probes-may-follow")
 [report] = reports
 assert report["theorem"] == "unbuilt" and verdict["scan_stop"] == "end_of_file", verdict
 assert report["timestamp_us"] <= int(printer_started.read_text()), report
+
+reports, verdict, _, events = scan(goal_printer("(raise Interrupt)") + third, "--probes-may-follow")
+[report] = reports
+assert report["theorem"] == "printed_goal", reports
+assert verdict["scan_stop"] == "interrupted" and verdict["additional_failures"] == [], verdict
+assert any("state=saved" in event.get("message", "") for event in events), events

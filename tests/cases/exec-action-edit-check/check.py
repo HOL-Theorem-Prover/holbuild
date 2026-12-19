@@ -754,3 +754,26 @@ assert [(row["theorem"], row["assumed"]) for row in scan_reports] == [
 ], scan_reports
 assert scan["additional_failures"] == scan_reports[1:], scan
 assert scan["handles"]
+
+interrupting_printer = b"""
+val _ = Parse.temp_add_user_printer ("interrupted_scan", ``T``,
+  fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => raise Interrupt);
+"""
+delayed_reports = []
+
+
+def delay_interrupted_report(report):
+    delayed_reports.append(report)
+    if report["theorem"] == "another":
+        # Keep the bridge ACK pending past the child's five-second deadline.
+        sleep(5.2)
+
+
+interrupted = edit(
+    scan_source + interrupting_printer + additional, b, "scan",
+    request_extra=b"scan_failures=5\n", on_failure=delay_interrupted_report,
+)
+assert [row["theorem"] for row in delayed_reports] == ["edited", "another"], delayed_reports
+assert "goal rendering was interrupted" in delayed_reports[-1]["goal_log"], delayed_reports
+assert interrupted["scan_stop"] == "interrupted", interrupted
+assert interrupted["additional_failures"] == delayed_reports[1:], interrupted

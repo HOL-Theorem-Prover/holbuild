@@ -1564,12 +1564,18 @@ fun probe_point_at live_failure kind path span note saved count goals =
     | SOME (proof_kind, name, _, _, _, prefix_path, prefix_ok, attrs, depth, start) =>
         let
           val buffer = bounded_goal_output 65536
-          val _ = (case goals of
-                       goal :: _ => render_goal (#put buffer) goal
-                     | [] => #put buffer "<no open goals>\n")
-                  handle GoalOutputLimit => ()
-                       | Interrupt => raise Interrupt
-                       | e => HolbuildProbePoints.end_run e
+          val interrupted =
+            case !scan_report of SOME {goals = {interrupted, ...}, ...} => interrupted | NONE => false
+          val _ =
+            if interrupted andalso not live_failure andalso (kind = "failed" orelse kind = "continuation")
+            then #put buffer "<goal rendering interrupted>\n"
+            else
+              (case goals of
+                   goal :: _ => render_goal (#put buffer) goal
+                 | [] => #put buffer "<no open goals>\n")
+              handle GoalOutputLimit => ()
+                   | Interrupt => raise Interrupt
+                   | e => HolbuildProbePoints.end_run e
           val continuation_ok =
             if not live_failure andalso (kind = "failed" orelse kind = "continuation") andalso
                Option.isSome (!active_plan_ref) andalso
@@ -1872,10 +1878,15 @@ fun scan_diagnostic e diagnostic =
           ((diagnostic () before scan_reporting := NONE)
             handle ex => (scan_reporting := NONE; raise ex));
           Option.app (fn report =>
-            (if not (scanning ()) andalso scan_candidate e then print_first_scan_failure kind name e else ();
-             write "" report;
-             await ();
-             if scanning () andalso #interrupted (#goals report) then stop_scan "interrupted" else ())) (!scan_report)
+            let
+              val interrupted = scanning () andalso #interrupted (#goals report)
+            in
+              if not (scanning ()) andalso scan_candidate e then print_first_scan_failure kind name e else ();
+              if interrupted then scan_write "stop" "interrupted" else ();
+              write "" report;
+              await ();
+              if interrupted then OS.Process.exit OS.Process.failure else ()
+            end) (!scan_report)
         end
     | _ => diagnostic ()
 

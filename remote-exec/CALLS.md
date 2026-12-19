@@ -161,7 +161,10 @@ streams an `edit-failure` JSON frame for each failed proof it finds during
 the scan, starting with the original failure. Later frames name the earlier
 failed theorems that were assumed and carry elapsed time in microseconds
 from the first failure. The final `edit-result` remains the verdict and
-includes `additional_failures` and `scan_stop`.
+includes `additional_failures` and `scan_stop`. On failure the usual first
+probe point is kept when eligible. Failed edits with this option skip shared
+checkpoint and tool publication, including when the first failure ends
+the check.
 
 After a `passed` verdict, the same HOL run finishes the ordinary build and the
 worker streams an `edit-publication` frame. Its JSON content has an
