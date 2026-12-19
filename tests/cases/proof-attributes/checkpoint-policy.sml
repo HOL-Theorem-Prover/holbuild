@@ -20,14 +20,14 @@ fun checkpoint in_local attrs : HolbuildTheoryCheckpoints.checkpoint =
    proof_ir_plan = NONE, proof_ir_factories = NONE};
 
 val _ =
-  if Option.isSome (HolbuildBuildExecProofSetup.failed_prefix_checkpoint (SOME 2.5) (checkpoint false []))
+  if Option.isSome (HolbuildBuildExecProofSetup.failed_prefix_checkpoint (SOME 2.5) NONE (checkpoint false []))
   then () else raise Fail "control candidate was not accepted";
 val _ =
-  if Option.isSome (HolbuildBuildExecProofSetup.failed_prefix_checkpoint (SOME 2.5)
+  if Option.isSome (HolbuildBuildExecProofSetup.failed_prefix_checkpoint (SOME 2.5) NONE
        (checkpoint false [("exclude_simps", ["attr_a_def"])]))
   then raise Fail "attributed failed-prefix candidate was accepted" else ();
 val _ =
-  if Option.isSome (HolbuildBuildExecProofSetup.failed_prefix_checkpoint (SOME 2.5) (checkpoint true []))
+  if Option.isSome (HolbuildBuildExecProofSetup.failed_prefix_checkpoint (SOME 2.5) NONE (checkpoint true []))
   then raise Fail "failed-prefix candidate inside local was accepted" else ();
 
 (* Duplicate keys, valueless keys and escaped values survive both protocol
