@@ -488,7 +488,7 @@ fun put_status_within timeout active observe headers {url, src} =
             val result = traced "PUT" url src (fn () =>
               if HolbuildRemoteCacheConfig.uses_libcurl () then
                 observe_request url (fn () =>
-                  HolbuildHttp.put_with_check (request_check active) {url = url, src = src, headers = headers, timeout = timeout})
+                  HolbuildHttp.put (request_check active) {url = url, src = src, headers = headers, timeout = timeout})
               else
                 cli_put timeout headers {url = url, src = src})
           in
@@ -820,11 +820,11 @@ fun transient_put_failure message =
             | NONE => false)
      | _ => false)
 
-fun curl_put_zstd {urls, src, size} =
+fun curl_put_zstd temporary {urls, src, size} =
   if disabled () then HolbuildCacheBackend.Skipped
   else #2 (with_write_urls urls (fn eligible =>
     let
-      val compressed = temp_path "zstd-put"
+      val compressed = temporary "zstd-put"
       fun put () =
         if zstd_compress (hd eligible) src compressed then
           curl_put_urls_at (zstd_content_headers size) {urls = eligible, src = compressed}
@@ -1283,11 +1283,11 @@ fun fetch_unlisted_blob_within timeout cache {hash, dst} =
 fun fetch_unlisted_blob cache (request as {hash, ...}) =
   fetch_unlisted_blob_within (blob_stall_timeout cache hash) cache request
 
-fun put_blob cache {hash, src} =
+fun put_blob_using temporary cache {hash, src} =
   let
     val size = Position.toString (FS.fileSize src)
     val result =
-      curl_put_zstd {urls = cas_urls cache hash, src = src, size = size}
+      curl_put_zstd temporary {urls = cas_urls cache hash, src = src, size = size}
   in
     case result of
         HolbuildCacheBackend.Published => (remember_blob cache {sha256 = hash, size = size}; result)
@@ -1296,6 +1296,8 @@ fun put_blob cache {hash, src} =
   end
   handle e as Unavailable _ => raise e
        | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
+
+val put_blob = put_blob_using temp_path
 
 fun publish_blob cache {hash, src} =
   let val sha256 = HolbuildHash.file_sha256 src

@@ -328,7 +328,7 @@ def check_source_upload_overlaps_hol(cache: str, *, reject: bool) -> None:
                 else:
                     raise AssertionError("HOL did not reach its verdict with the source upload held")
                 assert not (CAS / digest).exists()
-                assert any(ROOT.glob("edit-*/holbuild-*/remote-cache-zstd-put-*"))
+                assert any(ROOT.glob("edit-*/.remote-cache-zstd-put.*.tmp"))
             finally:
                 released.touch()
             pending.result()

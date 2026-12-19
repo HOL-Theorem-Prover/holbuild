@@ -45,13 +45,6 @@ fun near path extension =
 
 val temporary_dir = ref NONE
 val temporary_mutex = Mutex.mutex ()
-val root_override = ref (NONE : string option)
-
-fun set_root root =
-  (Mutex.lock temporary_mutex;
-   root_override := SOME root;
-   temporary_dir := NONE;
-   Mutex.unlock temporary_mutex)
 
 fun private_temporary_dir () =
   (Mutex.lock temporary_mutex;
@@ -59,7 +52,7 @@ fun private_temporary_dir () =
         SOME dir => dir
       | NONE =>
           let
-            val root = Option.getOpt (!root_override, Option.getOpt (OS.Process.getEnv "TMPDIR", "/tmp"))
+            val root = Option.getOpt (OS.Process.getEnv "TMPDIR", "/tmp")
             fun create () =
               let val dir = OS.Path.concat (root, "holbuild-" ^ suffix ())
               in

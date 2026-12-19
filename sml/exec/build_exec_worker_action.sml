@@ -767,10 +767,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val hydrate_source = Option.map (fn ({file, source, ...} : Edit.request) => (file, source)) edit_request
     fun keep_edit_source ({file = hash, source, ...} : Edit.request) =
       let
-        val file = HolbuildTempPath.temporary "edit-source"
+        val call_dir = OS.FileSys.getDir ()
+        fun scratch label = HolbuildTempPath.near (OS.Path.concat (call_dir, label)) ".tmp"
+        fun compressed label = scratch ("remote-cache-" ^ label)
+        val file = scratch "edit-source"
         val blob = {hash = hash, src = file}
         fun publish () =
-          case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.publish_hashed_blob remote blob) of
+          case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.put_blob_using compressed remote blob) of
               HolbuildCacheBackend.Published => ()
             | HolbuildCacheBackend.AlreadyPresent => ()
             | _ => raise Edit.Decline (Edit.SourceUnavailable, "could not keep the submitted source in the shared cache")
@@ -785,7 +788,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             val {wait, stop, done} = Actions.start_in_background (fn () =>
               let
                 val result =
-                  (HolbuildProcessGroup.with_cancellation_token (fn _ => publish ()); HolbuildDependencies.Done ())
+                  (HolbuildProcessGroup.with_cancellation_token (fn _ => (check_cancelled (); publish ()));
+                   HolbuildDependencies.Done ())
                   handle e => HolbuildDependencies.Failed e
               in result before Base.remove_file file end)
             val measured = ref false

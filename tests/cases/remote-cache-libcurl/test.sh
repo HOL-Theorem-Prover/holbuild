@@ -263,7 +263,7 @@ val _ = assert "GET writes the response body" (read_file (dir ^ "/fast.out") = "
 (* One thread, so the PUT and the GET reuse the kept-alive handle. *)
 val body = dir ^ "/body"
 val _ = let val output = TextIO.openOut body in TextIO.output (output, "uploaded\n"); TextIO.closeOut output end
-val put = HolbuildHttp.put {url = url ^ "/store/single", src = body, headers = ["X-Test: yes"], timeout = 30}
+val put = HolbuildHttp.put NONE {url = url ^ "/store/single", src = body, headers = ["X-Test: yes"], timeout = 30}
 val _ = assert "PUT sends the body and headers" (put = HolbuildHttp.Response 201)
 val stored = get {url = url ^ "/store/single", dst = dir ^ "/stored.out", timeout = 30}
 val _ = assert "a GET after a PUT on the same handle" (stored = HolbuildHttp.Response 200)
@@ -321,7 +321,7 @@ fun client thread =
         val src = dir ^ "/put-" ^ name
         val dst = dir ^ "/get-" ^ name
         val _ = write_file src ("body " ^ name ^ "\n")
-        val put = HolbuildHttp.put {url = url ^ "/store/" ^ name, src = src,
+        val put = HolbuildHttp.put NONE {url = url ^ "/store/" ^ name, src = src,
                                     headers = ["X-Test: yes"], timeout = 30}
         val get = get {url = url ^ "/store/" ^ name, dst = dst, timeout = 30}
       in
@@ -489,7 +489,7 @@ val _ = Thread.fork (fn () =>
   in
     admission_expired := SOME
       ((HolbuildHttp.with_deadline (SOME deadline) (fn () =>
-          ignore (HolbuildHttp.put {url = url ^ "/store/deadline", src = body,
+          ignore (HolbuildHttp.put NONE {url = url ^ "/store/deadline", src = body,
                                     headers = ["X-Test: yes"], timeout = 30})); false)
        handle HolbuildHttp.Error message => String.isSubstring "deadline elapsed" message)
   end, [])
@@ -507,7 +507,7 @@ val put_cancelled = ref NONE : bool option ref
 fun check_cancelled () = if !cancelled then raise PutCancelled else ()
 val _ = Thread.fork (fn () =>
   put_cancelled := SOME
-    ((ignore (HolbuildHttp.put_with_check (SOME check_cancelled)
+    ((ignore (HolbuildHttp.put (SOME check_cancelled)
         {url = url ^ "/store/cancelled", src = body, headers = ["X-Test: yes"], timeout = 30}); false)
      handle PutCancelled => true), [])
 val _ = cancelled := true

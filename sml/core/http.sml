@@ -12,8 +12,7 @@ structure HolbuildHttp : sig
   val head: {headers: string list, timeout: int, url: string} -> result
   val head_refresh_mark: {headers: string list, timeout: int, url: string} -> result * bool
   val max_transfer_seconds: int
-  val put: {headers: string list, src: string, timeout: int, url: string} -> result
-  val put_with_check: (unit -> unit) option -> {headers: string list, src: string, timeout: int, url: string} -> result
+  val put: (unit -> unit) option -> {headers: string list, src: string, timeout: int, url: string} -> result
   val refresh_mark_line: string -> bool
   val setup: {user: string option} -> unit
   val stream: (unit -> unit) option -> admission ->
@@ -674,7 +673,7 @@ fun head_refresh_mark request =
       (result, Foreign.Memory.get8 (mark, 0w0) = 0w1)
     end)
 
-fun put_with_check check_active {url, src, headers, timeout} =
+fun put check_active {url, src, headers, timeout} =
   request check_active {url = url, timeout = timeout, files = fn run =>
     with_file src "rb" (fn input =>
       with_file "/dev/null" "wb" (fn sink =>
@@ -685,8 +684,6 @@ fun put_with_check check_active {url, src, headers, timeout} =
              check "INFILESIZE_LARGE"
                (setopt_long (easy, CURLOPT_INFILESIZE_LARGE, Position.toInt (OS.FileSys.fileSize src)));
              check "HTTPHEADER" (setopt_ptr (easy, CURLOPT_HTTPHEADER, header_list)))})))}
-
-val put = put_with_check NONE
 
 (* Streamed responses: each streaming request's key, the address its write
    callback is given, with the body that came and its caller hasn't taken,
