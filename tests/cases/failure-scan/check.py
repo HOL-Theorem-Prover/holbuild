@@ -130,6 +130,46 @@ events = [json.loads(line) for line in result.stdout.splitlines()]
 [verdict] = [event for event in events if event["type"] == "verdict"]
 assert result.returncode == 1 and not verdict["ok"] and verdict["scan_stop"] == "limit", events
 
+timeout = stops[1][0].replace("(fn g", "TRY (fn g", 1)
+termination = """Definition test_def:
+  test n = if n = 0 then 0 else test (n - 1)
+Termination
+  FAIL_TAC "first termination failure"
+End
+"""
+for terminal, theorem, kind, args in (
+    (timeout, "stuck", "tactic_timeout", stops[1][2]),
+    (termination, "test_def", "termination_failure", ()),
+):
+    reports, verdict, _, _ = scan(terminal + third, *args)
+    assert [report["theorem"] for report in reports] == [theorem], reports
+    assert reports[0]["assumed"] == [] and reports[0]["elapsed_us"] == 0, reports
+    assert verdict["kind"] == kind and "additional_failures" not in verdict, verdict
+
+
+def goal_printer(render):
+    return f"""
+val _ = ignore (Parse.temp_add_user_printer
+  ("scan_goal", ``F``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+    {render}));
+Theorem printed_goal:
+  F
+Proof
+  FAIL_TAC "goal printer"
+QED
+"""
+
+
+reports, verdict, _, _ = scan(first + goal_printer('smpp.add_string (CharVector.tabulate (24000, fn _ => #"x"))'))
+assert [report["theorem"] for report in reports] == ["first", "printed_goal"], reports
+assert "x" * 24000 in reports[1]["goal_log"], reports[1]["goal_log"][-256:]
+assert verdict["additional_failures"][0]["goal_log"] == reports[1]["goal_log"], verdict
+
+reports, verdict, _, _ = scan(first + goal_printer("(raise Interrupt)") + third)
+assert [report["theorem"] for report in reports] == ["first", "printed_goal"], reports
+assert "goal rendering was interrupted" in reports[1]["goal_log"], reports
+assert verdict["scan_stop"] == "interrupted", verdict
+
 unfinished = "Theorem unfinished:\n  F\nProof\n  ALL_TAC\nQED\n"
 reports, verdict, _, _ = scan(first + unfinished + third)
 assert [report["theorem"] for report in reports] == ["first", "unfinished", "third"], reports
