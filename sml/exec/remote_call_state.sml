@@ -98,9 +98,13 @@ fun publish_using on_error remote tc {store, family, handles, stop} attempt =
             val _ = List.app reuse_module (absent @ changed)
             val digest = HolbuildHash.file_sha256 generation
             val _ = put (generation, digest)
+            val heap_role =
+              case Actions.probe_deps_heap generation states of
+                  SOME sha => [("deps-heap", sha, "")]
+                | NONE => []
             val entry = HolbuildBuildExecSharedCheckpoints.shared_manifest header NONE
               (("generation", digest, "") ::
-                map (fn sha => ("state", sha, "")) states @
+                map (fn sha => ("state", sha, "")) states @ heap_role @
                 map (fn row => ("module", #digest row, #file row)) modules)
           in
             case Cache.publish_action remote {key = key attempt family reference, text = entry} of
@@ -139,16 +143,22 @@ fun restore remote {store, family, reference, attempt, stop} =
               val parts = HolbuildBuildExecSharedCheckpoints.shared_manifest_entries text
               val digest = case parts of ("generation", sha, "") :: _ => sha
                                         | _ => raise Base.Error "missing remote proof point generation"
+              val deps_heap =
+                case HolbuildBuildExecSharedCheckpoints.shared_manifest_files "deps-heap" #1 parts of
+                    [sha] => if List.exists (fn part => part = ("state", sha, "")) parts then SOME sha else NONE
+                  | _ => NONE
               fun place (role, sha, _) =
                 if role <> "state" then ()
                 else
-                  (stop (); Actions.write_store_blob store family sha (fetch remote sha))
+                  (stop (); ignore (Actions.write_checked_state store family sha (fetch remote sha)))
               val _ = if String.isPrefix (header ^ "\n") text then ()
                       else raise Base.Error "invalid remote proof point generation"
               val _ = List.app place parts
               val tmp = Actions.store_temp generation
             in
-              ((stop (); fetch remote digest tmp; OS.FileSys.rename {old = tmp, new = generation})
+              ((stop (); fetch remote digest tmp;
+                Actions.write_probe_deps_heap generation deps_heap;
+                OS.FileSys.rename {old = tmp, new = generation})
                handle e => (Base.remove_file tmp; raise e));
               true
             end

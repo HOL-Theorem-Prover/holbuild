@@ -373,8 +373,9 @@ local scope, is not marked. Nor is a proof given to an ML call such as
 termination proofs are planned, so a hole or failure there reports no point.
 
 The states go into the host's checkpoint store, in one family per source file,
-deps heap and runtime: each is its own file and its whole parent chain,
-hard-linked and named by content. `POINT.GENERATION.gen` names the states and
+deps heap and runtime. States and their parent chains are named by content.
+The store copies installed HOL states and rewrites unstable parent paths in
+private copies. `POINT.GENERATION.gen` names the states and
 theory modules, records the parent theory hashes, source-name digest and proof
 timeout, and says whether a failed proof can continue from this state.
 Continuation requires the same source name, preceding script and theorem header

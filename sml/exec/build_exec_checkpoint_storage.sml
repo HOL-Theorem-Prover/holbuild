@@ -138,6 +138,69 @@ fun file_id path =
 
 fun share_store cache = Path.concat(cache, "checkpoint-store")
 
+fun state_toolchain base = FS.fullPath (Path.dir (Path.dir base))
+
+fun same_state (a, b) = FS.compare (FS.fileId a, FS.fileId b) = EQUAL
+
+fun state_ident path =
+  let val st = Posix.FileSys.lstat path
+  in if Posix.FileSys.ST.isReg st then SOME (HolbuildStatCache.ident_of_stat st) else NONE end
+  handle OS.SysErr _ => NONE
+
+fun same_state_ident path ident =
+  case state_ident path of
+      SOME current => HolbuildStatCache.same_ident (current, ident)
+    | NONE => false
+
+fun toolchain_binding state path ident =
+  (state ^ ".toolchain", HolbuildKVCodec.render [String.toString path, HolbuildStatCache.ident_text ident])
+
+fun matches_toolchain_binding scanned state path ident =
+  not (HolbuildStatCache.racy_at scanned ident) andalso
+  (let val (file, text) = toolchain_binding state path ident
+   in Base.read_probe_sidecar_if_present file (size text) "invalid toolchain state binding" = SOME text end)
+  handle Base.Error _ => false | IO.Io _ => false | OS.SysErr _ => false
+
+fun bind_toolchain_state state path ident =
+  let val (file, text) = toolchain_binding state path ident
+  in HolbuildFileUtil.write_text_atomic file text end
+
+exception UnusableState of string
+
+fun state_parent path =
+  PolyML.SaveState.showParent path
+  handle Fail msg => raise UnusableState ("could not read checkpoint parent from " ^ path ^ ": " ^ msg)
+
+fun owned_parent {family, holdir} child parent =
+  case state_parent child of
+      NONE => false
+    | SOME recorded =>
+        let
+          val installed = String.isPrefix (holdir ^ "/") recorded
+          val scanned = Time.toNanoseconds (Time.now ())
+        in
+          (Path.dir recorded = family orelse installed) andalso FS.fullPath recorded = recorded andalso
+          (case state_ident recorded of
+               SOME ident => same_state (recorded, parent) orelse
+                 (installed andalso matches_toolchain_binding scanned parent recorded ident)
+             | NONE => false)
+        end
+
+fun direct_checkpoint_leaf base [] = NONE
+  | direct_checkpoint_leaf base (leaf :: parents) =
+      let
+        val family = FS.fullPath (Path.dir leaf)
+        val paths = {family = family, holdir = state_toolchain base}
+        fun in_family path = FS.fullPath path = Path.concat (family, Path.file path)
+        fun regular path = in_family path andalso Posix.FileSys.ST.isReg (Posix.FileSys.lstat path)
+        fun verified child [] = not (isSome (state_parent child))
+          | verified child (parent :: rest) =
+              regular parent andalso owned_parent paths child parent andalso verified parent rest
+      in
+        if regular leaf andalso verified leaf parents then SOME (FS.fullPath leaf) else NONE
+      end
+      handle UnusableState _ => NONE | OS.SysErr _ => NONE
+
 (* An action holds a shared lease on each store family it uses until it
    exits, so no other container's cap sweep evicts the family meanwhile; a
    build holds one only while it places or adds a heap.  fcntl locks are
