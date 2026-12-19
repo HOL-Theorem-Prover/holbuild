@@ -81,6 +81,7 @@ structure HolbuildPlanRecord : sig
   val encode_dependencies: HolbuildBuildPlan.t -> (string -> int) -> HolbuildBuildPlan.node -> string list
   val deps_fields: HolbuildDependencies.t -> string list
   val execution_env_prefixes: string list
+  val caller_execution_env_prefixes: string list
   val fields_on: char -> string -> string list
   val fingerprint:
     {graph: HolbuildProjectGraph.t, holdir: string, kernel_variant: HolbuildHolToolchainConfig.kernel_variant,
@@ -543,6 +544,8 @@ fun watched_dirs graph observed =
 
 (* HOLBUILD_* variables read only to run, report or clean up a build, which
    don't change its plan. *)
+val caller_execution_env_prefixes = ["HOLBUILD_CALLER_INVOCATION", "HOLBUILD_REMOTE_EXEC_TOKEN="]
+
 val execution_env_prefixes =
   ["HOLBUILD_TIMING_", "HOLBUILD_COMMAND_RECORD", "HOLBUILD_PLAN_RECORD=", "HOLBUILD_KEEP_BATCH_ON_INTERRUPT=",
    "HOLBUILD_REMOTE_CACHE_URL=", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG=", "HOLBUILD_REMOTE_CACHE_PREFERRED_URLS=",
@@ -551,7 +554,7 @@ val execution_env_prefixes =
    "HOLBUILD_BATCH_DEADLINE_SECONDS=",
    "HOLBUILD_COOPERATE_DIR=", "HOLBUILD_COOPERATE_LOCK_TIMEOUT=", "HOLBUILD_AUTO_GC=",
    "HOLBUILD_STATUS=", "HOLBUILD_CACHE_TRACE=", "HOLBUILD_ECHO_CHILD_LOGS=", "HOLBUILD_TEST_RESUBMIT_",
-   "HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE="]
+   "HOLBUILD_TEST_PLAN_RECORD_GENERATOR_GATE="] @ caller_execution_env_prefixes
 
 fun recorded_env_var entry =
   String.isPrefix "HOLBUILD_" entry andalso

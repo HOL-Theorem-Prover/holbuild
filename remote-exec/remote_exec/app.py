@@ -40,12 +40,14 @@ from remote_exec.coordinator import (
     Coordinator,
     Cursor,
     CursorAck,
+    EditCallReceipt,
     HostReport,
     PhaseReport,
     PinQuery,
     PinRelease,
     ResultMismatch,
     Settings,
+    read_call_receipt,
 )
 from remote_exec.formats import MAX_PG_INT, Batch, DepsHeapReport, FormatError, WorkerKind, parse_batch, parse_result
 
@@ -545,6 +547,10 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
     @app.get("/v1/calls/metrics", dependencies=client)
     async def call_metrics() -> CallMetrics:
         return await coordinator.calls.metrics()
+
+    @app.get("/v1/calls/{call_id}/receipt", dependencies=client)
+    async def call_receipt(call_id: UUID) -> EditCallReceipt:
+        return await read_call_receipt(coordinator.engine, call_id)
 
     @app.get("/v1/calls/{call_id}/follow", dependencies=client)
     async def follow_call(call_id: UUID, cursor: Cursor = 0) -> StreamingResponse:

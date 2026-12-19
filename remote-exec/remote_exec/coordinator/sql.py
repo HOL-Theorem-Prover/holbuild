@@ -69,7 +69,8 @@ RELEASABLE_BATCH = sa.text(RELEASABLE.format(batch=" AND a.batch_id = :batch_id"
 
 
 # The actions of a batch written by transactions numbered :since or later; see Coordinator.changes.
-ACTION_COLUMNS = """input_key, theory, state, tier, attempts, interruptions, last_failure, log_sha256, failure_detail,
+ACTION_COLUMNS = """input_key, spec_sha256, theory, state, tier, attempts, interruptions, last_failure,
+       log_sha256, failure_detail,
        last_claimed_at, finished_at, worker, CAST(timings AS text) AS timings, encode(display_log, 'hex') AS log_inline,
        display_timings ->> 'proof_attempt' AS proof_attempt,
        display_timings ->> 'proof_lease' AS proof_lease,

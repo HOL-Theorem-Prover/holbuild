@@ -243,15 +243,28 @@ fun built holdir =
 
 fun checkout_status run holdir =
   let
-    val command =
-      "GIT_OPTIONAL_LOCKS=0 " ^ checkout_git () ^ " -C " ^ quote holdir ^ " status --porcelain --ignored=no" ^
-      (if HolbuildActionSandbox.active () then " --ignore-submodules=all" else "")
-    val status = command_output_using (confine run) command
+    val git = "GIT_OPTIONAL_LOCKS=0 " ^ checkout_git () ^ " -C " ^ quote holdir
+    val sandboxed = HolbuildActionSandbox.active ()
+    fun run_git args = command_output_using (confine run) (git ^ args)
+    val status = run_git (" status --porcelain --ignored=no" ^
+                          (if sandboxed then " --ignore-submodules=all" else ""))
     val lines = String.tokens (fn c => c = #"\n") status
+    fun unchanged () =
+      let
+        val paths = map (fn line => String.extract (line, 3, NONE)) lines
+        (* Use the whole diff for C-quoted paths or an oversized command. *)
+        val pathspecs =
+          if size status > 16384 orelse List.exists (String.isPrefix "\"") paths then ""
+          else String.concat (map (fn path => " " ^ quote path) paths)
+      in
+        run_git (" --literal-pathspecs -c diff.autoRefreshIndex=false diff --patch --unified=0" ^
+                 " --no-color --no-ext-diff --no-textconv --no-renames" ^
+                 (if sandboxed then " --ignore-submodules=all" else " --ignore-submodules=none") ^
+                 " HEAD --" ^ pathspecs) = ""
+      end
   in
-    (* Adding a hard link can change ctime between Git's refresh and diff scans. *)
-    if not (null lines) andalso List.all (String.isPrefix " M ") lines then
-      trim (command_output_using (confine run) command)
+    (* Compare content and mode when hard-link churn can race Git's status scans. *)
+    if not (null lines) andalso List.all (String.isPrefix " M ") lines andalso unchanged () then ""
     else trim status
   end
 fun dirty_status k = checkout_status (run_mutation_output k)

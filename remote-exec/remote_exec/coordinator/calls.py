@@ -27,7 +27,6 @@ from .call_protocol import (
     CallFinish,
     CallFrame,
     CallId,
-    CallPhaseMilliseconds,
     CallRequest,
     CallTail,
     Collected,
@@ -35,13 +34,13 @@ from .call_protocol import (
     EditPublication,
     EditRequest,
     EditResult,
-    EditStatistics,
     FollowFrame,
     Outcome,
     PinRelease,
     TheoryNotStored,
     TheoryReady,
 )
+from .call_state import CallAnchor, CallControl, CallStatus, StoredEditReceipt
 from .database import BatchTurns, probe_connection
 from .holds import LOCALITY_HOLD_SECONDS, Holds
 from .hosts import HostLease, HostTracker
@@ -66,88 +65,7 @@ _publication = TypeAdapter(EditPublication)
 logger = logging.getLogger(__name__)
 
 
-class _EditReceipt(BaseModel):
-    verdict: Literal["passed", "failed", "declined"]
-    reason: EditDecline | None
-    action: str | None
-    file: str
-    record: str
-    prepare: bool
-    statistics: EditStatistics
-    proof_deps: str | None = None
-
-
-class _Anchor(BaseModel):
-    host: str | None
-    spec: str
-    max_heap_mb: int | None
-    checkout: str | None
-    previous_source: str | None
-    record: str | None = None
-    probe_source: UUID | None = None
-    probe_status: Literal["pending", "ready", "failed"] | None = None
-
-    def off_host(self, host: str, *, edit: bool) -> bool:
-        return host != self.host and (self.host is not None or edit)
-
-
-class _Control(BaseModel):
-    target: str | None
-    latest: UUID | None = None
-    pending: bool = True
-    producer_wait: bool = False
-    resolved_sha: str | None = None
-    refused: bool = False
-    released: bool = False
-    cancel_requested: bool = False
-    lost: int = 0
-    interruptions: int = 0
-    cursor: int = 0
-    outcome: Outcome | None = None
-    off_host: bool = False
-    edit: bool = False
-    edit_seed: _Anchor | None = None
-    edit_receipt: _EditReceipt | None = None
-    edit_build: EditBuild | None = None
-    publication: EditPublication | None = None
-    probe_source: UUID | None = None
-    probes_ready: bool = False
-    detail: str | None = None
-    phase_ms: CallPhaseMilliseconds | None = None
-    saver_released_at: datetime | None = None
-    saver_hold_end_at: datetime | None = None
-
-    def record_saver_release(self, now: datetime) -> bool:
-        if self.edit or self.saver_released_at is not None:
-            return False
-        self.saver_released_at = now
-        return True
-
-
-class _Status(BaseModel):
-    ready_at: datetime
-    state: BatchState
-    mark: str
-    control: _Control
-
-    def tail(self) -> CallTail:
-        receipt = self.control.edit_receipt
-        declined = self.state != "running" and receipt is not None and receipt.verdict == "declined"
-        return CallTail(
-            cursor=self.control.cursor,
-            state=self.state,
-            outcome="edit_declined" if declined else self.control.outcome,
-            off_host=self.control.off_host,
-            collected=self.mark == q.COLLECTED,
-            publication=self.control.publication if self.state != "running" else None,
-            ready_at=self.ready_at if not self.control.edit else None,
-            saver_hold_end_at=self.control.saver_hold_end_at,
-            phase_ms=self.control.phase_ms,
-            detail=self.control.detail,
-        )
-
-
-class _Call(_Status):
+class _Call(CallStatus):
     call_id: UUID
     request_sha: str
 
@@ -223,7 +141,7 @@ class _WorkCounts(BaseModel):
 
 
 class _EditMetric(BaseModel):
-    receipt: _EditReceipt
+    receipt: StoredEditReceipt
     publication: EditPublication | None
     off_host: bool
 
@@ -470,7 +388,7 @@ class CallCoordinator:
             await conn.execute(q.PUT_REQUEST, vars(_RequestWrite(call_id, digest, body)))
             # A waiting carrier supplies the lease foreign key. It has no release edge or ordinary claim.
             edit = isinstance(request, EditRequest)
-            control = _Control(
+            control = CallControl(
                 target=anchor.host,
                 producer_wait=producer_wait,
                 edit=edit,
@@ -537,7 +455,7 @@ class CallCoordinator:
         await conn.execute(q.STORE_SOURCE, vars(key))
 
     @staticmethod
-    async def _anchor(conn: AsyncConnection, request: CallRequest | EditRequest) -> _Anchor:
+    async def _anchor(conn: AsyncConnection, request: CallRequest | EditRequest) -> CallAnchor:
         if isinstance(request, EditRequest):
             return await CallCoordinator._edit_anchor(conn, request)
         request.validate_identity()
@@ -550,17 +468,17 @@ class CallCoordinator:
             row = (await conn.execute(q.FIND_EDIT_ANCHOR, binding)).mappings().first()
         if row is None:
             raise CallError("stale_handle", 409)
-        return _Anchor.model_validate(row)
+        return CallAnchor.model_validate(row)
 
     @staticmethod
-    async def _edit_anchor(conn: AsyncConnection, request: EditRequest) -> _Anchor:
+    async def _edit_anchor(conn: AsyncConnection, request: EditRequest) -> CallAnchor:
         key = dict(token=request.attempt, action=request.action, theory=request.theory)
         seed = (await conn.execute(q.FIND_EDIT_SEED, key)).mappings().first()
         if seed is None:
             seed = (await conn.execute(q.FIND_EDIT_PREDECESSOR, key)).mappings().first()
         if seed is None:
             raise CallError(EditDecline.STALE_SEED, 409)
-        anchor = _Anchor.model_validate(seed)
+        anchor = CallAnchor.model_validate(seed)
         if anchor.checkout != request.checkout or (anchor.record is not None and anchor.record != request.record):
             raise CallError(EditDecline.WRONG_CHECKOUT, 409)
         return anchor
@@ -724,7 +642,7 @@ class CallCoordinator:
 
     async def _claim_anchor(
         self, conn: AsyncConnection, call: _Call, request: CallRequest | EditRequest
-    ) -> _Anchor | None:
+    ) -> CallAnchor | None:
         try:
             anchor = call.control.edit_seed or await self._anchor(conn, request)
         except CallError:
@@ -885,7 +803,7 @@ class CallCoordinator:
             or (edit.handle_lease is not None and (edit.handle_lease != token or build is None))
         ):
             raise CallError("edit_result_mismatch", 422)
-        call.control.edit_receipt = _EditReceipt(
+        call.control.edit_receipt = StoredEditReceipt(
             verdict=edit.verdict,
             reason=edit.reason,
             action=edit.action,
@@ -1223,7 +1141,7 @@ class CallCoordinator:
             and row.seq is not None
             and row.content is not None
         ]
-        return _Page(_Status.model_validate(rows[0]).tail(), frames)
+        return _Page(CallStatus.model_validate(rows[0]).tail(), frames)
 
     async def follow(self, call_id: UUID, cursor: int) -> AsyncIterator[CallTail | FollowFrame | None]:
         loop = asyncio.get_running_loop()

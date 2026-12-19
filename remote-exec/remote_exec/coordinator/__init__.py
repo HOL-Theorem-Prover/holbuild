@@ -45,10 +45,12 @@ from .call_protocol import (
     Cursor,
     CursorAck,
     EditBuild,
+    EditCallReceipt,
     PinQuery,
     PinRelease,
     TheoryReady,
 )
+from .call_receipt import read_call_receipt
 from .calls import CallCoordinator, CallMetrics
 from .database import BatchTurns, DatabaseAuth, create_database_engine, is_auth_failure
 from .holds import LOCALITY_HOLD_SECONDS, CheckRouting, Holds, publication_cap
@@ -122,6 +124,8 @@ __all__ = [
     "CallId",
     "CallMetrics",
     "CallTail",
+    "EditCallReceipt",
+    "read_call_receipt",
     "Collected",
     "Cursor",
     "CursorAck",

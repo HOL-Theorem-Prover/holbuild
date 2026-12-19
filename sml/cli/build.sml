@@ -303,7 +303,7 @@ fun run_once mode tc cli_jobs prepared
       end
     val pending_plan_write = ref (fn () => ())
     val last_plan_record = ref (NONE : HolbuildPlanRecord.t option)
-    val last_checkout = ref (NONE : HolbuildResubmit.checkout option)
+    val last_checkout = ref (NONE : HolbuildResubmit.snapshot option)
     val plan_dropped = ref false
     val planning_ahead = ref false
     fun write_pending_plan () =
