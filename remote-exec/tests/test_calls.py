@@ -1555,10 +1555,14 @@ async def test_call_demand_starts_and_keeps_burst_capacity_without_warm_workers(
 
 
 @pytest.mark.parametrize("status", ["built", "cached"])
-async def test_marked_result_exposes_the_runtime_of_its_proof_source(http, status: str) -> None:
+async def test_marked_result_exposes_the_runtime_of_its_proof_source(
+    http, coordinator: Coordinator, status: str
+) -> None:
     batch_id = await submit(http, ["point"])
     lease = await claim(http)
     assert lease is not None
+    copy = await submit(http, ["point"])
+    assert await claim(http) is None
     point = Point(batch_id, lease["attempt_token"])
     runtime = spec("exact-toolchain")
     record = result(
@@ -1571,10 +1575,16 @@ async def test_marked_result_exposes_the_runtime_of_its_proof_source(http, statu
     if status == "cached":
         record = record.split("log=")[0]
     assert (await complete(http, point.attempt, record)).status_code == 200
-    [action] = (await batch(http, batch_id))["actions"]
-    assert action["toolchain_exact"] == runtime
-    assert action["proof_source"] == {"file": point.file, "deps": point.deps}
-    call_id = await start_call(http, point.request("exact-toolchain"))
+    await coordinator.released()
+    for completed in (batch_id, copy):
+        [action] = (await batch(http, completed))["actions"]
+        assert action["state"] == "done"
+        assert action["proof_attempt"] == "4EE47A86620A764F"
+        assert action["proof_lease"] == point.attempt
+        assert action["toolchain_exact"] == runtime
+        assert action["proof_source"] == {"file": point.file, "deps": point.deps}
+    request = replace(point, attempt=action["proof_lease"]).request("exact-toolchain")
+    call_id = await start_call(http, request)
     await take_call(http, call_id)
 
 

@@ -2,7 +2,6 @@
 set -euo pipefail
 
 HOLBUILD_BIN=$1
-HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
@@ -16,7 +15,6 @@ cleanup() {
   cleanup_temp_dir "$tmpdir" "$1"
 }
 trap 'cleanup "$?"' EXIT
-start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/cache"
 original_cache=$HOLBUILD_CACHE
 alternate_cache=$tmpdir/alternate-cache
@@ -25,7 +23,8 @@ write_simple_project "$project" native
 
 # Keep the checkout and metadata clean while replacing only the native base
 # state in a private copy of the same toolchain.
-original_hol=$HOLDIR
+unset HOLDIR HOLBUILD_HOLDIR
+original_hol=$(cd "$project" && "$HOLBUILD_BIN" buildhol | tail -n 1)
 original_entry=$(dirname "$original_hol")
 alternate_entry=$alternate_cache/hol-toolchains/${original_entry##*/}
 alternate=$alternate_entry/hol
@@ -36,10 +35,9 @@ link_hol_toolchain_cache "$alternate_cache"
 cat > "$tmpdir/export-state.sml" <<SML
 val _ = PolyML.SaveState.saveState "$tmpdir/alternate.state";
 SML
-(cd "$tmpdir" && "$HOLDIR/bin/hol" run --noconfig "$tmpdir/export-state.sml")
+(cd "$tmpdir" && "$original_hol/bin/hol" run --noconfig "$tmpdir/export-state.sml")
 mv "$tmpdir/alternate.state" "$alternate/bin/hol.state"
-# Test selection through the cache rather than a HOLDIR override.
-unset HOLDIR HOLBUILD_HOLDIR
+start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 
 client() {
   local cache=$1

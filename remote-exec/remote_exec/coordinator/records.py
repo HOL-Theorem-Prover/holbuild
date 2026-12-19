@@ -13,7 +13,7 @@ from sqlalchemy.sql.dml import Insert, ReturningInsert, ReturningUpdate, Update
 from sqlalchemy.sql.elements import ColumnClause
 from sqlalchemy.sql.selectable import FromClause
 
-from remote_exec.call_work import ClaimTrace
+from remote_exec.call_work import ClaimTrace, JsonValue
 from remote_exec.formats import DepsHeapReport, InlineBlob, WorkerKind
 
 
@@ -1407,6 +1407,14 @@ async def record_memory_retry(conn: AsyncConnection, batch: UUID, key: str, retr
 
 async def set_failure_detail(conn: AsyncConnection, batch: UUID, key: str, detail: str) -> None:
     await conn.execute(actions.update().where(action_batch == batch, action_key == key).values(failure_detail=detail))
+
+
+def proof_source_display(
+    lease: sa.ColumnElement[str], source: sa.ClauseElement, toolchain_exact: sa.ColumnElement[str]
+) -> sa.ColumnElement[JsonValue]:
+    return sa.func.jsonb_build_object(
+        lease, source, "proof_lease", lease, lease + PROOF_TOOLCHAIN_SUFFIX, toolchain_exact
+    )
 
 
 def set_action_state(

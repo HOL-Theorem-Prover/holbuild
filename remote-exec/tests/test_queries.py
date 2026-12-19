@@ -58,6 +58,7 @@ EDITED_ACTION = "e" * 64
 REQUEST_SHA = "a" * 64
 CALL_CONTROL = '{"pending":true,"target":"saver","outcome":"on_host","off_host":false,"refused":false,"released":false}'
 CALL_SOURCE = '{"file":"' + "a" * 64 + '","deps":"' + "b" * 64 + '"}'
+PEER_PROOF_RECEIPT = f'{{"lease":"{ANCHOR_TOKEN}","source":{CALL_SOURCE},"toolchain_exact":"{REQUEST_SHA}"}}'
 
 
 
@@ -679,7 +680,8 @@ STATEMENTS = [
     Statement(
         sql.FINISH_PEERS,
         lambda f: {"logs": ["log"], "proof_attempts": [None], "heap_keys": [None], "outputs": [None],
-                   "batch_id": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
+                   "proof_receipts": [PEER_PROOF_RECEIPT],
+                   "of_batch": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
         11_000,
     ),
     Statement(sql.RENEW_LEASE,

@@ -69,6 +69,7 @@ from .models import (
     ACTION_STATUS,
     INFRA_FAILURES,
     MAX_LEASE_HOSTS,
+    PEER_PROOF_RECEIPT,
     RAN_FAILURES,
     ActionStatus,
     AheadRead,
@@ -91,6 +92,7 @@ from .models import (
     PhaseReport,
     PhaseTotals,
     Priority,
+    ProofSourceReceipt,
     Publication,
     PublicationEnd,
     QueueCounts,
@@ -3818,7 +3820,7 @@ class Coordinator:
                     await conn.scalars(
                         sql.FINISH_PEERS,
                         {
-                            "batch_id": batch_id,
+                            "of_batch": batch_id,
                             "keys": list(queued),
                             "logs": [peer.log_sha256 for peer in queued.values()],
                             "proof_attempts": [peer.proof_attempt for peer in queued.values()],
@@ -3826,6 +3828,9 @@ class Coordinator:
                             "outputs": [
                                 json.dumps(asdict(peer.outputs)) if peer.outputs is not None else None
                                 for peer in queued.values()
+                            ],
+                            "proof_receipts": [
+                                PEER_PROOF_RECEIPT.dump_json(peer.proof_receipt).decode() for peer in queued.values()
                             ],
                         },
                     )
@@ -4234,7 +4239,7 @@ class Coordinator:
                     if completion.unblocked:
                         self._ahead_changed()
             if read is not None:
-                self._share_result(self._peers_from_read(peers, read), action, result)
+                self._share_result(self._peers_from_read(peers, read), action, result, token=token)
         return True
 
     async def _completion_action(
@@ -4506,15 +4511,22 @@ class Coordinator:
         peers: list[records.PeerAction],
         action: records.ActionIdentity,
         result: Result,
+        *,
+        token: UUID | None = None,
     ) -> None:
         if result.status == "failed":
             self._wake_peers(peers)
             return
+        receipt = (
+            ProofSourceReceipt(token, result.proof_source, result.toolchain_exact)
+            if token is not None and result.proof_source is not None
+            else None
+        )
         # Marked done by a release, a transaction per batch for all the keys completed meanwhile: one per copy here
         # held the worker's request through up to a dozen batch locks, which the copies' releases also take.
         for peer in peers:
             self.peers_done.setdefault(peer.batch_id, {})[action.input_key] = PeerResult(
-                result.log_sha256, result.proof_attempt, result.heap_key, peer.ahead_batch, result.outputs
+                result.log_sha256, result.proof_attempt, result.heap_key, peer.ahead_batch, result.outputs, receipt
             )
             self.request_release(peer.batch_id)
 
