@@ -492,12 +492,15 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
     assert incomplete.status_code == 409 and incomplete.json()["detail"] == "receipt_not_terminal"
 
 
-@pytest.mark.parametrize("settle", ["ready", "ready_expired", "export_error", "lease_lost", "build_in_flight"])
+@pytest.mark.parametrize(
+    "settle", ["ready", "legacy_ready", "ready_expired", "export_error", "lease_lost", "build_in_flight"]
+)
 async def test_passing_edit_holds_only_its_ordinary_spec(
     http: httpx.AsyncClient, cache, coordinator: Coordinator, settle: str
 ) -> None:
     checkout = sha256(b"checkout").hexdigest()
-    published = settle in ("ready", "ready_expired")
+    published = settle in ("ready", "legacy_ready", "ready_expired")
+    runtime = None if settle == "legacy_ready" else spec("edit-runtime")
     record = sha256(b"record").hexdigest()
     seed = await save_point(http, cache, "seed", checkout=checkout)
     source = b"Theory edited\n"
@@ -598,7 +601,7 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
                     "proof_attempt": "F" * 16,
                     "proof_deps": "b" * 64,
                     "heap_key": "c" * 64,
-                    "toolchain_exact": spec("edit-runtime"),
+                    **({"toolchain_exact": runtime} if runtime is not None else {}),
                 },
             )
         ).is_success
@@ -667,7 +670,7 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
         peer = (await batch(http, same))["actions"][0]
         assert (peer["state"], peer["attempts"], peer["outputs"]) == ("done", 0, outputs)
         assert peer["heap_key"] == "c" * 64
-        assert peer["toolchain_exact"] == spec("edit-runtime")
+        assert peer["toolchain_exact"] == runtime
         assert peer["proof_lease"] == attempt
         assert peer["proof_source"] == {"file": file, "deps": "b" * 64}
         point = Point(call_id, peer["proof_lease"], "edited", file=peer["proof_source"]["file"])
@@ -675,6 +678,8 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
         grant = await call_claim(http)
         assert grant.json()["call_id"] == followup
         assert grant.json()["source_spec_sha256"] == descriptor
+        assert (await finish(http, followup, grant.json()["attempt_token"])).is_success
+        assert (await follow(http, followup))[-1]["state"] == "done"
     else:
         assert publication["status"] == "not_stored"
         assert publication["error"] and "outputs" not in publication
