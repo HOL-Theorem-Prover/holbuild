@@ -21,10 +21,14 @@ Datatype:
 End
 
 Definition shared_context_def:
-  shared_context = T
+  shared_context (payload : bool) = payload
 End
 
-val _ = temp_add_user_printer ("shared_context", ``shared_context``,
+val shared_payload =
+  boolSyntax.list_mk_conj
+    (List.tabulate (192, fn i => mk_var ("shared_variable_" ^ Int.toString i, Type.bool)));
+
+val _ = temp_add_user_printer ("shared_context", ``shared_context (payload : bool)``,
   fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
     smpp.add_string ("shared_context " ^ CharVector.tabulate (6000, fn _ => #"x")));
 
@@ -35,7 +39,7 @@ fun vary_assumptions (goal as (_, conclusion)) =
   else ALL_TAC goal;
 
 Theorem difference_failure:
-  !branch : branch. shared_context ==> local_context branch ==> result branch
+  !branch : branch. shared_context ^shared_payload ==> local_context branch ==> result branch
 Proof
   gen_tac >> (if capped then ASSUME_TAC TRUTH else ALL_TAC) >>
   disch_tac >> Cases_on `branch` >> disch_tac >>

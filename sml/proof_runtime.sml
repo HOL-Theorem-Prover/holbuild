@@ -1096,14 +1096,14 @@ fun render_goal_differences all_limit (put, bytes) numbered first rest =
         else
           let
             val left = all_limit - bytes ()
-            (* HOL takes the newest assumptions and numbers from the oldest.
-               Keep hidden older entries so the visible numbers still agree. *)
-            val remaining =
-              if reverse_assumptions then List.drop (assumptions, shared)
-              else assumptions
+            val shown = length suffix
+            val own = if reverse_assumptions then suffix else rev suffix
+            val hidden = length assumptions - shown - (if reverse_assumptions then shared else 0)
+            (* Closed placeholders preserve HOL's numbering without contributing free variables. *)
+            val remaining = own @ List.tabulate (hidden, fn _ => boolSyntax.T)
             val (short, complete) = candidate left (fn emit =>
               (emit ("First " ^ Int.toString shared ^ " assumptions as in goal 1:\n");
-               (!with_goalstack_trace_ref) (assumption_limit, length suffix)
+               (!with_goalstack_trace_ref) (assumption_limit, shown)
                  (fn () => render_goal emit (remaining, conclusion))))
             val full_limit = if complete then size short - 1 else left
             val (full, full_complete) = candidate full_limit (fn emit => render_goal emit goal)

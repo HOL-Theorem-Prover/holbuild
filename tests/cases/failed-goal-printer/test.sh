@@ -138,6 +138,7 @@ text = Path(log).read_text()
 top, end, _ = text.split("holbuild failed tactic top input goal:\n", 1)[1].partition(
     "holbuild end failed tactic top input goal\n")
 assert end and "x" * 6000 in top and "local_context First" in top, top
+assert "Free variables:" in top and "shared_variable_191" in top, top
 goals, end, _ = text.split("holbuild all failed tactic input goals:\n", 1)[1].partition(
     "holbuild end all failed tactic input goals\n")
 assert end and len(goals.encode()) <= 4096 and "truncated" not in goals, goals
@@ -151,7 +152,9 @@ for entry, branch in zip(entries[2::2], ("Second", "Third")):
     if shared:
         number = 2 if mode == "capped" else 1
         assert re.search(rf"^ *{number}\. +local_context {branch}$", entry, re.M), entry
+        assert "Free variables:" in entry, entry
     assert "shared_context" not in entry, entry
+    assert "shared_variable_" not in entry, entry
 PY
 done
 
