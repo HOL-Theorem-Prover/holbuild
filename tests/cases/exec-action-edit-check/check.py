@@ -126,7 +126,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         listener.bind(str(work / "bridge"))
         listener.listen(1)
         env = {**os.environ, "HOLBUILD_CACHE": str(ROOT / cache), "HOLBUILD_PROBE_LEASE": str(identifier),
-               "HOLBUILD_COMMAND_RECORD": str(work / "command.json")}
+               "HOLBUILD_COMMAND_RECORD": str(work / "command.json"), "TMPDIR": str(work)}
         if check_failed_point_timing:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
             env["HOLBUILD_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
@@ -339,7 +339,7 @@ def check_source_upload_overlaps_hol(cache: str, *, reject: bool) -> None:
                 else:
                     raise AssertionError("HOL did not reach its verdict with the source upload held")
                 assert not (CAS / digest).exists()
-                assert any(ROOT.glob("edit-*/.remote-cache-zstd-put.*.tmp"))
+                assert any(ROOT.glob("edit-*/holbuild-*/remote-cache-zstd-put-*"))
             finally:
                 released.touch()
             pending.result()

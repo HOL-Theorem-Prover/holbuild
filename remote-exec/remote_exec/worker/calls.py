@@ -324,6 +324,7 @@ def _driver_env(version: str, releases: Releases, claim: CallClaim, timing: Path
         env.setdefault("HOLBUILD_TIMING_LOG", str(timing))
     else:
         root = timing.parent
+        env["TMPDIR"] = str(root)
         (root / "previous-source").write_text(claim.previous_source)
         token = str(claim.attempt_token)
         (root / "call-attempt").write_text(token)
