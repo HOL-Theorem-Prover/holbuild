@@ -123,7 +123,8 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         listener.settimeout(30)
         listener.bind(str(work / "bridge"))
         listener.listen(1)
-        env = {**os.environ, "HOLBUILD_CACHE": str(ROOT / cache), "HOLBUILD_PROBE_LEASE": str(identifier),
+        env = {**os.environ, "TMPDIR": str(work), "HOLBUILD_CACHE": str(ROOT / cache),
+               "HOLBUILD_PROBE_LEASE": str(identifier),
                "HOLBUILD_COMMAND_RECORD": str(work / "command.json")}
         if check_failed_point_timing:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
@@ -287,25 +288,34 @@ assert set(probes.glob("probe-*/*.gen")) - prior_generations
 assert failure["statistics"]["executions"] == 1, failure
 assert parent_reads() == [ac]
 
-def check_source_upload_overlaps_hol() -> None:
-    build(b, "source-gate", expected=1)
-    source = ORIGINAL.replace(b"original failure", b"source publication gate")
+def check_source_upload_overlaps_hol(cache: str, *, reject: bool) -> None:
+    build(b, cache, expected=1)
+    marker_text = f"source publication gate {cache}"
+    source = ORIGINAL.replace(b"original failure", marker_text.encode())
     digest = sha256(source).hexdigest()
     key = CONTROL / "cas-put-key"
     held = CONTROL / "cas-put-enable"
     observed = CONTROL / "cas-put-count"
     released = CONTROL / "cas-put-release"
-    markers = ROOT / "source-gate" / "action"
+    refusal = CONTROL / f"cas-put-status-{digest}"
+    markers = ROOT / cache / "action"
     key.write_text(digest)
     held.touch()
+    if reject:
+        refusal.write_text("403")
 
     def check_verdict(result) -> None:
-        assert (CAS / digest).read_bytes() == source
-        assert result["verdict"] == "failed" and "source publication gate" in result["detail"]
+        assert result["statistics"]["phases_ms"]["source_publish"] > 0, result
+        if reject:
+            assert result["verdict"] == "declined" and result["reason"] == "source_unavailable", result
+            assert not (CAS / digest).exists()
+        else:
+            assert (CAS / digest).read_bytes() == source
+            assert result["verdict"] == "failed" and marker_text in result["detail"], result
 
     try:
         with ThreadPoolExecutor(max_workers=1) as calls:
-            pending = calls.submit(edit, source, b, "source-gate", on_verdict=check_verdict)
+            pending = calls.submit(edit, source, b, cache, on_verdict=check_verdict)
             try:
                 deadline = monotonic() + 12
                 while not pending.done() and monotonic() < deadline:
@@ -319,11 +329,12 @@ def check_source_upload_overlaps_hol() -> None:
                 released.touch()
             pending.result()
     finally:
-        for path in (held, released, observed, key):
+        for path in (held, released, observed, key, refusal):
             path.unlink(missing_ok=True)
 
 
-check_source_upload_overlaps_hol()
+check_source_upload_overlaps_hol("source-gate", reject=False)
+check_source_upload_overlaps_hol("source-refusal", reject=True)
 
 build(d, "cone-race")
 build(b, "cone-race", expected=1)

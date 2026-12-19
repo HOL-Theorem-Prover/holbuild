@@ -369,14 +369,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(failure)
             self.end_headers()
             return
-        if (
-            control is not None
-            and self.path.startswith("/cas/")
-            and (control / "cas-put-status").exists()
-        ):
-            self.send_response(int((control / "cas-put-status").read_text()))
-            self.end_headers()
-            return
+        if control is not None and self.path.startswith("/cas/"):
+            for name in (f"cas-put-status-{path.name}", "cas-put-status"):
+                status = control / name
+                if status.exists():
+                    self.send_response(int(status.read_text()))
+                    self.end_headers()
+                    return
         while (
             control is not None
             and self.path.startswith("/ac/")

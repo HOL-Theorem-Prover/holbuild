@@ -776,14 +776,24 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               case HolbuildCache.publish_blob cache blob of
                   HolbuildCacheBackend.Conflict msg => raise Edit.Decline (Edit.SourceUnavailable, msg)
                 | _ => ()
-            val {wait, stop, done} = Actions.start_in_background
-              (fn () => HolbuildProcessGroup.with_cancellation_token (fn _ => publish ()))
+            val started = Time.now ()
+            val {wait, stop, done} = Actions.start_in_background (fn () =>
+              let
+                val result =
+                  (HolbuildProcessGroup.with_cancellation_token (fn _ => publish ()); HolbuildDependencies.Done ())
+                  handle e => HolbuildDependencies.Failed e
+              in result before Base.remove_file file end)
+            val measured = ref false
+            fun record elapsed =
+              (phases := ("editsourcepublish", Time.toMilliseconds elapsed) :: !phases;
+               measured := true)
             fun await () =
-              let val ((), elapsed) = phase "editsourcewait" wait
-              in phases := ("editsourcepublish", Time.toMilliseconds elapsed) :: !phases end
+              let val (result, elapsed) = phase "editsourcewait" wait
+              in record elapsed; HolbuildDependencies.outcome_value result end
             fun close () =
-              (if done () then () else (stop (); ignore (wait ()) handle _ => ());
-               Base.remove_file file)
+              if !measured then ()
+              else if done () then record (#2 (wait ()))
+              else (Base.remove_file file; stop (); record (Time.- (Time.now (), started)))
           in edit_source_upload := SOME {await = await, close = close} end
       in
         start () handle e => (Base.remove_file file; raise e)
