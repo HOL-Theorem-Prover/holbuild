@@ -8,7 +8,7 @@ val ok_text = HolbuildBuildExecBase.checkpoint_ok_text "failed_prefix"
 val _ = HolbuildBuildExecBase.write_text path "candidate";
 val _ = HolbuildBuildExecBase.write_text (path ^ ".ok") ok_text;
 val _ = HolbuildBuildExecBase.write_text (path ^ ".meta")
-  "proof_ir_failed_prefix_version=5\nstep_count=0\nprefix_end=0\npath=\nfocus=\nhistory_count=0\n";
+  "proof_ir_failed_prefix_version=6\nstep_count=0\nprefix_end=0\nmax_prefix_end=0\npath=\nfocus=\nhistory_count=0\n";
 
 fun checkpoint in_local attrs : HolbuildTheoryCheckpoints.checkpoint =
   {kind = "theorem", name = "candidate", safe_name = "candidate",

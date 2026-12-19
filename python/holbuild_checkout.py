@@ -156,6 +156,16 @@ class _Stamp:
     def from_stat(cls, st: os.stat_result) -> _Stamp:
         return cls(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
+    def matches_recorded(self, recorded: _Stamp) -> bool:
+        # Poly/ML rounds POSIX timestamps to the nearest microsecond.
+        return (
+            self.device == recorded.device
+            and self.inode == recorded.inode
+            and self.size == recorded.size
+            and (self.mtime_ns + 500) // 1000 * 1000 == recorded.mtime_ns
+            and (self.ctime_ns + 500) // 1000 * 1000 == recorded.ctime_ns
+        )
+
 
 @contextmanager
 def _open_regular(
@@ -238,7 +248,7 @@ class _File:
 
     def matches(self) -> bool:
         stamp = _Stamp.read(self.path, regular=True)
-        if not self.racy and stamp == self.stamp:
+        if not self.racy and stamp.matches_recorded(self.stamp):
             return True
         with _open_regular(self.path, stamp=stamp) as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -283,8 +293,10 @@ class _Watch:
         stamp = _Stamp.read(self.path)
         if not self.path.is_dir():
             # Declaration watches on cone files are covered by their own digest.
-            return self.path in kept or (not self.racy and stamp == self.stamp)
-        if self.racy or stamp != self.stamp:
+            return self.path in kept or (
+                not self.racy and stamp.matches_recorded(self.stamp)
+            )
+        if self.racy or not stamp.matches_recorded(self.stamp):
             actual = sorted(
                 (
                     entry
@@ -477,7 +489,8 @@ class _Record:
                 if watch.path != checked_script
             )
             and all(
-                not directory.racy and _Stamp.read(directory.path) == directory.stamp
+                not directory.racy
+                and _Stamp.read(directory.path).matches_recorded(directory.stamp)
                 for directory in self.input_dirs
             )
             and all(

@@ -5241,6 +5241,7 @@ async def test_a_full_run_cap_skips_admission_and_candidate_scans(
     http: httpx.AsyncClient, coordinator: Coordinator
 ) -> None:
     coordinator.settings.run_slots = 1
+    coordinator.settings.claim_ranking_seconds = 3600
     await submit(http, ["run-a", "run-b"], **{"class": "run"})
     await claim_named(http, "run-a")
     await coordinator._current_ranking(("standard",))
