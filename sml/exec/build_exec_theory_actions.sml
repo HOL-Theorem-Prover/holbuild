@@ -690,10 +690,11 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
   end
 
 fun failure_detail policy (action : Base.theory_action) source_text boundaries termination_diagnostics failure_output
-                   {message = msg, statement_source_matches} =
+                   {message = msg, statement_source_matches, primary_log} =
   let
     val source_file = #source_file action
-    val failure_output_path = TheoryCache.captured_output_path_option failure_output
+    val failure_output_path =
+      case primary_log of SOME _ => primary_log | NONE => TheoryCache.captured_output_path_option failure_output
     val goal_state =
       Option.mapPartial
         (HolbuildTheoryDiagnostics.summarize_goal_state_with_log_reference
@@ -1356,15 +1357,12 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
     fun checkpoint_failure_error msg =
       let
         val failure_output = TheoryCache.checkpoint_failure_output log_dir stage
-        val primary = if scan andalso Storage.file_exists scan_primary_log
-                      then SOME (TheoryCache.EphemeralSpool scan_primary_log) else failure_output
-        val detail = failure_detail policy action source_text boundaries termination_diagnostics primary
+        val primary_log = if scan andalso Storage.file_exists scan_primary_log then SOME scan_primary_log else NONE
+        val detail = failure_detail policy action source_text boundaries termination_diagnostics failure_output
                        {message = if !scan_summary = "" then msg else "hol run failed while building theory script",
-                        statement_source_matches = fn () => true}
-        val reference = if isSome primary andalso scan andalso Storage.file_exists scan_primary_log
-                        then TheoryCache.retained_log_reference failure_output else ""
+                        statement_source_matches = fn () => true, primary_log = primary_log}
       in
-        TheoryCache.error_with_captured_output (detail ^ !scan_summary ^ reference)
+        TheoryCache.error_with_captured_output (detail ^ !scan_summary)
           failure_output
       end
     val build_log = Path.concat(stage, "holbuild-build.log")

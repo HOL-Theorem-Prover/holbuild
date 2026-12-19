@@ -21,6 +21,7 @@ type config = {checkpoint_enabled : bool,
 val scan_config = ref (NONE : {dir: string, limit: Time.time} option)
 val scan_started = ref (NONE : Time.time option)
 val scan_assumptions = ref ([] : string list)
+val scan_probe_failure_at = ref (NONE : Time.time option)
 val scan_report = ref (NONE : {at: Time.time, tactic: string, span: (int * int) option, goals: string} option)
 val scan_reporting = ref (NONE : ({tactic: string, span: (int * int) option} -> string -> unit) option)
 
@@ -1633,6 +1634,9 @@ fun outer_state path proof_step =
    (nothing, for a step whose own state it is). *)
 fun probe_failed_step e note outer ({path, span, goals, application, reported} : failed_step) =
   let
+    val _ =
+      if isSome (!scan_config) andalso not (scanning ()) andalso not (isSome (!scan_probe_failure_at))
+      then scan_probe_failure_at := SOME (Time.now ()) else ()
     val _ = Option.app HolbuildProbePoints.report_failed_execution reported
     val _ = failed_point_emitted_ref := true
     fun save () =
@@ -1824,7 +1828,7 @@ fun scan_diagnostic e diagnostic =
   case (!theorem_info_ref, !scan_config) of
       (SOME (kind, name, _, _, _, _, _, _, _, start), SOME {dir, ...}) =>
         let
-          val at = Time.now ()
+          val at = case !scan_probe_failure_at of SOME at => at | NONE => Time.now ()
           val _ = check_scan_limit at
           val write = write_scan_failure name start e
           val event = OS.Path.concat (dir, Int.toString (length (!scan_assumptions)))
@@ -2959,6 +2963,7 @@ fun admit_scan_failure name goal e =
               val _ = check_scan_limit (Time.now ())
             in
               scan_report := NONE;
+              scan_probe_failure_at := NONE;
               failed_goal_state_printed_ref := false;
               failed_step_end_ref := NONE;
               failed_step_span_ref := NONE;
@@ -3536,6 +3541,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    scan_started := NONE;
    scan_config := NONE;
    scan_assumptions := [];
+   scan_probe_failure_at := NONE;
    scan_report := NONE;
    scan_reporting := NONE;
    install_goal_fv_printer ();

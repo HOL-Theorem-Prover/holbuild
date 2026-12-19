@@ -37,7 +37,11 @@ def scan(script, *args, limit="5", targets=("ATheory",), force=True):
         assert process.wait(timeout=5) != 0, events
     assert first_seen is not None, events
     assert not list(Path(".").glob("**/ATheory.dat"))
-    assert not list(Path(cache, "actions").glob("*/manifest"))
+    manifests = list(Path(cache, "actions").glob("*/manifest"))
+    if "--probes-may-follow" in args:
+        assert all(path.read_text().startswith("holbuild-local-replay-v1\n") for path in manifests), manifests
+    else:
+        assert not manifests, manifests
     failures = [event for event in events if event["event"] == "proof_failure"]
     [verdict] = [event["failure"] for event in events if event["event"] == "node_failed"]
     return failures, verdict, monotonic() - first_seen, events
@@ -136,3 +140,36 @@ assert [report["theorem"] for report in reports] == ["first", "second", "third"]
 first_report = events.index(reports[0])
 assert any("attempt failed: ATheory" in event.get("message", "") for event in events[:first_report]), events
 assert verdict["scan_stop"] == "end_of_file", verdict
+
+source.write_text(header + r"""Theorem multi_goal:
+  T /\ T
+Proof
+  CONJ_TAC >> FAIL_TAC "multi goal failure"
+QED
+""")
+for args in ((), ("--scan-failures", "5")):
+    result = subprocess.run([binary, "build", "--force=theory", *args, "ATheory"], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+    assert result.returncode == 1, result.stdout
+    assert "all failed tactic input goals are in the instrumented log" in result.stdout, result.stdout
+
+printer_started = Path.cwd() / "printer-started"
+construction = f"""
+val _ = ignore (Parse.temp_add_user_printer
+  ("scan_probe_time", ``T``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+     (if OS.FileSys.access ("{printer_started}", []) then ()
+      else let val out = TextIO.openOut "{printer_started}"
+           in TextIO.output (out, LargeInt.toString (Time.toMicroseconds (Time.now ())));
+              TextIO.closeOut out
+           end;
+      raise term_pp_types.UserPP_Failed)));
+Theorem unbuilt:
+  T
+Proof
+  (let val _ = raise Fail "construction failed" in ALL_TAC end)
+QED
+"""
+reports, verdict, _, _ = scan(construction, "--probes-may-follow")
+[report] = reports
+assert report["theorem"] == "unbuilt" and verdict["scan_stop"] == "end_of_file", verdict
+assert report["timestamp_us"] <= int(printer_started.read_text()), report
