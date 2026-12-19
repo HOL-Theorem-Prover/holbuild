@@ -1664,6 +1664,24 @@ val _ = Theory.export_theory ();
     assert events[1]["probe_points"] == [], events
 
     saved_gate.unlink()
+    before_late_failure = export_script.read_text()
+    export_sha = hashlib.sha256(export_script.read_bytes()).hexdigest()
+    export_script.write_text(before_late_failure + """
+Theorem late_failure: T
+Proof
+  FAIL_TAC "after explicit export"
+QED
+""")
+    export = plan_theory(target, marked)
+    events = run(target, export["input_key"], marked,
+                 "--session-checkpoints", str(temp / "export-session"), "--edit-base-sha", export_sha,
+                 "--scan-failures", "5", expected=1)
+    scan_events = [e for e in events if e["type"] in ("proof_failure", "verdict", "outputs")]
+    assert [e["type"] for e in scan_events] == ["proof_failure", "verdict"], events
+    assert scan_events[0]["theorem"] == "late_failure", events
+    assert not scan_events[1]["ok"] and scan_events[1]["scan_stop"] == "end_of_file", events
+    export_script.write_text(before_late_failure)
+
     export_lib.write_text(export_lib.read_text().replace(
         f'wait "{gate}"', 'raise Fail "test export failed"'))
     export = plan_theory(target, *flags)

@@ -1193,7 +1193,11 @@ fun write_theory_script_start scan verdict_target edit_parents time_declarations
     [phase_mark_line "holscriptstart",
      "val _ = HolbuildRuntime.on_edit_script_failure := (fn () => (" ^ getOpt (failure_report, "()") ^ "));",
      "val HolbuildQUseFailOnError = ref false;"] @
-    (case verdict_target of
+    (if scan then
+       (* Only the end-of-script barrier may report a pass in a scan. A resumed
+          session can carry an export hook registered by an earlier run. *)
+       ["val _ = Listener.remove_listener Theory.delta_hook \"holbuild verdict\";"]
+     else case verdict_target of
          NONE => []
        | SOME name =>
            (* HOL calls listeners oldest first. Move the other hooks back in
@@ -1204,7 +1208,6 @@ fun write_theory_script_start scan verdict_target edit_parents time_declarations
             "  val earlier = List.rev (Listener.listeners hooks)",
             "  val _ = Theory.register_hook (\"holbuild verdict\", fn TheoryDelta.ExportTheory name => " ^
             "if name = " ^ HolbuildToolchain.sml_string name ^
-            (if scan then " andalso not (OS.FileSys.access (\"holbuild-failure-scan/deadline\", []))" else "") ^
             " then (" ^ verdict_if_pending ^ ") else () | _ => ())",
             "in List.app (fn entry as (key, _) =>",
             "  (ignore (Listener.remove_listener hooks key); Theory.register_hook entry)) earlier end;"]) @
