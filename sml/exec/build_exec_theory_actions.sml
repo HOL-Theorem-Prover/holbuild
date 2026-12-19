@@ -1583,7 +1583,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       let
         val failure_output = TheoryCache.checkpoint_failure_output log_dir stage
         val primary_log =
-          if scan andalso Storage.file_exists scan_primary_log then SOME scan_primary_log else NONE
+          if !scan_summary <> "" andalso Storage.file_exists scan_primary_log then SOME scan_primary_log else NONE
         val detail = failure_detail policy action source_text boundaries termination_diagnostics failure_output
                        {message = if !scan_summary = "" then msg else "hol run failed while building theory script",
                         statement_source_matches = fn () => true, primary_log = primary_log}

@@ -165,16 +165,18 @@ Termination
   FAIL_TAC "first termination failure"
 End
 """
-for terminal, theorem, kind, args in (
-    (timeout, "stuck", "tactic_timeout", stops[1][2]),
-    (termination, "test_def", "termination_failure", ()),
+for terminal, theorem, kind, error, args in (
+    (timeout, "stuck", "tactic_timeout", "tactic timed out", stops[1][2]),
+    (termination, "test_def", "termination_failure", "Tactical.FAIL_TAC: first termination failure", ()),
     (termination.replace('FAIL_TAC "first termination failure"', "(fn _ => raise Option.Option)"),
-     "test_def", "termination_failure", ()),
+     "test_def", "termination_failure", "at Defn.tprove: Option", ()),
 ):
-    reports, verdict, _, _ = scan(terminal + third, *args)
+    reports, verdict, _, events = scan(terminal + third, *args)
     assert [report["theorem"] for report in reports] == [theorem], reports
     assert reports[0]["assumed"] == [] and reports[0]["elapsed_us"] == 0, reports
     assert verdict["kind"] == kind and "additional_failures" not in verdict, verdict
+    [final] = [event for event in events if event["event"] == "error"]
+    assert error in final["message"], final
 
 
 def goal_printer(render):
