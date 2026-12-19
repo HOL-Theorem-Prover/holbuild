@@ -320,6 +320,7 @@ done
 
 python3 - "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$tmp" "$managed_holdir" <<'PY'
 import fcntl
+import errno
 import hashlib
 import json
 import os
@@ -932,9 +933,32 @@ def assert_no_dependency_outputs():
 edit_session = temp / "unmarked-edits"
 save_pause = temp / "unmarked-save-pause"
 save_pause.mkdir()
-edit_env = {**os.environ, "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE": str(save_pause)}
+edit_env = {**os.environ, "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE": str(save_pause),
+            "HOLBUILD_CHECKPOINT_EVERY_CONTEXT": "1"}
 edit_source = session_source.replace("ACCEPT_TAC parent_true", "cheat").replace(
     "conj_tac >- simp[] >- cheat", 'conj_tac >> FAIL_TAC "seed"')
+mount_probe = temp / "checkpoint-mount-probe"
+try:
+    os.link(installed / "bin/hol.state", mount_probe)
+except OSError as error:
+    assert error.errno == errno.EXDEV, error
+    native_expected = False
+else:
+    mount_probe.unlink()
+    native_expected = True
+
+def poly_state(code):
+    return subprocess.run(["poly", "-q", "--error-exit"], input=code, text=True,
+                          check=True, capture_output=True, timeout=15).stdout
+
+def continuation(index_text):
+    name = next(line.split("=", 1)[1] for line in index_text.splitlines() if line.startswith("family="))
+    family = edit_session / "checkpoint-store" / name
+    generation, = family.glob("*.gen")
+    rows = generation.read_text().splitlines()
+    return [family / line.split()[1] for line in rows if line.startswith("state ")], [
+        line.split()[-1] for line in rows if line.startswith("module ")]
+
 previous_sha = None
 for steps, failing in (('FAIL_TAC "seed"', True),
                        ('TRY (FAIL_TAC "one") >> FAIL_TAC "first edit"', True),
@@ -979,6 +1003,7 @@ for steps, failing in (('FAIL_TAC "seed"', True),
     verdict = verdicts[0]
     if previous_sha is not None:
         assert verdict["resume_kind"] == "failed_prefix" and verdict["timings"]["resfpn"] == 1, events
+        assert verdict["timings"].get("resdirectn", 0) == int(native_expected), (events, log)
         assert verdict["timings"].get("holrewoundn", 0) == 0, events
     if failing:
         if previous_sha is not None:
@@ -992,6 +1017,79 @@ for steps, failing in (('FAIL_TAC "seed"', True),
     generations = list(edit_session.glob("checkpoint-store/*/*.gen"))
     assert generations and all("continuation=true\n" in gen.read_text() for gen in generations)
     assert not list(edit_session.rglob("handles")) and "holbuild probe-point\t" not in log, log
+
+    if previous_sha is None:
+        chain, modules = continuation(index.read_text())
+        assert has_modules == bool(modules), modules
+        recorded = poly_state("\n".join(
+            f'val _ = print (getOpt (PolyML.SaveState.showParent {json.dumps(str(path))}, "") ^ "\\n");'
+            for path in chain)).splitlines()
+        assert len(chain) >= 4 and recorded[-1] == "", recorded
+        assert recorded[0] == str(chain[1]) and recorded[1] == str(chain[2]), recorded
+        for name, parent_state in zip(recorded[:-1], chain[1:], strict=True):
+            assert Path(name).is_file() and ".holbuild/stage" not in name, recorded
+            if native_expected or Path(name).parent == chain[0].parent:
+                assert Path(name).samefile(parent_state), recorded
+
+    if "second edit" in steps or not failing:
+        current_index = index.read_bytes()
+        chain, modules = continuation(previous_index.decode())
+
+        def run_from_seed():
+            index.write_bytes(previous_index)
+            try:
+                return streamed("SessionTheory", target_key, command=command, cwd=second_root, env=edit_env,
+                                react=lambda event, send: send("module_ready", key=event["key"], found=False)
+                                if event["type"] == "module_need" else None)
+            finally:
+                index.write_bytes(current_index)
+
+        def artifacts():
+            return [(objects / "src" / f"SessionTheory.{ext}").read_bytes() for ext in ("sig", "sml", "dat")]
+
+        def proof_failure(event):
+            return [line for line in event["detail"].splitlines()
+                    if not line.startswith("theory modules: cache not enabled:")]
+
+        expected_outputs = None if failing else artifacts()
+        leaf = chain[0]
+        intact = leaf.with_suffix(".original")
+        leaf.rename(intact)
+        try:
+            shutil.copyfile(intact, leaf)
+            wrong_parent = leaf.with_suffix(".missing") if failing else chain[-1]
+            poly_state(f'val _ = PolyML.SaveState.renameParent {{child = {json.dumps(str(leaf))}, '
+                       f'newParent = {json.dumps(str(wrong_parent))}}};')
+            fallback_code, fallback, fallback_log = run_from_seed()
+            resumed, = [event for event in fallback if event["type"] == "verdict"]
+            assert fallback_code == code and resumed["resume_kind"] == "failed_prefix", (fallback, fallback_log)
+            assert "resdirectn" not in resumed["timings"] and resumed["ok"] == verdict["ok"], fallback
+            if failing:
+                assert proof_failure(resumed) == proof_failure(verdict), (resumed, verdict)
+            else:
+                assert artifacts() == expected_outputs
+                for field in ("manifest_sha256", "cutoff"):
+                    assert fallback[-1][field] == events[-1][field], (fallback, events)
+        finally:
+            intact.replace(leaf)
+
+        if has_modules and failing:
+            assert modules, chain
+            module, = worker_cache.glob(f"theory-modules/*/{modules[0]}")
+            intact = temp / "edit-module-original"
+            module.rename(intact)
+            try:
+                for changed in (False, True):
+                    if changed:
+                        module.write_bytes(intact.read_bytes() + b"\0")
+                    else:
+                        module.unlink(missing_ok=True)
+                    fallback_code, fallback, fallback_log = run_from_seed()
+                    resumed, = [event for event in fallback if event["type"] == "verdict"]
+                    assert fallback_code == code and resumed["failure"] == verdict["failure"], (fallback, fallback_log)
+                    assert "resdirectn" not in resumed["timings"] and resumed["timings"]["rstmodrejn"] >= 1, fallback
+            finally:
+                intact.replace(module)
     previous_sha = source_sha
 
 # Simulate a resume-rejection diagnostic in the child, then succeed on replay.

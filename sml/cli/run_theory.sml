@@ -639,7 +639,7 @@ local
                 then Checked.with_slot checkpoint_cache checkout identity (fn slot =>
                   Checked.write slot
                     {generation = Actions.run_stamp start, carry_previous = not replay,
-                     attempt = "", inputs = NONE, action = action,
+                     attempt = "", inputs = NONE, action = action, base_state = Toolchain.base_state tc,
                      source = source, source_hash = source_hash, context_paths = context_paths,
                      resumed_chain = resumed_chain, resume_before = resume_before, prefix_complete = prefix_complete,
                      declaration_ends = declaration_ends,
@@ -744,11 +744,9 @@ local
                     (Option.app (fn file => restored_heap file (map #file modules)) deps_heap;
                      execute (SOME resume))
                 in
-                  if session then
-                    SavedPoint.with_modules check session_modules (Actions.resume_chain resume) modules run
-                    handle SavedPoint.Unavailable _ =>
-                      (count "rstmodrejn" 1; execute (SOME Actions.ReplayEdit))
-                  else run ()
+                  SavedPoint.with_modules check session_modules (Actions.resume_chain resume) modules run
+                  handle SavedPoint.Unavailable _ =>
+                    (count "rstmodrejn" 1; execute (SOME Actions.ReplayEdit))
                 end
           val _ = Actions.capture_deps_heap := (isSome preload_key andalso Proof.saves_progress policy)
           fun release_capture () =

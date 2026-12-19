@@ -487,7 +487,7 @@ sig
   val accept_cached : slot -> {generation : string, deps_output_key : string, heap_key : string} ->
                       string -> WorkerInputs.action_spec -> bool
   val write : slot -> {generation : string, carry_previous : bool, attempt : string, inputs : inputs option,
-                       action : Base.theory_action, source : string, source_hash : string,
+                       action : Base.theory_action, base_state : string, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed_chain : string list, resume_before : int, prefix_complete : bool, declaration_ends : int list,
                        theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list, evidence : evidence, points : state list,
@@ -938,7 +938,7 @@ struct
     end
 
   fun write (slot as {store, path} : slot)
-            {generation, carry_previous, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
+            {generation, carry_previous, attempt, inputs, action : Base.theory_action, base_state, source, source_hash, context_paths, resumed_chain,
              resume_before, prefix_complete, declaration_ends, theorem_checkpoints, evidence : evidence, points,
              deps_output_key, heap_key, timeouts, preload_family} =
     let
@@ -956,8 +956,9 @@ struct
       fun publish previous =
         let
           val _ = Base.ensure_dir directory
+          val publish_chain = TheoryActions.checkpoint_publisher store family base_state
           val completed = List.filter (fn {start, ...} => isSome (Binarymap.peek (context_parents, start))) context_paths
-          val fresh = map context (TheoryActions.store_checked_contexts store family source resumed_chain completed)
+          val fresh = map context (TheoryActions.store_checked_contexts store family publish_chain source resumed_chain completed)
           val fresh_boundaries = Redblackset.addList (Redblackset.empty Int.compare, map #boundary fresh)
           fun carried (prior as {family = previous, ...} : record) =
             CheckpointStorage.with_store_family_lease store previous (fn () =>
@@ -971,10 +972,26 @@ struct
                   if matches_prior (ProofSetup.runtime_identity ()) prior
                   then carry_failed_steps store previous (#points prior) action theorem_checkpoints timeouts points evidence
                   else []
-                val link = TheoryActions.link_store_blob store previous family
-                val _ = List.app (fn state => List.app (link o #2) (#files state)) (valid @ prior_points)
-                val _ = List.app (fn point => link (#reference point ^ ".gen")) prior_points
-              in (valid, prior_points) end)
+                fun transfer copy ({start, boundary, prefix, kind, deps_key, deps_output_key, parents, modules,
+                                    files, reference} : state) : state =
+                  let val (reference, files) = copy (reference, files)
+                  in {start = start, boundary = boundary, prefix = prefix, kind = kind, deps_key = deps_key,
+                      deps_output_key = deps_output_key, parents = parents, modules = modules,
+                      files = files, reference = reference} end
+                fun copy_context (_, files) =
+                  let
+                    val (sidecars, states) = List.partition (String.isSuffix ".ok" o #1) files
+                    val chain = map (TheoryActions.store_path store previous o #2) states
+                    val shas = map Path.file (publish_chain chain)
+                    val _ = List.app (TheoryActions.link_store_blob store previous family o #2) sidecars
+                  in (hd shas, ListPair.zipEq (map #1 states, shas) @ sidecars) end
+                fun copy_point (reference, _) =
+                  let val shas = TheoryActions.carry_probe_generation store previous family publish_chain reference
+                  in (reference, map (fn sha => ("state", sha)) shas) end
+              in
+                if previous = family then (valid, prior_points)
+                else (map (transfer copy_context) valid, map (transfer copy_point) prior_points)
+              end)
           val (carried_contexts, carried_points) = Option.getOpt (Option.map carried previous, ([], []))
           val contexts = fresh @ carried_contexts
           val points = points @ carried_points

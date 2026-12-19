@@ -138,6 +138,34 @@ fun file_id path =
 
 fun share_store cache = Path.concat(cache, "checkpoint-store")
 
+fun state_toolchain base = Path.dir (Path.dir (FS.fullPath base))
+
+fun same_state (a, b) = FS.compare (FS.fileId a, FS.fileId b) = EQUAL
+
+fun owned_parent {family, holdir} child parent =
+  case PolyML.SaveState.showParent child of
+      NONE => false
+    | SOME recorded =>
+        (Path.dir recorded = family orelse String.isPrefix (holdir ^ "/") recorded) andalso
+        FS.fullPath recorded = recorded andalso
+        Posix.FileSys.ST.isReg (Posix.FileSys.lstat recorded) andalso
+        same_state (recorded, parent)
+
+fun direct_checkpoint_leaf base [] = NONE
+  | direct_checkpoint_leaf base (leaf :: parents) =
+      let
+        val family = FS.fullPath (Path.dir leaf)
+        val paths = {family = family, holdir = state_toolchain base}
+        fun in_family path = FS.fullPath path = Path.concat (family, Path.file path)
+        fun regular path = in_family path andalso Posix.FileSys.ST.isReg (Posix.FileSys.lstat path)
+        fun verified child [] = not (isSome (PolyML.SaveState.showParent child))
+          | verified child (parent :: rest) =
+              regular parent andalso owned_parent paths child parent andalso verified parent rest
+      in
+        if regular leaf andalso verified leaf parents then SOME (FS.fullPath leaf) else NONE
+      end
+      handle Fail _ => NONE | OS.SysErr _ => NONE
+
 (* An action holds a shared lease on each store family it uses until it
    exits, so no other container's cap sweep evicts the family meanwhile; a
    build holds one only while it places or adds a heap.  fcntl locks are

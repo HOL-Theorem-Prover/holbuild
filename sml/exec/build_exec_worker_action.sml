@@ -1379,7 +1379,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       fun publish deps preload_family =
                         Shared.Checked.write slot
                           {generation = generation, carry_previous = true, attempt = attempt_id, inputs = SOME (Shared.Checked.inputs (!marked_spec) spec deps),
-                           action = action, source = source, source_hash = #sha256 (#source spec), context_paths = [],
+                           action = action, base_state = HolbuildToolchain.base_state tc,
+                           source = source, source_hash = #sha256 (#source spec), context_paths = [],
                            resumed_chain = [], resume_before = size source, prefix_complete = true,
                            declaration_ends = map #2 (#spans (#declarations checkpoints)),
                            theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
@@ -1967,7 +1968,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                 SOME preload_family => Shared.Checked.write slot
                                   {generation = Actions.run_stamp start, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints))),
-                                   action = action, source = original_source, source_hash = source_hash, context_paths = context_paths,
+                                   action = action, base_state = HolbuildToolchain.base_state tc,
+                                   source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed_chain = resumed_chain, resume_before = resume_before, prefix_complete = prefix_complete,
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
