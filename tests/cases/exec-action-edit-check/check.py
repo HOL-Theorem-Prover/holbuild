@@ -175,7 +175,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
             result["registered"] = registered
     statistics = result["statistics"]
     assert set(statistics["phases_ms"]) == {
-        "validate", "analyse", "select", "cone", "parents", "admit", "start_hol",
+        "validate", "analyse", "select", "cone", "parents", "parents_precheck", "parents_recheck", "admit", "start_hol",
         "replay", "run", "answer",
     }
     assert statistics["executions"] == len(result["execution_rows"].splitlines())
