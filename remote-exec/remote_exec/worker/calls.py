@@ -30,7 +30,7 @@ _DRAIN_GRACE = 8.0
 _FRAME_TIMEOUT = 4.0
 _FIRST_CALL_DRIVER_RELEASE = (0, 15, 76)
 _FIRST_EDIT_DRIVER_RELEASE = (0, 15, 79)
-_FIRST_SCAN_DRIVER_RELEASE = (0, 15, 87)
+_FIRST_SCAN_DRIVER_RELEASE = (0, 15, 88)
 _CALL_PHASE = re.compile(rb"^phase\tname=(call-[a-z-]{1,59})\tstatus=(?:ok|fail)\tms=([0-9]{1,12})(?:\t|$)")
 
 
@@ -293,7 +293,8 @@ def _drive(
                 and version < _FIRST_SCAN_DRIVER_RELEASE
                 and any(line.startswith("scan_failures=") for line in attempt.claim.request.splitlines())
             ):
-                attempt.detail = "This failure scan requires holbuild 0.15.87 or later."
+                required = ".".join(map(str, _FIRST_SCAN_DRIVER_RELEASE))
+                attempt.detail = f"This failure scan requires holbuild {required} or later."
                 return "failed"
             if version < minimum:
                 return "unavailable"
