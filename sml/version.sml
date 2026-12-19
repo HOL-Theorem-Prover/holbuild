@@ -8,7 +8,7 @@ struct
 
 exception Error of string
 
-val version = "0.15.86"
+val version = "0.15.87"
 
 type semver = {major : int, minor : int, patch : int}
 
