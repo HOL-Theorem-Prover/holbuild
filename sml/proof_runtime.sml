@@ -22,7 +22,7 @@ val scan_config = ref (NONE : {dir: string, limit: Time.time} option)
 val scan_started = ref (NONE : Time.time option)
 val scan_assumptions = ref ([] : string list)
 val scan_report = ref (NONE : {at: Time.time, tactic: string, span: (int * int) option, goals: string} option)
-val scan_reporting = ref (NONE : Time.time option)
+val scan_reporting = ref (NONE : ({tactic: string, span: (int * int) option} -> string -> unit) option)
 
 fun scanning () = isSome (!scan_started)
 
@@ -1298,14 +1298,12 @@ fun print_goal_state label goals = timed_hol_phase "holprint" (fn () =>
     else ();
     if not (scanning ()) orelse isSome (!scan_reporting) then
       let
-        fun report rendered = Option.app (fn at => scan_report := SOME
-          {at = at, tactic = diagnostic_fragment_label label, span = !failed_step_span_ref, goals = rendered})
-          (!scan_reporting)
-        val _ = report ""
+        val report = Option.map (fn capture => capture
+          {tactic = diagnostic_fragment_label label, span = !failed_step_span_ref}) (!scan_reporting)
         val rendered = render_failed_goals total goals
         val _ = if scanning () then () else HolbuildBoundedOutput.text (TextIO.stdErr, rendered)
       in
-        report rendered
+        Option.app (fn record => record rendered) report
       end
     else ()
   end)
@@ -1777,60 +1775,73 @@ fun scan_candidate e =
              String.isPrefix "failed-prefix proof path is not present" message)
      | _ => false)
 
-fun send_scan_failure name kind start dir e {at, tactic, span, goals} =
+fun write_scan_failure name start e suffix {at, tactic, span, goals} =
   let
-    val first = not (scanning ())
     val prior = rev (!scan_assumptions)
     val original = getOpt (!scan_started, at)
     val error =
       case e of TacticTimeout detail => detail | TacticInterrupted detail => detail
               | Interrupt => "interrupted" | _ => Feedback.exn_to_string e
-    fun field text = String.toString (HolbuildDiagnosticLimits.utf8_prefix text 32768)
+    fun field text =
+      String.toString (if size text <= 32768 then text
+                       else HolbuildDiagnosticLimits.utf8_prefix text 32752 ^ " ... (truncated)")
     val (left, right) = getOpt (span, (0, 0))
-    val index = Int.toString (length prior)
-    val event = OS.Path.concat (dir, index)
-    fun await () =
-      if failure_marker_exists event then
-        (OS.Process.sleep (Time.fromMilliseconds 1); await ())
-      else ()
-    val _ =
-      if first then
-        let
-          val raised =
-            case e of
-                Feedback.HOL_ERR err =>
-                  if kind = "theorem" andalso not (!failed_prefix_resume_active_ref) then
-                    Feedback.wrap_exn "boolLib" "store_thm_at"
-                      (Feedback.HOL_ERR (Feedback.set_message
-                        ("Failed to prove theorem " ^ Lib.quote name ^ ":\n" ^
-                         Feedback.message_of err) err))
-                  else e
-              | _ => e
-        in
-          (case raised of
-               Feedback.HOL_ERR _ => HolbuildBoundedOutput.text (TextIO.stdErr, Feedback.exn_to_string raised ^ "\n")
-             | _ => print_failure_exception raised);
-          TextIO.flushOut TextIO.stdErr
-        end
-      else ()
-    val _ = scan_write index (String.concatWith "\t" (map field
-      ([name, Int.toString start, Int.toString left, Int.toString right, tactic, error, goals,
-        LargeInt.toString (Time.toMicroseconds at),
-        LargeInt.toString (Time.toMicroseconds (Time.- (at, original)))] @ prior)))
-    val _ = await ()
-  in () end
+  in
+    scan_write (Int.toString (length prior) ^ suffix) (String.concatWith "\t"
+      (map field [name, Int.toString start, Int.toString left, Int.toString right, tactic, error] @
+       [String.toString goals] @ map field
+         ([LargeInt.toString (Time.toMicroseconds at),
+           LargeInt.toString (Time.toMicroseconds (Time.- (at, original)))] @ prior)))
+  end
+
+fun print_first_scan_failure kind name e =
+  let
+    val raised =
+      case e of
+          Feedback.HOL_ERR err =>
+            if kind = "theorem" andalso not (!failed_prefix_resume_active_ref) then
+              Feedback.wrap_exn "boolLib" "store_thm_at"
+                (Feedback.HOL_ERR (Feedback.set_message
+                  ("Failed to prove theorem " ^ Lib.quote name ^ ":\n" ^ Feedback.message_of err) err))
+            else e
+        | _ => e
+  in
+    (case raised of
+         Feedback.HOL_ERR _ => HolbuildBoundedOutput.text (TextIO.stdErr, Feedback.exn_to_string raised ^ "\n")
+       | _ => print_failure_exception raised);
+    TextIO.flushOut TextIO.stdErr
+  end
 
 fun scan_diagnostic e diagnostic =
-  let val found = Time.now () in
-    scan_report := NONE;
-    scan_reporting := SOME found;
-    ((diagnostic () before scan_reporting := NONE)
-      handle ex => (scan_reporting := NONE; raise ex));
-    case (!scan_report, !theorem_info_ref, !scan_config) of
-        (SOME report, SOME (kind, name, _, _, _, _, _, _, _, start), SOME {dir, ...}) =>
-          send_scan_failure name kind start dir e report
-      | _ => ()
-  end
+  case (!theorem_info_ref, !scan_config) of
+      (SOME (kind, name, _, _, _, _, _, _, _, start), SOME {dir, ...}) =>
+        let
+          val at = Time.now ()
+          val write = write_scan_failure name start e
+          val event = OS.Path.concat (dir, Int.toString (length (!scan_assumptions)))
+          fun await () =
+            if failure_marker_exists event then (OS.Process.sleep (Time.fromMilliseconds 1); await ())
+            else ()
+          fun capture {tactic, span} =
+            let
+              fun report goals = {at = at, tactic = tactic, span = span, goals = goals}
+              val omitted = report "holbuild failed tactic top input goal omitted: goal rendering did not finish\n"
+              val _ = if scanning () then write ".pending" omitted else ()
+            in
+              scan_report := SOME omitted;
+              fn goals => scan_report := SOME (report goals)
+            end
+        in
+          scan_report := NONE;
+          scan_reporting := SOME capture;
+          ((diagnostic () before scan_reporting := NONE)
+            handle ex => (scan_reporting := NONE; raise ex));
+          Option.app (fn report =>
+            (if scanning () then () else print_first_scan_failure kind name e;
+             write "" report;
+             await ())) (!scan_report)
+        end
+    | _ => diagnostic ()
 
 fun save_with_failure_diagnostic e probe diagnostic =
   if scanning () then
@@ -2934,6 +2945,12 @@ fun admit_scan_failure name goal e =
                 else ()
             in
               scan_report := NONE;
+              failed_goal_state_printed_ref := false;
+              failed_step_end_ref := NONE;
+              failed_step_span_ref := NONE;
+              failed_plan_position_ref := NONE;
+              failed_point_emitted_ref := false;
+              step_failure_reported_ref := false;
               scan_assumptions := name :: !scan_assumptions;
               Thm.mk_oracle_thm "holbuild_diagnostic_admit" g
             end

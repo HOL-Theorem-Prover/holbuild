@@ -1774,7 +1774,9 @@ async def test_worker_reports_source_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("version", "edit_driver"), [("0.15.78", False), ("0.15.79", True)], ids=["old-release", "supported-release"]
+    ("version", "edit_driver", "scan_requested"),
+    [("0.15.78", False, False), ("0.15.79", True, False), ("0.15.86", False, True)],
+    ids=["old-release", "supported-release", "scan-on-old-release"],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
     http: httpx.AsyncClient,
@@ -1786,6 +1788,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     monkeypatch: pytest.MonkeyPatch,
     version: str,
     edit_driver: bool,
+    scan_requested: bool,
 ) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "edit", checkout=checkout)
@@ -1797,7 +1800,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
             f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
             f"checkout={checkout}\nrecord={spec('record')}\nfile={digest}\n"
-            f"source={text.hex()}\nprepare=false\n"
+            f"source={text.hex()}\nprepare=false\n" + ("scan_failures=1\n" if scan_requested else "")
         ),
     )
     response = await call_claim(http, worker="edit-worker", accept_edits=True)
@@ -1866,7 +1869,11 @@ with socket.socket(socket.AF_UNIX) as bridge:
             assert tail["state"] == "done"
         else:
             (tail,) = rows
-            assert tail["outcome"] == "unavailable"
+            if scan_requested:
+                assert tail["outcome"] == "failed"
+                assert "failure scan" in tail["detail"] and "0.15.87" in tail["detail"]
+            else:
+                assert tail["outcome"] == "unavailable"
     finally:
         await asyncio.to_thread(pins.close)
         worker.close()

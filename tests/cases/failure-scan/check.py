@@ -72,6 +72,28 @@ assert verdict["scan_stop"] == "end_of_file", verdict
 saved = [path for path in Path(".holbuild").glob("**/*.save") if ".failed" in str(path)]
 assert len(saved) == 1 and "first" in str(saved[0]), saved
 
+unsolved = "Theorem unsolved:\n  T /\\ T\nProof\n  CONJ_TAC >- ALL_TAC\nQED\n"
+compiler_like = third.replace("third error", "solver: error: unsupported input")
+reports, verdict, _, _ = scan(first + unsolved + compiler_like)
+assert [report["theorem"] for report in reports] == ["first", "unsolved", "third"], reports
+assert reports[2]["assumed"] == ["first", "unsolved"], reports
+assert verdict["kind"] == "proof_failure", verdict
+
+slow_goal = """
+val _ = ignore (Parse.temp_add_user_printer
+  ("slow_scan_goal", ``F``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+     (OS.Process.sleep (Time.fromSeconds 8); raise term_pp_types.UserPP_Failed)));
+Theorem slow_goal:
+  F
+Proof
+  FAIL_TAC "slow goal"
+QED
+"""
+reports, verdict, _, _ = scan(first + slow_goal + third, limit="1")
+assert [report["theorem"] for report in reports] == ["first", "slow_goal"], reports
+assert "top input goal omitted" in reports[1]["goal_log"], reports
+assert verdict["scan_stop"] == "limit", verdict
+
 stops = (
     ('val _ = raise Fail "ML failure";\n', "ml_error", ()),
     ('Theorem stuck:\n  T\nProof\n  (fn g => (while true do (); ALL_TAC g))\nQED\n',

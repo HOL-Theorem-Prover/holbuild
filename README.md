@@ -1453,7 +1453,8 @@ holbuild build --skip-checkpoints MyTheory
   build and exports no theory or reusable scan state. JSON builds emit
   `proof_failure` events as failures are found. The final failure includes
   `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
-  to scan when a pipelined attempt fails.
+  to scan when a pipelined attempt fails. The fleet batch protocol does
+  not carry this option, so `build --remote-exec` rejects it.
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
   `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them
   untimed. It applies only where steps are timed at all.

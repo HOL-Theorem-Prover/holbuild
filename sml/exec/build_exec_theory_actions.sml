@@ -1540,22 +1540,29 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
         staged_extra_outputs
     val scan_index = ref 0
     val scan_rows = ref ([] : string list)
-    fun report_scan_failure () =
+    fun report_scan_failure child_done =
       let
         val event = Path.concat (scan_dir, Int.toString (!scan_index))
+        val pending = event ^ ".pending"
+        val path = if child_done andalso not (Storage.file_exists event) then pending else event
       in
-        if not scan orelse not (Storage.file_exists event) then ()
+        if not scan orelse not (Storage.file_exists path) then ()
         else
           let
-            val row = Base.read_text event
+            val row = Base.read_text path
             val start =
               case String.fields (fn c => c = #"\t") row of
                   _ :: decl :: left :: _ =>
                     let val offset = valOf (Int.fromString decl)
+                        val step = valOf (Int.fromString left)
                     in
                       case List.find (fn (b : HolbuildTheoryCheckpoints.boundary) => #theorem_start b = offset) boundaries of
-                          SOME b => #tactic_start b + valOf (Int.fromString left)
-                        | NONE => offset
+                          SOME b => #tactic_start b + step
+                        | NONE =>
+                            (case List.find (fn (t : HolbuildTheoryCheckpoints.termination) =>
+                                   #definition_start t = offset) termination_diagnostics of
+                                 SOME t => #tactic_start t + step
+                               | NONE => offset)
                     end
                 | _ => raise Base.Error "invalid failure scan report"
             val location = String.concatWith "\t"
@@ -1571,6 +1578,7 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
                                 else ()
           in
             scan_index := !scan_index + 1;
+            Base.remove_file pending;
             Base.remove_file event
           end
       end
@@ -1581,15 +1589,19 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
     fun await_scan child =
       let
         fun watch () =
-          (report_scan_failure ();
-           if #done child () then ()
-           else (check_cancelled (); OS.Process.sleep (Time.fromMilliseconds 1); watch ()))
+          let val done = #done child ()
+          in
+            report_scan_failure done;
+            if done then () else (check_cancelled (); OS.Process.sleep (Time.fromMilliseconds 1); watch ())
+          end
       in await_child watch child end
     fun await_verdict ready failure_ready report child =
       let
         fun watch () =
-          (report_scan_failure ();
-          if #done child () then ()
+          let val done = #done child ()
+          in
+          report_scan_failure done;
+          if done then ()
           else if Storage.file_exists ready then
             let
               val _ = validate_attempt true edit_parents
@@ -1615,7 +1627,8 @@ fun run_theory_action_once check_cancelled observe_child observe_checked (on_ver
                     failed_reported := true
                   end
             in Base.remove_file marker end
-          else (OS.Process.sleep (Time.fromMilliseconds 1); watch ()))
+          else (OS.Process.sleep (Time.fromMilliseconds 1); watch ())
+          end
       in await_child watch child end
     (* Only a normal child on a checkpoint is eligible. A cold child can
        be waiting for the deps-heap capture during the same run. *)

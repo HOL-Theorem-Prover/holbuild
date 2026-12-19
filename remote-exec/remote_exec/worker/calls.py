@@ -30,6 +30,7 @@ _DRAIN_GRACE = 8.0
 _FRAME_TIMEOUT = 4.0
 _FIRST_CALL_DRIVER_RELEASE = (0, 15, 76)
 _FIRST_EDIT_DRIVER_RELEASE = (0, 15, 79)
+_FIRST_SCAN_DRIVER_RELEASE = (0, 15, 87)
 _CALL_PHASE = re.compile(rb"^phase\tname=(call-[a-z-]{1,59})\tstatus=(?:ok|fail)\tms=([0-9]{1,12})(?:\t|$)")
 
 
@@ -285,8 +286,17 @@ def _drive(
         )
         check_preparing()
         minimum = _FIRST_CALL_DRIVER_RELEASE if previous_source is None else _FIRST_EDIT_DRIVER_RELEASE
-        if RELEASE.fullmatch(head.version) and tuple(map(int, head.version.split("."))) < minimum:
-            return "unavailable"
+        if RELEASE.fullmatch(head.version):
+            version = tuple(map(int, head.version.split(".")))
+            if (
+                previous_source is not None
+                and version < _FIRST_SCAN_DRIVER_RELEASE
+                and any(line.startswith("scan_failures=") for line in attempt.claim.request.splitlines())
+            ):
+                attempt.detail = "This failure scan requires holbuild 0.15.87 or later."
+                return "failed"
+            if version < minimum:
+                return "unavailable"
         holbuild = releases.holbuild(head.version)
     if not lease.protected(phases):
         return "memory_refused"

@@ -313,6 +313,15 @@ fun without_source_excerpts detail =
     else detail
   end
 
+val scan_failure_marker = "holbuild scanned failure: "
+val scan_stop_marker = "holbuild failure scan stopped: "
+
+fun without_scan_rows message =
+  if not (String.isSubstring scan_failure_marker message) then message
+  else
+    String.concatWith "\n" (List.filter (not o String.isPrefix scan_failure_marker)
+      (String.fields (fn c => c = #"\n") message))
+
 fun classify_failure message =
   if String.isSubstring "tactic timed out" message then "tactic_timeout"
   else if String.isSubstring "termination condition goal" message orelse
@@ -336,7 +345,7 @@ fun classify_failure message =
     "child_failure"
   else Option.getOpt (remote_failure_kind message, "unknown")
 
-fun failure_kind detail = classify_failure (without_source_excerpts detail)
+fun failure_kind detail = classify_failure (without_scan_rows (without_source_excerpts detail))
 
 fun theorem_from_lines lines =
   Option.map (fn text => take_before " (line " text)
@@ -384,9 +393,6 @@ fun source_location_from_line line =
 
 fun source_location_from_lines lines = first_some source_location_from_line lines
 
-val scan_failure_marker = "holbuild scanned failure: "
-val scan_stop_marker = "holbuild failure scan stopped: "
-
 fun scan_failure_fields row =
   let
     val quote = fn text => "\"" ^ json_escape text ^ "\""
@@ -422,7 +428,8 @@ fun scan_summary_fields message =
 
 fun json_failure_fields source_override message =
   let
-    val message = without_source_excerpts message
+    val summary = scan_summary_fields message
+    val message = without_scan_rows (without_source_excerpts message)
     val lines = String.fields (fn c => c = #"\n") message
     val source_location = source_location_from_lines lines
     val source_file =
@@ -438,7 +445,7 @@ fun json_failure_fields source_override message =
     json_optional_string_field "plan_position" (plan_position_from_lines lines) @
     json_optional_int_field "input_goal_count" (input_goal_count_from_lines lines) @
     json_optional_bool_field "top_goal_truncated" (top_goal_truncated message) @
-    json_evidence_limit_fields message @ scan_summary_fields message
+    json_evidence_limit_fields message @ summary
   end
 
 fun utf8_prefix limit text =

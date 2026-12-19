@@ -73,6 +73,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val release_prefix_save = ref (fn () => ())
     val attempt_id = HolbuildTempPath.new_token ()
     val edit_request = Option.map #request edit
+    val scan_failures = Option.mapPartial #scan_failures edit_request
     val edit_admission_before = Cache.admission_totals ()
     val tools_first = ref (fn () => ())
     fun publish_tools_now () =
@@ -1479,14 +1480,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            phases := ("lightrerun", 1) :: !phases;
            build spec tc forced cutoff NONE false)
       in
-        light_build ()
-        handle LightRerun => rerun ()
-             | e as Inputs.ActionFailed (kind, msg) =>
-                 if not (isSome (!edit_passed_at)) andalso
-                    (kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure) andalso
-                    needs_light_rerun spec msg (build_log ())
-                 then rerun ()
-                 else raise e
+        if isSome scan_failures then (before_preload (); build spec tc forced cutoff NONE false)
+        else
+          light_build ()
+          handle LightRerun => rerun ()
+               | e as Inputs.ActionFailed (kind, msg) =>
+                   if not (isSome (!edit_passed_at)) andalso
+                      (kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure) andalso
+                      needs_light_rerun spec msg (build_log ())
+                   then rerun ()
+                   else raise e
       end
     (* The early cutoff from the dependencies' records in RECORDS, and
        whether a manifest was read from disk for it. *)
@@ -1622,7 +1625,6 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec cutoff)
         val _ = note_heap_key_inputs tc spec cutoff action
         val _ = (cone_modules := NONE; Modules.store_missing_modules := NONE)
-        val scan_failures = Option.mapPartial #scan_failures edit_request
         val policy = ProofSetup.with_scan_failures scan_failures (Inputs.spec_policy spec)
         (* A local entry that didn't restore must not stand in for this
            build's when the publication is checked, and, as in a local
@@ -1644,9 +1646,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val log_dir = Checkpoints.current_log_dir root (#package spec) (#logical spec)
         val oom_before = Diagnostics.cgroup_oom_kills ()
         fun validated_child_failure status log_path msg =
+          if isSome scan_failures andalso String.isSubstring Json.scan_stop_marker msg
+          then (Inputs.ProofFailure, msg)
+          else
           let
-            val status = if isSome scan_failures andalso String.isSubstring Json.scan_stop_marker msg
-                         then (true, NONE) else status
             val (failure, text) = Diagnostics.classify_run_failure_with_status status stage log_path oom_before msg
           in
             if failure = Inputs.ProofFailure andalso Diagnostics.lost_restored_file (!resident) root msg log_path then

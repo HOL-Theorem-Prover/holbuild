@@ -700,8 +700,11 @@ local
                 case failure of
                     NONE => (NONE, "")
                   | SOME detail =>
-                      let val (cause, msg) = Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
-                      in (SOME cause, msg) end
+                      if isSome (Proof.scan_failures policy) andalso String.isSubstring Status.scan_stop_marker detail
+                      then (SOME Failure.ProofFailure, detail)
+                      else
+                        let val (cause, msg) = Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
+                        in (SOME cause, msg) end
             in
               send_verdict (observed_phases true log) handles
                 (proof_time (String.tokens (fn c => c = #"\n") executions)) failed detail;
@@ -1043,7 +1046,7 @@ local
                   let
                     val (failure, detail) =
                       if isSome (Proof.scan_failures policy) andalso String.isSubstring Status.scan_stop_marker detail
-                      then Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
+                      then (Failure.ProofFailure, detail)
                       else Diagnostics.classify_run_failure (Option.map #status outcome) root log [] detail
                   in
                     if !verdict = PassingVerdict andalso failure = Failure.ProofFailure then (Failure.PublishFailure, detail)

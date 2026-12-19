@@ -734,10 +734,15 @@ QED
 """
 SCRIPT.write_bytes(ORIGINAL)
 build(b, "scan", expected=1)
+scan_objects = ROOT / "scan/action/.holbuild/obj/src"
+for path in (scan_objects / "CTheory.ui", scan_objects / ".hol/objs/CTheory.ui"):
+    path.unlink(missing_ok=True)
+scan_source = ORIGINAL.replace(b"original failure", b"first scanned failure").replace(
+    b"if false then load", b"if true then load",
+)
 scan_reports = []
 scan = edit(
-    ORIGINAL.replace(b"original failure", b"first scanned failure") + additional,
-    b, "scan", request_extra=b"scan_failures=5\n", on_failure=scan_reports.append,
+    scan_source + additional, b, "scan", request_extra=b"scan_failures=5\n", on_failure=scan_reports.append,
 )
 assert scan["verdict"] == "failed" and scan["scan_stop"] == "end_of_file", scan
 assert [(row["theorem"], row["assumed"]) for row in scan_reports] == [
