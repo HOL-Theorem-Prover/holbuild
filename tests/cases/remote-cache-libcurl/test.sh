@@ -99,7 +99,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 count = connections
             self.reply(200, str(count).encode())
         elif self.path.startswith("/store/"):
-            self.reply(200, stored[self.path])
+            if self.path in stored:
+                self.reply(200, stored[self.path])
+            else:
+                self.reply(404, b"")
         else:
             self.reply(200, b"ok\n")
 
@@ -498,7 +501,21 @@ val _ = assert "a deadline leaves the other requests in their slots"
      {url = url ^ "/fast", headers = [], body = NONE, connect_timeout = 1,
       max_time = SOME 1, on_data = fn _ => ()}); false)
    handle HolbuildHttp.PoolBusy => true)
+exception PutCancelled
+val cancelled = ref false
+val put_cancelled = ref NONE : bool option ref
+fun check_cancelled () = if !cancelled then raise PutCancelled else ()
+val _ = Thread.fork (fn () =>
+  put_cancelled := SOME
+    ((ignore (HolbuildHttp.put_with_check (SOME check_cancelled)
+        {url = url ^ "/store/cancelled", src = body, headers = ["X-Test: yes"], timeout = 30}); false)
+     handle PutCancelled => true), [])
+val _ = cancelled := true
 val _ = write_file (dir ^ "/gate-release") ""
+val _ = wait_for "the cancelled PUT to leave the pool" (fn () => isSome (!put_cancelled)) (in_10s ())
+val _ = assert "a cancelled PUT stopped at admission" (valOf (!put_cancelled))
+val _ = assert "the cancelled PUT never reached the cache"
+  (get {url = url ^ "/store/cancelled", dst = dir ^ "/cancelled.out", timeout = 30} = HolbuildHttp.Response 404)
 val _ = wait_for "the HTTP slots to drain"
   (fn () => List.all (fn (_, result) => isSome (!result)) slots) (in_10s ())
 val _ = assert "all held requests complete after release"

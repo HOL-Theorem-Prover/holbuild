@@ -764,6 +764,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       case HolbuildCache.publish_blob cache {hash = HolbuildHash.file_sha256 file, src = file} of
           HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep blob file " ^ file ^ ": " ^ msg)
         | _ => ()
+    val hydrate_source = Option.map (fn ({file, source, ...} : Edit.request) => (file, source)) edit_request
     fun keep_edit_source ({file = hash, source, ...} : Edit.request) =
       let
         val file = HolbuildTempPath.temporary "edit-source"
@@ -1269,7 +1270,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     in () end
                     handle _ => (discard_unselected states []; saved_preload := NONE))
             end
-        val light = hydrate_phase (fn () => Inputs.hydrate_action_root (SOME cache_stats) remote root (!resident) spec
+        val light = hydrate_phase (fn () => Inputs.hydrate_action_root (SOME cache_stats) remote hydrate_source root (!resident) spec
                                             (if light_hydrate andalso isSome known_cone then Inputs.LightKnown start_preload
                                              else if light_hydrate then Inputs.Light else Inputs.Full))
         val _ = if isSome known_cone orelse not (isSome light) then () else start_preload ()
@@ -1571,7 +1572,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               val deps_key = Option.map #deps_key cutoff
               fun install () =
                 let
-                  val _ = Inputs.hydrate_action_root (SOME cache_stats) remote root (!resident) spec (Inputs.Install (hints ()))
+                  val _ = Inputs.hydrate_action_root (SOME cache_stats) remote hydrate_source root (!resident) spec (Inputs.Install (hints ()))
                   val installed = Inputs.Resident.snapshot (!resident)
                   fun recompute () =
                     Option.map #deps_key (Run.spec_early_cutoff_with

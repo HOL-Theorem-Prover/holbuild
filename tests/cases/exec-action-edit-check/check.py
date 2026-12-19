@@ -62,7 +62,7 @@ def build(seed, cache="worker", expected=0, options=()):
             "--cache-limit-gb", "100", *options, expected=expected)
 
 
-def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build):
+def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered):
     with listener.accept()[0] as connection, connection.makefile("rb") as frames:
         connection.settimeout(30)
 
@@ -76,6 +76,7 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
         registered = None
         if tag == b"edit-build":
             registered = json.loads(payload)
+            on_registered()
             tag, payload = next_frame(b"S" if refuse_build else b"A")
         if worker_failure:
             assert tag == b"status" and payload == b"failed", (tag, payload)
@@ -106,7 +107,7 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
-         check_failed_point_timing=False):
+         check_failed_point_timing=False, on_registered=lambda: None):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -134,7 +135,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         ) as process:
             try:
                 result, publication, registered = read_edit_frames(
-                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
+                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered,
                 )
                 if lose_worker:
                     return result
@@ -314,7 +315,10 @@ def check_source_upload_overlaps_hol(cache: str, *, reject: bool) -> None:
 
     try:
         with ThreadPoolExecutor(max_workers=1) as calls:
-            pending = calls.submit(edit, source, b, cache, on_verdict=check_verdict)
+            pending = calls.submit(
+                edit, source, b, cache, on_verdict=check_verdict,
+                on_registered=(ROOT / cache / "blobs" / digest).unlink,
+            )
             try:
                 deadline = monotonic() + 12
                 while not pending.done() and monotonic() < deadline:

@@ -208,10 +208,12 @@ fun cli_put timeout headers {url, src} =
     else cli_response result
   end
 
+fun request_check active = Option.map (fn _ => fn () => check_request_active active) active
+
 fun get_status_with_headers active headers {url, dst, timeout} =
   if HolbuildRemoteCacheConfig.uses_libcurl () then
-    let val check = Option.map (fn _ => fn () => check_request_active active) active
-    in observe_request url (fn () => HolbuildHttp.get_with_headers check {url = url, dst = dst, headers = headers, timeout = timeout}) end
+    observe_request url (fn () =>
+      HolbuildHttp.get_with_headers (request_check active) {url = url, dst = dst, headers = headers, timeout = timeout})
   else
     cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers @
                         (if Option.isSome active then ["--retry", "0"] else [])) url
@@ -476,7 +478,7 @@ fun remember_write_access endpoint access =
         SOME (Refused _) => ()
       | _ => write_accesses := Redblackmap.insert (!write_accesses, endpoint, access))
 
-fun put_status_within timeout observe headers {url, src} =
+fun put_status_within timeout active observe headers {url, src} =
   let val endpoint = put_endpoint url
   in
     case write_access endpoint of
@@ -485,7 +487,8 @@ fun put_status_within timeout observe headers {url, src} =
           let
             val result = traced "PUT" url src (fn () =>
               if HolbuildRemoteCacheConfig.uses_libcurl () then
-                observe_request url (fn () => HolbuildHttp.put {url = url, src = src, headers = headers, timeout = timeout})
+                observe_request url (fn () =>
+                  HolbuildHttp.put_with_check (request_check active) {url = url, src = src, headers = headers, timeout = timeout})
               else
                 cli_put timeout headers {url = url, src = src})
           in
@@ -789,7 +792,7 @@ fun curl_put_urls_at headers {urls, src} =
   let
     val observed = ref NONE
     val active = Option.map (fn token => fn () => not (!token)) (HolbuildProcessGroup.current_cancellation_token ())
-    fun put url = put_status (fn result => observed := SOME result) headers {url = url, src = src}
+    fun put url = put_status active (fn result => observed := SOME result) headers {url = url, src = src}
   in
     case send_urls_using active (fn _ => !observed) (fn _ => true) "PUT" urls src put of
         NONE => (NONE, HolbuildCacheBackend.Skipped)
@@ -1056,7 +1059,7 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
                   if not (should_replace (#manifest (metadata_manifest (File.read_text download)))) then ()
                   else if remaining = 0 then warning "entry still needs repair"
                   else
-                    (case put_status ignore [] {url = url, src = upload} of
+                    (case put_status NONE ignore [] {url = url, src = upload} of
                          HolbuildHttp.Response code =>
                            if successful_put_code code orelse remaining > 1 then loop (remaining - 1)
                            else warning ("HTTP " ^ Int.toString code ^ " during repair")
@@ -1117,7 +1120,7 @@ fun refresh_action_replicas cache key metadata taken =
         else
           let
             val tmp = temp_path "action-replica-put"
-            fun put url = put_status_within replica_stall_seconds ignore [] {url = url, src = tmp}
+            fun put url = put_status_within replica_stall_seconds NONE ignore [] {url = url, src = tmp}
             fun skipped detail url =
               HolbuildStatus.cache_trace ("cache replica refresh skipped: " ^ redact_userinfo url ^ ": " ^ detail)
             fun report (url, HolbuildHttp.Response code) =
