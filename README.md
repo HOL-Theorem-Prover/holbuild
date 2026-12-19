@@ -2177,6 +2177,7 @@ the same specs, then removes its local copies. The run key is the SHA-256 of the
 ```text
 holbuild-run-v1
 toolchain=<semantic toolchain key>
+toolchain-exact=<SHA256>                 (only with --toolchain-exact)
 context=<package>:<logical>@<input_key>   (or context=HOL:<logical>)
 context-input-layout=package-v1          (only contexts declaring extra inputs)
 script=<sha256>
@@ -2191,7 +2192,8 @@ The toolchain key fixes HOL's own theories and libraries, so they carry no
 key of their own. Options such as the timeout stay out of the key: a longer
 timeout doesn't make a new run. The input-layout marker distinguishes runs
 with staged declared inputs from earlier runs that could not read those files.
-Input-free and HOL context run keys are unchanged. A run's result is stored, like a theory's,
+Input-free and HOL context run keys are unchanged when no exact digest is given.
+A run's result is stored, like a theory's,
 under `ac-key = sha256("holbuild-remote-ac-v1\n" ^ run_key ^ "\n")`.
 
 A run spec names no path on the exporting machine:

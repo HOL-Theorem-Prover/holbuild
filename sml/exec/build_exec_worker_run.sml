@@ -757,16 +757,16 @@ fun toolchain_theory_script holdir theory =
   end
   handle OS.SysErr _ => ""
 
+fun require_exact_toolchain tc NONE = ()
+  | require_exact_toolchain tc (SOME expected) =
+      let val actual = Base.exact_toolchain_key tc in
+        if actual = expected then ()
+        else WorkerInputs.reject_spec ("run requires exact HOL toolchain " ^ expected ^ ", worker has " ^ actual)
+      end
+
 fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spec) log
     {output_dir, chain, token, record_usage, on_streams, on_outputs} =
   let
-    val _ = case #toolchain_exact spec of
-          NONE => ()
-        | SOME expected =>
-            let val actual = Base.exact_toolchain_key tc in
-              if actual = expected then ()
-              else WorkerInputs.reject_spec ("run requires exact HOL toolchain " ^ expected ^ ", worker has " ^ actual)
-            end
     val src = Base.in_root root ".holbuild/run-src"
     val scratch = Base.in_root root ".holbuild/run-scratch"
     val script = Path.concat (src, run_script_name)
