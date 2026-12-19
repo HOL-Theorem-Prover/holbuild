@@ -320,7 +320,6 @@ done
 
 python3 - "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$tmp" "$managed_holdir" <<'PY'
 import fcntl
-import errno
 import hashlib
 import json
 import os
@@ -687,7 +686,11 @@ cold = run("EditTheory", edited["input_key"], marked, "--edit-base-sha", "0" * 6
 assert next(event for event in cold if event["type"] == "verdict")["resume_kind"] in (None, "deps"), cold
 edit_script.unlink()
 
-# Give both attempts one private view of the installed HOL theory data.
+def poly_state(code):
+    return subprocess.run(["poly", "-q", "--error-exit"], input=code, text=True,
+                          check=True, capture_output=True, timeout=15).stdout
+
+# Give both attempts one private view of the installed HOL states and theory data.
 installed = Path(holdir).resolve()
 session_toolchains = temp / "session-toolchains"
 session_hol = temp / "session-install" / installed.parent.name / "hol"
@@ -698,8 +701,23 @@ for entry in installed.parent.iterdir():
     if entry.name not in ("hol", "last-used"):
         (session_hol.parent / entry.name).symlink_to(entry)
 for entry in installed.iterdir():
-    if entry.name not in ("sigobj", "src"):
+    if entry.name not in ("bin", "sigobj", "src"):
         (session_hol / entry.name).symlink_to(entry)
+installed_states = [installed / "bin/hol.state"]
+while installed_parent := poly_state(
+        f'val _ = print (getOpt (PolyML.SaveState.showParent {json.dumps(str(installed_states[-1]))}, ""));'):
+    installed_states.append(Path(installed_parent))
+session_bin = session_hol / "bin"
+session_bin.mkdir()
+installed_names = {state.name for state in installed_states}
+for entry in (installed / "bin").iterdir():
+    if entry.name not in installed_names:
+        (session_bin / entry.name).symlink_to(entry)
+for state in reversed(installed_states):
+    shutil.copyfile(state, session_bin / state.name)
+for child, installed_parent in zip(installed_states, installed_states[1:]):
+    poly_state(f'val _ = PolyML.SaveState.renameParent {{child = {json.dumps(str(session_bin / child.name))}, '
+               f'newParent = {json.dumps(str(session_bin / installed_parent.name))}}};')
 for directory in ("sigobj", "src"):
     (session_hol / directory).mkdir()
     for entry in (installed / directory).iterdir():
@@ -937,19 +955,8 @@ edit_env = {**os.environ, "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE": str(save_pau
             "HOLBUILD_CHECKPOINT_EVERY_CONTEXT": "1"}
 edit_source = session_source.replace("ACCEPT_TAC parent_true", "cheat").replace(
     "conj_tac >- simp[] >- cheat", 'conj_tac >> FAIL_TAC "seed"')
-mount_probe = temp / "checkpoint-mount-probe"
-try:
-    os.link(installed / "bin/hol.state", mount_probe)
-except OSError as error:
-    assert error.errno == errno.EXDEV, error
-    native_expected = False
-else:
-    mount_probe.unlink()
-    native_expected = True
-
-def poly_state(code):
-    return subprocess.run(["poly", "-q", "--error-exit"], input=code, text=True,
-                          check=True, capture_output=True, timeout=15).stdout
+session_base = session_bin / "hol.state"
+base_stamp = session_base.stat()
 
 def continuation(index_text):
     name = next(line.split("=", 1)[1] for line in index_text.splitlines() if line.startswith("family="))
@@ -1001,9 +1008,11 @@ for steps, failing in (('FAIL_TAC "seed"', True),
     verdicts = [event for event in events if event["type"] == "verdict"]
     assert len(verdicts) == 1, (code, events, log)
     verdict = verdicts[0]
+    current_base = session_base.stat()
+    assert (current_base.st_ctime_ns, current_base.st_nlink) == (base_stamp.st_ctime_ns, base_stamp.st_nlink)
     if previous_sha is not None:
         assert verdict["resume_kind"] == "failed_prefix" and verdict["timings"]["resfpn"] == 1, events
-        assert verdict["timings"].get("resdirectn", 0) == int(native_expected), (events, log)
+        assert verdict["timings"]["resdirectn"] == 1, (events, log)
         assert verdict["timings"].get("holrewoundn", 0) == 0, events
     if failing:
         if previous_sha is not None:
@@ -1028,8 +1037,11 @@ for steps, failing in (('FAIL_TAC "seed"', True),
         assert recorded[0] == str(chain[1]) and recorded[1] == str(chain[2]), recorded
         for name, parent_state in zip(recorded[:-1], chain[1:], strict=True):
             assert Path(name).is_file() and ".holbuild/stage" not in name, recorded
-            if native_expected or Path(name).parent == chain[0].parent:
+            if Path(name).parent == chain[0].parent:
                 assert Path(name).samefile(parent_state), recorded
+            else:
+                assert Path(name).parent == session_bin and not Path(name).samefile(parent_state), recorded
+                assert hashlib.sha256(Path(name).read_bytes()).hexdigest() == parent_state.name
 
     if "second edit" in steps or not failing:
         current_index = index.read_bytes()
@@ -1072,6 +1084,17 @@ for steps, failing in (('FAIL_TAC "seed"', True),
                     assert fallback[-1][field] == events[-1][field], (fallback, events)
         finally:
             intact.replace(leaf)
+
+        if not failing:
+            replacement = session_bin / "hol.state.replacement"
+            shutil.copyfile(session_base, replacement)
+            replacement.replace(session_base)
+            assert session_base.stat().st_ino != base_stamp.st_ino
+            fallback_code, fallback, fallback_log = run_from_seed()
+            resumed, = [event for event in fallback if event["type"] == "verdict"]
+            assert fallback_code == 0 and resumed["resume_kind"] == "failed_prefix", (fallback, fallback_log)
+            assert "resdirectn" not in resumed["timings"] and resumed["ok"], fallback
+            assert artifacts() == expected_outputs and fallback[-1]["manifest_sha256"] == events[-1]["manifest_sha256"]
 
         if has_modules and failing:
             assert modules, chain

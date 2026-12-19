@@ -87,8 +87,10 @@ for mode in ordinary marked; do
   require_grep '^script-lines: 101,101,200,0$' <(log_of "location-$mode")
 done
 
+base_stamp=$(stat -c '%h %z' "$HOLDIR/bin/hol.state")
 HOLBUILD_PROBE_LEASE=31fae0b5-7beb-4730-a417-65d837036cac worker built "$spec_a" --checkout kept
 expect_exec_action built 0 "status=built"
+[[ $(stat -c '%h %z' "$HOLDIR/bin/hol.state") == "$base_stamp" ]]
 [[ $(log_of built | tail -n 1) == "holbuild probe-points-end" ]]
 [[ $(log_of built | tail -n 2 | head -n 1) == $'holbuild probe-point\t'*$'\tstate=saved\t'* ]]
 [[ $(log_of built | grep -c $'^holbuild probe-point\t') == 1 ]]

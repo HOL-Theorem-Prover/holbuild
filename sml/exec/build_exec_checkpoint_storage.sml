@@ -142,14 +142,40 @@ fun state_toolchain base = Path.dir (Path.dir (FS.fullPath base))
 
 fun same_state (a, b) = FS.compare (FS.fileId a, FS.fileId b) = EQUAL
 
+fun state_ident path =
+  let val st = Posix.FileSys.lstat path
+  in if Posix.FileSys.ST.isReg st then SOME (HolbuildStatCache.ident_of_stat st) else NONE end
+  handle OS.SysErr _ => NONE
+
+fun same_state_ident path ident =
+  case state_ident path of
+      SOME current => HolbuildStatCache.same_ident (current, ident)
+    | NONE => false
+
+fun toolchain_binding state path ident =
+  (state ^ ".toolchain", HolbuildKVCodec.render [String.toString path, HolbuildStatCache.ident_text ident])
+
+fun matches_toolchain_binding state path ident =
+  let val (file, text) = toolchain_binding state path ident
+  in Base.read_probe_sidecar_if_present file (size text) "invalid toolchain state binding" = SOME text end
+  handle Base.Error _ => false | IO.Io _ => false | OS.SysErr _ => false
+
+fun bind_toolchain_state state path ident =
+  let val (file, text) = toolchain_binding state path ident
+  in HolbuildFileUtil.write_text_atomic file text end
+
 fun owned_parent {family, holdir} child parent =
   case PolyML.SaveState.showParent child of
       NONE => false
     | SOME recorded =>
-        (Path.dir recorded = family orelse String.isPrefix (holdir ^ "/") recorded) andalso
-        FS.fullPath recorded = recorded andalso
-        Posix.FileSys.ST.isReg (Posix.FileSys.lstat recorded) andalso
-        same_state (recorded, parent)
+        let val installed = String.isPrefix (holdir ^ "/") recorded
+        in
+          (Path.dir recorded = family orelse installed) andalso FS.fullPath recorded = recorded andalso
+          (case state_ident recorded of
+               SOME ident => same_state (recorded, parent) orelse
+                 (installed andalso matches_toolchain_binding parent recorded ident)
+             | NONE => false)
+        end
 
 fun direct_checkpoint_leaf base [] = NONE
   | direct_checkpoint_leaf base (leaf :: parents) =

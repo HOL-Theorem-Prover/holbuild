@@ -213,9 +213,34 @@ fun checkpoint_publisher store family base =
           if retained then
             let val sha = Path.file real
             in write_checked_state store family sha immutable; Path.concat (directory, sha) end
-          else
-            let val pinned = case installed of SOME pin => Storage.same_state (pin, real) | NONE => false
-            in install path (if pinned then immutable else Base.link_or_copy_file real) end
+          else install path (Base.link_or_copy_file real)
+        fun keep_installed pin =
+          let
+            val stamp = Storage.state_ident pin
+            val from_install = Storage.same_state (pin, real)
+            val sha = if retained andalso not from_install then Path.file real else HolbuildHash.file_sha256 real
+            val target = Path.concat (directory, sha)
+            val present = Storage.file_exists target
+            fun copy dst =
+              if retained andalso not from_install then immutable dst
+              else
+                (Base.copy_binary real dst;
+                 if not from_install orelse Option.getOpt (Option.map (Storage.same_state_ident pin) stamp, false)
+                 then () else raise Base.Error "the installed HOL state changed while saving the checkpoint")
+            val _ = write_checked_state store family sha copy
+            fun bind ident =
+              if Storage.matches_toolchain_binding target pin ident then ()
+              else
+                let
+                  val verified_source = from_install orelse Storage.matches_toolchain_binding real pin ident
+                in
+                  if (verified_source orelse HolbuildHash.file_sha256 pin = sha) andalso
+                     ((verified_source andalso not present) orelse HolbuildHash.file_sha256 target = sha) andalso
+                     Storage.same_state_ident pin ident
+                  then Storage.bind_toolchain_state target pin ident else ()
+                end
+            val _ = Option.app bind stamp
+          in target end
         fun reparent parent =
           let
             val tmp = store_temp (Path.concat (directory, "state"))
@@ -228,10 +253,11 @@ fun checkpoint_publisher store family base =
           end
         val stored =
           case (installed, parent) of
-              (NONE, SOME parent) =>
+              (SOME pin, _) => keep_installed pin
+            | (NONE, SOME parent) =>
                 if (Storage.owned_parent paths path parent handle OS.SysErr _ => false)
                 then link () else reparent parent
-            | _ => link ()
+            | (NONE, NONE) => link ()
       in saved := Binarymap.insert (!saved, path, stored); stored end
     fun publish [] = []
       | publish chain =
@@ -240,7 +266,7 @@ fun checkpoint_publisher store family base =
             val _ = Base.ensure_dir directory
             val paths = {family = FS.fullPath directory, holdir = Storage.state_toolchain base}
             val store = FS.fullPath store
-            val toolchain = rev (saved_chain [] (FS.fullPath base))
+            val toolchain = map FS.fullPath (rev (saved_chain [] (FS.fullPath base)))
             (* Keep the installed states byte-identical for toolchain checks
                and for explicit hierarchy loading from a relocated store. *)
             fun keep _ [] acc = acc

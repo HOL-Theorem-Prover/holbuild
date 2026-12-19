@@ -368,9 +368,14 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
               {action = action, source = appended, first_changed = stop, deps_output_key = cone_key, heap_key = heap_key,
                declaration_ends = appended_ends, requested_timeouts = timeouts}) = SOME (#reference last))
           val _ = write "879999999999999999999999" heap_key unbounded appended appended_ends
-          val _ = assert "an unchanged declaration end can carry forward the saved context"
-            (Checked.with_record slot (fn new =>
-              List.exists (fn state => #boundary state = stop andalso #prefix state = #prefix last) (#contexts new)) = SOME true)
+          val (appended_dir, appended_context) = valOf (Checked.with_record slot (fn new =>
+            (Path.concat (store, #family new),
+             valOf (List.find (fn state => #boundary state = stop andalso #prefix state = #prefix last) (#contexts new)))))
+          val _ = check_chain false appended_dir appended_context
+          val original_root = List.last (state_files dir last)
+          val carried_root = List.last (state_files appended_dir appended_context)
+          val _ = assert "retained bytes count an unchanged root shared across families once"
+            (WorkerCache.retained_bytes [original_root, carried_root] = OS.FileSys.fileSize original_root)
           val _ = assert "a matching prefix without a declaration end cannot be selected"
             (Option.map #reference (Checked.select_context slot record
               {action = action, source = extended, first_changed = stop, deps_output_key = cone_key, heap_key = heap_key,
@@ -400,10 +405,6 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
             (#boundary carried = boundary andalso #prefix carried = #prefix selected andalso
              #parents carried = #parents selected)
           val _ = check_chain false carried_dir carried
-          val original_root = List.last (state_files dir selected)
-          val carried_root = List.last (state_files carried_dir carried)
-          val _ = assert "retained bytes count an unchanged root shared across families once"
-            (WorkerCache.retained_bytes [original_root, carried_root] = OS.FileSys.fileSize original_root)
           val _ = assert "retained bytes count repeated visits to a single-link file once"
             (WorkerCache.retained_bytes [empty_evidence_path, empty_evidence_path] = OS.FileSys.fileSize empty_evidence_path)
           fun rejects_stricter requested_timeouts =
