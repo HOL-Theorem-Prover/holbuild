@@ -380,7 +380,7 @@ def _driver(
     attempt: _Attempt,
 ) -> Generator[subprocess.Popen[bytes]]:
     if attempt.claim.previous_source is not None:
-        env["HOLBUILD_EDIT_EXEC_START_US"] = str(now_us())
+        env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(now_us())
     process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
     try:
         memory = ActionMemory(process, heap + ANON_HEADROOM_MIB, "proof call")

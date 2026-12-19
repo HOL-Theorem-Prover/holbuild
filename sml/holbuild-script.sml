@@ -223,7 +223,7 @@ use "sml/cli/complete.sml";
 fun main () =
   let
     val _ = Option.app (HolbuildStatus.edit_check_timing "exec")
-      (Option.mapPartial LargeInt.fromString (OS.Process.getEnv "HOLBUILD_EDIT_EXEC_START_US"))
+      (Option.mapPartial LargeInt.fromString (OS.Process.getEnv "HOLBUILD_REMOTE_EDIT_EXEC_START_US"))
   in case CommandLine.arguments () of
       "__complete" :: words => HolbuildComplete.main words
     | args => HolbuildCommands.main args
