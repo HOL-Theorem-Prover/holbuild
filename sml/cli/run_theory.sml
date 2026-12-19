@@ -143,7 +143,9 @@ local
       val scratch = map scratch_path (rev (!scratch))
       val checkpoint_target =
         case descriptor of
-            SOME planned => Proof.checkpoint_target_enabled (Descriptor.policy planned)
+            SOME planned =>
+              let val policy = Descriptor.policy planned
+              in Proof.checkpoint_target_enabled policy orelse Proof.probe_points_enabled policy end
           | NONE => !checkpoint_target orelse isSome (!session_checkpoints) orelse
                     List.exists (fn flag => flag = "--probes-may-follow") flags
     in

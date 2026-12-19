@@ -374,4 +374,11 @@ code, events, log = run_saved(corrupt_node, "--edit-base-sha", digest(corruptibl
 assert code == 3 and [event["type"] for event in events] == ["deps_loaded", "verdict", "failed"], (events, log)
 assert events[-2]["ok"] and events[-1]["kind"] == "publish" and "verified cone" in events[-1]["detail"], events
 
+
+source.write_text(original_text.replace("slow (simp[])", "slow NO_TAC", 1))
+marked_without_checkpoints = ("--skip-checkpoints", "--probes-may-follow")
+events = run_full(plan(*marked_without_checkpoints), *marked_without_checkpoints, expected=1)
+verdict, = [event for event in events if event["type"] == "verdict"]
+assert verdict["failure"] == "proof" and verdict["probe_points"], events
+
 PY
