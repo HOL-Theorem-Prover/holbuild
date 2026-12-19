@@ -43,6 +43,7 @@ fun check_cancelled_upload () =
     val digest = HolbuildHash.string_sha256 text
     val [primary, backup] = RC.ranked_urls cache digest
     val _ = RC.write_text src text
+    val _ = clear primary "cas-put-release"
     val _ = put primary "cas-put-key" digest
     val _ = put primary "cas-put-enable" ""
     val _ = put primary ("cas-put-status-" ^ digest) "503"
@@ -56,11 +57,15 @@ fun check_cancelled_upload () =
           (Time.< (Time.now (), deadline) andalso (OS.Process.sleep (Time.fromMilliseconds 10); poll ()))
       in poll () end
     fun finished () = not (Thread.isActive thread)
-    val started = wait 8 (fn () => HolbuildFileUtil.path_exists (control primary "cas-put-count"))
+    val count = control primary "cas-put-count"
+    val started = wait 8 (fn () =>
+      HolbuildFileUtil.path_exists count andalso HolbuildFileUtil.read_text count = "1")
+    val held = not (HolbuildFileUtil.path_exists (control primary "cas-put-release"))
     val _ = HolbuildProcessGroup.kill_thread_children thread
     val stopped = env "RING_TRANSPORT" <> "cli" orelse wait 3 finished
     val _ = put primary "cas-put-release" ""
     val _ = assert "the PUT reached the cache gate" started
+    val _ = assert "the cache held the PUT until cancellation" held
     val _ = assert "the cancelled CLI PUT stopped before release" stopped
     val _ = assert "the cancelled upload returned" (wait 5 finished)
     val _ = assert "the cancelled PUT reached the backup" (not (HolbuildFileUtil.path_exists (stored backup "cas" digest)))
