@@ -51,6 +51,7 @@ from .call_protocol import (
     TheoryReady,
 )
 from .call_receipt import read_call_receipt
+from .call_state import CallControl
 from .calls import CallCoordinator, CallMetrics
 from .database import BatchTurns, DatabaseAuth, create_database_engine, is_auth_failure
 from .holds import LOCALITY_HOLD_SECONDS, CheckRouting, Holds, publication_cap
@@ -3025,12 +3026,14 @@ class Coordinator:
             self.hosts.spans.gap(token, "publication", self.clock())
             logger.warning("could not record publication for attempt %s", token, exc_info=True)
 
-    def _edit_workers(self, now: datetime) -> set[tuple[str, str]]:
+    def _edit_workers(self, now: datetime, *, goal_differences: bool) -> set[tuple[str, str]]:
         return {
             (host, worker)
             for host in self.hosts.workers
             for worker, sighting in self.hosts.ordinary_workers(host)
-            if sighting.accepts_edits and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+            if sighting.accepts_edits
+            and (not goal_differences or sighting.accepts_goal_differences)
+            and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
         }
 
     def _kept_hosts(
@@ -3041,6 +3044,7 @@ class Coordinator:
         ahead: bool = False,
         include_full_check_hosts: bool = False,
         edit: bool = False,
+        goal_differences: bool = False,
     ) -> set[str]:
         """Pack enough hosts for the tier's live leases and ready work, leaving other burst hosts to drain.
 
@@ -3049,7 +3053,7 @@ class Coordinator:
         now = self.clock()
         full = self.hosts.hosts_at_base(now)
         burst_only = tier == "high" or ahead
-        eligible = self._edit_workers(now) if edit else None
+        eligible = self._edit_workers(now, goal_differences=goal_differences) if edit else None
         ordinary = [
             lease
             for lease in self.hosts.ordinary_leases()
@@ -3528,12 +3532,15 @@ class Coordinator:
                     return True
         return False
 
-    def _ordinary_call_allowed(self, reading: records.ClaimReading, ready_calls: int, edit: bool) -> bool:
+    def _ordinary_call_allowed(self, reading: records.ClaimReading, ready_calls: int, control: CallControl) -> bool:
         rank = self._waiter_rank(reading.tiers, reading.host, reading.rank)
         if not self._known_burst(rank):
             return True
-        ready = ready_calls if edit else self.ready_builds + ready_calls
-        return not self._tail_host(rank, self._kept_hosts(ready, edit=edit))
+        ready = ready_calls if control.edit else self.ready_builds + ready_calls
+        return not self._tail_host(
+            rank,
+            self._kept_hosts(ready, edit=control.edit, goal_differences=control.goal_differences),
+        )
 
     def _known_burst(self, rank: ClaimRank) -> bool:
         return rank.burst and rank.host_id in self.hosts.workers
@@ -3887,6 +3894,7 @@ class Coordinator:
         draining: bool = False,
         host_report: HostReport | None = None,
         accepts_edits: bool | None = None,
+        accepts_goal_differences: bool | None = None,
     ) -> None:
         """An idle worker has released its previous action root or stopped the driver."""
         if host_report is not None and kind == "ordinary":
@@ -3904,6 +3912,7 @@ class Coordinator:
             host_workers=host_workers,
             draining=draining,
             accepts_edits=accepts_edits,
+            accepts_goal_differences=accepts_goal_differences,
         ):
             if ahead and kind == "ordinary":
                 self.ahead_workers.add((host_id, worker))

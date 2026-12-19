@@ -316,7 +316,7 @@ class CallCoordinator:
         clock: Callable[[], datetime],
         room_released: Callable[[UUID, bool], None],
         rollback_grant: Callable[[UUID], None],
-        ordinary_allowed: Callable[[r.ClaimReading, int, bool], bool],
+        ordinary_allowed: Callable[[r.ClaimReading, int, CallControl], bool],
         producers: RunProducers,
         edit_settled: Callable[[UUID, EditBuild, TheoryReady | None], Awaitable[None]],
     ) -> None:
@@ -587,7 +587,7 @@ class CallCoordinator:
         if anchor is None:
             return None
         if (
-            (anchor.probe_source is None and not await self._fits_packing(conn, reading, kind, edit=call.control.edit))
+            (anchor.probe_source is None and not await self._fits_packing(conn, reading, kind, call.control))
             or await disconnected()
             or not self._worker_available(host, worker, kind)
         ):
@@ -670,15 +670,19 @@ class CallCoordinator:
         return not self._hosts.draining(host, worker) and self._hosts.quarantine(host, self._clock, kind=kind) is None
 
     async def _fits_packing(
-        self, conn: AsyncConnection, reading: r.ClaimReading, kind: WorkerKind, *, edit: bool
+        self,
+        conn: AsyncConnection,
+        reading: r.ClaimReading,
+        kind: WorkerKind,
+        control: CallControl,
     ) -> bool:
         if kind != "ordinary" or reading.tiers[0] == q.TIER:
             return True
-        carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
+        carrier = r.EDIT_CALL_ACTION if control.edit else r.CALL_ACTION
         ready = _count.validate_python(
             await conn.scalar(q.COUNT_OPEN, dict(hold_cutoff=self._clock() - _hold, carrier=carrier))
         )
-        return self._ordinary_allowed(reading, max(1, ready), edit)
+        return self._ordinary_allowed(reading, max(1, ready), control)
 
     async def _has_call_memory(
         self, conn: AsyncConnection, call: _Call, report: HostReport, kind: WorkerKind, now: datetime

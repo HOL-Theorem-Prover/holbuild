@@ -684,8 +684,12 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
     assert metrics["edit_phases_ms"] == (times if settle != "lease_lost" else {})
 
 
-@pytest.mark.parametrize("mixed_burst", [False, True], ids=["eligible-capacity", "host-order"])
-async def test_edit_packing_excludes_legacy_capacity(http, cache, mixed_burst: bool) -> None:
+@pytest.mark.parametrize(
+    ("mixed_burst", "goal_differences"),
+    [(False, False), (True, False), (False, True)],
+    ids=["eligible-capacity", "host-order", "goal-differences-capacity"],
+)
+async def test_edit_packing_excludes_legacy_capacity(http, cache, mixed_burst: bool, goal_differences: bool) -> None:
     checkout = sha256(b"checkout").hexdigest()
     point = await save_point(http, cache, "edit", host=None, checkout=checkout)
     if mixed_burst:
@@ -693,17 +697,25 @@ async def test_edit_packing_excludes_legacy_capacity(http, cache, mixed_burst: b
             assert (await call_claim(http, "burst", tier="high", rank=1)).status_code == 204
             assert (await call_claim(http, "draining", tier="high", rank=1, accept_edits=True)).status_code == 204
     else:
-        assert (await call_claim(http, "warm")).status_code == 204
+        assert (await call_claim(http, "warm", accept_edits=goal_differences)).status_code == 204
+    goal_format = "goal_differences=true\n" if goal_differences else ""
     edit = await start_call(
         http,
         (
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
             f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
             f"checkout={checkout}\nrecord={spec('record')}\nfile={sha256(b'Theory T').hexdigest()}\n"
-            f"source={b'Theory T'.hex()}\nprepare=false\n"
+            f"source={b'Theory T'.hex()}\nprepare=false\n{goal_format}"
         ),
     )
-    response = await call_claim(http, "burst", tier="high", rank=1, accept_edits=True)
+    response = await call_claim(
+        http,
+        "burst",
+        tier="high",
+        rank=1,
+        accept_edits=True,
+        accept_goal_differences=goal_differences,
+    )
     assert response.status_code == 200, response.text
     assert response.json()["call_id"] == edit
     assert response.json()["off_host"]

@@ -456,6 +456,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                 body.host.id, body.worker, tiers, idle=True, ahead=body.ahead,
                 kind=body.kind, host_workers=body.host_workers, host_report=body.host,
                 accepts_edits=body.accept_calls and body.accept_edits,
+                accepts_goal_differences=body.accept_goal_differences,
             )
         if body.phases is not None:
             coordinator.report_phases(body.phases)
@@ -583,6 +584,7 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         coordinator.report_worker(
             body.host.id, body.worker, tiers, idle=True, kind=body.kind, host_workers=body.host_workers,
             host_report=body.host, accepts_edits=body.accept_edits,
+            accepts_goal_differences=body.accept_goal_differences,
         )
         claim = await coordinator.calls.claim(
             body.host, tiers, body.worker, body.kind, request.is_disconnected, accept_edits=body.accept_edits,
