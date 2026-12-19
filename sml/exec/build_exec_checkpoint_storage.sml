@@ -165,8 +165,14 @@ fun bind_toolchain_state state path ident =
   let val (file, text) = toolchain_binding state path ident
   in HolbuildFileUtil.write_text_atomic file text end
 
+exception UnreadableState of string
+
+fun state_parent path =
+  PolyML.SaveState.showParent path
+  handle Fail msg => raise UnreadableState ("could not read checkpoint parent from " ^ path ^ ": " ^ msg)
+
 fun owned_parent {family, holdir} child parent =
-  case PolyML.SaveState.showParent child of
+  case state_parent child of
       NONE => false
     | SOME recorded =>
         let
@@ -187,13 +193,13 @@ fun direct_checkpoint_leaf base [] = NONE
         val paths = {family = family, holdir = state_toolchain base}
         fun in_family path = FS.fullPath path = Path.concat (family, Path.file path)
         fun regular path = in_family path andalso Posix.FileSys.ST.isReg (Posix.FileSys.lstat path)
-        fun verified child [] = not (isSome (PolyML.SaveState.showParent child))
+        fun verified child [] = not (isSome (state_parent child))
           | verified child (parent :: rest) =
               regular parent andalso owned_parent paths child parent andalso verified parent rest
       in
         if regular leaf andalso verified leaf parents then SOME (FS.fullPath leaf) else NONE
       end
-      handle Fail _ => NONE | OS.SysErr _ => NONE
+      handle UnreadableState _ => NONE | OS.SysErr _ => NONE
 
 (* An action holds a shared lease on each store family it uses until it
    exits, so no other container's cap sweep evicts the family meanwhile; a

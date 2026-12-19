@@ -232,12 +232,8 @@ fun deps_heap_from_chain [] = NONE
       let
         fun parent _ [] = NONE
           | parent child (next :: rest) =
-              let val recorded = PolyML.SaveState.showParent child
-                    handle Fail msg => raise Base.Error ("could not read checkpoint parent from " ^ child ^ ": " ^ msg)
-              in
-                if Option.getOpt (Option.map is_deps_heap_name recorded, false)
-                then SOME next else parent next rest
-              end
+              if Option.getOpt (Option.map is_deps_heap_name (Storage.state_parent child), false)
+              then SOME next else parent next rest
       in
         case List.find is_deps_heap_name (path :: parents) of
             SOME heap => SOME heap
@@ -469,19 +465,19 @@ fun probe_generation_reference fields =
     | _ => raise Base.Error "missing point or gen in probe handle"
 
 fun publish_probe_generation generation contents =
-  if FS.access (generation, []) then ()
+  if FS.access (generation, []) then false
   else
     let
       val path = generation ^ ".lock"
       val _ = Base.ensure_parent path
       val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = path}
       fun publish () =
-        if FS.access (generation, []) then ()
+        if FS.access (generation, []) then false
         else
           let
             val (rows, deps_heap) = contents ()
             val _ = write_probe_deps_heap generation deps_heap
-          in HolbuildFileUtil.write_text_atomic generation (KV.render rows) end
+          in HolbuildFileUtil.write_text_atomic generation (KV.render rows); true end
     in
       (publish () handle e => (HolbuildFileLock.release lock; raise e))
       before HolbuildFileLock.release lock
@@ -510,10 +506,10 @@ fun publish_probe_point store family publish_chain {restored, deps_heap} sidecar
        printed for it must keep resolving to them.  Of two builds that record
        it at once, one holds its lock and stores the states, and the other
        finds it recorded. *)
-    publish_probe_generation generation contents;
+    ignore (publish_probe_generation generation contents);
     Base.remove_checkpoint (base ^ ".save");
     Base.remove_file sidecar
-  end
+  end handle Storage.UnreadableState msg => raise Base.Error msg
 
 fun publish_probe_reference store family publish_chain ancestry points_dir name announce =
   let val sidecar = Path.concat (points_dir, name ^ ".point")
@@ -597,8 +593,10 @@ fun carry_probe_generation store previous family publish_chain reference =
         val deps_heap = Option.map Path.file (restored_probe_deps_heap old (store_path store previous) states)
         val role = Option.map #2 (List.find (fn (sha, _) => SOME sha = deps_heap) (ListPair.zipEq (states, shas)))
       in (map (fn sha => "state " ^ sha) shas @ metadata, role) end
-    val _ = publish_probe_generation generation contents
-  in #states (probe_generation store family reference) end
+    val published = publish_probe_generation generation contents
+    val {states, ...} = probe_generation store family reference
+    val _ = if published then () else List.app (ignore o Storage.state_parent o store_path store family) states
+  in states end
 
 (* The files under DIR with their contents' hashes, in name order; a link is
    named with its target text and followed to the contents it resolves to

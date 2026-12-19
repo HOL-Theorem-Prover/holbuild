@@ -884,7 +884,8 @@ struct
                                modules = modules, parents = parents}) end
                             else best
                         | NONE => best
-                    end handle IO.Io _ => best | OS.SysErr _ => best | Base.Error _ => best)
+                    end handle CheckpointStorage.UnreadableState _ => best
+                             | IO.Io _ => best | OS.SysErr _ => best | Base.Error _ => best)
               | _ => best
           fun select () =
             if #source_hash prior <> base orelse #deps_key prior <> #deps_key action orelse
@@ -984,11 +985,12 @@ struct
                   then carry_failed_steps store previous (#points prior) action theorem_checkpoints timeouts points evidence
                   else []
                 fun transfer copy ({start, boundary, prefix, kind, deps_key, deps_output_key, parents, modules,
-                                    files, reference} : state) : state =
+                                    files, reference} : state) : state option =
                   let val (reference, files) = copy (reference, files)
-                  in {start = start, boundary = boundary, prefix = prefix, kind = kind, deps_key = deps_key,
-                      deps_output_key = deps_output_key, parents = parents, modules = modules,
-                      files = files, reference = reference} end
+                  in SOME {start = start, boundary = boundary, prefix = prefix, kind = kind, deps_key = deps_key,
+                           deps_output_key = deps_output_key, parents = parents, modules = modules,
+                           files = files, reference = reference} end
+                  handle CheckpointStorage.UnreadableState _ => NONE
                 fun copy_context (_, files) =
                   let
                     val (sidecars, states) = List.partition (String.isSuffix ".ok" o #1) files
@@ -999,9 +1001,21 @@ struct
                 fun copy_point (reference, _) =
                   let val shas = TheoryActions.carry_probe_generation store previous family publish_chain reference
                   in (reference, map (fn sha => ("state", sha)) shas) end
+                fun keep_current () =
+                  let
+                    val checked = ref (Redblackset.empty String.compare)
+                    fun check (name, sha) =
+                      if String.isSuffix ".ok" name orelse Redblackset.member (!checked, sha) then ()
+                      else
+                        (ignore (CheckpointStorage.state_parent (TheoryActions.store_path store family sha));
+                         checked := Redblackset.add (!checked, sha))
+                    fun readable (state : state) =
+                      (List.app check (#files state); true)
+                      handle CheckpointStorage.UnreadableState _ => false
+                  in (List.filter readable valid, List.filter readable prior_points) end
               in
-                if previous = family then (valid, prior_points)
-                else (map (transfer copy_context) valid, map (transfer copy_point) prior_points)
+                if previous = family then keep_current ()
+                else (List.mapPartial (transfer copy_context) valid, List.mapPartial (transfer copy_point) prior_points)
               end)
           val (carried_contexts, carried_points) = Option.getOpt (Option.map carried previous, ([], []))
           val contexts = fresh @ carried_contexts
@@ -1048,7 +1062,7 @@ struct
           (fn () => publish (if carry_previous then read slot else NONE)))
     in
       Option.app (trace_declarations generation) record
-    end
+    end handle CheckpointStorage.UnreadableState msg => raise Base.Error msg
 end
 
 type shared_context =
