@@ -347,7 +347,7 @@ local
                [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)])
         in
           send "verdict"
-            [Status.json_bool_field "ok" (not (isSome failed)),
+            ([Status.json_bool_field "ok" (not (isSome failed)),
              Wire.field "failure" (Wire.nullable Wire.string (Option.map kind failed)),
              Status.json_string_field "detail" detail,
              Wire.field "probe_points" (Wire.array (map Wire.string handles)),
@@ -358,7 +358,8 @@ local
              Wire.field "required_steps_ms" (Wire.nullable LargeInt.toString required_ms),
              Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
              Wire.field "timings" (Wire.object
-               (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))];
+               (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))]
+            @ Status.scan_summary_fields detail);
           verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
         end
       fun recorded_verdict failure detail =
@@ -712,7 +713,7 @@ local
                 LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
                   require_restored observe observer
                   (SOME {edit = session andalso not marked,
-                         report_parents = isSome cached orelse (session andalso not marked), report = proved,
+                         report_parents = isSome cached orelse (session andalso not marked), report = proved, scan_report = SOME (send "proof_failure"),
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root directory context resume action {original_source = source, script_source = source} selected)
               fun restore key directory selected =
@@ -1039,8 +1040,11 @@ local
                 val detail = Schedule.build_error_message e
               in
                 if isSome started then
-                  let val (failure, detail) =
-                        Diagnostics.classify_run_failure (Option.map #status outcome) root log [] detail
+                  let
+                    val (failure, detail) =
+                      if isSome (Proof.scan_failures policy) andalso String.isSubstring Status.scan_stop_marker detail
+                      then Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
+                      else Diagnostics.classify_run_failure (Option.map #status outcome) root log [] detail
                   in
                     if !verdict = PassingVerdict andalso failure = Failure.ProofFailure then (Failure.PublishFailure, detail)
                     else (failure, detail)

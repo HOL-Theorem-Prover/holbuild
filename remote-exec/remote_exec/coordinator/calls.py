@@ -733,6 +733,17 @@ class CallCoordinator:
     async def _notify(conn: AsyncConnection, call_id: UUID) -> None:
         await conn.execute(q.NOTIFY, vars(_Key(call_id)))
 
+    @staticmethod
+    async def _ensure_current_edit_attempt(conn: AsyncConnection, call: _Call, token: UUID) -> None:
+        if (
+            call.control.latest != token
+            or call.control.pending
+            or call.state != "running"
+            or call.control.cancel_requested
+            or await conn.scalar(q.LEASE_CURRENT, vars(_AttemptKey(call.call_id, token))) is None
+        ):
+            raise CallError("lease_revoked", 409)
+
     async def append(self, call_id: UUID, token: UUID, seq: int, frame: CallFrame) -> int:
         key = _FrameKey(call_id, token, seq)
         async with self._turns.enter(call_id), self._engine.begin() as conn:
@@ -745,14 +756,7 @@ class CallCoordinator:
             if previous_cursor is not None:
                 return previous_cursor
             if call.control.edit:
-                if (
-                    call.control.latest != token
-                    or call.control.pending
-                    or call.state != "running"
-                    or call.control.cancel_requested
-                    or await conn.scalar(q.LEASE_CURRENT, vars(_AttemptKey(call_id, token))) is None
-                ):
-                    raise CallError("lease_revoked", 409)
+                await self._ensure_current_edit_attempt(conn, call, token)
                 match frame.kind:
                     case "edit-build":
                         await self._register_edit_build(conn, call, token, frame.content)
@@ -760,6 +764,8 @@ class CallCoordinator:
                         return 1
                     case "edit-result":
                         await self._accept_edit_verdict(conn, call, token, frame.content)
+                    case "edit-failure" if call.control.edit_receipt is None:
+                        pass
                     case "edit-publication":
                         self._accept_edit_publication(call, frame.content)
                     case "edit-probes-ready":
@@ -767,7 +773,7 @@ class CallCoordinator:
                         return call.control.cursor
                     case _:
                         raise CallError("invalid_call_frame", 422)
-            elif frame.kind in ("edit-result", "edit-build", "edit-publication", "edit-probes-ready"):
+            elif frame.kind in ("edit-result", "edit-build", "edit-publication", "edit-probes-ready", "edit-failure"):
                 raise CallError("invalid_call_frame", 422)
             cursor = call.control.cursor + 1
             await conn.execute(

@@ -62,7 +62,7 @@ def build(seed, cache="worker", expected=0, options=()):
             "--cache-limit-gb", "100", *options, expected=expected)
 
 
-def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build):
+def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_failure):
     with listener.accept()[0] as connection, connection.makefile("rb") as frames:
         connection.settimeout(30)
 
@@ -82,6 +82,10 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
             connection.sendall(b"A")
             return None, None, registered
 
+        while tag == b"edit-failure":
+            assert on_failure is not None, payload
+            on_failure(json.loads(payload))
+            tag, payload = next_frame()
         assert tag == b"edit-result", (tag, payload)
         result = json.loads(payload)
         on_verdict(result)
@@ -106,7 +110,7 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
-         check_failed_point_timing=False):
+         check_failed_point_timing=False, request_extra=b"", on_failure=None):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -115,7 +119,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
     )
     with tempfile.TemporaryDirectory(dir=ROOT, prefix="edit-") as directory, socket.socket(socket.AF_UNIX) as listener:
         work = Path(directory)
-        (work / "request").write_bytes(request)
+        (work / "request").write_bytes(request + request_extra)
         (work / "spec").write_bytes((CAS / seed.spec).read_bytes())
         (work / "checkout").write_text(CHECKOUT)
         (work / "previous-source").write_text(sha256(previous).hexdigest())
@@ -134,7 +138,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         ) as process:
             try:
                 result, publication, registered = read_edit_frames(
-                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
+                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_failure,
                 )
                 if lose_worker:
                     return result
@@ -713,3 +717,31 @@ for options in ((), ("--skip-proof-steps",)):
     assert recorded["finished"] and recorded["elapsed_us"] >= 100_000, recorded
 
 print("PASS edit checks resume, bind source and revalidate only the parents before each verdict")
+
+
+additional = b"""
+Theorem another:
+  T
+Proof
+  MP_TAC edited >> FAIL_TAC "second failure"
+QED
+
+Theorem last:
+  T
+Proof
+  FAIL_TAC "third failure"
+QED
+"""
+SCRIPT.write_bytes(ORIGINAL)
+build(b, "scan", expected=1)
+scan_reports = []
+scan = edit(
+    ORIGINAL.replace(b"original failure", b"first scanned failure") + additional,
+    b, "scan", request_extra=b"scan_failures=5\n", on_failure=scan_reports.append,
+)
+assert scan["verdict"] == "failed" and scan["scan_stop"] == "end_of_file", scan
+assert [(row["theorem"], row["assumed"]) for row in scan_reports] == [
+    ("edited", []), ("another", ["edited"]), ("last", ["edited", "another"]),
+], scan_reports
+assert scan["additional_failures"] == scan_reports[1:], scan
+assert scan["handles"]

@@ -1260,6 +1260,14 @@ It applies only where steps are timed at all.
 Also accepted as
 .BR \-\-heavy\-tactic\-timeout=\fISECONDS .
 .TP
+.BI \-\-scan\-failures " SECONDS"
+For local builds and
+.BR run\-theory ,
+continue checking after an ordinary theorem proof failure for up to
+.I SECONDS
+from the first failure. Report further failures with the names of earlier
+failed theorems assumed during the scan. A failed scan exports no theory.
+.TP
 .B \-\-trace\-steps
 Execute and record proof-step traces for theories in the proof scope,
 including up-to-date ones; skips checkpoint replay.

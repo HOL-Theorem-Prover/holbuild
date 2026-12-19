@@ -75,6 +75,9 @@ fun parse_flags build args =
       Options.split_value "--heavy-tactic-timeout" "--heavy-tactic-timeout requires SECONDS"
         (SOME o tactic_timeout_value "--heavy-tactic-timeout") NONE args
 
+    val (scan_failures, args) =
+      Options.split_value "--scan-failures" "--scan-failures requires SECONDS"
+        (SOME o nonnegative_real "--scan-failures") NONE args
     val dry_run = ref false
     val watch = ref false
     val force = ref ProofSetup.ForceNone
@@ -144,7 +147,7 @@ fun parse_flags build args =
       fail_fast = !fail_fast, all_checkpoints = !all_checkpoints,
       proof_steps = !proof_steps, proof_scope = !proof_scope,
       tactic_timeout = !tactic_timeout, tactic_timeout_set = !tactic_timeout_set,
-      heavy_tactic_timeout = heavy_tactic_timeout, trace_steps = !trace_steps,
+      heavy_tactic_timeout = heavy_tactic_timeout, scan_failures = scan_failures, trace_steps = !trace_steps,
       repl_on_failure = !repl_on_failure, retain_debug_artifacts = !retain_debug_artifacts,
       reachability = !reachability, library_warnings = !library_warnings, emit_output_hashes = !emit_output_hashes,
       allow_cache_timeout_discrepancy = !allow_cache_timeout_discrepancy,
@@ -163,7 +166,7 @@ fun prebuild_request {for_check} targets =
     skip_checkpoints = for_check, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
     fail_fast = false, all_checkpoints = false, proof_steps = false,
     proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
-    tactic_timeout = NONE, tactic_timeout_set = false, heavy_tactic_timeout = NONE,
+    tactic_timeout = NONE, tactic_timeout_set = false, heavy_tactic_timeout = NONE, scan_failures = NONE,
     trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
     reachability = IgnoreUnreachable, library_warnings = false, emit_output_hashes = false,
     allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false,
@@ -175,7 +178,7 @@ fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
    force_targets = [], checkpoint_targets = [], check_only_targets = [],
    skip_checkpoints = false, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
    proof_steps = proof_steps, proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
-   node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = NONE,
+   node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = NONE, scan_failures = NONE,
    trace_steps = false, repl_on_failure = false, emit_output_hashes = false,
    allow_cache_timeout_discrepancy = false, trknl = trknl,
    restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false,

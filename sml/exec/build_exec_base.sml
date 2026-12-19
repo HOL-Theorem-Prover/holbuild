@@ -1170,7 +1170,7 @@ fun edit_parent_event path =
 
 val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
 
-fun write_theory_script_start verdict_target edit_parents time_declarations path source_file =
+fun write_theory_script_start scan verdict_target edit_parents time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
      A recovered proof can run indefinitely before that check. *)
   let
@@ -1195,6 +1195,7 @@ fun write_theory_script_start verdict_target edit_parents time_declarations path
             "  val earlier = List.rev (Listener.listeners hooks)",
             "  val _ = Theory.register_hook (\"holbuild verdict\", fn TheoryDelta.ExportTheory name => " ^
             "if name = " ^ HolbuildToolchain.sml_string name ^
+            (if scan then " andalso not (OS.FileSys.access (\"holbuild-failure-scan/deadline\", []))" else "") ^
             " then (" ^ verdict_if_pending ^ ") else () | _ => ())",
             "in List.app (fn entry as (key, _) =>",
             "  (ignore (Listener.remove_listener hooks key); Theory.register_hook entry)) earlier end;"]) @
@@ -1235,7 +1236,7 @@ fun write_theory_script_start verdict_target edit_parents time_declarations path
    publishes its outline after the export and then proves them.  CHECK_ONLY:
    the child exports nothing, and only reports its peak memory. *)
 fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only,
-                           verdict_ready, edit_parents} =
+                           verdict_ready, edit_parents, scan} =
   let
     val pending = Path.concat (Path.dir path, verdict_file)
     val barrier =
@@ -1258,6 +1259,8 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
     val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
     val export = "HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path
     val lines =
+      (if scan then [if_structure_has "HolbuildProofRuntime" ["finish_scan"]
+                       "val _ = HolbuildProofRuntime.finish_scan ();"] else []) @
       [barrier] @
       (if check_only then [peak_rss] else
       (if isSome edit_parents then [phase_mark_line "holexportstart"] else []) @

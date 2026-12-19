@@ -51,6 +51,10 @@ structure HolbuildStatus : sig
   val set_verbosity: verbosity -> unit
   val set_waiting_for_memory: string option -> unit
   val skip: t -> node_identity -> string -> unit
+  val scan_failure_fields : string -> string list
+  val scan_summary_fields : string -> string list
+  val scan_failure_marker : string
+  val scan_stop_marker : string
   val source_location_from_lines: string list -> {file: string, line: int} option
   val start_node: t -> node_identity -> unit
   val suppressing_failures: (unit -> 'a) -> 'a
@@ -380,6 +384,42 @@ fun source_location_from_line line =
 
 fun source_location_from_lines lines = first_some source_location_from_line lines
 
+val scan_failure_marker = "holbuild scanned failure: "
+val scan_stop_marker = "holbuild failure scan stopped: "
+
+fun scan_failure_fields row =
+  let
+    val quote = fn text => "\"" ^ json_escape text ^ "\""
+    fun int name text =
+      case LargeInt.fromString text of SOME n => ["\"" ^ name ^ "\":" ^ LargeInt.toString n] | NONE => []
+  in
+    case List.mapPartial String.fromString (String.fields (fn c => c = #"\t") row) of
+        file :: line :: column :: name :: decl :: left :: right :: tactic :: error :: goals :: at :: elapsed :: assumptions =>
+          [json_string_field "source_file" file,
+           json_string_field "theorem" name, json_string_field "tactic" tactic,
+           json_string_field "error" error, json_string_field "goal_log" goals,
+           "\"assumed\":[" ^ String.concatWith "," (map quote assumptions) ^ "]"] @
+          int "source_line" line @ int "source_column" column @ int "declaration_start" decl @
+          int "tactic_start" left @ int "tactic_end" right @ int "timestamp_us" at @ int "elapsed_us" elapsed
+      | _ => []
+  end
+
+fun scan_summary_fields message =
+  let
+    val lines = String.fields (fn c => c = #"\n") message
+    fun strip prefix line =
+      if String.isPrefix prefix line then SOME (String.extract (line, size prefix, NONE)) else NONE
+    val stop = first_some (strip scan_stop_marker) lines
+    val failures = List.mapPartial (strip scan_failure_marker) lines
+    val records = List.mapPartial (fn row =>
+      case scan_failure_fields row of [] => NONE | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")) failures
+  in
+    case stop of
+        NONE => []
+      | SOME reason => [json_string_field "scan_stop" reason,
+                        "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"]
+  end
+
 fun json_failure_fields source_override message =
   let
     val message = without_source_excerpts message
@@ -398,7 +438,7 @@ fun json_failure_fields source_override message =
     json_optional_string_field "plan_position" (plan_position_from_lines lines) @
     json_optional_int_field "input_goal_count" (input_goal_count_from_lines lines) @
     json_optional_bool_field "top_goal_truncated" (top_goal_truncated message) @
-    json_evidence_limit_fields message
+    json_evidence_limit_fields message @ scan_summary_fields message
   end
 
 fun utf8_prefix limit text =

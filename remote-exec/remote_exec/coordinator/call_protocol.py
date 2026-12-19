@@ -242,6 +242,7 @@ class _EditFields(BaseModel, extra="forbid"):
     file: Digest
     source: str
     prepare: Literal["true", "false"]
+    scan_failures: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
 
 
 class EditRequest(_EditFields):

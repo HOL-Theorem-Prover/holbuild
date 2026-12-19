@@ -458,7 +458,7 @@ fun spec_theory_action root (spec : action_spec) {deps_key, loads} : Base.theory
 fun spec_policy (spec : action_spec) =
   let val timeout = Actions.effective_tactic_timeout (#proof_steps spec) (#tactic_timeout spec)
   in
-  ProofSetup.CheckpointPolicy {checkpoint = not (#skip_checkpoints spec),
+  ProofSetup.CheckpointPolicy {scan_failures = NONE, checkpoint = not (#skip_checkpoints spec),
                     theorem_checkpoints = not (#skip_checkpoints spec) andalso #theorem_checkpoints spec,
                     checkpoint_saves = not (#no_checkpoint_saves spec),
                     checkpoint_target = #checkpoint_target spec andalso not (#check_only spec),

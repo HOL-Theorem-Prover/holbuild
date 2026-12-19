@@ -241,7 +241,16 @@ def _serve(
             case "edit-build" | "edit-probes-ready":
                 # A refused reservation lets the driver emit a typed decline.
                 bridge.answer(attempt.append(frame.tag, frame.body, tick))
-            case "candidate" | "checked" | "saved" | "replay-us" | "refused" | "edit-result" | "edit-publication":
+            case (
+                "candidate"
+                | "checked"
+                | "saved"
+                | "replay-us"
+                | "refused"
+                | "edit-result"
+                | "edit-publication"
+                | "edit-failure"
+            ):
                 attempt.replayed |= frame.tag in {"replay-us", "saved", "refused"}
                 attempt.saved |= frame.tag == "saved"
                 if not attempt.append(frame.tag, frame.body, tick):
