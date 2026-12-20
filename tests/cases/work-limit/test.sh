@@ -18,11 +18,21 @@ project=$tmpdir/project
 write_simple_project "$project" work-limit
 key=$project/.holbuild/dep/work-limit/src/StepScript.sml.key
 limit=(--work-limit 20000000)
+# A slow proof in a parent lets StepTheory start before its parent is final.
+cat > "$project/src/ParentScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Parent";
+Theorem slow: T
+Proof
+  (fn g => (OS.Process.sleep (Time.fromReal 2.0); ACCEPT_TAC TRUTH g))
+QED
+val _ = export_theory();
+SML
 
 # write_step TACTIC: StepTheory proves T with TACTIC.
 write_step() {
   cat > "$project/src/StepScript.sml" <<SML
-open HolKernel Parse boolLib bossLib;
+open HolKernel Parse boolLib bossLib ParentTheory;
 val _ = new_theory "Step";
 (* Poly/ML drops an allocation whose result is unused. *)
 val sink = ref (Array.array (0, 0));
@@ -31,6 +41,7 @@ fun burn_large n = if n <= 0 then () else (sink := Array.array (1000000, 0); bur
 fun deep n = if n = 0 then 0 else 1 + deep (n - 1);
 fun runaway () = ((burn 1000000; runaway ()) handle _ => runaway ());
 fun after f g = (f (); ACCEPT_TAC TRUTH g);
+fun counted f () = let val out = TextIO.openAppend "$tmpdir/runs" in TextIO.output (out, "run\n"); TextIO.closeOut out; f () end;
 structure X = struct fun metis_tac _ = after (fn () => burn 30000000); end;
 Theorem step: T
 Proof
@@ -75,21 +86,24 @@ check_passes() {
   build_step "$name" "${@:3}" || { echo "$name: step failed" >&2; cat "$tmpdir/$name.log" >&2; exit 1; }
 }
 
-over='after (fn () => burn 30000000)'
+over='after (counted (fn () => burn 30000000))'
 large='after (fn () => burn_large 30000000)'
 stack='after (fn () => ignore (deep 2000000))'
 check_passes under 'after (fn () => burn 5000000)' "${limit[@]}"
 check_stopped over words "$over"
+# A count stop is final: the step ran once, and later builds still pipeline it.
+[[ $(wc -l < "$tmpdir/runs") == 1 ]] || { echo "over: the stopped step ran again" >&2; exit 1; }
+[[ ! -s "$project/.holbuild/plan/outline-skip" ]] || { echo "over: the stop turned off pipelining for later builds" >&2; exit 1; }
 check_stopped large words "$large"
 check_stopped stack stack "$stack"
 check_stopped handler words 'after runaway'
 check_passes heavy 'X.metis_tac []' "${limit[@]}"
 write_step 'after (fn () => OS.Process.sleep (Time.fromReal 5.0))'
-if build_step sleep "${limit[@]}" --tactic-timeout 1; then
+if build_step sleep "${limit[@]}" --tactic-timeout 3; then
   echo "sleep: step escaped the backstop" >&2
   exit 1
 fi
-require_grep 'tactic timed out after 1.0s while building StepTheory' "$tmpdir/sleep.log"
+require_grep 'tactic timed out after 3.0s while building StepTheory' "$tmpdir/sleep.log"
 
 # Without the flag the over-limit steps build and record the tactic timeout,
 # and a limited build reruns such a theory instead of reusing it.

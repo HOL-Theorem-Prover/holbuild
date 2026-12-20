@@ -1235,6 +1235,7 @@ fun pipeline_enabled (options : ProofSetup.build_options) =
 fun pipeline_compatible policy plan node =
   not (ProofSetup.trace_steps policy) andalso not (ProofSetup.probe_points_enabled policy) andalso
   not (ProofSetup.repl_on_failure policy) andalso not (ProofSetup.trknl_enabled policy) andalso not (ProofSetup.checks_only policy) andalso
+  not (ProofSetup.work_limited policy) andalso
   null (Base.source_extra_output_declarations plan node) andalso not (Base.always_reexecute node)
 
 fun pipelinable (options : ProofSetup.build_options) project plan node =
