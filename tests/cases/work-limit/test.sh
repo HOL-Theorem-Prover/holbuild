@@ -58,6 +58,12 @@ build_step() {
 }
 
 write_step 'ACCEPT_TAC TRUTH'
+if build_step huge-stack "${limit[@]}" --work-stack-limit 4611686018427387903; then
+  echo "huge-stack: a stack limit past Int.maxInt was accepted" >&2
+  exit 1
+fi
+require_grep 'work-stack-limit must be a positive number of words' "$tmpdir/huge-stack.log"
+
 if ! build_step probe "${limit[@]}"; then
   if grep -q 'needs a Poly/ML runtime with per-thread work counters' "$tmpdir/probe.log" &&
      [[ ${HOLBUILD_TEST_REQUIRE_WORK_COUNTERS:-0} != 1 ]]; then

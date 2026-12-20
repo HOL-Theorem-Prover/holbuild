@@ -16,9 +16,13 @@ local
     in if seconds <= 0.0 then NONE else SOME seconds end
 
   fun positive_words flag text =
-    case Option.mapPartial (Option.filter (fn n => n > 0)) (if CharVector.all Char.isDigit text then LargeInt.fromString text else NONE) of
-        SOME n => n
-      | NONE => raise Error (flag ^ " must be a positive number of words, got " ^ HolbuildHash.quote text)
+    let val bound = LargeInt.fromInt (valOf Int.maxInt)
+    in
+      case Option.mapPartial (Option.filter (fn n => n > 0 andalso n < bound))
+             (if CharVector.all Char.isDigit text then LargeInt.fromString text else NONE) of
+          SOME n => n
+        | NONE => raise Error (flag ^ " must be a positive number of words below " ^ LargeInt.toString bound ^ ", got " ^ HolbuildHash.quote text)
+    end
 
   fun proof_scope_value text =
     case text of

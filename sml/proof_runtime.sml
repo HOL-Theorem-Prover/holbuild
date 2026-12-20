@@ -384,7 +384,11 @@ fun timeout clock seconds work_limit f x =
         if ConditionVar.waitUntil (c, m, if Time.< (next, deadline) then next else deadline) then Completed
         else case over_work_limit limit worker of
                  SOME stop => WorkStopped stop
-               | NONE => if Time.< (Time.now (), deadline) then wait_polling limit else TimedOut
+               | NONE =>
+                   if Time.< (Time.now (), deadline) then wait_polling limit
+                   else case !resultref of
+                            SOME (TimeoutException (FunctionWorkLimit stop)) => WorkStopped stop
+                          | _ => TimedOut
       end
     fun wait_deadline () =
       case work_limit of
