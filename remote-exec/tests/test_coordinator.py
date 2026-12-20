@@ -3637,6 +3637,25 @@ async def test_missing_parent_in_the_batch_is_requeued(
     assert retried["previous_execution_log_sha256"] == ("a" * 64 if parent_status == "built" else None)
 
 
+async def test_hashless_worker_failure_after_requeue_does_not_report_the_success_log(
+    http: httpx.AsyncClient, cache: FakeCache,
+) -> None:
+    batch_id = await submit(http, ["a", "b"], [("b", "a")])
+    await build(http, cache, "a")
+    child = await claim_named(http, "b")
+    cache.keys.discard(ac_key("a"))
+    miss = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
+    assert (await complete(http, child, miss)).status_code == 200
+
+    parent = await claim_named(http, "a")
+    failed = result("a", "failed", "proof", phase_ms="rebuilt:0", detail="log upload failed")
+    assert (await complete(http, parent, failed)).status_code == 200
+    [action, _] = (await batch(http, batch_id))["actions"]
+    assert (action["state"], action["last_failure"]) == ("failed", "proof")
+    assert action["log_sha256"] is None
+    assert action["previous_execution_log_sha256"] == "a" * 64
+
+
 async def test_requeuing_a_hashless_rebuild_supersedes_the_previous_log(
     http: httpx.AsyncClient, cache: FakeCache,
 ) -> None:

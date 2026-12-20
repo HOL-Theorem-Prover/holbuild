@@ -2287,10 +2287,12 @@ write_action_theorem "$project" EvictionProof bool eviction_proof 'FAIL_TAC "mix
 mixed_key=$(exec_action_client action-spec EvictionProofTheory | action_field - rxf:EvictionProofTheory 2)
 run eviction-proof-seed 1 build --remote-exec "$coordinator" --remote-only EvictionProofTheory
 mixed_sha=$(result_log_hash "$state/result-$mixed_key")
-for digest in "$first_sha" ""; do
-  suffix=with-log
-  previous=$digest
-  if [[ -z $digest ]]; then suffix=without-log; previous=missing; fi
+for scenario in with-log without-log legacy-missing-blob; do
+  case $scenario in
+    with-log) digest=$first_sha; previous=$digest ;;
+    without-log) digest=; previous=missing ;;
+    legacy-missing-blob) digest=$(printf '0%.0s' {1..64}); previous= ;;
+  esac
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   events="$state/b$((n + 1)).events"
   {
@@ -2299,11 +2301,14 @@ for digest in "$first_sha" ""; do
     printf '{"type":"batch","state":"failed","failure":"resubmit: rxf:BTheory (theory %s) is not in the cache after it built"}\n' "$key"
   } > "$events"
   rm -f "$local_log"
-  run "mixed-eviction-$suffix" 1 --json build --remote-exec "$coordinator" --remote-only \
+  run "mixed-eviction-$scenario" 1 --json build --remote-exec "$coordinator" --remote-only \
     --force=theory BTheory EvictionProofTheory
   rm "$events"
-  if [[ -n $digest ]]; then cmp "$tmpdir/resubmitted-first.log" "$local_log"; else require_no_file "$local_log"; fi
-  python3 - "$tmpdir/mixed-eviction-$suffix.log" <<'PY'
+  if [[ $scenario == with-log ]]; then cmp "$tmpdir/resubmitted-first.log" "$local_log"; else require_no_file "$local_log"; fi
+  if [[ $scenario == legacy-missing-blob ]]; then
+    require_grep_count 1 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/mixed-eviction-$scenario.log"
+  fi
+  python3 - "$tmpdir/mixed-eviction-$scenario.log" <<'PY'
 import json
 import sys
 
@@ -2435,9 +2440,15 @@ require_grep 'remote execution: batch .* cancelled' "$tmpdir/trace-cancelled.log
 require_grep 'could not fetch the remote build log for rxf:ATheory' "$tmpdir/trace-cancelled.log"
 require_no_grep 'holbuild proof-ir trace:' "$tmpdir/trace-cancelled.log"
 rm "$state/cancel-after-actions"
+rm "$state/drop-success-log"
+run trace-before-failure 0 build --remote-exec "$coordinator" --remote-only --trace-steps BTheory
+require_file "${local_log%/*}/proof-trace.log"
+touch "$state/drop-success-log"
 sed -i 's/ACCEPT_TAC a_thm/FAIL_TAC "review regression"/' "$project/src/BScript.sml"
 run trace-failed-child 1 build --remote-exec "$coordinator" --remote-only --trace-steps BTheory
 require_grep 'review regression' "$tmpdir/trace-failed-child.log"
+require_grep 'review regression' "$local_log"
+require_no_file "${local_log%/*}/proof-trace.log"
 require_grep 'could not fetch the remote build log for rxf:ATheory' "$tmpdir/trace-failed-child.log"
 require_no_grep 'before theorem=a_thm' "$tmpdir/trace-failed-child.log"
 rm "$state/drop-success-log"

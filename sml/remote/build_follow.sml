@@ -50,6 +50,8 @@ fun collect url batch_id {on_done, note_failure, on_failure, has_carried_log} =
            | "failed" => (note_failure ();
                           if Option.isSome failure then
                             (logs := #1 (Redblackmap.remove (!logs, key)) handle Redblackmap.NotFound => ())
+                          else if previous_execution_log = NONE andalso rebuilt <> SOME 0 andalso Option.isSome log
+                          then remember log
                           else remember_previous ())
            | _ => remember_previous ());
         Option.app (fn text =>
