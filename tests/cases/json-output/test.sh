@@ -76,6 +76,56 @@ if grep -q "JTheory built" "$json_stdout"; then
   exit 1
 fi
 
+cat > "$project/src/BadDefinitionScript.sml" <<'SML'
+Theory BadDefinition
+Ancestors arithmetic
+
+Definition malformed_def:
+  malformed (n:num) = < n
+End
+SML
+cat > "$project/src/KilledScript.sml" <<'SML'
+Theory Killed
+Ancestors bool
+
+val _ = ((raise mk_HOL_ERR "Optional" "branch" "handled diagnostic")
+         handle e as HOL_ERR _ => print (Feedback.exn_to_string e));
+val _ = TextIO.flushOut TextIO.stdOut;
+val _ = Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill);
+SML
+
+for theory in BadDefinition Killed; do
+  if (cd "$project" && "$HOLBUILD_BIN" --json build "${theory}Theory") > "$tmpdir/$theory.jsonl"; then
+    echo "expected ${theory}Theory build to fail" >&2
+    exit 1
+  fi
+done
+
+python3 - "$tmpdir/BadDefinition.jsonl" "$tmpdir/Killed.jsonl" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+def failure_events(path):
+    events = [json.loads(line) for line in Path(path).read_text().splitlines()]
+    node, = [e for e in events if e['event'] == 'node_failed']
+    error, = [e for e in events if e['event'] == 'error']
+    return node, error
+
+node, error = failure_events(sys.argv[1])
+assert node['target'] == 'BadDefinitionTheory', node
+assert node['failure']['source_file'] == 'src/BadDefinitionScript.sml', node
+assert node['failure']['kind'] == error['failure']['kind'] == 'child_failure', (node, error)
+assert 'child failure:\nException raised at TotalDefn.xDefine:' in error['message'], error
+assert "Don't expect to find a <" in error['message'], error
+
+node, error = failure_events(sys.argv[2])
+assert node['target'] == 'KilledTheory', node
+assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
+assert 'HOL was killed by signal' in error['message'], error
+assert 'Exception raised at Optional.branch:' in error['message'], error
+PY
+
 check_source_path() {
   python3 - "$@" <<'PY'
 import json

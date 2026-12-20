@@ -5,6 +5,7 @@ structure HolbuildTheoryDiagnostics : sig
   val column_number_at: string -> int -> int
   val find_failed_declaration_start: string list -> int option
   val failed_goal_log: string -> string
+  val has_child_hol_exception: string -> bool
   val has_child_parse_error: string -> string -> bool
   val line_number_at: string -> int -> int
   val open_termination_start: string list -> int option
@@ -941,12 +942,16 @@ fun plan_position_summary path =
              (plan_position_from_text (read_log path))
   handle _ => NONE
 
+val hol_exception_line = String.isPrefix "Exception raised at "
+
+fun has_child_hol_exception text = List.exists hol_exception_line (source_lines text)
+
 fun child_failure_line line =
   String.isPrefix "Couldn't load HOL base-state" line orelse
   String.isPrefix "HOL message:" line orelse
   String.isPrefix "error in " line orelse
   String.isPrefix "Uncaught exception" line orelse
-  Option.isSome (find_substring "Exception raised" line)
+  hol_exception_line line
 
 fun take_n n lines acc =
   if n <= 0 then rev acc

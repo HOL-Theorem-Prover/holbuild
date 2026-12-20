@@ -1725,10 +1725,13 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       else ()
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
-      else if null boundaries andalso null termination_diagnostics andalso
-              not (HolbuildTheoryDiagnostics.has_child_parse_error source_file msg)
-      then Base.Error msg
-      else checkpoint_failure_error msg
+      else if not (null boundaries) orelse not (null termination_diagnostics) orelse
+              HolbuildTheoryDiagnostics.has_child_parse_error source_file msg orelse
+              (HolbuildStatus.json_mode () andalso
+               not (isSome (TheoryCache.hol_exit_line TheoryCache.hol_signal_marker msg)) andalso
+               HolbuildTheoryDiagnostics.has_child_hol_exception msg)
+      then checkpoint_failure_error msg
+      else Base.Error msg
     fun check_extra_outputs () =
       List.app
         (fn (declaration, staged) =>
