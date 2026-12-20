@@ -252,6 +252,7 @@ def _serve(
                 | "edit-result"
                 | "edit-publication"
                 | "edit-failure"
+                | "edit-point-ready"
             ):
                 attempt.replayed |= frame.tag in {"replay-us", "saved", "refused"}
                 attempt.saved |= frame.tag == "saved"

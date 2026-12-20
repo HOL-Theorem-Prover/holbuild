@@ -2207,7 +2207,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (Option.map (fn {emit, ...} =>
                   {edit = true, report_parents = true, report = report_edit, validate = NONE,
-                   scan_report = SOME (emit "edit-failure" o Json.json_fields)}) edit)
+                   scan_checkout = checkout, scan_report = SOME (emit "edit-failure" o Json.json_fields),
+                   point_ready = SOME (emit "edit-point-ready" o Json.json_fields)}) edit)
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root base_context resume action
                 {original_source = original_source, script_source = source_text} checkpoints

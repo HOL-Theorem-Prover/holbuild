@@ -1,11 +1,14 @@
 structure HolbuildSavedPoint : sig
   exception Unavailable of string
+  exception Stale
   val ready : HolbuildCallRequest.point -> bool
   val wait : (unit -> unit) -> HolbuildCallRequest.point -> unit
   type state = {chain : string list, parents : (string * string) list, source_name_key : string}
   val with_state : (unit -> unit) -> string option -> HolbuildCallRequest.point -> (state -> 'a) -> 'a
+  val with_call_state : (unit -> unit) -> HolbuildCallRequest.point ->
+    (state * HolbuildBuildExecTheoryActions.scan_provenance option -> 'a) -> 'a
   val with_fleet_state : (unit -> unit) -> HolbuildRemoteCache.t -> string -> HolbuildCallRequest.point ->
-    (state * string list -> 'a) -> 'a
+    (state * HolbuildBuildExecTheoryActions.scan_provenance option * string list -> 'a) -> 'a
   val with_modules : (unit -> unit) -> string option -> string list ->
     HolbuildBuildExecTheoryActions.module_reference list -> (unit -> 'a) -> 'a
 end =
@@ -16,6 +19,7 @@ structure Storage = HolbuildBuildExecCheckpointStorage
 structure Actions = HolbuildBuildExecTheoryActions
 structure Path = OS.Path
 exception Unavailable of string
+exception Stale
 type state = {chain : string list, parents : (string * string) list, source_name_key : string}
 
 val poll = Time.fromMilliseconds 20
@@ -42,17 +46,26 @@ fun full_path unavailable path =
   handle e as OS.SysErr (_, SOME error) =>
     if error = Posix.Error.noent orelse error = Posix.Error.notdir then unavailable () else raise e
 
-fun read_state store family reference =
+fun read_state store ({family, reference, scan, file, deps, runtime, ...} : HolbuildCallRequest.point) =
   let
-    val {states, modules, parents, source_name_key, ...} =
-      Actions.probe_generation store family reference
+    val ({states, modules, parents, source_name_key, ...}, record) =
+      Actions.call_generation store family reference
       handle IO.Io _ => raise Unavailable "the saved generation is absent"
+    val provenance =
+      case (scan, record) of
+          (NONE, NONE) => NONE
+        | (SOME expected, SOME saved) =>
+            if #attempt expected <> #attempt saved orelse #action expected <> #action saved orelse
+               file <> #file saved orelse deps <> #deps saved orelse runtime <> #runtime saved orelse
+               #started saved < getOpt (Actions.latest_scan_verdict store family, 0)
+            then raise Stale else SOME (#provenance saved)
+        | _ => raise Unavailable "the generation has a different point kind"
     val chain = map (Actions.store_path store family) (rev states)
     fun unavailable () = raise Unavailable "the saved state's hierarchy is incomplete"
     fun regular path = Posix.FileSys.ST.isReg (Posix.FileSys.stat path) handle OS.SysErr _ => false
   in
     if not (null chain) andalso List.all regular chain
-    then ({chain = map (full_path unavailable) chain, parents = parents, source_name_key = source_name_key}, modules)
+    then ({chain = map (full_path unavailable) chain, parents = parents, source_name_key = source_name_key}, modules, provenance)
     else unavailable ()
   end
 
@@ -142,27 +155,31 @@ fun generation ({family, reference, saved, ...} : HolbuildCallRequest.point) =
 val ready = Storage.file_exists o generation
 fun wait check point = wait_for_save check (generation point)
 
-fun with_state_using check expected_store restore (point as {family, reference, ...} : HolbuildCallRequest.point) launch =
+fun with_state_using check expected_store restore (point as {family, reference, scan, ...} : HolbuildCallRequest.point) launch =
   let
     val cache = store ()
     fun open_state () =
       let
         val _ =
-          case restore of
+          case if isSome scan then NONE else restore of
               SOME (remote, attempt) =>
                 if ready point orelse HolbuildRemoteCallState.restore remote
                   {store = cache, family = family, reference = reference, attempt = attempt, stop = check}
                 then () else raise Unavailable "the saved generation is absent"
             | NONE => ()
-        val (state, modules) = read_state cache family reference
+        val (state, modules, provenance) = read_state cache point
       in
         with_modules_using check expected_store (Option.map #1 restore) (#chain state) modules
-          (fn stores => launch (state, stores))
+          (fn stores => launch (state, provenance, stores))
       end
   in with_family check cache family open_state end
 
 fun with_state check expected_store point launch =
-  with_state_using check expected_store NONE point (fn (state, _) => launch state)
+  if isSome (#scan point) then raise Unavailable "scan states are only for solver calls"
+  else with_state_using check expected_store NONE point (fn (state, _, _) => launch state)
+
+fun with_call_state check point launch =
+  with_state_using check NONE NONE point (fn (state, provenance, _) => launch (state, provenance))
 
 fun with_fleet_state check remote attempt point launch =
   with_state_using check NONE (SOME (remote, attempt)) point launch

@@ -502,6 +502,7 @@ local
           val action = Actions.theory_action root plan keys toolchain_key heap_key node
           fun unavailable msg = raise Failure.ActionFailed (Failure.ToolchainFailure, msg)
           fun check_probe () = (check (); if !interrupted then raise Control.Cancelled else ())
+          val _ = if isSome (#scan point) then unavailable "scan states are only for solver calls" else ()
           val _ =
             if (session andalso not (isSome (Proof.deps_output_key project toolchain_key plan node))) orelse
                #runtime point <> Proof.runtime_identity () orelse #deps point <> heap_key orelse
@@ -717,7 +718,9 @@ local
                 LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
                   require_restored observe observer
                   (SOME {edit = session andalso not marked,
-                         report_parents = isSome cached orelse (session andalso not marked), report = proved, scan_report = SOME (send "proof_failure"),
+                         report_parents = isSome cached orelse (session andalso not marked), report = proved,
+                         scan_checkout = NONE, scan_report = SOME (send "proof_failure"),
+                         point_ready = SOME (send "point_ready"),
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root directory context resume action {original_source = source, script_source = source} selected)
               fun restore key directory selected =

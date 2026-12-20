@@ -18,9 +18,11 @@ type config = {checkpoint_enabled : bool,
                trace_all : bool,
                plan_only_marker : string option}
 
-val scan_config = ref (NONE : {dir: string, limit_us: LargeInt.int} option)
+val scan_config = ref (NONE : string option)
 val scan_started = ref (NONE : Time.time option)
+val scan_limit = ref (NONE : LargeInt.int option)
 val scan_assumptions = ref ([] : string list)
+val pending_scan_point = ref (NONE : (unit -> unit) option)
 val scan_failure_at = ref (NONE : Time.time option)
 val scan_probe_interrupted = ref false
 type rendered_goals = {text: string, interrupted: bool}
@@ -33,19 +35,18 @@ fun scanning () = isSome (!scan_started)
 fun scan_write file text =
   case !scan_config of
       NONE => ()
-    | SOME {dir, ...} =>
+    | SOME dir =>
         HolbuildCheckpointSaveRuntime.write_text_atomically (OS.Path.concat (dir, file)) text
+
+fun flush_scan_point () =
+  let val pending = !pending_scan_point
+  in pending_scan_point := NONE; Option.app (fn save => save ()) pending end
 
 fun stop_scan why =
   (scan_write "stop" why; OS.Process.exit OS.Process.failure)
 
-fun scan_deadline () =
-  case (!scan_config, !scan_started) of
-      (SOME {limit_us, ...}, SOME first) => SOME (Time.toMicroseconds first + limit_us)
-    | _ => NONE
-
 fun check_scan_limit at =
-  Option.app (fn deadline => if Time.toMicroseconds at >= deadline then stop_scan "limit" else ()) (scan_deadline ())
+  Option.app (fn deadline => if Time.toMicroseconds at >= deadline then stop_scan "limit" else ()) (!scan_limit)
 
 fun finish_scan () =
   if scanning () then (check_scan_limit (Time.now ()); stop_scan "end_of_file") else ()
@@ -61,23 +62,18 @@ fun is_scan_export_rejection (Feedback.HOL_ERR err) =
          | _ => false)
   | is_scan_export_rejection _ = false
 
-fun install_scan dir seconds =
-  let
-    val {whole, frac} = Real.split seconds
-    val limit_us = Real.toLargeInt IEEEReal.TO_ZERO whole * 1000000 +
-                   Real.toLargeInt IEEEReal.TO_ZERO (frac * 1000000.0)
-  in
-  (scan_config := SOME {dir = dir, limit_us = limit_us};
+fun install_scan dir =
+  (scan_config := SOME dir;
+   HolbuildProbePoints.first_failure_ready := scan_write "0.point";
    HolbuildRuntime.is_scan_export_rejection := is_scan_export_rejection;
    HolbuildRuntime.on_scan_interrupt := (fn () => if scanning () then scan_write "stop" "interrupted" else ());
    ignore (Listener.remove_listener Theory.delta_hook scan_export_hook);
    Theory.register_hook (scan_export_hook,
      fn TheoryDelta.ExportTheory _ => if scanning () then raise Fail "failure scan cannot export" else ()
       | _ => ()))
-  end
 
 fun scan_print_budget () =
-  case scan_deadline () of
+  case !scan_limit of
       SOME deadline =>
         let val remaining_us = LargeInt.max (0, LargeInt.min (5000000, deadline - Time.toMicroseconds (Time.now ())))
         in Real.fromLargeInt remaining_us / 1000000.0 end
@@ -1414,8 +1410,8 @@ fun wait_failure_ready timeout path =
     val _ = hol_failure_ready_ref := true
   in await () end
 
-fun pause_failure_save () =
-  case OS.Process.getEnv "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE" of
+fun pause_failure_save_for variable =
+  case OS.Process.getEnv variable of
       NONE => ()
     | SOME dir =>
         let
@@ -1427,6 +1423,8 @@ fun pause_failure_save () =
           HolbuildCheckpointSaveRuntime.write_text_atomically (OS.Path.concat (dir, "reached")) "";
           wait ()
         end
+
+fun pause_failure_save () = pause_failure_save_for "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE"
 
 fun print_failure_exception e =
   let
@@ -1521,7 +1519,12 @@ fun fork_edit_failure path save =
 
 fun save_edit_failure e save =
   case OS.Process.getEnv "HOLBUILD_EDIT_FAILURE" of
-      NONE => Option.app (fn run => run ()) save
+      NONE =>
+        Option.app (fn run =>
+          if isSome (!scan_config) andalso not (scanning ()) then
+            let val (_, persist) = HolbuildProbePoints.prepare_failure_points run
+            in pending_scan_point := SOME persist end
+          else run ()) save
     | SOME path =>
         if not (!edit_failure_open) orelse not (reportable_failure e) orelse isSome (!pending_edit_failure) then ()
         else
@@ -1604,7 +1607,7 @@ fun probe_point_at live_failure kind path span note saved count goals =
              (#contents buffer) ())
           val goal =
             ((case if failure_preview then !scan_config else NONE of
-                  SOME {dir, ...} =>
+                  SOME dir =>
                     if interrupted orelse !scan_probe_interrupted then omitted
                     else (case scan_probe_preview dir render of
                               SOME text => text
@@ -1613,7 +1616,7 @@ fun probe_point_at live_failure kind path span note saved count goals =
              handle Interrupt => raise Interrupt
                   | e => HolbuildProbePoints.end_run e)
           val continuation_ok =
-            if failure_preview andalso
+            if failure_preview andalso not (scanning ()) andalso
                Option.isSome (!active_plan_ref) andalso
                failed_prefix_save_eligible proof_kind prefix_path attrs andalso
                !theorem_epoch_ref = !theory_epoch_ref
@@ -1631,14 +1634,42 @@ fun probe_point_at live_failure kind path span note saved count goals =
                 {label = "probe_point", default_share = false, path = save_path, ok_text = ok_text,
                  depth = if !failed_prefix_resume_active_ref then depth - 1 else depth}))
         in
-          HolbuildProbePoints.report live_failure
-            {kind = kind, decl = name, decl_start = start, path = path_text path,
-             span = span, goal_count = count, goal = goal, note = note}
-            {save = Option.map save saved, continuation_ok = continuation_ok,
-             state = Option.map (fn state => fn () => saved_state state) saved}
+          let
+            val point = {kind = if scanning () then "scan-failed" else kind,
+                         decl = name, decl_start = start, path = path_text path,
+                         span = span, goal_count = count, goal = goal, note = note}
+          in
+            if scanning () then
+              Option.app (fn state =>
+                let
+                  val index = Int.toString (length (!scan_assumptions))
+                  fun ready line =
+                    let
+                      val name = index ^ ".point"
+                      val dir = valOf (!scan_config)
+                      val path = OS.Path.concat (dir, name)
+                      fun await () =
+                        if failure_marker_exists path then
+                          (check_scan_limit (Time.now ()); OS.Process.sleep (Time.fromMilliseconds 1); await ())
+                        else ()
+                    in check_scan_limit (Time.now ()); scan_write name line; await () end
+                  fun persist target =
+                    (check_scan_limit (Time.now ());
+                     pause_failure_save_for "HOLBUILD_TEST_SCAN_SAVE_PAUSE";
+                     save state target)
+                in HolbuildProbePoints.record_scan_failure point
+                     {dir = OS.Path.concat (valOf (!scan_config), "points"),
+                      assumed = rev (!scan_assumptions), skipped = [], save = persist, ready = ready} end) saved
+            else HolbuildProbePoints.report live_failure point
+              {save = Option.map save saved, continuation_ok = continuation_ok,
+               state = Option.map (fn state => fn () => saved_state state) saved}
+          end
         end
 
 val probe_point = probe_point_at false
+
+fun failure_points_enabled () =
+  HolbuildProbePoints.enabled () orelse HolbuildProbePoints.scan_points_enabled ()
 
 (* The tactic text a step's span covers. *)
 fun step_source (start_pos, end_pos) =
@@ -1697,7 +1728,7 @@ fun note_first_scan_failure () =
 fun probe_failed_step e note outer ({path, span, goals, application, reported} : failed_step) =
   let
     val _ = note_first_scan_failure ()
-    val _ = Option.app HolbuildProbePoints.report_failed_execution reported
+    val _ = if scanning () then () else Option.app HolbuildProbePoints.report_failed_execution reported
     val _ = failed_point_emitted_ref := true
     fun save () =
       case outer of
@@ -1706,7 +1737,14 @@ fun probe_failed_step e note outer ({path, span, goals, application, reported} :
         | SOME (state as {path = outer_path, goals = outer_goals, focus, ...}) =>
             (probe_point "failed" path span "outer-combinator" NONE (length goals) goals;
              probe_point "continuation" outer_path NONE "" (SOME state) focus (take_goals focus outer_goals))
-  in save_edit_failure e (SOME save) end
+  in
+    if scanning () then
+      pending_scan_point := SOME (fn () =>
+        probe_point "failed" path span note
+          (SOME {path = path, goals = goals, focus = length goals, application = application})
+          (length goals) goals)
+    else save_edit_failure e (SOME save)
+  end
 
 (* A structural step that fails (selected goals left open, a case count that
    does not match) is a failing step of the proof too: it is reported as a
@@ -1716,7 +1754,7 @@ fun probe_failed_step e note outer ({path, span, goals, application, reported} :
    it failed (a body that left goals open, a repeat that reached its guard),
    and is empty when the step had done nothing. *)
 fun probe_structural_failure reported note path proof_step e =
-  if not (HolbuildProbePoints.enabled ()) then ()
+  if not (failure_points_enabled ()) then ()
   else
     let
       val {goals, generated_count, ...} = active_focus_snapshot "structural" handle _ =>
@@ -1736,7 +1774,7 @@ fun probe_structural_failure reported note path proof_step e =
 (* A leaf whose tactic cannot be constructed fails the proof before its first
    step: the point is that leaf, with the state of the proof's start. *)
 fun probe_construction_failure reported path proof_step e =
-  if not (HolbuildProbePoints.enabled ()) then ()
+  if not (failure_points_enabled ()) then ()
   else
     let
       val goals = history_top_goals () handle _ => []
@@ -1902,7 +1940,7 @@ fun print_first_scan_failure kind name e =
 
 fun scan_diagnostic e diagnostic =
   case (!theorem_info_ref, !scan_config) of
-      (SOME (kind, name, _, _, _, _, _, _, _, start), SOME {dir, ...}) =>
+      (SOME (kind, name, _, _, _, _, _, _, _, start), SOME dir) =>
         let
           val at = case !scan_failure_at of SOME at => at | NONE => Time.now ()
           val _ = check_scan_limit at
@@ -1937,14 +1975,14 @@ fun scan_diagnostic e diagnostic =
               if interrupted then scan_write "stop" "interrupted" else ();
               write "" report;
               await ();
-              if terminal orelse interrupted then OS.Process.exit OS.Process.failure else ()
+              if terminal orelse interrupted then OS.Process.exit OS.Process.failure else flush_scan_point ()
             end) (!scan_report)
         end
     | _ => diagnostic ()
 
 fun save_with_failure_diagnostic e probe diagnostic =
   if scanning () then
-    scan_diagnostic e diagnostic
+    (probe (); scan_diagnostic e diagnostic)
   else
     let
       val follows = scan_candidate e
@@ -1956,7 +1994,7 @@ fun save_with_failure_diagnostic e probe diagnostic =
           | _ => false
       val _ = if streams then note_first_scan_failure () else ()
       val _ = probe ()
-      fun report () = if streams then scan_diagnostic e diagnostic else diagnostic ()
+      fun report () = ((if streams then scan_diagnostic e diagnostic else diagnostic ()); flush_scan_point ())
       fun save_prefix () = timed_hol_phase "holsave" (fn () =>
         (* A standalone prefix save shortens the loaded heap hierarchy. *)
         if follows andalso isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()) then
@@ -1983,7 +2021,7 @@ fun emit_step_failure_diagnostic label goals here outer e =
    combinator that chose it.  raise_body_timeout saves one where the outermost
    combinator started the body instead. *)
 fun report_step_failure_with_goals label goals e =
-  let val here = if HolbuildProbePoints.enabled () then SOME (failed_step_now goals) else NONE
+  let val here = if failure_points_enabled () then SOME (failed_step_now goals) else NONE
       val _ = step_failure_reported_ref := true
       val _ = case e of Interrupt => () | _ => Option.app (replay_failure "") here
       fun terminal_body_failure () =
@@ -2014,7 +2052,7 @@ fun report_finish_failure name plan e =
            String.concat ["holbuild failed to print goal state: ", General.exnMessage print_e, "\n"]))
     val last = length plan - 1
     fun probe () =
-      if HolbuildProbePoints.enabled () andalso last >= 0 andalso not (!failed_point_emitted_ref)
+      if failure_points_enabled () andalso last >= 0 andalso not (!failed_point_emitted_ref)
       then probe_failed_step e "after-failure" NONE
              {path = [HolbuildProofIr.PathStep last], span = SOME (0, size (!active_tactic_text_ref)),
               goals = (history_top_goals () handle _ => []), application = "finish " ^ name, reported = NONE}
@@ -3034,7 +3072,7 @@ fun admit_scan_failure name goal e =
       else stop_scan (scan_terminal_reason e)
   in
     case (goal, !scan_report, !scan_config) of
-        (SOME g, SOME {at, goals, ...}, SOME {limit_us, ...}) =>
+        (SOME g, SOME {at, goals, ...}, SOME dir) =>
           if not (scan_candidate e) then fail ()
           else
             let
@@ -3043,10 +3081,13 @@ fun admit_scan_failure name goal e =
                   (finish_edit_failure false NONE;
                    (!HolbuildRuntime.on_edit_script_failure) ();
                    HolbuildProbePoints.finish_declarations ();
-                   HolbuildProbePoints.load NONE;
+                   HolbuildProbePoints.enter_scan ();
                    if #interrupted goals orelse !scan_probe_interrupted then stop_scan "interrupted" else ();
                    scan_started := SOME at;
-                   scan_write "deadline" (LargeInt.toString (Time.toMicroseconds at + limit_us)))
+                   let
+                     val input = TextIO.openIn (OS.Path.concat (dir, "deadline"))
+                     val limit = TextIO.inputAll input before TextIO.closeIn input
+                   in scan_limit := LargeInt.fromString limit; scan_write "running" "" end)
                 else ()
               val _ = check_scan_limit (Time.now ())
             in
@@ -3628,8 +3669,12 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    Theory.register_hook ("HolbuildProofRuntime.theory_epoch",
                          fn _ => theory_epoch_ref := Int.+ (!theory_epoch_ref, 1));
    scan_started := NONE;
+   scan_limit := NONE;
    scan_config := NONE;
    scan_assumptions := [];
+   pending_scan_point := NONE;
+   HolbuildProbePoints.scan_capture := NONE;
+   HolbuildProbePoints.first_failure_ready := (fn _ => ());
    scan_failure_at := NONE;
    scan_probe_interrupted := false;
    scan_report := NONE;
