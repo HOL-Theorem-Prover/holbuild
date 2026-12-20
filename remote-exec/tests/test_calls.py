@@ -2969,7 +2969,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
     handoff = os.environ.get("HOLBUILD_TEST_CALL_HANDOFF")
     verdict = {
         "verdict": "failed" if handle else "passed", "action": fields["action"], "file": fields["file"],
-        "record": fields["record"], "prepare": False, "detail": "", "execution_rows": "",
+        "record": fields["record"], "prepare": fields["prepare"] == "true", "detail": "", "execution_rows": "",
         "statistics": {"phases_ms": {"admit": 1}, "executions": 0},
     }
     if handle:
