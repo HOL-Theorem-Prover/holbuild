@@ -84,13 +84,13 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
         val recording = TheoryActions.start_in_background
                           (fn () => HolbuildToolchain.time_phase "remote_exec.record_pending" record)
         val done = ref []
-        val {result, logs, seen, misfit, ...} =
+        val {result, logs, names, seen, misfit} =
           (HolbuildRemoteExec.while_followed url batch_id (fn () =>
              HolbuildRemoteBuildFollow.collect url batch_id
                {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore})
            before ignore (#wait recording ()))
           handle e => (#stop recording (); #stop spans (); drop_ahead (#stop planning); raise e)
-        val collected = {result = result, logs = logs, seen = seen, misfit = misfit, done = !done}
+        val collected = {result = result, logs = logs, names = names, seen = seen, misfit = misfit, done = !done}
         (* Matching recorded inputs let a terminal proof failure report before planning. *)
         val _ =
           case result of
@@ -199,6 +199,25 @@ fun target_theories plan =
     (HolbuildBuildPlan.root_nodes plan)
 
 fun target_keys plan keys = map (HolbuildBuildPlan.input_key_for keys) (target_theories plan)
+
+fun warn_unmatched_log names key =
+  Base.warn ("could not fetch the remote build log for " ^
+    Option.getOpt (Redblackmap.peek (names, key), key) ^ " (could not match the action to the build plan)")
+
+fun logs_in_plan find names logs =
+  let
+    fun match (key, hash) =
+      let val matches =
+        case find key of
+            SOME node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript
+          | NONE => false
+      in
+        if matches then true
+        else (if Option.isSome hash then warn_unmatched_log names key else (); false)
+      end
+  in
+    List.filter match logs
+  end
 
 (* --wait-for-heaps: the shared heap each target theory's last fleet result
    named is restorable from the remote cache. *)
@@ -427,23 +446,23 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         val fast_downloads = Scheduling.start_remote_exec_prefetch build_options project node_with_input_key jobs []
         fun finish fast skip in_batch batch_id =
           let
-            val ((outcome, progress), batch_logs, seen_logs, misfit, settled, failure_spans, early) =
+            val ((outcome, progress), batch_logs, names, seen_logs, misfit, settled, failure_spans, early) =
               case if fast then fast_followed else NONE of
                   NONE => follow_live in_batch batch_id
-                | SOME {result, logs, seen, misfit, done} =>
+                | SOME {result, logs, names, seen, misfit, done} =>
                     (record_pending ();
                      (* A passed batch's outputs download while its logs restore. *)
                      List.app (HolbuildRemoteBuildFollow.note_done build_options node_with_input_key
                                  (case result of (HolbuildRemoteExec.Done, _) => #add fast_downloads | _ => ignore))
                        (Base.unique_strings done);
-                     (result, logs, seen, misfit,
+                     (result, logs, names, seen, misfit,
                       Option.map (fn {settled, ...} => HolbuildToolchain.time_phase "remote_exec.settled" settled) fast_settled,
                       {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
             val failed =
               case outcome of
                   HolbuildRemoteExec.Failed (_, failures) => map #input_key failures
                 | _ => []
-            val logs = collect_logs batch_logs seen_logs failed
+            val logs = collect_logs (logs_in_plan node_with_input_key names batch_logs) seen_logs failed
             (* Whatever follows (a restore, a resubmission, a local build)
                doesn't overlap the span analysis; its results stay readable. *)
             val _ = #stop failure_spans ()
@@ -647,20 +666,11 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           HolbuildRemoteExec.while_followed url batch_id (fn () =>
             HolbuildRemoteBuildFollow.collect url batch_id {on_done = ignore, note_failure = ignore, on_failure = ignore})
         val pending = ref (List.filter (Option.isSome o #2) logs)
-        fun warn_unmatched (key, _) =
-          Base.warn ("could not fetch the remote build log for " ^
-            Option.getOpt (Redblackmap.peek (names, key), key) ^ " (could not match the action to the build plan)")
         fun restore_logs (options, plan, keys) =
           let
-            val find = Scheduling.node_with_input_key plan keys
-            fun planned (key, _) =
-              case find key of
-                  SOME node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript
-                | NONE => false
-            val (matched, unmatched) = List.partition planned (!pending)
+            val matched = logs_in_plan (Scheduling.node_with_input_key plan keys) names (!pending)
           in
             pending := matched;
-            List.app warn_unmatched unmatched;
             Scheduling.restore_finished_build_logs {require_marked = false} options project plan keys matched;
             pending := []
           end
@@ -682,7 +692,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           else Base.warn (ended ^ "; building locally");
           write_pending_plan ();
           execute_build restore_logs ())
-         handle e => (List.app warn_unmatched (!pending); raise e))
+         handle e => (List.app (warn_unmatched_log names o #1) (!pending); raise e))
       end
   in
     case (HolbuildBuildPlan.generated_source_owners plan, detach, attach) of

@@ -1785,18 +1785,17 @@ fun download_remote_log log log_sha256 =
               | _ => (Base.remove_file log; NONE))
    handle e => (Base.remove_file log; raise e))
 
-fun fetch_log required log log_sha256 =
-  Option.map (fn path => (if required orelse !Base.show_probe_handles then hold_probe_log required path else (); path))
-    (download_remote_log log log_sha256)
+fun retain_log_probes required path =
+  (if required orelse !Base.show_probe_handles then hold_probe_log required path else (); path)
 
-fun fetch_build_log required project node log_sha256 =
-  fetch_log required
-    (Checkpoints.current_build_log
-      (Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)))
-    log_sha256
+fun fetch_remote_log log log_sha256 =
+  Option.map (retain_log_probes false) (download_remote_log log log_sha256)
 
-val fetch_remote_log = fetch_log false
-val fetch_remote_build_log = fetch_build_log false
+fun build_log_path project node =
+  Checkpoints.current_build_log
+    (Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node))
+
+fun fetch_remote_build_log project node = fetch_remote_log (build_log_path project node)
 
 (* Name an unassigned batch log by its validated hash, leaving theory logs alone. *)
 fun fetch_remote_batch_log project log_sha256 =
@@ -1823,35 +1822,34 @@ fun report_batch_log project theory log_sha256 =
 fun marked_node options project node =
   ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
 
-fun warn_missing_build_log node =
-  Base.warn ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node)
+fun build_log_theory node = Base.package node ^ ":" ^ Base.logical_name node
 
-fun fetch_optional_build_log project node sha =
+fun fetch_completed_build_log {required, marked} project node sha =
   let
-    fun warn () = (warn_missing_build_log node; NONE)
+    val missing = "could not fetch the remote build log for " ^ build_log_theory node
+    fun failed e = (Base.warn missing; if required then raise e else NONE)
+    val downloaded =
+      (case download_remote_log (build_log_path project node) sha of
+           path as SOME _ => path
+         | NONE => raise Base.Error missing)
+      handle e as HolbuildRemoteCache.Unavailable _ => failed e
+           | e as Base.Error _ => failed e
+           | e as OS.SysErr _ => failed e
+           | e as IO.Io _ => failed e
   in
-    (case fetch_remote_build_log project node sha of
-         SOME path => SOME path
-       | NONE => warn ())
-    handle HolbuildRemoteCache.Unavailable _ => warn ()
-         | Base.Error _ => warn ()
-         | OS.SysErr _ => warn ()
-         | IO.Io _ => warn ()
+    Option.map (retain_log_probes marked) downloaded
   end
 
-fun attempt_log_restores node_for restore items =
+fun attempt_log_restores restore items =
   let
     val results = Array.array (length items, (NONE, NONE))
     val indexed = ListPair.zip (List.tabulate (length items, fn i => i), items)
     fun attempt item =
-      let fun missing e = (warn_missing_build_log (node_for item); (NONE, SOME e))
-      in
-        (restore item, NONE)
-        handle e as Base.Error _ => missing e
-             | e as HolbuildRemoteCache.Unavailable _ => missing e
-             | e as OS.SysErr _ => missing e
-             | e as IO.Io _ => missing e
-      end
+      (restore item, NONE)
+      handle e as Base.Error _ => (NONE, SOME e)
+           | e as HolbuildRemoteCache.Unavailable _ => (NONE, SOME e)
+           | e as OS.SysErr _ => (NONE, SOME e)
+           | e as IO.Io _ => (NONE, SOME e)
   in
     ProofSetup.parallel_all remote_probe_width (fn (i, item) => Array.update (results, i, attempt item)) indexed;
     Array.foldr op:: [] results
@@ -1871,19 +1869,15 @@ fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_opt
     val nodes = List.foldl
       (fn (node, table) => Redblackmap.insert (table, HolbuildBuildPlan.input_key_for keys node, node))
       (Redblackmap.mkDict String.compare) theories
-    (* A marked target that passed has its handles in this log only. *)
-    fun require node sha =
-      case fetch_build_log true project node sha of
-          SOME _ => ()
-        | NONE => raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node)
     fun reported (key, sha) =
       Option.mapPartial (fn node => Option.map (fn hash => (node, hash)) sha) (Redblackmap.peek (nodes, key))
+    (* A marked target that passed has its handles in this log only. *)
     fun restore (node, sha) =
-      if require_marked andalso marked_node options project node then (require node sha; SOME ())
-      else Option.map (fn _ => ()) (fetch_optional_build_log project node sha)
+      let val marked = require_marked andalso marked_node options project node
+      in fetch_completed_build_log {required = marked, marked = marked} project node sha end
   in
     Base.detail_time_phase "build.remote_failure.finished_logs"
-      (fn () => ignore (completed_log_restores (attempt_log_restores #1 restore (List.mapPartial reported logs))))
+      (fn () => ignore (completed_log_restores (attempt_log_restores restore (List.mapPartial reported logs))))
   end
 
 (* Logs belong to this execution, not the cached theory entry. *)
@@ -1903,24 +1897,20 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
         val required = required_log node
         val key = HolbuildBuildPlan.input_key_for keys node
         val reported = Redblackmap.peek (log_table, key)
-        val reported_sha = Option.join reported
-        val fetch = if required then fetch_build_log (marked node) project node else fetch_optional_build_log project node
       in
-        case Option.mapPartial fetch reported_sha of
+        case Option.join reported of
             NONE =>
               if required then
                 raise Base.Error
-                  ((if Option.isSome reported then "could not fetch the remote build log for "
-                    else "remote batch did not execute the required theory ") ^ Base.package node ^ ":" ^ Base.logical_name node)
+                  ((if Option.isSome reported then "remote batch reported no log hash for required theory "
+                    else "remote batch did not execute the required theory ") ^ build_log_theory node)
               else NONE
-          | SOME path =>
+          | SOME sha =>
               let
-                val ran = required andalso
-                  (case reported_sha of
-                       SOME sha => List.exists (fn run => run = (key, sha)) runs
-                     | NONE => false)
+                val ran = required andalso List.exists (fn run => run = (key, sha)) runs
               in
-                SOME (node, traced, path, ran)
+                Option.map (fn path => (node, traced, path, ran))
+                  (fetch_completed_build_log {required = required, marked = required andalso marked node} project node sha)
               end
       end
     (* Check all required logs before printing any trace: a missing one may
@@ -1939,8 +1929,8 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
     fun optional_log node =
       not (required_log node) andalso
       Redblackmap.inDomain (log_table, HolbuildBuildPlan.input_key_for keys node)
-    val required_results = attempt_log_restores (fn node => node) restore (List.filter required_log theories)
-    val optional_results = attempt_log_restores (fn node => node) restore (List.filter optional_log theories)
+    val required_results = attempt_log_restores restore (List.filter required_log theories)
+    val optional_results = attempt_log_restores restore (List.filter optional_log theories)
     val restored = completed_log_restores (required_results @ optional_results)
     fun note_run (node, _, path, ran) =
       let val key = HolbuildBuildPlan.input_key_for keys node

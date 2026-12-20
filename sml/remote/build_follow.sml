@@ -16,7 +16,6 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
   let
     val logs = ref (Redblackmap.mkDict String.compare)
     val names = ref (Redblackmap.mkDict String.compare)
-    (* Cancellation can omit the log from an earlier attempt. *)
     val seen = ref (Redblackmap.mkDict String.compare)
     val misfit = ref false
     fun on_change ({key, theory, state, failure, log, detail, rebuilt, previous_execution_log} :
@@ -26,9 +25,12 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
           (names := Redblackmap.insert (!names, key, theory);
            logs := Redblackmap.insert (!logs, key, hash))
         fun remember_previous () = Option.app (remember o SOME) previous_execution_log
+        (* Compare late results to the last hash seen before cancellation. *)
+        val seen_log =
+          if state = "cancelled" then Option.mapPartial #2 (Redblackmap.peek (!seen, key))
+          else log
       in
-        if state = "cancelled" then ()
-        else seen := Redblackmap.insert (!seen, key, (state, log));
+        seen := Redblackmap.insert (!seen, key, (state, seen_log));
         (case state of
              "done" => (on_done key;
                         if Option.isSome log orelse rebuilt = SOME 1 then remember log
@@ -216,14 +218,14 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
           else ()
       in
         let
-          val {result, logs, seen, misfit, ...} =
+          val {result, logs, names, seen, misfit} =
             collect url batch_id
               {on_done = note_done build_options node_with_input_key add, note_failure = note_first_failure,
                on_failure = queue_failure}
           val settled = HolbuildToolchain.time_phase "remote_exec.settled" stop_all
         in
           HolbuildToolchain.time_phase "remote_exec.report" (#drain early_pool);
-          (result, logs, seen, misfit, settled, failure_spans, early)
+          (result, logs, names, seen, misfit, settled, failure_spans, early)
         end
         handle e => stop_on_error e
       end)

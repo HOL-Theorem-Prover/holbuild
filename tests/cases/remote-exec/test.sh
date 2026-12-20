@@ -1910,6 +1910,11 @@ for completion in hashless replaced cached legacy-peer attached-cache; do
       [[ ! -e "$local_log" ]] || { echo "a hashless execution left a stale build log" >&2; exit 1; } ;;
     *) cmp "$tmpdir/resubmitted-first.log" "$local_log" ;;
   esac
+  if [[ $completion == hashless ]]; then
+    run execution-log-required 75 build --remote-exec "$coordinator" --remote-only --attach "$batch" --force=theory BTheory
+    require_grep_count 1 '^holbuild: warning: could not fetch the remote build log for rxf:BTheory' "$tmpdir/execution-log-required.log"
+    require_grep 'reported no log hash for required theory rxf:BTheory' "$tmpdir/execution-log-required.log"
+  fi
 done
 
 # One missing required log, or cancellation, must still account for a
@@ -1931,16 +1936,34 @@ for outcome in done cancelled disconnected; do
   require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/finished-logs-$outcome.log"
   cmp "$tmpdir/finished-ancestor.log" "$force_a_log"
 done
+for outcome in done disconnected; do
+  {
+    record_action "$force_a_key" rxf:ATheory done null "$force_a_sha" '{"rebuilt":1}'
+    record_action "$key" rxf:BTheory done null "$first_sha" '{"rebuilt":1}'
+    if [[ $outcome == done ]]; then
+      printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
+    fi
+  } > "$state/$batch.events"
+  rm -f "$force_a_log" "$local_log"
+  if [[ $outcome == done ]]; then expected=0; else expected=75; fi
+  run "narrow-attach-$outcome" "$expected" build --remote-exec "$coordinator" --remote-only --attach "$batch" ATheory
+  require_grep_count 1 'could not fetch the remote build log for rxf:BTheory.*could not match the action to the build plan' "$tmpdir/narrow-attach-$outcome.log"
+  cmp "$tmpdir/finished-ancestor.log" "$force_a_log"
+  require_no_file "$local_log"
+done
 rm "$state/$batch.events"
 
 # Scripted batches for a forced target whose first batch fails for
 # resubmission: only a done with its own log, from the latest batch that
 # reported the action, marks it.  B's log comes from the first batch each time.
-for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted"; do
+for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   {
     record_action "$key" rxf:BTheory "$first" null "$first_sha"
+    if [[ $name == cancelled-requeue ]]; then
+      record_action "$key" rxf:BTheory cancelled null ""
+    fi
     printf '{"type": "batch", "state": "failed", "failure": "resubmit: an action is still missing theory %s after 3 attempts"}\n' "$key"
   } > "$state/b$((n + 1)).events"
   {
@@ -2547,6 +2570,7 @@ in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coord
 rm "$state/keep-going" "$state/strip-probe-block"
 expect_exit marked-good-unchecked 1 "$status"
 require_grep "has no probe-points block" "$tmpdir/marked-good-unchecked.log"
+require_no_grep "could not fetch the remote build log for rxmarkedfailures:GoodTheory" "$tmpdir/marked-good-unchecked.log"
 require_no_grep "building.*locally" "$tmpdir/marked-good-unchecked.log"
 require_no_grep "Failed to prove theorem" "$tmpdir/marked-good-unchecked.log"
 
