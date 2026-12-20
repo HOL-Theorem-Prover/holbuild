@@ -2241,14 +2241,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   in
                     case picked of
                         NONE => replay ()
-                      | SOME ({resume, modules, parents, reference} : Shared.Checked.edit_state) =>
+                      | SOME ({resume, modules, parents, id} : Shared.Checked.edit_state) =>
                           let
                             val started = Time.now ()
                             fun record_modules () = phases :=
                               ("editmodules", Time.toMilliseconds (Time.- (Time.now (), started))) :: !phases
                           in
                             HolbuildSavedPoint.with_modules check_cancelled NONE (Actions.resume_chain resume) modules
-                              (fn () => (record_modules (); used_edit_state := SOME reference; start_parent_checks parents; execute (SOME resume)))
+                              (fn () => (record_modules (); used_edit_state := SOME id; start_parent_checks parents; execute (SOME resume)))
                             handle HolbuildSavedPoint.Unavailable _ => (record_modules (); replay ())
                           end
                   end

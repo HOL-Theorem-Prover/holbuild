@@ -449,7 +449,7 @@ sig
   type module_references
   datatype state_kind = Context of ProofSetup.proof_timeouts | FailedStep of ProofSetup.proof_timeouts |
                         FailedPoint of ProofSetup.proof_timeouts | Hole
-  type state = {start : int, boundary : int, prefix : string, reference : string,
+  type state = {start : int, boundary : int, prefix : string, reference : string, id : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : module_references}
   type declaration = {start : int, boundary : int, prefix : string, elapsed_us : LargeInt.int,
@@ -479,7 +479,7 @@ sig
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
      heap_key : string, declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts} -> state option
   type edit_state =
-    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list, reference : string}
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list, id : string}
   val with_edit_resume : slot -> string ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string, heap_key : string,
      declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts,
@@ -512,7 +512,7 @@ struct
   datatype module_references = SavedModules of Substring.substring | NewModules of TheoryActions.module_reference list
   datatype state_kind = Context of ProofSetup.proof_timeouts | FailedStep of ProofSetup.proof_timeouts |
                         FailedPoint of ProofSetup.proof_timeouts | Hole
-  type state = {start : int, boundary : int, prefix : string, reference : string,
+  type state = {start : int, boundary : int, prefix : string, reference : string, id : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : module_references}
   type declaration = {start : int, boundary : int, prefix : string, elapsed_us : LargeInt.int,
@@ -628,9 +628,16 @@ struct
       let
         val deps_key = required lines "deps_key"
         val deps_output_key = required lines "deps_output_key"
+        fun context_id (row, ids) =
+          case map decode (row_fields row) of
+              [prefix, id] => Binarymap.insert (ids, prefix, id)
+            | _ => raise Base.Error "invalid checked context ID"
+        val context_ids = foldl context_id (Binarymap.mkDict String.compare) (index_rows lines "context-id")
+        fun state_id (Context _) prefix reference = getOpt (Binarymap.peek (context_ids, prefix), reference)
+          | state_id _ _ reference = reference
         fun state kind [start, boundary, prefix, reference, parents, files, modules] =
           {start = number (decode start), boundary = number (decode boundary),
-           prefix = decode prefix, reference = decode reference,
+           prefix = decode prefix, reference = decode reference, id = state_id kind (decode prefix) (decode reference),
            kind = kind, deps_key = deps_key, deps_output_key = deps_output_key,
            parents = unpack parse_parent (decode parents), files = unpack parse_parent (decode files),
            modules = SavedModules modules} : state
@@ -757,7 +764,7 @@ struct
 
   fun bindings pairs = Protocol.join (map parent_text pairs)
 
-  fun state_row (state : state) =
+  fun state_rows (state : state) =
     let
       fun timed kind ({normal, heavy} : ProofSetup.proof_timeouts) =
         (kind, [TheoryCache.timeout_text normal ^ ":" ^ TheoryCache.timeout_text heavy])
@@ -772,10 +779,13 @@ struct
             SavedModules text => Substring.string text
           | NewModules refs => Protocol.escape (Protocol.join
               (map (fn {id, digest, file} => Protocol.join [id, digest, file]) refs))
+      val identity =
+        if #id state = #reference state then []
+        else [row "context-id" [#prefix state, #id state]]
     in
-      row kind (timeout @
+      (row kind (timeout @
         [Int.toString (#start state), Int.toString (#boundary state), #prefix state, #reference state,
-         bindings (#parents state), bindings (#files state)]) ^ " " ^ modules
+         bindings (#parents state), bindings (#files state)]) ^ " " ^ modules) :: identity
     end
 
   fun input_rows ({action_parts = {head, tail}, spec_parts, scratch_hashes, deps} : inputs) =
@@ -804,7 +814,8 @@ struct
                     "prefix_complete=" ^ Bool.toString prefix_complete, "untimed=" ^ String.concatWith "," untimed] @
           (case heap_key of SOME heap => ["heap_key=" ^ heap] | NONE => []) @
           (case preload_family of SOME heap => ["preload_family=" ^ heap] | NONE => []) @
-          ["runtime=" ^ runtime] @ getOpt (Option.map input_rows inputs, []) @ map state_row contexts @ map state_row points @ map declaration_row declarations)
+          ["runtime=" ^ runtime] @ getOpt (Option.map input_rows inputs, []) @
+          List.concat (map state_rows (contexts @ points)) @ map declaration_row declarations)
     in write path index end
 
   val write_index = write_index_with HolbuildFileUtil.write_text_atomic
@@ -880,7 +891,7 @@ struct
                   else raise Base.Error "probe point generation has a different source name"
           val kind = if hole then Hole
                      else if isSome continuation_ok then FailedStep timeouts else FailedPoint timeouts
-        in {start = start, boundary = start, prefix = "", reference = reference, kind = kind,
+        in {start = start, boundary = start, prefix = "", reference = reference, id = reference, kind = kind,
             deps_key = #deps_key action, deps_output_key = deps_output_key,
             parents = parents, files = map (fn sha => ("state", sha)) states, modules = NewModules []} end
       fun point line =
@@ -894,7 +905,7 @@ struct
     in List.mapPartial point handles @ map (fn (start, reference) => saved start reference false) continuations end
 
   type edit_state =
-    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list, reference : string}
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list, id : string}
 
   fun with_edit_resume (slot as {store, ...} : slot) base
         {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeouts, theorem_checkpoints,
@@ -904,10 +915,10 @@ struct
         let
           val family = #family prior
           fun path sha = TheoryActions.store_path store family sha
-          fun resume_context (state as {boundary, files, parents, reference, ...} : state) =
+          fun resume_context (state as {boundary, files, parents, id, ...} : state) =
             let val {restored, deps_heap} = TheoryActions.checked_context_ancestry path files
             in SOME ({resume = TheoryActions.CheckedContext {boundary = boundary, chain = restored, deps_heap = deps_heap},
-                      modules = state_modules state, parents = parents, reference = reference} : edit_state)
+                      modules = state_modules state, parents = parents, id = id} : edit_state)
             end handle Base.Error _ => NONE
           fun context_resume () =
             let
@@ -939,7 +950,7 @@ struct
                               in (start, SOME {resume = TheoryActions.CheckedFailedPoint
                                 {start = start, chain = chain, deps_heap = deps_heap, timeouts = timeouts,
                                  source_name_key = source_name_key, continuation_ok = ok},
-                               modules = modules, parents = parents, reference = reference}) end
+                               modules = modules, parents = parents, id = reference}) end
                             else best
                         | NONE => best
                     end handle CheckpointStorage.UnusableState _ => best
@@ -1003,7 +1014,7 @@ struct
               let
                 val retained : state =
                   {start = start, boundary = boundary, prefix = prefix_key action prefix,
-                   reference = state, kind = Context timeouts, deps_key = #deps_key record,
+                   reference = state, id = state, kind = Context timeouts, deps_key = #deps_key record,
                    deps_output_key = #deps_output_key record, parents = parents, files = files,
                    modules = NewModules modules}
                 fun kept (d : declaration) =
@@ -1072,7 +1083,7 @@ struct
         matches_request prior heap_key runtime andalso
         #deps_key prior = #deps_key action andalso #deps_output_key prior = deps_output_key
       fun context ({start, boundary, prefix, state, files, modules} : TheoryActions.context_reference) =
-        {start = start, boundary = boundary, prefix = prefix_key action prefix, reference = state,
+        {start = start, boundary = boundary, prefix = prefix_key action prefix, reference = state, id = state,
          deps_key = #deps_key action, deps_output_key = deps_output_key, files = files,
          modules = NewModules modules, kind = Context timeouts,
          parents = valOf (Binarymap.peek (context_parents, start))} : state
@@ -1097,19 +1108,19 @@ struct
                   then carry_failed_steps store previous (#points prior) action theorem_checkpoints timeouts points evidence
                   else []
                 fun transfer copy ({start, boundary, prefix, kind, deps_key, deps_output_key, parents, modules,
-                                    files, reference} : state) : state option =
+                                    files, reference, id} : state) : state option =
                   let val (reference, files) = copy (reference, files)
                   in SOME {start = start, boundary = boundary, prefix = prefix, kind = kind, deps_key = deps_key,
                            deps_output_key = deps_output_key, parents = parents, modules = modules,
-                           files = files, reference = reference} end
+                           files = files, reference = reference, id = id} end
                   handle CheckpointStorage.UnusableState _ => NONE
-                fun copy_context (reference, files) =
+                fun copy_context (_, files) =
                   let
                     val (sidecars, states) = List.partition (String.isSuffix ".ok" o #1) files
                     val chain = map (TheoryActions.store_path store previous o #2) states
                     val shas = map Path.file (publish_chain chain)
                     val _ = List.app (TheoryActions.carry_checked_blob store previous family o #2) sidecars
-                  in (reference, ListPair.zipEq (map #1 states, shas) @ sidecars) end
+                  in (hd shas, ListPair.zipEq (map #1 states, shas) @ sidecars) end
                 fun copy_point (reference, _) =
                   let val shas = TheoryActions.carry_probe_generation store previous family publish_chain reference
                   in (reference, map (fn sha => ("state", sha)) shas) end
