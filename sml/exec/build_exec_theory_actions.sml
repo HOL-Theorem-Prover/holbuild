@@ -1622,8 +1622,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                         proof_reported = proof_reported}
       in
         if continued then
-          Base.ErrorWithDebugArtifacts
-            (detail, {log = #log (TheoryCache.captured_output_debug_artifacts failure_output), scan = !scan_summary})
+          Base.BuildFailure (HolbuildStatus.inferred_failure detail
+            {log = #log (TheoryCache.captured_output_debug_artifacts failure_output), scan = !scan_summary})
         else TheoryCache.error_with_captured_output detail failure_output
       end
     val build_log = Path.concat(stage, Base.script_build_log_file)
@@ -1804,10 +1804,12 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         case script_error of
             NONE => Base.Error msg
           | SOME excerpt =>
-              TheoryCache.error_with_captured_output ("child failure:\n" ^ excerpt ^ "\n")
-                (TheoryCache.checkpoint_failure_output log_dir stage)
+              Base.BuildFailure
+                {message = "child failure:\n" ^ excerpt ^ "\n", kind = SOME "child_failure",
+                 artifacts = TheoryCache.captured_output_debug_artifacts
+                               (TheoryCache.checkpoint_failure_output log_dir stage)}
     fun failure_message_text (Base.Error msg) = msg
-      | failure_message_text (Base.ErrorWithDebugArtifacts (msg, _)) = msg
+      | failure_message_text (Base.BuildFailure {message, ...}) = message
       | failure_message_text e = General.exnMessage e
     fun check_extra_outputs () =
       List.app

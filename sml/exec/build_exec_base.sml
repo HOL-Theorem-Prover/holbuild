@@ -6,7 +6,7 @@ structure FS = OS.FileSys
 structure KV = HolbuildKVCodec
 
 exception Error of string
-exception ErrorWithDebugArtifacts of string * HolbuildStatus.debug_artifacts
+exception BuildFailure of HolbuildStatus.failure
 exception RetryInvalidCheckpoint
 
 (* Run before a theory child starts from a fresh preload, not from a

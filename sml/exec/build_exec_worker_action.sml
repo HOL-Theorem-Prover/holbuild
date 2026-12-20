@@ -2286,7 +2286,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             metadata
           end
           handle Base.Error msg => child_failure NONE msg
-               | Base.ErrorWithDebugArtifacts (msg, {scan, ...}) => child_failure scan msg)
+               | Base.BuildFailure {message, artifacts, ...} => child_failure (#scan artifacts) message)
           handle e => build_failure e
         val _ = peak := Diagnostics.peak_rss_mb stage
         val cutoff =

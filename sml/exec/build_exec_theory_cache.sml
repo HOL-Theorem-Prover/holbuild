@@ -437,8 +437,9 @@ fun script_error_excerpt stage =
           case KV.pair field of SOME (name, value) => name <> "" andalso natural value | NONE => false
         fun named_time key field = Option.getOpt (Option.map natural (KV.value key field), false)
         fun phase_footer fields =
-          case rev fields of
-              ending :: part_end :: _ =>
+          case (fields, rev fields) of
+              (load_end :: _, ending :: part_end :: _ :: _) =>
+                named_time "holloadend" load_end andalso
                 named_time "holexitmark" ending andalso named_time "holpartend" part_end andalso
                 List.all timing_field fields
             | _ => false
@@ -551,7 +552,7 @@ fun error_with_captured_output message output =
   let val artifacts = captured_output_debug_artifacts output
   in
     if HolbuildStatus.debug_artifacts_empty artifacts then Base.Error message
-    else Base.ErrorWithDebugArtifacts (message, artifacts)
+    else Base.BuildFailure (HolbuildStatus.inferred_failure message artifacts)
   end
 
 fun cache_root () = HolbuildCache.cache_root ()

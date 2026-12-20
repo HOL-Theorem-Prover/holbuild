@@ -1372,7 +1372,7 @@ local
                      raise LocalBuild.AheadAbandoned ("speculative run failed: " ^ Schedule.build_error_message e)
                    else plain_build NONE)
               in speculative () handle e as Base.Error _ => fallback e
-                                     | e as Base.ErrorWithDebugArtifacts _ => fallback e end
+                                     | e as Base.BuildFailure _ => fallback e end
             else (plain_build cached handle RestoreDependencies rejected => retry rejected)
           val (built_timeout, published) =
             case restored of

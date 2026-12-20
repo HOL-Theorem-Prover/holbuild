@@ -84,7 +84,7 @@ val _ = print "Uncaught exception in earlier output";
 val _ =
   let val render = !Feedback.ERR_to_string
   in Feedback.ERR_to_string := fn error =>
-       let val header = render error
+       let val header = render error ^ "\ntactic timed out in diagnostic text\n"
            (* Put the first byte of a multibyte character across the excerpt limit. *)
            val padding = String.implode (List.tabulate (65535 - String.size header, fn _ => #"x"))
        in header ^ padding ^ "\226\128\166\n" ^
@@ -150,6 +150,9 @@ SML
 sed -e 's/^Theory SinkThenExit$/Theory PartialTimingExit/' \
   -e 's/holbuild check failed, exiting/holbuild hol-phases srclib=7/' \
   "$project/src/SinkThenExitScript.sml" > "$project/src/PartialTimingExitScript.sml"
+sed -e 's/^Theory SinkThenExit$/Theory ShortPhaseExit/' \
+  -e 's/holbuild check failed, exiting/holbuild hol-phases holpartend=7 holexitmark=8/' \
+  "$project/src/SinkThenExitScript.sml" > "$project/src/ShortPhaseExitScript.sml"
 cat > "$project/src/SinkThenSilentExitScript.sml" <<'SML'
 Theory SinkThenSilentExit
 Ancestors bool
@@ -160,17 +163,21 @@ val _ =
 val _ = OS.Process.exit OS.Process.failure;
 SML
 
-for theory in BadDefinition Killed LaterException NativeException PlainExit SinkThenExit PartialTimingExit SinkThenSilentExit; do
+for theory in BadDefinition Killed LaterException NativeException PlainExit SinkThenExit PartialTimingExit ShortPhaseExit SinkThenSilentExit; do
   if (cd "$project" && "$HOLBUILD_BIN" --json build "${theory}Theory") > "$tmpdir/$theory.jsonl"; then
     echo "expected ${theory}Theory build to fail" >&2
     exit 1
   fi
 done
+if (cd "$project" && "$HOLBUILD_BIN" --json build BadDefinitionTheory ShortPhaseExitTheory) > "$tmpdir/combined.jsonl"; then
+  echo "expected both theory builds to fail" >&2
+  exit 1
+fi
 
 python3 - "$tmpdir/BadDefinition.jsonl" "$tmpdir/Killed.jsonl" \
   "$tmpdir/LaterException.jsonl" "$tmpdir/NativeException.jsonl" \
-  "$tmpdir/PlainExit.jsonl" "$tmpdir/SinkThenExit.jsonl" "$tmpdir/PartialTimingExit.jsonl" \
-  "$tmpdir/SinkThenSilentExit.jsonl" <<'PY'
+  "$tmpdir/PlainExit.jsonl" "$tmpdir/SinkThenExit.jsonl" "$tmpdir/PartialTimingExit.jsonl" "$tmpdir/ShortPhaseExit.jsonl" \
+  "$tmpdir/SinkThenSilentExit.jsonl" "$tmpdir/combined.jsonl" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -187,6 +194,7 @@ assert node['failure']['source_file'] == 'src/BadDefinitionScript.sml', node
 assert node['failure']['kind'] == error['failure']['kind'] == 'child_failure', (node, error)
 assert 'child failure:\nException raised at TotalDefn.xDefine:' in error['message'], error
 assert "Don't expect to find a <" in error['message'], error
+assert 'tactic timed out in diagnostic text' in error['message'], error
 assert "\ufffd" not in error['message'], error
 
 node, error = failure_events(sys.argv[2])
@@ -206,14 +214,23 @@ assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, 
 assert 'Exception- Fail "terminal Basis exception" raised' in error['message'], error
 assert 'handled diagnostic' not in error['message'], error
 
-exit_reasons = ('leaving with a failure status', 'holbuild check failed, exiting', 'holbuild hol-phases srclib=7')
-for path, reason in zip(sys.argv[5:8], exit_reasons):
+exit_reasons = ('leaving with a failure status', 'holbuild check failed, exiting',
+                'holbuild hol-phases srclib=7', 'holbuild hol-phases holpartend=7 holexitmark=8')
+for path, reason in zip(sys.argv[5:9], exit_reasons):
     node, error = failure_events(path)
     assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
     assert reason in error['message'], error
 
-node, error = failure_events(sys.argv[8])
+node, error = failure_events(sys.argv[9])
 assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
+
+combined = [json.loads(line) for line in Path(sys.argv[10]).read_text().splitlines()]
+assert {e['target']: e['failure']['kind'] for e in combined if e['event'] == 'node_failed'} == {
+    'BadDefinitionTheory': 'child_failure', 'ShortPhaseExitTheory': 'unknown'
+}, combined
+error, = [e for e in combined if e['event'] == 'error']
+assert error['failure']['kind'] == 'child_failure', error
+assert 'tactic timed out in diagnostic text' in error['message'], error
 PY
 
 check_source_path() {

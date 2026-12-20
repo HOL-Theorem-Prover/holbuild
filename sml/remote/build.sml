@@ -417,7 +417,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                 build_checked settled failed (restore_options true)));
             run_pending pending_resubmit_record)
            handle Base.Error _ => ()
-                | Base.ErrorWithDebugArtifacts _ => ();
+                | Base.BuildFailure _ => ();
            HolbuildHolSharedCache.local_build_needed := false)
         val {collect_logs, restore_carried, runs, can_retry, retry_batch, retry_restore} =
           HolbuildRemoteBuildRecovery.for_plan
