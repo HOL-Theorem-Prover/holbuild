@@ -1747,6 +1747,42 @@ async def test_recheck_dispatch_uses_the_savers_current_state(
     assert observed.dispatch[outcome] == 1
 
 
+async def test_check_grant_keeps_the_saver_used_for_admission(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    coordinator.settings.locality = False
+    await submit_as(http, "new-seed", "repeat")
+    saving = await claim(http, worker="new-ordinary", host=asdict(make_host_report("new-saver")))
+    assert saving is not None
+    await save_repeat(http, cache)
+    coordinator.settings.locality = True
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16)
+    await submit_as(http, "edit", "repeat")
+    moved = False
+
+    async def finish_new_seed() -> None:
+        cache.keys.add(ac_key("new-seed"))
+        assert (await complete(
+            http, saving["attempt_token"], result("new-seed", "built", checkpoint_target="true"),
+        )).is_success
+
+    def after_lease(conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
+        nonlocal moved
+        if isinstance(statement, sa.Update) and statement.table is records.actions and not moved:
+            moved = True
+            conn.connection.dbapi_connection.run_async(lambda _: finish_new_seed())
+
+    with sql_listener(coordinator.engine.sync_engine, "after_execute", after_lease):
+        picked = await claim(http, worker="check", host={"id": "home"}, kind="check", host_workers=16)
+    assert moved and picked is not None
+    async with coordinator.engine.connect() as conn:
+        attempt = await conn.execute(
+            sa.select(records.attempt_target, records.attempt_prior)
+            .where(records.attempt_token == UUID(picked["attempt_token"]))
+        )
+        assert attempt.one() == ("home", "home")
+
+
 async def test_check_worker_cannot_claim_other_work(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
 ) -> None:

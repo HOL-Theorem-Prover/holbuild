@@ -1,7 +1,8 @@
 """Persisted call state shared by the call writer and receipt reader."""
 
 from datetime import datetime
-from operator import not_
+from functools import partial
+from operator import is_, not_
 from typing import Literal
 from uuid import UUID
 
@@ -14,6 +15,7 @@ from .call_protocol import (
     BatchState,
     CallPhaseMilliseconds,
     CallTail,
+    Digest,
     EditBuild,
     EditClaimTiming,
     EditPublication,
@@ -22,7 +24,7 @@ from .call_protocol import (
     SavedStateId,
 )
 
-__all__ = ["StoredEditReceipt", "CallAnchor", "CallControl", "CallStatus"]
+__all__ = ["StoredEditReceipt", "CallAnchor", "EditScan", "CallControl", "CallStatus"]
 
 
 class StoredEditReceipt(BaseModel):
@@ -46,9 +48,16 @@ class CallAnchor(BaseModel):
     record: str | None = None
     probe_source: UUID | None = None
     probe_status: Literal["pending", "ready", "failed"] | None = None
+    point_ready: bool = False
 
     def off_host(self, host: str, *, edit: bool) -> bool:
         return host != self.host and (self.host is not None or edit)
+
+
+class EditScan(BaseModel):
+    file: Digest
+    deps: Digest | None = None
+    ready: set[str] = Field(default_factory=set)
 
 
 class CallControl(BaseModel):
@@ -74,6 +83,8 @@ class CallControl(BaseModel):
     publication: EditPublication | None = None
     probe_source: UUID | None = None
     probes_ready: bool = False
+    point_ready: bool = Field(default=False, exclude_if=not_)
+    edit_scan: EditScan | None = Field(default=None, exclude_if=partial(is_, None))
     detail: str | None = None
     phase_ms: CallPhaseMilliseconds | None = None
     saver_released_at: datetime | None = None

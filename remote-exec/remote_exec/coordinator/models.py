@@ -537,7 +537,7 @@ class Claimed:
     # The hold the claim took for the build, by its (batch, tier), put back if its lease fails.
     hold: "tuple[tuple[UUID, str], Hold] | None" = None
     tier: str = ""  # a build's, claimed from a shared ranking
-    checkout: str | None = field(default=None, kw_only=True)
+    checkout: str | None = field(kw_only=True)
     claimable_at: datetime | None = field(default=None, kw_only=True)
     check: "ReadyCheck | None" = field(default=None, kw_only=True)
     contention: "Contention | None" = None  # logged once its lease commits; see Coordinator._contention

@@ -37,7 +37,8 @@ class CallPins:
         self._thread.start()
 
     def pin(self, call: UUID, family: str) -> None:
-        if not family.startswith("probe-") or not SHA256.fullmatch(family.removeprefix("probe-")):
+        digest = family.removeprefix("probe-").removeprefix("scan-")
+        if not family.startswith("probe-") or not SHA256.fullmatch(digest):
             raise ValueError("invalid saved proof point family")
         with self._lock:
             if call in self._calls:

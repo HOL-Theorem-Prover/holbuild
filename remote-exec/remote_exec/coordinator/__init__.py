@@ -1972,7 +1972,14 @@ class Coordinator:
                     )
                 claimed = await self._lease(
                     conn,
-                    Claimed(batch_id, row.input_key, row.spec_sha256, row.theory, locked.batch.max_heap_mb),
+                    Claimed(
+                        batch_id,
+                        row.input_key,
+                        row.spec_sha256,
+                        row.theory,
+                        locked.batch.max_heap_mb,
+                        checkout=locked.batch.checkout,
+                    ),
                     ctx,
                     ahead_parents,
                     pipeline=pipeline,
@@ -1991,12 +1998,7 @@ class Coordinator:
         self, conn: AsyncConnection, search: _AheadSearch, tried: list[str], ctx: ClaimCtx
     ) -> _LockedAhead | None:
         batch_id = search.batch_id
-        result = await conn.execute(
-            sa.text(
-                "SELECT ahead_cap, max_heap_mb FROM batches WHERE id = :id AND state = 'running' FOR NO KEY UPDATE"
-            ),
-            {"id": batch_id},
-        )
+        result = await conn.execute(sql.LOCK_AHEAD_BATCH, {"id": batch_id})
         batch_row = result.mappings().first()
         if await self._disconnected(ctx):
             return None

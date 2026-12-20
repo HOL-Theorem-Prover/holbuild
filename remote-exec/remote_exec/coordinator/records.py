@@ -44,6 +44,7 @@ batch_deadline = sa.column("deadline_at", ts)
 batch_failure = sa.column("failure", string)
 batch_state = sa.column("state", string)
 batch_ahead_cap = sa.column("ahead_cap", integer)
+batch_max_heap_mb = sa.column("max_heap_mb", integer)
 batches = sa.table(
     "batches",
     batch_id,
@@ -56,7 +57,7 @@ batches = sa.table(
     batch_state,
     sa.column("profile", string),
     sa.column("priority", integer),
-    sa.column("max_heap_mb", integer),
+    batch_max_heap_mb,
     sa.column("fail_fast", boolean),
     batch_ahead_cap,
 )
@@ -523,6 +524,7 @@ class AheadCandidate(BaseModel):
 class AheadBatch(BaseModel):
     ahead_cap: int
     max_heap_mb: int | None
+    checkout: str | None
 
 
 class AheadDependency(BaseModel):

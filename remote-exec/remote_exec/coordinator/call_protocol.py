@@ -34,12 +34,14 @@ __all__ = [
     "Collected",
     "Cursor",
     "CursorAck",
+    "Digest",
     "EditRequest",
     "EditBuild",
     "EditCallReceipt",
     "CallReceiptAttempt",
     "EditClaimCommitTiming",
     "EditClaimTiming",
+    "EditPointReady",
     "EditPublication",
     "EditResult",
     "EditStatistics",
@@ -86,10 +88,19 @@ class _Handle(_Identity):
     point: Digest
     gen: Digest | Literal[""] = ""
     state: Literal["saved", "none"]
+    kind: str = ""
+
+    @property
+    def scan_point(self) -> bool:
+        return self.kind == "scan-failed"
+
+    @property
+    def reference(self) -> str | None:
+        return f"{self.point}.{self.gen}" if self.state == "saved" else None
 
     @model_validator(mode="after")
     def saved_has_generation(self) -> "_Handle":
-        if self.state == "saved" and not self.gen:
+        if (self.state == "saved" and not self.gen) or (self.scan_point and self.state != "saved"):
             raise ValueError("saved point has no generation")
         return self
 
@@ -104,6 +115,13 @@ class _Handle(_Identity):
         return cls.model_validate(fields_by_name)
 
     def matches(self, source: str, deps: str) -> bool:
+        if self.scan_point:
+            prefix = "probe-scan-"
+            return (
+                super().matches(source, deps)
+                and self.family.startswith(prefix)
+                and SHA256.fullmatch(self.family[len(prefix) :]) is not None
+            )
         family = f"holbuild-probe-points-v1\ndeps={deps}\nfile={source}\nruntime={self.runtime}\n"
         return super().matches(source, deps) and self.family == "probe-" + sha256(family.encode()).hexdigest()
 
@@ -218,6 +236,16 @@ class CallRequest(BaseModel):
     @property
     def attempt(self) -> UUID:
         return self.identity.attempt
+
+    @property
+    def scan_point(self) -> bool:
+        return isinstance(self.identity, _Handle) and self.identity.scan_point
+
+    @property
+    def saved(self) -> _Handle | None:
+        if isinstance(self.identity, _Handle) and self.identity.state == "saved":
+            return self.identity
+        return None
 
     def validate_identity(self) -> None:
         if not self.identity.matches(self.source, self.deps):
@@ -345,6 +373,15 @@ class EditResult(BaseModel):
             if self._point is not None and (handle.deps, handle.attempt) != (self._point.deps, self._point.attempt):
                 raise ValueError("failed edit handles disagree on dependencies or lease")
             self._point = handle
+
+
+class EditPointReady(BaseModel):
+    failure_index: Annotated[int, Field(ge=0)]
+    handle: str
+    local_spec: bool = False
+
+    def point(self) -> _Handle:
+        return _Handle.parse(self.handle)
 
 
 class EditBuild(BaseModel):
