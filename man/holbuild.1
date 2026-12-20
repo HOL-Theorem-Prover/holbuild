@@ -213,6 +213,16 @@ in
 advertises the handoff format version (1).
 Both commands must use the same holbuild release.
 With
+.BI \-\-load\-index\-out " FILE"
+and
+.BI \-\-plan\-deps\-out " FILE"
+write the opaque module load index and dependency table. The plan reports
+the keys in
+.B load_index_key
+and
+.BR plan_deps_key .
+When writing the load index to a file, the plan omits the inline load index.
+With
 .BI \-\-base\-slice " FILE"
 read a JSON slice of a plan with the same options and selectors. Supply
 .BR api_version ,
@@ -303,6 +313,12 @@ Run options are
 .BR \-\-trknl ", " \-\-tactic\-timeout " \fISECONDS\fR|none, "
 .BR \-\-skip\-proof\-steps ", " \-\-check\-only ", " \-\-skip\-checkpoints ", "
 .BR \-\-no\-checkpoint\-saves ", " \-\-probes\-may\-follow ", and " \-\-goal\-differences .
+With
+.BI \-\-plan\-deps\-delta\-out " FILE"
+a base slice writes the cumulative changes to the original dependency table.
+Use
+.BI \-\-base\-plan\-deps\-delta " FILE"
+to carry forward a previous overlay.
 .TP
 .B run\-theory \-\-target \fITHEORY\fR \-\-input\-key \fISHA256\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
 Run one theory locally. The supplied input key must match the plan and the
@@ -356,6 +372,25 @@ and
 to resume with only the script and its declared inputs.
 .B incremental_fallback
 and exit status 3 ask the caller to retry with the full dependencies.
+.TP
+.BI \-\-cone\-index\-dir " DIR"
+Use a single directory for descriptor cones, module load indexes and
+dependency tables. Supply
+.BI \-\-deps\-output\-key " SHA256"
+to select the exact saved cone. Warm edits and probe scripts use this cone
+without restoring dependency outputs.
+Supply
+.BI \-\-plan\-deps\-key " SHA256"
+to restore a cold run from a dependency table. Use
+.BI \-\-load\-index " FILE"
+or
+.BI \-\-plan\-deps " FILE"
+to install the respective table in the directory. Apply a cumulative
+dependency overlay with
+.BI \-\-plan\-deps\-delta " FILE" .
+Pass
+.B \-\-write\-cone\-index
+without an operand to index restored outputs in this directory.
 .TP
 .BI \-\-first\-changed\-byte " N"
 Limit saved-state selection and report required proof time from accepted

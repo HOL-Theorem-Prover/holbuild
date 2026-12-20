@@ -1404,6 +1404,42 @@ fun install_cache_entry {theory_blob, sml_text, object, refresh} input_key subje
     {proof_timeout = proof_timeout, sml_text = text}
   end
 
+fun install_local_cache_entry root input_key subject entry
+      {outputs = {sig_path, sml_path, data_path}, extra_output_path, materialize_extras, verify, write_manifests} =
+  let
+    val copy_blob = install_blob (HolbuildCache.fetch_blob root)
+    fun install_extras () =
+      let
+        val extras = #extra_hashes (#blobs entry)
+        fun install staged () =
+          List.app (fn (path, hash, source) =>
+            if Base.existing_extra_output_hash path = SOME hash then ()
+            else Base.rename_replace {old = source, new = path}) staged
+        fun record staged = materialize_extras (install staged)
+      in
+        if null extras then record []
+        else
+          let
+            val staged = map (fn (name, hash) =>
+              let val path = extra_output_path name
+              in (path, hash, Base.temp_near (Path.concat (Path.dir path, "extra-output"))) end) extras
+            fun clean () = List.app (Base.remove_file o #3) staged
+            fun restore () =
+              (List.app (fn (_, hash, source) => copy_blob hash source) staged; record staged)
+          in (restore () before clean ()) handle e => (clean (); raise e) end
+      end
+  in
+    install_cache_entry
+           {theory_blob = install_blob (HolbuildCache.restore_blob root),
+            sml_text = fn hash => fn dst => (copy_blob hash dst; Base.read_text dst),
+            object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
+            refresh = fn () => HolbuildCache.touch_action root input_key}
+           input_key subject entry
+           {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
+            install_extra = fn _ => (),
+            write_manifests = fn metadata => (verify (); install_extras (); write_manifests metadata)}
+  end
+
 fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project plan input_key requested_timeout require_trace node =
   let
     val root = cache_root ()
@@ -1414,41 +1450,15 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
          expected_extra_outputs = SOME (Base.source_extra_output_declarations plan node),
          requested_timeout = requested_timeout, require_trace = require_trace}
     val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
-    val copy_blob = install_blob (HolbuildCache.fetch_blob root)
     val extra_output_paths = Base.source_extra_output_paths plan node
     val _ = Base.claim_extra_outputs project plan node extra_output_paths
-    fun materialize_extras () =
-      let
-        val extras = #extra_hashes (#blobs entry)
-        fun install staged () =
-          List.app (fn (path, hash, source) =>
-            if Base.existing_extra_output_hash path = SOME hash then ()
-            else Base.rename_replace {old = source, new = path}) staged
-        fun record staged = Base.materialize_extra_outputs project node extra_output_paths (install staged)
-      in
-        if null extras then record []
-        else
-          let
-            val staged = map (fn (name, hash) =>
-              let val path = HolbuildBuildPlan.extra_output_path node name
-              in (path, hash, Base.temp_near (Path.concat (Path.dir path, "extra-output"))) end) extras
-            fun clean () = List.app (Base.remove_file o #3) staged
-            fun restore () =
-              (List.app (fn (_, hash, source) => copy_blob hash source) staged; record staged)
-          in (restore () before clean ()) handle e => (clean (); raise e) end
-      end
-    fun write_manifests metadata =
-      (materialize_extras ();
-       write_local_theory_manifests plan node metadata)
-    val {proof_timeout, ...} = (install_cache_entry
-           {theory_blob = install_blob (HolbuildCache.restore_blob root),
-            sml_text = fn hash => fn dst => (copy_blob hash dst; Base.read_text dst),
-            object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
-            refresh = fn () => HolbuildCache.touch_action root input_key}
-           input_key subject entry
-           {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
-            install_extra = fn _ => (),
-            write_manifests = write_manifests}
+    fun install () =
+      install_local_cache_entry root input_key subject entry
+        {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
+         extra_output_path = HolbuildBuildPlan.extra_output_path node,
+         materialize_extras = Base.materialize_extra_outputs project node extra_output_paths,
+         verify = fn () => (), write_manifests = write_local_theory_manifests plan node}
+    val {proof_timeout, ...} = (install ()
       handle e as NonportableTheorySml _ => raise e
            | e => (remove_failed_cache_outputs keep_checkpoints project node; raise e))
   in

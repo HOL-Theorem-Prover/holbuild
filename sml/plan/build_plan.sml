@@ -78,6 +78,7 @@ structure HolbuildBuildPlan : sig
   val node_named: t -> string -> node option
   val package: node -> string
   val plan_node_id: t -> node -> int
+  val holdir: t -> string
   val closure_fold: int -> (int -> int list) -> (int * 'a -> 'a) -> int list -> 'a -> 'a
   val project_dependency_fold: t -> (int * 'a -> 'a) -> node -> 'a -> 'a
   val plan_roots: HolbuildComponentProvider.project_components -> HolbuildComponentProvider.analysis_state ->
@@ -689,6 +690,8 @@ fun extra_output_dir_of packages (source : HolbuildSourceIndex.source) =
         case Path.dir (#relative_path source) of
             "" => root
           | dir => Path.concat(root, dir)
+
+fun holdir ({holdir, ...} : t) = holdir
 
 fun analysis_packages (analysis : HolbuildComponentProvider.analysis_state) =
   HolbuildProjectGraph.packages (HolbuildPackagePrepare.graph (#preparation analysis))

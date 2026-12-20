@@ -86,6 +86,8 @@ fun show_version_json () =
     val fields =
       [json_string_field "release" HolbuildVersion.version,
        json_int_field "api_version" 1,
+       json_int_field "machine_plan" HolbuildMachinePlanRecords.version,
+       json_int_field "theory_descriptor" HolbuildTheoryDescriptor.version,
        json_int_field "theory_handoff" HolbuildTheoryHandoff.version,
        json_string_field "runtime" (HolbuildBuildExecProofSetup.runtime_identity ()),
        json_string_field "manifest" HolbuildTheoryCacheManifest.header,
@@ -252,7 +254,10 @@ fun command_text "build" =
     \--stage, plan only the project dependencies of those inputs. For toolchain\n\
     \contexts use hol:NAME or hol:*. --stage requires the single context hol:bool.\n\
     \--plan-out FILE writes an opaque handoff for the selected theories.\n\
+    \--load-index-out FILE and --plan-deps-out FILE write the shared descriptor tables.\n\
     \--base-slice FILE reads a prior plan slice and reports a delta or typed fallback.\n\
+    \--plan-deps-delta-out FILE writes a cumulative overlay for the base table.\n\
+    \Use --base-plan-deps-delta FILE to carry forward an earlier overlay.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-theory" =
@@ -269,7 +274,11 @@ fun command_text "build" =
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
     \  --scratch-input FILE (repeatable), --edit-base-sha SHA256, --scan-failures SECONDS.\n\
     \--scan-failures cannot be combined with --tool-cache-dir.\n\
-    \Use --descriptor FILE --cone-index DIR --holdir PATH for a saved run.\n\
+    \Descriptor runs use --descriptor FILE --holdir PATH --cone-index-dir DIR.\n\
+    \Use --deps-output-key SHA256 to select a saved cone, or --plan-deps-key SHA256\n\
+    \to restore its dependencies. --load-index FILE and --plan-deps FILE install\n\
+    \tables into DIR. --plan-deps-delta FILE applies the cumulative overlay.\n\
+    \For a cold run, --write-cone-index publishes the verified cone in DIR.\n\
     \Use --first-changed-byte N to count only proof steps reaching past the edit.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
     \Use --probe-point HANDLE --probe-script FILE to run a script at a saved point.\n\

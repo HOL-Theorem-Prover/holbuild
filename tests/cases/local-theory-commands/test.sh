@@ -116,16 +116,19 @@ def plan(file):
     assert len(wire["lists"]) == len(set(map(tuple, wire["lists"])))
     graph = decode_plan(wire)
     assert set(graph) == {"api_version", "type", "minimum_version", "toolchain", "request",
-                          "nodes", "records", "entry_sources", "guards", "load_index", "pipeline_switch", "config_environment",
-                          "slice_compatible"}
+                          "nodes", "records", "entry_sources", "guards", "load_index", "load_index_key",
+                          "plan_deps_key", "pipeline_switch", "config_environment", "slice_compatible"}
     assert graph["api_version"] == 3 and graph["type"] == "plan" and graph["slice_compatible"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", graph["minimum_version"])
     toolchain = graph["toolchain"]
     assert set(toolchain) == {"git", "rev", "kernel", "theory_key", "exact_key", "base_state", "heap_runtime",
-                              "analysis_key", "theories"}
+                              "analysis_key", "install_key", "theories"}
     assert toolchain["theories"] == theories
-    for name in ("theory_key", "exact_key", "base_state", "analysis_key"):
+    for name in ("theory_key", "exact_key", "base_state", "analysis_key", "install_key"):
         assert re.fullmatch(r"[0-9a-f]{64}", toolchain[name])
+    for name in ("load_index_key", "plan_deps_key"):
+        if graph[name] is not None:
+            assert re.fullmatch(r"[0-9a-f]{64}", graph[name])
     nodes = graph["nodes"]
     records = {row["key"]: row for row in graph["records"]}
     assert len(records) == len(graph["records"])
@@ -138,7 +141,7 @@ def plan(file):
         assert set(node) == {"key", "id", "stem", "input_key", "self_key", "deps_key", "run_contract",
                              "target", "edges", "pipeline", "reuse", "libraries", "preload_order_lines",
                              "descriptor"}
-        assert node["descriptor"].splitlines()[0] == "holbuild-theory-descriptor-v1"
+        assert node["descriptor"].splitlines()[0] == "holbuild-theory-descriptor-v2"
         assert set(node["reuse"]) == {"proof_timeout", "extra_outputs", "require_trace"}
         assert isinstance(node["pipeline"], bool) and isinstance(node["target"], bool)
         assert all(0 <= index < len(nodes) for index in node["edges"])

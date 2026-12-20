@@ -1,8 +1,8 @@
 structure HolbuildCliMachinePlan : sig
   val build_flags : string list -> string list * string list
   val toolchain : (unit -> unit) option -> string option -> int option -> string list -> HolbuildToolchain.t
-  val incremental : string option -> string list -> string list -> int option -> string -> string
-  val render : string list -> HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
+  val incremental : {previous : string option, delta_out : string option} -> string option -> string list -> string list -> int option -> string -> string
+  val render : {load_index_out : string option, plan_deps_out : string option} -> string list -> HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
                (HolbuildBuildExecProofSetup.build_options * HolbuildBuildPlan.t *
                 (string, string) Binarymap.dict * HolbuildBuildPlan.t option) option -> string
 end =
@@ -90,13 +90,14 @@ fun config_environment_key names =
       case OS.Process.getEnv name of NONE => [name, "unset"] | SOME value => [name, "set", value]
   in HolbuildHash.string_sha256 (Plan.canonical_fields (List.concat (map binding names))) end
 
-fun render_tables (encoding as {text = encode, ...} : Records.encoding)
+fun render_tables {load_index_out, plan_deps_out} (encoding as {text = encode, ...} : Records.encoding)
                   tc project options plan theory_key keys entry_plan =
   let
     fun reject_changed_input path =
       raise Options.Error ("plan read different versions of " ^ HolbuildHash.quote path)
     val root = Base.project_artifact_root project
     val source_root = #root project
+    val roots = {root = root, holdir = #holdir tc}
     val hol_prefix = Path.mkCanonical (#holdir tc) ^ "/"
     val config = Actions.build_config_lines_for_node options project
     val load_index =
@@ -132,8 +133,8 @@ fun render_tables (encoding as {text = encode, ...} : Records.encoding)
     val display_path = path_from source_root
     fun file path sha256 =
       let val abs = absolute path
-      in if String.isPrefix hol_prefix abs then NONE else SOME {path = display_path abs, sha256 = sha256}
-      end
+          val path = if String.isPrefix hol_prefix abs then HolbuildTheorySources.encode roots abs else display_path abs
+      in {path = path, sha256 = sha256} end
     val selected = Binaryset.addList (Binaryset.empty String.compare, map Plan.key all)
     val entry_nodes =
       case entry_plan of NONE => []
@@ -144,21 +145,21 @@ fun render_tables (encoding as {text = encode, ...} : Records.encoding)
         val source_path = Base.source_file node
         val source_hash = Plan.source_hash p node
       in
-        Option.map (fn source =>
-          (Plan.key node, source,
-           {cache_path = SOME (Plan.dependency_cache_path (Plan.source_of node)),
-            source_path = source_path, source_hash = source_hash}))
-          (file source_path source_hash)
+        (Plan.key node, file source_path source_hash,
+         {cache_path = SOME (Plan.dependency_cache_path (Plan.source_of node)),
+          source_path = source_path, source_hash = source_hash})
       end
-    val inputs = List.mapPartial collect (map (fn node => (plan, node)) all @ entry_nodes)
+    val inputs = map collect (map (fn node => (plan, node)) all @ entry_nodes)
     fun generator_runs () = HolbuildComponentProvider.generator_runs (Plan.analysis_state plan)
     val runs_before_render = generator_runs ()
     val _ = if runs_before_render > 0 andalso Plan.source_inventory_changed plan then
               raise Options.Error "plan source inventory changed during generator execution"
             else ()
     val _ = Option.app reject_changed_input (Plan.changed_input plan)
+    fun raw_path path =
+      if String.isPrefix "$HOLDIR/" path then HolbuildTheorySources.resolve roots path else absolute path
     fun check_source (_, {path, sha256} : Records.file, _) =
-      if (HolbuildFileUtil.hash_regular (absolute path) = sha256 handle IO.Io _ => false) then ()
+      if (HolbuildFileUtil.hash_regular (raw_path path) = sha256 handle IO.Io _ => false) then ()
       else reject_changed_input path
     val _ = if runs_before_render > 0 then List.app check_source inputs else ()
     val _ = Deps.configure_analyser_for_holdir (#holdir tc)
@@ -177,7 +178,7 @@ fun render_tables (encoding as {text = encode, ...} : Records.encoding)
         val {inputs, ...} = Actions.planned_theory_inputs plan node
       in
         {key = Plan.key node, kind = kind node, facts = node_facts node,
-         extra_inputs = List.mapPartial (fn {from, ...} => file from (Plan.snapshot_input_hash plan from)) inputs,
+         extra_inputs = map (fn {from, ...} => file from (Plan.snapshot_input_hash plan from)) inputs,
          edges = map Plan.key (Plan.direct_project_deps plan node),
          template = Plan.action_template plan config theory_key node,
          input_lines = Plan.action_extra_input_lines plan node,
@@ -186,6 +187,15 @@ fun render_tables (encoding as {text = encode, ...} : Records.encoding)
       end
     val records = Vector.fromList (map record all)
     val node_policy = Actions.checkpoint_policy_for_node options project
+    fun node_keys node =
+      let val {key, input_key, self_input_key, ...} = Vector.sub (records, Plan.plan_node_id plan node)
+      in {node_key = key, input_key = input_key, self_input_key = self_input_key} end
+    val plan_deps_key = HolbuildPlanDeps.write_plan plan_deps_out
+      {project = project, plan = plan, tc = tc, policy = node_policy, keys = node_keys}
+      handle HolbuildPlanDeps.Invalid detail => raise Options.Error detail
+    val _ = case (load_index_out, load_index) of
+                (SOME path, SOME index) => Descriptor.write_load_index path index
+              | _ => ()
     fun dependency node =
       (Proof.dependency_input_line keys node,
        if is_theory node then SOME (Descriptor.dependency_timeout_line (node_policy node) node) else NONE)
@@ -248,6 +258,7 @@ fun render_tables (encoding as {text = encode, ...} : Records.encoding)
           SOME target => Binarymap.insert (table, target, reason)
         | NONE => table
     fun guard_alias ((_, {path, ...} : Records.file, _), table) =
+      if String.isPrefix "$HOLDIR/" path then table else
       case resolved_path path of
           SOME target =>
             if target = path then table
@@ -284,10 +295,13 @@ fun render_tables (encoding as {text = encode, ...} : Records.encoding)
      Schema.field "entry_sources" (Schema.array (map (Records.facts encoding) extra_entries)),
      Schema.field "guards" (Schema.array (map (fn (path, reason) => Records.guard encode {path = path, reason = reason})
                                              (Binarymap.listItems guards))),
-     Schema.field "load_index" (Schema.nullable load_table load_index)]
+     Schema.field "load_index_key" (Schema.nullable Schema.string (Option.map #key load_index)),
+     Schema.field "plan_deps_key" (Schema.string plan_deps_key)] @
+    (case load_index_out of NONE => [Schema.field "load_index" (Schema.nullable load_table load_index)]
+                         | SOME _ => [])
   end
 
-fun render request tc theories project exact_key planned =
+fun render (destinations as {load_index_out, ...}) request tc theories project exact_key planned =
   let
     val resolution = HolbuildCliProjectContext.resolution_for_toolchain tc
     val {git, rev} = hol_pin resolution project
@@ -303,9 +317,10 @@ fun render request tc theories project exact_key planned =
     val tables =
       case planned of
           NONE => [Schema.field "nodes" "[]", Schema.field "records" "[]", Schema.field "entry_sources" "[]",
-                   Schema.field "guards" "[]", Schema.field "load_index" "null"]
+                   Schema.field "guards" "[]", Schema.field "load_index_key" "null", Schema.field "plan_deps_key" "null"] @
+                  (case load_index_out of NONE => [Schema.field "load_index" "null"] | SOME _ => [])
         | SOME (options, plan, keys, entry_plan) =>
-            render_tables encoding tc project options plan theory_key keys entry_plan
+            render_tables destinations encoding tc project options plan theory_key keys entry_plan
     val fields =
       [JSON.json_string_field "minimum_version" HolbuildVersion.version,
         Schema.field "request" (strings request),
@@ -319,6 +334,7 @@ fun render request tc theories project exact_key planned =
            JSON.json_string_field "kernel" (TC.kernel_variant_name (#kernel_variant tc)),
            JSON.json_string_field "theory_key" theory_key,
            JSON.json_string_field "exact_key" exact_key,
+           JSON.json_string_field "install_key" (Path.file (Path.dir (#holdir tc))),
            JSON.json_string_field "heap_runtime" (Proof.heap_runtime_identity ()),
            JSON.json_string_field "analysis_key" analyser_key,
            JSON.json_string_field "base_state" (TC.file_hash (TC.base_state tc)),
@@ -581,11 +597,11 @@ fun refresh_nodes jobs theory_key boundary base_libraries updated rows nodes =
       if changed andalso #kind row = "theory" then n + 1 else n) 0 rows
   in if jobs > 1 andalso dirty >= 128 then parallel_refresh () else refresh rows end
 
-fun incremental holdir flags request jobs path =
+fun incremental {previous, delta_out} holdir flags request jobs path =
   let
     val slice = Base.detail_time_phase "plan.slice.read" (fn () => Records.read_slice path)
     val {minimum_version, toolchain = base_tc, changes, guards, entry_sources, records, nodes,
-         boundary, libraries, ...} = slice
+         boundary, libraries, load_index_key, plan_deps_key, ...} = slice
     val _ = if minimum_version = HolbuildVersion.version then () else fallback "planner_changed" ""
     val _ = if #slice_compatible slice then () else fallback "non_utf8_plan" ""
     val _ = if #request slice = request then () else fallback "request_changed" ""
@@ -613,11 +629,22 @@ fun incremental holdir flags request jobs path =
       refresh_records hashes boundary records)
     val refreshed = Base.detail_time_phase "plan.slice.nodes" (fn () =>
       refresh_nodes jobs theory_key boundary libraries updated rows nodes)
+    fun changed (old : Records.source, (new : Records.source, _)) =
+      if #input_key old = #input_key new andalso #self_input_key old = #self_input_key new then NONE
+      else SOME {node_key = #key new, input_key = #input_key new, self_input_key = #self_input_key new}
+    val _ = Option.app (fn dest =>
+      case plan_deps_key of
+          NONE => invalid "missing plan_deps_key"
+        | SOME key => HolbuildPlanDeps.write_delta dest
+            {base_key = key, previous = previous, changed = List.mapPartial changed (ListPair.zip (records, rows))})
+      delta_out
   in
     Base.detail_time_phase "plan.slice.render" (fn () =>
       let val encoding = Records.inline ()
       in result "delta"
-        [Schema.field "records" (Schema.array (map (Records.source encoding o #1) rows)),
+        [Schema.field "load_index_key" (Schema.nullable Schema.string load_index_key),
+         Schema.field "plan_deps_key" (Schema.nullable Schema.string plan_deps_key),
+         Schema.field "records" (Schema.array (map (Records.source encoding o #1) rows)),
          Schema.field "nodes" (Schema.array (map (Records.theory encoding) refreshed)),
          Schema.field "entry_sources" (Schema.array (map (Records.facts encoding o refresh_facts hashes) entry_sources))]
       end)
@@ -627,6 +654,7 @@ fun incremental holdir flags request jobs path =
       [JSON.json_string_field "reason" reason, Schema.field "path" (Schema.nullable Schema.string
          (if path = "" then NONE else SOME path))]
        | Descriptor.Invalid detail => invalid detail
+       | HolbuildPlanDeps.Invalid detail => invalid detail
 
 end
 end

@@ -54,7 +54,7 @@ def decode_plan(plan):
         facts(entry)
     for guard in plan["guards"]:
         expand(guard, ("path", "reason"))
-    index = plan["load_index"]
+    index = plan.get("load_index")
     if index is not None:
         expand(index, ("key",))
         for field in ("modules", "owners"):

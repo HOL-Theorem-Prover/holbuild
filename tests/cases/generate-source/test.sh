@@ -6,6 +6,7 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 
 tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
@@ -92,6 +93,16 @@ SML
 ordinary_log=$tmpdir/ordinary.log
 (cd "$project" && "$HOLBUILD_BIN" build ATheory) > "$ordinary_log"
 require_file "$project/.holbuild/obj/src/ATheory.dat"
+(cd "$project" && "$HOLBUILD_BIN" plan --json ATheory) > "$tmpdir/ordinary-plan.json"
+python3 - "$tmpdir/ordinary-plan.json" <<'PY'
+from pathlib import Path
+import sys
+
+from machine_plan import load_plan
+
+target, = (node for node in load_plan(Path(sys.argv[1]).read_bytes())["nodes"] if node["target"])
+assert target["descriptor"] is None, target
+PY
 [[ ! -e "$project/gen/spec.txt" && ! -e "$project/gen/GScript.sml" &&
    ! -e "$project/gen/UnusedScript.sml" ]] || {
   echo "building an ordinary theory ran an unreachable generator" >&2

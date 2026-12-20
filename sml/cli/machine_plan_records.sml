@@ -19,7 +19,8 @@ structure HolbuildMachinePlanRecords : sig
     {minimum_version : string, request : string list, toolchain : toolchain, pipeline_switch : bool,
      slice_compatible : bool, config_environment : {names : string list, key : string}, changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
-     boundary : ancestor list, libraries : (string * string) list}
+     boundary : ancestor list, libraries : (string * string) list,
+     load_index_key : string option, plan_deps_key : string option}
   val version : int
   type encoding = {text : string -> string, texts : string list -> string, descriptor : string -> string}
   val inline : unit -> encoding
@@ -109,7 +110,8 @@ struct
     {minimum_version : string, request : string list, toolchain : toolchain, pipeline_switch : bool,
      slice_compatible : bool, config_environment : {names : string list, key : string}, changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
-     boundary : ancestor list, libraries : (string * string) list}
+     boundary : ancestor list, libraries : (string * string) list,
+     load_index_key : string option, plan_deps_key : string option}
 
   fun file encode ({path, sha256} : file) = Out.object [str encode "path" path, str encode "sha256" sha256]
   fun facts ({text, texts, ...} : encoding) ({file = input, dependencies} : facts) =
@@ -299,6 +301,13 @@ struct
         handle Fail message => bad message | IO.Io _ => bad ("cannot read " ^ path)
       val get = member json
       val _ = if integer (get "api_version") = version then () else bad "unsupported api_version"
+      fun optional_digest name =
+        case json of
+            JSON.OBJECT fields =>
+              (case List.find (fn (key, _) => key = name) fields of
+                   NONE => NONE
+                 | SOME (_, value) => optional digest value)
+          | _ => bad "expected a base slice object"
       val tc = member (get "toolchain")
       val env = member (get "config_environment")
       val records = map parse_source (array (get "records"))
@@ -315,6 +324,7 @@ struct
        changes = map parse_change (array (get "changes")), guards = map parse_guard (array (get "guards")),
        entry_sources = map parse_facts (array (get "entry_sources")),
        records = records, nodes = map parse_theory (array (get "nodes")),
-       boundary = map (parse_ancestor source_keys) boundary, libraries = map parse_library (array (get "libraries"))}
+       boundary = map (parse_ancestor source_keys) boundary, libraries = map parse_library (array (get "libraries")),
+       load_index_key = optional_digest "load_index_key", plan_deps_key = optional_digest "plan_deps_key"}
     end
 end

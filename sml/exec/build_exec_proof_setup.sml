@@ -696,55 +696,62 @@ end
    extra outputs.  An ML library's load manifest only names its source, so a
    library's own inputs stand in for its content.  What a dependency loads in
    turn is in the dependent's closure too, with its own digest. *)
+fun with_remapped files =
+  files @ map (fn (role, path, owner) => ("remapped " ^ role, Base.hfs_remapped_path path, owner)) files
+
+fun digest_owner path package_relative loads = SOME {path = path, package_relative = package_relative, loads = loads}
+fun digest_extras extras = map (fn (declaration, path) => ("extra " ^ declaration, path, NONE)) extras
+
+fun theory_output_parts has_trace {sig_path, sml_path, data_path, theory_ui, theory_uo} extras =
+  let val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
+  in
+    ([], with_remapped
+           ([("dat", data_path, NONE), ("sig", sig_path, NONE), ("sml", sml_path, NONE),
+             ("ui", theory_ui, digest_owner sig_path NONE (fn () => [])),
+             ("uo", theory_uo, digest_owner sml_path NONE (fn () => []))] @
+            (if has_trace trace_path then [("trace", trace_path, NONE)] else [])) @ digest_extras extras)
+  end
+
+fun library_output_parts {source, relative, loads, signature_loads, objects, self_input_key} extras =
+  let
+    fun signature_path path = Path.base path ^ ".sig"
+    fun object path =
+      let
+        val owner =
+          if Base.has_suffix ".ui" path then
+            digest_owner (signature_path source) (SOME (signature_path relative)) signature_loads
+          else digest_owner source (SOME relative) loads
+      in ("object", path, owner) end
+  in
+    (["self " ^ self_input_key], with_remapped (map object objects) @ digest_extras extras)
+  end
+
 fun output_digest_parts has_trace toolchain_key plan node =
   let
-    (* HOL's loader reads the remapped copies, which are separate files. *)
-    fun with_remapped files =
-      files @ map (fn (role, path, owner) => ("remapped " ^ role, Base.hfs_remapped_path path, owner)) files
-    fun owner path package_relative loads = SOME {path = path, package_relative = package_relative, loads = loads}
-    val extras =
-      ListPair.map (fn (declaration, path) => ("extra " ^ declaration, path, NONE))
-        (Base.source_extra_output_declarations plan node, Base.source_extra_output_paths plan node)
+    val extras = ListPair.zip (Base.source_extra_output_declarations plan node, Base.source_extra_output_paths plan node)
   in
     case #kind (HolbuildBuildPlan.source_of node) of
         HolbuildSourceIndex.TheoryScript =>
-          let
-            val {sig_path, sml_path, data_path, theory_ui, theory_uo, ...} = Base.theory_outputs node
-            val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
-          in
-            ([], with_remapped
-                   ([("dat", data_path, NONE), ("sig", sig_path, NONE), ("sml", sml_path, NONE),
-                     ("ui", theory_ui, owner sig_path NONE (fn () => [])),
-                     ("uo", theory_uo, owner sml_path NONE (fn () => []))] @
-                    (if has_trace trace_path then [("trace", trace_path, NONE)] else [])) @
-                 extras)
-          end
+          let val {sig_path, sml_path, data_path, theory_ui, theory_uo, ...} = Base.theory_outputs node
+          in theory_output_parts has_trace
+               {sig_path = sig_path, sml_path = sml_path, data_path = data_path, theory_ui = theory_ui, theory_uo = theory_uo} extras end
       | _ =>
           let
             val source = Base.source_file node
-            val relative = HolbuildBuildPlan.relative_path node
             fun loads from () =
               map Base.load_name
                 (Base.ordered_loads plan from Base.load_stem (HolbuildBuildPlan.direct_project_deps plan from))
-            fun signature_path path = Path.base path ^ ".sig"
-            val sig_source = signature_path source
             fun signature_loads () =
-              case List.find (fn candidate => Base.source_file candidate = sig_source)
+              case List.find (fn candidate => Base.source_file candidate = Path.base source ^ ".sig")
                      (HolbuildBuildPlan.lookup plan (Base.logical_name node)) of
                   SOME signature_node => loads signature_node ()
                 | NONE => []
-            fun object path =
-              let
-                val source_owner =
-                  if Base.has_suffix ".ui" path then owner sig_source (SOME (signature_path relative)) signature_loads
-                  else owner source (SOME relative) (loads node)
-              in
-                ("object", path, source_owner)
-              end
           in
-            (["self " ^ HolbuildBuildPlan.self_input_key plan
-                          (fn _ => policy_config_lines no_checkpoint_policy) toolchain_key node],
-             with_remapped (map object (#objects (Base.source_artifacts node))) @ extras)
+            library_output_parts
+              {source = source, relative = HolbuildBuildPlan.relative_path node, loads = loads node,
+               signature_loads = signature_loads, objects = #objects (Base.source_artifacts node),
+               self_input_key = HolbuildBuildPlan.self_input_key plan
+                   (fn _ => policy_config_lines no_checkpoint_policy) toolchain_key node} extras
           end
   end
 
@@ -823,12 +830,12 @@ fun files_sha256_in_parallel root files =
     List.concat (Array.foldr op:: [] hashes)
   end
 
-fun output_digests project toolchain_key plan nodes =
+fun installed_output_digests root describe nodes =
   let
     val parts =
       List.mapPartial
         (fn node =>
-            let val (lines, files) = output_digest_parts Storage.file_exists toolchain_key plan node
+            let val (lines, files) = describe node
             in
               if List.all (fn (_, path, _) => Storage.file_exists path) files
               then SOME (node, lines, files)
@@ -839,7 +846,7 @@ fun output_digests project toolchain_key plan nodes =
     (* Use the .dat digest HOL records in its children. *)
     fun is_dat (role, _, _) = role = "dat" orelse role = "remapped dat"
     val hashes =
-      files_sha256_in_parallel (Base.project_artifact_root project)
+      files_sha256_in_parallel root
         (List.concat (map (fn (_, _, files) => List.filter (not o is_dat) files) parts))
     fun file_lines [] hashes = ([], hashes)
       | file_lines ((file as (role, path, _)) :: files) hashes =
@@ -864,6 +871,10 @@ fun output_digests project toolchain_key plan nodes =
   end
   handle _ => []
 
+fun output_digests project toolchain_key plan =
+  installed_output_digests (Base.project_artifact_root project)
+    (output_digest_parts Storage.file_exists toolchain_key plan)
+
 fun remember_output_digests project toolchain_key plan nodes =
   let val digests = output_digests project toolchain_key plan nodes
   in
@@ -871,15 +882,17 @@ fun remember_output_digests project toolchain_key plan nodes =
     digests
   end
 
-fun render_deps_output_key deps digest =
+fun deps_output_key_for key deps digest =
   let
-    fun line dep = Option.map (fn hash => HolbuildBuildPlan.key dep ^ " " ^ hash) (digest dep)
+    fun line dep = Option.map (fn hash => key dep ^ " " ^ hash) (digest dep)
     val lines = map line deps
   in
     if List.all Option.isSome lines then
       SOME (HolbuildToolchain.hash_text (KV.render ("holbuild-deps-output-v1" :: map valOf lines)))
     else NONE
   end
+
+val render_deps_output_key = deps_output_key_for HolbuildBuildPlan.key
 
 fun deps_output_key_with fresh plan node =
   let

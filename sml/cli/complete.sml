@@ -51,7 +51,8 @@ fun command name : command =
          operands = Targets}
     | "plan" =>
         {flags = theory_run_flags,
-         valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories), ("--plan-out", Nothing), ("--base-slice", Nothing)],
+         valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories), ("--plan-out", Nothing), ("--base-slice", Nothing), ("--load-index-out", Nothing), ("--plan-deps-out", Nothing),
+                   ("--base-plan-deps-delta", Nothing), ("--plan-deps-delta-out", Nothing)],
          operands = Targets}
     | "run-theory" =>
         {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
@@ -60,6 +61,8 @@ fun command name : command =
                    ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),
                    ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing), ("--first-changed-byte", Nothing),
                    ("--descriptor", Nothing), ("--cone-index", Nothing), ("--write-cone-index", Nothing),
+                   ("--cone-index-dir", Nothing), ("--deps-output-key", Nothing), ("--load-index", Nothing),
+                   ("--plan-deps-key", Nothing), ("--plan-deps", Nothing), ("--plan-deps-delta", Nothing),
                    ("--probe-point", Nothing), ("--probe-script", Nothing)], operands = Nothing}
     | "run-script" =>
         {flags = ["--streams", "--fetch-only"],

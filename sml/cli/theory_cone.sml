@@ -7,14 +7,21 @@ structure HolbuildTheoryCone : sig
      load_index : HolbuildTheoryDescriptor.load_index,
      policy : HolbuildBuildPlan.node -> HolbuildBuildExecProofSetup.checkpoint_policy} ->
     {path : string, deps_output_key : string}
+  val publish : string -> {deps_key : string, deps_output_key : string, parents : (string * string) list,
+                           timeouts : string option, confirm : unit -> unit} -> string
+  val path : string -> string -> string -> string
   val read : string -> string -> t
+  val write_load_index : string -> HolbuildTheoryDescriptor.load_index -> unit
   val check_timeouts : t -> string -> unit
   val deps_output_key : t -> string
   val parents_match : HolbuildToolchain.t -> t -> (string * string) list -> bool
-  val resolver : t -> string ->
+  type resolver =
     {load_stem : string -> (string * HolbuildBuildPlan.load_order) option,
      owner_declares : HolbuildBuildExecBase.extra_output_owner -> string -> bool,
      extra_output_dir : HolbuildBuildExecBase.extra_output_owner -> string}
+  val resolver : HolbuildTheorySources.roots -> string -> string -> resolver
+  val extra_scope : string -> (HolbuildBuildExecBase.extra_output_owner -> string) ->
+    HolbuildBuildExecBase.extra_output_owner -> string -> unit -> string option
 end =
 struct
   structure Descriptor = HolbuildTheoryDescriptor
@@ -43,6 +50,7 @@ struct
   fun member path table key = Path.concat (Path.concat(path, table), name key)
   fun digest value = size value = 40 andalso CharVector.all Char.isHexDigit value
   fun meta path = Path.concat (path, "keys")
+  fun path directory deps_key output_key = Path.concat (directory, name deps_key ^ "-" ^ name output_key)
 
   fun read path expected : t =
     case HolbuildKVCodec.lines (Base.read_text (meta path)) of
@@ -74,14 +82,29 @@ struct
     (#deps_output_key (read path deps_key) = deps_output_key andalso List.all (parent_matches tc path) parents)
     handle IO.Io _ => false | OS.SysErr _ => false | Invalid _ => false
 
-  fun resolver ({path, ...} : t) index_key =
+  type resolver =
+    {load_stem : string -> (string * Plan.load_order) option,
+     owner_declares : Base.extra_output_owner -> string -> bool,
+     extra_output_dir : Base.extra_output_owner -> string}
+
+  fun extra_scope root extra_output_dir (owner as Base.ExtraOutputOwner {package, ...}) output () =
+    if String.isPrefix ".holbuild/obj/" output then SOME root
+    else
+      let
+        val dir = extra_output_dir owner
+        val overlay = Path.concat (root, Path.concat (".holbuild/packages", Path.concat (package, "extra-outputs")))
+      in
+        if dir = overlay orelse String.isPrefix (overlay ^ "/") dir then SOME dir
+        else raise Invalid "dependency extra-output directory is outside its package overlay"
+      end
+
+  fun resolver (roots as {root, ...} : HolbuildTheorySources.roots) directory index_key =
     let
-      val index = member (Path.dir path) "loads" index_key
+      val index = member directory "loads" index_key
       val modules = Path.concat (index, "modules")
       val owners = Path.concat (index, "owners")
       val _ = if List.all (fn dir => Storage.file_exists dir andalso FS.isDir dir) [modules, owners]
               then () else raise Invalid "theory load index is unavailable"
-      val root = FS.getDir ()
       fun load_stem key =
         if invalid_name key then NONE
         else case optional_read (Path.concat (modules, key)) of
@@ -96,9 +119,10 @@ struct
             NONE => NONE
           | SOME row =>
               (case Record.lines_fields row of
-                   [["O", script, dir], [""]] => SOME (Base.in_root root script, Base.in_root root dir)
+                   [["O", script, dir], [""]] => SOME (HolbuildTheorySources.resolve roots script, HolbuildTheorySources.resolve roots dir)
                  | _ => raise Invalid "extra-output owner is outside the run root")
-        handle IO.Io _ => raise Invalid "extra-output owner record cannot be read"
+        handle HolbuildTheorySources.Invalid detail => raise Invalid detail
+             | IO.Io _ => raise Invalid "extra-output owner record cannot be read"
              | OS.SysErr _ => raise Invalid "extra-output owner record cannot be read"
       fun owner_declares owner output =
         case owner_paths owner of
@@ -139,6 +163,32 @@ struct
         else ())
     end
 
+  fun publish directory {deps_key, deps_output_key, parents, timeouts, confirm} =
+    let
+      val path = path directory deps_key deps_output_key
+      fun certify dir =
+        Option.app (fn key =>
+          let val entry = member dir "timeouts" key
+          in if Storage.file_exists entry then () else (Base.ensure_parent entry; Base.write_text entry "") end) timeouts
+      fun verify () =
+        if #deps_output_key (read path deps_key) = deps_output_key then ()
+        else raise Invalid "dependency cone output key changed"
+      fun populate tmp =
+        let
+          val _ = FS.mkDir (Path.concat (tmp, "parents"))
+          fun add (parent, hash) =
+            if digest hash then Base.write_text (member tmp "parents" parent) hash
+            else raise Invalid "invalid normalized dependency digest"
+          val _ = List.app add parents
+          val _ = Base.write_text (meta tmp) (HolbuildKVCodec.render [format, deps_key, deps_output_key])
+          val _ = confirm ()
+        in certify tmp end
+      val _ = Base.ensure_parent path
+      val _ = HolbuildFileLock.with_exclusive_path_wait {path = path ^ ".lock"} (fn () =>
+        if Storage.file_exists (meta path) then (verify (); confirm (); certify path)
+        else publish_directory path populate)
+    in path end
+
   fun write directory {project, plan, node, tc, toolchain_key, keys, load_index, policy} =
     let
       val deps_key = Proof.dependency_input_context_key toolchain_key plan keys node
@@ -169,44 +219,29 @@ struct
         case Proof.render_deps_output_key deps (fn dep => Binarymap.peek (by_key, Plan.key dep)) of
             SOME key => key
           | NONE => raise Invalid "cannot index unverified dependency outputs"
-      val path = Path.concat (directory, deps_key ^ "-" ^ deps_output_key)
-      fun certify_timeouts dir =
-        let
-          val key = Descriptor.dependency_timeout_key
-            (map (fn dep => Descriptor.dependency_timeout_line (policy dep) dep) theories)
-          val certificate = member dir "timeouts" key
-        in
-          if Storage.file_exists certificate orelse not verified_timeouts then ()
-          else (Base.ensure_parent certificate; Base.write_text certificate "")
-        end
-      fun verify () =
-        if #deps_output_key (read path deps_key) = deps_output_key then ()
-        else raise Invalid "dependency cone output key changed"
-      fun populate tmp =
-        let
-          val _ = FS.mkDir (Path.concat (tmp, "parents"))
-          fun add dep =
-            let val {data_path, sml_path, ...} = Base.theory_outputs dep
-                val dat = Storage.written_dat_hash data_path (Base.read_text sml_path)
-            in
-              if digest dat then Base.write_text (member tmp "parents"
-                (Actions.theory_name_from_logical (Base.logical_name dep))) dat
-              else raise Invalid "invalid normalized dependency digest"
-            end
-          val _ = List.app add theories
-          val _ = Base.write_text (meta tmp) (HolbuildKVCodec.render [format, deps_key, deps_output_key])
-          fun confirm dep =
-            if List.all (parent_matches tc tmp) (map (fn {thy, hash} => (thy, hash))
-                (Actions.read_dat_parents (#data_path (Base.theory_outputs dep)))) then ()
-            else raise Invalid "dependency outputs have inconsistent parents"
-          val _ = List.app confirm theories
-          val _ = confirm_snapshot ()
-        in certify_timeouts tmp end
+      fun parent dep =
+        let val {data_path, sml_path, ...} = Base.theory_outputs dep
+        in (Actions.theory_name_from_logical (Base.logical_name dep),
+            Storage.written_dat_hash data_path (Base.read_text sml_path)) end
+      val parents = map parent theories
+      val parent_index = List.foldl (fn ((name, hash), dict) => Binarymap.insert (dict, name, hash))
+        (Binarymap.mkDict String.compare) parents
+      fun matches {thy, hash} =
+        case Binarymap.peek (parent_index, thy) of
+            SOME actual => actual = hash
+          | NONE => Storage.installed_parent_matches (#holdir tc) (thy, hash)
+      fun confirm () =
+        (List.app (fn dep =>
+          if List.all matches (Actions.read_dat_parents (#data_path (Base.theory_outputs dep))) then ()
+          else raise Invalid "dependency outputs have inconsistent parents") theories;
+         confirm_snapshot ())
+      val timeouts =
+        if verified_timeouts then SOME (Descriptor.dependency_timeout_key
+          (map (fn dep => Descriptor.dependency_timeout_line (policy dep) dep) theories)) else NONE
+      val _ = write_load_index directory load_index
+      val path = publish directory {deps_key = deps_key, deps_output_key = deps_output_key,
+                                    parents = parents, timeouts = timeouts, confirm = confirm}
     in
-      write_load_index directory load_index;
-      HolbuildFileLock.with_exclusive_path_wait {path = path ^ ".lock"} (fn () =>
-        if Storage.file_exists (meta path) then (verify (); confirm_snapshot (); certify_timeouts path)
-        else publish_directory path populate);
       List.app (fn (dep, hash) => Plan.remember_output_digest plan dep hash) digests;
       {path = path, deps_output_key = deps_output_key}
     end
