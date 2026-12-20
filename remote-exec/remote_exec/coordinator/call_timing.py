@@ -18,7 +18,7 @@ class ClaimAdmissionTimer:
         self._start = self._lap = self._clock()
         self._scan_checkout = self._scan = self._non_winning = 0
         self._candidate = self._start
-        self._turn_wait = self._grant_checkout = self._row_lock = 0
+        self._turn_wait = self._grant_checkout = self._begin_and_lock = 0
         self._lease_written: int | None = None
         self._commit_start = self._start
 
@@ -48,7 +48,7 @@ class ClaimAdmissionTimer:
         self._grant_checkout = self._elapsed()
 
     def row_locked(self) -> None:
-        self._row_lock = self._elapsed()
+        self._begin_and_lock = self._elapsed()
 
     def candidate_skipped(self) -> None:
         self._non_winning += self._clock() - self._candidate
@@ -62,7 +62,7 @@ class ClaimAdmissionTimer:
             non_winning_us=self._non_winning // _NS_PER_US,
             turn_wait_us=self._turn_wait // _NS_PER_US,
             grant_checkout_us=self._grant_checkout // _NS_PER_US,
-            row_lock_us=self._row_lock // _NS_PER_US,
+            begin_and_lock_us=self._begin_and_lock // _NS_PER_US,
             grant_us=grant // _NS_PER_US,
         )
 

@@ -31,7 +31,7 @@ def test_claim_timing_spans_pages_and_only_measures_the_winning_grant() -> None:
         "non_winning_us": 5,
         "turn_wait_us": 5,
         "grant_checkout_us": 6,
-        "row_lock_us": 7,
+        "begin_and_lock_us": 7,
         "grant_us": 9,
     }
     assert commit.model_dump() == {"control_write_us": 14, "commit_us": 18, "total_us": 93}

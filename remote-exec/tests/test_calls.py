@@ -492,7 +492,7 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
         "leased_seconds": 5.0,
     }
     timing = second.pop("claim_timing")
-    assert timing["scan_us"] > 0 and timing["row_lock_us"] > 0 and timing["grant_us"] > 0
+    assert timing["scan_us"] > 0 and timing["begin_and_lock_us"] > 0 and timing["grant_us"] > 0
     assert "commit" not in timing
     async with coordinator.engine.begin() as conn:
         leased, ended = (

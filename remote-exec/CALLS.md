@@ -147,10 +147,10 @@ New edit leases include `claim_timing` in microseconds. `scan_checkout_us`
 and `scan_us` sum connection checkout and candidate scans through connection
 return across pages. `non_winning_us` covers other candidates tried in the same
 claim. For the winning candidate, `turn_wait_us` is the coordinator's
-transaction admission wait, `grant_checkout_us` is connection checkout
-and transaction setup,
-`row_lock_us` is the batch row lock round trip, and `grant_us` runs from
-locking the row through writing the lease and attempt.
+transaction admission wait. `grant_checkout_us` covers connection checkout
+and entering the local transaction context. `begin_and_lock_us` covers
+starting the PostgreSQL transaction and acquiring the batch row lock.
+`grant_us` runs from locking the row through writing the lease and attempt.
 
 The optional `commit` fields measure the time from lease write to commit
 start (`control_write_us`), the commit round trip (`commit_us`), and the

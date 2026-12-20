@@ -430,7 +430,7 @@ class EditClaimTiming(BaseModel):
     non_winning_us: _Microseconds
     turn_wait_us: _Microseconds
     grant_checkout_us: _Microseconds
-    row_lock_us: _Microseconds
+    begin_and_lock_us: _Microseconds
     grant_us: _Microseconds
     commit: EditClaimCommitTiming | None = Field(default=None, exclude_if=partial(is_, None))
 
