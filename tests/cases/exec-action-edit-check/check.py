@@ -439,6 +439,21 @@ val _ =
         assert carried["verdict"] == "passed", carried
         used = edit(edited, Seed(carried["action"], seed.spec), "prepare", previous=after, prepare=False)
         assert used["used_state"] == resumed["used_state"], (resumed, used)
+
+        # Fill the declaration evidence before the unchanged slow declaration runs.
+        cap = b'''val _ = HolbuildProbePoints.declaration_row
+  (fn () => [CharVector.tabulate (16 * 1024 * 1024, fn _ => #"x")]);
+'''
+        capped = checked.replace(slow, cap + slow)
+        SCRIPT.write_bytes(capped)
+        capped_seed = action_specs("--probes-may-follow", "--tool-cache", "prepare",
+                                   "--scratch-input", str(scratch), "BTheory")["editcheck:BTheory"]
+        capped_edit = capped.replace(b"Theorem first:\n  T", b"Theorem first:\n  F")
+        result = edit(capped_edit, capped_seed, "prepare-cold", previous=capped, prepare=False)
+        assert result["verdict"] == "failed" and "used_state" not in result, result
+        capped_replay = result["statistics"]["phases_ms"]["replay"]
+        assert capped_replay >= 150, result["statistics"]
+        print(f"edit replay after declaration evidence cap: {capped_replay} ms")
     finally:
         SCRIPT.write_bytes(ORIGINAL)
         if before is not None:

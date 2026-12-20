@@ -169,7 +169,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
     val _ = Actions.write_probe_config policy false action
       {probe_config = Path.concat (stage, Base.probe_config_file), probe_store = store,
        probe_points_dir = points, family = family, scan_family = "", scan_started = "", source_hash = file,
-       probe_inputs = generation, plumbing = [], depth = "", boundaries = boundaries,
+       probe_inputs = generation, plumbing = [], depth = "", replay_until = NONE, boundaries = boundaries,
        termination_diagnostics = termination_diagnostics,
        probe_attempt = if isSome remote then generation else attempt,
        lease = if isSome remote then attempt else ""}
@@ -321,7 +321,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
           {probe_config = config, probe_store = store, probe_points_dir = points,
            family = Actions.probe_family deps_key file, scan_family = "", scan_started = "",
            source_hash = file, probe_inputs = attempt, plumbing = [],
-           depth = "", boundaries = boundaries, termination_diagnostics = termination_diagnostics,
+           depth = "", replay_until = NONE, boundaries = boundaries, termination_diagnostics = termination_diagnostics,
            probe_attempt = attempt, lease = ""}
         fun next_target contexts (rows : Checked.declaration list) =
           let
@@ -410,7 +410,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
                             [name, hash] => (name, hash)
                           | _ => raise Stale) fields else ()
                   | remember NONE _ = ()
-                val rows = valOf (Base.read_declaration_timings true evidence remember)
+                val rows = valOf (Base.read_declaration_timings evidence remember)
                 val elapsed = foldl (fn (d : HolbuildStatus.declaration_timing, acc) => #elapsed_us d + acc) 0 rows
                 val cost = valOf (LargeInt.fromString (Base.read_text timing))
                 val valid = Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec) (!parents)

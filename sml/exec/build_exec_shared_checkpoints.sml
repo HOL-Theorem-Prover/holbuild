@@ -845,7 +845,7 @@ struct
         in recorded := Redblackset.addList (!recorded, pairs);
            Option.app (fn offset => context_parents := Binarymap.insert (!context_parents, offset, pairs)) start
         end
-      val declarations = case Base.read_declaration_timings true path parents of
+      val declarations = case Base.read_declaration_timings path parents of
           SOME rows => rows | NONE => raise Base.Error "checked declaration evidence is incomplete"
     in
       {declarations = declarations, context_parents = !context_parents, parents = !recorded}

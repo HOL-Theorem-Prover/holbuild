@@ -932,14 +932,18 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             val display = Diagnostics.merge_phases (!phases @ view @ !Actions.resume_steps)
             fun measured name = getOpt (Option.map #2 (List.find (fn (key, _) => key = name) display), 0)
             val prefix_setup_ms = measured "holreplay"
-            fun replay_ms ({declaration_path, resumed_declaration, ...} : Actions.verdict_event) =
+            fun replay_ms ({replay_timing_path, resumed_declaration, ...} : Actions.verdict_event) =
               let
-                val declarations = getOpt (Base.read_declaration_timings false declaration_path (fn _ => fn _ => ()), [])
-                fun count ({start, boundary, elapsed_us, ...} : HolbuildStatus.declaration_timing, (us, resumed)) =
-                  if boundary <= !first_changed then (us + elapsed_us, resumed orelse resumed_declaration = SOME start)
-                  else (us, resumed)
-                val (us, resumed) = foldl count (0, false) declarations
-              in us div 1000 + (if resumed then 0 else prefix_setup_ms) end
+                val timing = Base.read_probe_sidecar replay_timing_path 128 "edit replay timing exceeds 128 bytes"
+              in
+                case String.tokens Char.isSpace timing of
+                    [first, elapsed] =>
+                      (case (Int.fromString first, LargeInt.fromString elapsed) of
+                           (SOME start, SOME us) => us div 1000 +
+                             (if resumed_declaration = SOME start then 0 else prefix_setup_ms)
+                         | _ => prefix_setup_ms)
+                  | _ => prefix_setup_ms
+              end
               handle Base.Error _ => prefix_setup_ms | IO.Io _ => prefix_setup_ms | OS.SysErr _ => prefix_setup_ms
             val replay = getOpt (Option.map (replay_ms o #1) (!edit_verdict), prefix_setup_ms)
             val answer_ms = case !edit_verdict of
@@ -2263,6 +2267,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (Option.map (fn {emit, ...} =>
                   {edit = true, report_parents = true, time_steps = false, report = report_edit, validate = NONE,
+                   replay_until = SOME (!first_changed),
                    scan_report = SOME (emit "edit-failure" o Json.json_fields),
                    point_ready =
                      if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"

@@ -1678,6 +1678,7 @@ fun wait_failure_ready timeout path =
       if not (failure_marker_exists path) then true
       else if expired () then (OS.FileSys.remove path; false)
       else (ignore (Posix.Process.sleep (Time.fromMilliseconds 1)); await ())
+    val _ = HolbuildProbePoints.write_edit_replay ()
     val _ = print_hol_phases true
     val _ = TextIO.flushOut TextIO.stdOut
     val _ = TextIO.flushOut TextIO.stdErr

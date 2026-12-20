@@ -21,7 +21,7 @@ val _ = HolbuildProbePoints.config_ref := SOME
   {points_dir = ".", generations_dir = ".", family = "", scan_family = "", scan_started = "", file_hash = "", source_name_key = "",
    capture_probes = true, deps_key = "", runtime = "", generation = "", action = "", attempt = "", lease = "", proof_timeout = "none",
    heavy_tactic_timeout = "none", standalone_failed_prefix_depth = NONE,
-   declaration_limit = 256, tactic_spans = Binarymap.mkDict Int.compare};
+   declaration_limit = 256, replay_until = NONE, tactic_spans = Binarymap.mkDict Int.compare};
 val _ = HolbuildProbePoints.begin_declaration 10 20;
 val _ = HolbuildProofRuntime.checkpoint_enabled_ref := true;
 val _ = HolbuildProofRuntime.context_checkpoints_ref := true;
