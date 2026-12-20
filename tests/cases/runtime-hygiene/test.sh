@@ -50,3 +50,23 @@ cat >> "$project/src/ShadowSize.sml" <<'SML'
 structure Position = struct open Position val toString = 64 end;
 SML
 (cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints --force ShadowClientTheory) > "$tmpdir/position-build.log" 2>&1
+
+cat >> "$project/src/ShadowSize.sml" <<'SML'
+val () = PolyML.addPrettyPrinter (fn _ => fn _ => fn (n : IntInf.int) =>
+  PolyML.PrettyString ("0x" ^ IntInf.fmt StringCvt.HEX n));
+SML
+cat > "$project/src/BadDefinitionScript.sml" <<'SML'
+Theory BadDefinition
+Ancestors arithmetic
+
+open ShadowSize;
+
+Definition malformed_def:
+  malformed (n:num) = < n
+End
+SML
+if (cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints BadDefinitionTheory) > "$tmpdir/definition.jsonl"; then
+  echo "expected BadDefinitionTheory build to fail" >&2
+  exit 1
+fi
+require_grep '^{"event":"error".*"kind":"child_failure"' "$tmpdir/definition.jsonl"

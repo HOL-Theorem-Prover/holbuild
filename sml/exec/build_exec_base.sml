@@ -1209,7 +1209,7 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
            "  fun clear_error () = if !recorded then",
            "    ((OS.FileSys.remove error_path; recorded := false) handle OS.SysErr _ => ()) else ()",
            "  fun log_offset () = (TextIO.flushOut TextIO.stdOut; TextIO.flushOut TextIO.stdErr;",
-           "    SOME (PolyML.makestring (OS.FileSys.fileSize log_path)))",
+           "    SOME (LargeInt.toString (OS.FileSys.fileSize log_path)))",
            "    handle IO.Io _ => NONE | OS.SysErr _ => NONE",
            "  val previous = !Feedback.ERR_outstream",
            "  val _ = Feedback.ERR_outstream := (fn text => let",
