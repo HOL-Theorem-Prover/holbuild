@@ -690,7 +690,7 @@ STATEMENTS = [
     # finds rows in: 1,020 rows handled when it doesn't, 1,412 when it does.
     Statement(sql.READY_BUILD, lambda f: {"tiers": ["standard"]}, 2_900),
     # leases
-    Statement("SELECT ahead_cap, max_heap_mb FROM batches", lambda f: {"id": f.fresh}, 100),
+    Statement(sql.LOCK_AHEAD_BATCH, lambda f: {"id": f.fresh}, 100),
     Statement(
         sql.FINISH_PEERS,
         lambda f: {"logs": ["log"], "proof_attempts": [None], "heap_keys": [None], "outputs": [None],

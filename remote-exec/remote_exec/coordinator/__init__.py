@@ -1681,7 +1681,8 @@ class Coordinator:
         route = self._usable_check(check, ctx, now) if check is not None and self.hosts.host_bases else None
         if not self._lease_allowed(row, ctx, reading, route):
             return None
-        saver = self.locality_index.last_host.get(theory_key(row.theory, row.checkout))
+        key = theory_key(row.theory, row.checkout)
+        saver = self.locality_index.last_host.get(key)
         room = None
         if reading.host is not None:
             admission = self._admit_lease(
@@ -1695,7 +1696,7 @@ class Coordinator:
         try:
             row_state = records.ActionGrant.model_validate((await conn.execute(update)).mappings().one())
             grant = self._grant_record(
-                token, row, row_state, ctx, reading, route, room, saver, ahead=bool(ahead_parents)
+                token, row, row_state, ctx, reading, route, room, key, saver, ahead=bool(ahead_parents)
             )
             leased_at = await records.record_grant(conn, grant, self.settings.lease_seconds)
         except BaseException:
@@ -1781,6 +1782,7 @@ class Coordinator:
         reading: records.ClaimReading,
         route: CheckRouting | None,
         room: records.Room | None,
+        key: str,
         saver: str | None,
         *,
         ahead: bool,
@@ -1793,7 +1795,6 @@ class Coordinator:
                 expires_at=row_state.started_at + timedelta(seconds=self.settings.lease_seconds),
             )
         build = row_state.action_class == "build"
-        key = theory_key(row.theory, row_state.checkout)
         target = saver if row_state.check_mark is not None else None
         dispatch = (
             route.dispatch(reading.host)
@@ -1930,7 +1931,14 @@ class Coordinator:
                     )
                 claimed = await self._lease(
                     conn,
-                    Claimed(batch_id, row.input_key, row.spec_sha256, row.theory, locked.batch.max_heap_mb),
+                    Claimed(
+                        batch_id,
+                        row.input_key,
+                        row.spec_sha256,
+                        row.theory,
+                        locked.batch.max_heap_mb,
+                        checkout=locked.batch.checkout,
+                    ),
                     ctx,
                     ahead_parents,
                     pipeline=pipeline,
@@ -1949,12 +1957,7 @@ class Coordinator:
         self, conn: AsyncConnection, search: _AheadSearch, tried: list[str], ctx: ClaimCtx
     ) -> _LockedAhead | None:
         batch_id = search.batch_id
-        result = await conn.execute(
-            sa.text(
-                "SELECT ahead_cap, max_heap_mb FROM batches WHERE id = :id AND state = 'running' FOR NO KEY UPDATE"
-            ),
-            {"id": batch_id},
-        )
+        result = await conn.execute(sql.LOCK_AHEAD_BATCH, {"id": batch_id})
         batch_row = result.mappings().first()
         if await self._disconnected(ctx):
             return None

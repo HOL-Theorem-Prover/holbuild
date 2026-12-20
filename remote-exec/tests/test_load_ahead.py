@@ -36,6 +36,8 @@ from helpers import (
     sql_listener,
     states,
     submit,
+    submit_as,
+    submit_text,
     wait_until,
     watch_batch_turn,
 )
@@ -43,6 +45,7 @@ from helpers import (
 from remote_exec import coordinator as coordinator_module
 from remote_exec.formats import Result
 from remote_exec.coordinator import records, sql
+from remote_exec.coordinator.locality import theory_key
 from remote_exec.coordinator import (
     CLAIM_RECHECK_SECONDS, ClaimWaiter, Coordinator, HostReport, RankEntry, Ranking, Wake, _claim_rank,
 )
@@ -209,6 +212,29 @@ async def test_a_child_is_claimed_ahead_of_its_running_parent_once_nothing_is_re
     assert claimed["ahead_parents"] == parents("a")
     assert await ahead_state(remote_exec_engine, "b") == ("running", "ahead", 1, 1)
     assert await states(http, ahead) == {"a": "running", "b": "running"}
+
+
+async def test_a_claim_ahead_records_the_saver_for_its_checkout(
+    http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: AsyncEngine,
+) -> None:
+    checkout = spec("checkout")
+    await submit_as(http, "seed", "child", checkout=checkout)
+    seed = await claim(http, worker="seed", host=asdict(make_host_report("saver")))
+    assert seed is not None
+    await complete_built(http, cache, seed["attempt_token"], "seed", checkpoint_target="true")
+    await submit_text(
+        http, batch_text(["parent", "child"], [("child", "parent")]),
+        checkout=checkout, params={"speculative_loading": "1"},
+    )
+    await claim_named(http, "parent")
+    child = await claim_ahead(http)
+    assert child is not None and child["ahead_parents"] == parents("parent")
+    async with remote_exec_engine.connect() as conn:
+        attempt = await conn.execute(
+            sa.select(records.attempt_locality, records.attempt_prior)
+            .where(records.attempt_token == UUID(child["attempt_token"]))
+        )
+        assert attempt.one() == (theory_key("pkg:child", checkout), "saver")
 
 
 async def test_a_claim_ahead_comes_after_ready_builds_of_its_priority_and_before_those_of_lower_priorities(
@@ -668,9 +694,9 @@ async def test_concurrent_claims_ahead_of_one_batch_wait_for_its_lock_one_connec
     holding: set[int] = set()
     most = locks = 0
 
-    def lock(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+    def lock(conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
         nonlocal most, locks
-        if statement.startswith("SELECT ahead_cap, max_heap_mb FROM batches"):
+        if statement is sql.LOCK_AHEAD_BATCH:
             holding.add(id(conn))
             most = max(most, len(holding))
             locks += 1
@@ -679,7 +705,7 @@ async def test_concurrent_claims_ahead_of_one_batch_wait_for_its_lock_one_connec
         holding.discard(id(conn))
 
     with ExitStack() as listeners:
-        for name, callback in (("before_cursor_execute", lock), ("commit", end), ("rollback", end)):
+        for name, callback in (("before_execute", lock), ("commit", end), ("rollback", end)):
             listeners.enter_context(sql_listener(remote_exec_engine.sync_engine, name, callback))
         claims = await asyncio.gather(*(claim_ahead(http) for _ in range(12)))
     assert len([c for c in claims if c is not None]) == 2
@@ -702,11 +728,13 @@ async def test_a_completion_runs_before_the_next_queued_claim_ahead(
     speculative = coordinator.batch_turns.speculative
     attempts: list[str] = []
 
-    def track_turn(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        if statement.startswith("SELECT ahead_cap, max_heap_mb FROM batches"):
+    def track_turn(_conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
+        if statement is sql.LOCK_AHEAD_BATCH:
             attempts.append("claim")
             first_claim_started.set()
-        elif statement.startswith("SELECT state FROM batches WHERE id") and "FOR SHARE" in statement:
+        elif isinstance(statement, sa.TextClause) and statement.text.startswith(
+            "SELECT state FROM batches WHERE id"
+        ) and "FOR SHARE" in statement.text:
             attempts.append("complete")
 
     def watch_speculative(requested_batch: UUID) -> AbstractAsyncContextManager[None]:
@@ -714,7 +742,7 @@ async def test_a_completion_runs_before_the_next_queued_claim_ahead(
             next_claim_queued.set()
         return speculative(requested_batch)
 
-    with sql_listener(remote_exec_engine.sync_engine, "before_cursor_execute", track_turn):
+    with sql_listener(remote_exec_engine.sync_engine, "before_execute", track_turn):
         async with asyncio.TaskGroup() as requests:
             async with remote_exec_engine.begin() as blocker:
                 await blocker.execute(
