@@ -639,7 +639,9 @@ def execute(
         cooperate_dir, telemetry.child_charge(args.max_heap), claim, args.name,
     )
     cleanup = contextlib.closing(admission) if admission is not None else contextlib.nullcontext()
-    with tempfile.TemporaryDirectory() as scratch, cleanup:
+    with tempfile.TemporaryDirectory() as scratch, cleanup, telemetry.legacy_preparation_wait(
+        version, cooperate_dir, drain,
+    ):
         try:
             action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
         except _CheckMemoryRefused as refusal:
@@ -954,7 +956,7 @@ def wait_for_memory(
     admitted: HostMemory | None = None
     called = 0.0
     try:
-        with telemetry.ForegroundMemoryWait(directory) as foreground:
+        with telemetry.ForegroundMemoryWait(directory) as foreground, telemetry.SharedPreparationWait() as shared:
             while drain is None or not drain.stop.is_set():
                 if check_memory is None:
                     sample = HostMemory.read(directory)
@@ -968,7 +970,7 @@ def wait_for_memory(
                 if waited_since is None:
                     waited_since = now_us()
                     print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
-                if sample is not None and foreground.request_yield(charge):
+                if (shared.request_yield() if check_memory is not None else foreground.request_yield(charge)):
                     if drain is None:
                         time.sleep(telemetry.PREPARATION_POLL_SECONDS)
                     else:

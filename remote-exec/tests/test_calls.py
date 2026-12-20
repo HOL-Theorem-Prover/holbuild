@@ -232,7 +232,11 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     for state in ("queued", "running", "finished", "queued"):
         retained = prepared if state == "finished" else []
         update = {"preparation": {"state": state, "worker_seconds": 0.125, "retained": retained, "reason": None}}
+        update["deadline_us"] = 1
         assert (await http.post(record_path, json=update, headers=WORKER)).status_code == 204
+        if state == "running":
+            during_report = (await http.get(receipt_path, headers=CLIENT)).json()
+            assert during_report["preparation"]["state"] == "running"
     receipt = (await http.get(receipt_path, headers=CLIENT)).json()
     assert receipt["preparation"] == {
         "state": "finished",

@@ -90,8 +90,6 @@ def _preparation_receipt(call: CallStatus) -> PreparationReceipt:
     if preparation.state not in ("queued", "running"):
         return preparation
     now = int(datetime.now(UTC).timestamp() * 1_000_000)
-    if update.deadline_us is not None and now >= update.deadline_us:
-        return replace(preparation, state="stopped", reason="deadline")
     if update.expires_us is not None and now >= update.expires_us:
         return replace(preparation, state="stopped", reason="worker_lost")
     return preparation

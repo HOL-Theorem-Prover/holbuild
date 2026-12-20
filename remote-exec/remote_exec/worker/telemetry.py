@@ -25,7 +25,9 @@ CPU_SAMPLE_SECONDS = 1.0
 HOL_SAMPLE_SECONDS = 1.0
 MIB = 2**20
 GIB = 1024 * MIB
+PREPARATION_LEASE = "lease-preparation"
 PREPARATION_YIELD = "preparation-yield"
+FIRST_PREPARATION_RELEASE = (0, 15, 90)
 PREPARATION_POLL_SECONDS = 0.005
 
 
@@ -41,6 +43,7 @@ class HostMemory:
     reserved: int
     starting: int
     leases: int
+    preparation: "_HeldCharge | None" = None
 
     @classmethod
     def read(cls, directory: str | None, *, wait: bool = True) -> "HostMemory":
@@ -69,6 +72,7 @@ class HostMemory:
             self, budget=budget, reserved=sum(charge.bytes for charge in charges),
             starting=_starting_bytes(charges),
             leases=len(charges),
+            preparation=next((charge for charge in charges if charge.path.name == PREPARATION_LEASE), None),
         )
 
     def spare_for_preparation(self) -> int | None:
@@ -77,6 +81,17 @@ class HostMemory:
             return None
         margin = min(reserve(self.total), max(GIB, self.total - self.budget))
         return min(self.budget - self.reserved, self.available - self.starting - margin)
+
+    def foreground_shortfall(self, charge: int) -> str | None:
+        lease = self.preparation
+        if lease is None:
+            return self.shortfall(charge)
+        return replace(
+            self,
+            available=None if self.available is None else self.available + lease.bytes,
+            reserved=self.reserved - lease.bytes,
+            starting=self.starting - (lease.bytes if lease.age < STARTUP_SECONDS else 0),
+        ).shortfall(charge)
 
     def shortfall(self, charge: int) -> str | None:
         # With no held lease or budget, exec-action's own admission decides.
@@ -127,16 +142,24 @@ def _starting_bytes(charges: list[_HeldCharge]) -> int:
 
 
 @contextlib.contextmanager
-def _directory_lock(directory: Path) -> Iterator[None]:
-    with (directory / "lock").open("a") as lock:
+def _directory_lock(directory: Path, *, existing: bool = False) -> Iterator[None]:
+    with (directory / "lock").open("r" if existing else "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
-class ForegroundMemoryWait:
-    """Keep a waiting foreground slot visible to the preparation admission lock."""
+def preparation_directory(cache: Path) -> Path:
+    return cache / "action-locks" / "edit-preparation"
 
-    def __init__(self, directory: str) -> None:
+
+def preparation_running_lock(directory: Path) -> Path:
+    return directory.parent / "edit-preparation-running.lock"
+
+
+class ForegroundMemoryWait:
+    """Keep a waiting foreground slot visible until its memory check passes."""
+
+    def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory)
         self._file: IO[str] | None = None
         self._path: Path | None = None
@@ -149,24 +172,81 @@ class ForegroundMemoryWait:
             self._path.unlink(missing_ok=True)
             self._file.close()
 
+    def register(self) -> None:
+        if self._file is not None:
+            return
+        fd, name = tempfile.mkstemp(prefix="preparation-wait-", dir=self.directory)
+        self._path = Path(name)
+        self._file = os.fdopen(fd, "w")
+        os.fchmod(fd, 0o644)
+        fcntl.flock(self._file, fcntl.LOCK_EX)
+        self._file.write("1\n")
+        self._file.flush()
+
     def request_yield(self, charge: int) -> bool:
         directory = self.directory
-        with _directory_lock(directory):
-            if HostMemory.read(None).with_leases(directory).shortfall(charge) is None:
+        try:
+            with _directory_lock(directory, existing=True):
+                memory = HostMemory.read(None).with_leases(directory)
+                if memory.shortfall(charge) is None:
+                    return True
+                if memory.preparation is None:
+                    return False
+                self.register()
+                with contextlib.suppress(FileExistsError):
+                    (directory / PREPARATION_YIELD).touch(exist_ok=False)
                 return True
-            preparation = directory / "lease-preparation"
-            for _, _file in _locked_files(iter((preparation,))):
-                if self._file is None:
-                    fd, name = tempfile.mkstemp(prefix="preparation-wait-", dir=directory)
-                    self._path = Path(name)
-                    self._file = os.fdopen(fd, "w")
-                    os.fchmod(fd, 0o644)
-                    fcntl.flock(self._file, fcntl.LOCK_EX)
-                    self._file.write("1\n")
-                    self._file.flush()
-                (directory / PREPARATION_YIELD).touch()
-                return True
-        return False
+        except FileNotFoundError:
+            return False
+
+
+def preparation_waiting(directory: Path) -> bool:
+    return any(True for _ in _locked_files((directory / "waiters").glob("preparation-wait-*")))
+
+
+class SharedPreparationWait:
+    """Signal across the ordinary and repeat-check cooperation directories."""
+
+    def __init__(self) -> None:
+        cache = os.environ.get("HOLBUILD_CACHE")
+        self.directory = None if cache is None else preparation_directory(Path(cache))
+        self.waiter = None if self.directory is None else ForegroundMemoryWait(self.directory / "waiters")
+
+    def __enter__(self) -> "SharedPreparationWait":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.waiter is not None:
+            self.waiter.__exit__(*exc)
+
+    def running(self) -> bool:
+        return self.directory is not None and any(
+            True for _ in _locked_files(iter((preparation_running_lock(self.directory),)))
+        )
+
+    def request_yield(self) -> bool:
+        if not self.running():
+            return False
+        self.register()
+        return True
+
+    def register(self) -> None:
+        if self.waiter is not None:
+            self.waiter.directory.mkdir(parents=True, exist_ok=True)
+            self.waiter.register()
+
+
+@contextlib.contextmanager
+def legacy_preparation_wait(version: str, cooperate_dir: str | None, drain: lifecycle.Drain) -> Iterator[None]:
+    # Older children sleep out their interval once acquire sees a shortage.
+    # Prevent preparation from taking memory they cannot take back themselves.
+    with SharedPreparationWait() as foreground:
+        if cooperate_dir is not None and tuple(map(int, version.split("."))) < FIRST_PREPARATION_RELEASE:
+            foreground.register()
+            while foreground.running():
+                if drain.stop.wait(PREPARATION_POLL_SECONDS):
+                    raise lifecycle.DrainStopped()
+        yield
 
 
 class CheckMemory:
@@ -210,21 +290,26 @@ class CheckMemory:
 
     @contextlib.contextmanager
     def reserve(self) -> Iterator["PendingStart"]:
-        with _directory_lock(self.directory):
-            memory = HostMemory.read(None)
-            start = PendingStart(memory.available, self._shortfall(memory))
-            try:
-                if start.refusal is None:
-                    descriptor, name = tempfile.mkstemp(prefix="pending-start-", dir=self.directory)
-                    start.path = Path(name)
-                    start.file = os.fdopen(descriptor, "w")
-                    fcntl.flock(start.file, fcntl.LOCK_EX)
-                    start.file.write("0")
-                    start.file.flush()
-                yield start
-            except BaseException:
-                start.close()
-                raise
+        with SharedPreparationWait() as foreground:
+            while True:
+                with _directory_lock(self.directory):
+                    memory = HostMemory.read(None)
+                    start = PendingStart(memory.available, self._shortfall(memory))
+                    if start.refusal is None or not foreground.request_yield():
+                        try:
+                            if start.refusal is None:
+                                descriptor, name = tempfile.mkstemp(prefix="pending-start-", dir=self.directory)
+                                start.path = Path(name)
+                                start.file = os.fdopen(descriptor, "w")
+                                fcntl.flock(start.file, fcntl.LOCK_EX)
+                                start.file.write("0")
+                                start.file.flush()
+                            yield start
+                        except BaseException:
+                            start.close()
+                            raise
+                        return
+                time.sleep(PREPARATION_POLL_SECONDS)
 
 
 @dataclass
@@ -355,7 +440,7 @@ class HostTelemetry:
             memory.budget,
             memory.reserved,
             memory.leases,
-            memory.shortfall(self.charge) is not None,
+            memory.foreground_shortfall(self.charge) is not None,
             self.rank,
             disk_free,
         )

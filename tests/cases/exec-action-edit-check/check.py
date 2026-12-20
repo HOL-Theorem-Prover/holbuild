@@ -266,14 +266,15 @@ parent.write_bytes(first_parent)
 build(b, expected=1)
 
 def exercise_preparation():
-    slow = b'''val _ = let
+    slow = b'''val preparation_data = let
   val input = TextIO.openIn "BScript.sml"
   val full = TextIO.inputAll input
   val _ = TextIO.closeIn input
 in
   if String.isSubstring ("check " ^ "original source") full
   then OS.Process.sleep (Time.fromMilliseconds 160)
-  else raise Fail "incomplete source"
+  else raise Fail "incomplete source";
+  Word8Array.array (128 * 1024 * 1024, 0w42)
 end;
 
 '''
@@ -291,6 +292,13 @@ end;
         edit(checked, seed, "prepare-cold", previous=previous, on_prepare=offers.append, prepare=False)
         assert offers, accepted
         offer, = offers
+        remote_exec = Path(os.environ["HOLBUILD_ROOT"]) / "remote-exec"
+        subprocess.run(
+            ["uv", "run", "--frozen", "--project", str(remote_exec),
+             "python", str(Path(__file__).with_name("real_preparation.py")),
+             BINARY, REMOTE, str(PROJECT), str(ROOT / "prepare"), CHECKOUT, json.dumps(offer)],
+            env={**os.environ, "PYTHONPATH": str(remote_exec)}, check=True, timeout=90,
+        )
         with tempfile.TemporaryDirectory(dir=ROOT, prefix="preparation-") as directory:
             work = Path(directory)
             (work / "request").write_text(offer["file"])

@@ -29,7 +29,16 @@ from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import kill_group
 from .preparation_trace import now_us
 from .releases import Releases, Unreleased, exec_action_env
-from .telemetry import MIB, PREPARATION_POLL_SECONDS, PREPARATION_YIELD, child_charge
+from .telemetry import (
+    MIB,
+    PREPARATION_LEASE,
+    PREPARATION_POLL_SECONDS,
+    PREPARATION_YIELD,
+    child_charge,
+    preparation_directory,
+    preparation_running_lock,
+    preparation_waiting,
+)
 
 __all__ = ["PreparationQueue", "PreparationSource"]
 
@@ -105,8 +114,8 @@ def _write(path: Path, value: _Job | PreparationUpdate | str) -> None:
 
 
 @contextlib.contextmanager
-def _locked(path: Path) -> Generator[None]:
-    with path.open("a") as file:
+def _locked(path: Path, *, existing: bool = False) -> Generator[None]:
+    with path.open("r" if existing else "a") as file:
         fcntl.flock(file, fcntl.LOCK_EX)
         yield
 
@@ -178,13 +187,16 @@ class PreparationQueue:
     ) -> None:
         self.cache = cache.resolve()
         self.coordinator = coordinator
-        self.directory = self.cache / "action-locks" / "edit-preparation"
+        self.directory = preparation_directory(self.cache)
         self.pending = self.directory / "pending"
         self.latest = self.directory / "latest"
         self.updates = self.directory / "updates"
         for path in (self.pending, self.latest, self.updates):
             path.mkdir(parents=True, exist_ok=True)
-        self._index_lock = self.directory / "index.lock"
+        # The action-lock collector sweeps shard contents using lockf.
+        self._index_lock = self.directory.parent / "edit-preparation-index.lock"
+        self._running_lock = preparation_running_lock(self.directory)
+        self._flush_lock = self.directory.parent / "edit-preparation-report.lock"
         self._active: _Running | None = None
         self._reporter: threading.Thread | None = None
         self._report_lock = threading.Lock()
@@ -255,11 +267,13 @@ class PreparationQueue:
             return
         if next(self.pending.iterdir(), None) is None:
             return
-        lock = _try_lock(self.directory / "running.lock")
+        lock = _try_lock(self._running_lock)
         if lock is None:
             return
         try:
             with _locked(self._index_lock):
+                if preparation_waiting(self.directory):
+                    return
                 for path in self.pending.iterdir():
                     if path.name.startswith("."):
                         continue
@@ -268,6 +282,7 @@ class PreparationQueue:
                     path.unlink()
                     if reason is not None:
                         self._record(job, "stopped", reason=reason)
+                        self._report()
                     else:
                         active = _Running(job, lock)
                         thread = threading.Thread(target=self._run, args=(active, releases, cooperate), daemon=True)
@@ -311,10 +326,11 @@ class PreparationQueue:
         if job.expired():
             return "deadline"
         if now_us() - path.stat().st_mtime_ns // 1000 >= _REPORT_TTL_US:
-            return "worker_lost"
+            return "unavailable"
         return None
 
-    def _notify_queued(self) -> None:
+    def _expire_queued(self) -> float:
+        next_poll = 1.0
         with _locked(self._index_lock):
             for path in self.pending.iterdir():
                 if path.name.startswith("."):
@@ -323,9 +339,9 @@ class PreparationQueue:
                 if reason := self._queued_stop_reason(path, job):
                     path.unlink()
                     self._record(job, "stopped", reason=reason)
-                else:
-                    self._record(job, "queued")
-                    path.touch()
+                elif job.deadline_us is not None:
+                    next_poll = min(next_poll, max(0.0, (job.deadline_us - now_us()) / 1_000_000))
+        return next_poll
 
     def _current(self, job: _Job) -> bool:
         with contextlib.suppress(FileNotFoundError):
@@ -355,12 +371,9 @@ class PreparationQueue:
                 self._reporter.start()
 
     def _report_loop(self) -> None:
-        next_refresh = time.monotonic() + _REPORT_INTERVAL_S
         while True:
             self._report_wake.clear()
-            if time.monotonic() >= next_refresh:
-                self._notify_queued()
-                next_refresh = time.monotonic() + _REPORT_INTERVAL_S
+            delay = self._expire_queued()
             self._flush()
             with self._report_lock:
                 if not self._report_wake.is_set() and (
@@ -369,10 +382,10 @@ class PreparationQueue:
                 ):
                     self._reporter = None
                     return
-            self._report_wake.wait(min(1.0, max(0.0, next_refresh - time.monotonic())))
+            self._report_wake.wait(delay)
 
     def _flush(self) -> None:
-        lock = _try_lock(self.directory / "report.lock")
+        lock = _try_lock(self._flush_lock)
         if lock is None:
             return
         with lock:
@@ -399,11 +412,13 @@ class PreparationQueue:
             return "drain"
         if not self._current(active.job):
             return "newer_request"
+        if preparation_waiting(self.directory):
+            return "memory"
         if (cooperate / PREPARATION_YIELD).exists():
-            with _locked(cooperate / "lock"):
+            with _locked(cooperate / "lock", existing=True):
                 if (cooperate / PREPARATION_YIELD).exists():
                     try:
-                        lease = _try_lock(cooperate / "lease-preparation", existing=True)
+                        lease = _try_lock(cooperate / PREPARATION_LEASE, existing=True)
                     except OSError:
                         return None
                     if lease is None:
@@ -470,7 +485,7 @@ class PreparationQueue:
             self._active = None
             self._report()
             print(
-                "holbuild-preparation-v1 "
+                "holbuild-preparation-result-v1 "
                 + json.dumps(
                     {
                         "event": "preparation",

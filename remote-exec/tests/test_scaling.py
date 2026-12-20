@@ -1067,9 +1067,9 @@ class BurstHosts:
     def at(self, second: int) -> None:
         self.now = START + timedelta(seconds=second)
 
-    async def run(self, host: str, worker: str, *, tier: str = "high") -> None:
+    async def run(self, host: str, worker: str, *, tier: str = "high", report: dict | None = None) -> None:
         body = {
-            "tier": tier, "also_claim": ["standard"], "worker": worker, "host": host_report(host, 50.0),
+            "tier": tier, "also_claim": ["standard"], "worker": worker, "host": report or host_report(host, 50.0),
         }
         response = await post_claim(self.http, body)
         assert response.status_code == 200, response.text
@@ -1116,11 +1116,19 @@ async def test_a_new_wave_refills_the_live_burst_hosts_at_once_and_only_more_wai
     assert await fleet.desired() == 2
 
     preparing = preparation_host.queue("h1-w4")
+    telemetry = preparing.coordinator.host
+    assert telemetry is not None
+    telemetry.id = "h1"
+    (preparation_host.memory.dir / "budget").write_text(str(6 << 30))
     edit = preparation_host.edit()
     preparation_host.enqueue(preparing, edit)
     preparing.start(preparation_host.releases)
     await asyncio.to_thread(wait_for_file, preparation_host.started)
     assert not preparation_host.lease_free()
+
+    preparation_host.memory.lease(3 << 30)
+    live = telemetry.report()
+    assert live is not None and not live.memory_short and live.reserved == 6 << 30
 
     # The next wave refills both hosts at once; the 4 actions beyond their 8 slots need new hosts and wait.
     fleet.at(100)
@@ -1129,8 +1137,9 @@ async def test_a_new_wave_refills_the_live_burst_hosts_at_once_and_only_more_wai
     # The refilled workers come under new names while the stopped ones are still seen: the hosts stay at 4 slots.
     for host in ("h1", "h2"):
         for i in range(4, 7):
-            await fleet.run(host, f"{host}-w{i}")
-    preparing.stop_for_claim(None)
+            await fleet.run(host, f"{host}-w{i}", report=asdict(live) if host == "h1" and i == 4 else None)
+            if host == "h1" and i == 4:
+                preparing.stop_for_claim(None)
     assert (await asyncio.to_thread(preparation_host.terminal, edit))["reason"] == "foreground"
     assert await fleet.desired() == 8
     for second in (150, 200, 250, 279):
@@ -1453,13 +1462,20 @@ async def test_recheck_turnaround_hold_at_production_timer(
     preparation_host: PreparationHost,
 ) -> None:
     preparing = preparation_host.queue("away")
+    telemetry = preparing.coordinator.host
+    assert telemetry is not None
+    telemetry.id = "away"
+    (preparation_host.memory.dir / "budget").write_text(str(6 << 30))
     edit = preparation_host.edit()
     preparation_host.enqueue(preparing, edit)
     preparing.start(preparation_host.releases)
     await asyncio.to_thread(wait_for_file, preparation_host.started)
 
     home = asdict(make_host_report("home", mem_available=18 << 30))
-    away = asdict(make_host_report("away"))
+    preparation_host.memory.lease(3 << 30)
+    live = telemetry.report()
+    assert live is not None and not live.memory_short and live.reserved == 6 << 30
+    away = asdict(live)
     await submit_as(http, "seed", "repeat")
     source = await claim(http, worker="home-ordinary", host=home)
     cache.keys.add(ac_key("seed"))

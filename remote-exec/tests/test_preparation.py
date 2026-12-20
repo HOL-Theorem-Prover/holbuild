@@ -4,6 +4,7 @@ from dataclasses import replace
 import pytest
 
 from remote_exec.worker.runner import wait_for_memory
+from remote_exec.worker.telemetry import CheckMemory, legacy_preparation_wait
 from worker_host import GIB, wait_for_file
 from worker_preparation import SAVED, SOURCE, PreparationHost, concurrently
 
@@ -84,6 +85,9 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(preparation
     h.enqueue(loop, claim)
     loop.start(h.releases)
     wait_for_file(h.started)
+    report = loop.coordinator.host.report(for_call=True)
+    assert report is not None and not report.memory_short
+    assert h.memory.memory().shortfall(3 * GIB) is not None
     began = time.monotonic()
     wait_for_memory(str(h.memory.dir), 3 * GIB)
     elapsed = time.monotonic() - began
@@ -91,3 +95,58 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(preparation
     assert elapsed < 0.1
     assert h.lease_free()
     assert h.terminal(claim)["reason"] == "memory"
+
+
+@pytest.mark.parametrize("path", ["check_wait", "check_admit", "legacy"])
+def test_other_foreground_admissions_reclaim_preparation_memory(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    h = preparation_host
+    monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
+    loop = h.queue("preparing")
+    claim = h.edit()
+    h.enqueue(loop, claim)
+    loop.start(h.releases)
+    wait_for_file(h.started)
+    check = CheckMemory(str(h.root / "cooperate-check"))
+    h.memory.available(5 * GIB)
+    started = time.monotonic()
+    if path == "legacy":
+        with legacy_preparation_wait("0.15.89", str(h.memory.dir), loop.coordinator.drain):
+            assert h.lease_free()
+    else:
+
+        def released_room() -> None:
+            while not h.lease_free():
+                time.sleep(0.001)
+            h.memory.available(8 * GIB)
+
+        if path == "check_wait":
+            concurrently(released_room, lambda: wait_for_memory(str(check.directory), 3 * GIB, check_memory=check))
+        else:
+
+            def reserve() -> None:
+                with check.reserve() as pending:
+                    assert pending.refusal is None
+                    pending.close()
+
+            concurrently(released_room, reserve)
+    assert time.monotonic() - started < 0.1
+    assert h.terminal(claim)["reason"] == "memory"
+
+
+def test_never_started_wish_stops_without_a_deadline(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from remote_exec.worker import preparation
+
+    monkeypatch.setattr(preparation, "_REPORT_TTL_US", 25_000)
+    h = preparation_host
+    loop = h.queue("only-check-worker", checks_only=True)
+    claim = h.edit()
+    h.enqueue(loop, claim)
+    assert h.terminal(claim)["reason"] == "unavailable"
+    assert not h.started.exists()
