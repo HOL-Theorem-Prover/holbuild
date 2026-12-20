@@ -72,6 +72,22 @@ fun install_scan dir =
      fn TheoryDelta.ExportTheory _ => if scanning () then raise Fail "failure scan cannot export" else ()
       | _ => ()))
 
+fun reset_scan () =
+  (scan_config := NONE;
+   scan_started := NONE;
+   scan_limit := NONE;
+   scan_assumptions := [];
+   pending_scan_point := NONE;
+   scan_failure_at := NONE;
+   scan_probe_interrupted := false;
+   scan_report := NONE;
+   scan_reporting := NONE;
+   HolbuildProbePoints.scan_capture := NONE;
+   HolbuildProbePoints.first_failure_ready := (fn _ => ());
+   HolbuildRuntime.is_scan_export_rejection := (fn _ => false);
+   HolbuildRuntime.on_scan_interrupt := (fn () => ());
+   ignore (Listener.remove_listener Theory.delta_hook scan_export_hook))
+
 fun scan_print_budget () =
   case !scan_limit of
       SOME deadline =>
@@ -1629,7 +1645,8 @@ fun probe_point_at live_failure kind path span note saved count goals =
              path = path_text path, application = application}
           fun save state (save_path, ok_text) =
             HolbuildProbePoints.in_forked_process (fn () =>
-              (HolbuildProbePoints.saved_ref := SOME (saved_state state);
+              (if isSome (!scan_config) andalso not (scanning ()) then reset_scan () else ();
+               HolbuildProbePoints.saved_ref := SOME (saved_state state);
                HolbuildProbePoints.replay := NONE;
                failed_point_metadata :=
                  Option.map (fn _ => #1 (failed_prefix_texts ())) continuation_ok;
@@ -2508,7 +2525,7 @@ fun raise_body_timeout saved path proof_step e =
                 SOME step =>
                   probe_failed_step e "" (SOME (outer_state path proof_step)) step
               | NONE =>
-                  if HolbuildProbePoints.enabled ()
+                  if failure_points_enabled ()
                   then (Option.app (fn emit => emit (SOME (outer_state path proof_step))) (!suppressed_failure_diagnostic_ref);
                         suppressed_failure_diagnostic_ref := NONE)
                   else ());
@@ -3674,17 +3691,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
   (General.ignore (Listener.remove_listener Theory.delta_hook "HolbuildProofRuntime.theory_epoch");
    Theory.register_hook ("HolbuildProofRuntime.theory_epoch",
                          fn _ => theory_epoch_ref := Int.+ (!theory_epoch_ref, 1));
-   scan_started := NONE;
-   scan_limit := NONE;
-   scan_config := NONE;
-   scan_assumptions := [];
-   pending_scan_point := NONE;
-   HolbuildProbePoints.scan_capture := NONE;
-   HolbuildProbePoints.first_failure_ready := (fn _ => ());
-   scan_failure_at := NONE;
-   scan_probe_interrupted := false;
-   scan_report := NONE;
-   scan_reporting := NONE;
+   reset_scan ();
    install_goal_fv_printer ();
    hol_phases_ref := [("holloadend", Time.toMilliseconds (Time.now ()))];
    hol_phase_nested_ms_ref := 0;

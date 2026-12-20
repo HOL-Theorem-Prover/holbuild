@@ -286,6 +286,8 @@ observation = root / "printer-count"
 )
 with call(ordinary_first, "first-scan", cache_dir=ordinary_cache) as child:
     check(child, "completed", ("checked", "read saved printer count"))
+with call(ordinary_first, "once", cache_dir=ordinary_cache) as child:
+    check(child, "completed", ("candidate", "T | T*"))
 ordinary_count = int(observation.read_text())
 assert ordinary_count > 0
 observation.unlink()
@@ -333,8 +335,13 @@ def point_metadata(path: Path) -> list[str]:
 
 
 assert point_metadata(generation(ready[0])) == point_metadata(ordinary_generation)
+for first in (ordinary_generation, generation(ready[0])):
+    leaf = next(line.removeprefix("state ") for line in first.read_text().splitlines() if line.startswith("state "))
+    assert b"/holbuild-failure-scan" not in (first.parent / leaf).read_bytes(), first
 with call(ready[0], "first-scan") as child:
     check(child, "completed", ("checked", "read saved printer count"))
+with call(ready[0], "once") as child:
+    check(child, "completed", ("candidate", "T | T*"))
 assert int(observation.read_text()) == ordinary_count
 
 plan = json.loads(subprocess.check_output([binary, "plan", "--json", "--probes-may-follow", "ScanTheory"], cwd=project))
@@ -399,7 +406,25 @@ scan_source.write_text(terminal_script.lstrip())
 terminal = finished_scan("--tactic-timeout", "0.5")
 assert [event["theorem"] for event in terminal if event["event"] == "proof_failure"] == ["first", "second"], terminal
 assert any(event["failure"]["scan_stop"] == "tactic_timeout" for event in terminal if event["event"] == "node_failed")
-before_kill = second_point(terminal)
+assert second_point(terminal)
+
+selector_script = scan_script.replace("Theorem second:", """structure Q =
+struct
+  open Q
+  fun RENAME_TAC patterns goal =
+    (OS.Process.sleep (Time.fromSeconds 3); Q.RENAME_TAC patterns goal)
+end
+
+Theorem second:""").replace(second_tactic, 'CONJ_TAC >- TRY (DISCH_TAC >> (ALL_TAC >~ [`T`] >> simp[])) >- simp[]')
+scan_source.write_text(selector_script.lstrip())
+selector_timeout = finished_scan("--tactic-timeout", "0.5")
+assert any(event["failure"]["scan_stop"] == "tactic_timeout"
+           for event in selector_timeout if event["event"] == "node_failed"), selector_timeout
+before_kill = second_point(selector_timeout)
+with call(before_kill, "scan") as child:
+    assert child.wait(timeout=15) == 0, (root / "call.log").read_text()
+[_, _, checked, status] = frames()
+assert checked[0] == "checked" and status == ("status", "completed"), frames()
 
 pause = root / "pause-scan-save"
 pause.mkdir()
@@ -448,7 +473,7 @@ assert first_generation.read_bytes() == first_manifest
 assert all(hashlib.sha256((first_generation.parent / state).read_bytes()).digest() == digest
            for state, digest in state_hashes.items())
 
-def queued_verdict_expires_scan(*, force: bool) -> None:
+def queued_verdict_expires_scan(*, force: bool, session: bool = False) -> None:
     scan_source.write_text(passing_source)
     plan = json.loads(subprocess.check_output([binary, "plan", "--json", "ScanTheory"], cwd=project))
     key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ScanTheory")
@@ -456,6 +481,8 @@ def queued_verdict_expires_scan(*, force: bool) -> None:
     command = [binary, "run-theory", "--target", "ScanTheory", "--input-key", key, "--event-fd", "1"]
     if force:
         command.append("--force=theory")
+    if session:
+        command.extend(["--session-checkpoints", str(root / "session-checkpoints")])
     run_lock = project / ".holbuild/dep/call/src/ScanScript.sml.key.run.lock"
     verdict_lock = scan_store / "verdict.lock"
     with run_lock.open("a+") as gate, verdict_lock.open("a+") as lock, event_log.open("w") as output:
@@ -473,8 +500,9 @@ def queued_verdict_expires_scan(*, force: bool) -> None:
                 scan_source.write_text(passing_source)
                 fcntl.lockf(gate, fcntl.LOCK_UN)
             try:
-                wait_until(lambda: waiting_for(verdict_lock), run, event_log)
-                assert '"type":"verdict"' not in event_log.read_text(), event_log.read_text()
+                if not session:
+                    wait_until(lambda: waiting_for(verdict_lock), run, event_log)
+                    assert '"type":"verdict"' not in event_log.read_text(), event_log.read_text()
             finally:
                 fcntl.lockf(lock, fcntl.LOCK_UN)
             wait_until(lambda: '"type":"verdict"' in event_log.read_text(), run, event_log)
@@ -489,6 +517,7 @@ def queued_verdict_expires_scan(*, force: bool) -> None:
 if linux:
     queued_verdict_expires_scan(force=True)
     queued_verdict_expires_scan(force=False)
+    queued_verdict_expires_scan(force=True, session=True)
 
 
 def check_saved_points(*, tmpdir: str | None = None) -> None:

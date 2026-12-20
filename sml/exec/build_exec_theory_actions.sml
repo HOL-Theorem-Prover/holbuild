@@ -437,14 +437,15 @@ val scan_family_prefix = "probe-scan-"
 fun scan_family checkout {package, relative_path} =
   scan_family_prefix ^ HolbuildHash.string_sha256 (KV.render [checkout, package, relative_path])
 
-fun scan_verdict_path store family = store_path store family "verdict"
+fun scan_verdict_store () = Storage.share_store (HolbuildCache.cache_root ())
 
-fun latest_scan_verdict store family =
+fun latest_scan_verdict family =
   Option.mapPartial LargeInt.fromString
-    (Base.read_probe_sidecar_if_present (scan_verdict_path store family) 32 "invalid scan verdict")
+    (Base.read_probe_sidecar_if_present (store_path (scan_verdict_store ()) family "verdict") 32 "invalid scan verdict")
 
-fun record_scan_verdict store family started =
-  let val path = scan_verdict_path store family
+fun record_scan_verdict family started =
+  let val store = scan_verdict_store ()
+      val path = store_path store family "verdict"
   in
     if not (FS.access (Path.dir path, [])) then ()
     else
@@ -455,7 +456,7 @@ fun record_scan_verdict store family started =
             val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = path ^ ".lock"}
             fun release () = HolbuildFileLock.release lock
             fun update () =
-              if started > getOpt (latest_scan_verdict store family, 0)
+              if started > getOpt (latest_scan_verdict family, 0)
               then HolbuildFileUtil.write_text_atomic path (LargeInt.toString started ^ "\n")
               else ()
           in (update () handle e => (release (); raise e)) before release () end)
@@ -464,7 +465,7 @@ fun record_scan_verdict store family started =
 fun record_local_scan_verdict (project : HolbuildProject.t) node started =
   let val family = scan_family (#root project)
         {package = Base.package node, relative_path = HolbuildBuildPlan.relative_path node}
-  in record_scan_verdict (Storage.share_store (Base.checkpoint_cache_root ())) family started end
+  in record_scan_verdict family started end
 
 type scan_provenance = {assumed : string list, skipped : string list}
 type scan_record = {attempt : string, action : string, file : string, deps : string, runtime : string,
@@ -1486,7 +1487,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val scan_family = scan_family checkout {package = #package action, relative_path = #relative_path action}
     val scan_started = Time.toMicroseconds (Time.now ())
     fun record_verdict () =
-      if speculative then () else record_scan_verdict probe_store scan_family scan_started
+      if speculative then () else record_scan_verdict scan_family scan_started
     val probe_points_dir = if preparation_timing then Path.concat (stage, "holbuild-declaration-timings")
                            else checkpoint_base ^ ".points"
     val probe_failure = Path.concat (probe_points_dir, Base.probe_failed_file)

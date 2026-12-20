@@ -57,7 +57,7 @@ fun read_state store ({family, reference, scan, file, deps, runtime, ...} : Holb
         | (SOME expected, SOME saved) =>
             if #attempt expected <> #attempt saved orelse #action expected <> #action saved orelse
                file <> #file saved orelse deps <> #deps saved orelse runtime <> #runtime saved orelse
-               #started saved < getOpt (Actions.latest_scan_verdict store family, 0)
+               #started saved < getOpt (Actions.latest_scan_verdict family, 0)
             then raise Stale else SOME (#provenance saved)
         | _ => raise Unavailable "the generation has a different point kind"
     val chain = map (Actions.store_path store family) (rev states)
