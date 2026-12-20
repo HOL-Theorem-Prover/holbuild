@@ -435,7 +435,7 @@ type action_change =
    on a quiet stream, so a proxy doesn't close a healthy one for being
    idle.  The coordinator ends a batch at its deadline, so this ends too.  A failed
    batch comes with the action whose proof failed, when one did. *)
-fun follow report_events on_completion url batch_id (on_change : action_change -> unit)
+fun follow report_events accept_completion url batch_id (on_change : action_change -> unit)
     : outcome * progress =
   let
     val followed_at = Time.now ()
@@ -533,13 +533,11 @@ fun follow report_events on_completion url batch_id (on_change : action_change -
                   | SOME attempt =>
                       if Binarymap.peek (!memory_retries, key) = SOME attempt then false
                       else (memory_retries := Binarymap.insert (!memory_retries, key, attempt); true)
-            in
-              (if Binarymap.peek (!names, key) = SOME action_name then ()
+              fun observe () =
+                ((if Binarymap.peek (!names, key) = SOME action_name then ()
                else names := Binarymap.insert (!names, key, action_name));
               if state_changed then changed := true else ();
               if report_events andalso rebuilt = SOME 1 andalso log = NONE then warn_missing_log key else ();
-              if action_changed andalso state = "done" andalso (Option.isSome log orelse rebuilt = SOME 1)
-              then on_completion (key, action_name, log) else ();
               if report_events andalso (state_changed orelse new_memory_retry) then
                 report_action line (theory, reported_state, failure, detail,
                   (case memory_attempt of NONE => attempts | SOME _ => memory_attempt), log)
@@ -575,7 +573,10 @@ fun follow report_events on_completion url batch_id (on_change : action_change -
                          report key ("held by batch " ^ holder ^
                            (case #2 hold of SOME since => " since " ^ since | NONE => "")))
                     end
-                | _ => ()
+                | _ => ())
+            in
+              if action_changed andalso state = "done" andalso not (accept_completion (key, action_name, log))
+              then () else observe ()
             end
         | SOME "batch" =>
             outcome :=

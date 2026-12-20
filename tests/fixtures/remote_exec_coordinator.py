@@ -43,7 +43,9 @@ failed batch as cancelled with an earlier attempt's failure and log, as when its
 result came after the batch failed; a later read of the ended batch gets the new log.  Holding
 `streamed`, it streams the new log on the cancelled action, as when the result came before the
 stream's last read.  STATE/<id>.events, when it exists, is batch
-<id>'s recorded event stream: it is sent as it is, without running RUN.  When RUN
+<id>'s recorded event stream: it is sent as it is, without running RUN.
+STATE/<id>.hang holds that stream open and sends STATE/<id>.late-events when it appears.
+When RUN
 fails having written what it found missing to `missing` (which is removed), as
 "theory <input key>" or "blob <sha256>", and on a second line the others it found missing,
 comma-separated, the batch fails for resubmission naming them, as the coordinator does, and its
@@ -226,9 +228,14 @@ class Handler(BaseHTTPRequestHandler):
                            "tier": "standard", "attempts": 1, "last_failure": None, "log_sha256": None}
                 self.wfile.write((json.dumps(running) + "\n").encode())
             self.wfile.flush()
+            late = state / f"{parts[3]}.late-events" if has_recording else None
             for _ in range(600):
                 if not hang.exists():
                     break
+                if late is not None and late.exists():
+                    self.wfile.write(late.read_bytes())
+                    self.wfile.flush()
+                    late = None
                 time.sleep(0.1)
             return
         replay = state / "replay"

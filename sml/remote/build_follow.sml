@@ -32,7 +32,8 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
       in
         seen := Redblackmap.insert (!seen, key, (state, seen_log));
         (case state of
-             "done" => (on_done (key, HolbuildStatus.Built);
+             "done" => (if rebuilt = SOME 1 andalso log = NONE then Scheduling.finish_pending_remote_log key else ();
+                        on_done (key, HolbuildStatus.Built);
                         if Option.isSome log orelse rebuilt = SOME 1 then remember log
                         else remember_previous ())
            | "cached" => (on_done (key, HolbuildStatus.Restored); remember_previous ())
@@ -46,7 +47,7 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
           | _ => ()
       end
     val result = HolbuildToolchain.time_phase "remote_exec.follow"
-      (fn () => HolbuildRemoteExec.follow true Scheduling.note_pending_remote_log url batch_id on_change)
+      (fn () => HolbuildRemoteExec.follow true Scheduling.accept_remote_completion url batch_id on_change)
   in
     {result = result, logs = Redblackmap.listItems (!logs), names = !names, seen = !seen, misfit = !misfit}
   end

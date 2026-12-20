@@ -1829,26 +1829,35 @@ fun marked_node options project node =
 fun build_log_theory node = Base.package node ^ ":" ^ Base.logical_name node
 
 local
-  val pending = ref (Redblackmap.mkDict String.compare : (string, string) Redblackmap.dict)
+  val empty = Redblackmap.mkDict String.compare : (string, string) Redblackmap.dict
+  val pending = ref (SOME empty)
   val mutex = Mutex.mutex ()
-  fun update f =
-    (Mutex.lock mutex; (pending := f (!pending) before Mutex.unlock mutex)
+  fun with_pending f =
+    (Mutex.lock mutex; (f () before Mutex.unlock mutex)
      handle e => (Mutex.unlock mutex; raise e))
 in
-  fun clear_pending_remote_logs () = update (fn _ => Redblackmap.mkDict String.compare)
+  fun clear_pending_remote_logs () =
+    with_pending (fn () => pending := Option.map (fn _ => empty) (!pending))
 
   fun finish_pending_remote_log key =
-    update (fn logs => #1 (Redblackmap.remove (logs, key)) handle Redblackmap.NotFound => logs)
+    with_pending (fn () => pending := Option.map
+      (fn logs => #1 (Redblackmap.remove (logs, key)) handle Redblackmap.NotFound => logs) (!pending))
 
-  fun note_pending_remote_log (key, theory, SOME _) =
-        update (fn logs => Redblackmap.insert (logs, key, theory))
-    | note_pending_remote_log (key, _, NONE) = finish_pending_remote_log key
+  fun accept_remote_completion (key, theory, sha) =
+    with_pending (fn () =>
+      case !pending of
+          NONE => false
+        | SOME logs =>
+            (Option.app (fn _ => pending := SOME (Redblackmap.insert (logs, key, theory))) sha; true))
 
-  (* Read an immutable snapshot without waiting for a restoring thread. *)
+  (* Close the tracker with the snapshot, and release its mutex before printing. *)
   fun warn_interrupted_remote_logs () =
-    Redblackmap.app (fn (_, theory) =>
-      Base.warn ("could not fetch the remote build log for " ^ theory ^ " (interrupted before log recovery finished)"))
-      (!pending)
+    let val logs = with_pending (fn () => !pending before pending := NONE)
+    in
+      Option.app (Redblackmap.app (fn (_, theory) =>
+        Base.warn ("could not fetch the remote build log for " ^ theory ^ " (interrupted before log recovery finished)")))
+        logs
+    end
 end
 
 fun fetch_completed_build_log {required, marked} project node key sha =
