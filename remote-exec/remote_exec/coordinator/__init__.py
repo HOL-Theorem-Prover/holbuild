@@ -1076,7 +1076,6 @@ class Coordinator:
         deadline = loop.time() + wait_s
         with self.calls.waiting(
             host.id,
-            worker,
             kind,
             accept_edits=accept_edits,
             accept_goal_differences=accept_goal_differences,

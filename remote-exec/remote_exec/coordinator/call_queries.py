@@ -37,6 +37,7 @@ __all__ = [
     "METRICS",
     "NOTIFY",
     "NOTIFY_READY",
+    "OTHER_LISTENER",
     "ORPHANED_LEASES",
     "OVERDUE_PENDING",
     "PAGE",
@@ -470,7 +471,24 @@ NOTIFY = sa.select(sa.func.pg_notify(sa.literal(CHANNEL), sa.cast(_id, r.string)
 NOTIFY_READY = sa.select(
     sa.func.pg_notify(sa.literal(READY_CHANNEL), sa.bindparam("payload", value="", type_=r.string))
 )
-LISTENER_READY = sa.select(sa.func.set_config("application_name", "holbuild-call-listener", False))
+_listener_name = "holbuild-call-listener"
+LISTENER_READY = sa.select(sa.func.set_config("application_name", _listener_name, False))
+_activity = sa.table(
+    "pg_stat_activity",
+    sa.column("pid", r.integer),
+    sa.column("datname", r.string),
+    sa.column("application_name", r.string),
+    schema="pg_catalog",
+)
+OTHER_LISTENER = sa.select(
+    sa.select(_activity.c.pid)
+    .where(
+        _activity.c.datname == sa.func.current_database(),
+        _activity.c.application_name == _listener_name,
+        _activity.c.pid != sa.bindparam("listener_pid", type_=r.integer),
+    )
+    .exists()
+)
 METRICS = (
     sa.select(
         _outcome.label("outcome"),

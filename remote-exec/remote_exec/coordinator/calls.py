@@ -274,7 +274,7 @@ class CallCoordinator:
         self._rollback_grant = rollback_grant
         self._placement = CallPlacement(hosts, holds, clock, ordinary_allowed)
         self._producers = producers
-        self._notifications = CallNotifications(engine, self._placement.memory_available)
+        self._notifications = CallNotifications(engine, self._placement.edit_memory_available)
         self._stale_submissions = 0
         self._edit_rejections: Counter[EditDecline] = Counter()
 
@@ -284,7 +284,6 @@ class CallCoordinator:
     def waiting(
         self,
         host: str,
-        worker: str,
         kind: WorkerKind,
         *,
         accept_edits: bool,
@@ -292,7 +291,6 @@ class CallCoordinator:
     ) -> AbstractContextManager[CallWaiter]:
         return self._notifications.waiting(
             host,
-            worker,
             kind,
             accept_edits=accept_edits,
             accept_goal_differences=accept_goal_differences,
@@ -360,6 +358,8 @@ class CallCoordinator:
                 q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control.model_dump_json(), carrier, theory))
             )
             refusal = self._placement.edit_unavailable(control) if edit else None
+            if refusal == "target_down" and await self._notifications.has_other_listener(conn):
+                refusal = None
             if refusal is not None:
                 call = await self._locked(conn, call_id)
                 await self._refuse_edit(conn, call, refusal)

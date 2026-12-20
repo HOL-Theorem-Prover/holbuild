@@ -851,6 +851,7 @@ STATEMENTS = [
     Statement(calls.METRICS, lambda f: {}, 2 * (FINISHED_BATCHES + 30)),
     Statement(calls.NOTIFY, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.NOTIFY_READY, lambda f: {}, 8),
+    Statement(calls.OTHER_LISTENER, lambda f: {"listener_pid": 0}, 128),
     Statement(calls.ORPHANED_LEASES, lambda f: {}, 24),
     Statement(calls.OVERDUE_PENDING, lambda f: {"age": timedelta(hours=12), "probe_age": timedelta(minutes=1), "edit_age": timedelta(milliseconds=500)}, 24),
     Statement(calls.REGISTER_EDIT_LEASE, lambda f: {"token": CALL_TOKEN, "build_key": EDITED_ACTION}, 8),

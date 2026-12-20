@@ -632,13 +632,14 @@ class HostTracker:
         return MemoryBlockedWorkers(warm=warm, burst=burst)
 
     def memory_short(
-        self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary",
+        self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary", edit: bool = False,
     ) -> bool:
         reports = self.reports if kind == "ordinary" else self.check_reports
         entry = reports.get(host_id)
-        return (
-            entry is not None and bool(entry.report.memory_short)
-            and (clock() - entry.at).total_seconds() < HOST_REPORT_SECONDS
+        if entry is None or (clock() - entry.at).total_seconds() >= HOST_REPORT_SECONDS:
+            return False
+        return bool(entry.report.memory_short) or (
+            edit and entry.report.mem_available is not None and entry.report.mem_available < MEMORY_FLOOR
         )
 
     def forget_silent(self, now: datetime) -> bool:

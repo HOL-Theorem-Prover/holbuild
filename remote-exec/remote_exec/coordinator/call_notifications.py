@@ -10,7 +10,7 @@ from uuid import UUID
 
 import asyncpg
 from pydantic import BaseModel
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remote_exec.formats import WorkerKind
 
@@ -33,14 +33,13 @@ class ReadyEdit(BaseModel):
 @dataclass
 class _Wake:
     edit: ReadyEdit
-    tried: set[str] = field(default_factory=set)
+    tried: set["CallWaiter"] = field(default_factory=set)
 
 
 class CallWaiter:
     def __init__(
         self,
         host: str,
-        worker: str,
         kind: WorkerKind,
         *,
         accept_edits: bool,
@@ -48,7 +47,6 @@ class CallWaiter:
         dispatch: Callable[[_Wake], None],
     ) -> None:
         self.host = host
-        self.worker = worker
         self.kind: WorkerKind = kind
         self.accept_edits = accept_edits
         self.accept_goal_differences = accept_goal_differences
@@ -61,7 +59,7 @@ class CallWaiter:
         return (
             not self.future.done()
             and self.host == wake.edit.host
-            and self.worker not in wake.tried
+            and self not in wake.tried
             and self.accept_edits
             and (not wake.edit.goal_differences or self.accept_goal_differences)
         )
@@ -69,7 +67,7 @@ class CallWaiter:
     def wake(self, edit: _Wake | None = None) -> None:
         if not self.future.done():
             if edit is not None:
-                edit.tried.add(self.worker)
+                edit.tried.add(self)
                 self._pending = edit
             self.future.set_result(None)
 
@@ -96,6 +94,7 @@ class CallNotifications:
     def __init__(self, engine: AsyncEngine, memory_available: Callable[[str, WorkerKind], bool]) -> None:
         self._dsn = engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
         self._memory_available = memory_available
+        self._listener_pid = 0
         self._followers: dict[UUID, set[asyncio.Event]] = {}
         self._waiters: list[CallWaiter] = []
 
@@ -115,7 +114,6 @@ class CallNotifications:
     def waiting(
         self,
         host: str,
-        worker: str,
         kind: WorkerKind,
         *,
         accept_edits: bool,
@@ -123,7 +121,6 @@ class CallNotifications:
     ) -> Generator[CallWaiter]:
         waiter = CallWaiter(
             host,
-            worker,
             kind,
             accept_edits=accept_edits,
             accept_goal_differences=accept_goal_differences,
@@ -135,6 +132,9 @@ class CallNotifications:
         finally:
             self._waiters.remove(waiter)
             waiter.close()
+
+    async def has_other_listener(self, conn: AsyncConnection) -> bool:
+        return bool(await conn.scalar(q.OTHER_LISTENER, {"listener_pid": self._listener_pid}))
 
     def _wake_ready(self) -> None:
         for waiter in self._waiters:
@@ -177,6 +177,7 @@ class CallNotifications:
         closed = asyncio.Event()
         conn = await asyncpg.connect(self._dsn, timeout=5, command_timeout=5)
         try:
+            self._listener_pid = conn.get_server_pid()
             conn.add_termination_listener(lambda _: closed.set())
             await conn.add_listener(q.CHANNEL, lambda _c, _pid, _ch, payload: self._received(cast(str, payload)))
             await conn.add_listener(
@@ -195,4 +196,5 @@ class CallNotifications:
                 except TimeoutError:
                     await probe_connection(conn)
         finally:
+            self._listener_pid = 0
             conn.terminate()
