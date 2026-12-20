@@ -95,7 +95,8 @@ cat > "$tmpdir/batch-retry.json" <<'JSON'
 {"state":"done","actions":[
   {"theory":"before","input_key":"before","state":"done","timings":{"rebuilt":1},"log_sha256":null},
   {"theory":"after","input_key":"after","state":"done","timings":{"rebuilt":0},"log_sha256":"3333333333333333333333333333333333333333333333333333333333333333"},
-  {"theory":"reattached","input_key":"reattached","state":"done","timings":{"rebuilt":0},"log_sha256":"3333333333333333333333333333333333333333333333333333333333333333","previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}
+  {"theory":"reattached","input_key":"reattached","state":"done","timings":{"rebuilt":0},"log_sha256":"3333333333333333333333333333333333333333333333333333333333333333","previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+  {"theory":"legacy","input_key":"legacy","state":"done","previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}
 ]}
 JSON
 PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
@@ -104,6 +105,7 @@ PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
 require_no_grep '^before@before' "$tmpdir/retry.tsv"
 require_grep '^after@after' "$tmpdir/retry.tsv"
 require_grep '^reattached@reattached' "$tmpdir/retry.tsv"
+require_grep $'^legacy@legacy\tslow_success\t' "$tmpdir/retry.tsv"
 require_grep '^timings unavailable: before@before' "$tmpdir/retry-coverage.log"
 
 cat > "$tmpdir/batch-failed.json" <<'JSON'

@@ -655,7 +655,9 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
                   | delay :: rest => again delay rest
       end
     val outcome = attach (retry_delays_seconds ())
-                  handle e => (!command_follow (batch_id, followed_at, Time.now ()); raise e)
+      handle HolbuildSpawn.StreamLaunchFailed reason =>
+               Unreachable ("could not open the event stream for batch " ^ batch_id ^ ": " ^ reason)
+           | e => (!command_follow (batch_id, followed_at, Time.now ()); raise e)
     val _ = !command_follow (batch_id, followed_at, Time.now ())
     val skipped = ordered_actions (fn (key, (state, reason, _)) =>
       if state = "cancelled" andalso String.isPrefix "skipped because of " (Option.getOpt (reason, ""))

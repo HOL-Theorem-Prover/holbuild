@@ -2206,6 +2206,20 @@ for outcome in evicted-cache cancelled disconnected missed-hashless; do
   fi
 done
 
+if [[ $(uname -s) == Linux ]]; then
+  cc -shared -fPIC -Wall -Wextra -Werror \
+    "$SCRIPT_DIR/../../fixtures/fail_reattach_pipe.c" -ldl -o "$tmpdir/fail-reattach-pipe.so"
+  n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+  events="$state/b$((n + 1)).events"
+  record_action "$key" rxf:BTheory done null "$first_sha" '{"rebuilt":1}' > "$events"
+  rm -f "$local_log"
+  LD_PRELOAD="$tmpdir/fail-reattach-pipe.so" HOLBUILD_TEST_LIBCURL=libholbuild-test-no-such-curl.so \
+    run reattach-pipe 75 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
+  rm "$events"
+  require_grep 'could not open the event stream for batch' "$tmpdir/reattach-pipe.log"
+  cmp "$tmpdir/resubmitted-first.log" "$local_log"
+fi
+
 for flag in --force=project --force=full --force --force-project --force-full; do
   : > "$state/results"
   run force-scope 0 build --remote-exec "$coordinator" --remote-only "$flag" BTheory
