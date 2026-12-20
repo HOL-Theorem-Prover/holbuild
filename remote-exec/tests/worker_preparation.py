@@ -123,7 +123,7 @@ if "--prepare-edit" in args:
         subprocess.Popen(["sleep", "120"], pass_fds=(lease.fileno(),))
         Path("retain-10").write_text("uncommitted index")
         Path("preparation-results").write_text(
-            "retained {SAVED} 4096 9\\nretained {"b" * 64} 2048 10\\nretained partial"
+            "retained {SAVED} 4096 9\\nretained {"b" * 64} 2048 10\\nretained {"c" * 64} 1024 1"
         )
         (root / "preparation-driver").write_text(str(os.getpid()))
         with (root / "preparation-starts").open("a") as starts:

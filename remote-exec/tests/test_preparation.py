@@ -26,7 +26,11 @@ from worker_host import GIB, wait_for_file
 from worker_preparation import SAVED, SOURCE, PreparationHost, concurrently
 
 
-def test_only_one_idle_ordinary_loop_prepares_and_a_new_edit_can_stop_it(preparation_host: PreparationHost) -> None:
+@pytest.mark.parametrize("marker_error", [False, True])
+def test_only_one_idle_ordinary_loop_prepares_and_a_new_edit_can_stop_it(
+    preparation_host: PreparationHost,
+    marker_error: bool,
+) -> None:
     h = preparation_host
     first, second, reserved = (h.queue("first"), h.queue("second"), h.queue("reserved", checks_only=True))
     claim = h.edit()
@@ -43,7 +47,14 @@ def test_only_one_idle_ordinary_loop_prepares_and_a_new_edit_can_stop_it(prepara
     assert len(h.started.read_text().splitlines()) == 1
 
     replacement = h.edit()
-    reserved.begin(replacement)
+    if marker_error:
+        with (
+            patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            reserved.begin(replacement)
+    else:
+        reserved.begin(replacement)
     preparation = h.terminal(claim)
     assert preparation["reason"] == "newer_request"
     assert preparation["worker_seconds"] > 0
@@ -289,6 +300,34 @@ def test_disk_recovery_is_not_a_running_preparation(
     loop = h.queue("recovering")
     with loop.quiesce_for_disk(), SharedPreparationWait() as waiting:
         assert not waiting.running()
+
+
+def test_disk_recovery_needs_no_new_files_on_a_fresh_worker(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    loop = h.queue("fresh")
+    real_open = Path.open
+
+    def open_file(path: Path, mode: str) -> IO[str] | IO[bytes]:
+        if mode == "a" and not path.exists():
+            raise OSError(errno.ENOSPC, "disk full")
+        return real_open(path, mode)
+
+    with patch.object(Path, "open", open_file):
+        with loop.quiesce_for_disk():
+            assert not preparation_running_lock(preparation_directory(h.cache)).exists()
+
+
+def test_drain_closes_the_reporter_when_expiry_cannot_be_written(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    loop = h.queue("draining")
+    claim = h.edit(elapsed=0.65, wall=1)
+    h.enqueue(loop, claim)
+    loop.coordinator.drain.stop.set()
+    with patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "disk full")):
+        loop.close()
+    sibling = h.queue("sibling", checks_only=True)
+    sibling.start(h.releases)
+    assert h.terminal(claim)["reason"] == "deadline"
 
 
 def test_a_failed_terminal_write_releases_the_preparing_slot(

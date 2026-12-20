@@ -115,10 +115,19 @@ def _write(path: Path, value: _Job | PreparationUpdate | str) -> None:
 
 
 @contextlib.contextmanager
-def _locked(path: Path, *, shared: bool = False) -> Generator[None]:
-    with path.open("a") as file:
+def _locked(path: Path, *, shared: bool = False, existing: bool = False) -> Generator[None]:
+    with path.open("r" if existing else "a") as file:
         fcntl.flock(file, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
+
+
+@contextlib.contextmanager
+def _directory_fd(path: Path) -> Generator[int]:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
 
 
 def _try_lock(path: Path) -> IO[str] | None:
@@ -201,18 +210,16 @@ class PreparationQueue:
         max_heap: int | None,
     ) -> None:
         self.cache = cache.resolve()
+        self.cache.mkdir(parents=True, exist_ok=True)
         self._store = self.cache / "checkpoint-store"
         self.coordinator = coordinator
         self.directory = preparation_directory(self.cache)
         self.pending = self.directory / "pending"
         self.latest = self.directory / "latest"
         self.updates = self.directory / "updates"
-        for path in (self.pending, self.latest, self.updates):
-            path.mkdir(parents=True, exist_ok=True)
         # The action-lock collector sweeps shard contents using lockf.
         self._index_lock = self.directory.parent / "edit-preparation-index.lock"
         self._running_lock = preparation_running_lock(self.directory)
-        self._disk_lock = self.directory.parent / "edit-preparation-disk.lock"
         self._flush_lock = self.directory.parent / "edit-preparation-report.lock"
         self._active: _Running | None = None
         self._reporter: threading.Thread | None = None
@@ -223,6 +230,10 @@ class PreparationQueue:
         self._cooperate = None if cooperate_dir is None else Path(cooperate_dir).resolve()
         self._charge = child_charge(max_heap) // MIB
 
+    def _make_directories(self) -> None:
+        for path in (self.pending, self.latest, self.updates):
+            path.mkdir(parents=True, exist_ok=True)
+
     @staticmethod
     def _key(claim: CallClaim) -> str | None:
         file = None if claim.trace is None else claim.trace.file
@@ -231,13 +242,18 @@ class PreparationQueue:
     def begin(self, claim: CallClaim) -> None:
         if (key := self._key(claim)) is None:
             return
+        self._make_directories()
         latest = self.latest / key
         with _locked(self._index_lock):
             token = str(claim.attempt_token)
             stamp = 0 if claim.trace is None else claim.trace.leased_us
             if latest.exists() and int(latest.read_text().split()[0]) > stamp:
                 return
-            _write(latest, f"{stamp} {token}\n")
+            try:
+                _write(latest, f"{stamp} {token}\n")
+            except OSError:
+                latest.unlink(missing_ok=True)
+                raise
             queued = self.pending / key
             if queued.exists():
                 prior = _Job.read(queued)
@@ -277,6 +293,7 @@ class PreparationQueue:
         return update
 
     def start(self, releases: Releases) -> None:
+        self._make_directories()
         if next(self.pending.iterdir(), None) is not None or next(self.updates.iterdir(), None) is not None:
             self._report()
         cooperate = self._cooperate
@@ -322,11 +339,12 @@ class PreparationQueue:
             active.stop(reason)
 
     def _recovering_disk(self) -> bool:
-        lock = _try_lock(self._disk_lock)
-        if lock is None:
-            return True
-        lock.close()
-        return False
+        with _directory_fd(self.cache) as descriptor:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
 
     def _reclaim_staging(self) -> None:
         for path in self._store.glob(f"{_STAGING_PREFIX}*.lease"):
@@ -336,12 +354,14 @@ class PreparationQueue:
 
     @contextlib.contextmanager
     def quiesce_for_disk(self) -> Generator[None]:
-        with _locked(self._disk_lock, shared=True):
+        with _directory_fd(self.cache) as descriptor, contextlib.ExitStack() as locks:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
             if (active := self._active) is not None:
                 active.stop("disk")
-            with _locked(self._running_lock, shared=True):
-                self._reclaim_staging()
-                yield
+            with contextlib.suppress(FileNotFoundError):
+                locks.enter_context(_locked(self._running_lock, shared=True, existing=True))
+            self._reclaim_staging()
+            yield
 
     def close(self) -> None:
         reason = "drain" if self.coordinator.drain.stop.is_set() else "idle_exit"
@@ -350,24 +370,30 @@ class PreparationQueue:
             active.stop(reason)
             if active.thread is not None:
                 active.thread.join()
-        with _locked(self._index_lock):
-            for path in self.pending.iterdir():
-                if path.name.startswith("."):
-                    continue
-                job = _Job.read(path)
-                if job.worker == self._worker:
-                    self._record(job, "stopped", reason="deadline" if job.expired() else reason)
-                    path.unlink()
+        if not self.pending.is_dir():
+            return
+        try:
+            with _locked(self._index_lock):
+                for path in self.pending.glob("*"):
+                    if path.name.startswith("."):
+                        continue
+                    job = _Job.read(path)
+                    if job.worker == self._worker:
+                        self._record(job, "stopped", reason="deadline" if job.expired() else reason)
+                        path.unlink()
+        except OSError as error:
+            print(f"could not stop queued edit preparation: {error}", file=sys.stderr)
         self._closing.set()
         self._report()
         reporter = self._reporter
         if reporter is not None:
             reporter.join()
 
-    @staticmethod
-    def _queued_stop_reason(path: Path, job: _Job) -> str | None:
+    def _queued_stop_reason(self, path: Path, job: _Job) -> str | None:
         if job.expired():
             return "deadline"
+        if not self._current(job):
+            return "newer_request"
         if now_us() - path.stat().st_mtime_ns // 1000 >= _REPORT_TTL_US:
             return "unavailable"
         return None
@@ -600,7 +626,9 @@ class PreparationQueue:
         status = "failed"
         host = self.coordinator.host
         with contextlib.suppress(FileNotFoundError):
-            for line in (root / "preparation-results").read_text().splitlines():
+            for line in (root / "preparation-results").read_text().splitlines(keepends=True):
+                if not line.endswith("\n"):
+                    break
                 match line.split():
                     case ["retained", state, size, boundary] if (
                         SHA256.fullmatch(state) and size.isdecimal() and boundary.isdecimal() and host is not None

@@ -149,6 +149,19 @@ The `attempts` array lists every lease in grant order, with `attempt_token`,
 expiry or end. Receipts remain available after collection until batch retention
 expires.
 
+The `preparation` object reports `state`, `worker_seconds`, `reason` and
+`retained`. Its state is `none`, `queued`, `running`, `finished` or
+`stopped`. A queued or running request whose latest report expires is
+shown as stopped. A request with a wall limit also stops preparation at
+that deadline. A later terminal report for the same attempt can supply the
+final accounting. Each retained context has a `file`, `host`, `bytes`
+and stable `state` ID.
+
+`used_state` gives the ID of the selected saved state, with `resumed_host`
+when known. `replay_seconds` is the worker's explicit replay phase recorded
+when resuming a saved proof prefix. Untimed cold declaration execution is
+included in the overall edit latency.
+
 New edit leases include `claim_timing` in microseconds. `scan_checkout_us`
 and `scan_us` sum connection checkout and candidate scans through connection
 return across pages. `non_winning_us` covers other candidates tried in the same

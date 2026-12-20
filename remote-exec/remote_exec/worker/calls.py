@@ -220,7 +220,10 @@ class _Attempt:
 
     def prepare(self, body: bytes, heap: int) -> None:
         if self.preparations is not None and not self.cancelled:
-            self.preparation = self.preparations.enqueue(self.claim, PreparationSource.parse(body), heap)
+            try:
+                self.preparation = self.preparations.enqueue(self.claim, PreparationSource.parse(body), heap)
+            except OSError as error:
+                print(f"could not queue edit preparation for {self.claim.call_id}: {error}", file=sys.stderr)
 
     def forward(self, frame: _Frame, tick: Callable[[], bool]) -> bool:
         match frame.tag:

@@ -524,10 +524,10 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
           NONE => false
         | SOME fd =>
             (not (try_shared_lock path fd) before close fd) handle e => (close fd; raise e)
-    fun ask_preparation_to_yield local_preparation =
+    fun ask_preparation_to_yield local_preparation shared_preparation =
       if isSome (!waiter) orelse (case mode of Try => true | _ => false) then ()
       else if local_preparation then waiter := SOME (create_waiter dir)
-      else if Option.getOpt (Option.map lock_is_held shared_running_lock, false) then
+      else if shared_preparation then
         Option.app (fn directory => waiter := SOME (create_waiter directory)) shared_waiter_dir
       else ()
     fun try () =
@@ -541,6 +541,9 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
                          "exceeds the machine budget of " ^ mib_text budget ^ " in " ^ dir)
           else
             let
+              val shared_preparation =
+                case mode of Preparation _ => false
+                  | _ => Option.getOpt (Option.map lock_is_held shared_running_lock, false)
               val {reserved, starting, preparing} = reserved_bytes open_file dir
               val spare = budget - reserved
               fun limit room NONE = room | limit room (SOME bound) = Int.min (room, bound)
@@ -579,7 +582,7 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
                                   | Short (room, why) =>
                                       if reserved = 0 then grant cgroup (SOME room) else Wait why
                     in
-                      case result of Wait _ => (ask_preparation_to_yield preparing; result) | _ => result
+                      case result of Wait _ => (ask_preparation_to_yield preparing shared_preparation; result) | _ => result
                     end
             end
         end)

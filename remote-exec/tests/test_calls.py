@@ -232,7 +232,6 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     for state in ("queued", "running", "finished", "queued"):
         retained = prepared if state == "finished" else []
         update = {"preparation": {"state": state, "worker_seconds": 0.125, "retained": retained, "reason": None}}
-        update["deadline_us"] = 1
         assert (await http.post(record_path, json=update, headers=WORKER)).status_code == 204
         if state == "running":
             during_report = (await http.get(receipt_path, headers=CLIENT)).json()
@@ -280,36 +279,25 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert metrics["edit_phases_ms"] == {"analyse": 6, "replay": 21, "run": 39}
     assert metrics["edit_declined"] == {"stale_seed": 3, "wrong_checkout": 1, "cone_missing": 1}
 
-    lost = await start_call(http, request(edited_action, attempt))
-    lost_lease = (await call_claim(http, accept_edits=True)).json()
-    assert lost_lease["call_id"] == lost
-    assert (await commit(lost_lease)).is_success
-    lost_attempt = lost_lease["attempt_token"]
-    assert (await finish(http, lost, lost_attempt)).is_success
-    lost_update = f"{attempt_path(lost, lost_attempt)}/preparation"
-    assert (
-        await http.post(
-            lost_update,
-            headers=WORKER,
-            json={
-                "preparation": {"state": "queued", "worker_seconds": 0, "retained": [], "reason": None},
-                "expires_us": 1,
-            },
-        )
-    ).status_code == 204
-    lost_path = f"/v1/calls/{lost}/receipt"
-    stopped = (await http.get(lost_path, headers=CLIENT)).json()["preparation"]
-    assert stopped["state"] == "stopped" and stopped["reason"] == "worker_lost"
-    assert (
-        await http.post(
-            lost_update,
-            headers=WORKER,
-            json={
-                "preparation": {"state": "finished", "worker_seconds": 0.125, "retained": prepared, "reason": None},
-            },
-        )
-    ).status_code == 204
-    assert (await http.get(lost_path, headers=CLIENT)).json()["preparation"] == stopped
+    for field, reason in (("expires_us", "worker_lost"), ("deadline_us", "deadline")):
+        lost = await start_call(http, request(edited_action, attempt))
+        lost_lease = (await call_claim(http, accept_edits=True)).json()
+        assert lost_lease["call_id"] == lost
+        assert (await commit(lost_lease)).is_success
+        lost_attempt = lost_lease["attempt_token"]
+        assert (await finish(http, lost, lost_attempt)).is_success
+        lost_update = f"{attempt_path(lost, lost_attempt)}/preparation"
+        queued = {"state": "queued", "worker_seconds": 0, "retained": [], "reason": None}
+        assert (await http.post(lost_update, headers=WORKER, json={"preparation": queued, field: 1})).status_code == 204
+        lost_path = f"/v1/calls/{lost}/receipt"
+        stopped = (await http.get(lost_path, headers=CLIENT)).json()["preparation"]
+        assert stopped["state"] == "stopped" and stopped["reason"] == reason
+        running = dict(queued, state="running")
+        assert (await http.post(lost_update, headers=WORKER, json={"preparation": running})).status_code == 204
+        assert (await http.get(lost_path, headers=CLIENT)).json()["preparation"] == stopped
+        finished = {"state": "finished", "worker_seconds": 0.125, "retained": prepared, "reason": None}
+        assert (await http.post(lost_update, headers=WORKER, json={"preparation": finished})).status_code == 204
+        assert (await http.get(lost_path, headers=CLIENT)).json()["preparation"] == finished
 
     incomplete = await start_call(http, request(edited_action, attempt))
     lease = (await call_claim(http, accept_edits=True)).json()

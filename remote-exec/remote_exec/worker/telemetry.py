@@ -299,11 +299,13 @@ class _LegacyAdmission:
         self.local.close()
 
     def request_yield(self, *, session: int | None = None) -> bool:
+        preparing = self.foreground.running()
         shortage = self.check.shortfall(excluding=session) if self.check is not None else HostMemory.read(
             str(self.directory)
         ).shortfall(self.charge)
         return shortage is not None and (
-            self.foreground.request_yield() or (self.check is None and self.local.request_yield(self.charge))
+            self.foreground.request_yield(observed=preparing)
+            or (self.check is None and self.local.request_yield(self.charge))
         )
 
     def spawned(self, process: subprocess.Popen[Any]) -> None:
@@ -364,6 +366,8 @@ class CheckMemory:
     def _shortfall(self, memory: HostMemory, excluding: int | None = None) -> str | None:
         leases = list(_held_charges(self.directory.glob("lease-*")))
         sessions = {lease_session(lease.path.name) for lease in leases}
+        if excluding is not None and excluding in sessions:
+            return None
         starting = _starting_bytes(leases)
         for path, file in _locked_files(self.directory.glob("pending-start-*")):
             session = int(file.read())
