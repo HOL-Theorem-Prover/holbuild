@@ -2954,9 +2954,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                val _ = if not (!edit_answered) andalso not (!cancelled) then
                          Option.app decline_input normal_failure
                        else ()
-               val _ = finish_checked (!edit_answered andalso not (!cancelled) andalso
-                 (isSome (!edit_passed_at) orelse
-                  (case normal_failure of NONE => true | SOME (kind, _) => final_failure kind)))
+               val _ = finish_checked (!edit_answered andalso not (!cancelled))
                val _ = if !cancelled then () else time_edit "edit_publication" (fn () => edit_publication normal_failure)
              in (normal_failure, NONE) end
            else report_outcome status normal_failure)
