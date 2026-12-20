@@ -119,9 +119,10 @@ fun render_tables tc project options plan theory_key keys entry_plan =
     val _ = List.app (fn node => if is_theory node then () else
               Array.update (library_edges, Plan.plan_node_id plan node, direct node)) all
     fun absolute path = Path.mkCanonical (Path.mkAbsolute {path = path, relativeTo = source_root})
-    fun display_path path =
-      let val rel = Path.mkRelative {path = path, relativeTo = source_root}
+    fun path_from root path =
+      let val rel = Path.mkRelative {path = path, relativeTo = root}
       in if escapes rel then path else rel end
+    val display_path = path_from source_root
     fun file path sha256 =
       let val abs = absolute path
       in if String.isPrefix hol_prefix abs then NONE else SOME {path = display_path abs, sha256 = sha256}
@@ -219,16 +220,26 @@ fun render_tables tc project options plan theory_key keys entry_plan =
         (Binarymap.mkDict String.compare) records
     val guards = List.foldl (fn ((path, reason), acc) => Binarymap.insert (acc, path, reason))
       guards (List.concat (map generator_guards (Plan.analysis_packages (Plan.analysis_state plan))))
+    val physical_root = OS.FileSys.fullPath source_root
+    fun resolved_path path =
+      SOME (path_from physical_root (OS.FileSys.fullPath (absolute path)))
+      handle error as OS.SysErr (_, SOME err) =>
+        if err = Posix.Error.noent orelse err = Posix.Error.notdir then NONE else raise error
     fun guard_target (path, reason, table) =
-      let
-        val abs = absolute path
-        val target = OS.FileSys.fullPath abs
-          handle error as OS.SysErr (_, SOME err) =>
-            if err = Posix.Error.noent orelse err = Posix.Error.notdir then abs else raise error
-      in
-        if abs = target then table else Binarymap.insert (table, display_path target, reason)
-      end
-    val guards = Binarymap.foldl guard_target guards guards
+      case resolved_path path of
+          SOME target => if target = path then table else Binarymap.insert (table, target, reason)
+        | NONE => table
+    fun guard_alias ((_, {path, ...} : Records.file, _), table) =
+      case resolved_path path of
+          SOME target =>
+            if target = path then table
+            else
+              let val reason = "source_alias_changed"
+              in Binarymap.insert (Binarymap.insert (table, path, reason), target, reason) end
+        | NONE => table
+    val aliases = List.foldl guard_alias (Binarymap.mkDict String.compare) inputs
+    val guards = Binarymap.foldl (fn (path, reason, table) =>
+      guard_target (path, reason, Binarymap.insert (table, path, reason))) aliases guards
     fun load_table ({key, modules, owners} : Descriptor.load_index) =
       let fun rows entries = Schema.array (map (fn (name, row) => string_array [name, row]) entries)
       in Schema.object [JSON.json_string_field "key" key, Schema.field "modules" (rows modules),
@@ -295,7 +306,8 @@ fun modified_paths guards changes =
     fun path_of change =
       let
         val path = case change of Records.Modified path => path | Records.Added path => path | Records.Deleted path => path
-        val _ = if relative path = path then () else invalid ("noncanonical changed path " ^ HolbuildHash.quote path)
+        val _ = if Path.mkCanonical path = path andalso path <> "." then ()
+                else invalid ("noncanonical changed path " ^ HolbuildHash.quote path)
       in
         case Binarymap.peek (table, path) of
             SOME {reason, ...} => fallback reason path
@@ -306,6 +318,7 @@ fun modified_paths guards changes =
                 else if name = "Holmakefile" orelse
                         List.exists (fn manifest => manifest = name) HolbuildManifestUtil.manifest_filenames
                 then fallback "manifest_changed" path
+                else if Path.isAbsolute path orelse escapes path then fallback "external_path_changed" path
                 else
                   case change of
                       Records.Modified _ => path
@@ -317,10 +330,7 @@ fun modified_paths guards changes =
 
 fun refresh_sources tc paths expected =
   let
-    val search = HolbuildProject.source_dir ()
-    val root = case HolbuildProject.find_manifest_from search of
-                   SOME manifest => Path.dir manifest
-                 | NONE => search
+    val root = OS.FileSys.fullPath (HolbuildProject.source_dir ())
     fun collect (facts : Records.facts, table) =
       let val path = #path (source_file facts)
       in case Binarymap.peek (table, path) of
@@ -340,7 +350,8 @@ fun refresh_sources tc paths expected =
           handle error as OS.SysErr (_, SOME err) =>
             if err = Posix.Error.noent orelse err = Posix.Error.notdir then fallback "file_deleted" path
             else raise error
-        val _ = if Posix.FileSys.ST.isReg stat then () else fallback "file_kind_changed" path
+        val _ = if Posix.FileSys.ST.isReg stat andalso OS.FileSys.fullPath source_path = source_path then ()
+                else fallback "file_kind_changed" path
         val hash = HolbuildHash.file_sha256 source_path
       in ({source_path = source_path, source_hash = hash}, before_edit) end
     val requested = map request paths

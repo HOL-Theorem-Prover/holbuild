@@ -211,11 +211,13 @@ and
 .B toolchain
 from the base plan. Supply the complete snapshot diff as
 .B changes
-entries with source-root-relative
+entries with
 .B path
 and
 .B kind
-fields. Change kinds are
+fields. Use the plan's canonical paths, relative to the source root for local
+files and absolute for external files. Include external changes in the diff.
+Change kinds are
 .BR modified ,
 .BR added ,
 and
@@ -248,8 +250,10 @@ and
 .BR self_input_key .
 .PP
 The files supplied to the planner need only include the modified sources.
-For a sparse snapshot, run in its source root or specify
+Run from the snapshot root or set it with
 .BR \-\-source\-dir .
+The sparse planner takes no project lock. Keep the snapshot stable while it
+runs.
 The output has type
 .B delta
 and contains replacement
@@ -265,7 +269,8 @@ and optional
 .BR path .
 On fallback, plan again from the full snapshot. Changes to dependency facts,
 source inventory, toolchain, manifests, generator files, declared extra
-inputs and the pipelining switch require a full plan.
+inputs, external files, symlinked source members and the pipelining switch
+require a full plan.
 .B \-\-base\-slice
 and
 .B \-\-plan\-out

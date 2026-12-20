@@ -66,8 +66,11 @@ def cli(args, *, cwd=project, expected=0, env=None):
     assert run.returncode == expected, (args, run.returncode, run.stdout, run.stderr)
     return run.stdout
 
-def plan(*targets):
-    return json.loads(cli([*planner, *targets]))
+def plan(*targets, source_dir=None):
+    args = [*planner, *targets] if source_dir is None else [
+        *cmd, "--source-dir", str(source_dir), "plan", "--json", *flags, *targets,
+    ]
+    return json.loads(cli(args))
 
 def slice_for(base, changes):
     changed = {change["path"] for change in changes}
@@ -115,14 +118,14 @@ def slice_for(base, changes):
     )
 
 def incremental(base, changes, *targets, env=None):
-    sparse = work / "sparse"
+    sparse = project / "sparse"
     sparse.mkdir(exist_ok=True)
     base_slice = slice_for(base, changes)
     base_path.write_text(json.dumps(base_slice))
     paths = []
     for change in changes:
         path = Path(change["path"])
-        if path.is_symlink() or path.is_file():
+        if not path.is_absolute() and (path.is_symlink() or path.is_file()):
             dest = sparse / path
             dest.parent.mkdir(parents=True, exist_ok=True)
             if path.is_symlink():
@@ -153,14 +156,17 @@ def execute(node, expected):
     manifest.unlink(missing_ok=True)
     lines = cli([*cmd, "run-theory", "--event-fd", "1", "--descriptor", str(descriptor),
                  "--force=theory", *flags], expected=expected)
-    event = json.loads(lines.splitlines()[-1])
+    events = [json.loads(line) for line in lines.splitlines()]
+    event = events[-1]
     if expected == 0:
         assert event["type"] == "outputs" and event["input_key"] == node["input_key"], event
         outputs = artifact_bytes(node["id"])
         assert {path.suffix for path in outputs} >= {".dat", ".sml", ".sig", ".uo", ".ui"}, outputs.keys()
         return manifest.read_bytes(), outputs, event["cutoff"]
     assert event["type"] == "failed" and not manifest.exists(), event
-    return event["kind"]
+    verdicts = [row for row in events if row["type"] == "verdict"]
+    assert len(verdicts) == 1 and not verdicts[0]["ok"], verdicts
+    return event["kind"], tuple(verdicts[0][field] for field in ("ok", "failure", "detail"))
 
 def compare(edits, expected_nodes, run_targets, *, failing=False, leaf_only=False):
     original = {path: Path(path).read_text() for path in edits}
@@ -204,6 +210,20 @@ lib, sig = "src/LocalLib.sml", "src/LocalLib.sig"
 def comment(text):
     return text + "\n(* Source changed. *)\n"
 
+
+# Only the nested snapshot has the edited source. The enclosing checkout
+# still has its original bytes.
+nested = project / "nested"
+(nested / "src").mkdir(parents=True)
+(nested / left).write_text(comment(Path(left).read_text()))
+base_path.write_text(json.dumps(slice_for(base, edited(left))))
+for args, cwd in (
+    (planner, nested),
+    ([*cmd, "--source-dir", str(nested), "plan", "--json", *flags], work),
+):
+    result = json.loads(cli([*args, "--base-slice", str(base_path)], cwd=cwd))
+    assert result["type"] == "delta", result
+    assert by_name(result)["LeftTheory"]["input_key"] != by_name(base)["LeftTheory"]["input_key"]
 
 compare({left: comment}, ["LeftTheory"], ["LeftTheory"], leaf_only=True)
 compare({left: lambda text: text.replace("simp[]", "NO_TAC")},
@@ -268,10 +288,25 @@ original = source.read_text()
 extra.unlink()
 extra.symlink_to(source.resolve())
 try:
-    symlink_base = plan()
-    source.write_text(comment(original))
-    result, _ = incremental(symlink_base, edited(lib))
-    assert result == dict(api_version=2, type="fallback", reason="extra_input_changed", path=lib), result
+    alias = work / "source-root"
+    alias.symlink_to(project, target_is_directory=True)
+    for source_dir in (None, alias):
+        symlink_base = plan(source_dir=source_dir)
+        source.write_text(comment(original))
+        result, _ = incremental(symlink_base, edited(lib))
+        assert result == dict(api_version=2, type="fallback", reason="extra_input_changed", path=lib), result.get("type")
+        source.write_text(original)
+
+    external = work / "external-input"
+    external.write_bytes(original_extra)
+    extra.unlink()
+    extra.symlink_to(external)
+    external_base = plan()
+    external.write_bytes(b"changed")
+    result, _ = incremental(external_base, edited(str(external)))
+    assert result == dict(api_version=2, type="fallback", reason="extra_input_changed", path=str(external)), result
+    result, _ = incremental(external_base, edited(str(linked)))
+    assert result == dict(api_version=2, type="fallback", reason="external_path_changed", path=str(linked)), result
 finally:
     source.write_text(original)
     extra.unlink()
@@ -282,11 +317,39 @@ original = source.read_text()
 try:
     source.write_text(comment(original))
     base_path.write_text(json.dumps(slice_for(base, edited(left))))
-    result = json.loads(cli([*planner, "--base-slice", str(base_path)], cwd=project / "src"))
+    args = [*cmd, "--source-dir", str(project), "plan", "--json", *flags, "--base-slice", str(base_path)]
+    result = json.loads(cli(args, cwd=project / "src"))
     assert result["type"] == "delta", result
     assert by_name(result)["LeftTheory"] == by_name(plan())["LeftTheory"]
 finally:
     source.write_text(original)
+
+# Explicit members can be symlinks and have independent source records.
+manifest = Path("holproject.toml")
+original_manifest = manifest.read_text()
+parent_file = Path(parent)
+original_parent = parent_file.read_text()
+compat = Path("Compat.sml")
+compat.symlink_to(Path(lib))
+try:
+    manifest.write_text(original_manifest.replace('members = ["src"]', 'members = ["src", "Compat.sml"]'))
+    parent_file.write_text(original_parent.replace("Libs LocalLib", "Libs LocalLib Compat"))
+    compat_base = plan()
+    assert any(row["facts"] and row["facts"]["file"]["path"] == str(compat) for row in compat_base["records"])
+    result, _ = incremental(compat_base, edited(lib))
+    assert result == dict(api_version=2, type="fallback", reason="source_alias_changed", path=lib), result.get("type")
+finally:
+    compat.unlink()
+    manifest.write_text(original_manifest)
+    parent_file.write_text(original_parent)
+
+# A changed file supplied through a directory link must never read another checkout.
+staged_link = project / "linked-snapshot"
+staged_link.mkdir()
+(staged_link / "src").symlink_to(project / "src", target_is_directory=True)
+base_path.write_text(json.dumps(slice_for(base, edited(left))))
+result = json.loads(cli([*planner, "--base-slice", str(base_path)], cwd=staged_link))
+assert result == dict(api_version=2, type="fallback", reason="file_kind_changed", path=left), result
 
 stale_toolchain = dict(base, toolchain=dict(base["toolchain"], exact_key="0" * 64))
 result, _ = incremental(stale_toolchain, edited(left))
