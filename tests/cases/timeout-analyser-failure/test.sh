@@ -2,14 +2,15 @@
 set -euo pipefail
 
 HOLBUILD_BIN=$1
-HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/toolchain.sh
+source "$SCRIPT_DIR/../../lib/toolchain.sh"
 
 tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
-use_case_cache "$tmpdir/cache"
+use_case_cache "$tmpdir/seed"
 
 analyser_root=$tmpdir/analyser-root
 mkdir -p "$analyser_root"
@@ -79,6 +80,10 @@ chmod +x "$fake_polyc"
 
 project=$tmpdir/project
 write_simple_project "$project" timeout-analyser-failure
+holdir=$(cd "$project" && "$HOLBUILD_BIN" buildhol | tail -n 1)
+entry=${holdir%/hol}
+export HOLBUILD_CACHE=$tmpdir/cache
+copy_test_toolchain "$entry" "$HOLBUILD_CACHE/hol-toolchains/${entry##*/}"
 cat > "$project/src/AScript.sml" <<'SML'
 Theory A
 Ancestors bool

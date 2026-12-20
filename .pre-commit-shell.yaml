@@ -189,7 +189,6 @@ repos:
                 theory-modules |
                 theory-parent-hash |
                 theory-tactic-timeout |
-                timeout-analyser-failure |
                 toolchain-archive |
                 try-timeout-propagation |
                 vendored-refresh |
