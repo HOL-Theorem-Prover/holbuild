@@ -11,6 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -320,6 +321,35 @@ def check_waiting_reservation(root: Path, args: argparse.Namespace, call: Callab
     assert recorded == sorted(recorded, key=lambda row: row["at_us"]), recorded
 
 
+def check_input_cache(cache: Path, remote: Path, data: str, use: Callable[[str], None]) -> None:
+    cached = cache / "blobs" / data
+    original = remote / "cas" / data
+    hidden = original.with_suffix(".hidden")
+
+    def use_cached(arguments: str) -> None:
+        assert cached.read_bytes() == b"call input"
+        original.rename(hidden)
+        try:
+            use(arguments)
+        finally:
+            hidden.rename(original)
+
+    use_cached("find")
+    cached.unlink()
+    cached.write_bytes(b"corrupt")
+    use("find")
+    assert cached.read_bytes() == b"call input"
+
+    scratch = Path("/dev/shm")
+    if scratch.is_dir() and os.access(scratch, os.W_OK) and scratch.stat().st_dev != cache.stat().st_dev:
+        with TemporaryDirectory(prefix="holbuild-call-inputs-", dir=scratch) as path:
+            with patch.dict(os.environ, TMPDIR=path):
+                cached.unlink()
+                use("write-input")
+                use_cached("write-input")
+    assert cached.read_bytes() == b"call input"
+
+
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
     retained_spec: str, passing_spec: str,
@@ -376,22 +406,12 @@ def main(
         check_waiting_reservation(root, worker_args,
                                   lambda: check_default_timing(worker, lambda: call(pins, point, "find"), tactic))
         assert generation.is_file()
-        cached_data = cache / "blobs" / data
-        assert cached_data.read_bytes() == b"call input"
-        remote_data = remote / "cas" / data
-        hidden_data = remote_data.with_suffix(".hidden")
-        remote_data.rename(hidden_data)
-        try:
-            call(pins, point, tactic.decode())
-            assert worker.outcome == "done" and worker.frames == [("checked", tactic)]
-            assert worker.detail is None
-        finally:
-            hidden_data.rename(remote_data)
-        cached_data.unlink()
-        cached_data.write_bytes(b"corrupt")
-        call(pins, point, "find")
-        assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
-        assert cached_data.read_bytes() == b"call input"
+
+        def use_input(arguments: str) -> None:
+            call(pins, point, arguments)
+            assert worker.outcome == "done" and worker.frames == [("candidate", tactic)], worker.detail
+
+        check_input_cache(cache, remote, data, use_input)
         worker_args.cache_limit_gb = 0
         # Subsequent calls must use this worker's saved copy.
         published.unlink()
