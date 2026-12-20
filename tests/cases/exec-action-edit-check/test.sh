@@ -15,7 +15,7 @@ trap 'cleanup "$?"' EXIT
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/client"
-for worker in worker alternate ordinary above wide-goals caught-load caught-load-failure fresh peer stale-pass stale-fail stale-miss checkpoint-policy cone-race; do
+for worker in worker alternate ordinary above wide-goals caught-load caught-load-failure fresh peer stale-pass stale-fail stale-miss checkpoint-policy cone-race source-gate source-refusal; do
   link_hol_toolchain_cache "$tmpdir/$worker"
 done
 project=$tmpdir/project
@@ -49,6 +49,12 @@ Theorem edited:
 Proof
   ALL_TAC >> FAIL_TAC "original failure"
 QED
+
+val _ =
+  if List.exists (isSome o OS.Process.getEnv)
+       ["HOLBUILD_EDIT_EXEC_START_US", "HOLBUILD_REMOTE_EDIT_EXEC_START_US"]
+  then raise Fail "edit launch timestamp reached HOL"
+  else ();
 
 val _ = if false then load ("../../../obj/src/C" ^ "Theory") else ();
 SML

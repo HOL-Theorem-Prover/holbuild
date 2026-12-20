@@ -91,7 +91,7 @@ fun fetch url defaults =
   let
     val identity = HolbuildRemoteCacheConfig.node_identity
     fun permanent node = List.exists (fn default => identity default = identity node) defaults
-    val result = HolbuildSpawn.run {
+    val result = HolbuildProcessGroup.run_output {
       program = "curl", stderr = HolbuildSpawn.Discard,
       args = ["-q", "-fsSg", "--connect-timeout", "2", "--max-time", "5", "--max-filesize", "16384"] @
         config_args () @ [url]}

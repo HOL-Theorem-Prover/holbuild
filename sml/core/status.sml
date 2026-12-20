@@ -35,6 +35,7 @@ structure HolbuildStatus : sig
   val json_optional_int_field: string -> int option -> string list
   val json_optional_string_field: string -> string option -> string list
   val json_string_field: string -> string -> string
+  val edit_check_timing: string -> LargeInt.int -> unit
   val message_stderr: string -> unit
   val message_stdout: string -> unit
   val no_debug_artifacts: debug_artifacts
@@ -447,16 +448,23 @@ fun json_failure_field_for_node key message =
 
 fun json_fields fields = "{" ^ String.concatWith "," fields ^ "}\n"
 
-fun preparation_record event fields =
+fun attempt_record prefix event fields =
   case OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE" of
       NONE => ()
     | SOME attempt =>
         let
-          val line = "holbuild-preparation-v1 " ^
+          val line = prefix ^
             json_fields (json_string_field "event" event :: json_string_field "attempt" attempt :: fields ())
         in
           ignore (Posix.IO.writeVec (Posix.FileSys.stderr, Word8VectorSlice.full (Byte.stringToBytes line)))
         end handle OS.SysErr _ => ()
+
+val preparation_record = attempt_record "holbuild-preparation-v1 "
+
+fun edit_check_timing event start =
+  attempt_record "holbuild-edit-timing-v1 " event (fn () =>
+    ["\"start_us\":" ^ LargeInt.toString start,
+     "\"end_us\":" ^ LargeInt.toString (Time.toMicroseconds (Time.now ()))])
 
 type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool}
 

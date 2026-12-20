@@ -72,7 +72,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
           NONE => (Inputs.hydrate_local_replay root resident spec parents; NONE)
         | SOME remote =>
             let
-              val _ = Inputs.hydrate_action_root NONE remote root resident spec Inputs.Full
+              val _ = Inputs.hydrate_action_root NONE remote NONE root resident spec Inputs.Full
               val snapshots = [HolbuildActionResident.snapshot resident]
               val loaded = Worker.base_loaded_modules {check_cancelled = check, record_phase = ignore} tc
             in
