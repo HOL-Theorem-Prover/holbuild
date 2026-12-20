@@ -34,6 +34,7 @@ from remote_exec.call_work import CallClaim
 from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, DepsHeapReport, Result, WorkerKind
 
 from . import records, sql
+from .call_notifications import CallWaiter
 from .call_protocol import (
     CallError,
     CallFinish,
@@ -535,7 +536,7 @@ class _ClaimPolling:
     deadline: float
     ahead: bool
     wake: asyncio.Future[Wake | None] | None
-    call_ready: asyncio.Future[None] | None = None
+    call_waiter: CallWaiter | None = None
     first_ahead_poll: bool = True
 
     def remaining(self) -> float:
@@ -1030,7 +1031,7 @@ class Coordinator:
         host_rank = 0 if host is None else host.rank
         available = host.mem_available if host is not None and kind == "ordinary" else None
 
-        async def claim_action(wait: float, call_ready: asyncio.Future[None] | None) -> Claim | None:
+        async def claim_action(wait: float, call_waiter: CallWaiter | None) -> Claim | None:
             return await self.claim(
                 tiers,
                 worker,
@@ -1042,7 +1043,7 @@ class Coordinator:
                 arrived=arrived,
                 kind=kind,
                 claim_mem_available=available,
-                call_ready=call_ready,
+                call_waiter=call_waiter,
             )
 
         if host is None or not accept_calls or "standard" not in tiers:
@@ -1067,7 +1068,7 @@ class Coordinator:
         kind: WorkerKind,
         wait_s: float,
         disconnected: Callable[[], Awaitable[bool]],
-        claim_action: Callable[[float, asyncio.Future[None] | None], Awaitable[Claim | None]],
+        claim_action: Callable[[float, CallWaiter | None], Awaitable[Claim | None]],
         *,
         accept_edits: bool,
         accept_goal_differences: bool,
@@ -1097,7 +1098,7 @@ class Coordinator:
                 if waiter.future.done() and loop.time() < deadline:
                     continue
                 wait = min(CLAIM_RECHECK_SECONDS, max(0, deadline - loop.time()))
-                action = await claim_action(wait, waiter.future)
+                action = await claim_action(wait, waiter)
                 if action is not None or loop.time() >= deadline:
                     return action
         return None
@@ -1115,7 +1116,7 @@ class Coordinator:
         arrived: datetime | None = None,
         claim_mem_available: int | None = None,
         kind: WorkerKind = "ordinary",
-        call_ready: asyncio.Future[None] | None = None,
+        call_waiter: CallWaiter | None = None,
     ) -> Claim | None:
         """Lease work or poll until the deadline, including work another replica released."""
         loop = asyncio.get_running_loop()
@@ -1128,7 +1129,7 @@ class Coordinator:
             loop.time() + wait_s,
             ahead and kind == "ordinary",
             loop.create_future(),
-            call_ready=call_ready,
+            call_waiter=call_waiter,
         )
         claiming = (host_id or "", worker)
         self.claiming[claiming] += 1
@@ -1173,10 +1174,11 @@ class Coordinator:
         if remaining <= 0:
             return _ClaimResult()
         wait = min(remaining, CLAIM_RECHECK_SECONDS)
-        if polling.call_ready is None:
+        if polling.call_waiter is None:
             await asyncio.sleep(wait)
         else:
-            await asyncio.wait((polling.call_ready,), timeout=wait)
+            with polling.call_waiter.parked():
+                await asyncio.wait((polling.call_waiter.future,), timeout=wait)
         return await self._claim_wait_finished(polling)
 
     async def _poll_available(self, polling: _ClaimPolling) -> _ClaimResult | None:
@@ -1207,7 +1209,8 @@ class Coordinator:
         return await self._claim_wait_finished(polling)
 
     async def _claim_wait_finished(self, polling: _ClaimPolling) -> _ClaimResult | None:
-        if (polling.call_ready is not None and polling.call_ready.done()) or await self._disconnected(polling.ctx):
+        waiter = polling.call_waiter
+        if (waiter is not None and waiter.future.done()) or await self._disconnected(polling.ctx):
             return _ClaimResult()
         return None
 
@@ -1274,10 +1277,15 @@ class Coordinator:
                 wait = min(remaining, CLAIM_RECHECK_SECONDS)
                 if attempt.held_until is not None:
                     wait = min(wait, max(0.0, attempt.held_until - polling.loop.time()))
-                if polling.call_ready is None:
+                if polling.call_waiter is None:
                     await asyncio.wait_for(asyncio.shield(woken), wait)
                 else:
-                    await asyncio.wait((woken, polling.call_ready), timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                    with polling.call_waiter.parked():
+                        await asyncio.wait(
+                            (woken, polling.call_waiter.future),
+                            timeout=wait,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
         finally:
             with contextlib.suppress(ValueError):
                 self.claim_waiters.remove(waiter)

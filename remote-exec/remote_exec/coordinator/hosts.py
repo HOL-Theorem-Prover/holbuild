@@ -11,7 +11,7 @@ from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, PROCESS_STOP_GR
 from remote_exec.memory_shadow import MEMORY_FLOOR, MEMORY_WINDOW
 
 from .models import INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES, CheckWorkerStatus, HostReport, Quarantine
-from .records import CheckHostBase, RecentRoomAttempt, RestoredLease, Room
+from .records import EDIT_CALL_ACTION, CheckHostBase, RecentRoomAttempt, RestoredLease, Room
 from .spans import TURNAROUND_SECONDS, FleetSpans
 
 HOST_REPORT_SECONDS = 120
@@ -262,10 +262,22 @@ class HostTracker:
 
     def live_workers(self, host: str, kind: WorkerKind, now: datetime) -> Iterator[WorkerSighting]:
         leased = {lease.worker for lease in self._room_leases(now, host=host, include_pending=True)}
-        return (
-            sighting for worker, sighting in self._sightings(kind).get(host, {}).items()
+        sightings = self._sightings(kind).get(host, {})
+        yield from (
+            sighting for worker, sighting in sightings.items()
             if worker in leased or self._active(host, worker, now, consult_drain=False)
         )
+        for lease in self.restored_leases.values_for(host):
+            if (
+                lease.input_key == EDIT_CALL_ACTION
+                and (lease.kind or "ordinary") == kind
+                and lease.expires_at > now
+                and (lease.worker not in sightings or not sightings[lease.worker].tiers)
+            ):
+                yield WorkerSighting(
+                    now, now, tuple(lease.tiers or ["standard"]), kind,
+                    draining=self.draining(host, lease.worker), accepts_edits=True,
+                )
 
     def probe_due(self, host_id: str, now: datetime, *, kind: WorkerKind) -> bool:
         key = host_id, kind
@@ -333,17 +345,19 @@ class HostTracker:
             return lease if lease.room_active else None
         return self.restored_leases.get(token)
 
-    def refresh_finishing_edit_worker(
-        self, token: UUID, clock: Callable[[], datetime], *, goal_differences: bool,
+    def refresh_finishing_worker(
+        self, token: UUID, clock: Callable[[], datetime], *, edit: bool, goal_differences: bool,
     ) -> None:
         lease = self.room_lease(token)
         if lease is None or lease.host is None:
             return
         kind = lease.kind or "ordinary"
         sighting = self._sightings(kind).get(lease.host, {}).get(lease.worker)
+        if sighting is None and not edit:
+            return
         tiers = list(sighting.tiers) if sighting is not None and sighting.tiers else lease.tiers or ["standard"]
         self.seen(
-            lease.host, lease.worker, tiers, clock, kind=kind, accepts_edits=True,
+            lease.host, lease.worker, tiers, clock, kind=kind, accepts_edits=True if edit else None,
             accepts_goal_differences=True if goal_differences else None,
         )
 

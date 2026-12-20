@@ -54,7 +54,7 @@ class CallWaiter:
         self._dispatch = dispatch
         self._pending: _Wake | None = None
         self._scanning: _Wake | None = None
-        self.scanning = False
+        self.busy = False
 
     def accepts(self, wake: _Wake) -> bool:
         return (
@@ -75,17 +75,24 @@ class CallWaiter:
     def begin_scan(self) -> None:
         if self.future.done():
             self.future = asyncio.get_running_loop().create_future()
-        self.scanning = True
+        self.busy = True
         self._scanning = self._pending
         self._pending = None
 
     def finish_scan(self, claimed: UUID | None) -> None:
-        self.scanning = False
         wake, self._scanning = self._scanning, None
         if wake is not None and wake.edit.call_id != claimed:
             self._dispatch(wake)
         if self._pending is not None and self._pending.edit.call_id == claimed:
             self._pending = None
+
+    @contextmanager
+    def parked(self) -> Generator[None]:
+        self.busy = False
+        try:
+            yield
+        finally:
+            self.busy = True
 
     def close(self) -> None:
         self.finish_scan(None)
@@ -150,7 +157,7 @@ class CallNotifications:
                 for waiter in self._waiters
                 if waiter.accepts(wake) and self._memory_available(waiter.host, waiter.kind)
             ),
-            key=lambda waiter: (waiter.scanning, waiter.kind != "check"),
+            key=lambda waiter: (waiter.busy, waiter.kind != "check"),
             default=None,
         )
         if waiter is not None:

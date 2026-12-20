@@ -923,12 +923,12 @@ class CallCoordinator:
             if build is not None:
                 await self._end_edit_build(conn, call, build, expiry=None)
             await self._finish_attempt(conn, call, token, finish)
-        if call.control.edit:
-            self._hosts.refresh_finishing_edit_worker(
-                ended,
-                self._clock,
-                goal_differences=call.control.goal_differences,
-            )
+        self._hosts.refresh_finishing_worker(
+            ended,
+            self._clock,
+            edit=call.control.edit,
+            goal_differences=call.control.goal_differences,
+        )
         self._room_released(ended, finish.outcome != "memory_refused")
         await self.build_released(call_id, call.edit_build_release(build, token))
         return call.tail()
