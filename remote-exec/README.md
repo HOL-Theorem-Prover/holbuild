@@ -1561,14 +1561,16 @@ and any rows in it.
 ### Rolling out edit-check goal differences
 
 Upgrade every coordinator replica to a version that accepts the
-`goal_differences` field, then upgrade the edit workers before enabling the
-field on clients. Use a seed built by holbuild 0.15.90 or later for the opt-in.
-Clients using the default format can omit the field throughout the rollout.
+`goal_differences` and `scan_failures` fields, then upgrade the edit workers
+before enabling either field on clients. Use a seed built by holbuild 0.15.90
+or later for the opt-ins. Clients using the default format can omit both
+fields throughout the rollout.
 
-Before rolling back any coordinator to a version without this field, stop
-clients from sending it. Let every unfinished edit carrying the field finish
-or [cancel it](CALLS.md#follow-cancel-and-collect) and wait for a terminal
-state. Older coordinators reject the stored field while selecting edit work,
+Before rolling back any coordinator to a version without either field, stop
+clients from sending it. Let every unfinished edit carrying an unsupported
+field finish or [cancel it](CALLS.md#follow-cancel-and-collect) and wait for a
+terminal state. Older coordinators reject stored unsupported fields while
+selecting edit work,
 which can also prevent them from offering build leases.
 
 ## Local test fleet

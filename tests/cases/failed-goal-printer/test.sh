@@ -174,3 +174,27 @@ for mode in top second; do
     require_grep 'holbuild failed tactic input goals truncated after 4096 bytes' "$log"
   fi
 done
+
+# The renderer's timeout may kill a printer inside a temporary trace scope.
+project=$tmpdir/timeout
+write_simple_project "$project" timeout
+cp "$SCRIPT_DIR/GoalDifferencesScript.sml" "$project/src/"
+status=0
+(cd "$project" && GOAL_PRINT_MODE=timeout timeout 45 "$HOLBUILD_BIN" --json -j1 build \
+  --goal-differences --scan-failures 20 GoalDifferencesTheory) > "$tmpdir/timeout.json" || status=$?
+if [[ $status != 1 ]]; then
+  echo "printer cleanup fixture: expected proof failure, got $status" >&2
+  exit 1
+fi
+python3 - "$tmpdir/timeout.json" <<'PYTEST'
+import json
+import sys
+from pathlib import Path
+
+events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+reports = [row for row in events if row["event"] == "proof_failure"]
+assert [row["theorem"] for row in reports] == ["difference_failure", "after_difference"], events[-10:]
+assert "goal rendering timed out" in reports[0]["goal_log"], reports[0]
+[verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
+assert verdict["scan_stop"] == "end_of_file", verdict
+PYTEST

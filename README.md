@@ -328,8 +328,8 @@ dependency packages are by default. Kernel inference checking and the `.tr.gz`
 outputs are unaffected. An explicit debugging flag turns back on what it needs:
 `--trace-steps`, `--tactic-timeout`, `--proof-scope=all`, and `--goal-differences`
 enable proof steps, and `--repl-on-failure` enables proof steps and
-checkpoints. Explicit
-`--skip-proof-steps` or `--skip-checkpoints` still conflicts with those flags.
+checkpoints. Explicit `--skip-proof-steps` conflicts with those flags.
+`--skip-checkpoints` conflicts with `--repl-on-failure`.
 
 ## Common commands
 

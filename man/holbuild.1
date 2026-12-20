@@ -1614,7 +1614,7 @@ Number of threads for checking a theory's proofs (default: up to 4 of the
 build's jobs).
 .TP
 .BR HOLBUILD_FAILED_GOALS_LIMIT ", " HOLBUILD_GOAL_STATE_LIMIT
-Byte limits for the all-input-goals section of
+Byte limits for the default-format all-input-goals section of
 .I instrumented\-failure.log
 and for the top-goal preview in diagnostics.
 Both default to 4096; a nonnegative integer sets the limit, and
@@ -1623,7 +1623,9 @@ or
 .B unlimited
 removes the configured limit.
 Goal rendering has a shared five-second budget and hard limits of 1 MiB for
-the logged top goal and 4 MiB for the all-input-goals section.
+the logged top goal and 4 MiB for the default-format all-input-goals section.
+.B \-\-goal\-differences
+uses a separate fixed 4096-byte section for later goals.
 .TP
 .B HOLBUILD_CACHE_TRACE
 .B 1

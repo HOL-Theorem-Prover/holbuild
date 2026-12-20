@@ -1233,9 +1233,18 @@ fun render_failed_goals total goals =
                   (if !top_overflow then [] else #1 goal) rest
               else (numbered 1 (fn () => Option.app (#put all) text); render_rest 2 rest)
             end
+    fun render_timed () = timeout NONE (scan_print_budget ()) render ()
+    fun render_with_assumptions () =
+      if differences andalso total > 1 then
+        let val flag = "Goalstack.howmany_printed_assums"
+        in
+          (* Legacy HOL's global trace must also unwind on the waiting thread. *)
+          (!with_goalstack_trace_ref) (flag, (!goalstack_trace_ref) flag) render_timed
+        end
+      else render_timed ()
     val result =
       if !scan_probe_interrupted then TimeoutException Interrupt
-      else capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout NONE (scan_print_budget ()) render ())) ()
+      else capture_timeout (fn () => (!with_goal_fvs_ref) render_with_assumptions) ()
     (* The renderer may have been killed before it could restore the printer. *)
     val _ = (!restore_printer) ()
     val (stopped, interrupted) =
