@@ -1269,6 +1269,7 @@ fun start_in_background f =
                 until_returned ())
       in
         locked (fn () => stopped := true);
+        HolbuildProcessGroup.kill_thread_children thread;
         ignore (Thread.fork (until_returned, []))
       end
   in

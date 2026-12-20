@@ -18,6 +18,7 @@ from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FinishOutcome, F
 from .call_pins import CallPins
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
 from .lifecycle import DrainStopped, stop_group
+from .preparation_trace import now_us
 from .protection import Protection
 from .releases import RELEASE, MissingSpec, Releases, Unreleased, exec_action_env
 from .runner import ANON_HEADROOM_MIB, DEFAULT_MAX_HEAP_MB, Lease, effective_max_heap
@@ -398,6 +399,8 @@ def _driver(
     heap: int,
     attempt: _Attempt,
 ) -> Generator[subprocess.Popen[bytes]]:
+    if attempt.claim.previous_source is not None:
+        env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(now_us())
     process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
     try:
         memory = ActionMemory(process, heap + ANON_HEADROOM_MIB, "proof call")

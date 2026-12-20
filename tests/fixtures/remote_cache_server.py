@@ -150,8 +150,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def gate_cas_put(self, size: int) -> None:
         """Hold a CAS PUT until control/cas-put-release exists: every one while control/cas-put-enable exists, and
-        those of at least the byte count in control/cas-put-enable-min-bytes while that exists."""
+        those of at least the byte count in control/cas-put-enable-min-bytes while that exists.
+        When control/cas-put-key is present, hold only that CAS key."""
         if control is None or not self.path.startswith("/cas/"):
+            return
+        key = control / "cas-put-key"
+        if key.exists() and self.path != f"/cas/{key.read_text().strip()}":
             return
         min_bytes = control / "cas-put-enable-min-bytes"
         if not (control / "cas-put-enable").exists() and not (
@@ -370,14 +374,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(failure)
             self.end_headers()
             return
-        if (
-            control is not None
-            and self.path.startswith("/cas/")
-            and (control / "cas-put-status").exists()
-        ):
-            self.send_response(int((control / "cas-put-status").read_text()))
-            self.end_headers()
-            return
+        if control is not None and self.path.startswith("/cas/"):
+            for name in (f"cas-put-status-{path.name}", "cas-put-status"):
+                status = control / name
+                if status.exists():
+                    self.send_response(int(status.read_text()))
+                    self.end_headers()
+                    return
         while (
             control is not None
             and self.path.startswith("/ac/")

@@ -99,7 +99,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 count = connections
             self.reply(200, str(count).encode())
         elif self.path.startswith("/store/"):
-            self.reply(200, stored[self.path])
+            if self.path in stored:
+                self.reply(200, stored[self.path])
+            else:
+                self.reply(404, b"")
         else:
             self.reply(200, b"ok\n")
 
@@ -260,7 +263,7 @@ val _ = assert "GET writes the response body" (read_file (dir ^ "/fast.out") = "
 (* One thread, so the PUT and the GET reuse the kept-alive handle. *)
 val body = dir ^ "/body"
 val _ = let val output = TextIO.openOut body in TextIO.output (output, "uploaded\n"); TextIO.closeOut output end
-val put = HolbuildHttp.put {url = url ^ "/store/single", src = body, headers = ["X-Test: yes"], timeout = 30}
+val put = HolbuildHttp.put NONE {url = url ^ "/store/single", src = body, headers = ["X-Test: yes"], timeout = 30}
 val _ = assert "PUT sends the body and headers" (put = HolbuildHttp.Response 201)
 val stored = get {url = url ^ "/store/single", dst = dir ^ "/stored.out", timeout = 30}
 val _ = assert "a GET after a PUT on the same handle" (stored = HolbuildHttp.Response 200)
@@ -318,7 +321,7 @@ fun client thread =
         val src = dir ^ "/put-" ^ name
         val dst = dir ^ "/get-" ^ name
         val _ = write_file src ("body " ^ name ^ "\n")
-        val put = HolbuildHttp.put {url = url ^ "/store/" ^ name, src = src,
+        val put = HolbuildHttp.put NONE {url = url ^ "/store/" ^ name, src = src,
                                     headers = ["X-Test: yes"], timeout = 30}
         val get = get {url = url ^ "/store/" ^ name, dst = dst, timeout = 30}
       in
@@ -486,7 +489,7 @@ val _ = Thread.fork (fn () =>
   in
     admission_expired := SOME
       ((HolbuildHttp.with_deadline (SOME deadline) (fn () =>
-          ignore (HolbuildHttp.put {url = url ^ "/store/deadline", src = body,
+          ignore (HolbuildHttp.put NONE {url = url ^ "/store/deadline", src = body,
                                     headers = ["X-Test: yes"], timeout = 30})); false)
        handle HolbuildHttp.Error message => String.isSubstring "deadline elapsed" message)
   end, [])
@@ -498,7 +501,21 @@ val _ = assert "a deadline leaves the other requests in their slots"
      {url = url ^ "/fast", headers = [], body = NONE, connect_timeout = 1,
       max_time = SOME 1, on_data = fn _ => ()}); false)
    handle HolbuildHttp.PoolBusy => true)
+exception PutCancelled
+val cancelled = ref false
+val put_cancelled = ref NONE : bool option ref
+fun check_cancelled () = if !cancelled then raise PutCancelled else ()
+val _ = Thread.fork (fn () =>
+  put_cancelled := SOME
+    ((ignore (HolbuildHttp.put (SOME check_cancelled)
+        {url = url ^ "/store/cancelled", src = body, headers = ["X-Test: yes"], timeout = 30}); false)
+     handle PutCancelled => true), [])
+val _ = cancelled := true
 val _ = write_file (dir ^ "/gate-release") ""
+val _ = wait_for "the cancelled PUT to leave the pool" (fn () => isSome (!put_cancelled)) (in_10s ())
+val _ = assert "a cancelled PUT stopped at admission" (valOf (!put_cancelled))
+val _ = assert "the cancelled PUT never reached the cache"
+  (get {url = url ^ "/store/cancelled", dst = dir ^ "/cancelled.out", timeout = 30} = HolbuildHttp.Response 404)
 val _ = wait_for "the HTTP slots to drain"
   (fn () => List.all (fn (_, result) => isSome (!result)) slots) (in_10s ())
 val _ = assert "all held requests complete after release"

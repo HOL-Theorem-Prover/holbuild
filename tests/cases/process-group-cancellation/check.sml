@@ -108,6 +108,12 @@ val timed_result = finish "deadline" timed;
 val _ = assert "deadline was not reported" (#timed_out timed_result);
 val _ = assert "deadline returned success" (not (OS.Process.isSuccess (#status timed_result)));
 val _ = stopped "deadline";
+val signal_result = G.with_cancellation_token (fn _ => G.run_output
+  {program = "sh", args = ["-c", "kill -TERM $$"], stderr = HolbuildSpawn.Inherit});
+val _ = assert "scoped argv reports a signal"
+  (case #status signal_result of
+       Posix.Process.W_SIGNALED signal => signal = Posix.Signal.term
+     | _ => false);
 val _ = assert "completed children remained registered" (null (G.active_child_group_snapshot ()));
 val _ = print "process-group cancellation tests passed\n";
 val _ = OS.Process.exit OS.Process.success;

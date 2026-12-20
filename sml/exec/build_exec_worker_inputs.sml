@@ -1321,20 +1321,25 @@ fun spec_direct_dep spec =
 (* The stem of the action's own outputs, with its key, for hydrate_spec_deps. *)
 fun own_scratch (spec : action_spec) = (Base.drop_suffix ".dat" (#data_path (#outputs spec)), #input_key spec)
 
-fun hydrate_action_root_with stats remote root resident (spec : action_spec) deps mode =
+fun hydrate_action_root_with stats (remote, edited_source) root resident (spec : action_spec) deps mode =
   let
     val package = #package spec
     fun file {path, sha256, ...} = {hash = sha256, dst = Base.in_root root (action_source_path package path)}
+    val source = file (#source spec)
+    fun fetch (request as {hash, dst}) =
+      case edited_source of
+          SOME (sha, text) =>
+            if hash = sha andalso request = source then Base.write_text dst text
+            else fetch_spec_blob_from remote request
+        | NONE => fetch_spec_blob_from remote request
   in
-    hydrate_spec_deps_from stats (fetch_spec_blob_from remote) remote root resident [own_scratch spec]
-      (map file (#source spec :: #inputs spec)) deps
+    hydrate_spec_deps_from stats fetch remote root resident [own_scratch spec]
+      (source :: map file (#inputs spec)) deps
       (fn () => spec_direct_dep spec) mode
   end
 
-fun hydrate_action_root_from stats remote root resident spec =
-  hydrate_action_root_with stats remote root resident spec (theory_spec_deps spec)
-
-fun hydrate_action_root stats remote = hydrate_action_root_from stats (SOME remote)
+fun hydrate_action_root stats remote edited_source root resident spec =
+  hydrate_action_root_with stats (SOME remote, edited_source) root resident spec (theory_spec_deps spec)
 
 fun hydrate_local_replay root resident (spec : action_spec) parents =
   let
@@ -1350,7 +1355,7 @@ fun hydrate_local_replay root resident (spec : action_spec) parents =
         else Base.place_root_object dst
       end
   in
-    ignore (hydrate_action_root_with NONE NONE root resident spec deps Full);
+    ignore (hydrate_action_root_with NONE (NONE, NONE) root resident spec deps Full);
     List.app restore parents
   end
 
