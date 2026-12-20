@@ -120,8 +120,9 @@ posted after collection receives HTTP 410 with `detail: "call_collected"`.
 
 Uncollected results expire with their ordinary batch under
 `REMOTE_EXEC_RETENTION_HOURS`. The default is 168 hours.
-The periodic sweep fails a pending call once it reaches the global batch
-deadline. A granted attempt follows its lease and the request's wall limit.
+The periodic sweep fails a pending proof call once it reaches the global batch
+deadline, and an unclaimed edit once its claim window expires. A granted attempt
+follows its lease and the request's wall limit.
 Exceeding the wall limit ends the call as failed. An explicit cancellation
 ends it as cancelled. Both drain results already emitted by the child.
 
@@ -157,6 +158,24 @@ expiry or end. Receipts remain available after collection until batch retention
 expires. The receipt also includes `ready_at`, `saver_hold_end_at`,
 `saver_released_at` and optional `detail`. An admission refusal records
 the reason and ends the hold without leasing work.
+
+New edit leases include `claim_timing` in microseconds. `scan_checkout_us`
+and `scan_us` sum connection checkout and candidate scans through connection
+return across pages. `non_winning_us` covers other candidates tried in the same
+claim. For the winning candidate, `turn_wait_us` is the coordinator's
+transaction admission wait. `grant_checkout_us` covers connection checkout
+and entering the local transaction context. `begin_and_lock_us` covers
+starting the PostgreSQL transaction and acquiring the batch row lock.
+`grant_us` runs from locking the row through writing the lease and attempt.
+
+The optional `commit` fields measure the time from writing the lease through
+saving the call control (`control_write_us`), building the claim response
+before commit (`claim_response_us`), the commit round trip (`commit_us`),
+and the whole claim loop through commit (`total_us`). These fields are saved on a
+subsequent control write by the coordinator that granted the lease. They
+may be absent if it restarts, the timing is evicted, or subsequent writes
+go to another replica. These measurements add no database round trips.
+Older coordinators may omit the timing fields during a rolling upgrade.
 
 ## Edit-check publication
 
@@ -250,11 +269,12 @@ completion endpoints refuse it, and ordinary build hints have no effect.
   call's status while it holds a lease. A finish without that lease returns
   the current tail. `unavailable` reports that the named generation cannot be
   opened, its source spec has expired, or the source build used a release
-  without a call driver. `memory_refused` returns the call for another worker.
+  without a call driver. `memory_refused` returns a proof call for another worker
+  and ends an edit with `unavailable`.
 - `POST /v1/call-work/pins` takes `{"call_ids":[...]}` and returns
   `{"release":[...]}` for the collected or expired calls in the list.
 
-The host that ran the source attempt has first access through repeat-check
+For a proof call, the host that ran the source attempt has first access through repeat-check
 routing. A refusal, lack of room for the repeat, or expiry of the placement hold
 opens the call to ordinary workers elsewhere. A call counts against the same
 host room as a check. A check worker's memory sample applies to its own call

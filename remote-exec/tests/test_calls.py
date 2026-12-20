@@ -125,6 +125,7 @@ async def call_claim(
     accept_goal_differences: bool = False,
     via_work: bool = False,
     rank: int = 0,
+    wait_s: float = 0,
 ) -> httpx.Response:
     return await http.post(
         "/v1/work/claim" if via_work else "/v1/call-work/claim",
@@ -138,6 +139,7 @@ async def call_claim(
             "accept_edits": accept_edits,
             **({"accept_goal_differences": True} if accept_goal_differences else {}),
             "host_workers": 32 if kind == "check" else None,
+            "wait_s": wait_s,
         },
         headers=WORKER,
     )
@@ -410,7 +412,7 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
 
 
 async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
-    http: httpx.AsyncClient, cache, coordinator: Coordinator
+    http: httpx.AsyncClient, cache, coordinator: Coordinator, replica: httpx.AsyncClient
 ) -> None:
     checkout = spec("checkout")
     record = spec("record")
@@ -430,16 +432,23 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
     await http.post(f"/v1/calls/{proof_call}/cancel", headers=CLIENT)
     first = (await call_claim(http, accept_edits=True)).json()["attempt_token"]
 
-    async def post(attempt: str, seq: int, kind: str, content: dict) -> None:
-        response = await http.post(
+    async def post(client: httpx.AsyncClient, attempt: str, seq: int, kind: str, content: dict) -> None:
+        response = await client.post(
             f"{attempt_path(call_id, attempt)}/frames/{seq}",
             headers=WORKER,
             json={"kind": kind, "content": b64encode(json.dumps(content).encode()).decode()},
         )
         response.raise_for_status()
 
-    await post(first, 0, "edit-build", {"input_key": input_key("discarded"), "spec_sha256": spec("discarded")})
+    await post(http, first, 0, "edit-build", {"input_key": input_key("discarded"), "spec_sha256": spec("discarded")})
     async with coordinator.engine.begin() as conn:
+        original_ready_at = await conn.scalar(
+            records.actions.update()
+            .where(records.action_batch == UUID(call_id))
+            .values(ready_at=sa.func.now() - timedelta(seconds=8))
+            .returning(records.action_ready)
+        )
+        assert original_ready_at is not None
         await conn.execute(
             records.attempts.update()
             .where(records.attempt_token == UUID(first))
@@ -450,13 +459,25 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
             .where(records.lease_token == UUID(first))
             .values(expires_at=sa.func.now() - timedelta(seconds=3))
         )
-    await coordinator.expire_leases()
+    replica_listener = await notify_backend(coordinator)
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        try:
+            await notify_backend(coordinator, previous=replica_listener)
+            parked = tasks.create_task(call_claim(http, accept_edits=True, via_work=True, wait_s=20))
+            await wait_until(lambda: len(coordinator.claim_waiters) == 1, timeout=3)
+            await coordinator.expire_leases()
+            claimed = await asyncio.wait_for(parked, timeout=2)
+            assert claimed.status_code == 200, claimed.text
+            replacement = claimed.json()["attempt_token"]
+        finally:
+            listener.cancel()
     assert (await http.get(receipt_path, headers=CLIENT)).status_code == 409
     assert (await call_claim(http, "elsewhere", accept_edits=True)).status_code == 204
-    replacement = (await call_claim(http, accept_edits=True)).json()["attempt_token"]
     key, descriptor = input_key("replacement"), spec("replacement")
-    await post(replacement, 0, "edit-build", {"input_key": key, "spec_sha256": descriptor})
+    await post(replica, replacement, 0, "edit-build", {"input_key": key, "spec_sha256": descriptor})
     await post(
+        replica,
         replacement,
         1,
         "edit-result",
@@ -471,18 +492,23 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
             "statistics": {"phases_ms": {}, "executions": 0},
         },
     )
-    (await finish(http, call_id, replacement)).raise_for_status()
+    (await finish(replica, call_id, replacement)).raise_for_status()
     receipt = (await http.get(receipt_path, headers=CLIENT)).json()
     assert (receipt["state"], receipt["outcome"], receipt["verdict"]) == ("done", "on_host", "failed")
     assert (receipt["input_key"], receipt["spec_sha256"]) == (key, descriptor)
     assert (receipt["target_host"], receipt["answering_host"]) == ("saver", "saver")
-    assert receipt["attempts"][0] == {
+    assert datetime.fromisoformat(receipt["ready_at"]) > original_ready_at
+    expired, second = receipt["attempts"]
+    assert expired.pop("claim_timing")["commit"]["total_us"] > 0
+    assert expired == {
         "attempt_token": first,
         "host": "saver",
         "outcome": "expired",
         "leased_seconds": 5.0,
     }
-    second = receipt["attempts"][1]
+    timing = second.pop("claim_timing")
+    assert timing["scan_us"] > 0 and timing["begin_and_lock_us"] > 0 and timing["grant_us"] > 0
+    assert "commit" not in timing
     async with coordinator.engine.begin() as conn:
         leased, ended = (
             await conn.execute(
@@ -671,6 +697,11 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
     assert attempt_receipt["host"] == "saver"
     assert attempt_receipt["outcome"] == ("expired" if settle in ("ready_expired", "lease_lost") else "done")
     assert attempt_receipt["leased_seconds"] >= 0
+    timing = attempt_receipt["claim_timing"]
+    commit = timing["commit"]
+    assert commit["total_us"] >= sum(value for phase, value in timing.items() if phase != "commit") + sum(
+        value for phase, value in commit.items() if phase != "total_us"
+    )
     assert (await collect(http, call_id, tail["cursor"])).json()["collected"]
     assert (await http.get(receipt_path, headers=CLIENT)).json() == receipt
     if published:
@@ -812,6 +843,8 @@ async def test_edit_can_use_the_other_memory_budget(http, cache, short_kind: str
     tail = (await finish(http, call_id, lease.json()["attempt_token"], "memory_refused")).json()
     assert (tail["state"], tail["outcome"], tail["detail"]) == ("failed", "unavailable", "memory_refused")
     assert tail["saver_released_at"] is not None
+    receipt = (await http.get(f"/v1/calls/{call_id}/receipt", headers=CLIENT)).json()
+    assert receipt["attempts"][0]["claim_timing"]["commit"]["total_us"] > 0
     assert (await call_claim(http, kind=healthy, accept_edits=True)).status_code == 204
 
 
@@ -926,6 +959,8 @@ async def test_edit_claim_deadline_expires_only_pending_calls(
                 .values(ready_at=sa.func.now() - timedelta(seconds=1))
             )
         await coordinator.fail_overdue()
+        receipt = await http.get(f"/v1/calls/{pending}/receipt", headers=CLIENT)
+        assert receipt.status_code == 200 and receipt.json()["detail"] == "target_claim_timeout"
     async with asyncio.timeout(2):
         tail = (await follow(http, pending))[-1]
     assert (tail["state"], tail["outcome"], tail["detail"]) == ("failed", "unavailable", "target_claim_timeout")
