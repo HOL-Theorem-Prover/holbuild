@@ -442,9 +442,17 @@ class Reaper:
         self, process: subprocess.Popen[bytes], deadline: float, theory: str, stop: threading.Event,
         memory: ActionMemory, cleanup: Callable[[], None] | None,
     ) -> None:
-        # Enforce the deadline even while stop_group waits for exit.
-        hard_stop = _kill_timer(process, max(0.0, deadline - time.monotonic()))
+        hard_stop = None
         try:
+            try:
+                # Enforce the deadline even while stop_group waits for exit.
+                hard_stop = _kill_timer(process, max(0.0, deadline - time.monotonic()))
+            except RuntimeError as error:
+                print(f"{theory}: stopping post-result work without a deadline timer: {error}",
+                      file=sys.stderr, flush=True)
+                lifecycle.kill_group(process)
+                process.wait()
+                return
             while process.poll() is None and not self.drain.stop.is_set() and time.monotonic() < deadline:
                 if stop.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic()))):
                     break
@@ -452,7 +460,8 @@ class Reaper:
                 print(f"{theory}: stopping exec-action's work after its result", file=sys.stderr, flush=True)
             _wait_or_stop(process, memory)
         finally:
-            hard_stop.cancel()
+            if hard_stop is not None:
+                hard_stop.cancel()
             try:
                 memory.stop()
             finally:
