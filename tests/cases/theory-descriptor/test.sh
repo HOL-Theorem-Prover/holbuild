@@ -180,6 +180,16 @@ assert (cold_cones / "plan-deps" / original_plan["plan_deps_key"]).read_bytes() 
 assert (cold_cones / "loads" / original_plan["load_index_key"]).is_dir()
 assert loaded_heap(cold) == loaded_heap(initial)
 
+plain_table = work / "plain-deps"
+plain_plan = plan_document("--skip-proof-steps", "--plan-deps-out", str(plain_table))
+without_steps = next(node for node in plain_plan["nodes"] if node["target"])
+plain = subprocess.run(command(without_steps, "--cone-index-dir", str(cold_cones), "--force=theory",
+                               "--plan-deps-key", plain_plan["plan_deps_key"], "--plan-deps", str(plain_table)),
+                       cwd=cold_root, capture_output=True, text=True, timeout=60)
+plain_events = [json.loads(line) for line in plain.stdout.splitlines()]
+assert plain.returncode == 0 and not plain.stderr, (plain_events, plain.stderr)
+assert plain_events[-1]["cutoff"] == output["cutoff"], plain_events
+
 if Path(holdir, "tools-poly/poly/theory_modules.ML").is_file():
     module_node = plan("--skip-checkpoints")
     run_full(module_node, "--skip-checkpoints", "--force=theory")

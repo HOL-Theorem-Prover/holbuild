@@ -551,9 +551,8 @@ local
       val resolver as {load_stem, owner_declares, extra_output_dir} = Cone.resolver roots directory load_key
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       fun scan () =
-        (HolbuildDependencies.configure_analyser_for_holdir holdir;
-         Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
-           HolbuildTheorySpans.scan_cached_proof_ir source_file source source_hash))
+        Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
+          HolbuildTheorySpans.scan_cached_proof_ir source_file source source_hash)
       fun send kind fields = event emit kind fields
       val (deps_output_key, parents_match, confirm) =
         case mode of
@@ -687,6 +686,7 @@ local
         andalso Proof.checkpoint_enabled policy
       fun run checkpoint_root =
         let
+          val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
           val checkpoints = LocalBuild.action_checkpoints_with (SOME scan) tc policy checkpoint_root action source
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
           val theorem_checkpoints = #theorem_checkpoints checkpoints
