@@ -122,3 +122,21 @@ require_grep $'^after@after\tslow_failure\t0\tstep\tfailed\t' "$tmpdir/failed.ts
 require_no_grep $'^after@after\tslow_success\t' "$tmpdir/failed.tsv"
 require_no_grep '^before@before' "$tmpdir/failed.tsv"
 require_grep $'^evicted@evicted\tslow_success\t' "$tmpdir/failed.tsv"
+
+cat > "$tmpdir/batch-cancelled.json" <<'JSON'
+{"state":"cancelled","actions":[
+  {"theory":"after","input_key":"after","state":"cancelled","last_failure":"deadline","log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+  {"theory":"history-only","input_key":"history-only","state":"cancelled","previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+  {"theory":"before","input_key":"before","state":"cancelled","log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_missing":true},
+  {"theory":"stopped","input_key":"stopped","state":"cancelled","log_sha256":"4444444444444444444444444444444444444444444444444444444444444444"}
+]}
+JSON
+PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
+  --batch "$tmpdir/batch-fetch.json" --batch "$tmpdir/batch-cancelled.json" --cache-url https://unused.example.org \
+  > "$tmpdir/cancelled.tsv" 2> "$tmpdir/cancelled-coverage.log"
+require_grep $'^after@after\tslow_success\t' "$tmpdir/cancelled.tsv"
+require_no_grep $'^after@after\tslow_failure\t' "$tmpdir/cancelled.tsv"
+require_grep $'^history-only@history-only\tslow_success\t' "$tmpdir/cancelled.tsv"
+require_no_grep '^before@before' "$tmpdir/cancelled.tsv"
+require_grep '^timings unavailable: before@before' "$tmpdir/cancelled-coverage.log"
+require_grep $'^stopped@stopped\tslow_failure\t0\tstep\tfailed\t' "$tmpdir/cancelled.tsv"

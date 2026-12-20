@@ -10,7 +10,8 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     val attempts = ref ([] : missing_input list list)
     val misfits = ref []
     val resubmitted_logs = ref []
-    val resubmitted_from = ref NONE
+    val resubmitted_from =
+      ref (NONE : (string * (string, HolbuildRemoteBuildFollow.observed_action) Redblackmap.dict) option)
     (* (input_key, log) of each action whose latest state in a batch was done
        with its own log; a later batch's other state revokes it. *)
     val runs = ref ([] : (string * string) list)
@@ -40,24 +41,28 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
               val _ = resubmitted_from := NONE
               fun late (key, sha) =
                 if Redblackset.member (known, key) orelse
-                   Option.map (fn (_, log) => log) (Redblackmap.peek (seen, key)) = SOME (SOME sha)
+                   Option.map #log (Redblackmap.peek (seen, key)) = SOME (SOME sha)
                 then NONE else SOME (key, SOME sha)
             in carried @ List.mapPartial late (HolbuildRemoteExec.late_logs url batch_id) end
-    fun note_runs batch_logs seen =
+    fun note_runs batch_logs (seen : (string, HolbuildRemoteBuildFollow.observed_action) Redblackmap.dict) =
       runs := List.filter (fn (key, _) => not (Redblackmap.inDomain (seen, key))) (!runs) @
               List.mapPartial (fn (key, log) =>
-                if Redblackmap.peek (seen, key) = SOME ("done", log)
-                then Option.map (fn sha => (key, sha)) log else NONE) batch_logs
+                case Redblackmap.peek (seen, key) of
+                    SOME {state = "done", log = observed, ...} =>
+                      if observed = log then Option.map (fn sha => (key, sha)) log else NONE
+                  | _ => NONE) batch_logs
     fun latest_logs logs =
       Redblackmap.listItems (List.foldl (fn ((key, log), table) => Redblackmap.insert (table, key, log))
         (Redblackmap.mkDict String.compare) logs)
-    fun collect_logs batch_logs seen (failures : HolbuildRemoteExec.action_failure list) =
+    fun collect_logs batch_logs seen =
       let
         val _ = note_runs batch_logs seen
         (* Deadline and cache eviction end the action without superseding its last execution. *)
         fun superseded (key, _) =
-          List.exists (fn {input_key, kind, ...} => input_key = key andalso kind <> "deadline"
-            andalso kind <> HolbuildRemoteExec.cache_evicted) failures
+          case Redblackmap.peek (seen, key) of
+              SOME {state = "failed", failure = SOME kind, ...} =>
+                kind <> "deadline" andalso kind <> HolbuildRemoteExec.cache_evicted
+            | _ => false
         val earlier = List.filter (not o superseded) (carried_logs ())
       in
         (* An empty entry records a newer execution without a hash. *)

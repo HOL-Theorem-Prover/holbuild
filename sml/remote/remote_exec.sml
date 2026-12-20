@@ -420,7 +420,8 @@ fun keep_inline_log sha hex =
 
 type action_change =
   {key : string, theory : string, state : string, failure : string option, log : string option,
-   detail : string option, rebuilt : LargeInt.int option, previous_execution_log : string option option}
+   detail : string option, rebuilt : LargeInt.int option, previous_execution_log : string option option,
+   warn_missing_log : unit -> unit}
 
 fun action_log_metadata done line =
   let
@@ -573,7 +574,8 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
                       ("failed", SOME sha, SOME hex) => keep_inline_log sha hex
                     | _ => ());
                  on_change {key = key, theory = action_name, state = state, failure = failure, log = log,
-                            detail = detail, rebuilt = rebuilt, previous_execution_log = previous_execution_log});
+                            detail = detail, rebuilt = rebuilt, previous_execution_log = previous_execution_log,
+                            warn_missing_log = fn () => if report_events then warn_missing_log key else ()});
               let
                 val heap_line = (state, Option.getOpt (json_string_field "deps_heap" line, "unknown"))
                 val last = Binarymap.peek (!heap_lines, key)

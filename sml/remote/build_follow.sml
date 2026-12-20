@@ -4,6 +4,9 @@ struct
 structure Base = HolbuildBuildExecBase
 structure Scheduling = HolbuildBuildExecScheduling
 structure TheoryCache = HolbuildBuildExecTheoryCache
+
+type observed_action = {state : string, log : string option, failure : string option}
+
 fun progress_message {built, total} =
   if total = 0 then "the coordinator reported no theories"
   else "remote workers finished " ^ Int.toString built ^ " of " ^ Int.toString total ^ " theories"
@@ -16,21 +19,25 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
   let
     val logs = ref (Redblackmap.mkDict String.compare)
     val names = ref (Redblackmap.mkDict String.compare)
-    val seen = ref (Redblackmap.mkDict String.compare)
+    val seen = ref (Redblackmap.mkDict String.compare : (string, observed_action) Redblackmap.dict)
     val misfit = ref false
-    fun on_change ({key, theory, state, failure, log, detail, rebuilt, previous_execution_log} :
+    fun on_change ({key, theory, state, failure, log, detail, rebuilt, previous_execution_log, warn_missing_log} :
                    HolbuildRemoteExec.action_change) =
       let
         fun remember hash =
           (names := Redblackmap.insert (!names, key, theory);
            logs := Redblackmap.insert (!logs, key, hash))
-        fun remember_previous () = Option.app remember previous_execution_log
+        fun remember_previous () =
+          ((case (previous_execution_log, Redblackmap.peek (!logs, key)) of
+                (SOME NONE, SOME (SOME _)) => (warn_missing_log (); Scheduling.finish_pending_remote_log key)
+              | _ => ());
+           Option.app remember previous_execution_log)
         (* Compare late results to the last hash seen before cancellation. *)
         val seen_log =
-          if state = "cancelled" then Option.mapPartial #2 (Redblackmap.peek (!seen, key))
+          if state = "cancelled" then Option.mapPartial #log (Redblackmap.peek (!seen, key))
           else log
       in
-        seen := Redblackmap.insert (!seen, key, (state, seen_log));
+        seen := Redblackmap.insert (!seen, key, {state = state, log = seen_log, failure = failure});
         (case state of
              "done" => (if rebuilt = SOME 1 andalso log = NONE then Scheduling.finish_pending_remote_log key else ();
                         on_done (key, HolbuildStatus.Built);

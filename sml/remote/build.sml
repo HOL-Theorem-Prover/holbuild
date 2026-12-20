@@ -486,11 +486,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                      (result, logs, names, seen, misfit,
                       Option.map (fn {settled, ...} => HolbuildToolchain.time_phase "remote_exec.settled" settled) fast_settled,
                       {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
-            val failures =
-              case outcome of
-                  HolbuildRemoteExec.Failed (_, failures) => failures
-                | _ => []
-            val logs = collect_logs (logs_in_plan node_with_input_key names batch_logs) seen_logs failures
+            val logs = collect_logs (logs_in_plan node_with_input_key names batch_logs) seen_logs
             (* Whatever follows (a restore, a resubmission, a local build)
                doesn't overlap the span analysis; its results stay readable. *)
             val _ = #stop failure_spans ()

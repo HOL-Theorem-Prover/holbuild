@@ -69,6 +69,8 @@ class SavedAction:
     def execution_log(self) -> str | LogAvailability:
         if self.state == "done" and self.rebuilt == 0:
             return self.previous_execution_log
+        if self.state == "cancelled" and self.previous_execution_log is not LogAvailability.UNKNOWN:
+            return self.previous_execution_log
         if self.log_sha256 is not None:
             return self.log_sha256
         if (self.state == "failed" and self.last_failure is None
