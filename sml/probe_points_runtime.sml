@@ -374,24 +374,25 @@ fun finish_declaration finished =
 fun end_declaration () = finish_declaration true
 fun abort_declaration () = finish_declaration false
 
-fun finish_declarations_with read_parents =
+fun finish_declarations_with holbuild_read_parents =
   if not (recording ()) orelse !declaration_evidence_closed then ()
   else
     (abort_declaration ();
-     declaration_row (fn () => "final-parents" :: read_parents ());
+     declaration_row (fn () => "final-parents" :: holbuild_read_parents ());
      declaration_row (fn () => ["complete"]);
      declaration_evidence_closed := true)
 
 fun finish_declarations () = finish_declarations_with parents
 
-fun finish_edit_declarations write_parents mark_script_end =
+fun finish_edit_declarations holbuild_write_parents holbuild_mark_script_end =
   let
     val holbuild_parent_snapshot = parents ()
-    val read_parents = if isSome (!declaration) then parents else fn () => holbuild_parent_snapshot
+    val holbuild_read_parents =
+      if isSome (!declaration) then parents else fn () => holbuild_parent_snapshot
   in
-    write_parents holbuild_parent_snapshot;
-    mark_script_end ();
-    finish_declarations_with read_parents
+    holbuild_write_parents holbuild_parent_snapshot;
+    holbuild_mark_script_end ();
+    finish_declarations_with holbuild_read_parents
   end
 
 fun record_save f =

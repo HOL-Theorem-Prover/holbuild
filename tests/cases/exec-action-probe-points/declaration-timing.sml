@@ -19,7 +19,7 @@ struct
   open Theory
   fun parents name = (parent_reads := !parent_reads + 1; Theory.parents name)
 end;
-datatype preloaded_layout = rows | columns;
+datatype preloaded_layout = rows | columns | read_parents | write_parents | mark_script_end;
 val _ = List.app load ["probe_points_runtime.sml", "diagnostic_limits.sml", "proof_ir_types.sml",
                        "tactic_compat_runtime.sml", "proof_runtime.sml"];
 
@@ -38,7 +38,11 @@ val _ = clock := Time.fromMicroseconds 11;
 val _ = HolbuildProofRuntime.finish_theorem_declaration ();
 val _ = if !clock = Time.fromMicroseconds 1011 then () else raise Fail "the theorem did not save its context";
 val _ = clock := Time.fromMicroseconds 1030;
+val before_end = !parent_reads;
 val _ = HolbuildProbePoints.end_declaration ();
+val _ =
+  if !parent_reads = before_end + 1 then ()
+  else raise Fail "the completed declaration did not read its parents once";
 
 fun evidence () =
   let val input = TextIO.openIn "declarations"
