@@ -451,7 +451,14 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             {url = url, build_options = build_options, tc = tc, project = project,
              plan = plan, keys = keys, toolchain_key = toolchain_key}
         fun submit_refused reason = (restore_pending_logs (); record_pending (); fall_back reason)
-        fun with_pending_log_recovery run = run () handle e => (restore_pending_logs (); raise e)
+        fun with_pending_log_recovery run =
+          run () handle Thread.Interrupt => raise Thread.Interrupt
+                     | e => ((restore_pending_logs ()
+                              handle Thread.Interrupt => raise Thread.Interrupt
+                                   | recovery =>
+                                       (Base.warn ("could not recover pending remote build logs: " ^ General.exnMessage recovery)
+                                        handle IO.Io _ => ()));
+                             raise e)
         val submitted_keys = ref ([] : string list)
         val fast_downloads = Scheduling.start_remote_exec_prefetch build_options project node_with_input_key jobs []
         fun finish fast skip in_batch batch_id =

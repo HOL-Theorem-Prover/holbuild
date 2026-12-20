@@ -768,16 +768,20 @@ val cancel = cancel_within request_max_time_seconds
    them for diagnostics. *)
 fun replayed_actions {max_time_seconds, what} url batch_id =
   let
-    val result =
-      HolbuildSpawn.run
-        {program = "curl",
-         args = curl_args (endpoint url ("/v1/batches/" ^ batch_id ^ "/events"))
-                  ["--max-time", Int.toString max_time_seconds, "-w", "\n%{http_code}"],
-         stderr = HolbuildSpawn.Merge}
-    val (lines, status) = split_status (#output result)
+    val (completed, (lines, status)) =
+      (let
+         val result =
+           HolbuildSpawn.run
+             {program = "curl",
+              args = curl_args (endpoint url ("/v1/batches/" ^ batch_id ^ "/events"))
+                       ["--max-time", Int.toString max_time_seconds, "-w", "\n%{http_code}"],
+              stderr = HolbuildSpawn.Merge}
+       in (HolbuildSpawn.succeeded result, split_status (#output result)) end)
+      handle OS.SysErr (reason, _) => (false, ([reason], 0))
+           | e as IO.Io _ => (false, ([General.exnMessage e], 0))
   in
     (* curl gives up a stream cut off at max_time with the status it began with. *)
-    if HolbuildSpawn.succeeded result andalso status >= 200 andalso status < 300 then
+    if completed andalso status >= 200 andalso status < 300 then
       List.filter (fn line => json_string_field "type" line = SOME "action") lines
     else
       (HolbuildStatus.message_stderr

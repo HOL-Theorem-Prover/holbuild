@@ -1955,13 +1955,23 @@ for case in "done done" "cancelled cancelled" "cancelled-requeue cancelled" "dis
   } > "$state/$batch.events"
   rm -f "$force_a_log"
   printf 'log from an earlier build\n' > "$local_log"
+  log_options=(--force=theory)
+  if [[ $outcome != done ]]; then
+    log_options=(--trace-steps)
+    printf 'trace from an earlier build\n' > "${force_a_log%/*}/proof-trace.log"
+    printf 'trace from an earlier build\n' > "${local_log%/*}/proof-trace.log"
+  fi
   if [[ $scenario == cancelled-requeue ]]; then
     : > "$tmpdir/server/requests.log"
   fi
-  run "finished-logs-$scenario" "$expected" build --remote-exec "$coordinator" --remote-only --attach "$batch" --force=theory BTheory
+  run "finished-logs-$scenario" "$expected" build --remote-exec "$coordinator" --remote-only --attach "$batch" "${log_options[@]}" BTheory
   require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/finished-logs-$scenario.log"
   cmp "$tmpdir/finished-ancestor.log" "$force_a_log"
   require_no_file "$local_log"
+  if [[ $outcome != done ]]; then
+    require_no_file "${force_a_log%/*}/proof-trace.log"
+    require_no_file "${local_log%/*}/proof-trace.log"
+  fi
   if [[ $scenario == cancelled-requeue ]]; then
     require_grep 'the worker log for A' "$tmpdir/finished-logs-$scenario.log"
     require_grep_count 1 "^GET /cas/$force_a_sha$" "$tmpdir/server/requests.log"
@@ -3391,6 +3401,13 @@ key_b=$(action_field "$state/$batch.batch" rxcheck:BTheory 3)
 sed -i 's/ACCEPT_TAC a_thm/FAIL_TAC "check-only failure"/' "$project/src/BScript.sml"
 run check-only-fail 1 build --remote-exec "$coordinator" --remote-only --check-only BTheory
 require_grep "check-only failure" "$tmpdir/check-only-fail.log"
+write_theories check-only
+touch "$state/drop-log"
+run check-only-trace-local 0 build --remote-exec "$coordinator" --check-only --trace-steps BTheory
+rm "$state/drop-log"
+require_grep 'could not fetch the remote build log.*building locally' "$tmpdir/check-only-trace-local.log"
+require_grep 'theorem=b_thm' "$project/.holbuild/logs/current/rxcheck/BTheory/proof-trace.log"
+require_no_file "$project/.holbuild/obj/src/BTheory.dat"
 
 # A cache entry gives the client no verdict: with BTheory's entry in the
 # remote cache but no outputs here, the check still goes to a worker, which

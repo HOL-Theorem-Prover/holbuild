@@ -874,7 +874,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
           end
           handle _ => false
       in
-        case TheoryCache.checked_verdict input_key of
+        case (if forced then NONE else TheoryCache.checked_verdict input_key) of
             SOME outcome => outcome
           | NONE =>
               if not forced andalso not (Base.always_reexecute node) andalso

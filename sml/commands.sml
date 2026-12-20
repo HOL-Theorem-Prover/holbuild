@@ -124,7 +124,8 @@ fun is_broken_pipe (IO.Io {cause = OS.SysErr (msg, _), ...}) = msg = "Broken pip
 fun exit_interrupted cancel =
   (interrupted := true;
    HolbuildToolchain.cleanup_active_children ();
-   (cancel () handle IO.Io _ => ());
+   ((cancel () handle OS.SysErr (reason, _) => HolbuildBuildExecBase.warn ("could not cancel the remote batch: " ^ reason))
+    handle IO.Io _ => ());
    (HolbuildBuildExecScheduling.warn_interrupted_remote_logs () handle IO.Io _ => ());
    (err "interrupted" handle IO.Io _ => OS.Process.exit (RunCall.unsafeCast (!interrupted_status))))
 

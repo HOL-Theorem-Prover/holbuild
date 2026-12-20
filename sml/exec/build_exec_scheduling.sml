@@ -1795,9 +1795,12 @@ fun retain_log_probes required path =
 fun fetch_remote_log log log_sha256 =
   Option.map (retain_log_probes false) (download_remote_log log log_sha256)
 
-fun build_log_path project node =
-  Checkpoints.current_build_log
-    (Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node))
+fun current_log_dir project node =
+  Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)
+
+fun build_log_path project node = Checkpoints.current_build_log (current_log_dir project node)
+
+fun proof_trace_log_path project node = Checkpoints.current_proof_trace_log (current_log_dir project node)
 
 fun fetch_remote_build_log project node = fetch_remote_log (build_log_path project node)
 
@@ -1909,11 +1912,17 @@ fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_opt
       (Redblackmap.mkDict String.compare) theories
     fun reported (key, sha) =
       Option.map (fn node => (node, key, sha)) (Redblackmap.peek (nodes, key))
-    (* A marked target that passed has its handles in this log only. *)
-    fun restore (node, _, NONE) = (Base.remove_file (build_log_path project node); NONE)
-      | restore (node, key, SOME sha) =
-          let val marked = require_marked andalso marked_node options project node
-          in fetch_completed_build_log {required = marked, marked = marked} project node key sha end
+    fun restore (node, key, log) =
+      let
+        val policy = TheoryActions.checkpoint_policy_for_node options project node
+        val _ = if ProofSetup.trace_steps policy then Base.remove_file (proof_trace_log_path project node) else ()
+        (* A marked target that passed has its handles in this log only. *)
+        val marked = require_marked andalso ProofSetup.probe_points_enabled policy
+      in
+        case log of
+            NONE => (Base.remove_file (build_log_path project node); NONE)
+          | SOME sha => fetch_completed_build_log {required = marked, marked = marked} project node key sha
+      end
   in
     Base.detail_time_phase "build.remote_failure.finished_logs"
       (fn () => ignore (completed_log_restores (attempt_log_restores restore (List.mapPartial reported logs))))
@@ -1959,17 +1968,14 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
       (fn node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript)
       (HolbuildBuildPlan.selected_nodes plan)
     (* A retry must only publish traces from logs validated in this restore. *)
-    val _ = List.app (fn node =>
-      if required_log node then
-        let val dir = Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)
-        in Base.remove_file (Checkpoints.current_proof_trace_log dir) end
-      else ()) theories
+    val required_theories = List.filter required_log theories
+    val _ = List.app (Base.remove_file o proof_trace_log_path project) required_theories
     (* Fetch required logs first so an optional outage cannot put the transport into cooldown.
        Retain failures until both passes have accounted for their logs. *)
     fun optional_log node =
       not (required_log node) andalso
       Redblackmap.inDomain (log_table, HolbuildBuildPlan.input_key_for keys node)
-    val required_results = attempt_log_restores restore (List.filter required_log theories)
+    val required_results = attempt_log_restores restore required_theories
     val optional_results = attempt_log_restores restore (List.filter optional_log theories)
     val restored = completed_log_restores (required_results @ optional_results)
     fun note_run (node, _, path, ran) =
@@ -1984,8 +1990,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
     fun report (node, traced, path, _) =
       if not traced then ()
       else
-        let val trace = Checkpoints.current_proof_trace_log
-                          (Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node))
+        let val trace = proof_trace_log_path project node
         in
           ignore (TheoryCache.preserve_log path trace);
           Option.app HolbuildStatus.message_stdout (HolbuildTheoryDiagnostics.summarize_trace_steps path);
