@@ -278,6 +278,41 @@ _superseded_build = (
     .correlate(r.attempts, r.batches)
     .exists()
 )
+_peer_action = r.actions.alias("completed_peer_action")
+_peer_batch = r.batches.alias("completed_peer_batch")
+_peer_created = r.alias_column(_peer_batch, r.batch_created)
+_peer_matches = (
+    sa.select(sa.true())
+    .select_from(
+        _peer_batch.join(
+            _peer_action,
+            r.alias_column(_peer_action, r.action_batch) == r.alias_column(_peer_batch, r.batch_id),
+        )
+    )
+    .where(
+        r.alias_column(_peer_batch, r.batch_id) == r.event_batch,
+        r.alias_column(_peer_action, r.action_key) == r.action_events.c.action_key,
+        _peer_created >= r.batch_created,
+        sa.tuple_(_peer_created, r.event_at) > sa.tuple_(r.batch_created, r.attempt_leased),
+        r.alias_column(_peer_batch, r.batch_checkout) == _checkout,
+        r.alias_column(_peer_action, r.action_class) == "build",
+        r.alias_column(_peer_action, r.action_theory) == r.action_theory,
+    )
+    .correlate(r.action_events, r.actions, r.attempts, r.batches)
+    .scalar_subquery()
+)
+# Read the recent peer events by time before looking up their batch and action by primary key.
+_superseded_by_peer = (
+    sa.select(1)
+    .select_from(r.action_events)
+    .where(
+        r.event_kind == sa.literal("finished_by_peer", r.string, literal_execute=True),
+        r.event_at >= r.batch_created,
+        _peer_matches,
+    )
+    .correlate(r.actions, r.attempts, r.batches)
+    .exists()
+)
 _edit_scan = _control["edit_scan"]
 _point_ready = sa.func.coalesce(sa.func.jsonb_exists(_edit_scan["ready"], _reference), False)
 _edit_action = sa.bindparam("action", type_=r.string)
@@ -297,6 +332,7 @@ _scan_anchor = sa.and_(
     ),
     ~_superseded_edit,
     ~_superseded_build,
+    ~_superseded_by_peer,
 )
 _verdict_anchor = sa.and_(
     ~_scan,

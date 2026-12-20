@@ -38,6 +38,7 @@ from helpers import (
     blocked_by,
     claim,
     complete,
+    complete_built,
     input_key,
     make_host_report,
     notify_backend,
@@ -142,8 +143,16 @@ async def call_claim(
     )
 
 
-@pytest.mark.parametrize("superseder", ["edit", "build"])
-async def test_ready_scan_point_can_run_before_its_edit_verdict(http, cache, superseder: str) -> None:
+@pytest.mark.parametrize("superseder", ["edit", "build", "ahead", "peer"])
+async def test_ready_scan_point_can_run_before_its_edit_verdict(
+    http,
+    cache,
+    replica,
+    proof_call_driver,
+    server,
+    tmp_path: Path,
+    superseder: str,
+) -> None:
     checkout = spec("checkout")
     record = spec("record")
     seed = await save_point(http, cache, "seed", checkout=checkout)
@@ -191,7 +200,8 @@ async def test_ready_scan_point_can_run_before_its_edit_verdict(http, cache, sup
     invalid = await http.post("/v1/calls", content=request(handle.replace(f"\tgen={point.deps}", "")), headers=CLIENT)
     assert invalid.status_code == 422
 
-    admitted = await start_call(http, request())
+    query = request()
+    admitted = await start_call(http, query)
     assert (await call_claim(http, "somewhere-else")).status_code == 204
     offered = await call_claim(http)
     assert offered.status_code == 200, offered.text
@@ -199,7 +209,10 @@ async def test_ready_scan_point_can_run_before_its_edit_verdict(http, cache, sup
     assert grant["call_id"] == admitted and grant["source_attempt"] == point.attempt
     assert not grant["off_host"] and grant["local_spec"]
     assert grant["source_spec_sha256"] == spec(point.name) and grant["checkout"] == checkout
-    await finish(http, admitted, grant["attempt_token"])
+    if superseder == "edit":
+        await check_scan_worker(replica, CallClaim.from_wire(grant), proof_call_driver, server, tmp_path, query)
+    else:
+        await finish(http, admitted, grant["attempt_token"])
 
     async def verdict(p: Point, seq: int) -> None:
         await frame(
@@ -223,18 +236,76 @@ async def test_ready_scan_point_can_run_before_its_edit_verdict(http, cache, sup
     if superseder == "edit":
         newer = await edit("newer edit", input_key(seed.name), seed.attempt)
         await verdict(newer, 1)
+    elif superseder == "ahead":
+        name = "newer ahead build"
+        source = batch_text(["parent", name], [(name, "parent")], theories={name: "seed"})
+        await submit_text(http, source, checkout=checkout, params={"speculative_loading": "4"})
+        parent = await claim(http)
+        assert parent is not None and parent["theory"] == "pkg:parent"
+        child = await claim(http, ahead=True)
+        assert child is not None and child["theory"] == "pkg:seed" and child["ahead_parents"]
+    elif superseder == "peer":
+        name = "newer peer build"
+        source = batch_text([name], theories={name: "seed"})
+        await submit_text(http, source, checkout=spec("other checkout"))
+        builder = await claim(http)
+        assert builder is not None and builder["theory"] == "pkg:seed"
+        receiver = await submit_text(http, source, checkout=checkout)
+        await complete_built(http, cache, builder["attempt_token"], name)
+        (action,) = (await batch(http, receiver))["actions"]
+        assert (action["state"], action["attempts"]) == ("done", 0)
     else:
-        for owner in (spec("other checkout"), checkout):
-            name = "newer build " + owner
-            await submit_text(http, batch_text([name], theories={name: "seed"}), checkout=owner)
-            assert await claim(http, host=asdict(make_host_report("build-host"))) is not None
-            if owner != checkout:
-                unaffected = await start_call(http, request())
-                response = await call_claim(http)
-                assert response.json()["call_id"] == unaffected
-                await finish(http, unaffected, response.json()["attempt_token"])
+        await claim_newer_build(http, spec("other checkout"))
+        unaffected = await start_call(http, request())
+        response = await call_claim(http)
+        assert response.json()["call_id"] == unaffected
+        await finish(http, unaffected, response.json()["attempt_token"])
+        await claim_newer_build(http, checkout)
     await stale(request())
     assert (await call_claim(http)).status_code == 204
+
+
+async def claim_newer_build(http: httpx.AsyncClient, checkout: str) -> None:
+    name = "newer build " + checkout
+    await submit_text(http, batch_text([name], theories={name: "seed"}), checkout=checkout)
+    assert await claim(http, host=asdict(make_host_report("build-host"))) is not None
+
+
+async def check_scan_worker(
+    http: httpx.AsyncClient,
+    proof: CallClaim,
+    driver: Releases,
+    server: Server,
+    cache: Path,
+    query: str,
+) -> None:
+    admitted = str(proof.call_id)
+    server.specs[proof.source_spec_sha256] = f"holbuild-version={CALL_DRIVER_VERSION}\n"
+    worker = WorkerCoordinator(str(http.base_url), WORKER_TOKEN, drain=driver.drain)
+    pins = CallPins(cache, worker)
+    try:
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+            driver,
+            Protection(None, None),
+            proof,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        frame_result, tail = await follow(http, admitted)
+        assert frame_result["frame"]["kind"] == "candidate"
+        assert tail["state"] == "done"
+        path = named_family_lease(cache, query)
+        assert not sweep_can_lock(path)
+        await collect(http, admitted, 1)
+        await asyncio.to_thread(pins.sweep)
+        assert sweep_can_lock(path)
+    finally:
+        await asyncio.to_thread(pins.close)
+        worker.close()
 
 
 async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache, coordinator: Coordinator) -> None:

@@ -212,9 +212,10 @@ arrives, while the scan continues.
 
 Later failures have `kind=scan-failed` handles and require a saved
 generation. A call against an unregistered generation or another checkout
-returns `stale_handle`. A newer edit verdict or build attempt for the same
-checkout and theory also makes the point stale. If the host loses the saved
-state, the call returns `unavailable`. These calls use only the saved state.
+returns `stale_handle`. A newer edit verdict, build attempt or peer-completed
+build for the same checkout and theory also makes the point stale. If the host
+loses the saved state, the call returns `unavailable`. These calls use only the
+saved state.
 Their solver input and results include the scan's assumed and skipped
 declarations.
 

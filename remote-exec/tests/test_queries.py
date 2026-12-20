@@ -236,6 +236,17 @@ async def seed_edit_history(connection: sa.ext.asyncio.AsyncConnection) -> None:
         ),
         {"batch": history, "action": r.EDIT_CALL_ACTION, "spec": REQUEST_SHA, "locality": locality},
     )
+    await connection.execute(
+        r.action_events.insert().from_select(
+            ["batch_id", "action_key", "at", "kind", "left_state"],
+            sa.select(
+                r.action_batch, r.action_key, r.batch_created, sa.literal("finished_by_peer"), sa.literal("done"),
+            )
+            .select_from(r.actions.join(r.batches, r.action_batch == r.batch_id))
+            .where(r.batch_state == "done", r.action_class == "build")
+            .limit(4096),
+        )
+    )
 
 
 async def seed(engine: AsyncEngine) -> Fleet:
@@ -893,6 +904,7 @@ async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool
         if statement.statement is calls.FIND_EDIT_ANCHOR:
             await seed_edit_history(connection)
             await connection.execute(sa.text("ANALYZE attempts"))
+            await connection.execute(sa.text("ANALYZE action_events"))
         await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))
         if nested_loops:
             await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))
