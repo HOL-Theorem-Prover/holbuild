@@ -346,6 +346,12 @@ CHECK_KEY_STATE = sa.select(
 # ancestor went back to waiting (REVOKE_AHEAD) may be claimed ahead again once its unfinished parents run again.
 # One that published its outline counts as generation 0 too: its children start on the outline.
 
+LOCK_AHEAD_BATCH = (
+    sa.select(r.batch_ahead_cap, r.batch_max_heap_mb, r.batch_checkout)
+    .where(r.batch_id == sa.bindparam("id", type_=r.uuid), r.batch_state == "running")
+    .with_for_update(key_share=True)
+)
+
 # The live leases of :outlined, the attempt tokens whose actions published their outline (Coordinator.outlined).
 # Matched through the leases, by token, a lease that ended, by any path, names nothing, nor does a late report.
 OUTLINED_LEASES = (

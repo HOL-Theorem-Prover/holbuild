@@ -39,6 +39,7 @@ from helpers import (
     blocked_by,
     claim,
     complete,
+    complete_built,
     input_key,
     make_host_report,
     notify_backend,
@@ -146,6 +147,181 @@ async def call_claim(
         },
         headers=WORKER,
     )
+
+
+@pytest.mark.parametrize("superseder", ["edit", "build", "ahead", "peer"])
+async def test_ready_scan_point_can_run_before_its_edit_verdict(
+    http,
+    cache,
+    replica,
+    proof_call_driver,
+    server,
+    tmp_path: Path,
+    superseder: str,
+) -> None:
+    checkout = spec("checkout")
+    record = spec("record")
+    seed = await save_point(http, cache, "seed", checkout=checkout)
+
+    async def edit(name: str, action: str, attempt: str) -> Point:
+        source = name.encode()
+        file = sha256(source).hexdigest()
+        call_id = await start_call(
+            http,
+            f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:seed\n"
+            f"action={action}\nattempt={attempt}\ncheckout={checkout}\n"
+            f"record={record}\nfile={file}\nsource={source.hex()}\nprepare=false\nscan_failures=5\n",
+        )
+        response = await call_claim(http, accept_edits=True)
+        assert response.status_code == 200, response.text
+        assert response.json()["call_id"] == call_id
+        point = Point(call_id, response.json()["attempt_token"], name, file=file)
+        await frame(point, 0, "edit-build", {"input_key": input_key(name), "spec_sha256": spec(name)})
+        return point
+
+    async def frame(point: Point, seq: int, kind: FrameKind, content: JsonValue) -> None:
+        response = await http.post(
+            f"{attempt_path(point.batch, point.attempt)}/frames/{seq}",
+            headers=WORKER,
+            json={"kind": kind, "content": b64encode(json.dumps(content).encode()).decode()},
+        )
+        response.raise_for_status()
+
+    point = await edit("first edit", input_key(seed.name), seed.attempt)
+    ordinary = point.request("fixture").splitlines()[1].removeprefix("handle=")
+    handle = ordinary.replace("\tfamily=probe-", "\tkind=scan-failed\tfamily=probe-scan-")
+    handle = handle.replace(f"\tpoint={point.file}", f"\tpoint={spec('second failure')}")
+    await frame(point, 1, "edit-failure", {"theorem": "first", "assumed": []})
+    await frame(point, 2, "edit-point-ready", {"failure_index": 0, "handle": ordinary, "local_spec": True})
+    await frame(point, 3, "edit-failure", {"theorem": "second", "assumed": ["first"]})
+    await frame(point, 4, "edit-point-ready", {"failure_index": 1, "handle": handle, "local_spec": True})
+
+    def request(chosen: str = handle, owner: str = checkout) -> str:
+        return point.request(str(uuid4())).replace(ordinary, chosen) + f"checkout={owner}\n"
+
+    async def stale(text: str) -> None:
+        response = await http.post("/v1/calls", content=text, headers=CLIENT)
+        assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
+
+    await stale(request(owner=spec("another checkout")))
+    await stale(request(handle.replace(f"gen={point.deps}", f"gen={spec('unready')}")))
+    invalid = await http.post("/v1/calls", content=request(handle.replace(f"\tgen={point.deps}", "")), headers=CLIENT)
+    assert invalid.status_code == 422
+
+    first = await start_call(http, request(ordinary))
+    first_offer = await call_claim(http)
+    first_grant = first_offer.json()
+    assert first_grant["call_id"] == first and first_grant["local_spec"]
+    (await finish(http, first, first_grant["attempt_token"])).raise_for_status()
+
+    query = request()
+    admitted = await start_call(http, query)
+    assert (await call_claim(http, "somewhere-else")).status_code == 204
+    offered = await call_claim(http)
+    assert offered.status_code == 200, offered.text
+    grant = offered.json()
+    assert grant["call_id"] == admitted and grant["source_attempt"] == point.attempt
+    assert not grant["off_host"] and grant["local_spec"]
+    assert grant["source_spec_sha256"] == spec(point.name) and grant["checkout"] == checkout
+    if superseder == "edit":
+        await check_scan_worker(replica, CallClaim.from_wire(grant), proof_call_driver, server, tmp_path, query)
+    else:
+        await finish(http, admitted, grant["attempt_token"])
+
+    async def verdict(p: Point, seq: int) -> None:
+        await frame(
+            p,
+            seq,
+            "edit-result",
+            {
+                "verdict": "failed",
+                "file": p.file,
+                "record": record,
+                "action": input_key(p.name),
+                "prepare": False,
+                "detail": "failed",
+                "execution_rows": "",
+                "statistics": {"phases_ms": {}, "executions": 0},
+            },
+        )
+        (await finish(http, p.batch, p.attempt)).raise_for_status()
+
+    await verdict(point, 5)
+    if superseder == "edit":
+        newer = await edit("newer edit", input_key(seed.name), seed.attempt)
+        await verdict(newer, 1)
+    elif superseder == "ahead":
+        name = "newer ahead build"
+        source = batch_text(["parent", name], [(name, "parent")], theories={name: "seed"})
+        await submit_text(http, source, checkout=checkout, params={"speculative_loading": "4"})
+        parent = await claim(http)
+        assert parent is not None and parent["theory"] == "pkg:parent"
+        child = await claim(http, ahead=True)
+        assert child is not None and child["theory"] == "pkg:seed" and child["ahead_parents"]
+    elif superseder == "peer":
+        name = "newer peer build"
+        source = batch_text([name], theories={name: "seed"})
+        await submit_text(http, source, checkout=spec("other checkout"))
+        builder = await claim(http)
+        assert builder is not None and builder["theory"] == "pkg:seed"
+        receiver = await submit_text(http, source, checkout=checkout)
+        await complete_built(http, cache, builder["attempt_token"], name)
+        (action,) = (await batch(http, receiver))["actions"]
+        assert (action["state"], action["attempts"]) == ("done", 0)
+    else:
+        await claim_newer_build(http, spec("other checkout"))
+        unaffected = await start_call(http, request())
+        response = await call_claim(http)
+        assert response.json()["call_id"] == unaffected
+        await finish(http, unaffected, response.json()["attempt_token"])
+        await claim_newer_build(http, checkout)
+    await stale(request())
+    assert (await call_claim(http)).status_code == 204
+    ordinary_again = await http.post("/v1/calls", content=request(ordinary), headers=CLIENT)
+    assert ordinary_again.status_code == {"edit": 409, "build": 201, "ahead": 201, "peer": 201}[superseder]
+
+
+async def claim_newer_build(http: httpx.AsyncClient, checkout: str) -> None:
+    name = "newer build " + checkout
+    await submit_text(http, batch_text([name], theories={name: "seed"}), checkout=checkout)
+    assert await claim(http, host=asdict(make_host_report("build-host"))) is not None
+
+
+async def check_scan_worker(
+    http: httpx.AsyncClient,
+    proof: CallClaim,
+    driver: Releases,
+    server: Server,
+    cache: Path,
+    query: str,
+) -> None:
+    admitted = str(proof.call_id)
+    server.specs[proof.source_spec_sha256] = f"holbuild-version={CALL_DRIVER_VERSION}\n"
+    worker = WorkerCoordinator(str(http.base_url), WORKER_TOKEN, drain=driver.drain)
+    pins = CallPins(cache, worker)
+    try:
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+            driver,
+            Protection(None, None),
+            proof,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        frame_result, tail = await follow(http, admitted)
+        assert frame_result["frame"]["kind"] == "candidate"
+        assert tail["state"] == "done"
+        path = named_family_lease(cache, query)
+        assert not sweep_can_lock(path)
+        await collect(http, admitted, 1)
+        await asyncio.to_thread(pins.sweep)
+        assert sweep_can_lock(path)
+    finally:
+        await asyncio.to_thread(pins.close)
+        worker.close()
 
 
 async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache, coordinator: Coordinator) -> None:

@@ -31,6 +31,7 @@ from .call_protocol import (
     CallTail,
     Collected,
     EditBuild,
+    EditPointReady,
     EditPublication,
     EditRequest,
     EditResult,
@@ -40,7 +41,7 @@ from .call_protocol import (
     TheoryNotStored,
     TheoryReady,
 )
-from .call_state import CallAnchor, CallControl, CallStatus, StoredEditReceipt
+from .call_state import CallAnchor, CallControl, CallStatus, EditScan, StoredEditReceipt
 from .call_timing import ClaimAdmissionTimer, PendingClaimTimings
 from .database import BatchTurns
 from .holds import Holds
@@ -358,6 +359,7 @@ class CallCoordinator:
                 goal_differences=edit and request.goal_differences == "true",
                 edit_seed=anchor if edit else None,
                 probe_source=anchor.probe_source,
+                point_ready=anchor.point_ready,
             )
             carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
             theory = request.theory if edit else "call"
@@ -437,9 +439,16 @@ class CallCoordinator:
         identity = request.identity
         source = ProofSource(request.source, request.deps)
         key = _AnchorKey(identity.attempt, identity.action, _proof_source.dump_json(source).decode())
-        row = (await conn.execute(q.FIND_ANCHOR, vars(key))).mappings().first()
+        saved = request.saved
+        binding = dict(
+            vars(key),
+            checkout=request.checkout,
+            scan=request.scan_point,
+            point=None if saved is None else saved.point,
+            generation=None if saved is None else saved.gen,
+        )
+        row = (await conn.execute(q.FIND_ANCHOR, binding)).mappings().first()
         if row is None:
-            binding = dict(vars(key), checkout=request.checkout)
             row = (await conn.execute(q.FIND_EDIT_ANCHOR, binding)).mappings().first()
         if row is None:
             raise CallError("stale_handle", 409)
@@ -797,7 +806,7 @@ class CallCoordinator:
                     case "edit-result":
                         await self._accept_edit_verdict(conn, call, token, frame.content)
                     case "edit-failure" | "edit-point-ready" if call.control.edit_receipt is None:
-                        pass
+                        self._accept_edit_progress(call, token, frame)
                     case "edit-publication":
                         self._accept_edit_publication(call, frame.content)
                     case "edit-probes-ready":
@@ -859,6 +868,32 @@ class CallCoordinator:
             proof_deps=edit.proof_deps,
         )
 
+    @staticmethod
+    def _accept_edit_progress(call: _Call, token: UUID, frame: CallFrame) -> None:
+        if frame.kind == "edit-failure":
+            return
+        try:
+            point = EditPointReady.model_validate_json(frame.content)
+            if not point.local_spec:
+                return
+            handle = point.point()
+        except (ValueError, CallError) as error:
+            raise CallError("invalid_call_frame", 422) from error
+        scan = call.control.edit_scan
+        build = call.control.edit_build
+        reference = handle.reference
+        if (
+            scan is None
+            or build is None
+            or reference is None
+            or handle.attempt != token
+            or handle.action != build.input_key
+            or not handle.matches(scan.file, scan.deps or handle.deps)
+        ):
+            raise CallError("edit_result_mismatch", 422)
+        scan.deps = handle.deps
+        scan.ready.add(reference)
+
     async def _accept_edit_probes(self, conn: AsyncConnection, call: _Call, content: bytes) -> None:
         receipt = call.control.edit_receipt
         if content or receipt is None or receipt.proof_deps is None:
@@ -912,6 +947,8 @@ class CallCoordinator:
         )
         await conn.execute(q.REGISTER_EDIT_LEASE, dict(token=token, build_key=build.input_key))
         call.control.edit_build = build
+        if request.scan_failures is not None:
+            call.control.edit_scan = EditScan(file=request.file)
 
     @staticmethod
     def _ensure_uncollected(call: _Call) -> None:
@@ -954,6 +991,7 @@ class CallCoordinator:
         if receipt is None:
             await conn.execute(q.DROP_EDIT_BUILD, params)
             call.control.edit_build = None
+            call.control.edit_scan = None
         else:
             state = "done" if isinstance(call.control.publication, TheoryReady) else "failed"
             await conn.execute(q.END_EDIT_BUILD, dict(**params, end_state=state))
