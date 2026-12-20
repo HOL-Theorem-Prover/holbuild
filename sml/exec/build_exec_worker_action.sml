@@ -875,9 +875,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val (assembled, scanned) = phase "analyse" (fn () =>
           let
             val prior_inputs = Shared.Checked.with_slot cache checkout identity (fn slot =>
-              Option.join (Shared.Checked.with_record slot (fn {input_key, source_hash, inputs, ...} =>
-                if input_key = #previous_action request andalso source_hash = #previous_source request
-                then Option.map Shared.Checked.dependency_facts inputs else NONE)))
+              Shared.Checked.edit_dependencies slot
+                {input_key = #previous_action request, source_hash = #previous_source request})
             val prior_deps =
               case prior_inputs of
                   SOME deps => deps
@@ -926,7 +925,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                ("parents_precheck", measured "editparentsprecheck"), ("parents_recheck", measured "editparentsrecheck"),
                ("hydrate", measured "hydrate"), ("restore", measured "restore"), ("resume_modules", measured "editmodules"),
                ("admit", admit_ms + #2 (Cache.admission_since edit_admission_before)), ("start_hol", measured "holload"),
-               ("replay", measured "holreplay"), ("run", measured "holscript"), ("answer", answer_ms)]
+               ("replay", measured "holreplay"), ("run", measured "holscript"),
+               ("print_goal", measured "holprint"), ("answer", answer_ms)]
             val body = "{" ^ String.concatWith ","
               ([Json.json_string_field "verdict" verdict,
                 Json.json_string_field "file" (#file request),

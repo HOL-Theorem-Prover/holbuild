@@ -388,6 +388,11 @@ val _ =
        (Checked.with_slot cache (SOME "check-only") identity (fn slot =>
           Checked.with_record slot (fn record => not (null (#contexts record)))) = SOME true);
      OS.Process.exit OS.Process.success);
+val _ = assert "the worker recorded script dependency facts"
+  (Checked.with_slot cache (SOME "kept") identity (fn slot =>
+     Option.map (List.exists (fn name => name = "boolTheory") o #holdep_mentions)
+       (Checked.edit_dependencies slot
+         {input_key = #input_key spec, source_hash = HolbuildHash.string_sha256 original})) = SOME true);
 val recorded_inputs = ref (NONE : Checked.inputs option);
 val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
   valOf (Checked.with_record slot (fn record =>
@@ -405,8 +410,6 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
         (not (null points) andalso size cone_key = 64 andalso List.all
           (fn state => #deps_key state = deps_key andalso #deps_output_key state = cone_key andalso
                        #parents state = [parent]) parent_refs)
-      val _ = assert "the worker recorded script dependency facts"
-        (List.exists (fn name => name = "boolTheory") (#holdep_mentions (Checked.dependency_facts inputs)))
       val _ = assert "records include elapsed time for finished declarations and retained contexts"
         (length declarations >= 4 andalso List.exists (fn d => #kept d andalso #finished d andalso #elapsed_us d > 0) declarations
          andalso List.exists (fn d => not (#finished d)) declarations = failed)

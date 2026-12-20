@@ -194,7 +194,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
     assert set(statistics["phases_ms"]) == {
         "validate", "analyse", "select", "cone", "parents", "parents_precheck", "parents_recheck",
         "source_publish", "source_wait",
-        "hydrate", "restore", "resume_modules", "admit", "start_hol", "replay", "run", "answer",
+        "hydrate", "restore", "resume_modules", "admit", "start_hol", "replay", "run", "print_goal", "answer",
     }
     assert statistics["executions"] == len(result["execution_rows"].splitlines())
     assert result["file"] == sha256(source).hexdigest() and result["record"] == record.identity

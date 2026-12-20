@@ -210,14 +210,14 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                   declaration_ends = map #2 (#spans declarations), requested_timeouts = Setup.proof_timeouts policy}
                 fun retained slot (record : Checked.record) =
                   let
-                    fun try_state ({boundary, files, modules, ...} : Checked.state) =
+                    fun try_state (state as {boundary, files, ...} : Checked.state) =
                       let
                         val {restored, deps_heap} =
                           Actions.checked_context_ancestry (Actions.store_path store (#family record)) files
                         val chain = rev restored
                         val launched = ref false
                       in
-                        SOME (HolbuildSavedPoint.with_modules check NONE chain modules
+                        SOME (HolbuildSavedPoint.with_modules check NONE chain (Checked.state_modules state)
                           (fn () => (launched := true;
                             TC.time_phase "call-replay-context" (fn () => run boundary chain deps_heap))))
                         handle RestoreFailed => NONE
