@@ -1014,11 +1014,8 @@ After a restart, it can recover a recent charge until that worker next reports.
 runtime sources, and clients move to new releases on their own schedule, so a
 worker can't run one fixed holbuild. Before each action it reads the
 `holbuild-version` line of the action's spec and runs that release. The spec
-is in the remote cache zstd-compressed under
-`/ac/<sha256("holbuild-zstd-blob-v1\n" ^ spec_sha256 ^ "\n")>`, where holbuild
-0.15.0 and later store blobs, or, from older releases, at `/cas/<spec_sha256>`;
-the worker reads either, so upgrade workers to this one before any client
-moves to 0.15.0. It first checks
+is in the remote cache at `/cas/<spec_sha256>`, which supports zstd content
+encoding. The worker reads the uncompressed spec from that route. It first checks
 `/opt/holbuild-baked/v<version>/bin/holbuild` for an executable file; override
 the root with `--baked-releases DIR` or `REMOTE_EXEC_BAKED_RELEASES`. The
 image bakes one release there when built with
