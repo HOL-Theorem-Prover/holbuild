@@ -42,6 +42,7 @@ _FIRST_CALL_DRIVER_RELEASE = (0, 15, 76)
 _FIRST_EDIT_DRIVER_RELEASE = (0, 15, 79)
 _FIRST_GOAL_DIFFERENCES_DRIVER_RELEASE = (0, 15, 90)
 _FIRST_SCAN_DRIVER_RELEASE = (0, 15, 90)
+_FIRST_EDIT_HANDOFF_DRIVER_RELEASE = (0, 15, 90)
 _CALL_PHASE = re.compile(rb"^phase\tname=(call-[a-z-]{1,59})\tstatus=(?:ok|fail)\tms=([0-9]{1,12})(?:\t|$)")
 
 
@@ -377,10 +378,11 @@ def _drive(
         ]
         timing = root / "call-timing"
         env = _driver_env(head.version, releases, attempt.claim, timing)
+        supports_handoff = tuple(map(int, head.version.split("."))) >= _FIRST_EDIT_HANDOFF_DRIVER_RELEASE
         with _driver(command, root, env, heap, attempt) as driver:
 
             def release_tail(admission: PendingStart | None) -> bool:
-                if not driver.handoff(attempt, lease, reaper, admission, scratch.cleanup):
+                if not supports_handoff or not driver.handoff(attempt, lease, reaper, admission, scratch.cleanup):
                     return False
                 scratch_owner.pop_all()
                 return True

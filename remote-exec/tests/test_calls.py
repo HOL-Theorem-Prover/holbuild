@@ -1873,6 +1873,7 @@ async def check_edit_tail(reaper: Reaper, tail: Path, stop: Path, *, ready: bool
         ("0.15.90", "", True, False, "passed"),
         ("0.15.90", "", True, False, "failed_ready"),
         ("0.15.90", "", True, False, "failed_pending"),
+        ("0.15.89", "", True, False, "older"),
     ],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
@@ -1983,7 +1984,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
     emit("status", b"completed")
     if tail:
         stop = Path(tail).with_name("stop-tail")
-        deadline = monotonic() + (4 if handoff == "failed_pending" else 20)
+        deadline = monotonic() + (4 if handoff in {"failed_pending", "older"} else 20)
         while not stop.exists() and monotonic() < deadline:
             sleep(0.01)
         assert Path("request").is_file()
@@ -2012,8 +2013,8 @@ with socket.socket(socket.AF_UNIX) as bridge:
         )
         rows = await follow(http, call_id)
         if reaper is not None:
-            await check_edit_tail(reaper, tail, stop_tail, ready=handoff != "failed_pending")
-            if handoff == "passed":
+            await check_edit_tail(reaper, tail, stop_tail, ready=handoff in {"passed", "failed_ready"})
+            if handoff in {"passed", "older"}:
                 frame, publication, terminal = rows
                 assert publication["frame"]["kind"] == "edit-publication"
                 rows = [frame, terminal]

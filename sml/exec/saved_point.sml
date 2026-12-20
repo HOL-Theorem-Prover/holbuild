@@ -8,6 +8,8 @@ structure HolbuildSavedPoint : sig
     (state * string list -> 'a) -> 'a
   val with_modules : (unit -> unit) -> string option -> string list ->
     HolbuildBuildExecTheoryActions.module_reference list -> (unit -> 'a) -> 'a
+  val with_pinned_modules : (unit -> unit) -> string option -> string list ->
+    HolbuildBuildExecTheoryActions.module_reference list -> (string list -> 'a) -> 'a
 end =
 struct
 
@@ -130,8 +132,11 @@ fun with_modules_using check expected_store remote chain modules launch =
              | NONE => unavailable ())
   end
 
+fun with_pinned_modules check expected_store chain modules launch =
+  with_modules_using check expected_store NONE chain modules launch
+
 fun with_modules check expected_store chain modules launch =
-  with_modules_using check expected_store NONE chain modules (fn _ => launch ())
+  with_pinned_modules check expected_store chain modules (fn _ => launch ())
 
 fun store () = Storage.share_store (Base.checkpoint_cache_root ())
 

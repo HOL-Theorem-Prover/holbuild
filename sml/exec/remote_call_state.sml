@@ -1,6 +1,6 @@
 structure HolbuildRemoteCallState : sig
   val publish_for_attempt : HolbuildRemoteCache.t -> HolbuildToolchain.t ->
-    {store : string, family : string, handles : string list, stop : unit -> unit} -> string -> unit
+    string list -> {store : string, family : string, handles : string list, stop : unit -> unit} -> string -> unit
   val publish : bool -> HolbuildRemoteCache.t -> HolbuildToolchain.t ->
     {store : string, family : string, handles : string list, stop : unit -> unit} -> unit
   val restore : HolbuildRemoteCache.t ->
@@ -61,7 +61,7 @@ fun verified_size stop inspect ({id, path, digest} : module_source) =
       | NONE => direct ()
   end handle IO.Io _ => NONE | OS.SysErr _ => NONE
 
-fun publish_using traced on_error remote tc {store, family, handles, stop} attempt =
+fun publish_using traced on_error remote tc pinned_stores {store, family, handles, stop} attempt =
   let
     fun phase event f =
       if not traced then f ()
@@ -115,8 +115,11 @@ fun publish_using traced on_error remote tc {store, family, handles, stop} attem
        else raise Base.Error "a saved proof point module is absent or changed")
     fun publish_modules module_store sources =
       let
+        fun with_pin f =
+          if List.exists (fn held => held = module_store) pinned_stores then f ()
+          else LocalCache.with_module_store_pin module_store stop f
         fun verify [] = []
-          | verify candidates = LocalCache.with_module_store_pin module_store stop (fn () =>
+          | verify candidates = with_pin (fn () =>
               let val inspect = module_inspector stop module_store
               in map (fn source => (source, verified_size stop inspect source)) candidates end)
         val verified = phase "probe_state_verify" (fn () => verify (List.filter (not o seen o #digest) sources))
@@ -133,7 +136,7 @@ fun publish_using traced on_error remote tc {store, family, handles, stop} attem
              done := true)
           else ()
         fun transfer [] = ()
-          | transfer candidates = LocalCache.with_module_store_pin module_store stop (fn () =>
+          | transfer candidates = with_pin (fn () =>
               let
                 val inspect = module_inspector stop module_store
                 fun send (source as {path, digest, ...}, _, done) =
@@ -164,7 +167,8 @@ fun publish_using traced on_error remote tc {store, family, handles, stop} attem
           let
             val reference = Actions.probe_generation_reference fields
             val generation = Actions.probe_generation_path store family reference
-            val {states, modules, ...} = Actions.probe_generation store family reference
+            val {states, modules, ...} = phase "probe_state_generation_read" (fn () =>
+              Actions.probe_generation store family reference)
             val chain = map (Actions.store_path store family) states
             val module_store = Base.module_store tc
             val sources = phase "probe_state_lookup" (fn () =>
@@ -179,8 +183,9 @@ fun publish_using traced on_error remote tc {store, family, handles, stop} attem
               in map module_source (Actions.chain_module_ids chain) end)
             val _ = phase "probe_state_chain" (fn () => ListPair.appEq put (chain, states))
             val _ = publish_modules module_store sources
-            val digest = HolbuildHash.file_sha256 generation
-            val _ = put (generation, digest)
+            val digest = phase "probe_state_generation_blob" (fn () =>
+              let val digest = HolbuildHash.file_sha256 generation
+              in put (generation, digest); digest end)
             val heap_role =
               case Actions.probe_deps_heap generation states of
                   SOME sha => [("deps-heap", sha, "")]
@@ -199,14 +204,14 @@ fun publish_using traced on_error remote tc {store, family, handles, stop} attem
       end
   in List.app (fn line => point attempt line handle e => on_error e) handles end
 
-fun publish_for_attempt remote tc request attempt =
-  publish_using false (fn e => raise e) remote tc request attempt
+fun publish_for_attempt remote tc pinned_stores request attempt =
+  publish_using false (fn e => raise e) remote tc pinned_stores request attempt
 
 fun publish traced remote tc request =
   let
     fun warn Thread.Interrupt = raise Thread.Interrupt
       | warn e = (#stop request (); Base.warn ("could not publish a saved proof point: " ^ General.exnMessage e))
-  in Option.app (publish_using traced warn remote tc request) (OS.Process.getEnv "HOLBUILD_PROBE_LEASE") end
+  in Option.app (publish_using traced warn remote tc [] request) (OS.Process.getEnv "HOLBUILD_PROBE_LEASE") end
 
 exception Missing
 
