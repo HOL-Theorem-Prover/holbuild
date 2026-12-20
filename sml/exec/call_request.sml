@@ -1,7 +1,8 @@
 structure HolbuildCallRequest : sig
   exception Error of string
 
-  type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
+  type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string,
+                scan : {action : string, attempt : string} option}
   datatype visit_kind = Step | Hole | FailedVisit
   datatype address = ExactPath of string * string | SourceSpan of int * int
   datatype location = Visit of {declaration : int, address : address, visit : int, kind : visit_kind}
@@ -27,7 +28,8 @@ exception Error of string
 
 structure KV = HolbuildKVCodec
 
-type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string}
+type point = {family : string, reference : string, saved : bool, file : string, deps : string, runtime : string,
+              scan : {action : string, attempt : string} option}
 datatype visit_kind = Step | Hole | FailedVisit
 datatype address = ExactPath of string * string | SourceSpan of int * int
 datatype location = Visit of {declaration : int, address : address, visit : int, kind : visit_kind}
@@ -78,7 +80,19 @@ fun parse_point line expected =
     val file = hash (field "file")
     val deps = hash (field "deps")
     val runtime = hash (field "runtime")
-    val family = HolbuildBuildExecTheoryActions.probe_family_for_runtime runtime deps file
+    val scan =
+      if optional fields "kind" = SOME "scan-failed"
+      then SOME {action = hash (field "action"), attempt = field "attempt"}
+      else NONE
+    val family =
+      if isSome scan then
+        let val prefix = HolbuildBuildExecTheoryActions.scan_family_prefix
+            val family = field "family"
+        in
+          if String.isPrefix prefix family then prefix ^ hash (String.extract (family, size prefix, NONE))
+          else raise Error "expected a scan point family"
+        end
+      else HolbuildBuildExecTheoryActions.probe_family_for_runtime runtime deps file
     val _ =
       if Option.getOpt (Option.map (fn pair => pair = (file, deps)) expected, true) andalso field "family" = family then ()
       else raise Error "the checked file or dependency identity does not match the saved point"
@@ -87,9 +101,10 @@ fun parse_point line expected =
           "saved" => true
         | "none" => false
         | value => raise Error ("invalid probe-point state: " ^ value)
+    val _ = if isSome scan andalso not saved then raise Error "a scan point requires a saved generation" else ()
   in
     ({family = family, reference = if saved then hash (field "point") ^ "." ^ hash (field "gen") else "", saved = saved,
-      file = file, deps = deps, runtime = runtime}, fields)
+      file = file, deps = deps, runtime = runtime, scan = scan}, fields)
   end
 
 fun probe_point line = #1 (parse_point line NONE)

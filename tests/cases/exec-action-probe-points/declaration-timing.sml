@@ -24,7 +24,7 @@ val _ = List.app load ["probe_points_runtime.sml", "diagnostic_limits.sml", "pro
 
 val _ = Theory.new_theory "declarationTiming";
 val recording_config : HolbuildProbePoints.config =
-  {points_dir = ".", generations_dir = ".", family = "", file_hash = "", source_name_key = "",
+  {points_dir = ".", generations_dir = ".", family = "", scan_family = "", scan_started = "", file_hash = "", source_name_key = "",
    capture_probes = true, deps_key = "", runtime = "", generation = "", action = "", attempt = "", lease = "", proof_timeout = "none",
    heavy_tactic_timeout = "none", standalone_failed_prefix_depth = NONE,
    declaration_limit = 256, tactic_spans = Binarymap.mkDict Int.compare};
