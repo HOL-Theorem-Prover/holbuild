@@ -192,7 +192,8 @@ fun proof_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key s
     fun spec ((boundary, termination_induction, proof_ir_plan), pre_theorem_hash) =
       let
         val {kind, name, safe_name, in_local, theorem_start, theorem_stop, boundary = boundary_pos,
-             tactic_start, tactic_end, tactic_text, proof_attrs, proof_body, prefix_hash = source_prefix_hash} = boundary
+             tactic_start, tactic_end, tactic_text, proof_attrs, proof_body, binds_smlname,
+             prefix_hash = source_prefix_hash} = boundary
         val prefix_hash = script_prefix_key inputs_key source_name source_prefix_hash
         val (context_path, context_ok, checkpoint_key) =
           if kind = "termination" then ("", "", "")
@@ -216,7 +217,7 @@ fun proof_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key s
          termination_induction = termination_induction, theorem_start = theorem_start,
          theorem_stop = theorem_stop, boundary = boundary_pos,
          tactic_start = tactic_start, tactic_end = tactic_end,
-         tactic_text = tactic_text, proof_attrs = proof_attrs, proof_body = proof_body,
+         tactic_text = tactic_text, proof_attrs = proof_attrs, proof_body = proof_body, binds_smlname = binds_smlname,
          prefix_hash = prefix_hash, context_path = context_path, context_ok = context_ok,
          failed_prefix_path = theorem_failed_prefix_path base deps_key proof_engine path_name,
          failed_prefix_ok = failed_prefix_ok kind proof_engine proof_timeout deps_key safe_name pre_hash header_hash,
@@ -240,7 +241,7 @@ fun termination_checkpoint_specs proof_engine proof_timeout base deps_key inputs
       else SOME ({kind = "termination", name = name, safe_name = safe_name, in_local = in_local,
                   theorem_start = definition_start, theorem_stop = definition_stop, boundary = boundary,
                   tactic_start = tactic_start, tactic_end = tactic_end, tactic_text = tactic_text,
-                  proof_attrs = [], proof_body = proof_body, prefix_hash = ""}, SOME induction, proof_ir_plan)
+                  proof_attrs = [], proof_body = proof_body, binds_smlname = false, prefix_hash = ""}, SOME induction, proof_ir_plan)
   in
     proof_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source
       (List.mapPartial proof terminations)
@@ -1268,19 +1269,18 @@ fun scan_proof_entries (action : Base.theory_action) source
          String.substring (source, theorem_start, theorem_stop - theorem_start)])
     (* A proof can suspend through an arbitrary tactic. Collect the possible
        later resumptions here and let the HOL child identify their owner. *)
-    fun assign (cp as {kind, name, theorem_start, proof_body = (body_start, _), ...}, (later, entries)) =
+    fun assign (cp as {kind, name, theorem_start, binds_smlname, ...}, (later, entries)) =
       let
         val key = proof_key cp
         val resume = kind = "resume"
         val owner = if resume then resumed_theorem name else name
-        val (resumes, binds_smlname) = getOpt (Redblackmap.peek (later, owner), ([], false))
+        val (resumes, named_resume) = getOpt (Redblackmap.peek (later, owner), ([], false))
         val group =
-          if resume orelse null resumes orelse binds_smlname then NONE
+          if resume orelse null resumes orelse named_resume then NONE
           else SOME (HolbuildHash.string_sha256 (KV.render (key :: resumes)), resumes)
         val later =
           if resume then
-            Redblackmap.insert (later, owner,
-              (key :: resumes, binds_smlname orelse resume_header_names_smlname source theorem_start body_start))
+            Redblackmap.insert (later, owner, (key :: resumes, named_resume orelse binds_smlname))
           else later
       in
         (later, Redblackmap.insert (entries, theorem_start, {key = key, owner = owner, group = group}))

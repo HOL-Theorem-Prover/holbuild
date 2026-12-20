@@ -1,6 +1,7 @@
 local
   type boundary =
    {boundary: int,
+     binds_smlname: bool,
      in_local: bool,
      kind: string,
      name: string,
@@ -10,6 +11,7 @@ local
      safe_name: string, tactic_end: int, tactic_start: int, tactic_text: string, theorem_start: int, theorem_stop: int}
   type checkpoint =
    {boundary: int,
+     binds_smlname: bool,
      checkpoint_key: string,
      context_ok: string,
      context_path: string,

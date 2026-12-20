@@ -18,14 +18,14 @@ fun terminations () = HolbuildTheorySpans.scan_terminations_strict "AScript.sml"
 val boundary_fields =
   ["boundary", "theorem", "marker", "marker", "29", "64", "64", "64", "64",
    P.encode_proof_attrs [], "prefix"]
-val _ = span_response (boundary_fields @ ["false", "", "63", "64"])
+val _ = span_response (boundary_fields @ ["false", "", "63", "64", "false"])
 val _ = assert "empty recovered tactic can be read" (#tactic_text (hd (boundaries ())) = "")
 fun reject_invalid_in_local scan fields =
   (span_response fields;
    ignore (scan ()); raise Fail "invalid in_local was accepted")
   handle HolbuildTheoryCheckpoints.Error msg =>
     assert "invalid in_local error" (String.isSubstring "bad analyser in_local" msg)
-val _ = reject_invalid_in_local boundaries (boundary_fields @ ["truex", "", "63", "64"])
+val _ = reject_invalid_in_local boundaries (boundary_fields @ ["truex", "", "63", "64", "false"])
 val _ = reject_invalid_in_local terminations
   ["termination", "marker", "marker", "1", "64", "64", "5", "20", "30",
    "50", "marker n = n", "truex", "simp []", "marker_ind", "", "23", "61"]

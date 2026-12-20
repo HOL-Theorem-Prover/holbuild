@@ -5,7 +5,7 @@ structure HolbuildAnalyserTheorySpanExtract : sig
     {kind : string, name : string, safe_name : string, in_local : bool, theorem_start : int,
      theorem_stop : int, boundary : int, tactic_start : int, tactic_end : int,
      tactic_text : string, proof_attrs : (string * string list) list, prefix_hash : string,
-     proof_body : int * int}
+     proof_body : int * int, binds_smlname : bool}
   type termination =
     {name : string, safe_name : string, in_local : bool, definition_start : int,
      induction : string, scope : string list, definition_stop : int, boundary : int,
@@ -27,7 +27,7 @@ type boundary = {kind : string, name : string, safe_name : string, in_local : bo
                  theorem_stop : int, boundary : int, tactic_start : int,
                  tactic_end : int, tactic_text : string,
                  proof_attrs : (string * string list) list, prefix_hash : string,
-                 proof_body : int * int}
+                 proof_body : int * int, binds_smlname : bool}
 
 type termination = {name : string, safe_name : string, in_local : bool, definition_start : int,
                     induction : string, scope : string list,
@@ -78,7 +78,7 @@ fun resume_label_and_attrs id attrs =
             if is_smlname arg then rest else arg :: remove_smlname rest
       val proof_attrs = proof_kvals (remove_smlname rest)
       val suffix = if label = "" then "" else "[" ^ label ^ "]"
-  in {name = id ^ suffix, proof_attrs = proof_attrs} end
+  in {name = id ^ suffix, proof_attrs = proof_attrs, binds_smlname = List.exists is_smlname rest} end
 
 fun parser_reader source_text = let val fed = ref false in fn _ => if !fed then "" else (fed := true; source_text) end
 
@@ -181,11 +181,11 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
         if fatal then raise Error (error_text (loc, span, msg))
         else (errors := (loc, span, msg) :: !errors; error_count := !error_count + 1)
       val result = HOLSourceParser.parseSML source_path (parser_reader source) record HOLSourceParser.initialScope
-      fun boundary in_local kind name theorem_start theorem_stop (tactic_start, tactic_end) proof_attrs proof_body =
+      fun boundary in_local kind name theorem_start theorem_stop (tactic_start, tactic_end) proof_attrs proof_body binds_smlname =
         {kind = kind, name = name, in_local = in_local,
          theorem_start = theorem_start, theorem_stop = theorem_stop,
          boundary = statement_boundary source theorem_stop, tactic_start = tactic_start,
-         tactic_end = tactic_end, proof_attrs = proof_attrs, proof_body = proof_body}
+         tactic_end = tactic_end, proof_attrs = proof_attrs, proof_body = proof_body, binds_smlname = binds_smlname}
       fun collect keep in_local (dec, acc as (bs, ts)) =
         case dec of
             HOLSourceAST.DecLocal {dec1, dec2, ...} =>
@@ -199,14 +199,14 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
                           SOME {proof_, attrs} =>
                             (getOpt (Option.map #stop attrs, proof_ + size "Proof"), proof_kvals (attr_args attrs))
                         | NONE => (s, [])
-                in (boundary in_local "theorem" name theorem_ stop (s, e) proof_attrs (start, getOpt (qed_, e)) :: bs, ts) end
+                in (boundary in_local "theorem" name theorem_ stop (s, e) proof_attrs (start, getOpt (qed_, e)) false :: bs, ts) end
           | HOLSourceAST.HOLResume {resume_, id = (_, id_name), attrs, colon, tac, qed_, stop} =>
               if not keep then acc
               else
                 let val (s, e) = HOLSourceAST.expSpan tac
-                    val {name, proof_attrs} = resume_label_and_attrs id_name attrs
+                    val {name, proof_attrs, binds_smlname} = resume_label_and_attrs id_name attrs
                     val start = getOpt (Option.map (fn i => i + 1) colon, s)
-                in (boundary in_local "resume" name resume_ stop (s, e) proof_attrs (start, getOpt (qed_, e)) :: bs, ts) end
+                in (boundary in_local "resume" name resume_ stop (s, e) proof_attrs (start, getOpt (qed_, e)) binds_smlname :: bs, ts) end
           | HOLSourceAST.HOLDefinition {definition_, id = (_, name), attrs, colon, quote, termination = SOME {termination_, tac}, end_ = SOME end_, stop} =>
               if not want_terminations orelse !error_count > 0 then acc
               else
@@ -255,11 +255,12 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
             SOME _ => ([], if want_terminations then first_error else NONE)
           | NONE => (terminations, NONE)
       val hashes = HolbuildHash.prefix_sha256s source (map #boundary pending)
-      fun finish ({kind, name, in_local, theorem_start, theorem_stop, boundary, tactic_start, tactic_end, proof_attrs, proof_body}, hash) =
+      fun finish ({kind, name, in_local, theorem_start, theorem_stop, boundary, tactic_start, tactic_end,
+                   proof_attrs, proof_body, binds_smlname}, hash) =
         {kind = kind, name = name, safe_name = safe_name name, in_local = in_local, theorem_start = theorem_start,
          theorem_stop = theorem_stop, boundary = boundary, tactic_start = tactic_start, tactic_end = tactic_end,
          tactic_text = slice source tactic_start tactic_end, proof_attrs = proof_attrs, prefix_hash = hash,
-         proof_body = proof_body}
+         proof_body = proof_body, binds_smlname = binds_smlname}
   in
     {boundaries = ListPair.map finish (pending, hashes),
      errors = if mode = SOME Recovering then map error_text parse_errors else [],

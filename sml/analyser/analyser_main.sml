@@ -69,11 +69,12 @@ fun read_all_file path =
   in TextIO.inputAll input before TextIO.closeIn input end
 
 fun emit_boundary ({kind, name, safe_name, in_local, theorem_start, theorem_stop, boundary, tactic_start,
-                    tactic_end, tactic_text, proof_attrs, prefix_hash, proof_body = (body_start, body_end)} : S.boundary) =
+                    tactic_end, tactic_text, proof_attrs, prefix_hash, proof_body = (body_start, body_end),
+                    binds_smlname} : S.boundary) =
   P.join ["boundary", kind, name, safe_name, Int.toString theorem_start, Int.toString theorem_stop,
           Int.toString boundary, Int.toString tactic_start, Int.toString tactic_end,
           P.encode_proof_attrs proof_attrs, prefix_hash, Bool.toString in_local, tactic_text,
-          Int.toString body_start, Int.toString body_end]
+          Int.toString body_start, Int.toString body_end, Bool.toString binds_smlname]
 
 fun emit_termination ({name, safe_name, in_local, definition_start, definition_stop, boundary, induction, scope, quote_start,
                        quote_end, quote_text, tactic_start, tactic_end, tactic_text,

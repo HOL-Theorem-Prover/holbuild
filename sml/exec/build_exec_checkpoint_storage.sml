@@ -269,10 +269,10 @@ fun with_store_family_lease store heap f =
    before release_store_family store heap)
 
 val checked_index_prefix = "checked-"
-val completed_proofs_prefix = "completed-"
 
 (* Older workers skip entries ending in .lease when evicting families. *)
 fun checked_index_store store = Path.concat (store, "checked-index.lease")
+fun completed_proofs_store cache = Path.concat (cache, "completed-proofs")
 
 fun local_record_key index_key NONE = index_key
   | local_record_key index_key (SOME checkout) =
@@ -421,8 +421,7 @@ fun is_probe_family path = String.isPrefix probe_family_prefix (Path.file path)
 fun unlinked_store_family dir =
   case store_heap_links dir of
       1 => true
-    | 0 => is_probe_family dir orelse String.isPrefix checked_index_prefix (Path.file dir) orelse
-           String.isPrefix completed_proofs_prefix (Path.file dir)
+    | 0 => is_probe_family dir orelse is_checked_index_family dir
     | _ => false
 
 fun try_evict_unlinked_store_family dir =

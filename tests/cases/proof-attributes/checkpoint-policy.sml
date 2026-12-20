@@ -13,7 +13,7 @@ val _ = HolbuildBuildExecBase.write_text (path ^ ".meta")
 fun checkpoint in_local attrs : HolbuildTheoryCheckpoints.checkpoint =
   {kind = "theorem", name = "candidate", safe_name = "candidate",
    in_local = in_local, termination_induction = NONE, theorem_start = 0, theorem_stop = 0, boundary = 0,
-   tactic_start = 0, tactic_end = 0, tactic_text = "", proof_body = (0, 0),
+   tactic_start = 0, tactic_end = 0, tactic_text = "", proof_body = (0, 0), binds_smlname = false,
    proof_attrs = attrs, prefix_hash = "",
    context_path = "", context_ok = "", failed_prefix_path = path,
    failed_prefix_ok = ok_text, deps_key = "", checkpoint_key = "",

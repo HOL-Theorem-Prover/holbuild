@@ -37,7 +37,7 @@ fun branch_note limit source =
       {boundary = size source, in_local = false, kind = "theorem",
        name = "example", prefix_hash = "", proof_attrs = [], safe_name = "example",
        tactic_end = limit, tactic_start = 0, tactic_text = String.substring (source, 0, limit),
-       theorem_start = 0, theorem_stop = size source, proof_body = (0, limit)}
+       theorem_start = 0, theorem_stop = size source, proof_body = (0, limit), binds_smlname = false}
   in
     case Diagnostics.summarize_failed_fragment_source "AScript.sml" source [boundary] [] log of
         SOME text => text

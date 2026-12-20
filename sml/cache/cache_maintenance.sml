@@ -254,16 +254,23 @@ fun collect_checkpoint_store cache days =
   end
 
 fun gc_checkpoint_store days =
-  let val cache = HolbuildCache.cache_root ()
+  let
+    val cache = HolbuildCache.cache_root ()
+    val completed_proofs = Checkpoints.completed_proofs_store cache
   in
-    if File.path_exists (Checkpoints.share_store cache) then
+    if File.path_exists (Checkpoints.share_store cache) orelse File.path_exists completed_proofs then
       HolbuildCache.with_lock cache (fn () =>
-        let val removed = collect_checkpoint_store cache days
+        let
+          val removed = collect_checkpoint_store cache days
+          val completed = Checkpoints.remove_stale_children (Checkpoints.retention_cutoff days) completed_proofs
         in
           (* stderr: gc's stdout is its one summary line. *)
           if removed = 0 then ()
           else HolbuildBoundedOutput.text (TextIO.stdErr, "checkpoint store gc: removed families=" ^
-                                             Int.toString removed ^ "\n")
+                                             Int.toString removed ^ "\n");
+          if completed = 0 then ()
+          else HolbuildBoundedOutput.text (TextIO.stdErr, "completion record gc: removed families=" ^
+                                             Int.toString completed ^ "\n")
         end)
     else ()
   end

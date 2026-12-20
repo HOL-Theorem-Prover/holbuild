@@ -806,10 +806,10 @@ fun write_theory_script capture defer_proofs policy checkout root checkpoint_roo
     val load_lines = map (Base.theory_load_line root) (#loads action)
     fun proof_record seconds =
       let
-        val store = Storage.checked_index_store (Storage.share_store (Base.checkpoint_cache_root ()))
+        val store = Storage.completed_proofs_store (Base.checkpoint_cache_root ())
         val identity = Storage.checked_index_identity checkout {package = #package action, relative_path = #relative_path action}
         val directory = Path.mkAbsolute
-          {path = Path.concat (store, Storage.completed_proofs_prefix ^ identity), relativeTo = FS.getDir ()}
+          {path = Path.concat (store, identity), relativeTo = FS.getDir ()}
         val _ = Base.ensure_dir directory
       in
         {seconds = seconds, directory = directory,

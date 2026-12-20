@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -73,11 +72,11 @@ QED
 end
 """
 
-indexes = Path(cache, "checkpoint-store", "checked-index.lease")
+records = Path(cache, "completed-proofs")
 
 
 def marks():
-    return {path: path.stat().st_mtime_ns for path in indexes.glob("completed-*/*")}
+    return {path: path.stat().st_mtime_ns for path in records.glob("*/*")}
 
 
 def run(script, *, scan, fails=(), relative_cache=False):
@@ -124,10 +123,12 @@ output, _ = run(first_fails + later + last, scan=True, fails=("first",))
 assert "ran later" in output and "ran last" not in output, output
 
 saved = marks()
+for directory in records.iterdir():
+    os.utime(directory, (0, 0))
 output, with_record = run(first_fails + later, scan=False, fails=("first",))
 assert "ran later" not in output and marks() == saved
-for directory in indexes.glob("completed-*"):
-    shutil.rmtree(directory)
+subprocess.run([binary, "gc", "--cache-only", "--days", "1"], check=True)
+assert not marks()
 output, without_record = run(first_fails + later, scan=False, fails=("first",))
 assert "ran later" not in output and not marks()
 assert with_record == without_record, (with_record, without_record)
@@ -170,11 +171,15 @@ changed_outer = outer.replace('  suspend "inner"', '  ALL_TAC >> suspend "inner"
 output, _ = run(opener + changed_outer + first_fails + inner, scan=True, fails=("first",))
 assert "ran inner resume" in output, output
 
-local_group = group.replace("Theorem grouped:", "Triviality grouped:")
+local_group = (
+    group.replace("Theorem grouped:", "Triviality grouped:")
+    .replace('"tail"', '"smlname_tail"')
+    .replace("[tail]:", "[smlname_tail] (* smlname in a comment *):")
+)
 run(first + local_group, scan=True)
 output, _ = run(first_fails + local_group, scan=True, fails=("first",))
 assert "ran group theorem" not in output and "ran group resume" not in output, output
-assert "holbuild scan skipped proof: grouped[tail]" in output, output
+assert "holbuild scan skipped proof: grouped[smlname_tail]" in output, output
 
 run(first + repeated, scan=True)
 output, _ = run(first_fails + repeated, scan=True, fails=("first",))
