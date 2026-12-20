@@ -41,14 +41,14 @@ recorded_config = state / "recorded-curl.conf"
 recorded_config.write_text('header = "Authorization: Bearer stub-token"\n')
 
 
-def completion(key: str, rebuilt: int) -> dict[str, str | int]:
-    return {"type": "action", "input_key": key, "theory": f"interrupt:{key.upper()}Theory",
-            "state": "done", "rebuilt": rebuilt, "log_sha256": key * 64}
+def completion(key: str, rebuilt: int) -> str:
+    return json.dumps({"type": "action", "input_key": key, "theory": f"interrupt:{key.upper()}Theory",
+                       "state": "done", "timings": {"rebuilt": rebuilt}, "log_sha256": key * 64}) + "\n"
 
 
-def recorded_attach(batch: str, events: list[dict[str, str | int]], *, json_mode: bool = False) -> list[str]:
+def recorded_attach(batch: str, events: list[str], *, json_mode: bool = False) -> list[str]:
     (state / f"{batch}.batch").write_text("action a - - interrupt:ATheory\n")
-    (state / f"{batch}.events").write_text("".join(json.dumps(event) + "\n" for event in events))
+    (state / f"{batch}.events").write_text("".join(events))
     (state / f"{batch}.hang").touch()
     return [holbuild, "--remote-cache", cache_url, "build", *(["--json"] if json_mode else []),
             "--remote-exec", coordinator, "--remote-only", "--attach", batch, "ATheory"]
@@ -111,7 +111,7 @@ class CancelInterruptTest(unittest.TestCase):
         events = [
             completion("a", rebuilt=1),
             completion("c", rebuilt=0),
-            {"type": "action", "input_key": "b", "theory": "interrupt:BTheory", "state": "running"},
+            '{"type":"action","input_key":"b","theory":"interrupt:BTheory","state":"running"}\n',
         ]
         for sig, keep in [(signal.SIGINT, False), (signal.SIGTERM, True)]:
             with self.subTest(signal=sig, keep=keep):
@@ -136,7 +136,7 @@ class CancelInterruptTest(unittest.TestCase):
                                                f"POST /v1/batches/{batch}/cancel Bearer stub-token", child, 5)
                             late = state / f"{batch}.late-events"
                             staged = late.with_suffix(".tmp")
-                            staged.write_text(json.dumps(completion("b", rebuilt=1)) + "\n")
+                            staged.write_text(completion("b", rebuilt=1))
                             staged.replace(late)
                             self.wait_for_line(output_path, "holbuild: remote interrupt:BTheory: done", child, 4)
                             gate.unlink()

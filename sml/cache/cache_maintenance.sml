@@ -307,7 +307,7 @@ fun auto_project_gc project threshold =
     val since_gc = read_gc_state project + work
     fun collect () =
       Checkpoints.collect_project project HolbuildCache.default_retention_days
-        (HolbuildBuildExecLocalBuild.project_checkpoint_limit_gb project)
+        (HolbuildBuildExecLocalBuild.project_checkpoint_limit_gb project) {keep_current_logs = true}
     fun removed_any ({stage, logs, action_specs, run_specs, checkpoints, eviction, ...} : Checkpoints.project_gc_counts) =
       stage + logs + action_specs + run_specs + checkpoints + #evicted eviction > 0
   in

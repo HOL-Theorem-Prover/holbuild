@@ -200,11 +200,11 @@ batch_ids() {
 }
 
 record_action() {
-  local key=$1 theory=$2 status=$3 failure=$4 sha=$5 timings=${6:-null} previous=${7:-}
+  local key=$1 theory=$2 status=$3 failure=$4 sha=$5 timings=${6:-null} previous=${7:-} worker=${8:-stub}
   if [[ -n $sha ]]; then sha=\"$sha\"; else sha=null; fi
   if [[ -n $previous ]]; then previous=\"$previous\"; else previous=null; fi
-  printf '{"type": "action", "input_key": "%s", "theory": "%s", "state": "%s", "tier": "standard", "attempts": 1, "last_failure": %s, "log_sha256": %s, "timings": %s, "previous_execution_log_sha256": %s}\n' \
-    "$key" "$theory" "$status" "$failure" "$sha" "$timings" "$previous"
+  printf '{"type": "action", "input_key": "%s", "theory": "%s", "state": "%s", "worker": "%s", "tier": "standard", "attempts": 1, "last_failure": %s, "log_sha256": %s, "timings": %s, "previous_execution_log_sha256": %s}\n' \
+    "$key" "$theory" "$status" "$worker" "$failure" "$sha" "$timings" "$previous"
 }
 
 require_grep_count() {
@@ -1905,7 +1905,7 @@ for completion in hashless replaced cached legacy-peer attached-cache; do
       cached)
         record_action "$key" rxf:BTheory waiting null "$first_sha"
         record_action "$key" rxf:BTheory running null "$first_sha"
-        record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' ;;
+        record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' "" rebuilt ;;
       legacy-peer) record_action "$key" rxf:BTheory done null "" ;;
       attached-cache) record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' "$first_sha" ;;
       replaced) record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}' "$first_sha" ;;
@@ -1914,11 +1914,28 @@ for completion in hashless replaced cached legacy-peer attached-cache; do
     printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
   } > "$state/$batch.events"
   printf 'log from an earlier build\n' > "$local_log"
+  if [[ $completion == attached-cache ]]; then
+    # A restore into an existing theory directory leaves the current root's
+    # mtime unchanged. Force automatic GC to run after the restore.
+    expired_log=$project/.holbuild/logs/expired.log
+    : > "$expired_log"
+    touch -d '10 days ago' "$expired_log" "$project/.holbuild/logs/current"
+    printf '[gc]\nproject_builds = 1\n' > "$project/.holconfig.toml"
+    printf '1\n' > "$project/.holbuild/gc.state"
+  fi
   run "execution-log-$completion" 0 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
   case $completion in
     hashless|replaced)
       require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/execution-log-$completion.log"
       [[ ! -e "$local_log" ]] || { echo "a hashless execution left a stale build log" >&2; exit 1; } ;;
+    cached)
+      require_grep 'remote rxf:BTheory: cached' "$tmpdir/execution-log-cached.log"
+      cmp "$tmpdir/resubmitted-first.log" "$local_log" ;;
+    attached-cache)
+      require_grep 'automatic project gc:' "$tmpdir/execution-log-attached-cache.log"
+      require_no_file "$expired_log"
+      cmp "$tmpdir/resubmitted-first.log" "$local_log"
+      rm "$project/.holconfig.toml" ;;
     *) cmp "$tmpdir/resubmitted-first.log" "$local_log" ;;
   esac
   if [[ $completion == hashless ]]; then
