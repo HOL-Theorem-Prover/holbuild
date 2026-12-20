@@ -469,17 +469,50 @@ def test_disk_recovery_needs_no_new_files_on_a_fresh_worker(preparation_host: Pr
             assert not preparation_running_lock(preparation_directory(h.cache)).exists()
 
 
-def test_drain_closes_the_reporter_when_expiry_cannot_be_written(preparation_host: PreparationHost) -> None:
+def test_drain_revokes_queued_wishes_when_disk_is_full(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     h = preparation_host
     loop = h.queue("draining")
-    claim = h.edit(elapsed=0.65, wall=1)
-    h.enqueue(loop, claim)
+    first, second = h.edit(wall=30), h.edit()
+    assert second.trace is not None
+    second = replace(second, trace=replace(second.trace, file="checkout:other-theory"))
+    for claim in (first, second):
+        h.enqueue(loop, claim)
+    report = loop.coordinator.report_preparation
+    report_time = 0.0
+    limits: list[float] = []
+    monkeypatch.setattr(
+        "remote_exec.worker.preparation.time",
+        Mock(wraps=time, monotonic=lambda: time.monotonic() + report_time),
+    )
+
+    def report_during_drain(call: str, token: str, body: str, *, remaining: float | None = None) -> None:
+        nonlocal report_time
+        if json.loads(body)["preparation"]["state"] == "stopped":
+            if remaining is None:
+                raise TimeoutError("terminal send before the shutdown flush")
+            limits.append(remaining)
+            if len(limits) == 1:
+                report_time += 4.0
+                raise TimeoutError("first terminal send timed out")
+        report(call, token, body, remaining=remaining)
+
+    monkeypatch.setattr(loop.coordinator, "report_preparation", report_during_drain)
     loop.coordinator.drain.stop.set()
     with patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "disk full")):
+        now = time.time_ns() // 1000 + 31_000_000
+        monkeypatch.setattr("remote_exec.worker.preparation.now_us", lambda: now)
         loop.close()
-    sibling = h.queue("sibling", checks_only=True)
-    sibling.start(h.releases)
-    assert h.terminal(claim)["reason"] == "deadline"
+    assert not list(loop.pending.iterdir())
+    first_limit, *retries = limits
+    assert 4 < first_limit <= 5
+    assert len(retries) == 2 and all(0 < remaining <= 1 for remaining in retries)
+    for claim, reason in ((first, "deadline"), (second, "drain")):
+        terminal = h.terminal(claim)
+        assert terminal["reason"] == reason
+        assert terminal["worker_seconds"] == 0
 
 
 @pytest.mark.parametrize("closing", [False, True])

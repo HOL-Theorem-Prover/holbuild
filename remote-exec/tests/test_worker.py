@@ -384,9 +384,11 @@ def test_last_ordinary_worker_keeps_an_open_claim_while_preparing(
             h.sink.hold_claim.set()
             started = h.root / "foreground-started"
             wait_for_file(started)
-            elapsed = (int(started.read_text()) - began) / 1_000_000_000
+            child_start, preparation_released = started.read_text().split()
+            elapsed = (int(child_start) - began) / 1_000_000_000
             print(f"last loop {work_class} claim to foreground child took {elapsed * 1000:.1f} ms")
             assert elapsed < 0.1
+            assert preparation_released == "True"
             assert h.lease_free()
             assert h.terminal(pending)["reason"] == "foreground"
             assert len(h.started.read_text().splitlines()) == 1

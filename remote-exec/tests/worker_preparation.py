@@ -140,7 +140,17 @@ if "--prepare-edit" in args:
         signal.pause()
 elif "exec-action" in args:
     claim_spec = args[args.index("exec-action") + 1]
-    (root / "foreground-started").write_text(str(time.monotonic_ns()))
+    began = time.monotonic_ns()
+    with (root / "cooperate/lease-preparation-test").open() as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            released = False
+        else:
+            released = True
+    starting = root / "foreground-starting"
+    starting.write_text(f"{{began}} {{released}}")
+    starting.replace(root / "foreground-started")
     Path(args[args.index("--result") + 1]).write_text(
         f"holbuild-action-result-v1\\nspec={{claim_spec}}\\ninput-key={{'6' * 64}}\\nstatus=built\\n"
     )

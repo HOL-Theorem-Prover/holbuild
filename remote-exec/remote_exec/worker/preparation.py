@@ -429,7 +429,8 @@ class PreparationQueue:
                         continue
                     job = _Job.read(path)
                     if job.worker == self._worker:
-                        self._record(job, "stopped", reason="deadline" if job.expired() else reason)
+                        reason_to_stop = "deadline" if job.expired() else reason
+                        self._record(job, "stopped", reason=reason_to_stop, defer_on_error=True)
                         path.unlink()
         except OSError as error:
             print(f"could not stop queued edit preparation: {error}", file=sys.stderr)
@@ -474,6 +475,7 @@ class PreparationQueue:
         *,
         reason: str | None = None,
         seconds: float = 0.0,
+        defer_on_error: bool = False,
     ) -> PreparationUpdate:
         # A loop can take the wish just before its local queue limit. Keep
         # its receipt queued through the handoff until its next report.
@@ -484,7 +486,14 @@ class PreparationQueue:
         )
         receipt = PreparationReceipt(state, seconds, reason=reason)
         update = PreparationUpdate(receipt, expires, job.deadline_us)
-        _write(self.updates / f"{job.call}.{job.token}", update)
+        try:
+            _write(self.updates / f"{job.call}.{job.token}", update)
+        except OSError as error:
+            if not defer_on_error:
+                raise
+            print(f"could not record edit preparation {job.call}: {error}", file=sys.stderr)
+            with self._report_lock:
+                self._deferred_updates[job.call, job.token] = update
         return update
 
     def _report(self) -> None:
@@ -526,11 +535,14 @@ class PreparationQueue:
                     self._reporter = None
 
     def _finish_reports(self) -> None:
-        self._flush_deferred(retry=True)
+        deadline = time.monotonic() + _CLOSE_REPORT_RETRY_S
+        self._flush_deferred(deadline=deadline)
+        retry_seconds = deadline - time.monotonic()
+        # The initial disk pass still sends every report after a slow success.
         try:
             if self._flush():
                 return
-            deadline = time.monotonic() + _CLOSE_REPORT_RETRY_S
+            deadline = time.monotonic() + retry_seconds
             while any(not path.name.startswith(".") for path in self.updates.iterdir()):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -541,22 +553,30 @@ class PreparationQueue:
         except OSError as error:
             print(f"could not update edit preparation reports: {error}", file=sys.stderr)
 
-    def _flush_deferred(self, *, retry: bool = False) -> None:
+    def _send_report(self, call: str, token: str, body: str, deadline: float | None) -> bool:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            return False
+        try:
+            self.coordinator.report_preparation(call, token, body, remaining=remaining)
+        except COORDINATOR_ERRORS as error:
+            print(f"could not report edit preparation: {error}", file=sys.stderr)
+            return False
+        return True
+
+    def _flush_deferred(self, *, deadline: float | None = None) -> None:
         with self._report_lock:
             deferred = self._deferred_updates.copy()
+        attempts = 2 if deadline is not None else 1
         for (call, token), update in deferred.items():
             body = json.dumps(update, default=vars)
-            for _ in range(2 if retry else 1):
-                try:
-                    self.coordinator.report_preparation(call, token, body)
-                except COORDINATOR_ERRORS as error:
-                    print(f"could not report edit preparation: {error}", file=sys.stderr)
-                else:
+            for _ in range(attempts):
+                if self._send_report(call, token, body, deadline):
                     with self._report_lock:
                         del self._deferred_updates[call, token]
                     break
             else:
-                if not retry:
+                if deadline is None or deadline <= time.monotonic():
                     return
 
     def _flush(self, *, deadline: float | None = None) -> bool:
@@ -570,10 +590,8 @@ class PreparationQueue:
                 try:
                     body = path.read_text()
                     call, token = path.name.split(".")
-                    remaining = None if deadline is None else deadline - time.monotonic()
-                    if remaining is not None and remaining <= 0:
+                    if not self._send_report(call, token, body, deadline):
                         return False
-                    self.coordinator.report_preparation(call, token, body, remaining=remaining)
                     with _locked(self._index_lock):
                         if path.read_text() == body:
                             path.unlink()
