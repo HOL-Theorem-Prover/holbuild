@@ -54,6 +54,7 @@ SML
 cat >> "$project/src/ShadowSize.sml" <<'SML'
 val () = PolyML.addPrettyPrinter (fn _ => fn _ => fn (n : IntInf.int) =>
   PolyML.PrettyString ("0x" ^ IntInf.fmt StringCvt.HEX n));
+structure Feedback = struct end;
 SML
 cat > "$project/src/BadDefinitionScript.sml" <<'SML'
 Theory BadDefinition
@@ -70,3 +71,8 @@ if (cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints BadDefiniti
   exit 1
 fi
 require_grep '^{"event":"error".*"kind":"child_failure"' "$tmpdir/definition.jsonl"
+
+cat >> "$project/src/ShadowSize.sml" <<'SML'
+structure HolKernel = struct open HolKernel val ERR_outstream = 64 end;
+SML
+(cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints --force ShadowClientTheory) > "$tmpdir/sink-build.log" 2>&1

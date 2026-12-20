@@ -47,7 +47,7 @@ structure HolbuildStatus : sig
   val preparation_record: string -> (unit -> string list) -> unit
   val project_work: int ref
   val quiet_mode: unit -> bool
-  val report_remote_failure: node_identity -> string -> debug_artifacts -> unit
+  val report_remote_failure: node_identity -> failure -> unit
   val reporting_finished_only: (unit -> 'a) -> 'a
   val replace_invalid_utf8: string -> string
   val retain_debug_artifacts: unit -> bool
@@ -973,12 +973,9 @@ fun fail status (identity as {key, label, ...} : node_identity) (failure as {mes
                      message ^ scan_summary_text (#scan artifacts) ^ "\n")
    else ())
 
-fun report_remote_failure (identity as {label, ...} : node_identity) msg artifacts =
-  let val failure = inferred_failure msg artifacts
-  in
-    !command_failure (label, failure);
-    if json_mode () then emit_node_failure identity failure else ()
-  end
+fun report_remote_failure (identity as {label, ...} : node_identity) failure =
+  (!command_failure (label, failure);
+   if json_mode () then emit_node_failure identity failure else ())
 
 fun skip status (identity as {label, ...} : node_identity) reason =
   (with_lock status (fn () => if !suppress_failures_ref then () else #finished status := !(#finished status) + 1);
