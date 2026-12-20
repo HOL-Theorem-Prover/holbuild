@@ -418,7 +418,10 @@ async def save_point(
 ) -> Point:
     batch = await submit_text(http, batch_text([name]), checkout=checkout)
     report = asdict(make_host_report(host)) if host is not None else None
-    lease = await claim(http, worker="source-worker", host=report)
+    lease = await claim(
+        http, worker="source-worker", host=report,
+        accept_calls=host is not None, accept_edits=host is not None, accept_goal_differences=host is not None,
+    )
     assert lease is not None
     point = Point(batch, lease["attempt_token"], name)
     await complete_built(

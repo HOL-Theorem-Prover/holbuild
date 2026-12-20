@@ -133,6 +133,15 @@ by submission. HTTP 404 indicates an unknown or non-edit call. HTTP 409
 with `detail: "receipt_not_terminal"` means the call or its attempt evidence
 has not finished.
 
+Edit requests use the saved seed attempt's recorded host. The optional
+request host is advisory. Only compatible workers on that host may claim
+the edit, using either ordinary or check-worker capacity. If the seed has
+no recorded host or the coordinator knows that the host cannot take the
+request, submission returns the call ID with an immediately terminal
+`unavailable` result. An unclaimed edit expires after 500 ms. A worker's
+memory refusal also ends the edit with `unavailable`. Clients can use the
+ordinary build path in these cases.
+
 The receipt contains `call_id`, `state` and `outcome` (as in the follow tail),
 the accepted edit `verdict`, the registered `input_key` and `spec_sha256`,
 the saved-state `target_host` and the `answering_host` of the accepted
@@ -141,7 +150,9 @@ identities. An absent verdict, registration, host or stored theory is null.
 The `attempts` array lists every lease in grant order, with `attempt_token`,
 `host`, `outcome` and `leased_seconds` measured from the grant to its recorded
 expiry or end. Receipts remain available after collection until batch retention
-expires.
+expires. The receipt also includes `ready_at`, `saver_hold_end_at`,
+`saver_released_at` and optional `detail`. An admission refusal records
+the reason and ends the hold without leasing work.
 
 ## Edit-check publication
 

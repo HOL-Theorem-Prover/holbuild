@@ -75,7 +75,7 @@ class CallControl(BaseModel):
     saver_hold_end_at: datetime | None = None
 
     def record_saver_release(self, now: datetime) -> bool:
-        if self.edit or self.saver_released_at is not None:
+        if self.saver_released_at is not None:
             return False
         self.saver_released_at = now
         return True
@@ -97,7 +97,8 @@ class CallStatus(BaseModel):
             off_host=self.control.off_host,
             collected=self.mark == q.COLLECTED,
             publication=self.control.publication if self.state != "running" else None,
-            ready_at=self.ready_at if not self.control.edit else None,
+            ready_at=self.ready_at,
+            saver_released_at=self.control.saver_released_at,
             saver_hold_end_at=self.control.saver_hold_end_at,
             phase_ms=self.control.phase_ms,
             detail=self.control.detail,

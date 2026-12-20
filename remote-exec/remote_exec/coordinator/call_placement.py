@@ -1,0 +1,145 @@
+"""Admission and locality policy for ordinary proof calls and pinned edits."""
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from uuid import UUID
+
+from pydantic import TypeAdapter
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from remote_exec.formats import WorkerKind
+
+from . import call_queries as q
+from . import records as r
+from .call_state import CallControl
+from .holds import LOCALITY_HOLD_SECONDS, Holds
+from .hosts import HostTracker
+from .models import HostReport, ReadyCheck
+
+__all__ = ["CALL_HOLD", "CallPlacement"]
+
+CALL_HOLD = timedelta(seconds=LOCALITY_HOLD_SECONDS)
+_count = TypeAdapter(int)
+
+
+@dataclass(frozen=True)
+class Offer:
+    allowed: bool
+    changed: bool = False
+
+
+class CallPlacement:
+    def __init__(
+        self,
+        hosts: HostTracker,
+        holds: Holds,
+        clock: Callable[[], datetime],
+        ordinary_allowed: Callable[[r.ClaimReading, int], bool],
+    ) -> None:
+        self.hosts = hosts
+        self.holds = holds
+        self.clock = clock
+        self.ordinary_allowed = ordinary_allowed
+
+    def worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:
+        return not self.hosts.draining(host, worker) and self.hosts.quarantine(host, self.clock, kind=kind) is None
+
+    def has_memory(self, report: HostReport, kind: WorkerKind) -> bool:
+        return not (report.memory_short or (kind == "ordinary" and self.hosts.memory_short(report.id, self.clock)))
+
+    def edit_unavailable(self, control: CallControl) -> str | None:
+        target = control.target
+        if target is None:
+            return "no_target_host"
+        kinds: tuple[WorkerKind, ...] = ("ordinary", "check")
+        if not any(self.hosts.has_sightings(target, kind) for kind in kinds):
+            # Another coordinator may have the target's worker observations.
+            return None
+        now = self.clock()
+        live = compatible = non_draining = healthy = False
+        for kind in kinds:
+            workers = list(self.hosts.live_workers(target, kind, now))
+            live |= bool(workers)
+            matching = [
+                worker
+                for worker in workers
+                if "standard" in worker.tiers
+                and worker.accepts_edits
+                and (not control.goal_differences or worker.accepts_goal_differences)
+            ]
+            compatible |= bool(matching)
+            if not any(not worker.draining for worker in matching):
+                continue
+            non_draining = True
+            if self.hosts.quarantine(target, self.clock, kind=kind) is not None:
+                continue
+            healthy = True
+            if not self.hosts.memory_short(target, self.clock, kind=kind):
+                return None
+        if healthy:
+            return "target_short"
+        if not live:
+            return "target_down"
+        if not compatible:
+            return "no_edit_worker"
+        return "target_quarantined" if non_draining else "target_draining"
+
+    async def fits_packing(self, conn: AsyncConnection, reading: r.ClaimReading, kind: WorkerKind) -> bool:
+        if kind != "ordinary" or reading.tiers[0] == q.TIER:
+            return True
+        ready = await conn.scalar(q.COUNT_OPEN, {"hold_cutoff": self.clock() - CALL_HOLD})
+        return self.ordinary_allowed(reading, max(1, _count.validate_python(ready)))
+
+    def proof_offer(
+        self,
+        call_id: UUID,
+        control: CallControl,
+        ready_at: datetime,
+        report: HostReport,
+        kind: WorkerKind,
+        now: datetime,
+    ) -> Offer:
+        host = report.id
+        target = control.target
+        if control.probe_source is not None:
+            return Offer(host == target and (kind == "ordinary" or not control.refused))
+        if target is None or control.refused:
+            return Offer(kind == "ordinary")
+        if target in self.hosts.host_bases:
+            return self._base_offer(call_id, control, target, ready_at, report, kind, now)
+        if kind != "ordinary":
+            return Offer(False)
+        if target == host or control.released or now >= ready_at + CALL_HOLD:
+            return Offer(True)
+        if self.hosts.memory_short(target, self.clock) or self.hosts.quarantine(target, self.clock) is not None:
+            return Offer(True, control.record_saver_release(now))
+        return Offer(False)
+
+    def _base_offer(
+        self,
+        call_id: UUID,
+        control: CallControl,
+        target: str,
+        ready_at: datetime,
+        report: HostReport,
+        kind: WorkerKind,
+        now: datetime,
+    ) -> Offer:
+        host = report.id
+        check = ReadyCheck(call_id, q.TIER, r.CALL_ACTION, r.CALL_ACTION, ready_at)
+        route = self.holds.route_check(
+            check,
+            self.hosts,
+            target,
+            frozenset,
+            now,
+            asyncio.get_running_loop().time(),
+            memory_report=report if kind == "check" and host == target else None,
+        )
+        changed = not control.released and route.released is not None
+        if changed:
+            control.released = True
+            control.record_saver_release(now)
+        return Offer(kind == "ordinary" and control.released or route.offers(host, kind), changed)

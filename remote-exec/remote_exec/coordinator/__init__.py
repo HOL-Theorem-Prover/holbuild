@@ -49,7 +49,6 @@ from .call_protocol import (
     PinRelease,
 )
 from .call_receipt import read_call_receipt
-from .call_state import CallControl
 from .calls import CallCoordinator, CallMetrics, EditBuildRelease
 from .database import BatchTurns, DatabaseAuth, create_database_engine, is_auth_failure
 from .holds import LOCALITY_HOLD_SECONDS, CheckRouting, Holds, publication_cap
@@ -575,14 +574,12 @@ class _HostPacking:
     waiting: Counter[str]
     leases: Counter[str]
     ranks: dict[str, int]
-    eligible: set[tuple[str, str]] | None
 
     def accepts(
         self, host: str, worker: str, tiers: tuple[str, ...], ahead_workers: Collection[tuple[str, str]]
     ) -> bool:
         return (
             self.tier in tiers
-            and (self.eligible is None or (host, worker) in self.eligible)
             and (not self.burst_only or "high" in tiers)
             and (host, worker) not in self.leased
             and (not self.ahead or (host, worker) in ahead_workers)
@@ -1029,30 +1026,12 @@ class Coordinator:
         accept_edits: bool = False,
         accept_goal_differences: bool = False,
     ) -> Claim | CallClaim | None:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + wait_s
-        call_host = host if accept_calls else None
         host_id = None if host is None else host.id
         host_rank = 0 if host is None else host.rank
         available = host.mem_available if host is not None and kind == "ordinary" else None
-        while not await disconnected():
-            call_ready = None
-            wait = wait_s
-            if call_host is not None:
-                call_ready = self.calls.ready()
-                call = await self.calls.claim(
-                    call_host,
-                    tiers,
-                    worker,
-                    kind,
-                    disconnected,
-                    accept_edits=accept_edits,
-                    accept_goal_differences=accept_goal_differences,
-                )
-                if call is not None:
-                    return call
-                wait = min(CLAIM_RECHECK_SECONDS, max(0, deadline - loop.time()))
-            action = await self.claim(
+
+        async def claim_action(wait: float, call_ready: asyncio.Future[None] | None) -> Claim | None:
+            return await self.claim(
                 tiers,
                 worker,
                 wait,
@@ -1065,8 +1044,63 @@ class Coordinator:
                 claim_mem_available=available,
                 call_ready=call_ready,
             )
-            if action is not None or call_ready is None or loop.time() >= deadline:
-                return action
+
+        if host is None or not accept_calls or "standard" not in tiers:
+            return await claim_action(wait_s, None)
+        return await self._claim_call_work(
+            host,
+            tiers,
+            worker,
+            kind,
+            wait_s,
+            disconnected,
+            claim_action,
+            accept_edits=accept_edits,
+            accept_goal_differences=accept_goal_differences,
+        )
+
+    async def _claim_call_work(
+        self,
+        host: HostReport,
+        tiers: list[str],
+        worker: str,
+        kind: WorkerKind,
+        wait_s: float,
+        disconnected: Callable[[], Awaitable[bool]],
+        claim_action: Callable[[float, asyncio.Future[None] | None], Awaitable[Claim | None]],
+        *,
+        accept_edits: bool,
+        accept_goal_differences: bool,
+    ) -> Claim | CallClaim | None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_s
+        with self.calls.waiting(
+            host.id,
+            worker,
+            kind,
+            accept_edits=accept_edits,
+            accept_goal_differences=accept_goal_differences,
+        ) as waiter:
+            while not await disconnected():
+                waiter.begin_scan()
+                call = await self.calls.claim(
+                    host,
+                    tiers,
+                    worker,
+                    kind,
+                    disconnected,
+                    accept_edits=accept_edits,
+                    accept_goal_differences=accept_goal_differences,
+                )
+                waiter.finish_scan(None if call is None else call.call_id)
+                if call is not None:
+                    return call
+                if waiter.future.done() and loop.time() < deadline:
+                    continue
+                wait = min(CLAIM_RECHECK_SECONDS, max(0, deadline - loop.time()))
+                action = await claim_action(wait, waiter.future)
+                if action is not None or loop.time() >= deadline:
+                    return action
         return None
 
     async def claim(
@@ -3026,16 +3060,6 @@ class Coordinator:
             self.hosts.spans.gap(token, "publication", self.clock())
             logger.warning("could not record publication for attempt %s", token, exc_info=True)
 
-    def _edit_workers(self, now: datetime, *, goal_differences: bool) -> set[tuple[str, str]]:
-        return {
-            (host, worker)
-            for host in self.hosts.workers
-            for worker, sighting in self.hosts.ordinary_workers(host)
-            if sighting.accepts_edits
-            and (not goal_differences or sighting.accepts_goal_differences)
-            and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
-        }
-
     def _kept_hosts(
         self,
         ready: int = 0,
@@ -3043,8 +3067,6 @@ class Coordinator:
         *,
         ahead: bool = False,
         include_full_check_hosts: bool = False,
-        edit: bool = False,
-        goal_differences: bool = False,
     ) -> set[str]:
         """Pack enough hosts for the tier's live leases and ready work, leaving other burst hosts to drain.
 
@@ -3053,12 +3075,7 @@ class Coordinator:
         now = self.clock()
         full = self.hosts.hosts_at_base(now)
         burst_only = tier == "high" or ahead
-        eligible = self._edit_workers(now, goal_differences=goal_differences) if edit else None
-        ordinary = [
-            lease
-            for lease in self.hosts.ordinary_leases()
-            if eligible is None or (lease.host, lease.worker) in eligible
-        ]
+        ordinary = list(self.hosts.ordinary_leases())
         leases = Counter(lease.host for lease in ordinary if not burst_only or "high" in lease.tiers)
         packing = _HostPacking(
             tier,
@@ -3067,15 +3084,13 @@ class Coordinator:
             now,
             full,
             {(lease.host, lease.worker) for lease in ordinary},
-            self._packing_waiters(tier, ahead=ahead, burst_only=burst_only, full=full, eligible=eligible),
+            self._packing_waiters(tier, ahead=ahead, burst_only=burst_only, full=full),
             leases,
             self._burst_ranks(now),
-            eligible,
         )
-        live_hosts = self.hosts.workers if eligible is None else {host for host, _ in eligible}
         hosts = [
             capacity
-            for host in live_hosts
+            for host in self.hosts.workers
             if (capacity := self._packing_capacity(host, packing, include_full_check_hosts)) is not None
         ]
         if burst_only:
@@ -3083,8 +3098,6 @@ class Coordinator:
             if ahead:
                 demand += self._ahead_ready(tier)
             budget = sum(leases[capacity.host] for capacity in hosts) + max(ready, demand)
-        elif edit:
-            budget = len(ordinary) + ready
         else:
             budget = max(self.settings.warm_workers, len(ordinary) + max(ready, self.ready_builds))
         kept: set[str] = set()
@@ -3102,14 +3115,12 @@ class Coordinator:
         ahead: bool,
         burst_only: bool,
         full: set[str],
-        eligible: set[tuple[str, str]] | None,
     ) -> Counter[str]:
         return Counter(
             w.rank.host_id
             for w in self.claim_waiters
             if w.kind == "ordinary"
             and not w.wake.done()
-            and (eligible is None or (w.rank.host_id, w.worker) in eligible)
             and tier in w.tiers
             and (not burst_only or "high" in w.tiers)
             and (w.ahead or not ahead)
@@ -3143,11 +3154,7 @@ class Coordinator:
         free, claiming = self._packing_workers(host, packing)
         # Claims already past the memory wait keep their slots between wake and lease.
         if report is not None and report.memory_short:
-            reported = (
-                report.leases
-                if report.leases is not None and not packing.burst_only and packing.eligible is None
-                else 0
-            )
+            reported = report.leases if report.leases is not None and not packing.burst_only else 0
             return max(reported, busy, leased + claiming, int(not packing.ahead))
         return max(leased + free, busy)
 
@@ -3532,15 +3539,11 @@ class Coordinator:
                     return True
         return False
 
-    def _ordinary_call_allowed(self, reading: records.ClaimReading, ready_calls: int, control: CallControl) -> bool:
+    def _ordinary_call_allowed(self, reading: records.ClaimReading, ready_calls: int) -> bool:
         rank = self._waiter_rank(reading.tiers, reading.host, reading.rank)
         if not self._known_burst(rank):
             return True
-        ready = ready_calls if control.edit else self.ready_builds + ready_calls
-        return not self._tail_host(
-            rank,
-            self._kept_hosts(ready, edit=control.edit, goal_differences=control.goal_differences),
-        )
+        return not self._tail_host(rank, self._kept_hosts(self.ready_builds + ready_calls))
 
     def _known_burst(self, rank: ClaimRank) -> bool:
         return rank.burst and rank.host_id in self.hosts.workers
@@ -3900,8 +3903,11 @@ class Coordinator:
         accepts_goal_differences: bool | None = None,
     ) -> None:
         """An idle worker has released its previous action root or stopped the driver."""
-        if host_report is not None and kind == "ordinary":
-            self._apply_host_report(host_report)
+        if host_report is not None:
+            if kind == "ordinary":
+                self._apply_host_report(host_report)
+            else:
+                self.hosts.report(host_report, self.clock, kind=kind)
         if idle:
             self.hosts.worker_idle(host_id, worker)
             for token in list(self.hosts.worker_leases(host_id, worker)):

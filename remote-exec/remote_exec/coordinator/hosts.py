@@ -144,6 +144,7 @@ class _HostEntries[K, V: _Hosted](MutableMapping[K, V]):
 class HostTracker:
     def __init__(self, checks_above_base_per_32: int = 3) -> None:
         self.reports: dict[str, HostObservation] = {}
+        self.check_reports: dict[str, HostObservation] = {}
         self.workers: dict[str, dict[str, WorkerSighting]] = {}
         self.check_workers: dict[str, dict[str, WorkerSighting]] = {}
         self.host_bases: dict[str, int] = {}
@@ -162,11 +163,14 @@ class HostTracker:
         self.probe_at: dict[tuple[str, WorkerKind], datetime] = {}
         self._burst_host_peaks: dict[str, int] = {}
 
-    def report(self, report: HostReport, clock: Callable[[], datetime]) -> bool:
+    def report(
+        self, report: HostReport, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary",
+    ) -> bool:
         if report.memory_short is None:
             return False
-        previous = self.reports.get(report.id)
-        if previous is None and len(self.reports) >= MAX_HOSTS:
+        reports = self.reports if kind == "ordinary" else self.check_reports
+        previous = reports.get(report.id)
+        if previous is None and len(reports) >= MAX_HOSTS:
             return False
         if previous is not None and report.cpu_idle_pct is None:
             report = replace(report, cpu_idle_pct=previous.report.cpu_idle_pct)
@@ -174,7 +178,7 @@ class HostTracker:
         short_since = now if report.memory_short else None
         if short_since is not None and previous is not None and now - previous.at < MEMORY_WINDOW:
             short_since = previous.short_since or now
-        self.reports[report.id] = HostObservation(now, report, short_since)
+        reports[report.id] = HostObservation(now, report, short_since)
         return True
 
     def seen(
@@ -249,6 +253,13 @@ class HostTracker:
 
     def ordinary_workers(self, host: str) -> Iterator[tuple[str, WorkerSighting]]:
         return iter(self.workers.get(host, {}).items())
+
+    def live_workers(self, host: str, kind: WorkerKind, now: datetime) -> Iterator[WorkerSighting]:
+        leased = {lease.worker for lease in self._room_leases(now, host=host, include_pending=True)}
+        return (
+            sighting for worker, sighting in self._sightings(kind).get(host, {}).items()
+            if worker in leased or self._active(host, worker, now, consult_drain=False)
+        )
 
     def probe_due(self, host_id: str, now: datetime, *, kind: WorkerKind) -> bool:
         key = host_id, kind
@@ -538,6 +549,10 @@ class HostTracker:
         self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary",
     ) -> Quarantine | None:
         entry = self.reports.get(host_id)
+        if kind == "check":
+            check = self.check_reports.get(host_id)
+            if check is not None and (entry is None or check.at > entry.at):
+                entry = check
         if entry is not None and (clock() - entry.at).total_seconds() < HOST_REPORT_SECONDS:
             free = entry.report.disk_free
             if free is not None and free < DISK_FLOOR:
@@ -616,8 +631,11 @@ class HostTracker:
                     warm += 1
         return MemoryBlockedWorkers(warm=warm, burst=burst)
 
-    def memory_short(self, host_id: str, clock: Callable[[], datetime]) -> bool:
-        entry = self.reports.get(host_id)
+    def memory_short(
+        self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary",
+    ) -> bool:
+        reports = self.reports if kind == "ordinary" else self.check_reports
+        entry = reports.get(host_id)
         return (
             entry is not None and bool(entry.report.memory_short)
             and (clock() - entry.at).total_seconds() < HOST_REPORT_SECONDS
@@ -649,6 +667,10 @@ class HostTracker:
         forgotten |= len(bases) < len(self.host_bases) or len(reports) < len(self.reports)
         self.host_bases = bases
         self.reports = reports
+        self.check_reports = {
+            host: observation for host, observation in self.check_reports.items()
+            if (now - observation.at).total_seconds() < HOST_REPORT_SECONDS or host in self.check_workers
+        }
         return forgotten
 
     def forget_quarantines(self) -> None:
