@@ -15,6 +15,7 @@ type config = {checkpoint_enabled : bool,
                timeout_marker : string option,
                termination_repl : string option,
                plan_theorem : string option,
+               goal_differences : bool,
                trace_all : bool,
                plan_only_marker : string option}
 
@@ -106,6 +107,7 @@ val heavy_tactic_timeout_ref = ref (NONE : real option)
 val tactic_timeout_marker_ref = ref (NONE : string option)
 val termination_repl_ref = ref (NONE : string option)
 val plan_theorem_ref = ref (NONE : string option)
+val goal_differences_ref = ref false
 val trace_all_ref = ref false
 val plan_only_marker_ref = ref (NONE : string option)
 val plan_active_ref = ref false
@@ -639,7 +641,7 @@ fun selector_execution_span _ HolbuildProofIr.SelectFirst = NONE
 fun with_step_timeout kind relative label program f x =
   let
     val span =
-      if HolbuildProbePoints.enabled () then
+      if HolbuildProbePoints.measuring_executions () then
         (HolbuildProbePoints.failed_execution := NONE;
          case (!theorem_info_ref, kind) of
              (_, InternalFocus) => NONE
@@ -1094,18 +1096,22 @@ fun cached_grammar_term_printer () =
 
 val with_goal_fvs_ref = ref (fn (run : unit -> unit) => run ())
 
-fun install_goal_fv_printer () =
+val goalstack_trace_ref = ref (fn (_ : string) => 0)
+val with_goalstack_trace_ref = ref (fn (_ : string * int) => fn (run : unit -> unit) => run ())
+
+fun install_goal_printer_flags () =
   let
-    (* HOL's traces and flags moved from Feedback and refs into HOLFlags.  The
-       source is compiled after this structure has loaded, so old HOL pins
-       never type-check a name from the other API. *)
+    (* Select the flag API at runtime to support older HOL pins. *)
+    val modern = Option.isSome (#lookupStruct PolyML.globalNameSpace "HOLFlags")
+    val with_fvs =
+      if modern then "HOLFlags.with_bflags [(goalStack.print_fvs, true)]"
+      else "Feedback.trace (\"Goalstack.print_goal_fvs\", 1)"
+    val flags = if modern then "HOLFlags" else "Feedback"
     val text =
-      if Option.isSome (#lookupStruct PolyML.globalNameSpace "HOLFlags") then
-        "val _ = HolbuildProofRuntime.with_goal_fvs_ref := (fn run => \
-        \HOLFlags.with_bflags [(goalStack.print_fvs, true)] run ());"
-      else
-        "val _ = HolbuildProofRuntime.with_goal_fvs_ref := (fn run => \
-        \Feedback.trace (\"Goalstack.print_goal_fvs\", 1) run ());"
+      "val _ = (HolbuildProofRuntime.with_goal_fvs_ref := (fn run => " ^ with_fvs ^ " run ()); " ^
+      "HolbuildProofRuntime.goalstack_trace_ref := " ^ flags ^ ".current_trace; " ^
+      "HolbuildProofRuntime.with_goalstack_trace_ref := (fn flag => fn run => " ^
+        flags ^ ".trace flag run ()));"
     val stream = TextIO.openString text
   in
     PolyML.compiler (fn () => TextIO.input1 stream, []) ()
@@ -1130,8 +1136,17 @@ fun bounded_goal_output limit =
             val _ = if prefix = "" then () else state := (bytes + size prefix, prefix :: chunks)
           in raise GoalOutputLimit end
       end
+    fun put_choice chunk choose =
+      let
+        val (bytes, chunks) = !state
+        val _ = put chunk
+      in
+        case choose () of
+            NONE => ()
+          | SOME replacement => state := (bytes + size replacement, replacement :: chunks)
+      end
   in
-    {put = put, contents = fn () => String.concat (rev (#2 (!state))),
+    {put = put, put_choice = put_choice, contents = fn () => String.concat (rev (#2 (!state))),
      bytes = fn () => #1 (!state)}
   end
 
@@ -1144,13 +1159,74 @@ fun render_goal put goal =
     if !final_newline then () else put "\n"
   end
 
+fun render_goal_differences all_limit (put, bytes, put_choice) numbered first rest =
+  let
+    val reverse_assumptions = (!goalstack_trace_ref) "Goalstack.print_assums_reversed" > 0
+    val assumption_limit = "Goalstack.howmany_printed_assums"
+    val visible = (!goalstack_trace_ref) assumption_limit
+    fun displayed assumptions =
+      let val shown = List.take (assumptions, Int.min (length assumptions, visible))
+      in if reverse_assumptions then shown else rev shown end
+    val first = displayed first
+
+    fun difference count (a :: more) (remaining as b :: suffix) =
+          if Term.identical a b then difference (count + 1) more suffix else (count, remaining)
+      | difference count _ remaining = (count, remaining)
+
+    fun candidate limit render =
+      let
+        val buffer = bounded_goal_output limit
+        val complete = (render (#put buffer); true) handle GoalOutputLimit => false
+      in (#contents buffer (), complete) end
+
+    fun render (goal as (assumptions, conclusion)) =
+      let
+        val (shared, suffix) = difference 0 first (displayed assumptions)
+      in
+        if shared = 0 then render_goal put goal
+        else
+          let
+            val left = all_limit - bytes ()
+            val shown = length suffix
+            val own = if reverse_assumptions then suffix else rev suffix
+            val hidden = length assumptions - shown - (if reverse_assumptions then shared else 0)
+            (* Closed placeholders preserve HOL's numbering without contributing free variables. *)
+            val remaining = own @ List.tabulate (hidden, fn _ => boolSyntax.T)
+            val (short, complete) = candidate left (fn emit =>
+              (emit ("First " ^ Int.toString shared ^ " assumptions as in goal 1:\n");
+               (!with_goalstack_trace_ref) (assumption_limit, shown)
+                 (fn () => render_goal emit (remaining, conclusion))))
+            val full_limit = if complete then size short - 1 else left
+          in
+            (* Publish the compact candidate before the comparison can time out. *)
+            put_choice short (fn () =>
+              let val (full, full_complete) = candidate full_limit (fn emit => render_goal emit goal)
+              in
+                if full_complete then SOME full
+                else if complete then NONE
+                else raise GoalOutputLimit
+              end)
+          end
+      end
+
+    fun loop _ [] = ()
+      | loop index (goal :: remaining) =
+          (numbered index (fn () => render goal); loop (index + 1) remaining)
+  in
+    loop 2 rest
+  end
+
 fun render_failed_goals total goals =
   let
     val top_limit = 1024 * 1024
     val configured_limit = HolbuildDiagnosticLimits.failed_goals ()
     val all_ceiling = 4 * top_limit
-    val all_limit = if configured_limit = 0 then all_ceiling else Int.min (configured_limit, all_ceiling)
+    val differences = !goal_differences_ref
+    val all_limit =
+      if differences then 4096
+      else if configured_limit = 0 then all_ceiling else Int.min (configured_limit, all_ceiling)
     val top = ref NONE
+    val top_overflow = ref false
     val all = bounded_goal_output all_limit
     val restore_printer = ref (fn () => ())
     fun install_printer printer =
@@ -1172,16 +1248,29 @@ fun render_failed_goals total goals =
             let
               val _ = Option.app install_printer (cached_grammar_term_printer ())
               val buffer = bounded_goal_output top_limit
-              val _ = render_goal (#put buffer) goal
-              val text = #contents buffer ()
+              val text = (render_goal (#put buffer) goal; SOME (#contents buffer ()))
+                handle GoalOutputLimit =>
+                  if differences then (top_overflow := true; NONE) else raise GoalOutputLimit
             in
-              top := SOME text;
+              top := text;
               if null rest then ()
-              else (numbered 1 (fn () => #put all text); render_rest 2 rest)
+              else if differences then
+                render_goal_differences all_limit (#put all, #bytes all, #put_choice all) numbered
+                  (if !top_overflow then [] else #1 goal) rest
+              else (numbered 1 (fn () => Option.app (#put all) text); render_rest 2 rest)
             end
+    fun render_timed () = timeout NONE (scan_print_budget ()) render ()
+    fun render_with_assumptions () =
+      if differences andalso total > 1 then
+        let val flag = "Goalstack.howmany_printed_assums"
+        in
+          (* Legacy HOL's global trace must also unwind on the waiting thread. *)
+          (!with_goalstack_trace_ref) (flag, (!goalstack_trace_ref) flag) render_timed
+        end
+      else render_timed ()
     val result =
       if !scan_probe_interrupted then TimeoutException Interrupt
-      else capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout NONE (scan_print_budget ()) render ())) ()
+      else capture_timeout (fn () => (!with_goal_fvs_ref) render_with_assumptions) ()
     (* The renderer may have been killed before it could restore the printer. *)
     val _ = (!restore_printer) ()
     val (stopped, interrupted) =
@@ -1192,8 +1281,9 @@ fun render_failed_goals total goals =
         | TimeoutException FunctionInterrupted => (SOME "goal rendering was interrupted", true)
         | TimeoutException Interrupt => (SOME "goal rendering was interrupted", true)
         | TimeoutException e => raise e
+    val top_stop = if !top_overflow then SOME "goal rendering reached the byte limit" else stopped
     val top_notice =
-      case (!top, stopped) of
+      case (!top, top_stop) of
           (NONE, SOME why) => "holbuild failed tactic top input goal omitted: " ^ why ^ "\n"
         | _ => ""
     val all_notice =
@@ -1489,10 +1579,10 @@ fun discard_edit_failure () =
 (* Prepare handles while the parent renders the failure. EOF discards the
    retained state. The verdict acknowledgement releases the save. On the
    preview pipe, a byte instead of EOF reports an interrupted preview. *)
-fun fork_failure_point handles_path pause save =
+fun fork_failure_save preview_handles handles_path pause save =
   let
     val {infd, outfd} = Posix.IO.pipe ()
-    val preview = if HolbuildProbePoints.enabled () then SOME (Posix.IO.pipe ()) else NONE
+    val preview = if preview_handles then SOME (Posix.IO.pipe ()) else NONE
     val signal_byte = Word8VectorSlice.full (Byte.stringToBytes "1")
     fun prepare () =
       case preview of
@@ -1529,11 +1619,14 @@ fun fork_failure_point handles_path pause save =
                Posix.IO.close outfd;
                case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
                    (_, Posix.Process.W_EXITED) => ()
-                 | _ => raise Fail "could not save the failed step")
+                 | _ => raise Fail "could not save the failure state")
           in (prepared, finish) end
   end
 
-fun save_edit_failure e save =
+fun fork_failure_point handles_path pause save =
+  fork_failure_save (HolbuildProbePoints.enabled ()) handles_path pause save
+
+fun save_edit_failure e {save, report_location} =
   case OS.Process.getEnv "HOLBUILD_EDIT_FAILURE" of
       NONE =>
         Option.app (fn run =>
@@ -1545,14 +1638,19 @@ fun save_edit_failure e save =
             end
           else run ()) save
     | SOME path =>
-        if not (!edit_failure_open) orelse not (reportable_failure e) orelse isSome (!pending_edit_failure) then ()
+        if not (!edit_failure_open) orelse isSome (!pending_edit_failure) then ()
+        else if not (reportable_failure e) then
+          (case e of IO.Io _ => Option.app (fn report => report ()) report_location
+                   | OS.SysErr _ => Option.app (fn report => report ()) report_location
+                   | _ => ())
         else
           let
+            val capture =
+              if !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ())
+              then save else report_location
             val (prepared, finish) =
-              case save of
-                  SOME run =>
-                    if !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ())
-                    then fork_failure_point (SOME (path ^ ".handles")) true run else (fn () => (), fn _ => ())
+              case capture of
+                  SOME run => fork_failure_point (SOME (path ^ ".handles")) true run
                 | NONE => (fn () => (), fn _ => ())
           in
             pending_edit_failure := SOME (path, prepared, finish);
@@ -1760,12 +1858,19 @@ fun probe_failed_step e note outer ({path, span, goals, application, reported, s
         | SOME (state as {path = outer_path, goals = outer_goals, focus, ...}) =>
             (probe_point "failed" path span "outer-combinator" NONE (length goals) goals;
              probe_point "continuation" outer_path NONE "" (SOME state) focus (take_goals focus outer_goals))
+    fun report_location () = probe_point "failed" path span note NONE (length goals) goals
   in
     case scan_state of
         SOME state => pending_scan_point := SOME (fn reported =>
           if reported then probe_point "failed" path span note (SOME state) (#focus state) goals else ())
-      | NONE => save_edit_failure e (SOME save)
+      | NONE =>
+          if HolbuildProbePoints.enabled ()
+          then save_edit_failure e {save = SOME save, report_location = SOME report_location}
+          else ()
   end
+
+fun reports_step_failure () =
+  failure_points_enabled () orelse HolbuildProbePoints.measuring_executions ()
 
 (* A structural step that fails (selected goals left open, a case count that
    does not match) is a failing step of the proof too: it is reported as a
@@ -1775,7 +1880,7 @@ fun probe_failed_step e note outer ({path, span, goals, application, reported, s
    it failed (a body that left goals open, a repeat that reached its guard),
    and is empty when the step had done nothing. *)
 fun probe_structural_failure reported note path proof_step e =
-  if not (failure_points_enabled ()) then ()
+  if not (reports_step_failure ()) then ()
   else
     let
       val {goals, generated_count, ...} = active_focus_snapshot "structural" handle _ =>
@@ -1794,7 +1899,7 @@ fun probe_structural_failure reported note path proof_step e =
 (* A leaf whose tactic cannot be constructed fails the proof before its first
    step: the point is that leaf, with the state of the proof's start. *)
 fun probe_construction_failure reported path proof_step e =
-  if not (failure_points_enabled ()) then ()
+  if not (reports_step_failure ()) then ()
   else
     let
       val goals = history_top_goals () handle _ => []
@@ -2017,6 +2122,16 @@ fun save_with_failure_diagnostic e probe diagnostic =
       fun report () =
         ((if streams then scan_diagnostic e diagnostic else diagnostic ()); finish_scan_point true)
         handle e => (finish_scan_point false; raise e)
+      fun report_before_prefix () =
+        case !theorem_info_ref of
+            SOME (kind, _, _, _, _, path, _, attrs, _, _) =>
+              if failed_prefix_save_eligible kind path attrs then
+                let
+                  val (_, finish) = fork_failure_save false NONE false (fn () => save_failed_prefix_checkpoint e)
+                  val _ = report () handle e => (finish false; raise e)
+                in timed_hol_phase "holsave" (fn () => finish true) end
+              else report ()
+          | NONE => report ()
       fun save_prefix () = timed_hol_phase "holsave" (fn () =>
         (* A standalone prefix save shortens the loaded heap hierarchy. *)
         if follows andalso isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()) then
@@ -2025,11 +2140,11 @@ fun save_with_failure_diagnostic e probe diagnostic =
     in
       if isSome (OS.Process.getEnv "HOLBUILD_EDIT_FAILURE") then
         (if HolbuildProbePoints.recording () andalso not (HolbuildProbePoints.enabled ())
-         then save_edit_failure e (checked_prefix_save ()) else ();
+         then save_edit_failure e {save = checked_prefix_save (), report_location = NONE} else ();
          report ())
       else
         case early_failure_path e of
-            NONE => (save_prefix (); report ())
+            NONE => if streams then report_before_prefix () else (save_prefix (); report ())
           | SOME path => (report (); signal_failure_ready path e; save_prefix ())
     end
 
@@ -2043,7 +2158,7 @@ fun emit_step_failure_diagnostic label goals here outer e =
    combinator that chose it.  raise_body_timeout saves one where the outermost
    combinator started the body instead. *)
 fun report_step_failure_with_goals label goals e =
-  let val here = if failure_points_enabled () then SOME (failed_step_now goals) else NONE
+  let val here = if reports_step_failure () then SOME (failed_step_now goals) else NONE
       val _ = step_failure_reported_ref := true
       val _ = case e of Interrupt => () | _ => Option.app (replay_failure "") here
       fun terminal_body_failure () =
@@ -2525,7 +2640,7 @@ fun raise_body_timeout saved path proof_step e =
                 SOME step =>
                   probe_failed_step e "" (SOME (outer_state path proof_step)) step
               | NONE =>
-                  if failure_points_enabled ()
+                  if reports_step_failure ()
                   then (Option.app (fn emit => emit (SOME (outer_state path proof_step))) (!suppressed_failure_diagnostic_ref);
                         suppressed_failure_diagnostic_ref := NONE)
                   else ());
@@ -2808,7 +2923,7 @@ fun run_built_steps resume_after_path display_index steps =
                 val old_path = !current_path_ref
                 val _ = current_path_ref := path
                 val _ = step_failure_reported_ref := false
-                val _ = if HolbuildProbePoints.enabled () then HolbuildProbePoints.failed_execution := NONE else ()
+                val _ = if HolbuildProbePoints.measuring_executions () then HolbuildProbePoints.failed_execution := NONE else ()
                 val count =
                   push_select_focus label (HolbuildProofIr.step_start proof_step)
                     (HolbuildProofIr.step_end proof_step) selector
@@ -3687,12 +3802,12 @@ fun proof_ir_prover ctxt (g, tac) =
              drop_all();
              raise e)
 
-fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, plan_theorem, trace_all, plan_only_marker} : config) =
+fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, plan_theorem, goal_differences, trace_all, plan_only_marker} : config) =
   (General.ignore (Listener.remove_listener Theory.delta_hook "HolbuildProofRuntime.theory_epoch");
    Theory.register_hook ("HolbuildProofRuntime.theory_epoch",
                          fn _ => theory_epoch_ref := Int.+ (!theory_epoch_ref, 1));
    reset_scan ();
-   install_goal_fv_printer ();
+   install_goal_printer_flags ();
    hol_phases_ref := [("holloadend", Time.toMilliseconds (Time.now ()))];
    hol_phase_nested_ms_ref := 0;
    hol_part_end_ref := Time.toMilliseconds (Time.now ());
@@ -3719,6 +3834,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    HolbuildProbePoints.hole_hook := probe_nested_hole;
    termination_repl_ref := termination_repl;
    plan_theorem_ref := plan_theorem;
+   goal_differences_ref := goal_differences;
    trace_all_ref := trace_all;
    plan_only_marker_ref := plan_only_marker;
    plan_active_ref := false;

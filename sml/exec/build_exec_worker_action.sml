@@ -885,7 +885,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     let val seed_text = if #sha256 (#source seed) = #previous_source request then previous
                                         else old_text (#sha256 (#source seed))
                     in valOf (#deps (scan seed_text)) end
-            val recipe = Shared.Checked.inputs spec_text seed prior_deps
+            val recipe = Shared.Checked.inputs {edit_goal_differences = SOME (#goal_differences request)}
+                           spec_text seed prior_deps
             val scanned = scan (#source request)
             val _ = if #deps scanned = SOME prior_deps then ()
                     else raise Edit.Decline (Edit.DependenciesChanged, "the script's dependency facts changed")
@@ -1446,7 +1447,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       val {heap, stored, ...} = LocalBuild.host_heap_location store (Shared.checked_preload_family heap_key)
                       fun publish deps preload_family =
                         Shared.Checked.write slot
-                          {generation = generation, carry_previous = true, attempt = attempt_id, inputs = SOME (Shared.Checked.inputs (!marked_spec) spec deps),
+                          {generation = generation, carry_previous = true, attempt = attempt_id,
+                           inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE} (!marked_spec) spec deps),
                            action = action, base_state = HolbuildToolchain.base_state tc,
                            source = source, source_hash = #sha256 (#source spec), context_paths = [],
                            resumed = NONE, resume_before = size source, prefix_complete = true,
@@ -2059,7 +2061,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                             case retain_preload () of
                                 SOME preload_family => Shared.Checked.write slot
                                   {generation = Actions.run_stamp start, carry_previous = true, attempt = attempt_id,
-                                   inputs = SOME (Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints))),
+                                   inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE}
+                                                    (!marked_spec) spec (valOf (#deps checkpoints))),
                                    action = action, base_state = HolbuildToolchain.base_state tc,
                                    source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
@@ -2207,10 +2210,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (Option.map (fn {emit, ...} =>
-                  {edit = true, report_parents = true, report = report_edit, validate = NONE,
+                  {edit = true, report_parents = true, time_steps = false, report = report_edit, validate = NONE,
                    scan_report = SOME (emit "edit-failure" o Json.json_fields),
-                   point_ready = SOME (emit "edit-point-ready" o Json.json_fields)}) edit)
-                early_failure (if pipelined then SOME log_dir else NONE) true policy tc
+                   point_ready =
+                     if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
+                     then SOME (emit "edit-point-ready" o Json.json_fields) else NONE}) edit)
+                early_failure (if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE) true policy tc
                 root (getOpt (checkout, root)) checkpoint_root base_context resume action
                 {original_source = original_source, script_source = source_text} checkpoints
             fun edit_run (request : Edit.request) =

@@ -55,6 +55,7 @@ datatype build_mode =
        {options : HolbuildBuildExecProofSetup.build_options, plan : BP.t, toolchain_key : string} option -> unit)
   | UsePlan of {transfer : theory_plan_transfer,
                 checkpoint_targets : string list -> string list,
+                check_only_targets : string list -> string list,
                 run_targets : {staged : (HolbuildSourceIndex.t -> string list) option,
                                empty : HolbuildProject.t -> string -> unit} option,
                 run : HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options -> BP.t -> string ->
@@ -96,7 +97,7 @@ fun run_once mode tc cli_jobs prepared
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure, retain_debug_artifacts,
       reachability, library_warnings, emit_output_hashes, allow_cache_timeout_discrepancy,
-      promote_preload, check_only, probes_may_follow}, targets) =
+      promote_preload, check_only, goal_differences, probes_may_follow}, targets) =
   let
     val project =
       case prepared of
@@ -105,8 +106,9 @@ fun run_once mode tc cli_jobs prepared
     val resolution = Project.resolution_for_toolchain tc
     val saves_plan_record = case mode of UsePlan _ => false | _ => true
     val trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)
-    val debug_proof_steps = trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse repl_on_failure orelse
-                            proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
+    val debug_proof_steps =
+      trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
+      repl_on_failure orelse goal_differences orelse proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
     val (skip_checkpoints, proof_steps) =
       if trknl then
         (skip_checkpoints orelse not repl_on_failure,
@@ -185,6 +187,7 @@ fun run_once mode tc cli_jobs prepared
        check_only_targets = check_only_targets,
        fail_fast = fail_fast,
        all_checkpoints = all_checkpoints,
+       goal_differences = goal_differences,
        probes_may_follow = probes_may_follow,
        skip_checkpoints = skip_checkpoints,
        no_checkpoint_saves = no_checkpoint_saves,
@@ -262,9 +265,12 @@ fun run_once mode tc cli_jobs prepared
         val checkpoints = checkpoint_targets_for index targets
         val checkpoints =
           case mode of UsePlan {checkpoint_targets, ...} => checkpoint_targets checkpoints | _ => checkpoints
+        val checked = check_only_targets_for index plan targets
+        val checked =
+          case mode of UsePlan {check_only_targets, ...} => check_only_targets checked | _ => checked
         val options =
           time "build.options"
-            (fn () => build_options_with_timeouts targets checkpoints (check_only_targets_for index plan targets)
+            (fn () => build_options_with_timeouts targets checkpoints checked
                         (timeouts index entry_plan plan))
         val known = ref NONE
         fun keys () =
@@ -654,9 +660,10 @@ fun run_once mode tc cli_jobs prepared
 
 fun prebuild mode tc cli_jobs parsed = run_once mode tc cli_jobs NONE parsed
 
-fun with_theory_plan transfer run checkpoint_target tc jobs parsed =
+fun with_theory_plan transfer run {checkpoint_target, check_only} tc jobs parsed =
   run_once (UsePlan {transfer = transfer, run = run, run_targets = NONE,
-                     checkpoint_targets = fn targets => if checkpoint_target then targets else []})
+                     checkpoint_targets = fn targets => if checkpoint_target then targets else [],
+                     check_only_targets = fn targets => if check_only then targets else []})
     tc jobs NONE parsed
 
 fun machine_plan_command json holdir maxheap jobs args =
@@ -725,7 +732,8 @@ fun machine_plan_command json holdir maxheap jobs args =
             handle HolbuildBuildExecBase.Error msg => raise Error msg);
            write project key (SOME (options, plan, keys)))
       in
-        prebuild (UsePlan {transfer = transfer, checkpoint_targets = fn targets => targets, run_targets = run_targets, run = run})
+        prebuild (UsePlan {transfer = transfer, checkpoint_targets = fn targets => targets,
+                           check_only_targets = fn targets => targets, run_targets = run_targets, run = run})
           tc jobs (options, targets)
       end)
   end

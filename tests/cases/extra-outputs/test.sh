@@ -272,6 +272,17 @@ require_grep "could not read .*src/AScript.sml" "$tmpdir/takeover-missing-genera
 require_grep "^A$" "$conflict/src/owned.nsv"
 require_grep "ATheory" "$claim"
 
+# Restoring a valid long output name must leave space for temporary files.
+long_output=$(printf '%0215d.nsv' 0)
+write_output_theory "$project" Long "$long_output" <<SML
+val _ = let val out = TextIO.openOut "$long_output"
+        in TextIO.output (out, "long filename\n"); TextIO.closeOut out end;
+SML
+(cd "$project" && "$HOLBUILD_BIN" build LongTheory && "$HOLBUILD_BIN" clean LongTheory)
+(cd "$project" && "$HOLBUILD_BIN" build LongTheory) > "$tmpdir/restore-long.log" 2>&1
+require_grep "restored from cache" "$tmpdir/restore-long.log"
+require_grep "^long filename$" "$project/src/$long_output"
+
 # A theory can write an SML source as an extra output, as EmitML code does. In
 # a fresh checkout the source does not exist when the build is planned, so the
 # theory that writes it must run before its users are planned.

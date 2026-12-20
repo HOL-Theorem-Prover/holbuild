@@ -537,24 +537,15 @@ fun finish_theory project plan node (action : Base.theory_action) policy generat
     val stage = TheoryActions.action_stage root action
     val extra_output_paths = Base.source_extra_output_paths plan node
   in
-    if ProofSetup.checks_only policy then Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)) else
+    if ProofSetup.checks_only policy then () else
     (Base.claim_extra_outputs project plan node extra_output_paths;
-    List.app
-      (fn declaration =>
-          let
-            val destination = HolbuildBuildPlan.extra_output_path node declaration
-            val staged = Base.staged_extra_output_path stage declaration
-            val matches =
-              case Base.existing_extra_output_hash destination of
-                  SOME hash => HolbuildHash.file_sha256 staged = hash
-                | NONE => false
-          in
-            if matches then () else Base.copy_binary staged destination
-          end)
-      (#extra_outputs action);
-    Base.record_materialized_extra_outputs project node extra_output_paths;
-    TheoryCache.write_local_theory_manifests plan node generated_metadata;
-    Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)))
+     Base.materialize_extra_outputs project node extra_output_paths (fn () =>
+       List.app
+         (fn declaration =>
+           Base.install_staged_extra_output (Base.staged_extra_output_path stage declaration)
+             (HolbuildBuildPlan.extra_output_path node declaration))
+         (#extra_outputs action));
+     TheoryCache.write_local_theory_manifests plan node generated_metadata)
   end
 
 fun build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node =
@@ -596,7 +587,8 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     val generated_metadata = run_action () handle e => (publish_heap (); raise e)
     val _ = publish_heap ()
   in
-    finish_theory project plan node action policy generated_metadata
+    finish_theory project plan node action policy generated_metadata;
+    Base.remove_tree (Checkpoints.stage_root_at root (#input_key action))
   end
 
 (* Deferred settlement leaves aliases for the next export to publish in parallel. *)
@@ -1715,14 +1707,14 @@ fun speculative_action root plan keys toolchain_key view key node : Base.theory_
 
 (* A pipelined attempt keeps promote_preload: under check, a theory built
    ahead or outlined first loads the same ancestors as its plain build. *)
-fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout, heavy_tactic_timeout, promote_preload, checkpoint_saves, ...}) =
+fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout, heavy_tactic_timeout, promote_preload, checkpoint_saves, goal_differences, ...}) =
   ProofSetup.CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = checkpoint_saves, checkpoint_target = false,
                     checkpoint_seconds = ProofSetup.default_checkpoint_seconds, proof_steps = proof_steps,
                     tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
                     scan_failures = NONE,
                     trace_steps = false, repl_on_failure = false, trknl = false,
-                    promote_preload = promote_preload, check_only = false, probe_points = false}
+                    promote_preload = promote_preload, check_only = false, probe_points = false, goal_differences = goal_differences}
 
 (* An exec-action's checkpoint tree starts empty and is emptied after it,
    so a checkpoint nothing shares would only cost the child time: under
@@ -1731,7 +1723,7 @@ fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout
 fun unshared_checkpoints_policy save_heap
       (ProofSetup.CheckpointPolicy {checkpoint, checkpoint_saves, checkpoint_target, checkpoint_seconds,
          proof_steps, tactic_timeout, heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure,
-         trknl, promote_preload, check_only, probe_points, ...}) =
+         trknl, promote_preload, check_only, probe_points, goal_differences, ...}) =
   ProofSetup.CheckpointPolicy {checkpoint = checkpoint andalso save_heap, theorem_checkpoints = false,
                     checkpoint_saves = checkpoint_saves, checkpoint_target = checkpoint_target,
                     checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps,
@@ -1739,7 +1731,7 @@ fun unshared_checkpoints_policy save_heap
                     heavy_tactic_timeout = heavy_tactic_timeout,
                     scan_failures = scan_failures,
                     trace_steps = trace_steps, repl_on_failure = repl_on_failure, trknl = trknl,
-                    promote_preload = promote_preload, check_only = check_only, probe_points = probe_points}
+                    promote_preload = promote_preload, check_only = check_only, probe_points = probe_points, goal_differences = goal_differences}
 
 fun signature_companion plan node =
   List.find

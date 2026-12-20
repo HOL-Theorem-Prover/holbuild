@@ -31,7 +31,7 @@ val build_cache_flags =
   ["--fail-fast", "--check-only", "--force", "--force=theory", "--force=project", "--force=full", "--no-cache",
    "--allow-cache-timeout-discrepancy", "--skip-checkpoints", "--no-checkpoint-saves",
    "--all-checkpoints", "--skip-proof-steps", "--trace-steps", "--retain-debug-artifacts",
-   "--emit-output-hashes", "--warn-unreachable", "--trknl", "--probes-may-follow"]
+   "--emit-output-hashes", "--warn-unreachable", "--trknl", "--probes-may-follow", "--goal-differences"]
 val build_cache_valued =
   [("--proof-scope", Words ["root", "all"]), ("--tactic-timeout", Nothing), ("--heavy-tactic-timeout", Nothing),
    ("--checkpoint-seconds", Nothing),
@@ -58,7 +58,8 @@ fun command name : command =
          valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing), ("--plan", Nothing),
                    ("--event-fd", Nothing), ("--control-fd", Nothing), ("--late-parent", Theories),
                    ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),
-                   ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing),
+                   ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing), ("--first-changed-byte", Nothing),
+                   ("--descriptor", Nothing), ("--cone-index", Nothing), ("--write-cone-index", Nothing),
                    ("--probe-point", Nothing), ("--probe-script", Nothing)], operands = Nothing}
     | "run-script" =>
         {flags = ["--streams", "--fetch-only"],

@@ -848,14 +848,15 @@ datatype edit_resume =
   CheckedContext of {boundary : int, chain : string list, deps_heap : string option}
 | CheckedFailedPoint of failed_point_resume
 | ReplayEdit
+| ResumeAtOrBefore of int
 
 fun resume_chain (CheckedContext {chain, ...}) = chain
   | resume_chain (CheckedFailedPoint {chain, ...}) = chain
-  | resume_chain ReplayEdit = []
+  | resume_chain _ = []
 
 fun resume_deps_heap (CheckedContext {deps_heap, ...}) = deps_heap
   | resume_deps_heap (CheckedFailedPoint {deps_heap, ...}) = deps_heap
-  | resume_deps_heap ReplayEdit = NONE
+  | resume_deps_heap _ = NONE
 
 fun resume_ancestry resume =
   {restored = getOpt (Option.map resume_chain resume, []),
@@ -942,15 +943,22 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
       fun failed_prefix_at_least_as_late failed NONE = true
         | failed_prefix_at_least_as_late failed (SOME replay) =
             #boundary (#checkpoint failed) >= #boundary replay
-      val resumes = not (isSome resume) andalso resumes_from_checkpoints policy action
+      val (local_resume, limit) =
+        case resume of
+            NONE => (true, NONE)
+          | SOME (ResumeAtOrBefore offset) => (true, SOME offset)
+          | _ => (false, NONE)
+      val resumes = local_resume andalso resumes_from_checkpoints policy action
+      fun bounded boundary items =
+        case limit of NONE => items | SOME offset => List.filter (fn item => boundary item <= offset) items
       val failed_prefix =
         if resumes andalso ProofSetup.proof_steps_enabled policy then
           ProofSetup.best_resumable_failed_prefix_checkpoint (ProofSetup.tactic_timeout policy)
-            (ProofSetup.heavy_tactic_timeout policy) checkpoints
+            (ProofSetup.heavy_tactic_timeout policy) limit checkpoints
         else NONE
       val replay =
-        if resumes then
-          ProofSetup.best_replay_candidate (ProofSetup.tactic_timeout policy) base checkpoints declaration_checkpoints
+        if resumes then ProofSetup.best_replay_candidate (ProofSetup.tactic_timeout policy) base
+          (bounded #boundary checkpoints) (bounded #boundary declaration_checkpoints)
         else NONE
     in
       case resume of
@@ -1106,7 +1114,7 @@ fun theory_name_from_logical logical =
 
 (* Callers prepare the stage before choosing the final dependency context,
    so staged files here must not depend on parent outputs. *)
-fun prepare_theory_stage_with_verdict verdict_ready edit_parents editing scan speculative check_only time_declarations tc root (action : Base.theory_action) =
+fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan speculative check_only time_declarations tc root (action : Base.theory_action) =
   let
     val stage_root = Storage.stage_root_at root (#input_key action)
     val stage = action_stage root action
@@ -1128,10 +1136,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents editing scan sp
     List.app stage_input (#inputs action);
     Base.write_child_policy_with {module_cache = not speculative orelse !Base.speculative_module_cache orelse HolbuildActionSandbox.active ()} tc
       (Path.concat(stage, "holbuild-child-policy.sml"));
-    Base.write_theory_script_start scan
-      (if editing andalso not (isSome (Base.session_checkpoints ())) then NONE
-       else Option.map (fn _ => theory_name_from_logical (#logical action)) verdict_ready)
-      edit_parents time_declarations (Path.concat(stage, Base.script_start_file)) (#source_file action);
+    Base.write_theory_script_start scan edit_parents time_declarations (Path.concat(stage, Base.script_start_file)) (#source_file action);
     Base.write_theory_exporter
       {sig_path = Storage.staged_theory_file stage (#logical action) ".sig",
        path = Path.concat(stage, "holbuild-export-theory.sml"),
@@ -1140,7 +1145,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents editing scan sp
        pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready, edit_parents = edit_parents, scan = scan}
   end
 
-val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE false false
+val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE false
 
 (* Set for the next run_theory_action on the same thread: the theory child
    exec-action or a local pipelined build started ahead of the action's
@@ -1361,7 +1366,7 @@ fun observing_script_failure observe run =
     (run () before script_failure := previous) handle e => (script_failure := previous; raise e)
   end
 
-fun write_probe_config policy (action : Base.theory_action)
+fun write_probe_config policy time_steps (action : Base.theory_action)
       {probe_config, probe_store, probe_points_dir, family, scan_family, scan_started, source_hash, probe_inputs, plumbing,
        depth, boundaries, termination_diagnostics, probe_attempt, lease} =
   let
@@ -1385,27 +1390,31 @@ fun write_probe_config policy (action : Base.theory_action)
                        "standalone_failed_prefix_depth=" ^
                          depth,
                        "tactic_spans=" ^
-                         String.concatWith ","
+                         (if time_steps orelse ProofSetup.probe_points_enabled policy then String.concatWith ","
                            (map (fn ({theorem_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.boundary) =>
                                    tactic_span theorem_start tactic_start tactic_end) boundaries @
                             map (fn ({definition_start, tactic_start, tactic_end, ...} : HolbuildTheoryCheckpoints.termination) =>
-                                   tactic_span definition_start tactic_start tactic_end) termination_diagnostics),
+                                   tactic_span definition_start tactic_start tactic_end) termination_diagnostics)
+                          else ""),
                        "attempt=" ^ probe_attempt,
                        "lease=" ^ lease])
   end
+
+exception ScriptFailure of string
 
 type verdict_event =
   {log : string, handles : string list, executions : string, parents : (string * string) list,
    failure : string option, scan : HolbuildStatus.scan_summary option}
 type verdict_observer =
-  {edit : bool, report_parents : bool, report : (unit -> unit) -> verdict_event -> unit,
-   scan_report : (string list -> unit) option, point_ready : (string list -> unit) option,
+  {edit : bool, report_parents : bool, time_steps : bool, report : (unit -> unit) -> verdict_event -> unit, scan_report : (string list -> unit) option,
+   point_ready : (string list -> unit) option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
 
 exception RetryCheckedHierarchy
 
-fun run_theory_action_once direct_resume check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure speculative_log cache_allowed policy tc root checkout checkpoint_root base_context resume (action : Base.theory_action)
+fun run_theory_action_once direct_resume check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure
+      (speculative_log : {log_dir : string, time_steps : bool} option) cache_allowed policy tc root checkout checkpoint_root base_context resume (action : Base.theory_action)
       {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
@@ -1430,7 +1439,9 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val failed_reported = ref false
     val marked = ProofSetup.probe_points_enabled policy
     val checked_evidence = ProofSetup.checked_evidence_enabled policy
-    val preparation_timing = not checked_evidence andalso ProofSetup.preparation_recheck ()
+    val time_steps = Option.map #time_steps on_verdict = SOME true orelse
+                     Option.map #time_steps speculative_log = SOME true
+    val preparation_timing = not checked_evidence andalso (ProofSetup.preparation_recheck () orelse time_steps)
     val recording = checked_evidence orelse preparation_timing
     val staged_source = Path.concat(stage, Path.file source_file)
     val child_policy = Path.concat(stage, "holbuild-child-policy.sml")
@@ -1459,7 +1470,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         end
     val script_active = Path.concat(stage, Base.script_active_file)
     val script_finished = Path.concat(stage, Base.script_finished_file)
-    val log_dir = getOpt (speculative_log, Storage.current_log_dir root (#package action) logical)
+    val log_dir = getOpt (Option.map #log_dir speculative_log, Storage.current_log_dir root (#package action) logical)
     val checkpoint_base = action_checkpoint_base checkpoint_root action
     val deps_key = #deps_key action
     val deps_loaded = Storage.deps_loaded_path checkpoint_base deps_key
@@ -1470,7 +1481,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val attached = take_attached_child ()
     val preloaded = take_preloaded_child ()
     val _ = if Option.isSome attached orelse Option.isSome preloaded then ()
-            else prepare_theory_stage_with_verdict verdict_ready edit_parents editing scan speculative (ProofSetup.checks_only policy)
+            else prepare_theory_stage_with_verdict verdict_ready edit_parents scan speculative (ProofSetup.checks_only policy)
                    recording tc root action
     (* A script can read its own source even when the child runs only a suffix. *)
     val _ = Base.write_text staged_source original_source
@@ -1509,7 +1520,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         (Base.remove_tree probe_points_dir;
          Base.ensure_parent (Path.concat(probe_points_dir, "point"));
          Base.ensure_parent probe_config;
-         write_probe_config policy action
+         write_probe_config policy time_steps action
            {probe_config = probe_config, probe_store = probe_store, probe_points_dir = probe_points_dir,
             family = family, scan_family = scan_family, scan_started = LargeInt.toString scan_started,
             source_hash = source_hash, probe_inputs = probe_inputs, plumbing = plumbing,
@@ -1779,7 +1790,14 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       handle IO.Io _ => () | OS.SysErr _ => () | Base.Error _ => ()
     val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
     val execution_path = Path.concat (probe_points_dir, Base.proof_executions_file)
-    fun read_executions () = Base.read_proof_executions execution_path
+    val accepted_executions = ref NONE
+    fun read_executions () =
+      if marked then Base.read_proof_executions execution_path
+      else case !accepted_executions of
+          SOME rows => rows
+        | NONE =>
+            let val rows = Base.read_proof_executions execution_path
+            in accepted_executions := SOME rows; rows end
     fun read_probe_handles execution_block preview =
       let
         val overflow = Base.proof_log_footer_overflow
@@ -1798,7 +1816,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       end
     val prepared_probe_footer = ref NONE
     fun prepare_probe_footer () =
-      if not marked then ([], "")
+      if not marked then ([], if recording then read_executions () else "")
       else if isSome validate andalso not (!validated) then ([], "")
       else if isSome (!prepared_probe_footer) then ([], "")
       else
@@ -1824,28 +1842,35 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
           (handles, executions)
         end
       handle e => (Base.probe_storage_failed := true; raise e)
+    fun append_footer footer =
+      let val out = TextIO.openAppend build_log
+      in
+        (HolbuildBoundedOutput.text (out, footer)
+         handle e => ((TextIO.closeOut out handle _ => ()); raise e));
+        TextIO.closeOut out;
+        refresh_current_log ()
+      end
     fun finish_probe_points checked =
       if marked then
         (ignore (prepare_probe_footer ());
          Option.app (fn (footer, saves, handles) =>
-           let val _ = observe checked handles [] saves
-               val out = TextIO.openAppend build_log
-           in
-             (HolbuildBoundedOutput.text (out, footer)
-              handle e => ((TextIO.closeOut out handle _ => ()); raise e));
-             TextIO.closeOut out;
-             refresh_current_log ();
-             Base.proof_source := SOME (source_hash, deps_key)
-           end) (!prepared_probe_footer))
-      else if isSome observe_checked andalso checked then
-        let
-          val saves = point_saves ()
-          val continuations = publish_continuations probe_store family publish_chain ancestry probe_points_dir
-        in observe checked [] continuations saves end
-        handle IO.Io _ => () | OS.SysErr _ => () | Base.Error msg => Base.warn msg
-             | HolbuildFileLock.Error msg => Base.warn msg
-      else if preparation_timing andalso checked then report_declaration_timings ()
-      else ()
+           (observe checked handles [] saves;
+            append_footer footer;
+            Base.proof_source := SOME (source_hash, deps_key))) (!prepared_probe_footer))
+      else
+        (if time_steps then
+           let val executions = read_executions ()
+           in if executions = "" then () else append_footer (Base.proof_execution_block "" executions) end
+         else ();
+         if isSome observe_checked andalso checked then
+           let
+             val saves = point_saves ()
+             val continuations = publish_continuations probe_store family publish_chain ancestry probe_points_dir
+           in observe checked [] continuations saves end
+           handle IO.Io _ => () | OS.SysErr _ => () | Base.Error msg => Base.warn msg
+                | HolbuildFileLock.Error msg => Base.warn msg
+         else if preparation_timing andalso checked then report_declaration_timings ()
+         else ())
     fun describe_failure msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
       else if null boundaries andalso null termination_diagnostics andalso
@@ -1971,6 +1996,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             if done then () else (check_cancelled (); OS.Process.sleep (Time.fromMilliseconds 1); watch ())
           end
       in await_child watch child end
+    fun scan_failed () = scan andalso (Storage.file_exists scan_running orelse Storage.file_exists scan_stop)
     fun await_verdict ready failure_ready report child =
       let
         fun watch () =
@@ -2007,7 +2033,11 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             in Base.remove_file marker end
           else (OS.Process.sleep (Time.fromMilliseconds 1); watch ())
           end
-      in await_child watch child end
+      in
+        await_child watch child;
+        if !passed orelse !scan_index > 0 orelse scan_failed () then ()
+        else (finish_probe_points false; raise ScriptFailure "HOL exited before reaching the end of the script")
+      end
     (* Only a normal child on a checkpoint is eligible. A cold child can
        be waiting for the deps-heap capture during the same run. *)
     val on_ready =
@@ -2059,7 +2089,6 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
            SOME {status, ...} =>
              (case Posix.Process.fromStatus status of Posix.Process.W_EXITSTATUS code => code <> 0w0 | _ => false)
          | NONE => false)
-    fun scan_failed () = scan andalso (Storage.file_exists scan_running orelse Storage.file_exists scan_stop)
     fun script_failed () =
       scan_failed () orelse
       (Storage.file_exists script_active andalso not (Storage.file_exists probe_failure) andalso child_exited_with_error ())
@@ -2723,7 +2752,7 @@ fun reject_unmarked_target options node =
 (* An impure action never replays checkpoints: its script may compute
    different values on each run (a timestamp, a version string), and
    resuming past that code would restore the values of an earlier run. *)
-fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps, proof_scope, node_tactic_timeouts, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, ...} : ProofSetup.build_options) project node =
+fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps, proof_scope, node_tactic_timeouts, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, goal_differences, ...} : ProofSetup.build_options) project node =
   if HolbuildTacticTimeoutPolicy.includes_node proof_scope project node then
     let val timeout = effective_tactic_timeout proof_steps
                         (HolbuildTacticTimeoutPolicy.timeout_of node_tactic_timeouts (HolbuildBuildPlan.key node))
@@ -2742,7 +2771,8 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       trknl = trknl,
                       promote_preload = promote_preload,
                       check_only = check_only_node options node,
-                      probe_points = probe_points_node options node}
+                      probe_points = probe_points_node options node,
+                      goal_differences = proof_steps andalso goal_differences}
     end
   else
     ProofSetup.CheckpointPolicy {checkpoint = false,
@@ -2759,7 +2789,8 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       trknl = trknl,
                       promote_preload = promote_preload,
                       check_only = check_only_node options node,
-                      probe_points = (reject_unmarked_target options node; false)}
+                      probe_points = (reject_unmarked_target options node; false),
+                      goal_differences = false}
 
 fun node_cache_usable (options : ProofSetup.build_options) project node =
   TheoryCache.manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options)

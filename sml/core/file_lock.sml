@@ -108,7 +108,8 @@ fun acquire_path_wait check ltype path =
   in (wait_lock_fd check ltype fd; FileLock {fd = fd, path = path}) handle e => (close_fd fd; raise e) end
   handle OS.SysErr (msg, _) => raise Error ("could not acquire lock: " ^ path ^ ": " ^ msg)
 (* Blocks until no other process holds an exclusive lock on the path. *)
-fun acquire_shared_path_wait {path} = acquire_path_wait (fn () => ()) Posix.IO.F_RDLCK path
+fun acquire_shared_path_wait_checked check {path} = acquire_path_wait check Posix.IO.F_RDLCK path
+val acquire_shared_path_wait = acquire_shared_path_wait_checked (fn () => ())
 (* Blocks until no other process holds any lock on the path. *)
 fun acquire_exclusive_path_wait {path} = acquire_path_wait (fn () => ()) Posix.IO.F_WRLCK path
 fun release (FileLock {fd, ...}) = close_fd fd

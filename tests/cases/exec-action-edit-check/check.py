@@ -87,6 +87,7 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
                 assert on_failure is not None, payload
                 on_failure(json.loads(payload))
             else:
+                assert on_point is not None, "worker did not advertise edit-point-ready"
                 on_point(json.loads(payload))
             tag, payload = next_frame()
         if worker_failure:
@@ -117,13 +118,13 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
-         check_failed_point_timing=False, on_registered=lambda: None, request_extra=b"", on_failure=None,
-         on_point=lambda _: None):
+         check_failed_point_timing=False, goal_differences=False, on_registered=lambda: None, request_extra=b"", on_failure=None,
+         on_point=None):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
         record, checkout_root=PROJECT, action=seed.action, attempt=LEASE, invocation=str(identifier),
-        source=source, prepare=True,
+        source=source, prepare=True, goal_differences=goal_differences,
     )
     with tempfile.TemporaryDirectory(dir=ROOT, prefix="edit-") as directory, socket.socket(socket.AF_UNIX) as listener:
         work = Path(directory)
@@ -137,6 +138,10 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         listener.listen(1)
         env = {**os.environ, "HOLBUILD_CACHE": str(ROOT / cache), "HOLBUILD_PROBE_LEASE": str(identifier),
                "HOLBUILD_COMMAND_RECORD": str(work / "command.json"), "TMPDIR": str(WORKER_TMP)}
+        if on_point is not None:
+            env["HOLBUILD_EDIT_POINT_READY"] = "1"
+        else:
+            env.pop("HOLBUILD_EDIT_POINT_READY", None)
         if check_failed_point_timing or refuse_build:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
             env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
@@ -198,7 +203,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                 phases.add("passed_to_ready")
             assert set(publication["phases_ms"]) == phases
             result["publication"] = publication
-            result["registered"] = registered
+        result["registered"] = registered
     statistics = result["statistics"]
     assert set(statistics["phases_ms"]) == {
         "validate", "analyse", "select", "cone", "parents", "parents_precheck", "parents_recheck",
@@ -437,7 +442,9 @@ end = b"holbuild end all failed tactic input goals\n"
 start_at = ordinary_multi.index(header)
 end_at = ordinary_multi.index(end, start_at) + len(end)
 SCRIPT.write_bytes(multi_base)
-full_failure = edit(multi, multi_seed, "wide-goals", previous=multi_base)
+diff_seed = action_specs("--probes-may-follow", "--goal-differences", "BTheory")["editcheck:BTheory"]
+full_failure = edit(multi, diff_seed, "wide-goals", previous=multi_base)
+assert full_failure["registered"] == {"input_key": multi_spec.action, "spec_sha256": multi_spec.spec}
 SCRIPT.write_bytes(ORIGINAL)
 assert full_failure["verdict"] == "failed", full_failure
 assert len(full_failure["detail"]) <= 500 and "\n" not in full_failure["detail"]
@@ -445,6 +452,31 @@ assert "truncated after 4095 bytes" in full_failure["goal_log"]
 assert len(full_failure["goal_log"].encode()) > 500
 assert full_failure["goal_log"].encode() == ordinary_multi[start_at:end_at]
 assert full_failure["handles"]
+
+diff_source = multi.replace(
+    rb"T /\ T" + b"\nProof\n  CONJ_TAC",
+    rb"T ==> ((0:num) = 0 /\ (1:num) = 1)" + b"\nProof\n  disch_tac >> CONJ_TAC",
+)
+
+def diff_at_verdict(result):
+    assert result["verdict"] == "failed" and "two goals" in result["detail"], result
+    marker, = (ROOT / "wide-goals" / "action").glob(".holbuild/stage/*/*/holbuild-edit-failure-ready")
+    log, = (text for path in marker.parent.glob("*.log") if header in (text := path.read_bytes()))
+    count = log.index(b"holbuild failed tactic input goal count: ", log.index(header))
+    goals = log.index(b"holbuild failed tactic top input goal:\n", count)
+    report = log[log.index(header):log.index(b"\n", count) + 1] + log[goals:log.index(end) + len(end)]
+    assert result["goal_log"].encode() == report
+    assert b"holbuild goal 2 of 2:\nFirst 1 assumptions as in goal 1:\n" in report
+    assert b"1 = 1" in report and b"truncated" not in report
+
+SCRIPT.write_bytes(diff_source)
+diff_spec = action_specs("--probes-may-follow", "--goal-differences", "BTheory")["editcheck:BTheory"]
+SCRIPT.write_bytes(multi_base)
+diff_failure = edit(diff_source, multi_seed, "wide-goals", previous=multi_base,
+                    goal_differences=True, on_verdict=diff_at_verdict)
+assert diff_failure["registered"] == {"input_key": diff_spec.action, "spec_sha256": diff_spec.spec}
+SCRIPT.write_bytes(ORIGINAL)
+
 
 # A mutation inside the failing tactic rules out saving its proof state.
 mutated = ORIGINAL.replace(
@@ -831,9 +863,9 @@ Proof
 QED
 
 Theorem last:
-  T
+  T ==> ((0:num) = 0 /\\ (1:num) = 1)
 Proof
-  FAIL_TAC "third failure"
+  disch_tac >> CONJ_TAC >> FAIL_TAC "third failure"
 QED
 """
 SCRIPT.write_bytes(ORIGINAL)
@@ -858,7 +890,8 @@ def scan_point(frame):
 
 
 scan = edit(
-    scan_source + additional, b, "scan", request_extra=b"scan_failures=5\n", on_failure=scan_reports.append,
+    scan_source + additional, b, "scan", goal_differences=True,
+    request_extra=b"scan_failures=5\n", on_failure=scan_reports.append,
     on_point=scan_point,
 )
 assert scan["verdict"] == "failed" and scan["scan_stop"] == "end_of_file", scan
@@ -866,6 +899,8 @@ assert [(row["theorem"], row["assumed"]) for row in scan_reports] == [
     ("edited", []), ("another", ["edited"]), ("last", ["edited", "another"]),
 ], scan_reports
 assert scan["additional_failures"] == scan_reports[1:], scan
+assert "holbuild goal 2 of 2:" in scan_reports[-1]["goal_log"], scan_reports[-1]
+assert "holbuild goal 1 of 2:" not in scan_reports[-1]["goal_log"], scan_reports[-1]
 assert scan["handles"]
 assert scan_points == ["failed", "scan-failed", "scan-failed"], scan_points
 
