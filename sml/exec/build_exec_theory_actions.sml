@@ -74,6 +74,8 @@ fun action_stage root (action : Base.theory_action) =
 fun action_checkpoint_base checkpoint_root (action : Base.theory_action) =
   Storage.checkpoint_base_in checkpoint_root (#package action) (#relative_path action)
 
+fun first_scan_failure_log stage = Path.concat (stage, "holbuild-failure-scan/first.log")
+
 fun action_outputs root ({outputs = {sig_path, sml_path, data_path}, ...} : Base.theory_action) =
   {sig_path = Base.in_root root sig_path, sml_path = Base.in_root root sml_path,
    data_path = Base.in_root root data_path}
@@ -628,18 +630,25 @@ fun tree_digest dir =
 
 (* What the script can read of its run, besides its environment: the
    action's declared extra inputs, the contents of its scratch inputs and of
-   the tool cache it sees, and that cache's name.  The child digests its own
-   environment but for the variables listed here: those that name a path of
-   this run or are read only to run a build.  Poly stamps every save, so
+   the tool cache it sees, and that cache's name and local directory.
+   The child digests its own environment except for plumbing variables
+   that name a path of this run or are read only to run a build.  Poly stamps every save, so
    equal runs never give equal bytes; a point is one generation for as long
    as this is the same. *)
 fun probe_inputs tc (action : Base.theory_action) =
-  String.concatWith ","
-    ("holbuild-probe-inputs-v1" :: Base.exact_toolchain_key tc :: FS.fullPath (#holdir tc) ::
-     Option.getOpt (#inputs_key action, "") ::
-     Option.getOpt (!TheoryCache.tool_cache_name, "") ::
-     String.concatWith ";" (case !TheoryCache.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
-     map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths))
+  let
+    val local_cache =
+      case Storage.local_tool_cache_key () of
+          SOME key => ["tool-cache-dir=" ^ key]
+        | NONE => []
+  in
+    String.concatWith ","
+      ("holbuild-probe-inputs-v1" :: Base.exact_toolchain_key tc :: FS.fullPath (#holdir tc) ::
+       Option.getOpt (#inputs_key action, "") ::
+       Option.getOpt (!TheoryCache.tool_cache_name, "") ::
+       String.concatWith ";" (case !Base.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
+       map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths) @ local_cache)
+  end
 
 fun probe_run_inputs tc (action : Base.theory_action) =
   let val inputs = probe_inputs tc action
@@ -900,10 +909,11 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
   end
 
 fun failure_detail policy (action : Base.theory_action) source_text boundaries termination_diagnostics failure_output
-                   {message = msg, statement_source_matches} =
+                   {message = msg, statement_source_matches, primary_log, proof_reported} =
   let
     val source_file = #source_file action
-    val failure_output_path = TheoryCache.captured_output_path_option failure_output
+    val failure_output_path =
+      case primary_log of SOME _ => primary_log | NONE => TheoryCache.captured_output_path_option failure_output
     val goal_state =
       Option.mapPartial
         (HolbuildTheoryDiagnostics.summarize_goal_state_with_log_reference
@@ -911,7 +921,10 @@ fun failure_detail policy (action : Base.theory_action) source_text boundaries t
         failure_output_path
     val plan_position = Option.mapPartial HolbuildTheoryDiagnostics.plan_position_summary failure_output_path
     val trace_context = if ProofSetup.trace_steps policy then Option.mapPartial HolbuildTheoryDiagnostics.summarize_trace_steps failure_output_path else NONE
-    val static_error = Option.mapPartial (fn path => HolbuildTheoryDiagnostics.static_error_summary source_file source_text (String.fields (fn c => c = #"\n") (Base.read_text path))) failure_output_path
+    val static_error =
+      if proof_reported then NONE
+      else Option.mapPartial (fn path => HolbuildTheoryDiagnostics.static_error_summary source_file source_text
+        (String.fields (fn c => c = #"\n") (Base.read_text path))) failure_output_path
     val source_context = Option.mapPartial
       (HolbuildTheoryDiagnostics.summarize_failed_fragment_source
          source_file source_text boundaries termination_diagnostics)
@@ -1021,7 +1034,7 @@ fun theory_name_from_logical logical =
 
 (* Callers prepare the stage before choosing the final dependency context,
    so staged files here must not depend on parent outputs. *)
-fun prepare_theory_stage_with_verdict verdict_ready edit_parents editing speculative check_only time_declarations tc root (action : Base.theory_action) =
+fun prepare_theory_stage_with_verdict verdict_ready edit_parents editing scan speculative check_only time_declarations tc root (action : Base.theory_action) =
   let
     val stage_root = Storage.stage_root_at root (#input_key action)
     val stage = action_stage root action
@@ -1043,7 +1056,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents editing specula
     List.app stage_input (#inputs action);
     Base.write_child_policy_with {module_cache = not speculative orelse !Base.speculative_module_cache orelse HolbuildActionSandbox.active ()} tc
       (Path.concat(stage, "holbuild-child-policy.sml"));
-    Base.write_theory_script_start
+    Base.write_theory_script_start scan
       (if editing andalso not (isSome (Base.session_checkpoints ())) then NONE
        else Option.map (fn _ => theory_name_from_logical (#logical action)) verdict_ready)
       edit_parents time_declarations (Path.concat(stage, Base.script_start_file)) (#source_file action);
@@ -1052,10 +1065,10 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents editing specula
        path = Path.concat(stage, "holbuild-export-theory.sml"),
        parents_report = SOME (Path.concat(stage, "holbuild-theory-parents.txt")),
        mldeps_report = SOME (Path.concat(stage, "holbuild-theory-mldeps.txt")),
-       pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready, edit_parents = edit_parents}
+       pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready, edit_parents = edit_parents, scan = scan}
   end
 
-val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE false
+val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE false false
 
 (* Set for the next run_theory_action on the same thread: the theory child
    exec-action or a local pipelined build started ahead of the action's
@@ -1256,6 +1269,7 @@ fun start_in_background f =
                 until_returned ())
       in
         locked (fn () => stopped := true);
+        HolbuildProcessGroup.kill_thread_children thread;
         ignore (Thread.fork (until_returned, []))
       end
   in
@@ -1309,9 +1323,9 @@ fun write_probe_config policy (action : Base.theory_action)
 
 type verdict_event =
   {log : string, handles : string list, executions : string, parents : (string * string) list,
-   failure : string option}
+   failure : string option, scan : HolbuildStatus.scan_summary option}
 type verdict_observer =
-  {edit : bool, report_parents : bool, report : verdict_event -> unit,
+  {edit : bool, report_parents : bool, report : verdict_event -> unit, scan_report : (string list -> unit) option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
 
@@ -1352,6 +1366,21 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val parents_report = Path.concat(stage, "holbuild-theory-parents.txt")
     val mldeps_report = Path.concat(stage, "holbuild-theory-mldeps.txt")
     val timeout_marker = Path.concat(stage, "holbuild-tactic-timeout.txt")
+    val scan = not speculative andalso isSome (ProofSetup.scan_failures policy)
+    val scan_primary_log = first_scan_failure_log stage
+    val scan_dir = Path.dir scan_primary_log
+    val scan_deadline = Path.concat (scan_dir, "deadline")
+    val scan_stop = Path.concat (scan_dir, "stop")
+    val scan_timed_out = ref false
+    val scan_summary = ref (NONE : HolbuildStatus.scan_summary option)
+    fun scan_expired () =
+      if not (Storage.file_exists scan_deadline) then false
+      else
+        let val deadline = valOf (LargeInt.fromString (Base.read_text scan_deadline))
+        in
+          if Time.toMicroseconds (Time.now ()) < deadline then false
+          else (scan_timed_out := true; true)
+        end
     val script_active = Path.concat(stage, Base.script_active_file)
     val script_finished = Path.concat(stage, Base.script_finished_file)
     val log_dir = getOpt (speculative_log, Storage.current_log_dir root (#package action) logical)
@@ -1365,7 +1394,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val attached = take_attached_child ()
     val preloaded = take_preloaded_child ()
     val _ = if Option.isSome attached orelse Option.isSome preloaded then ()
-            else prepare_theory_stage_with_verdict verdict_ready edit_parents editing speculative (ProofSetup.checks_only policy)
+            else prepare_theory_stage_with_verdict verdict_ready edit_parents editing scan speculative (ProofSetup.checks_only policy)
                    recording tc root action
     (* A script can read its own source even when the child runs only a suffix. *)
     val _ = Base.write_text staged_source original_source
@@ -1375,6 +1404,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         ensure_theorem_checkpoint_parents theorem_checkpoints
       else ()
     val _ = Base.remove_file timeout_marker
+    val _ = if scan then (Base.remove_tree scan_dir; Base.ensure_dir scan_dir) else ()
     val _ = if recording then (Base.remove_file script_active; Base.remove_file script_finished) else ()
     val probe_config = Path.concat(stage, Base.probe_config_file)
     val probe_store = Storage.share_store (Base.checkpoint_cache_root ())
@@ -1560,12 +1590,21 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
        dropped_checkpoints := !dropped_checkpoints + 1;
        Base.warn (discarding ^ " failed-prefix checkpoint after failed resume: " ^ path))
     fun checkpoint_failure_error msg =
-      let val failure_output = TheoryCache.checkpoint_failure_output log_dir stage
+      let
+        val failure_output = TheoryCache.checkpoint_failure_output log_dir stage
+        val proof_reported = scan andalso Storage.file_exists scan_primary_log
+        val continued = isSome (!scan_summary)
+        val primary_log =
+          if continued andalso proof_reported then SOME scan_primary_log else NONE
+        val detail = failure_detail policy action source_text boundaries termination_diagnostics failure_output
+                       {message = if continued then "hol run failed while building theory script" else msg,
+                        statement_source_matches = fn () => true, primary_log = primary_log,
+                        proof_reported = proof_reported}
       in
-        TheoryCache.error_with_captured_output
-          (failure_detail policy action source_text boundaries termination_diagnostics failure_output
-             {message = msg, statement_source_matches = fn () => true})
-          failure_output
+        if continued then
+          Base.ErrorWithDebugArtifacts
+            (detail, {log = #log (TheoryCache.captured_output_debug_artifacts failure_output), scan = !scan_summary})
+        else TheoryCache.error_with_captured_output detail failure_output
       end
     val build_log = Path.concat(stage, "holbuild-build.log")
     val validate = Option.mapPartial #validate on_verdict
@@ -1728,6 +1767,9 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               not (HolbuildTheoryDiagnostics.has_child_parse_error source_file msg)
       then Base.Error msg
       else checkpoint_failure_error msg
+    fun failure_message_text (Base.Error msg) = msg
+      | failure_message_text (Base.ErrorWithDebugArtifacts (msg, _)) = msg
+      | failure_message_text e = General.exnMessage e
     fun check_extra_outputs () =
       List.app
         (fn (declaration, staged) =>
@@ -1738,16 +1780,77 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               raise Base.Error ("declared extra output is not a file: " ^ declaration)
             else ())
         staged_extra_outputs
+    val scan_index = ref 0
+    val scan_rows = ref ([] : string list)
+    fun report_scan_failure child_done =
+      let
+        val event = Path.concat (scan_dir, Int.toString (!scan_index))
+        val pending = event ^ ".pending"
+        val path = if child_done andalso not (Storage.file_exists event) then pending else event
+      in
+        if not scan orelse not (Storage.file_exists path) then ()
+        else
+          let
+            val row = Base.read_text path
+            val start =
+              case String.fields (fn c => c = #"\t") row of
+                  _ :: decl :: left :: right :: tactic :: _ =>
+                    let val offset = valOf (Int.fromString decl)
+                        val step = valOf (Int.fromString left)
+                    in
+                      case List.find (fn (b : HolbuildTheoryCheckpoints.boundary) => #theorem_start b = offset) boundaries of
+                          SOME b => #offset (HolbuildTheoryDiagnostics.theorem_failure_span source_text b
+                                      (valOf (String.fromString tactic)) (step, valOf (Int.fromString right)))
+                        | NONE =>
+                            (case List.find (fn (t : HolbuildTheoryCheckpoints.termination) =>
+                                   #definition_start t = offset) termination_diagnostics of
+                                 SOME t => #tactic_start t + step
+                               | NONE => offset)
+                    end
+                | _ => raise Base.Error "invalid failure scan report"
+            val location = String.concatWith "\t"
+              [String.toString source_file, Int.toString (HolbuildTheoryDiagnostics.line_number_at source_text start),
+               Int.toString (HolbuildTheoryDiagnostics.column_number_at source_text start)]
+            val record = location ^ "\t" ^ row
+            val fields = HolbuildStatus.scan_failure_fields record
+            val _ = if !scan_index = 0 then Base.copy_binary build_log scan_primary_log
+                    else scan_rows := record :: !scan_rows
+            val _ = case Option.mapPartial #scan_report on_verdict of
+                        SOME report => report fields
+                      | NONE => if HolbuildStatus.json_mode () then HolbuildStatus.emit_json "proof_failure" fields
+                                else ()
+          in
+            scan_index := !scan_index + 1;
+            Base.remove_file pending;
+            Base.remove_file event
+          end
+      end
+    fun await_child watch child =
+      let
+        val _ = watch () handle e => (#stop child (); ignore (#wait child () handle _ => ((), Time.zeroTime)); raise e)
+      in ignore (#wait child ()) end
+    fun await_scan child =
+      let
+        fun watch () =
+          let val done = #done child ()
+          in
+            report_scan_failure done;
+            if done then () else (check_cancelled (); OS.Process.sleep (Time.fromMilliseconds 1); watch ())
+          end
+      in await_child watch child end
     fun await_verdict ready failure_ready report child =
       let
         fun watch () =
-          if #done child () then ()
+          let val done = #done child ()
+          in
+          report_scan_failure done;
+          if done then ()
           else if Storage.file_exists ready then
             let
               val _ = validate_attempt true edit_parents
               val (handles, executions) = prepare_probe_footer ()
               val _ = report {log = build_log, handles = handles, executions = executions,
-                              parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE}
+                              parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE, scan = NONE}
             in passed := true; Base.remove_file ready end
           else if Option.isSome failure_ready andalso Storage.file_exists (valOf failure_ready) then
             let
@@ -1759,21 +1862,21 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                   let
                     val parents = marker ^ ".parents"
                     val _ = validate_attempt false (SOME parents)
-                    val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
+                    val detail = failure_message_text (describe_failure msg)
                     val (handles, executions) = failure_footer (SOME (marker ^ ".handles"))
                   in
                     report {log = build_log, handles = handles, executions = executions,
-                            parents = current_parents parents, failure = SOME detail};
+                            parents = current_parents parents, failure = SOME detail, scan = NONE};
                     failed_reported := true
                   end
             in Base.remove_file marker end
           else (OS.Process.sleep (Time.fromMilliseconds 1); watch ())
-        val _ = watch () handle e => (#stop child (); ignore (#wait child () handle _ => ((), Time.zeroTime)); raise e)
-      in ignore (#wait child ()) end
+          end
+      in await_child watch child end
     (* Only a normal child on a checkpoint is eligible. A cold child can
        be waiting for the deps-heap capture during the same run. *)
     val on_ready =
-      if fresh_preload orelse speculative orelse ProofSetup.repl_on_failure policy orelse not (ProofSetup.checkpoint_saves_enabled policy) orelse
+      if scan orelse fresh_preload orelse speculative orelse ProofSetup.repl_on_failure policy orelse not (ProofSetup.checkpoint_saves_enabled policy) orelse
          ProofSetup.probe_points_enabled policy
       then NONE
       else early_failure
@@ -1821,8 +1924,28 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
            SOME {status, ...} =>
              (case Posix.Process.fromStatus status of Posix.Process.W_EXITSTATUS code => code <> 0w0 | _ => false)
          | NONE => false)
+    fun scan_failed () = scan andalso (Storage.file_exists scan_deadline orelse Storage.file_exists scan_stop)
     fun script_failed () =
-      Storage.file_exists script_active andalso not (Storage.file_exists probe_failure) andalso child_exited_with_error ()
+      scan_failed () orelse
+      (Storage.file_exists script_active andalso not (Storage.file_exists probe_failure) andalso child_exited_with_error ())
+    fun finish_scan_log () =
+      if not (scan_failed ()) then ()
+      else
+        let
+          val reason =
+            if Storage.file_exists scan_stop then Base.read_text scan_stop
+            else if !scan_timed_out then "limit"
+            else if isSome (Option.mapPartial (TheoryCache.death_signal o #status)
+                         (Option.mapPartial (fn child => #outcome (!child)) (!running_child))) then "interrupted"
+            else "ml_error"
+          val summary = SOME {reason = reason, failures = rev (!scan_rows)}
+          val out = TextIO.openAppend build_log
+        in
+          scan_summary := summary;
+          (HolbuildBoundedOutput.text (out, "\n" ^ HolbuildStatus.scan_summary_text summary) before TextIO.closeOut out)
+            handle e => (TextIO.closeOut out handle _ => (); raise e);
+          refresh_current_log ()
+        end
     fun run_child () =
       case attached of
           SOME join =>
@@ -1841,7 +1964,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             val observation = ref TheoryCache.unstarted_child
             val _ = track_child observation
             fun run ready =
-              TheoryCache.run_hol_files_to_log_with_failure ready observation tc
+              TheoryCache.run_hol_files_to_log_with_failure ready (if scan then SOME scan_expired else NONE) observation tc
               (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
                  (if List.exists (fn file => file = preload) (#files run_spec) then "cold"
                   else if TheoryCache.hol_context_path (#context run_spec) = deps_loaded then "deps"
@@ -1869,7 +1992,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                     val admission = observed_admission ()
                     val child = start_in_background (fn () => run (SOME (TheoryCache.PrefixFailure ready)))
                   in observe_failure ready (SOME report) admission child end
-              | NONE => run NONE
+              | NONE => if scan then await_scan (start_in_background (fn () => run NONE)) else run NONE
           end)
     (* Only a fresh preload saves the deps heap, and waits to hand it over. *)
     val captures = capture andalso fresh_preload
@@ -1880,24 +2003,26 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
        TheoryCache.validate_hol_context (#context run_spec);
        Base.detail_time_phase "build.exec.node.child_run"
          (fn () =>
-             ((if captures then with_deps_heap_capture (Base.module_store tc) deps_loaded run_child else run_child ())
+             (((if captures then with_deps_heap_capture (Base.module_store tc) deps_loaded run_child else run_child ());
+              if scan_failed () then raise Base.Error failure_message else ())
               before remove_promote_scratch ())
              handle e => (remove_promote_scratch (); raise e)))
       handle Base.Error msg =>
         (let
+           val _ = finish_scan_log ()
            val answered = !passed orelse !failed_reported
-           val invalid_state = not answered andalso invalid_state msg
-           val invalid_resume = not answered andalso invalid_resume msg
-           val invalid_prefix = if answered orelse invalid_state orelse invalid_resume then NONE else failed_prefix_to_discard msg
+           val invalid_state = not (answered orelse scan_failed ()) andalso invalid_state msg
+           val invalid_resume = not (answered orelse scan_failed ()) andalso invalid_resume msg
+           val invalid_prefix = if answered orelse scan_failed () orelse invalid_state orelse invalid_resume then NONE else failed_prefix_to_discard msg
            val checked = not invalid_state andalso not invalid_resume andalso not (isSome invalid_prefix) andalso
              (script_failed () orelse (Storage.file_exists script_finished andalso child_exited_with_error ()))
            fun report_failure ({report, ...} : verdict_observer, path) =
              let
-               val detail = case describe_failure msg of Base.Error text => text | e => General.exnMessage e
+               val detail = failure_message_text (describe_failure msg)
                val (handles, executions) = failure_footer NONE
              in
                report {log = build_log, handles = handles, executions = executions,
-                       parents = current_parents path, failure = SOME detail}
+                       parents = current_parents path, failure = SOME detail, scan = !scan_summary}
              end
          in
            (if !passed orelse invalid_state orelse invalid_resume orelse isSome invalid_prefix then ()
@@ -2469,6 +2594,7 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       proof_steps = proof_steps,
                       tactic_timeout = timeout,
                       heavy_tactic_timeout = heavy_budget heavy_tactic_timeout timeout,
+                      scan_failures = #scan_failures options,
                       trace_steps = proof_steps andalso trace_steps,
                       repl_on_failure = repl_on_failure,
                       trknl = trknl,
@@ -2486,6 +2612,7 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       proof_steps = false,
                       tactic_timeout = NONE,
                       heavy_tactic_timeout = NONE,
+                      scan_failures = NONE,
                       trace_steps = false,
                       repl_on_failure = false,
                       trknl = trknl,

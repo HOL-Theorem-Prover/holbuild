@@ -1349,12 +1349,35 @@ second_script.write_text(passing + 'val _ = delayed_load ("noSuch" ^ "Lib") hand
 session_run(second_root, second_cache, "--check-only", "--edit-base-sha", base_sha)
 assert list(objects.rglob("LocalLib.uo")), "caught missing load through a saved binding did not restore dependencies"
 remove_dependency_outputs()
+index.write_text(baseline_index)
+need_parent = second_root / ".holbuild/obj/src/ParentTheory.uo"
+second_script.write_text(failing_source + f'''
+val _ = delayed_load ("noSuch" ^ "Lib") handle Fail _ => ();
+Theorem scan_after:
+  T
+Proof
+  (if OS.FileSys.access ("{need_parent}", []) then FAIL_TAC "dependency installed"
+   else FAIL_TAC "dependency missing")
+QED
+''')
+scan_result = session_command(
+    second_root, second_cache, "run-theory", "--holdir", str(session_hol),
+    "--target", "SessionTheory", "--input-key", session_plan(second_root, second_cache),
+    "--event-fd", "1", marked, "--session-checkpoints", str(session),
+    "--check-only", "--edit-base-sha", base_sha, "--scan-failures", "5",
+)
+scan_events = [json.loads(line) for line in scan_result.stdout.splitlines()]
+scan_reports = [row for row in scan_events if row["type"] == "proof_failure"]
+scan_verdict, = [row for row in scan_events if row["type"] == "verdict"]
+assert scan_result.returncode == 1 and scan_verdict["resume_kind"] == "context", (scan_events, scan_result.stderr)
+assert [row["theorem"] for row in scan_reports] == ["second", "scan_after"], scan_events
+assert "dependency installed" in scan_reports[-1]["error"], scan_events
+remove_dependency_outputs()
 second_script.write_text(passing)
 index.write_text(baseline_index)
 
 session_manifest = second_root / "holproject.toml"
 session_manifest_text = session_manifest.read_text()
-need_parent = second_root / ".holbuild/obj/src/ParentTheory.uo"
 try:
     session_manifest.write_text(session_manifest_text.replace("[build]\n", "[build]\ninstall_dependencies_first = true\n"))
     second_script.write_text(passing + f'val _ = if OS.FileSys.access ("{need_parent}", []) then () '
@@ -1650,6 +1673,24 @@ val _ = Theory.export_theory ();
     assert events[1]["probe_points"] == [], events
 
     saved_gate.unlink()
+    before_late_failure = export_script.read_text()
+    export_sha = hashlib.sha256(export_script.read_bytes()).hexdigest()
+    export_script.write_text(before_late_failure + """
+Theorem late_failure: T
+Proof
+  FAIL_TAC "after explicit export"
+QED
+""")
+    export = plan_theory(target, marked)
+    events = run(target, export["input_key"], marked,
+                 "--session-checkpoints", str(temp / "export-session"), "--edit-base-sha", export_sha,
+                 "--scan-failures", "5", expected=1)
+    scan_events = [e for e in events if e["type"] in ("proof_failure", "verdict", "outputs")]
+    assert [e["type"] for e in scan_events] == ["proof_failure", "verdict"], events
+    assert scan_events[0]["theorem"] == "late_failure", events
+    assert not scan_events[1]["ok"] and scan_events[1]["scan_stop"] == "end_of_file", events
+    export_script.write_text(before_late_failure)
+
     export_lib.write_text(export_lib.read_text().replace(
         f'wait "{gate}"', 'raise Fail "test export failed"'))
     export = plan_theory(target, *flags)

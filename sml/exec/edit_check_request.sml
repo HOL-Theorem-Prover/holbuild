@@ -1,7 +1,7 @@
 structure HolbuildEditCheckRequest : sig
   type request =
     {theory : string, previous_action : string, file : string, source : string, previous_source : string,
-     record : string, prepare : bool, goal_differences : bool, attempt : string}
+     record : string, prepare : bool, goal_differences : bool, scan_failures : real option, attempt : string}
   type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit}
   datatype decline = StaleSeed | IneligibleSeed | SourceUnavailable | AnalysisFailed |
                      DependenciesChanged | ConeMissing | ConeChanged | ParentChanged | BuildInFlight
@@ -18,7 +18,7 @@ struct
 
   type request =
     {theory : string, previous_action : string, file : string, source : string, previous_source : string,
-     record : string, prepare : bool, goal_differences : bool, attempt : string}
+     record : string, prepare : bool, goal_differences : bool, scan_failures : real option, attempt : string}
   type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit}
 
   datatype decline = StaleSeed | IneligibleSeed | SourceUnavailable | AnalysisFailed |
@@ -34,6 +34,12 @@ struct
         case KV.find key fields of
             SOME value => value
           | NONE => raise Inputs.ActionFailed (Inputs.SpecRejected, "edit request is missing " ^ key)
+      val scan_failures =
+        Option.map (fn text =>
+          case HolbuildTheoryCacheManifest.parse_nonnegative_finite_real_text text of
+              SOME value => value
+            | NONE => raise Inputs.ActionFailed (Inputs.SpecRejected, "scan_failures must be a non-negative number"))
+          (KV.find "scan_failures" fields)
       val file = field "file"
       val source =
         case HolbuildFileUtil.hex_to_bytes (field "source") of
@@ -48,7 +54,7 @@ struct
        record = field "record", prepare = Inputs.spec_bool "prepare" (field "prepare"),
        goal_differences = Option.getOpt (Option.map (Inputs.spec_bool "goal_differences")
                                          (KV.find "goal_differences" fields), false),
-       attempt = attempt}
+       scan_failures = scan_failures, attempt = attempt}
     end
 
   fun eligible (spec : Inputs.action_spec) =

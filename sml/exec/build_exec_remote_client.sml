@@ -75,7 +75,7 @@ fun remote_proof_error policy (action : Base.theory_action) log
     TheoryCache.error_with_captured_output
       (heading ^ "\n" ^
        TheoryActions.failure_detail policy action source_text boundaries terminations
-         output {message = "hol run failed while building theory script",
+         output {message = "hol run failed while building theory script", primary_log = NONE, proof_reported = false,
                  statement_source_matches = fn () => HolbuildHash.string_sha256 source_text = source_sha256})
       output
   end
@@ -1312,7 +1312,7 @@ type run_selection = {contexts : run_context list, loads : run_load list, stages
 type run_request =
   {selection : run_selection, script : string, supports : string list,
    outputs : string list, timeout : int option, closure : bool, streams : bool,
-   inputs : HolbuildRunInputs.t list, check : fingerprint_check option}
+   inputs : HolbuildRunInputs.t list, toolchain_exact : string option, check : fingerprint_check option}
 
 datatype resolved_context = ToolchainContext of string | PlannedContext of HolbuildBuildPlan.node
 
@@ -1399,7 +1399,7 @@ fun run_selection command holdir theories {contexts, loads, stages} : run_select
       {contexts = contexts, loads = map load loads, stages = map stage stages}
   end
 
-fun run_request holdir {targets, script, supports, loads, outputs, timeout, closure, streams, stages, inputs} : run_request =
+fun run_request holdir {targets, script, supports, loads, outputs, timeout, closure, streams, stages, inputs, toolchain_exact} : run_request =
   let
     val outputs = map output_name outputs
     val selection = run_selection "run-action" holdir (fn () => toolchain_theories holdir)
@@ -1411,13 +1411,13 @@ fun run_request holdir {targets, script, supports, loads, outputs, timeout, clos
     else if length (Base.unique_strings outputs) <> length outputs then raise Base.Error "run-action: an --output is declared twice"
     else
       {selection = selection, script = script, supports = supports, outputs = Storage.sort_strings outputs,
-       timeout = timeout, closure = closure, streams = streams, inputs = inputs, check = NONE}
+       timeout = timeout, closure = closure, streams = streams, inputs = inputs, toolchain_exact = toolchain_exact, check = NONE}
   end
 
 fun fingerprint_request {script, supports, loads, targets, start, streams} : run_request =
   {selection = {contexts = [HolContext "boolTheory"], loads = map (PlannedLoad o qualified_name) loads, stages = []},
    script = script, supports = supports, outputs = if streams then [] else ["fingerprints", "report"],
-   timeout = NONE, closure = false, streams = streams, inputs = [],
+   timeout = NONE, closure = false, streams = streams, inputs = [], toolchain_exact = NONE,
    check = SOME {targets = map qualified_name targets, start = start}}
 
 fun run_stage_targets ({stages, ...} : run_selection) =
@@ -1529,7 +1529,7 @@ fun run_node_name node = Base.package node ^ ":" ^ Base.logical_name node
 (* Resolve contexts and hash their inputs once, independently of the cache
    transport that will supply the staged artifacts. *)
 fun prepare_runs tc project planned missing_theories probe
-                 ({selection = {contexts, loads, stages}, script, supports, outputs, timeout, closure, streams, inputs, check} : run_request) =
+                 ({selection = {contexts, loads, stages}, script, supports, outputs, timeout, closure, streams, inputs, toolchain_exact, check} : run_request) =
   let
     val _ =
       if HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc) then
@@ -1703,9 +1703,11 @@ fun prepare_runs tc project planned missing_theories probe
                 if Option.isSome (HolbuildBuildPlan.extra_inputs_key (#plan (the_plan ())) node)
                 then ["context-input-layout=package-v1"] else []
             | ToolchainContext _ => []
+        val exact_line = case toolchain_exact of SOME key => ["toolchain-exact=" ^ key] | NONE => []
         val run_text =
           KV.render
-            (["holbuild-run-v1", "toolchain=" ^ action_toolchain_key, key_line] @ input_layout @ run_text_tail)
+            (["holbuild-run-v1", "toolchain=" ^ action_toolchain_key] @ exact_line @
+             [key_line] @ input_layout @ run_text_tail)
         val run_key = HolbuildToolchain.hash_text run_text
         fun prepare load_closure =
           let

@@ -12,7 +12,7 @@ structure HolbuildHttp : sig
   val head: {headers: string list, timeout: int, url: string} -> result
   val head_refresh_mark: {headers: string list, timeout: int, url: string} -> result * bool
   val max_transfer_seconds: int
-  val put: {headers: string list, src: string, timeout: int, url: string} -> result
+  val put: (unit -> unit) option -> {headers: string list, src: string, timeout: int, url: string} -> result
   val refresh_mark_line: string -> bool
   val setup: {user: string option} -> unit
   val stream: (unit -> unit) option -> admission ->
@@ -673,8 +673,8 @@ fun head_refresh_mark request =
       (result, Foreign.Memory.get8 (mark, 0w0) = 0w1)
     end)
 
-fun put {url, src, headers, timeout} =
-  request NONE {url = url, timeout = timeout, files = fn run =>
+fun put check_active {url, src, headers, timeout} =
+  request check_active {url = url, timeout = timeout, files = fn run =>
     with_file src "rb" (fn input =>
       with_file "/dev/null" "wb" (fn sink =>
         with_header_list headers (fn header_list =>

@@ -3,7 +3,9 @@
 from base64 import b64decode
 from binascii import unhexlify
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
+from operator import is_
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -243,6 +245,7 @@ class _EditFields(BaseModel, extra="forbid"):
     source: str
     prepare: Literal["true", "false"]
     goal_differences: Literal["true", "false"] = "false"
+    scan_failures: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
 
 
 class EditRequest(_EditFields):
@@ -272,7 +275,12 @@ class EditRequest(_EditFields):
         return []
 
     def worker_text(self) -> str:
-        return self.text
+        if self.scan_failures is None:
+            return self.text
+        return "\n".join(
+            f"scan_failures={self.scan_failures}" if line.startswith("scan_failures=") else line
+            for line in self.text.split("\n")
+        )
 
 
 class EditStatistics(BaseModel):
@@ -344,6 +352,7 @@ class TheoryReady(_Publication):
     proof_attempt: Annotated[str, Field(pattern=r"^[0-9A-F]{16}$")]
     proof_deps: Digest
     heap_key: Digest | None = None
+    toolchain_exact: Digest | None = Field(default=None, exclude_if=partial(is_, None))
 
 
 class TheoryNotStored(_Publication):

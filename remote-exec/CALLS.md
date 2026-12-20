@@ -52,6 +52,9 @@ per line.
   to supply the SHA-256 producer key, its output name, and the file name.
   The coordinator waits for an in-flight producer and reads its cached
   manifest before admitting the call. It sends the worker the output hash.
+  For compiled modules, produce the output with `run-action --toolchain-exact`
+  using the marked build action's `toolchain_exact`. The producer key then
+  selects output compiled for that HOL executable and base state.
   Workers that support explicit loads can receive repeated `load=MODULE`
   lines in load order. The coordinator forwards these lines unchanged.
 - `cores` defaults to one. `limits` is the solver's limit text. `wall`
@@ -147,8 +150,10 @@ An edit check streams an `edit-result` frame with its verdict. A
 and `goal_log`, the ordinary goal report including its header and all rendered
 goals. An edit request with `goal_differences=true` shows later goals as
 differences from the first, as with `build --goal-differences`. The field
-defaults to `false`. A request with `goal_differences=true` returns
-`unavailable` if the seed spec names a holbuild release older than 0.15.88.
+defaults to `false`. Goal differences require a seed from holbuild 0.15.89
+or later. An older seed returns `unavailable` for a goal-differences edit
+without a failure scan. A requested scan reports its own driver version
+error.
 Follow the [coordinator rollout and rollback order](README.md#rolling-out-edit-check-goal-differences) before sending this field.
 An empty list or string denotes absent handles or goal output. Older drivers
 omit these fields. The verdict anchors calls to its revision and
@@ -160,6 +165,17 @@ returns HTTP 409 with `probe_publication_failed` on submission, or an
 `unavailable` tail with optional `detail` for a queued call. A newer edit
 verdict in the same checkout and theory makes the handles stale.
 
+An edit request may set `scan_failures` to a duration in seconds. Its seed
+must use a holbuild driver at version 0.15.89 or later. A worker
+streams an `edit-failure` JSON frame for each failed proof it finds during
+the scan, starting with the original failure. Later frames name the earlier
+failed theorems that were assumed and carry elapsed time in microseconds
+from the first failure. The final `edit-result` remains the verdict and
+includes `additional_failures` and `scan_stop`. On failure the usual first
+probe point is kept when eligible. Failed edits with this option skip shared
+checkpoint and tool publication, including when the first failure ends
+the check.
+
 After a `passed` verdict, the same HOL run finishes the ordinary build and the
 worker streams an `edit-publication` frame. Its JSON content has an
 `action` with the ordinary input key and one of these statuses.
@@ -167,7 +183,9 @@ worker streams an `edit-publication` frame. Its JSON content has an
 - `ready` means the theory was published. The `outputs` object contains
   the normalized theory data digest, hashes of the four theory interface
   files, and hashes of any declared extra outputs. Marked ordinary builds
-  report the same output identities.
+  report the same output identities. The optional `toolchain_exact` digest
+  identifies the HOL executable and base state. A waiting build completed by
+  the publication reports the edit lease, its proof source and the digest.
 - `not_stored` carries an `error`. The proof verdict and checked states
   remain available after an export or storage failure.
 

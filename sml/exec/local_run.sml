@@ -66,6 +66,7 @@ fun run check token with_chain tc (request : Client.run_request)
         val {text, files} = specification ()
         val spec = Runner.parse_run_spec text
         val _ = Runner.verify_run_spec spec
+        val _ = Runner.require_exact_toolchain tc (#toolchain_exact spec)
         val sources = List.foldl (fn (src, index) => Binarymap.insert (index, hash_file src, src))
                                  (Binarymap.mkDict String.compare) files
         fun fetch {hash, dst} =

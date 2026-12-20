@@ -58,6 +58,7 @@ EDITED_ACTION = "e" * 64
 REQUEST_SHA = "a" * 64
 CALL_CONTROL = '{"pending":true,"target":"saver","outcome":"on_host","off_host":false,"refused":false,"released":false}'
 CALL_SOURCE = '{"file":"' + "a" * 64 + '","deps":"' + "b" * 64 + '"}'
+PEER_PROOF_RECEIPT = f'{{"lease":"{ANCHOR_TOKEN}","source":{CALL_SOURCE},"toolchain_exact":"{REQUEST_SHA}"}}'
 
 
 
@@ -365,7 +366,10 @@ async def seed_calls(connection: sa.ext.asyncio.AsyncConnection, anchor_batch: U
     )
     await connection.execute(
         calls.STORE_SOURCE,
-        {"source_batch": anchor_batch, "token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE},
+        {
+            "source_batch": anchor_batch, "token": ANCHOR_TOKEN, "action": key(0),
+            "source": CALL_SOURCE, "toolchain_exact": REQUEST_SHA,
+        },
     )
     for call_id in (LEASED_CALL, RETAINED_CALL):
         await connection.execute(
@@ -676,7 +680,8 @@ STATEMENTS = [
     Statement(
         sql.FINISH_PEERS,
         lambda f: {"logs": ["log"], "proof_attempts": [None], "heap_keys": [None], "outputs": [None],
-                   "batch_id": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
+                   "proof_receipts": [PEER_PROOF_RECEIPT],
+                   "of_batch": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
         11_000,
     ),
     Statement(sql.RENEW_LEASE,
@@ -859,8 +864,14 @@ STATEMENTS = [
     Statement(calls.REQUEUE, lambda f: {"call_id": READY_CALL, "control": CALL_CONTROL}, 8),
     Statement(calls.RESULT_COUNT, lambda f: {}, 8),
     Statement(calls.SET_CONTROL, lambda f: {"call_id": READY_CALL, "control": CALL_CONTROL}, 8),
-    Statement(calls.STORE_SOURCE,
-              lambda f: {"source_batch": f.fresh, "token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 8),
+    Statement(
+        calls.STORE_SOURCE,
+        lambda f: {
+            "source_batch": f.fresh, "token": ANCHOR_TOKEN, "action": key(0),
+            "source": CALL_SOURCE, "toolchain_exact": REQUEST_SHA,
+        },
+        8,
+    ),
     Statement(calls.WORK_COUNTS, lambda f: {}, 40),
     # deadline
     Statement("SELECT EXISTS (SELECT 1 FROM leases WHERE batch_id = :id)", lambda f: {"id": f.fresh}, 100),

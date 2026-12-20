@@ -39,7 +39,7 @@ local
   fun run_contract (Proof.CheckpointPolicy
         {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target, checkpoint_seconds,
          proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl,
-         promote_preload, check_only, probe_points, goal_differences}) =
+         promote_preload, check_only, probe_points, goal_differences, ...}) =
     let
       val bool = Proof.bool_text
       val goal_format = if goal_differences then ["goal-differences"] else []
@@ -59,6 +59,8 @@ fun build_flags args =
       case (name, value) of
           ("--tactic-timeout", _) => Options.read_operand "--tactic-timeout requires SECONDS or none"
             (fn time => (if time = "none" then "0" else time) :: name :: kept)
+        | ("--scan-failures", _) => Options.read_operand "--scan-failures requires SECONDS"
+            (fn time => time :: name :: kept)
         | (_, NONE) => if List.exists (fn flag => flag = name) switches
                        then Options.Consume (name :: kept) else Options.Keep kept
         | _ => Options.Keep kept

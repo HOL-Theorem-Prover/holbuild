@@ -68,6 +68,7 @@ structure HolbuildTheoryCheckpoints : sig
      probe_points: bool,
      runtime_installed: bool,
      save_checkpoints: bool,
+     scan_failures: real option,
      share_failed_prefix: bool,
      source: string,
      source_name: string,
@@ -80,6 +81,7 @@ structure HolbuildTheoryCheckpoints : sig
      context_checkpoints: bool,
      heavy_tactic_timeout: real option,
      share_failed_prefix: bool,
+     scan_failures: real option,
      tactic_timeout: real option, termination_repl: string option, timeout_marker: string option, goal_differences: bool, trace_all: bool} -> string
   val save_context_line: bool -> {context_ok: string, context_path: string, label: string} -> string
   val skip_comment: string -> int -> int
@@ -182,7 +184,8 @@ fun save_context_line timed {label, context_path, context_ok} =
          ", ok_text = ", HolbuildToolchain.sml_string context_ok,
          ", depth = HolbuildRuntime.save_hierarchy_depth ()}"]
   in
-    if timed then "\nval _ = HolbuildProofRuntime.timed_hol_phase \"holsave\" (fn () => " ^ save ^ ");\n"
+    if timed then "\nval _ = HolbuildProofRuntime.save_declaration_context (fn () => " ^
+                  "HolbuildProofRuntime.timed_hol_phase \"holsave\" (fn () => " ^ save ^ "));\n"
     else "\nval _ = " ^ save ^ ";\n"
   end
 
@@ -245,7 +248,7 @@ fun declaration_timing_prelude timeout_marker =
      "val _ = HolbuildProbePoints.load (Option.map OS.Path.dir (" ^ option_string_sml timeout_marker ^ "));",
      "val _ = OS.Process.atExit HolbuildProbePoints.finish_declarations;"]
 
-fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, goal_differences, trace_all} =
+fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all} =
   ["val _ = HolbuildProofRuntime.install {checkpoint_enabled = " ^
      (if checkpoint_enabled then "true" else "false") ^
      ", context_checkpoints = " ^ (if context_checkpoints then "true" else "false") ^
@@ -258,7 +261,13 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
      ", plan_theorem = NONE : string option" ^
      ", goal_differences = " ^ Bool.toString goal_differences ^
      ", trace_all = " ^ (if trace_all then "true" else "false") ^
-     ", plan_only_marker = NONE : string option};"]
+     ", plan_only_marker = NONE : string option};"] @
+  (case (scan_failures, timeout_marker) of
+       (SOME seconds, SOME path) =>
+         ["val _ = HolbuildProofRuntime.install_scan " ^
+          HolbuildToolchain.sml_string (OS.Path.concat (OS.Path.dir path, "holbuild-failure-scan")) ^
+          " " ^ Real.toString seconds ^ ";"]
+     | _ => [])
 
 (* A process resuming from a heap that holds the save runtime starts its
    share of the theory's CPU time here, as loading checkpoint_save_runtime.sml
@@ -373,7 +382,7 @@ datatype deferral =
    after the script has run, where later bindings would shadow the
    theorem's; a theorem without them is not deferred, nor is a group with
    a block without them (build_exec's checkpoint_deferral). *)
-fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas}, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, goal_differences, trace_all, runtime_installed, defer} :
+fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas}, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all, runtime_installed, defer} :
                 {source : string, source_name : string, start_offset : int, checkpoints : checkpoint list,
                  declaration_checkpoints : declaration_checkpoint list,
                  terminations : termination list, declarations : declaration_scan, probe_points : bool, save_checkpoints : bool,
@@ -381,7 +390,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  checkpoint_seconds : real,
                  tactic_timeout : real option, heavy_tactic_timeout : real option,
                  timeout_marker : string option,
-                 termination_repl : string option,
+                 termination_repl : string option, scan_failures : real option,
                  goal_differences : bool,
                  trace_all : bool,
                  runtime_installed : bool,
@@ -436,6 +445,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
        heavy_tactic_timeout = heavy_tactic_timeout,
        timeout_marker = timeout_marker,
        termination_repl = termination_repl,
+       scan_failures = scan_failures,
        goal_differences = goal_differences, trace_all = trace_all}
     val proof_runtime =
       probe_points orelse not (null active_checkpoints andalso null active_terminations) orelse
