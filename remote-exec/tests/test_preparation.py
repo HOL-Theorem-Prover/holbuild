@@ -3,7 +3,6 @@ import fcntl
 import json
 import os
 import signal
-import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +13,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from remote_exec.worker.preparation import PreparationSource
-from remote_exec.worker import runner, telemetry
+from remote_exec.worker import runner
 from remote_exec.worker.runner import wait_for_memory
 from remote_exec.worker.telemetry import (
     CheckMemory,
@@ -180,24 +179,38 @@ def test_preparation_driver_exit_releases_its_descendants_lease(preparation_host
             os.killpg(pid, signal.SIGKILL)
 
 
-def test_failed_queued_receipt_leaves_no_runnable_wish(
+@pytest.mark.parametrize("directory", ["updates", "pending"])
+def test_failed_preparation_enqueue_leaves_no_runnable_wish(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
+    directory: str,
 ) -> None:
     h = preparation_host
     loop = h.queue("answering")
     claim = h.edit()
     loop.begin(claim)
     replace_file = Path.replace
+    recorded = False
 
-    def fail_receipt_write(path: Path, target: Path) -> Path:
-        if target.parent == loop.updates:
+    def fail_publish(path: Path, target: Path) -> Path:
+        nonlocal recorded
+        if target.parent == loop.pending:
+            assert recorded
+        if target.parent == loop.directory / directory:
             raise OSError(errno.ENOSPC, "disk full")
-        return replace_file(path, target)
+        result = replace_file(path, target)
+        recorded |= target.parent == loop.updates
+        return result
 
-    monkeypatch.setattr(Path, "replace", fail_receipt_write)
-    with pytest.raises(OSError, match="disk full"):
-        loop.enqueue(claim, PreparationSource(SOURCE, "accepted", h.spec), 3072)
+    monkeypatch.setattr(Path, "replace", fail_publish)
+    source = PreparationSource(SOURCE, "accepted", h.spec)
+    if directory == "updates":
+        with pytest.raises(OSError, match="disk full"):
+            loop.enqueue(claim, source, 3072)
+    else:
+        update = loop.enqueue(claim, source, 3072)
+        assert update is not None and update.preparation.state == "stopped"
+        assert h.terminal(claim)["reason"] == "unavailable"
     assert not list(loop.pending.iterdir())
 
 
@@ -314,7 +327,7 @@ def test_ordinary_preclaim_rechecks_when_the_preparation_disappears_between_samp
     assert after_release and time.monotonic() - began < 0.1
 
 
-def test_legacy_driver_reclaims_preparation_after_releasing_its_first_lease(
+def test_legacy_driver_has_no_preparation_to_wait_for(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -323,89 +336,23 @@ def test_legacy_driver_reclaims_preparation_after_releasing_its_first_lease(
     loop = h.queue("preparing")
     claim = h.edit()
     h.enqueue(loop, claim)
-    h.memory.lease(3 * GIB)
-    saw_first_lease = threading.Event()
-    held_admission = False
-    original_session = telemetry.lease_session
-
-    def session(name: str) -> int | None:
-        nonlocal held_admission
-        found = original_session(name)
-        if found == driver.pid:
-            with (h.memory.dir / "lock").open() as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    held_admission = True
-            saw_first_lease.set()
-        return found
-
-    monkeypatch.setattr(telemetry, "lease_session", session)
-    with (
-        legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain) as spawned,
-        subprocess.Popen(["sleep", "120"], start_new_session=True) as driver,
-    ):
-        try:
-            first_lease = h.memory.dir / f"lease-{driver.pid:x}"
-            with first_lease.open("w") as lease:
-                fcntl.flock(lease, fcntl.LOCK_EX)
-                lease.write(f"{3 * GIB}\n")
-                lease.flush()
-                spawned(driver)
-                assert saw_first_lease.wait(2) and held_admission
-            loop.start(h.releases)
-            wait_for_file(h.started)
-            h.memory.available(5 * GIB)
-            began = time.monotonic()
-            assert h.terminal(claim)["reason"] == "memory"
-            assert time.monotonic() - began < 0.1
-        finally:
-            driver.terminate()
-
-
-def test_legacy_check_does_not_count_its_own_pending_start(
-    preparation_host: PreparationHost,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    h = preparation_host
-    monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
-    loop = h.queue("preparing")
-    h.enqueue(loop, h.edit())
     loop.start(h.releases)
     wait_for_file(h.started)
-    h.memory.available(8 * GIB)
-    check = CheckMemory(str(h.root / "cooperate-check"))
-    samples: list[str | None] = []
-    observed = threading.Event()
-    sample = CheckMemory.shortfall
-
-    def shortfall(memory: CheckMemory, *, excluding: int | None = None) -> str | None:
-        result = sample(memory, excluding=excluding)
-        if excluding is not None:
-            samples.append(result)
-            observed.set()
-        return result
-
-    monkeypatch.setattr(CheckMemory, "shortfall", shortfall)
-    with (
-        legacy_preparation_wait(
-            "0.15.89",
-            str(check.directory),
-            3 * GIB,
-            loop.coordinator.drain,
-            checks_only=True,
-        ) as spawned,
-        subprocess.Popen(["sleep", "120"], start_new_session=True) as driver,
-    ):
-        try:
-            with check.reserve() as pending:
-                assert pending.refusal is None
-                pending.track(driver)
-            spawned(driver)
-            assert observed.wait(2) and samples[0] is None
-            assert not h.lease_free()
-        finally:
-            driver.terminate()
+    began = time.monotonic()
+    with legacy_preparation_wait("0.15.89", str(h.memory.dir), loop.coordinator.drain):
+        assert time.monotonic() - began < 0.1
+        assert h.lease_free()
+        assert h.terminal(claim)["reason"] == "memory"
+        h.started.unlink()
+        later = h.edit()
+        h.enqueue(loop, later)
+        loop.start(h.releases)
+        with SharedPreparationWait() as preparation:
+            assert not preparation.running()
+    loop.start(h.releases)
+    wait_for_file(h.started)
+    loop.stop_for_claim(None)
+    assert h.terminal(later)["reason"] == "foreground"
 
 
 def test_disk_recovery_stops_the_preparing_sibling_before_clearing_scratch(
@@ -602,6 +549,7 @@ def test_close_sends_all_disk_receipts_after_a_slow_success(
 
     report = loop.coordinator.report_preparation
     reports: set[str] = set()
+    limits: list[float] = []
     report_time = 0.0
     monkeypatch.setattr(
         "remote_exec.worker.preparation.time",
@@ -612,6 +560,8 @@ def test_close_sends_all_disk_receipts_after_a_slow_success(
         nonlocal report_time
         report(call, token, body, remaining=remaining)
         if json.loads(body)["preparation"]["state"] == "stopped":
+            assert remaining is not None
+            limits.append(remaining)
             if not reports:
                 report_time += 1.5
             reports.add(call)
@@ -620,6 +570,7 @@ def test_close_sends_all_disk_receipts_after_a_slow_success(
     loop.coordinator.drain.stop.set()
     loop.close()
     assert reports == {str(first.call_id), str(second.call_id)}
+    assert len(limits) == 2 and 0 < limits[1] <= limits[0] - 1.5
     assert all(h.terminal(claim)["reason"] == "drain" for claim in (first, second))
 
 
@@ -668,7 +619,7 @@ def test_lock_close_error_allows_the_next_preparation(preparation_host: Preparat
     assert h.terminal(following)["reason"] == "foreground"
 
 
-@pytest.mark.parametrize("path", ["check_wait", "check_admit", "legacy", "legacy_spawn"])
+@pytest.mark.parametrize("path", ["check_wait", "check_admit"])
 def test_other_foreground_admissions_reclaim_preparation_memory(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
@@ -682,65 +633,74 @@ def test_other_foreground_admissions_reclaim_preparation_memory(
     loop.start(h.releases)
     wait_for_file(h.started)
     check = CheckMemory(str(h.root / "cooperate-check"))
-    if path in ("legacy", "legacy_spawn"):
-        (h.memory.dir / "budget").write_text(f"{6 * GIB}\n")
-        if path == "legacy_spawn":
-            with legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain) as spawned:
-                assert not h.lease_free()
-                with subprocess.Popen(["sleep", "120"], start_new_session=True) as older:
-                    try:
-                        spawned(older)
-                        h.memory.lease(3 * GIB)
-                        started = time.monotonic()
-                        assert h.terminal(claim)["reason"] == "memory"
-                        assert h.lease_free()
-                    finally:
-                        older.terminate()
-        else:
-            with legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain):
-                assert not h.lease_free()
-            h.memory.lease(3 * GIB)
-            started = time.monotonic()
-            with legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain):
-                assert h.lease_free()
+    h.memory.available(5 * GIB)
+    started = time.monotonic()
+    sampled_after_release = threading.Event()
+
+    def released_room() -> None:
+        while not h.lease_free():
+            time.sleep(0.001)
+        sampled = path != "check_wait" or sampled_after_release.wait(0.3)
+        h.memory.available(8 * GIB)
+        assert sampled, "the waiter missed the preparation release"
+
+    if path == "check_wait":
+        read_shortfall = check.shortfall
+        preparation = SharedPreparationWait()
+        samples = 0
+
+        def shortfall() -> str | None:
+            nonlocal samples
+            why = read_shortfall()
+            if why is not None and not preparation.running():
+                samples += 1
+                if samples == 2:
+                    sampled_after_release.set()
+            return why
+
+        monkeypatch.setattr(check, "shortfall", shortfall)
+        concurrently(released_room, lambda: wait_for_memory(str(check.directory), 3 * GIB, check_memory=check))
     else:
-        h.memory.available(5 * GIB)
-        started = time.monotonic()
-        sampled_after_release = threading.Event()
 
-        def released_room() -> None:
-            while not h.lease_free():
-                time.sleep(0.001)
-            sampled = path != "check_wait" or sampled_after_release.wait(0.3)
-            h.memory.available(8 * GIB)
-            assert sampled, "the waiter missed the preparation release"
+        def reserve() -> None:
+            with check.reserve() as pending:
+                assert pending.refusal is None
+                pending.close()
 
-        if path == "check_wait":
-            read_shortfall = check.shortfall
-            preparation = SharedPreparationWait()
-            samples = 0
-
-            def shortfall() -> str | None:
-                nonlocal samples
-                why = read_shortfall()
-                if why is not None and not preparation.running():
-                    samples += 1
-                    if samples == 2:
-                        sampled_after_release.set()
-                return why
-
-            monkeypatch.setattr(check, "shortfall", shortfall)
-            concurrently(released_room, lambda: wait_for_memory(str(check.directory), 3 * GIB, check_memory=check))
-        else:
-
-            def reserve() -> None:
-                with check.reserve() as pending:
-                    assert pending.refusal is None
-                    pending.close()
-
-            concurrently(released_room, reserve)
+        concurrently(released_room, reserve)
     assert time.monotonic() - started < 0.1
     assert h.terminal(claim)["reason"] == "memory"
+
+
+def test_preparation_stops_when_the_coordinator_misses_its_running_reports(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    loop = h.queue("preparing")
+    monkeypatch.setattr("remote_exec.worker.preparation._REPORT_TTL_US", 750_000)
+    monkeypatch.setattr("remote_exec.worker.preparation._REPORT_INTERVAL_S", 0.05)
+    report = loop.coordinator.report_preparation
+    initial_report = threading.Event()
+    missed_report = threading.Event()
+
+    def report_during_outage(call: str, token: str, body: str, *, remaining: float | None = None) -> None:
+        running = json.loads(body)["preparation"]["state"] == "running"
+        if running and initial_report.is_set():
+            missed_report.set()
+            raise TimeoutError("coordinator unavailable")
+        report(call, token, body, remaining=remaining)
+        if running:
+            initial_report.set()
+
+    monkeypatch.setattr(loop.coordinator, "report_preparation", report_during_outage)
+    claim = h.edit()
+    h.enqueue(loop, claim)
+    loop.start(h.releases)
+    wait_for_file(h.started)
+    assert initial_report.wait(2) and missed_report.wait(2)
+    assert h.terminal(claim)["reason"] == "worker_lost"
+    assert h.lease_free()
 
 
 def test_never_started_wish_stops_without_a_deadline(

@@ -417,6 +417,9 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(
     receipt_path = f"/v1/calls/{call_id}/receipt"
     prepared = [{"file": digest, "host": "saver", "bytes": 4096, "state": "3" * 64}]
     record_path = f"{attempt_path(call_id, attempt)}/preparation"
+    for duration in ("NaN", "Infinity"):
+        invalid = {"preparation": {"state": "running", "worker_seconds": duration}}
+        assert (await http.post(record_path, json=invalid, headers=WORKER)).status_code == 422
     for state in ("queued", "running", "finished", "queued"):
         retained = prepared if state == "finished" else []
         update = {"preparation": {"state": state, "worker_seconds": 0.125, "retained": retained, "reason": None}}
@@ -483,7 +486,9 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(
         update = {"preparation": running if waiting else queued, field: time.time_ns() // 1000 - 1 if waiting else 1}
         assert (await http.post(lost_update, headers=WORKER, json=update)).status_code == 204
         lost_path = f"/v1/calls/{lost}/receipt"
-        before_report = (await http.get(lost_path, headers=CLIENT)).json()["preparation"]
+        async with lock_call(coordinator, lost):
+            response = await asyncio.wait_for(http.get(lost_path, headers=CLIENT), timeout=1)
+        before_report = response.json()["preparation"]
         if waiting:
             assert before_report == running
         else:

@@ -231,6 +231,7 @@ class PreparationQueue:
         self._deferred_updates: dict[tuple[str, str], PreparationUpdate] = {}
         self._report_wake = threading.Event()
         self._closing = threading.Event()
+        self._close_deadline: float | None = None
         self._worker = worker
         self._cooperate = None if cooperate_dir is None else Path(cooperate_dir).resolve()
         self._charge = child_charge(max_heap) // MIB
@@ -295,13 +296,11 @@ class PreparationQueue:
             elif not self._current(job):
                 reason = "newer_request"
             if reason is None:
-                pending = self.pending / key
-                _write(pending, job)
+                update = self._record(job, "queued")
                 try:
-                    update = self._record(job, "queued")
+                    _write(self.pending / key, job)
                 except OSError:
-                    pending.unlink()
-                    raise
+                    update = self._record(job, "stopped", reason="unavailable", defer_on_error=True)
             else:
                 update = self._record(job, "stopped", reason=reason)
         self._report()
@@ -419,6 +418,7 @@ class PreparationQueue:
             yield
 
     def close(self) -> None:
+        self._close_deadline = time.monotonic() + _CLOSE_REPORT_RETRY_S
         reason = "drain" if self.coordinator.drain.stop.is_set() else "idle_exit"
         active = self._active
         if active is not None:
@@ -540,14 +540,12 @@ class PreparationQueue:
                     self._reporter = None
 
     def _finish_reports(self) -> None:
-        deadline = time.monotonic() + _CLOSE_REPORT_RETRY_S
+        deadline = self._close_deadline
+        assert deadline is not None
         self._flush_deferred(deadline=deadline)
-        retry_seconds = deadline - time.monotonic()
-        # The initial disk pass still sends every report after a slow success.
         try:
-            if self._flush():
+            if self._flush(deadline=deadline):
                 return
-            deadline = time.monotonic() + retry_seconds
             while any(not path.name.startswith(".") for path in self.updates.iterdir()):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -559,6 +557,7 @@ class PreparationQueue:
             print(f"could not update edit preparation reports: {error}", file=sys.stderr)
 
     def _send_report(self, call: str, token: str, body: str, deadline: float | None) -> bool:
+        deadline = self._close_deadline if deadline is None else deadline
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
             return False
@@ -712,18 +711,34 @@ class PreparationQueue:
             file=sys.stderr,
         )
 
+    def _renew_report(self, job: _Job, now: float, began: float, last_report: float, expires: float) -> float | None:
+        report = self.updates / f"{job.call}.{job.token}"
+        with _locked(self._index_lock):
+            # The reporting loop removes this file after the coordinator acknowledges it.
+            if not report.exists():
+                expires = last_report + _REPORT_TTL_US / 1_000_000
+            if now >= expires:
+                return None
+            self._record(job, "running", seconds=now - began)
+        self._report()
+        return expires
+
     def _monitor(self, active: _Running, cooperate: Path, began: float) -> None:
-        next_report = began
+        last_report = next_report = began
+        report_expires = began + _REPORT_TTL_US / 1_000_000
         while active.running():
             stopped_at = time.monotonic()
             reason = self._stop_reason(active, cooperate)
             if reason is not None:
                 active.stop(reason)
                 return
-            if stopped_at >= next_report:
-                with _locked(self._index_lock):
-                    self._record(active.job, "running", seconds=stopped_at - began)
-                self._report()
+            if stopped_at >= min(next_report, report_expires):
+                expires = self._renew_report(active.job, stopped_at, began, last_report, report_expires)
+                if expires is None:
+                    active.stop("worker_lost")
+                    return
+                report_expires = expires
+                last_report = stopped_at
                 next_report = stopped_at + _REPORT_INTERVAL_S
             deadline = active.job.deadline_us
             delay = (

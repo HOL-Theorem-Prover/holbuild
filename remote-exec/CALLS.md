@@ -167,7 +167,8 @@ the reason and ends the hold without leasing work.
 
 The `preparation` object reports `state`, `worker_seconds`, `reason` and
 `retained`. Its state is `none`, `queued`, `running`, `finished` or
-`stopped`. The worker stops preparation at the request's wall deadline.
+`stopped`. The worker stops preparation at the request's wall deadline
+or when it cannot deliver running reports before they expire.
 After a deadline or report expiry, the last queued or running state stays
 visible for up to ten seconds while the worker reports final accounting.
 If no terminal report arrives in that time, the receipt shows a stop with

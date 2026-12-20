@@ -38,7 +38,6 @@ from .telemetry import (
     PendingStart,
     Phases,
     check_preparation_env,
-    child_charge,
     legacy_preparation_wait,
 )
 
@@ -418,16 +417,9 @@ def _drive(
             check_preparation_env(env)
         supports_handoff = tuple(map(int, head.version.split("."))) >= _FIRST_EDIT_HANDOFF_DRIVER_RELEASE
         with (
-            legacy_preparation_wait(
-                head.version,
-                cooperate_dir,
-                child_charge(heap),
-                releases.drain,
-                checks_only=checks_only,
-            ) as spawned,
+            legacy_preparation_wait(head.version, cooperate_dir, releases.drain),
             _driver(command, root, env, heap, attempt) as driver,
         ):
-            spawned(driver.process)
 
             def release_tail(admission: PendingStart | None) -> bool:
                 finished = supports_handoff and driver.finish_tail(attempt, lease, reaper, admission, scratch.cleanup)

@@ -44,15 +44,7 @@ async def read_call_receipt(engine: AsyncEngine, call_id: UUID) -> EditCallRecei
         await conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
         async with conn.begin():
             call = await _read_edit_call(conn, call_id)
-            now = _now_us()
-            if _unreported_stop(call.control.preparation, now) is None:
-                return await _receipt(conn, call_id, call, now)
-
-    # Wait for a report that was already committing before projecting a stop.
-    async with engine.begin() as conn:
-        if await conn.scalar(q.LOCK_CALL, {"call_id": call_id}) is None:
-            raise CallError("unknown_call", 404)
-        return await _receipt(conn, call_id, await _read_edit_call(conn, call_id), _now_us())
+            return await _receipt(conn, call_id, call, _now_us())
 
 
 async def _read_edit_call(conn: AsyncConnection, call_id: UUID) -> CallStatus:

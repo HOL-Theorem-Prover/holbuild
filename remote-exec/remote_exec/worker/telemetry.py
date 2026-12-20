@@ -262,74 +262,18 @@ class SharedPreparationWait:
         return self.waiter.recheck_after_yield(preparing)
 
 
-class _LegacyAdmission:
-    def __init__(self, directory: str, charge: int, *, checks_only: bool) -> None:
-        self.directory = Path(directory)
-        self.charge = charge
-        self.check = CheckMemory(directory) if checks_only else None
-        self.foreground = SharedPreparationWait()
-        self.local = ForegroundMemoryWait(self.directory)
-        self.stopped = threading.Event()
-        self.watcher: threading.Thread | None = None
-
-    def __enter__(self) -> "_LegacyAdmission":
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.stopped.set()
-        if self.watcher is not None:
-            self.watcher.join()
-        self._close_waiters()
-
-    def _close_waiters(self) -> None:
-        self.foreground.close()
-        self.local.close()
-
-    def request_yield(self, *, session: int | None = None) -> bool:
-        preparing = self.foreground.running()
-        shortage = self.check.shortfall(excluding=session) if self.check is not None else HostMemory.read(
-            str(self.directory)
-        ).shortfall(self.charge)
-        return shortage is not None and (
-            self.foreground.request_yield(observed=preparing)
-            or (self.check is None and self.local.request_yield(self.charge))
-        )
-
-    def spawned(self, process: subprocess.Popen[Any]) -> None:
-        self.watcher = threading.Thread(target=self._watch, args=(process,), daemon=True)
-        self.watcher.start()
-
-    def _watch(self, process: subprocess.Popen[Any]) -> None:
-        try:
-            while not self.stopped.is_set() and process.poll() is None:
-                leased = False
-                with contextlib.suppress(FileNotFoundError), _directory_lock(self.directory, existing=True):
-                    leased = _session_has_lease(self.directory, process.pid)
-                if leased:
-                    self._close_waiters()
-                    yielding = False
-                else:
-                    yielding = self.request_yield(session=process.pid)
-                delay = PREPARATION_POLL_SECONDS if yielding or self.foreground.running() else 0.05
-                self.stopped.wait(delay)
-        except (OSError, ValueError) as error:
-            print(f"could not watch older holbuild admission: {error}", file=sys.stderr)
-        finally:
-            self._close_waiters()
-
-
 @contextlib.contextmanager
-def legacy_preparation_wait(
-    version: str, cooperate_dir: str | None, charge: int, drain: lifecycle.Drain, *, checks_only: bool = False,
-) -> Iterator[Callable[[subprocess.Popen[Any]], None]]:
+def legacy_preparation_wait(version: str, cooperate_dir: str | None, drain: lifecycle.Drain) -> Iterator[None]:
     if cooperate_dir is None or tuple(map(int, version.split("."))) >= FIRST_PREPARATION_RELEASE:
-        yield lambda _: None
+        yield
         return
-    with _LegacyAdmission(cooperate_dir, charge, checks_only=checks_only) as admission:
-        while admission.request_yield():
+    # Older drivers cannot retry their reservation as soon as a preparation releases.
+    with SharedPreparationWait() as preparation:
+        preparation.request_yield(observed=True)
+        while preparation.running():
             if drain.stop.wait(PREPARATION_POLL_SECONDS):
                 raise lifecycle.DrainStopped()
-        yield admission.spawned
+        yield
 
 
 class CheckMemory:
@@ -355,24 +299,22 @@ class CheckMemory:
             finally:
                 Path(name).unlink(missing_ok=True)
 
-    def _shortfall(self, memory: HostMemory, excluding: int | None = None) -> str | None:
+    def _shortfall(self, memory: HostMemory) -> str | None:
         leases = list(_held_charges(self.directory.glob("lease-*")))
         sessions = {lease_session(lease.path.name) for lease in leases}
-        if excluding is not None and excluding in sessions:
-            return None
         starting = _starting_bytes(leases)
         for path, file in _locked_files(self.directory.glob("pending-start-*")):
             session = int(file.read())
             if session in sessions:
                 path.unlink()
-            elif session != excluding:
+            else:
                 starting += DEFAULT_CHARGE_MIB * MIB
         decision = start_memory_decision(memory.available, starting)
         return None if decision == "pass" else decision
 
-    def shortfall(self, *, excluding: int | None = None) -> str | None:
+    def shortfall(self) -> str | None:
         with _directory_lock(self.directory):
-            return self._shortfall(HostMemory.read(None), excluding)
+            return self._shortfall(HostMemory.read(None))
 
     @contextlib.contextmanager
     def reserve(self) -> Iterator["PendingStart"]:
