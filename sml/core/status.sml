@@ -62,6 +62,8 @@ structure HolbuildStatus : sig
   val scan_failure_fields : string -> string list
   val scan_summary_fields : scan_summary option -> string list
   val scan_summary_text : scan_summary option -> string
+  val scan_log_text : Position.int -> scan_summary option -> string
+  val scan_log_summary : string -> string list -> (int * scan_summary) option
   val source_location_from_lines: string list -> {file: string, line: int} option
   val start_node: t -> node_identity -> unit
   val suppressing_failures: (unit -> 'a) -> 'a
@@ -364,6 +366,7 @@ fun without_source_excerpts detail =
 
 val scan_failure_marker = "holbuild scanned failure: "
 val scan_stop_marker = "holbuild failure scan stopped: "
+val scan_prefix_marker = "holbuild first scan log bytes: "
 
 fun classify_failure ({scan, ...} : debug_artifacts) message =
   if isSome scan then "proof_failure"
@@ -480,6 +483,34 @@ fun scan_summary_fields NONE = []
 fun scan_summary_text NONE = ""
   | scan_summary_text (SOME ({reason, failures} : scan_summary)) =
       String.concat (map (fn row => scan_failure_marker ^ row ^ "\n") failures) ^ scan_stop_marker ^ reason ^ "\n"
+
+fun scan_log_text bytes summary =
+  scan_prefix_marker ^ Position.toString bytes ^ "\n" ^ scan_summary_text summary
+
+fun scan_log_summary source lines =
+  let
+    fun payload prefix line =
+      if String.isPrefix prefix line then SOME (String.extract (line, size prefix, NONE)) else NONE
+    fun failure row =
+      case String.fields (fn c => c = #"\t") row of
+          _ :: fields => String.concatWith "\t" (String.toString source :: fields)
+        | [] => row
+    fun read [] = NONE
+      | read (line :: rest) =
+          case Option.mapPartial Int.fromString (payload scan_prefix_marker line) of
+              NONE => read rest
+            | SOME bytes =>
+                (case first_some (payload scan_stop_marker) rest of
+                     NONE => NONE
+                   | SOME reason => SOME (bytes, {reason = reason,
+                       failures = map failure (List.mapPartial (payload scan_failure_marker) rest)}))
+  in
+    let
+      fun last [] found = found
+        | last (all as line :: rest) found =
+            last rest (if String.isPrefix scan_prefix_marker line then all else found)
+    in read (last lines []) end
+  end
 
 fun json_failure_fields _ ({confirmed = SOME {kind, source_file}, ...} : failure) =
       [json_string_field "kind" kind] @

@@ -1585,6 +1585,31 @@ Upgrade the coordinators and edit workers before depending on early calls.
 Before rolling back either component, stop submitting scan edits and let
 active scans and their calls finish or cancel them.
 
+### Following a scanning build
+
+An action spec can carry `option scan-failures=SECONDS`. The worker runs
+the plain failure scan and posts each report to
+`POST /v1/build-work/{batch_id}/{attempt_token}/frames/{seq}` before
+posting the action result. The body contains `source` with exact file and
+dependency digests and `frame` with the existing call frame encoding.
+The coordinator validates the live build lease, retains the frame in the
+batch's cursor order and announces it to followers on every replica.
+Workers can retry a frame at the same sequence number.
+
+Opted-in clients use `/v1/batches/{batch_id}/follow?cursor=N` for ordinary
+action and batch records plus the retained scan frames. A point-ready
+frame allows an exact-generation call from the scanning checkout on the
+saving host during the build. See [calls during a scanning build](CALLS.md#calls-during-a-scanning-build)
+for the frame and admission rules. The first failed proof remains the
+build failure. Later scan state serves only calls and never publishes a
+theory or shared checked state.
+
+Upgrade the coordinator replicas, then workers, then clients before
+enabling the option on fleet builds. To roll back, stop submitting opted-in
+builds and let active scans and their calls finish or cancel them before
+reverting to the previous release. The stream uses the existing retained
+frame table and needs no database migration.
+
 ## Local test fleet
 
 `local-fleet` runs a command against a private fleet built from one holbuild
@@ -1602,7 +1627,8 @@ on `PATH`; password authentication, since other accounts can reach its port),
 that checkout's coordinator, the test suite's cache server
 (`tests/fixtures/remote_cache_server.py`, which takes only requests carrying a
 generated credential, for the same reason) and N workers, each with its own
-cache, whose baked-releases root holds the checkout under its own version. An
+action cache root and a shared blob and checkpoint store for the common
+host. Their baked-releases root holds the checkout under its own version. An
 action runs the checkout's holbuild when the client that submitted it is that
 checkout's `bin/holbuild`, as `holbuild` on the command's `PATH` is; a client of
 another version makes the workers fetch and build that release. The command runs in a process group of its own with `LOCAL_FLEET_URL`,

@@ -51,7 +51,7 @@ in
    lets the theory build pipelined if its spec allows it; CHECKOUT
    (--checkout) names the client checkout whose failed-prefix record the
    host keeps (local_record_key). *)
-fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, cache_cap, share_heaps, deps_heap_only, toolchain, ahead_parents, pipeline,
+fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, scan_frames, cache_cap, share_heaps, deps_heap_only, toolchain, ahead_parents, pipeline,
                  last_host, checkout, answer_before_upload, cone_records, edit : Edit.observer option} =
   let
     val cancelled = ref false
@@ -73,7 +73,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val release_prefix_save = ref (fn () => ())
     val attempt_id = HolbuildTempPath.new_token ()
     val edit_request = Option.map #request edit
-    val scan_failures = Option.mapPartial #scan_failures edit_request
+    val edit_scan_failures = Option.mapPartial #scan_failures edit_request
+    val scan_sequence = ref 0
+    fun report_build_scan source deps kind fields =
+      let
+        val path = valOf result_file ^ ".scan-" ^ Int.toString (!scan_sequence)
+        val text = String.concatWith "\t" [kind, source, deps, Json.json_fields fields]
+      in
+        HolbuildFileUtil.write_text_atomic path text;
+        scan_sequence := !scan_sequence + 1
+      end
     val edit_admission_before = Cache.admission_totals ()
     val tools_first = ref (fn () => ())
     fun publish_tools_now () =
@@ -1061,6 +1070,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val spec = parse spec_text
         val _ = input_key := #input_key spec
         val _ = Inputs.verify_action_spec spec
+        val _ =
+          if isSome edit_request orelse not (isSome (#scan_failures spec)) then ()
+          else if not scan_frames orelse not (isSome result_file) then
+            Inputs.reject_spec "scan-failures requires a worker that follows scan frames"
+          else if #probe_points spec then
+            (case HolbuildCache.publish_blob cache
+               {hash = spec_sha256, src = OS.Path.concat (root, ".holbuild/action-spec")} of
+                 HolbuildCacheBackend.Published => ()
+               | HolbuildCacheBackend.AlreadyPresent => ()
+               | _ => raise Inputs.ActionFailed (Inputs.PublishFailure, "could not store the scan's action spec"))
+          else ()
         val _ = Option.app (fn ({emit, ...} : Edit.observer) =>
           let
             val hash = HolbuildHash.string_sha256 spec_text
@@ -1234,6 +1254,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            recorded cone, before the light hydrate's dependency walk. *)
         fun start_preload () =
           if not last_host orelse not share_heaps orelse deps_heap_only orelse #skip_checkpoints spec orelse #probe_points spec
+             orelse isSome (#scan_failures spec)
           then ()
           else
             let val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec NONE)
@@ -1557,7 +1578,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            phases := ("lightrerun", 1) :: !phases;
            build spec tc forced cutoff NONE false)
       in
-        if isSome scan_failures then (before_preload (); build spec tc forced cutoff NONE false)
+        if isSome edit_scan_failures orelse isSome (#scan_failures spec) then (before_preload (); build spec tc forced cutoff NONE false)
         else
           light_build ()
           handle LightRerun => rerun ()
@@ -1702,7 +1723,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec cutoff)
         val _ = note_heap_key_inputs tc spec cutoff action
         val _ = (cone_modules := NONE; Modules.store_missing_modules := NONE)
-        val policy = ProofSetup.with_scan_failures scan_failures (Inputs.spec_policy spec)
+        val policy = if isSome edit then ProofSetup.with_scan_failures edit_scan_failures (Inputs.spec_policy spec)
+                     else Inputs.spec_policy spec
         (* A local entry that didn't restore must not stand in for this
            build's when the publication is checked, and, as in a local
            build, its theory's checkpoints may hold parents other than
@@ -2011,6 +2033,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               case (shared, #heap restored, result_file) of
                   (SOME ctx, SOME heap, SOME _) =>
                     if answer_before_upload andalso not pipelined andalso not outlined andalso
+                       not (isSome (ProofSetup.scan_failures policy)) andalso
                        not (Option.isSome (!fallback)) andalso
                        (* The older publication tests pause before staging only. *)
                        not (Option.isSome (OS.Process.getEnv "HOLBUILD_TEST_SHARE_PAUSE")) andalso
@@ -2251,15 +2274,25 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                false)
                 val fields = if stored then Json.json_bool_field "local_spec" true :: fields else fields
               in emit "edit-point-ready" (Json.json_fields fields) end
+            val scan_observer =
+              if not (isSome edit) andalso isSome (ProofSetup.scan_failures policy) then
+                let
+                  val emit = report_build_scan (#sha256 (#source spec)) (#deps_key action)
+                in
+                  SOME {edit = false, report_parents = false, time_steps = false, report = NONE, validate = NONE,
+                    scan_report = SOME (emit "edit-failure"),
+                    point_ready = SOME (fn fields => emit "edit-point-ready" (Json.json_bool_field "local_spec" true :: fields))}
+                end
+              else NONE
             fun execute resume =
               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
-                (Option.map (fn {emit, ...} =>
-                  {edit = true, report_parents = true, time_steps = false, report = report_edit, validate = NONE,
+                (case edit of NONE => scan_observer | SOME {emit, ...} =>
+                  SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
                    scan_report = SOME (emit "edit-failure" o Json.json_fields),
                    point_ready =
                      if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
-                     then SOME (report_point emit) else NONE}) edit)
+                     then SOME (report_point emit) else NONE})
                 early_failure (if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE) true policy tc
                 root (getOpt (checkout, root)) checkpoint_root base_context resume action
                 {original_source = original_source, script_source = source_text, completion_checkout = checkout} checkpoints
@@ -2305,7 +2338,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 (finish_deps_heap_phases ();
                  Actions.set_attached_child NONE;
                  tools_first := (fn () => ());
-                 (if isSome scan_failures then () else
+                 (if isSome (ProofSetup.scan_failures policy) then () else
                  (deferred := (fn () =>
                    (publish_shared true (if isSome (!early_result) then Shared.PublishEarly else Shared.PublishNow);
                     publish_failed_tools ()));
@@ -2396,6 +2429,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           raise Inputs.ActionFailed (Inputs.AheadAbandoned, "a check-only action does not load ahead of its parents")
         else if #probe_points spec then
           raise Inputs.ActionFailed (Inputs.AheadAbandoned, "a marked action does not load ahead of its parents")
+        else if not pipelined andalso isSome (#scan_failures spec) then
+          raise Inputs.ActionFailed (Inputs.AheadAbandoned, "a plain failure scan waits for its parents")
         else load_ahead spec tc late pipelined
       end
     (* PIPELINED: the action builds pipelined, so it may load a late

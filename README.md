@@ -654,11 +654,13 @@ Local and fleet calls can replay to a proof visit, a declaration boundary or the
 end of a checked revision. An unsaved handle replays its location. Replay returns
 any new state generations it saves, which later calls can open directly.
 
-On a local build with both `--probes-may-follow` and `--scan-failures`, use
+On a build with both `--probes-may-follow` and `--scan-failures`, use
 `--json` to receive a `point_ready` event once each callable failure
 state is installed. The event contains the complete `handle` and the
 zero-based `failure_index` for the theory's `proof_failure` events.
-A local call can use the handle as soon as the event arrives.
+A call can use the handle as soon as the event arrives. Fleet events also
+identify the batch, action input key and attempt token. Fleet calls at
+these points must supply the checkout of the scanning build.
 
 Later failures have `kind=scan-failed` handles. Their states live on the
 host that ran the scan and are usable only by `holbuild call`. A newer
@@ -1487,7 +1489,7 @@ holbuild build --skip-checkpoints MyTheory
   `BV_DECIDE_TAC` (a bit-vector decision procedure that calls an external SAT
   solver), matched the same way, get twice the timeout (5 seconds at the 2.5
   second default).
-- `--scan-failures SECONDS` lets local `build` and `run-theory` report more failures
+- `--scan-failures SECONDS` lets `build` and `run-theory` report more failures
   after an ordinary theorem proof fails. The budget starts at the first
   failure and includes its normal diagnostic and checkpoint save. Later
   failures list which failed theorems they assumed. After the first failure,
@@ -1500,9 +1502,9 @@ holbuild build --skip-checkpoints MyTheory
   recorded as provenance. JSON builds emit
   `proof_failure` events as failures are found. The final failure includes
   `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
-  to scan when a pipelined attempt fails. The fleet batch protocol does
-  not carry this option, so `build --remote-exec` and `action-spec` reject it.
-  Local builds and sessions reject combinations with `--tool-cache` and
+  to scan when a pipelined attempt fails. Fleet builds with the option
+  receive live failure and point-ready events through the batch follow
+  stream. Builds and sessions reject combinations with `--tool-cache` and
   `--tool-cache-dir` to keep the scan from writing to a persistent tool cache.
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
   `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them

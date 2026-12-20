@@ -1158,12 +1158,8 @@ for script, seed, reason, evidence in (
     assert stopped["scan_stop"] == reason, stopped
     assert stopped["additional_failures"] == delayed_reports[1:], stopped
 
-rejected_spec = subprocess.run(
-    [BINARY, "--remote-cache", REMOTE, "action-spec", "--upload", "--scan-failures", "5", "BTheory"],
-    cwd=PROJECT, capture_output=True, text=True, timeout=30,
-)
-assert rejected_spec.returncode == 1 and "fleet batch protocol" in rejected_spec.stderr, rejected_spec
-assert not any(line.startswith("action ") for line in rejected_spec.stdout.splitlines()), rejected_spec
+scan_specs = action_specs("--scan-failures", "5", "BTheory")
+assert "editcheck:BTheory" in scan_specs, scan_specs
 
 
 # The checked theorem's suffix timing survives in the next revision.

@@ -163,7 +163,7 @@ fun command_text "build" =
     \  --proof-scope root|all (default: root)\n\
     \  --tactic-timeout SECONDS\n\
     \  --scan-failures SECONDS\n\
-    \      Continue a failed local proof check for diagnostics within SECONDS\n\
+    \      Continue a failed proof check for diagnostics within SECONDS\n\
     \      of its first failure. The build still fails and exports no theory.\n\
     \      Cannot be combined with --tool-cache.\n\
     \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\

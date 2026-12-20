@@ -281,6 +281,144 @@ async def test_ready_scan_point_can_run_before_its_edit_verdict(
     assert ordinary_again.status_code == {"edit": 409, "build": 201, "ahead": 201, "peer": 201}[superseder]
 
 
+@pytest.mark.parametrize("superseder", ["edit", "build"])
+async def test_build_scan_live_frames_pin_exact_point(http, cache, replica, coordinator, superseder: str) -> None:
+    checkout = spec("checkout")
+    seed = await save_point(http, cache, "seed", checkout=checkout)
+    name = "scanning build"
+    batch_id = await submit_text(http, batch_text([name], theories={name: "seed"}), checkout=checkout)
+    lease = await claim(http, host=asdict(make_host_report("saver")), accept_calls=True)
+    assert lease is not None and lease["batch_id"] == batch_id
+    point = Point(batch_id, lease["attempt_token"], name, file=spec("source"))
+    ordinary = point.request("fixture").splitlines()[1].removeprefix("handle=")
+    later = ordinary.replace("\tfamily=probe-", "\tkind=scan-failed\tfamily=probe-scan-")
+    later = later.replace(f"\tpoint={point.file}", f"\tpoint={spec('second failure')}")
+
+    def request(handle: str = later, owner: str = checkout) -> str:
+        return point.request(str(uuid4())).replace(ordinary, handle) + f"checkout={owner}\n"
+
+    async def stale(text: str) -> None:
+        response = await http.post("/v1/calls", content=text, headers=CLIENT)
+        assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
+
+    async def post(seq: int, kind: FrameKind, content: JsonValue) -> None:
+        response = await http.post(
+            f"/v1/build-work/{batch_id}/{point.attempt}/frames/{seq}",
+            headers=WORKER,
+            json={
+                "source": {"file": point.file, "deps": point.deps},
+                "frame": {"kind": kind, "content": b64encode(json.dumps(content).encode()).decode()},
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["cursor"] == seq + 1
+
+    await stale(request())
+    await notify_backend(coordinator)
+    async with replica.stream("GET", f"/v1/batches/{batch_id}/follow", headers=CLIENT) as stream:
+        assert stream.status_code == 200
+        lines = stream.aiter_lines()
+        assert json.loads(await anext(lines))["state"] == "running"
+        await post(0, "edit-failure", {"theorem": "first", "assumed": []})
+
+        async def received(seq: int, kind: str) -> None:
+            async with asyncio.timeout(2):
+                frame = json.loads(await anext(lines))
+            assert frame["type"] == "scan-frame"
+            assert frame["input_key"] == input_key(name) and frame["attempt_token"] == point.attempt
+            assert frame["seq"] == seq and frame["cursor"] == seq + 1
+            assert frame["progress"]["frame"]["kind"] == kind
+
+        await received(0, "edit-failure")
+        await post(0, "edit-failure", {"theorem": "first", "assumed": []})
+        await post(1, "edit-point-ready", {"failure_index": 0, "handle": ordinary, "local_spec": True})
+        await received(1, "edit-point-ready")
+        await post(2, "edit-failure", {"theorem": "second", "assumed": ["first"]})
+        await received(2, "edit-failure")
+        await stale(request())
+        await post(3, "edit-point-ready", {"failure_index": 1, "handle": later, "local_spec": True})
+        await received(3, "edit-point-ready")
+
+    async with replica.stream("GET", f"/v1/batches/{batch_id}/follow?cursor=3", headers=CLIENT) as stream:
+        async with asyncio.timeout(2):
+            frame = json.loads(await anext(stream.aiter_lines()))
+        assert frame["cursor"] == 4 and frame["seq"] == 3
+
+    await stale(request(owner=spec("other checkout")))
+    await stale(request(later.replace(f"gen={point.deps}", f"gen={spec('unready')}")))
+    for handle in (ordinary, later):
+        admitted = await start_call(http, request(handle))
+        assert (await call_claim(http, "somewhere-else")).status_code == 204
+        response = await call_claim(http)
+        assert response.status_code == 200, response.text
+        grant = response.json()
+        assert grant["call_id"] == admitted and grant["source_attempt"] == point.attempt
+        assert grant["local_spec"] and not grant["off_host"]
+        assert grant["source_spec_sha256"] == spec(name) and grant["checkout"] == checkout
+        (await finish(http, admitted, grant["attempt_token"])).raise_for_status()
+    assert (await batch(http, batch_id))["state"] == "running"
+    record = result(
+        name,
+        "failed",
+        "proof",
+        proof_attempt="4EE47A86620A764F",
+        proof_source=f"{point.file} {point.deps}",
+    )
+    (await complete(http, point.attempt, record)).raise_for_status()
+    admitted = await start_call(http, request())
+    response = await call_claim(http)
+    assert response.json()["call_id"] == admitted
+    await finish(http, admitted, response.json()["attempt_token"])
+
+    if superseder == "build":
+        await claim_newer_build(http, spec("other checkout"))
+        admitted = await start_call(http, request())
+        response = await call_claim(http)
+        assert response.json()["call_id"] == admitted
+        await finish(http, admitted, response.json()["attempt_token"])
+        await claim_newer_build(http, checkout)
+    else:
+        source = b"newer edit"
+        file = sha256(source).hexdigest()
+        record = spec("record")
+        edit = await start_call(
+            http,
+            f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:seed\n"
+            f"action={input_key(seed.name)}\nattempt={seed.attempt}\ncheckout={checkout}\n"
+            f"record={record}\nfile={file}\nsource={source.hex()}\nprepare=false\n",
+        )
+        response = await call_claim(http, accept_edits=True)
+        grant = response.json()
+        assert grant["call_id"] == edit
+        for seq, kind, body in (
+            (0, "edit-build", {"input_key": input_key("edit"), "spec_sha256": spec("edit")}),
+            (
+                1,
+                "edit-result",
+                {
+                    "verdict": "failed",
+                    "file": file,
+                    "record": record,
+                    "action": input_key("edit"),
+                    "prepare": False,
+                    "detail": "failed",
+                    "execution_rows": "",
+                    "statistics": {"phases_ms": {}, "executions": 0},
+                },
+            ),
+        ):
+            response = await http.post(
+                f"{attempt_path(edit, grant['attempt_token'])}/frames/{seq}",
+                headers=WORKER,
+                json={"kind": kind, "content": b64encode(json.dumps(body).encode()).decode()},
+            )
+            response.raise_for_status()
+        (await finish(http, edit, grant["attempt_token"])).raise_for_status()
+
+    await stale(request())
+    await stale(request(ordinary))
+
+
 async def claim_newer_build(http: httpx.AsyncClient, checkout: str) -> None:
     name = "newer build " + checkout
     await submit_text(http, batch_text([name], theories={name: "seed"}), checkout=checkout)

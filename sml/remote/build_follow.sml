@@ -12,7 +12,7 @@ fun batch_running (HolbuildRemoteExec.Unfollowable _, _) = true
   | batch_running (HolbuildRemoteExec.Unreachable _, _) = true
   | batch_running _ = false
 
-fun collect url batch_id {on_done, note_failure, on_failure} =
+fun collect url batch_id {on_done, note_failure, on_failure, scan_sources} =
   let
     val logs = ref []
     (* Cancellation can omit the log from an earlier attempt. *)
@@ -30,7 +30,9 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
        case (state, failure, log) of
            ("failed", SOME kind, SOME sha) => on_failure (key, kind, sha)
          | _ => ())
-    val result = HolbuildToolchain.time_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change)
+    val follow = case scan_sources of NONE => HolbuildRemoteExec.follow
+                 | SOME sources => HolbuildRemoteExec.follow_scanning sources
+    val result = HolbuildToolchain.time_phase "remote_exec.follow" (fn () => follow url batch_id on_change)
   in
     {result = result, logs = rev (!logs), seen = !seen, misfit = !misfit}
   end
@@ -207,7 +209,8 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
           val {result, logs, seen, misfit} =
             collect url batch_id
               {on_done = note_done build_options node_with_input_key add, note_failure = note_first_failure,
-               on_failure = queue_failure}
+               on_failure = queue_failure,
+               scan_sources = if isSome (#scan_failures build_options) then SOME (Option.map Base.source_file o node_with_input_key) else NONE}
           val settled = HolbuildToolchain.time_phase "remote_exec.settled" stop_all
         in
           HolbuildToolchain.time_phase "remote_exec.report" (#drain early_pool);

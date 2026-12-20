@@ -89,6 +89,7 @@ class SpecHead:
     checkpoint_saves: bool
     checkpoint_target: bool
     text: bytes = field(repr=False)
+    scan_failures: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,7 +211,8 @@ class Releases:
         deps_key = deps_keys[0] if len(deps_keys) == 1 and SHA256.fullmatch(deps_keys[0]) else None
         head = lines[: lines.index("action-text")] if "action-text" in lines else lines
         saves = not {"option no-checkpoint-saves=true", "option skip-checkpoints=true"} & set(head)
-        return SpecHead(versions[0], deps_key, saves, "option checkpoint-target=true" in head, spec)
+        scan_failures = any(line.startswith("option scan-failures=") for line in head)
+        return SpecHead(versions[0], deps_key, saves, "option checkpoint-target=true" in head, spec, scan_failures)
 
     def _fetch_spec(self, spec_sha256: str) -> bytes | None:
         # A ring can fail over. Retry a lone node within the deadline, or until the worker drains.

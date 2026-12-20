@@ -71,7 +71,7 @@ type action_spec =
    outputs : {sig_path : string, sml_path : string, data_path : string},
    extra_outputs : string list,
    proof_steps : bool, tactic_timeout : real option,
-   heavy_tactic_timeout : real option option,
+   heavy_tactic_timeout : real option option, scan_failures : real option,
    theorem_checkpoints : bool, checkpoint_target : bool, skip_checkpoints : bool, promote_preload : bool,
    check_only : bool, no_checkpoint_saves : bool, probe_points : bool, goal_differences : bool,
    checkpoint_seconds : real, force : bool, trace_steps : bool,
@@ -244,6 +244,10 @@ fun parse_action_spec bundle text : action_spec =
      proof_steps = required_bool "proof-steps",
      tactic_timeout = tactic_timeout,
      heavy_tactic_timeout = heavy_tactic_timeout,
+     scan_failures = Option.map (fn text =>
+       case HolbuildTheoryCacheManifest.parse_nonnegative_finite_real_text text of
+           SOME seconds => seconds
+         | NONE => reject_spec "malformed option scan-failures") (find_option "scan-failures"),
      theorem_checkpoints = optional_bool "theorem-checkpoints" true,
      checkpoint_target = optional_bool "checkpoint-target" false,
      skip_checkpoints = optional_bool "skip-checkpoints" false,
@@ -325,6 +329,8 @@ fun verify_action_spec_for fleet (spec : action_spec) =
     check (#runtime spec = ProofSetup.runtime_identity ()) "spec is for different holbuild runtime sources";
     check (#kernel (#toolchain spec) = "stdknl") "spec is for a tracing kernel";
     check (not (#trace_steps spec) orelse #proof_steps spec) "trace-steps requires proof-steps";
+    check (not (isSome (#scan_failures spec)) orelse (#proof_steps spec andalso not (isSome (#tool_cache spec))))
+      "scan-failures requires proof-steps and excludes a persistent tool cache";
     check (not (#goal_differences spec) orelse #proof_steps spec) "goal-differences requires proof-steps";
     check (not (#probe_points spec) orelse (#proof_steps spec andalso not (#no_checkpoint_saves spec)))
       "probes-may-follow requires proof-steps and checkpoint saves";
@@ -460,7 +466,7 @@ fun spec_theory_action root (spec : action_spec) {deps_key, loads} : Base.theory
 fun spec_policy (spec : action_spec) =
   let val timeout = Actions.effective_tactic_timeout (#proof_steps spec) (#tactic_timeout spec)
   in
-  ProofSetup.CheckpointPolicy {scan_failures = NONE, checkpoint = not (#skip_checkpoints spec),
+  ProofSetup.CheckpointPolicy {scan_failures = #scan_failures spec, checkpoint = not (#skip_checkpoints spec),
                     theorem_checkpoints = not (#skip_checkpoints spec) andalso #theorem_checkpoints spec,
                     checkpoint_saves = not (#no_checkpoint_saves spec),
                     checkpoint_target = #checkpoint_target spec andalso not (#check_only spec),

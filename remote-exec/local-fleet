@@ -98,7 +98,7 @@ chmod 700 "$dir"
 # Checked again now that only its owner can write it. Creating logs/ claims the directory: of two runs
 # given the same one, only the first gets it.
 if [[ -n $(ls -A "$dir") ]] || ! mkdir "$dir/logs" 2>/dev/null; then not_empty; fi
-mkdir -p "$dir"/{home,remote,baked,releases,cooperate,client-cache,hol-toolchains,tables,tmp}
+mkdir -p "$dir"/{home,remote,baked,releases,cooperate,client-cache,hol-toolchains,worker-store,tables,tmp}
 ln -sfn "$tree" "$dir/baked/v$version"
 for t in "${toolchains[@]}"; do
   t=$(realpath "$t")
@@ -112,6 +112,13 @@ done
 for c in client-cache $(seq -f worker-cache-%g "$workers"); do
   mkdir -p "$dir/$c"
   ln -sfn "$dir/hol-toolchains" "$dir/$c/hol-toolchains"
+  if [[ $c == worker-cache-* ]]; then
+    # Workers advertise one host, so saved proof points and inline specs must be readable on all its slots.
+    mkdir -p "$dir/worker-store/"{checkpoint-store,blobs}
+    for shared in checkpoint-store blobs; do
+      ln -sfn "$dir/worker-store/$shared" "$dir/$c/$shared"
+    done
+  fi
 done
 if [[ -n $budget_mb ]]; then echo $((budget_mb * 1024 * 1024)) > "$dir/cooperate/budget"; fi
 
@@ -179,7 +186,7 @@ stop() {
     fi
   fi
   if ((!keep)); then
-    rm -rf "$dir"/{home,remote,worker-cache-*,client-cache,hol-toolchains,releases,tmp}
+    rm -rf "$dir"/{home,remote,worker-cache-*,client-cache,hol-toolchains,worker-store,releases,tmp}
     ((keep_pg)) || rm -rf "$dir/pg"
   fi
   echo "local-fleet: logs and tables in $dir" >&2

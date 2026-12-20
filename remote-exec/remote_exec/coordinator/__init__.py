@@ -34,6 +34,7 @@ from remote_exec.call_work import CallClaim
 from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, DepsHeapReport, Result, WorkerKind
 
 from . import records, sql
+from .build_scan import BuildScanProgress
 from .call_notifications import CallWaiter
 from .call_protocol import (
     CallError,
@@ -116,6 +117,7 @@ from .spans import TURNAROUND_SECONDS
 from .summary import CheckSummary, summarize
 
 __all__ = [
+    "BuildScanProgress",
     "ActionStatus",
     "CallClaim",
     "CallError",

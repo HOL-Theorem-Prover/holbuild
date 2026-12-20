@@ -181,6 +181,26 @@ fun json_string_field name text =
           end
   end
 
+fun decode_base64 error text =
+  let
+    fun digit c =
+      if c >= #"A" andalso c <= #"Z" then ord c - ord #"A"
+      else if c >= #"a" andalso c <= #"z" then ord c - ord #"a" + 26
+      else if Char.isDigit c then ord c - ord #"0" + 52
+      else case c of #"+" => 62 | #"/" => 63 | _ => raise error "invalid Base64 in a call frame"
+    val n = size text
+    val padding = if String.isSuffix "==" text then 2 else if String.isSuffix "=" text then 1 else 0
+    fun at i = digit (String.sub (text, i))
+    fun octet i =
+      let val start = 4 * (i div 3) + i mod 3
+          val scale = case i mod 3 of 0 => 4 | 1 => 16 | _ => 64
+      in chr ((at start * scale + at (start + 1) div (64 div scale)) mod 256) end
+  in
+    if n mod 4 <> 0 then raise error "invalid Base64 length in a call frame"
+    else CharVector.tabulate (3 * (n div 4) - padding, octet)
+  end
+
+
 (* The value of an integer field in one JSON object, as the coordinator
    writes it: NONE when the field is missing or not a number. *)
 fun json_int_field name text =
@@ -432,13 +452,14 @@ fun keep_inline_log sha hex =
    on a quiet stream, so a proxy doesn't close a healthy one for being
    idle.  The coordinator ends a batch at its deadline, so this ends too.  A failed
    batch comes with the action whose proof failed, when one did. *)
-fun follow_reporting report_events url batch_id (on_change : string * string * string option * string option * string option -> unit)
+fun follow_with_scan report_events scan_sources url batch_id (on_change : string * string * string option * string option * string option -> unit)
     : outcome * progress =
   let
     val followed_at = Time.now ()
     val _ = HolbuildOffline.require_online "follow a remote batch"
     val states = ref (Binarymap.mkDict String.compare)
     val sequence = ref 0
+    val scan_cursor = ref (0 : LargeInt.int)
     val names = ref (Binarymap.mkDict String.compare)
     val retried = ref (Binaryset.empty String.compare)
     val memory_retries = ref (Binarymap.mkDict String.compare)
@@ -485,6 +506,46 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
     (* A line cut off by a dropped connection, perhaps with curl's error
        after it, is no event. *)
     fun complete line = Substring.isSuffix "}" (Substring.dropr Char.isSpace (Substring.full line))
+    fun scan_frame line =
+      let
+        fun required name =
+          case json_string_field name line of
+              SOME value => value
+            | NONE => raise Fail ("missing " ^ name ^ " in scan frame")
+        val cursor = valOf (json_int_field "cursor" line)
+        val key = required "input_key"
+        val kind = required "kind"
+        val attempt = required "attempt_token"
+        val body = decode_base64 Fail (required "content")
+        val json = Substring.string (Substring.dropr Char.isSpace (Substring.full body))
+        val fields = String.substring (json, 1, size json - 2)
+        fun source_fields source =
+          let
+            val worker = valOf (json_string_field "source_file" json)
+            val prefix = HolbuildStatus.json_string_field "source_file" worker ^ ","
+            val rest = if String.isPrefix prefix fields then String.extract (fields, size prefix, NONE)
+                       else raise Fail "invalid failure scan source"
+          in HolbuildStatus.json_string_field "source_file" source ^ "," ^ rest end
+        val (event, fields) =
+          if kind = "edit-point-ready" then ("point_ready", fields)
+          else if kind = "edit-failure" then
+            ("proof_failure",
+             case Option.mapPartial (fn sources => sources key) scan_sources of
+                 SOME source => source_fields source
+               | NONE => fields)
+          else raise Fail ("unknown build scan frame " ^ kind)
+      in
+        if cursor <= !scan_cursor then false
+        else
+          (if HolbuildStatus.json_mode () then
+             HolbuildStatus.emit_json event
+               [HolbuildStatus.json_string_field "batch_id" batch_id,
+                HolbuildStatus.json_string_field "input_key" key,
+                HolbuildStatus.json_string_field "attempt_token" attempt, fields]
+           else ();
+           scan_cursor := cursor;
+           true)
+      end
     fun on_line outcome changed others line =
       case (if complete line then json_string_field "type" line else NONE) of
           SOME "action" =>
@@ -556,6 +617,8 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
                     end
                 | _ => ()
             end
+        | SOME "scan-frame" =>
+            if scan_frame line then changed := true else ()
         | SOME "batch" =>
             outcome :=
               SOME (case json_string_field "state" line of
@@ -573,7 +636,8 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
         val outcome : outcome option ref = ref NONE
         val changed = ref false
         val others : string list ref = ref []
-        val events = endpoint url ("/v1/batches/" ^ batch_id ^ "/events")
+        val events = endpoint url ("/v1/batches/" ^ batch_id ^
+          (if isSome scan_sources then "/follow?cursor=" ^ LargeInt.toString (!scan_cursor) else "/events"))
         val (lines, status) =
           case libcurl_headers () of
               SOME headers =>
@@ -644,7 +708,9 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
       total = Binarymap.numItems (!states)})
   end
 
+fun follow_reporting report_events = follow_with_scan report_events NONE
 val follow = follow_reporting true
+fun follow_scanning sources = follow_with_scan true (SOME sources)
 
 val interrupt_cancel_seconds = 5
 

@@ -71,13 +71,33 @@ fun remote_proof_error policy (action : Base.theory_action) log
       (if kind = "tactic-timeout" then "tactic timed out" else "proof failed") ^
       " on a remote worker while building " ^ #logical action
     val output = SOME (TheoryCache.RetainedLog log)
+    fun detail primary_log =
+      heading ^ "\n" ^
+      TheoryActions.failure_detail policy action source_text boundaries terminations
+        output {message = "hol run failed while building theory script", primary_log = primary_log,
+                proof_reported = isSome primary_log,
+                statement_source_matches = fn () => HolbuildHash.string_sha256 source_text = source_sha256}
+    val scan_log =
+      if isSome (ProofSetup.scan_failures policy) then
+        let val text = Base.read_text log
+        in Option.map (fn (bytes, summary) => (text, bytes, summary))
+             (HolbuildStatus.scan_log_summary (#source_file action) (String.fields (fn c => c = #"\n") text))
+        end
+      else NONE
   in
-    TheoryCache.error_with_captured_output
-      (heading ^ "\n" ^
-       TheoryActions.failure_detail policy action source_text boundaries terminations
-         output {message = "hol run failed while building theory script", primary_log = NONE, proof_reported = false,
-                 statement_source_matches = fn () => HolbuildHash.string_sha256 source_text = source_sha256})
-      output
+    case scan_log of
+        NONE => TheoryCache.error_with_captured_output (detail NONE) output
+      | SOME (text, bytes, summary) =>
+          let
+            val prefix_end = getOpt (HolbuildStatus.find_substring "... [holbuild: truncated " text, size text)
+            val primary = Base.temp_near log
+            val _ = Base.write_text primary (String.substring (text, 0, Int.max (0, Int.min (bytes, prefix_end))))
+            val message = (detail (SOME primary) handle e => (Base.remove_file primary; raise e))
+            val _ = Base.remove_file primary
+          in
+            Base.BuildFailure (HolbuildStatus.inferred_failure message
+              {log = #log (TheoryCache.captured_output_debug_artifacts output), scan = SOME summary})
+          end
   end
 
 (* Diagnose from the worker log without running HOL. Save it where a local
@@ -456,6 +476,9 @@ fun action_spec_parts spec_file bundle {root, plan, keys, deps_key, runtime, too
        (if pipeline then [bool_option "pipeline" true] else []) @
        (if install_dependencies_first then [bool_option "install-dependencies-first" true] else []) @
        (case !TheoryCache.tool_cache_name of SOME name => ["option tool-cache=" ^ name] | NONE => []) @
+       (case ProofSetup.scan_failures policy of
+            SOME seconds => ["option scan-failures=" ^ Real.toString seconds]
+          | NONE => []) @
        (if ProofSetup.goal_differences policy then [goal_differences_option] else []),
      timing = if Base.timing_source_loads () then [bool_option "source-load-timing" true] else [],
      files = map #from (#inputs action) @ library_files @ #files deps}

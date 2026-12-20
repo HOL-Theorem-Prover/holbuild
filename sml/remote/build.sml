@@ -87,7 +87,9 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
         val {result, logs, seen, misfit} =
           (HolbuildRemoteExec.while_followed url batch_id (fn () =>
              HolbuildRemoteBuildFollow.collect url batch_id
-               {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore})
+               {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore,
+                scan_sources = if isSome (#scan_failures spec) then
+                  SOME (fn key => if key = #input_key ready then SOME (#script ready) else NONE) else NONE})
            before ignore (#wait recording ()))
           handle e => (#stop recording (); #stop spans (); drop_ahead (#stop planning); raise e)
         val collected = {result = result, logs = logs, seen = seen, misfit = misfit, done = !done}
