@@ -1407,7 +1407,7 @@ async def test_claiming_and_revoking_ahead_read_each_actions_edges_by_key(
                 {**walk, "tier": "standard", "taken": [], "outlined_only": False},
             ),
             await pages(connection, sql.AHEAD_PARENTS, {**walk, "keys": children[:1]}),
-            await pages(connection, sql.REFRESH_AHEAD_CHILDREN, {"batch_id": batch_id, "key": "k0"}),
+            await pages(connection, sql.DECREMENT_AHEAD_CHILDREN, {"batch_id": batch_id, "key": "k0"}),
             await pages(connection, sql.REVOKE_AHEAD, {"batch_id": batch_id, "keys": ["k0"]}),
         ]
 

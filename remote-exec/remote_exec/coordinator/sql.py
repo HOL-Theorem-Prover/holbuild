@@ -18,6 +18,7 @@ _count_result = TypeAdapter(int)
 
 # Recompute remaining_deps of the selected waiting or ready actions from their parents' states; an action with
 # a parent that isn't done goes back to waiting.
+# Keep the state test out of partial index matching so the update can use both keys.
 REFRESH = """
 UPDATE actions c SET (remaining_deps, state, ready_at) = (
     SELECT n.remaining, CASE WHEN n.remaining > 0 THEN 'waiting' ELSE c.state END,
@@ -29,7 +30,7 @@ UPDATE actions c SET (remaining_deps, state, ready_at) = (
         ) <> 'done'
     ) n
 )
-WHERE c.batch_id = :batch_id AND c.input_key = ANY({selected}) AND c.state IN ('waiting', 'ready')
+WHERE c.batch_id = :batch_id AND c.input_key = ANY({selected}) AND (c.state IN ('waiting', 'ready')) IS TRUE
 """
 # The live leases of a worker other than the one it ``held``, claimed ``before`` a time: see
 # ``Coordinator.release_unheld``. A lease is claimed in the transaction that sets its action's ``last_claimed_at``.
@@ -550,21 +551,18 @@ async def count_waiting_ahead(conn: AsyncConnection, batch_id: UUID, outlined: l
 
 
 
-# Recount the parents not done of the running actions claimed ahead of :key that waited for one, returning the new
-# counts. REFRESH leaves running actions alone. :key's children are read once, by key, rather than per running
-# action claimed ahead, of which a batch may have 64.
-REFRESH_AHEAD_CHILDREN = sa.text("""
-UPDATE actions c SET remaining_deps = (
-    SELECT count(*) FROM edges e
-    WHERE e.batch_id = c.batch_id AND e.input_key = c.input_key AND (
-        SELECT p.state FROM actions p WHERE p.batch_id = e.batch_id AND p.input_key = e.parent_key
-    ) <> 'done'
-)
+# After LOCK_BUILT, a successful build accounts for one newly done edge per child.
+# Test state after key lookup to avoid a broad scan of a state-first partial index.
+_DECREMENT_CHILDREN = """
+UPDATE actions c SET remaining_deps = c.remaining_deps - 1
 WHERE c.batch_id = :batch_id AND c.input_key = ANY(ARRAY(
     SELECT input_key FROM edges WHERE batch_id = :batch_id AND parent_key = :key
-)) AND c.state = 'running' AND c.ahead = 'ahead' AND c.remaining_deps > 0
-RETURNING c.remaining_deps
-""")
+)) AND ({eligible}) IS TRUE
+"""
+DECREMENT_CHILDREN = sa.text(_DECREMENT_CHILDREN.format(eligible="c.state = 'waiting'"))
+DECREMENT_AHEAD_CHILDREN = sa.text(_DECREMENT_CHILDREN.format(
+    eligible="c.state = 'running' AND c.ahead = 'ahead' AND c.remaining_deps > 0",
+) + "RETURNING c.remaining_deps")
 
 
 # A retry or requeue revokes running ahead descendants without counting their attempts. A done ahead action
@@ -655,11 +653,17 @@ _PEER_ACTIONS = sa.select(
     r.action_batch == sa.any_(
         sa.func.array(sa.select(r.batch_id).where(r.batch_state == "running", r.batch_id != sa.bindparam("batch_id")).scalar_subquery())
     ),
-    r.action_class == "build",
-    r.action_state.in_(("waiting", "ready")),
 )
-PEERS = _PEER_ACTIONS.where(r.action_key == sa.bindparam("input_key"), r.action_spec == sa.bindparam("spec_sha256"))
-REVOKED_PEERS = _PEER_ACTIONS.where(sa.tuple_(r.action_key, r.action_spec).in_(sa.bindparam("keys", expanding=True)))
+_UNCLAIMED_BUILD = sa.and_(r.action_class == "build", r.action_state.in_(("waiting", "ready")))
+# The boolean test keeps PG17 from choosing a fleet-wide scan of the state-first partial index.
+PEERS = _PEER_ACTIONS.where(
+    _UNCLAIMED_BUILD.is_(True),
+    r.action_key == sa.bindparam("input_key"),
+    r.action_spec == sa.bindparam("spec_sha256"),
+)
+REVOKED_PEERS = _PEER_ACTIONS.where(
+    _UNCLAIMED_BUILD, sa.tuple_(r.action_key, r.action_spec).in_(sa.bindparam("keys", expanding=True)),
+)
 
 MAKE_READY = (
     r.actions.update()
@@ -760,7 +764,7 @@ EXPIRE_LEASE = _ending_lease.where(r.lease_expiry <= sa.func.now())
 # Lock a built action :key of batch :batch_id and its children, in key order, returning nothing. A build's result holds
 # its batch only shared (see Coordinator.complete), so builds of one batch finish at once: each takes every action
 # row it writes in this one statement and in one order, so no two wait on each other, a child claimed ahead included.
-# Its parents' recount then runs once the child's other parents that finished meanwhile committed, and sees them done.
+# Concurrent completions then decrement the child's dependency count under the same row lock.
 # Keys read by edges_parent; each row probed by primary key, the batch hidden from the planner as in
 # CLAIM_AHEAD_ACTION, since a batch inserted since the last statistics would have it read the whole batch.
 LOCK_BUILT = sa.text("""
