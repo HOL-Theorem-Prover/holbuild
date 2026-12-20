@@ -1073,9 +1073,10 @@ def wait_for_disk(
         return
     if before_wait is not None:
         before_wait()
-    with contextlib.nullcontext() if quiesce is None else quiesce():
-        if reaper is not None:
-            reaper.stop()
+    if reaper is not None:
+        reaper.stop()
+    hold = contextlib.nullcontext if quiesce is None else quiesce
+    with hold():
         cache = os.environ.get("HOLBUILD_CACHE")
         if cache:
             writer_roots: list[os.DirEntry[str]] = []
@@ -1089,21 +1090,22 @@ def wait_for_disk(
                     os.unlink(os.path.join(cache, records))
             for directory in ("action", "action-scratch", "parked", "action-parked", "tmp"):
                 remove_children(os.path.join(cache, directory))
-        logged = False
-        while disk_shortfall() is not None:
+    logged = False
+    while not drain.stop.is_set() and disk_shortfall() is not None:
+        with hold():
             sweep()
-            if drain.stop.is_set() or (why := disk_shortfall()) is None:
-                return
+        if drain.stop.is_set() or (why := disk_shortfall()) is None:
+            return
+        if not logged:
+            print(f"waiting for disk space before claiming: {why}", file=sys.stderr, flush=True)
+        try:
+            coordinator.report(tiers, worker)
+        except COORDINATOR_ERRORS as error:
             if not logged:
-                print(f"waiting for disk space before claiming: {why}", file=sys.stderr, flush=True)
-            try:
-                coordinator.report(tiers, worker)
-            except COORDINATOR_ERRORS as error:
-                if not logged:
-                    print(f"reporting the host failed: {error}", file=sys.stderr)
-            logged = True
-            if drain.stop.wait(DISK_POLL_SECONDS):
-                return
+                print(f"reporting the host failed: {error}", file=sys.stderr)
+        logged = True
+        if drain.stop.wait(DISK_POLL_SECONDS):
+            return
 
 
 def full_disk(error: Exception) -> str | None:

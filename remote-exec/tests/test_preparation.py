@@ -1,13 +1,16 @@
+import errno
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 from remote_exec.worker.preparation import PreparationSource
 from remote_exec.worker import runner
 from remote_exec.worker.runner import wait_for_memory
-from remote_exec.worker.telemetry import CheckMemory, HostTelemetry, legacy_preparation_wait
+from remote_exec.worker.telemetry import CheckMemory, HostTelemetry, SharedPreparationWait, legacy_preparation_wait
 from worker_host import GIB, wait_for_file
 from worker_preparation import SAVED, SOURCE, PreparationHost, concurrently
 
@@ -191,19 +194,58 @@ def test_disk_recovery_stops_the_preparing_sibling_before_clearing_scratch(
     monkeypatch.setattr(runner, "disk_shortfall", lambda: "disk full" if full else None)
 
     def sweep() -> None:
-        nonlocal full
-        full = False
         assert h.lease_free() and not input_file.exists()
 
-    runner.wait_for_disk(
-        current.coordinator.drain,
-        current.coordinator,
-        [],
-        "current",
-        sweep,
-        quiesce=current.quiesce_for_disk,
-    )
+    def recover_sibling() -> None:
+        nonlocal full
+        with sibling.quiesce_for_disk():
+            full = False
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def report(_tiers: list[str], _worker: str) -> None:
+            recovered = pool.submit(recover_sibling)
+            try:
+                recovered.result(timeout=2)
+            except TimeoutError:
+                pytest.fail("a sibling could not clean up while this worker was waiting")
+
+        monkeypatch.setattr(current.coordinator, "report", report)
+        runner.wait_for_disk(
+            current.coordinator.drain,
+            current.coordinator,
+            [],
+            "current",
+            sweep,
+            quiesce=current.quiesce_for_disk,
+        )
     assert h.terminal(claim)["reason"] == "disk"
+
+
+def test_disk_recovery_is_not_a_running_preparation(
+    preparation_host: PreparationHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = preparation_host
+    monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
+    loop = h.queue("recovering")
+    with loop.quiesce_for_disk(), SharedPreparationWait() as waiting:
+        assert not waiting.running()
+
+
+def test_a_failed_terminal_write_releases_the_preparing_slot(
+    preparation_host: PreparationHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = preparation_host
+    monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
+    loop = h.queue("preparing")
+    h.enqueue(loop, h.edit())
+    loop.start(h.releases)
+    wait_for_file(h.started)
+    with patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "disk full")) as write:
+        loop.close()
+    assert write.called
+    with SharedPreparationWait() as waiting:
+        assert not waiting.running()
 
 
 @pytest.mark.parametrize("path", ["check_wait", "check_admit", "legacy", "legacy_spawn"])

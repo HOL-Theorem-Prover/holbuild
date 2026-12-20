@@ -61,7 +61,8 @@ local
   open Foreign
   val libc = loadExecutable ()
   val flock_call = buildCall2 (getSymbol libc "flock", (cInt, cInt), cInt)
-  (* LOCK_EX and LOCK_NB have these values on Linux and the BSDs. *)
+  (* These flock operation values are shared by Linux and the BSDs. *)
+  val lock_sh = 1
   val lock_ex = 2
   val lock_nb = 4
   (* Foreign caches flock's address on the first call without synchronising,
@@ -69,17 +70,16 @@ local
      (HolbuildHttp has the details).  One call at a time; errno is read
      before unlocking. *)
   val flock_mutex = Mutex.mutex ()
-  fun flock fd =
+  fun flock mode fd =
     (Mutex.lock flock_mutex;
-     (if flock_call (SysWord.toInt (Posix.FileSys.fdToWord fd), lock_ex + lock_nb) = 0 then NONE
+     (if flock_call (SysWord.toInt (Posix.FileSys.fdToWord fd), mode + lock_nb) = 0 then NONE
       else SOME (Error.getLastError ()))
      before Mutex.unlock flock_mutex)
-in
   (* False when another descriptor holds the lock (EWOULDBLOCK, which is EAGAIN
      on Linux and the BSDs).  Any other failure, such as a filesystem without
      flock, raises: waiting would never end. *)
-  fun try_lock path fd =
-    case flock fd of
+  fun try_flock mode path fd =
+    case flock mode fd of
         NONE => true
       | SOME errno =>
           let val err = Error.fromWord errno
@@ -88,6 +88,9 @@ in
             then false
             else raise Error (path ^ ": flock: " ^ OS.errorMsg err)
           end
+in
+  val try_lock = try_flock lock_ex
+  val try_shared_lock = try_flock lock_sh
 end
 
 val file_mode =
@@ -520,7 +523,7 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
       case open_file path of
           NONE => false
         | SOME fd =>
-            (not (try_lock path fd) before close fd) handle e => (close fd; raise e)
+            (not (try_shared_lock path fd) before close fd) handle e => (close fd; raise e)
     fun ask_preparation_to_yield local_preparation =
       if isSome (!waiter) orelse (case mode of Try => true | _ => false) then ()
       else if local_preparation then waiter := SOME (create_waiter dir)

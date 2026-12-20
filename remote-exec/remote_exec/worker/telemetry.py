@@ -126,11 +126,12 @@ def lease_session(name: str) -> int | None:
     return None
 
 
-def _locked_files(paths: Iterator[Path]) -> Iterator[tuple[Path, IO[str]]]:
+def _locked_files(paths: Iterator[Path], *, shared: bool = False) -> Iterator[tuple[Path, IO[str]]]:
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     for path in paths:
         with contextlib.suppress(FileNotFoundError), path.open() as file:
             try:
-                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(file, mode | fcntl.LOCK_NB)
             except BlockingIOError:
                 yield path, file
 
@@ -170,7 +171,7 @@ def _shared_preparation_charge() -> int | None:
     if cache is None:
         return None
     lock = preparation_running_lock(preparation_directory(Path(cache)))
-    for _, file in _locked_files(iter((lock,))):
+    for _, file in _locked_files(iter((lock,)), shared=True):
         if (text := file.read().strip()).isdecimal():
             return int(text)
     return None
@@ -259,7 +260,7 @@ class SharedPreparationWait:
 
     def running(self) -> bool:
         return self.directory is not None and any(
-            True for _ in _locked_files(iter((preparation_running_lock(self.directory),)))
+            True for _ in _locked_files(iter((preparation_running_lock(self.directory),)), shared=True)
         )
 
     def request_yield(self, *, observed: bool = False) -> bool:

@@ -115,9 +115,9 @@ def _write(path: Path, value: _Job | PreparationUpdate | str) -> None:
 
 
 @contextlib.contextmanager
-def _locked(path: Path) -> Generator[None]:
+def _locked(path: Path, *, shared: bool = False) -> Generator[None]:
     with path.open("a") as file:
-        fcntl.flock(file, fcntl.LOCK_EX)
+        fcntl.flock(file, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
 
 
@@ -274,6 +274,7 @@ class PreparationQueue:
         if lock is None:
             return
         try:
+            lock.truncate(0)
             if self._recovering_disk():
                 return
             with _locked(self._index_lock):
@@ -289,7 +290,6 @@ class PreparationQueue:
                         self._record(job, "stopped", reason=reason)
                         self._report()
                     else:
-                        lock.truncate(0)
                         active = _Running(job, lock)
                         thread = threading.Thread(target=self._run, args=(active, releases, cooperate), daemon=True)
                         self._active = active
@@ -316,14 +316,15 @@ class PreparationQueue:
     def _reclaim_staging(self) -> None:
         for path in self._store.glob(f"{_STAGING_PREFIX}*.lease"):
             if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path)
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.rmtree(path)
 
     @contextlib.contextmanager
     def quiesce_for_disk(self) -> Generator[None]:
-        with _locked(self._disk_lock):
+        with _locked(self._disk_lock, shared=True):
             if (active := self._active) is not None:
                 active.stop("disk")
-            with _locked(self._running_lock):
+            with _locked(self._running_lock, shared=True):
                 self._reclaim_staging()
                 yield
 
@@ -505,12 +506,16 @@ class PreparationQueue:
         finally:
             reason = active.reason or status
             state = "finished" if reason == "finished" else "stopped"
-            with _locked(self._index_lock):
-                self._record(
-                    job, state, reason=None if state == "finished" else reason, seconds=seconds, retained=retained
-                )
-            active.lock.close()
-            self._active = None
+            try:
+                with _locked(self._index_lock):
+                    self._record(
+                        job, state, reason=None if state == "finished" else reason, seconds=seconds, retained=retained
+                    )
+            except OSError as error:
+                print(f"could not record edit preparation {job.call}: {error}", file=sys.stderr)
+            finally:
+                active.lock.close()
+                self._active = None
             self._report()
             print(
                 "holbuild-preparation-result-v1 "
