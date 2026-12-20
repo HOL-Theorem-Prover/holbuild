@@ -1830,8 +1830,14 @@ async def test_worker_reports_source_unavailable(
 
 @pytest.mark.parametrize(
     ("version", "edit_driver", "scan_requested"),
-    [("0.15.78", False, False), ("0.15.79", True, False), ("0.15.88", False, True)],
-    ids=["old-release", "supported-release", "scan-on-old-release"],
+    [
+        ("0.15.78", False, False),
+        ("0.15.79", True, False),
+        ("0.15.89", True, False),
+        ("0.15.89", False, True),
+        ("0.15.90", True, True),
+    ],
+    ids=["old-release", "supported-release", "ordinary-0.15.89", "scan-0.15.89", "scan-0.15.90"],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
     http: httpx.AsyncClient,
@@ -1863,7 +1869,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     claim = CallClaim.from_wire(response.json())
     assert str(claim.call_id) == call_id and claim.previous_source == point.file
     server.specs[claim.source_spec_sha256] = f"holbuild-version={version}\n"
-    if edit_driver:
+    if edit_driver or scan_requested:
         driver = Path(proof_call_driver.baked_root) / f"v{version}/bin/holbuild"
         driver.parent.mkdir(parents=True)
         driver.write_text("""#!/usr/bin/env python3
@@ -1926,7 +1932,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
             (tail,) = rows
             if scan_requested:
                 assert tail["outcome"] == "failed"
-                assert "failure scan" in tail["detail"] and "0.15.89" in tail["detail"]
+                assert "failure scan" in tail["detail"] and "0.15.90" in tail["detail"]
             else:
                 assert tail["outcome"] == "unavailable"
     finally:
