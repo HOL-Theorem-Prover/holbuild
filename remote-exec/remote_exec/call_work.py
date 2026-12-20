@@ -3,10 +3,9 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Literal
+from math import isfinite
+from typing import Literal
 from uuid import UUID
-
-from pydantic import Field, FiniteFloat
 
 from .formats import SHA256, FormatError
 
@@ -57,9 +56,13 @@ class PreparedState:
 @dataclass(frozen=True)
 class PreparationReceipt:
     state: PreparationState
-    worker_seconds: Annotated[FiniteFloat, Field(ge=0)] = 0.0
+    worker_seconds: float = 0.0
     retained: list[PreparedState] = field(default_factory=list)
     reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.worker_seconds) or self.worker_seconds < 0:
+            raise ValueError("preparation worker_seconds must be finite and non-negative")
 
 
 @dataclass(frozen=True)

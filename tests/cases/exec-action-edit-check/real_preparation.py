@@ -29,6 +29,7 @@ class Receipts(Coordinator):
         receipt = json.loads(update)["preparation"]
         if receipt["state"] in ("stopped", "finished"):
             self.results.put((call_id, receipt))
+        return True
 
     def stopped(self, call, reason):
         call_id, receipt = self.results.get(timeout=10)

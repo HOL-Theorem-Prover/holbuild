@@ -104,6 +104,14 @@ class _Job:
         return self.deadline_us is not None and self.deadline_us <= now_us()
 
 
+def _running_report(body: str) -> bool:
+    match cast(JsonValue, json.loads(body)):
+        case {"preparation": {"state": "running"}}:
+            return True
+        case _:
+            return False
+
+
 def _write(path: Path, value: _Job | PreparationUpdate | str) -> None:
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".write-", delete=False) as out:
         scratch = Path(out.name)
@@ -556,17 +564,16 @@ class PreparationQueue:
         except OSError as error:
             print(f"could not update edit preparation reports: {error}", file=sys.stderr)
 
-    def _send_report(self, call: str, token: str, body: str, deadline: float | None) -> bool:
+    def _send_report(self, call: str, token: str, body: str, deadline: float | None) -> bool | None:
         deadline = self._close_deadline if deadline is None else deadline
         remaining = None if deadline is None else deadline - time.monotonic()
         if remaining is not None and remaining <= 0:
-            return False
+            return None
         try:
-            self.coordinator.report_preparation(call, token, body, remaining=remaining)
+            return self.coordinator.report_preparation(call, token, body, remaining=remaining)
         except COORDINATOR_ERRORS as error:
             print(f"could not report edit preparation: {error}", file=sys.stderr)
-            return False
-        return True
+            return None
 
     def _flush_deferred(self, *, deadline: float | None = None) -> None:
         with self._report_lock:
@@ -575,7 +582,7 @@ class PreparationQueue:
         for (call, token), update in deferred.items():
             body = json.dumps(update, default=vars)
             for _ in range(attempts):
-                if self._send_report(call, token, body, deadline):
+                if self._send_report(call, token, body, deadline) is not None:
                     with self._report_lock:
                         del self._deferred_updates[call, token]
                     break
@@ -594,8 +601,11 @@ class PreparationQueue:
                 try:
                     body = path.read_text()
                     call, token = path.name.split(".")
-                    if not self._send_report(call, token, body, deadline):
+                    stored = self._send_report(call, token, body, deadline)
+                    if stored is None:
                         return False
+                    if not stored and self._keep_unacknowledged_running_report(body):
+                        continue
                     with _locked(self._index_lock):
                         if path.read_text() == body:
                             path.unlink()
@@ -605,6 +615,15 @@ class PreparationQueue:
                     print(f"could not report edit preparation: {error}", file=sys.stderr)
                     return False
         return True
+
+    def _keep_unacknowledged_running_report(self, body: str) -> bool:
+        if not _running_report(body):
+            return False
+        lock = _try_lock(self._running_lock)
+        if lock is None:
+            return True
+        lock.close()
+        return False
 
     def _stop_reason(self, active: _Running, cooperate: Path) -> str | None:
         if active.job.expired():

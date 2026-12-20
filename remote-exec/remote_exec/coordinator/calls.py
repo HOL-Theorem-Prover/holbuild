@@ -980,8 +980,9 @@ class CallCoordinator:
     async def preparation(self, call_id: UUID, token: UUID, update: PreparationUpdate) -> None:
         async with self._turns.enter(call_id), self._engine.begin() as conn:
             call = await self._locked(conn, call_id)
-            if call.control.latest == token and self._record_preparation(call, update):
-                await self._save(conn, call)
+            if call.control.latest != token or not self._record_preparation(call, update):
+                raise CallError("preparation_report_discarded", 409)
+            await self._save(conn, call)
 
     async def finish(self, call_id: UUID, token: UUID, finish: CallFinish) -> CallTail:
         async with self._turns.enter(call_id), self._engine.begin() as conn:

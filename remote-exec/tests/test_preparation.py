@@ -99,7 +99,7 @@ def test_close_retries_disk_reports_after_lock_contention_and_timeout(
     timed_out = False
     retry_time: float | None = None
 
-    def report_on_drain(call: str, token: str, body: str, *, remaining: float | None = None) -> None:
+    def report_on_drain(call: str, token: str, body: str, *, remaining: float | None = None) -> bool:
         nonlocal timed_out, retry_time
         if json.loads(body)["preparation"]["state"] == "stopped":
             if not timed_out:
@@ -108,7 +108,7 @@ def test_close_retries_disk_reports_after_lock_contention_and_timeout(
                 retry_time += 4.7
                 raise TimeoutError("preparation report timed out")
             assert remaining is not None and 0 < remaining < 0.5
-        report(call, token, body, remaining=remaining)
+        return report(call, token, body, remaining=remaining)
 
     monkeypatch.setattr(loop.coordinator, "report_preparation", report_on_drain)
     with (loop.directory.parent / "edit-preparation-report.lock").open("a") as sibling:
@@ -456,7 +456,7 @@ def test_drain_revokes_queued_wishes_when_disk_is_full(
         Mock(wraps=time, monotonic=lambda: time.monotonic() + report_time),
     )
 
-    def report_during_drain(call: str, token: str, body: str, *, remaining: float | None = None) -> None:
+    def report_during_drain(call: str, token: str, body: str, *, remaining: float | None = None) -> bool:
         nonlocal report_time
         if json.loads(body)["preparation"]["state"] == "stopped":
             if remaining is None:
@@ -465,7 +465,7 @@ def test_drain_revokes_queued_wishes_when_disk_is_full(
             if len(limits) == 1:
                 report_time += 4.0
                 raise TimeoutError("first terminal send timed out")
-        report(call, token, body, remaining=remaining)
+        return report(call, token, body, remaining=remaining)
 
     monkeypatch.setattr(loop.coordinator, "report_preparation", report_during_drain)
     loop.coordinator.drain.stop.set()
@@ -504,7 +504,7 @@ def test_a_failed_terminal_write_releases_the_slot_and_reports_the_retained_stat
         Mock(wraps=time, monotonic=lambda: time.monotonic() + report_time),
     )
 
-    def report_after_release(call: str, token: str, body: str, *, remaining: float | None = None) -> None:
+    def report_after_release(call: str, token: str, body: str, *, remaining: float | None = None) -> bool:
         nonlocal failed, report_time
         if json.loads(body)["preparation"]["state"] == "stopped":
             with SharedPreparationWait() as waiting:
@@ -513,7 +513,7 @@ def test_a_failed_terminal_write_releases_the_slot_and_reports_the_retained_stat
                 failed = True
                 report_time += 2
                 raise TimeoutError("preparation report timed out")
-        report(call, token, body, remaining=remaining)
+        return report(call, token, body, remaining=remaining)
 
     monkeypatch.setattr(loop.coordinator, "report_preparation", report_after_release)
     with (
@@ -556,15 +556,16 @@ def test_close_sends_all_disk_receipts_after_a_slow_success(
         Mock(wraps=time, monotonic=lambda: time.monotonic() + report_time),
     )
 
-    def slow_report(call: str, token: str, body: str, *, remaining: float | None = None) -> None:
+    def slow_report(call: str, token: str, body: str, *, remaining: float | None = None) -> bool:
         nonlocal report_time
-        report(call, token, body, remaining=remaining)
+        stored = report(call, token, body, remaining=remaining)
         if json.loads(body)["preparation"]["state"] == "stopped":
             assert remaining is not None
             limits.append(remaining)
             if not reports:
                 report_time += 1.5
             reports.add(call)
+        return stored
 
     monkeypatch.setattr(loop.coordinator, "report_preparation", slow_report)
     loop.coordinator.drain.stop.set()
@@ -672,9 +673,11 @@ def test_other_foreground_admissions_reclaim_preparation_memory(
     assert h.terminal(claim)["reason"] == "memory"
 
 
-def test_preparation_stops_when_the_coordinator_misses_its_running_reports(
+@pytest.mark.parametrize("refusal", [None, 404, 409, 410])
+def test_preparation_stops_without_acknowledged_running_reports(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
+    refusal: int | None,
 ) -> None:
     h = preparation_host
     loop = h.queue("preparing")
@@ -684,15 +687,23 @@ def test_preparation_stops_when_the_coordinator_misses_its_running_reports(
     initial_report = threading.Event()
     missed_report = threading.Event()
 
-    def report_during_outage(call: str, token: str, body: str, *, remaining: float | None = None) -> None:
+    def answer_preparation(body: str) -> int:
+        if refusal is not None and initial_report.is_set() and json.loads(body)["preparation"]["state"] == "running":
+            return refusal
+        return 204
+
+    def report_during_outage(call: str, token: str, body: str, *, remaining: float | None = None) -> bool:
         running = json.loads(body)["preparation"]["state"] == "running"
         if running and initial_report.is_set():
             missed_report.set()
-            raise TimeoutError("coordinator unavailable")
-        report(call, token, body, remaining=remaining)
-        if running:
+            if refusal is None:
+                raise TimeoutError("coordinator unavailable")
+        stored = report(call, token, body, remaining=remaining)
+        if running and stored:
             initial_report.set()
+        return stored
 
+    monkeypatch.setattr(h.sink, "preparation_response", answer_preparation)
     monkeypatch.setattr(loop.coordinator, "report_preparation", report_during_outage)
     claim = h.edit()
     h.enqueue(loop, claim)

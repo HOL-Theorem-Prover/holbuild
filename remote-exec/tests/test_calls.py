@@ -417,13 +417,16 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(
     receipt_path = f"/v1/calls/{call_id}/receipt"
     prepared = [{"file": digest, "host": "saver", "bytes": 4096, "state": "3" * 64}]
     record_path = f"{attempt_path(call_id, attempt)}/preparation"
+    wrong_attempt = f"{attempt_path(call_id, str(uuid4()))}/preparation"
+    running = {"preparation": {"state": "running", "worker_seconds": 0.125}}
+    assert (await http.post(wrong_attempt, json=running, headers=WORKER)).status_code == 409
     for duration in ("NaN", "Infinity"):
         invalid = {"preparation": {"state": "running", "worker_seconds": duration}}
         assert (await http.post(record_path, json=invalid, headers=WORKER)).status_code == 422
-    for state in ("queued", "running", "finished", "queued"):
+    for state, status in (("queued", 204), ("running", 204), ("finished", 204), ("queued", 409)):
         retained = prepared if state == "finished" else []
         update = {"preparation": {"state": state, "worker_seconds": 0.125, "retained": retained, "reason": None}}
-        assert (await http.post(record_path, json=update, headers=WORKER)).status_code == 204
+        assert (await http.post(record_path, json=update, headers=WORKER)).status_code == status
         if state == "running":
             during_report = (await http.get(receipt_path, headers=CLIENT)).json()
             assert during_report["preparation"]["state"] == "running"
@@ -493,7 +496,7 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(
             assert before_report == running
         else:
             assert before_report["state"] == "stopped" and before_report["reason"] == reason
-        assert (await http.post(lost_update, headers=WORKER, json={"preparation": running})).status_code == 204
+        assert (await http.post(lost_update, headers=WORKER, json={"preparation": running})).status_code == 409
         assert (await http.get(lost_path, headers=CLIENT)).json()["preparation"] == before_report
         final = {
             "state": "stopped" if waiting else "finished",
