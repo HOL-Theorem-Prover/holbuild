@@ -550,15 +550,12 @@ fun stage_spec_blob local_fetch keep remote (request as {hash, dst}) =
 fun keep_verified_call_blob cache {hash, src} =
   let
     val tmp = HolbuildTempPath.near (HolbuildCache.blob_path cache hash) ".tmp"
-    fun link () =
-      OS.Process.getEnv "HOLBUILD_NO_BLOB_HARDLINKS" <> SOME "1" andalso
-      ((Posix.FileSys.link {old = src, new = tmp}; true) handle OS.SysErr _ => false)
     fun copy () =
       Stats.timed Stats.Hash (fn () =>
         HolbuildFileUtil.checked_regular_sha256 (fn () => ()) {source = src, copy_to = SOME tmp}) = hash
     fun keep () =
       (Base.ensure_parent tmp;
-       if link () orelse copy () then
+       if copy () then
          HolbuildFSCacheBackend.consume_verified_blob (HolbuildCache.filesystem_cache cache) {hash = hash, src = tmp}
        else HolbuildCacheBackend.Conflict ("copied blob SHA256 mismatch: " ^ hash))
     fun remove () = Base.remove_file tmp

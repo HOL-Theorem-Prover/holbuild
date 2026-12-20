@@ -355,6 +355,12 @@ def check_input_cache(
     use("find")
     assert cached.read_bytes() == b"call input"
 
+    with TemporaryDirectory(prefix="holbuild-call-inputs-", dir=cache.parent) as path:
+        with patch.dict(os.environ, TMPDIR=path):
+            cached.unlink()
+            use("write-input")
+            assert cached.read_bytes() == b"call input"
+
     scratch = Path("/dev/shm")
     if scratch.is_dir() and os.access(scratch, os.W_OK) and scratch.stat().st_dev != cache.stat().st_dev:
         with TemporaryDirectory(prefix="holbuild-call-inputs-", dir=scratch) as path:
