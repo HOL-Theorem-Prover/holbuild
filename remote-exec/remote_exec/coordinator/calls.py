@@ -837,7 +837,7 @@ class CallCoordinator:
                         return 1
                     case "edit-result":
                         await self._accept_edit_verdict(conn, call, token, frame.content)
-                    case "edit-failure" if call.control.edit_receipt is None:
+                    case "edit-failure" | "edit-point-ready" if call.control.edit_receipt is None:
                         pass
                     case "edit-publication":
                         self._accept_edit_publication(call, frame.content)
@@ -846,7 +846,14 @@ class CallCoordinator:
                         return call.control.cursor
                     case _:
                         raise CallError("invalid_call_frame", 422)
-            elif frame.kind in ("edit-result", "edit-build", "edit-publication", "edit-probes-ready", "edit-failure"):
+            elif frame.kind in (
+                "edit-result",
+                "edit-build",
+                "edit-publication",
+                "edit-probes-ready",
+                "edit-failure",
+                "edit-point-ready",
+            ):
                 raise CallError("invalid_call_frame", 422)
             cursor = call.control.cursor + 1
             await conn.execute(

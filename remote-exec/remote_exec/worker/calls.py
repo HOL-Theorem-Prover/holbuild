@@ -271,6 +271,7 @@ def _serve(
                 | "edit-result"
                 | "edit-publication"
                 | "edit-failure"
+                | "edit-point-ready"
             ):
                 attempt.replayed |= frame.tag in {"replay-us", "saved", "refused"}
                 attempt.saved |= frame.tag == "saved"
@@ -357,6 +358,7 @@ def _driver_env(version: str, releases: Releases, claim: CallClaim, timing: Path
         token = str(claim.attempt_token)
         (root / "call-attempt").write_text(token)
         env["HOLBUILD_PROBE_LEASE"] = token
+        env["HOLBUILD_EDIT_POINT_READY"] = "1"
     for name in ("HOLBUILD_CACHE", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG"):
         if name in env:
             env[name] = os.path.abspath(env[name])
