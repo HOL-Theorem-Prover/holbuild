@@ -141,11 +141,22 @@ fail instead of building locally.
 .RE
 .TP
 .B plan \-\-json \fR[\fIRUN OPTIONS\fR] [\fITARGET ...\fR]
-Write one JSON line to standard output with the selected theories' sources,
-input keys and direct theory dependencies. Each edge is an index into the
-node array. Each node's \fBtarget\fR boolean marks a requested or default
-target after expansion. The plan gives source and input paths relative to
-the checkout when they are inside it, and absolute paths for external inputs.
+Write one JSON line to standard output. Plan API version 2 gives each selected
+theory and SML library a record in
+.BR records .
+Each record contains its own source digest, extracted facts, declared inputs,
+action recipe, keys and ordered project edges. The
+.B nodes
+array describes scheduled theories. Each scheduling edge is an index into
+that array. A node references its source record and its ordered library
+records by key. Use those records' source and extra input paths to stage the
+theory. Paths within the source root are relative to it.
+The shared
+.B load_index
+contains the module and output-owner tables referenced by descriptors.
+Each node's
+.B target
+boolean marks a requested or default target after expansion.
 Diagnostics go to standard error.
 An invalid request, such as an unknown target or malformed project file,
 gives exit status 4.
@@ -178,7 +189,7 @@ also write an opaque handoff for the selected theories.
 Each
 .B run\-theory
 request restores its theory and dependencies.
-The JSON output keeps the same fields.
+The handoff does not affect the JSON plan.
 Projects with manifest generators require ordinary planning.
 The integer
 .B theory_handoff
@@ -186,6 +197,73 @@ in
 .B holbuild \-\-version \-\-json
 advertises the handoff format version (1).
 Both commands must use the same holbuild release.
+With
+.BI \-\-base\-slice " FILE"
+read a JSON slice of a plan with the same options and selectors. Supply
+.BR api_version ,
+.BR minimum_version ,
+.B request
+and
+.B toolchain
+from the base plan. Supply the complete snapshot diff as
+.B changes
+entries with source-root-relative
+.B path
+and
+.B kind
+fields. Change kinds are
+.BR modified ,
+.BR added ,
+and
+.BR deleted .
+Include affected source
+.B records
+in base plan order and the corresponding theory
+.BR nodes .
+Include matching
+.B guards
+and changed
+.B entry_sources
+from the base plan for timeout-root dependencies outside the requested targets.
+The slice must cover reverse-edge descendants across the entry plan.
+.PP
+Supply unchanged direct parents in
+.B boundary
+as
+.B key
+and
+.B input_key
+entries. When an affected theory has changed ancestry, also include the
+remaining unchanged ancestor entries, with their ordered
+.BR edges .
+Include each referenced unchanged library once in
+.B libraries
+with its
+.B key
+and
+.BR self_input_key .
+.PP
+The files supplied to the planner need only include the modified sources.
+The output has type
+.B delta
+and contains replacement
+.BR records ,
+.B nodes
+and
+.BR entry_sources ,
+or type
+.B fallback
+with a machine-readable
+.B reason
+and optional
+.BR path .
+On fallback, plan again from the full snapshot. Changes to dependency facts,
+source inventory, toolchain, manifests, generator files and declared extra
+inputs require a full plan.
+.B \-\-base\-slice
+and
+.B \-\-plan\-out
+cannot be combined.
 The plan uses the HOL toolchain that the cache selects for the project pin,
 the requested kernel and the Poly/ML in use, and holds its usage lease.
 It never builds that toolchain: a missing or incomplete one gives exit status 3.

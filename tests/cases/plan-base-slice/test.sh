@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOLBUILD_BIN=$1
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../../lib.sh
+source "$SCRIPT_DIR/../../lib.sh"
+
+tmp=$(make_temp_dir)
+trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
+write_simple_project "$tmp/project" plan-base-slice
+link_hol_toolchain_cache "$tmp/cache"
+cd "$tmp/project"
+cat >> holproject.toml <<'TOML'
+roots = ["LeftTheory", "RightTheory"]
+TOML
+write_action_theorem "$PWD" Middle Parent middle_true 'simp[]'
+write_action_theorem "$PWD" Left Middle left_true 'simp[]'
+write_action_theorem "$PWD" Right Parent right_true 'simp[]'
+mkdir data
+printf '%s\n' value > data/input
+cat > src/LocalLib.sig <<'SML'
+signature LocalLib = sig val value : bool end
+SML
+cat > src/LocalLib.sml <<'SML'
+structure LocalLib :> LocalLib = struct val value = true end
+SML
+cat > src/ParentScript.sml <<'SML'
+Theory Parent
+Ancestors bool
+Libs LocalLib
+
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["../data/input"];
+val true = LocalLib.value;
+val _ = Option.map;
+
+Theorem parent_true: T
+Proof
+  simp[]
+QED
+SML
+
+"$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol
+HOLBUILD_PLAN_RECORD=off python3 - "$HOLBUILD_BIN" "$tmp" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+binary, tmp = sys.argv[1:]
+work = Path(tmp)
+cache = work / "cache"
+cmd = [binary, "--cache-dir", str(cache)]
+flags = ["--skip-checkpoints", "--goal-differences"]
+planner = [*cmd, "plan", "--json", *flags]
+base_path = work / "base.json"
+descriptor = work / "descriptor"
+project = Path.cwd()
+
+def cli(args, *, cwd=project, expected=0):
+    run = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=120)
+    assert run.returncode == expected, (args, run.returncode, run.stdout, run.stderr)
+    return run.stdout
+
+def plan(*targets):
+    return json.loads(cli([*planner, *targets]))
+
+def slice_for(base, changes):
+    changed = {change["path"] for change in changes}
+    records = {record["key"]: record for record in base["records"]}
+    dirty = set()
+    deps_dirty = set()
+    for key, record in records.items():
+        if any(parent in dirty for parent in record["edges"]):
+            deps_dirty.add(key)
+            dirty.add(key)
+        if record["facts"] and record["facts"]["file"]["path"] in changed:
+            dirty.add(key)
+
+    nodes = [node for node in base["nodes"] if node["key"] in dirty]
+    boundary = {}
+    libraries = set()
+    def add_ancestors(key):
+        if key in boundary and "edges" in boundary[key]:
+            return
+        record = records[key]
+        if key not in dirty:
+            boundary[key] = {name: record[name] for name in ("key", "input_key", "edges")}
+        for parent in record["edges"]:
+            add_ancestors(parent)
+
+    for key in dirty:
+        for parent in records[key]["edges"]:
+            if parent not in dirty:
+                boundary[parent] = {name: records[parent][name] for name in ("key", "input_key")}
+    for node in nodes:
+        libraries.update(node["libraries"])
+        if node["key"] in deps_dirty:
+            for parent in records[node["key"]]["edges"]:
+                add_ancestors(parent)
+
+    return dict(
+        api_version=base["api_version"], minimum_version=base["minimum_version"], request=base["request"],
+        toolchain=base["toolchain"], changes=changes, nodes=nodes,
+        records=[record for key, record in records.items() if key in dirty],
+        boundary=list(boundary.values()),
+        libraries=[{name: records[key][name] for name in ("key", "self_input_key")} for key in libraries - dirty],
+        guards=[guard for guard in base["guards"] if guard["path"] in changed],
+        entry_sources=[row for row in base["entry_sources"] if row["file"]["path"] in changed],
+    )
+
+def incremental(base, changes, *targets):
+    sparse = work / "sparse"
+    sparse.mkdir(exist_ok=True)
+    base_slice = slice_for(base, changes)
+    base_path.write_text(json.dumps(base_slice))
+    paths = []
+    for change in changes:
+        path = Path(change["path"])
+        if path.is_file():
+            dest = sparse / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(path.read_bytes())
+            paths.append(dest)
+    try:
+        result = cli([*planner, "--base-slice", str(base_path), *targets], cwd=sparse)
+        return json.loads(result), base_slice
+    finally:
+        for path in paths:
+            path.unlink()
+
+def edited(*paths):
+    return [dict(path=path, kind="modified") for path in paths]
+
+def by_name(document):
+    return {node["id"]: node for node in document["nodes"]}
+
+def artifact_bytes(name):
+    return {p.relative_to(project): p.read_bytes()
+            for p in (project / ".holbuild" / "obj").rglob(f"{name}.*")}
+
+def execute(node, expected):
+    descriptor.write_text(node["descriptor"])
+    manifest = cache / "actions" / node["input_key"] / "manifest"
+    manifest.unlink(missing_ok=True)
+    lines = cli([*cmd, "run-theory", "--event-fd", "1", "--descriptor", str(descriptor),
+                 "--force=theory", *flags], expected=expected)
+    event = json.loads(lines.splitlines()[-1])
+    if expected == 0:
+        assert event["type"] == "outputs" and event["input_key"] == node["input_key"], event
+        outputs = artifact_bytes(node["id"])
+        assert {path.suffix for path in outputs} >= {".dat", ".sml", ".sig", ".uo", ".ui"}, outputs.keys()
+        return manifest.read_bytes(), outputs, event["cutoff"]
+    assert event["type"] == "failed" and not manifest.exists(), event
+    return event["kind"]
+
+def compare(edits, expected_nodes, run_targets, *, failing=False, leaf_only=False):
+    original = {path: Path(path).read_text() for path in edits}
+    try:
+        for path, transform in edits.items():
+            new = transform(original[path])
+            assert new != original[path]
+            Path(path).write_text(new)
+        delta, sliced = incremental(base, edited(*edits))
+        cold = plan()
+        assert delta["type"] == "delta", delta
+        assert by_name(delta).keys() == set(expected_nodes), by_name(delta).keys()
+        if leaf_only:
+            assert all("edges" not in row for row in sliced["boundary"]), sliced["boundary"]
+            for name, node in by_name(delta).items():
+                assert node["deps_key"] == by_name(base)[name]["deps_key"]
+        for name, node in by_name(delta).items():
+            assert node == by_name(cold)[name], name
+        all_cold_records = {row["key"]: row for row in cold["records"]}
+        for row in delta["records"]:
+            assert row == all_cold_records[row["key"]], row["key"]
+        for target, node in by_name(base).items():
+            if target not in expected_nodes:
+                assert node == by_name(cold)[target], target
+        cli([*cmd, "build", "--skip-checkpoints", "MiddleTheory"])
+        for name in run_targets:
+            expected = 1 if failing else 0
+            assert execute(by_name(delta)[name], expected) == execute(by_name(cold)[name], expected), name
+    finally:
+        for path, text in original.items():
+            Path(path).write_text(text)
+
+base = plan()
+assert {row["kind"] for row in base["records"]} == {"theory", "sml", "sig"}
+assert len(base["records"]) == 6 and base["load_index"]["modules"]
+assert by_name(base)["MiddleTheory"]["pipeline"]
+left, right = "src/LeftScript.sml", "src/RightScript.sml"
+parent, middle = "src/ParentScript.sml", "src/MiddleScript.sml"
+lib, sig = "src/LocalLib.sml", "src/LocalLib.sig"
+def comment(text):
+    return text + "\n(* Source changed. *)\n"
+
+
+compare({left: comment}, ["LeftTheory"], ["LeftTheory"], leaf_only=True)
+compare({left: lambda text: text.replace("simp[]", "NO_TAC")},
+        ["LeftTheory"], ["LeftTheory"], failing=True, leaf_only=True)
+compare({left: comment, right: comment}, ["LeftTheory", "RightTheory"], ["LeftTheory", "RightTheory"], leaf_only=True)
+compare({middle: comment, left: comment}, ["MiddleTheory", "LeftTheory"], ["LeftTheory"])
+for path in (parent, lib, sig):
+    compare({path: comment}, ["ParentTheory", "MiddleTheory", "LeftTheory", "RightTheory"], ["LeftTheory"])
+
+def structural(path, edit):
+    old = Path(path).read_text()
+    try:
+        new = edit(old)
+        assert old != new
+        Path(path).write_text(new)
+        result, _ = incremental(base, edited(path))
+        assert result == dict(api_version=2, type="fallback", reason="dependency_facts_changed", path=path), (path, result["type"])
+    finally:
+        Path(path).write_text(old)
+
+structural(parent, lambda text: text.replace("Ancestors bool", "Ancestors bool list"))
+structural(parent, lambda text: text.replace("Ancestors bool\n", ""))
+structural(parent, lambda text: text.replace("Libs LocalLib", "Libs LocalLib listLib"))
+structural(parent, lambda text: text.replace("Libs LocalLib\n", ""))
+structural(parent, lambda text: text.replace("val _ = Option.map;", "val _ = List.map;"))
+structural(parent, lambda text: text.replace("val _ = Option.map;\n", ""))
+structural(parent, lambda text: text.replace("../data/input", "../data/other"))
+
+for path, kind, reason in (
+    ("src/Added.sml", "added", "file_added"),
+    (left, "deleted", "file_deleted"),
+    ("holproject.toml", "modified", "manifest_changed"),
+    (".holconfig.toml", "modified", "config_changed"),
+    ("data/input", "modified", "extra_input_changed"),
+):
+    result, _ = incremental(base, [dict(path=path, kind=kind)])
+    assert result == dict(api_version=2, type="fallback", reason=reason, path=path), result
+
+stale_toolchain = dict(base, toolchain=dict(base["toolchain"], exact_key="0" * 64))
+result, _ = incremental(stale_toolchain, edited(left))
+assert result == dict(api_version=2, type="fallback", reason="toolchain_changed", path=None), result
+
+with Path("holproject.toml").open("a") as manifest:
+    manifest.write("\n[build.root_tactic_timeouts]\nLeftTheory = 0.1\n")
+budget = plan("ParentTheory")
+before = by_name(budget)["ParentTheory"]
+assert before["reuse"]["proof_timeout"] == 0.1
+Path(middle).write_text("Theory Middle\nAncestors bool\n")
+result, sliced = incremental(budget, edited(middle), "ParentTheory")
+assert not sliced["records"] and len(sliced["entry_sources"]) == 1
+after = by_name(plan("ParentTheory"))["ParentTheory"]
+assert before["input_key"] == after["input_key"]
+assert after["reuse"]["proof_timeout"] == 2.5
+assert result == dict(api_version=2, type="fallback", reason="dependency_facts_changed", path=middle), result
+PY
