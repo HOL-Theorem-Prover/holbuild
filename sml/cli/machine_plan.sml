@@ -94,7 +94,6 @@ fun render_tables encode tc project options plan theory_key keys entry_plan =
   let
     fun reject_changed_input path =
       raise Options.Error ("plan read different versions of " ^ HolbuildHash.quote path)
-    val _ = Option.app reject_changed_input (Plan.changed_input plan)
     val root = Base.project_artifact_root project
     val source_root = #root project
     val hol_prefix = Path.mkCanonical (#holdir tc) ^ "/"
@@ -151,6 +150,13 @@ fun render_tables encode tc project options plan theory_key keys entry_plan =
           (file source_path source_hash)
       end
     val inputs = List.mapPartial collect (map (fn node => (plan, node)) all @ entry_nodes)
+    fun generator_runs () = HolbuildComponentProvider.generator_runs (Plan.analysis_state plan)
+    val runs_before_render = generator_runs ()
+    val _ = Option.app reject_changed_input (Plan.changed_input plan)
+    fun check_source (_, {path, sha256} : Records.file, _) =
+      if (HolbuildFileUtil.hash_regular (absolute path) = sha256 handle IO.Io _ => false) then ()
+      else reject_changed_input path
+    val _ = if runs_before_render > 0 then List.app check_source inputs else ()
     val _ = Deps.configure_analyser_for_holdir (#holdir tc)
     val analyses = Deps.analyse_inputs (map #3 inputs)
     val facts = ListPair.foldlEq (fn ((key, source, _), analysis, table) =>
@@ -245,20 +251,12 @@ fun render_tables encode tc project options plan theory_key keys entry_plan =
               let val reason = "source_alias_changed"
               in Binarymap.insert (Binarymap.insert (table, path, reason), target, reason) end
         | NONE => table
-    val live_generators = HolbuildComponentProvider.runs_generators (Plan.analysis_state plan)
-    fun guard_input ({path, sha256} : Records.file, table) =
+    fun guard_input ({path, ...} : Records.file, table) =
       let
         val reason = "extra_input_changed"
         val table = Binarymap.insert (table, path, reason)
       in
-        case resolved_path path of
-            SOME target =>
-              let
-                val _ = if live_generators andalso target <> path andalso
-                           HolbuildFileUtil.hash_regular (absolute path) <> sha256
-                        then reject_changed_input path else ()
-              in Binarymap.insert (table, target, reason) end
-          | NONE => if live_generators then reject_changed_input path else table
+        guard_target (path, reason, table)
       end
     fun guard_package ((path, reason), table) =
       let val table = Binarymap.insert (table, path, reason)
@@ -273,9 +271,12 @@ fun render_tables encode tc project options plan theory_key keys entry_plan =
       let fun rows entries = Schema.array (map (fn (name, row) => Schema.array (map encode [name, row])) entries)
       in Schema.object [JSON.json_string_field "key" key, Schema.field "modules" (rows modules),
                         Schema.field "owners" (rows owners)] end
+    val nodes = map (Records.theory encode o theory) theories
+    val _ = if generator_runs () = runs_before_render then ()
+            else raise Options.Error "a generator ran while rendering the machine plan"
   in
     [Schema.field "records" (Schema.array (Vector.foldr (fn (row, acc) => Records.source encode row :: acc) [] records)),
-     Schema.field "nodes" (Schema.array (map (Records.theory encode o theory) theories)),
+     Schema.field "nodes" (Schema.array nodes),
      Schema.field "entry_sources" (Schema.array (map (Records.facts encode) extra_entries)),
      Schema.field "guards" (Schema.array (map (fn (path, reason) => Records.guard encode {path = path, reason = reason})
                                              (Binarymap.listItems guards))),

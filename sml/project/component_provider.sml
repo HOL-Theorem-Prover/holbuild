@@ -32,6 +32,7 @@ structure HolbuildComponentProvider : sig
      HolbuildPackagePrepare.t ->
        (HolbuildSourceIndex.source * string * HolbuildDependencies.t) list
          -> analysis_state
+  val generator_runs: analysis_state -> int
   val runs_generators: analysis_state -> bool
   val source_hash: analysis_state -> HolbuildSourceIndex.source -> string
   val sources: project_components -> HolbuildSourceIndex.t
@@ -143,6 +144,9 @@ fun ensure_output ({preparation, ...} : analysis_state)
    generator's file changed: one that runs sends planning back to the start. *)
 fun runs_generators ({preparation, restored, ...} : analysis_state) =
   not restored andalso HolbuildPackagePrepare.requires_live_preparation preparation
+
+fun generator_runs ({preparation, ...} : analysis_state) =
+  HolbuildPackagePrepare.generator_runs preparation
 
 fun ensure_extra_input ({preparation, ...} : analysis_state)
                        (source : HolbuildSourceIndex.source) base relative_path =

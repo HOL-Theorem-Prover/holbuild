@@ -50,6 +50,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 binary, tmp = sys.argv[1:]
 work = Path(tmp)
@@ -272,47 +273,70 @@ def check_del_input():
         script.write_text(original)
 
 
-def check_generated_input_alias():
+def check_generated_input_alias(variant, directory):
     manifest = Path("holproject.toml")
     original_manifest = manifest.read_text()
-    source_files = {Path(path): Path(path).read_text() for path in (parent, middle)}
-    generated = Path("data/generated")
-    alias = Path("data/alias")
-    seed = Path("data/seed")
-    generated.write_text("old\n")
-    seed.write_text("new\n")
-    alias.symlink_to(generated.name)
+    parent_source, middle_source = Path(parent), Path(middle)
+    original_parent, original_middle = parent_source.read_text(), middle_source.read_text()
+    files = directory / "files"
+    files.mkdir()
+    generated = files / "generated"
+    alias = directory / "alias"
+    seed = directory / "seed"
+    declared_output = generated
+    old_content, new_content = "old\n", "new\n"
+    parent_input = None
+    if variant == "source_alias":
+        old_content, new_content = original_parent, comment(original_parent)
+        manifest.write_text(original_manifest.replace('members = ["src"]', f'members = ["src", "{parent}"]'))
+        parent_source.unlink()
+        parent_source.symlink_to(Path("..") / generated)
+    elif variant == "directory_alias":
+        (files / "other").write_text("unchanged\n")
+        alias.symlink_to(files.name, target_is_directory=True)
+        parent_input = alias
+    else:
+        alias.symlink_to(generated.relative_to(directory))
+        if variant == "read_alias":
+            parent_input = alias
+        else:
+            parent_input, declared_output = generated, alias
+    if variant != "directory_alias":
+        generated.write_text(old_content)
+    seed.write_text(new_content)
     try:
         with manifest.open("a") as stream:
-            stream.write("""
+            stream.write(f"""
 [[generate]]
-name = "copy"
-command = ["cp", "data/seed", "data/generated"]
-inputs = ["data/seed"]
-outputs = ["data/generated"]
+name = "{variant}"
+command = {json.dumps(["cp", str(seed), str(declared_output)])}
+inputs = {json.dumps([str(seed)])}
+outputs = {json.dumps([str(declared_output)])}
 """)
-        parent_source = Path(parent)
-        parent_source.write_text(source_files[parent_source].replace("../data/input", "../data/alias"))
-        middle_source = Path(middle)
-        middle_source.write_text(source_files[middle_source].replace(
+        if parent_input is not None:
+            parent_source.write_text(original_parent.replace("../data/input", str(Path("..") / parent_input)))
+        middle_source.write_text(original_middle.replace(
             "Theorem middle_true:",
             'fun holbuild_extra_deps (_ : string list) = ();\n'
-            'val _ = holbuild_extra_deps ["../data/generated"];\nTheorem middle_true:',
+            f'val _ = holbuild_extra_deps ["../{declared_output}"];\nTheorem middle_true:',
         ))
         result = subprocess.run(planner, capture_output=True, text=True, timeout=120)
-        assert generated.read_text() == "new\n"
+        assert generated.read_text() == new_content, (variant, result.returncode, result.stderr)
         assert result.returncode == 4 and not result.stdout and "plan read different versions of" in result.stderr, (
-            result.returncode, result.stderr,
+            variant, result.returncode, result.stderr,
         )
+        assert plan()["type"] == "plan"
     finally:
-        for path in (alias, seed, generated):
-            path.unlink()
-        for path, text in source_files.items():
-            path.write_text(text)
+        if parent_source.is_symlink():
+            parent_source.unlink()
+        parent_source.write_text(original_parent)
+        middle_source.write_text(original_middle)
         manifest.write_text(original_manifest)
 
 
-check_generated_input_alias()
+for variant in ("read_alias", "write_alias", "directory_alias", "source_alias"):
+    with TemporaryDirectory(dir="data") as directory:
+        check_generated_input_alias(variant, Path(os.path.relpath(directory)))
 check_del_input()
 
 def check_override_environment():

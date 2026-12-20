@@ -1164,8 +1164,6 @@ fun keeps_inputs plan = not (HolbuildComponentProvider.runs_generators (analysis
 fun note_changed_input ({changed_input, ...} : t) path =
   if Option.isSome (!changed_input) then () else changed_input := SOME path
 
-fun changed_input ({changed_input, ...} : t) = !changed_input
-
 fun input_expansion (plan as {input_expansions, ...} : t) expand package base decl =
   let val key = expansion_key package base decl
       val prior = Binarymap.peek(!input_expansions, key)
@@ -1450,15 +1448,39 @@ fun extra_input_lines plan node =
     extra_input_lines_with (#files o planned_input_expansion plan node) (input_hash plan) decls
   end
 
+fun sort_input_files files =
+  sort_pairs (fn ((left, _), (right, _)) => String.compare (left, right)) files
+
 fun snapshot_input_files ({input_expansions, ...} : t) node (_, base, decl) =
   case Binarymap.peek (!input_expansions, expansion_key (#package (source_of node)) base decl) of
-      SOME {files, ...} => sort_pairs (fn ((left, _), (right, _)) => String.compare (left, right)) files
+      SOME {files, ...} => sort_input_files files
     | NONE => raise Error ("missing planned extra input expansion for " ^ decl)
 
 fun snapshot_input_hash ({input_hashes, ...} : t) path =
   case Binarymap.peek (!input_hashes, path) of
       SOME hash => hash
     | NONE => raise Error ("missing planned extra input digest for " ^ path)
+
+fun changed_input (plan as {changed_input, ...} : t) =
+  if isSome (!changed_input) orelse
+     HolbuildComponentProvider.generator_runs (analysis_state plan) = 0
+  then !changed_input
+  else
+    let
+      fun changed_hash (path, hash) = (file_hash path <> hash handle Error _ => true)
+      fun changed_expansion node decl =
+        (sort_input_files (#files (expand_input plan node decl)) <> snapshot_input_files plan node decl
+         handle Error _ => true)
+      fun first_changed_expansion [] = NONE
+        | first_changed_expansion (node :: rest) =
+            case List.find (changed_expansion node) (extra_input_decls plan node) of
+                SOME (_, base, decl) => SOME (if Path.isAbsolute decl then decl else Path.concat (base, decl))
+              | NONE => first_changed_expansion rest
+    in
+      case List.find changed_hash (input_hashes plan) of
+          SOME (path, _) => SOME path
+        | NONE => first_changed_expansion (selected_nodes plan)
+    end
 
 fun extra_input_lines_key [] = NONE
   | extra_input_lines_key lines =
