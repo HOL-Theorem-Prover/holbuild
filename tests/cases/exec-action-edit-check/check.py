@@ -131,7 +131,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                "HOLBUILD_COMMAND_RECORD": str(work / "command.json"), "TMPDIR": str(WORKER_TMP)}
         if check_failed_point_timing or refuse_build:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
-            env["HOLBUILD_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
+            env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
         argv = [BINARY, "--remote-cache", REMOTE, "exec-call", seed.spec, str(LEASE), "--cache-limit-gb", "100"]
         with (work / "output").open("w+") as output, subprocess.Popen(
             ["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "exec-call", *argv],
@@ -498,7 +498,8 @@ finally:
     for path in (busy_key, busy_gate, busy_seen):
         path.unlink(missing_ok=True)
 assert busy["verdict"] == "declined" and busy["reason"] == "build_in_flight", busy
-assert not (ROOT / "remote" / "ac" / cache_key(passing_spec.action)).exists()
+assert busy["action"] != passing_spec.action, busy
+assert not (ROOT / "remote" / "ac" / cache_key(busy["action"])).exists()
 
 
 def seed_conflicting_manifest(cache, action):
