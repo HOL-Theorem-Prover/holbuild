@@ -1797,18 +1797,19 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
          else ())
     fun describe_failure script_error msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
-      else if not (null boundaries) orelse not (null termination_diagnostics) orelse
-              HolbuildTheoryDiagnostics.has_child_parse_error source_file msg
-      then checkpoint_failure_error msg
       else
         case script_error of
-            NONE => Base.Error msg
-          | SOME excerpt =>
+            SOME excerpt =>
               Base.BuildFailure
                 {message = "child failure:\n" ^ excerpt ^ "\n",
                  confirmed = SOME {kind = "child_failure", source_file = SOME (#relative_path action)},
                  artifacts = TheoryCache.captured_output_debug_artifacts
                                (TheoryCache.checkpoint_failure_output log_dir stage)}
+          | NONE =>
+              if not (null boundaries) orelse not (null termination_diagnostics) orelse
+                 HolbuildTheoryDiagnostics.has_child_parse_error source_file msg
+              then checkpoint_failure_error msg
+              else Base.Error msg
     fun failure_message_text (Base.Error msg) = msg
       | failure_message_text (Base.BuildFailure {message, ...}) = message
       | failure_message_text e = General.exnMessage e

@@ -54,6 +54,7 @@ SML
 cat >> "$project/src/ShadowSize.sml" <<'SML'
 val () = PolyML.addPrettyPrinter (fn _ => fn _ => fn (n : IntInf.int) =>
   PolyML.PrettyString ("0x" ^ IntInf.fmt StringCvt.HEX n));
+structure OriginalFeedback = Feedback;
 structure Feedback = struct end;
 SML
 cat > "$project/src/BadDefinitionScript.sml" <<'SML'
@@ -66,15 +67,30 @@ Definition malformed_def:
   malformed (n:num) = < n
 End
 SML
-if (cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints BadDefinitionTheory) > "$tmpdir/definition.jsonl"; then
-  echo "expected BadDefinitionTheory build to fail" >&2
-  exit 1
-fi
-require_grep '^{"event":"error".*"kind":"child_failure"' "$tmpdir/definition.jsonl"
+require_bad_definition() {
+  local output=$1
+  if (cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints BadDefinitionTheory) > "$output"; then
+    echo "expected BadDefinitionTheory build to fail" >&2
+    exit 1
+  fi
+  require_grep '^{"event":"error".*"kind":"child_failure"' "$output"
+}
+require_bad_definition "$tmpdir/definition.jsonl"
 
 cat >> "$project/src/ShadowSize.sml" <<'SML'
 structure HolKernel = struct open HolKernel val ERR_outstream = 64 end;
+structure Feedback = OriginalFeedback;
 datatype shadow_fail = Fail of int;
 structure Option = struct open Option val app = 64 end;
+type unit = int;
+structure TextIO = struct open TextIO val openString = 64 end;
+SML
+require_bad_definition "$tmpdir/definition-fallback.jsonl"
+
+cat >> "$project/src/ShadowSize.sml" <<'SML'
+structure OS = struct
+  open OS
+  structure FileSys = struct open FileSys val fileSize = 64 end
+end;
 SML
 (cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints --force ShadowClientTheory) > "$tmpdir/sink-build.log" 2>&1

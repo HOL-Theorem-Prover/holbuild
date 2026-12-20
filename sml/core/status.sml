@@ -468,7 +468,7 @@ fun scan_summary_text NONE = ""
 
 fun json_failure_fields source_override ({confirmed = SOME {kind, source_file}, ...} : failure) =
       [json_string_field "kind" kind] @
-      json_optional_string_field "source_file" (case source_override of NONE => source_file | SOME _ => source_override)
+      json_optional_string_field "source_file" (case source_file of SOME _ => source_file | NONE => source_override)
   | json_failure_fields source_override {message, artifacts, ...} =
   let
     val message = without_source_excerpts message

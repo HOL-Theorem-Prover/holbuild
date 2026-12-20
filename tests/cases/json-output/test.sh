@@ -89,7 +89,8 @@ val _ =
            (* Put the first byte of a multibyte character across the excerpt limit. *)
            val padding = String.implode (List.tabulate (65535 - String.size header, fn _ => #"x"))
        in header ^ padding ^ "\226\128\166\n" ^
-          String.concat (List.tabulate (100, fn _ => "continued diagnostic\n"))
+          String.concat (List.tabulate (100, fn _ => "continued diagnostic\n")) ^
+          "BadDefinitionScript.sml:19:20: parse error: in diagnostic text\n"
        end
   end;
 
