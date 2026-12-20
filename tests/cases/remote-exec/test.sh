@@ -1400,9 +1400,10 @@ seed_worker_log() {
 }
 
 record_action() {
-  local key=$1 theory=$2 status=$3 failure=$4 sha=$5
-  printf '{"type": "action", "input_key": "%s", "theory": "%s", "state": "%s", "tier": "standard", "attempts": 1, "last_failure": %s, "log_sha256": "%s"}\n' \
-    "$key" "$theory" "$status" "$failure" "$sha"
+  local key=$1 theory=$2 status=$3 failure=$4 sha=$5 timings=${6:-null}
+  if [[ -n $sha ]]; then sha=\"$sha\"; else sha=null; fi
+  printf '{"type": "action", "input_key": "%s", "theory": "%s", "state": "%s", "tier": "standard", "attempts": 1, "last_failure": %s, "log_sha256": %s, "timings": %s}\n' \
+    "$key" "$theory" "$status" "$failure" "$sha" "$timings"
 }
 
 recorded() {
@@ -1868,11 +1869,21 @@ require_grep '\[holbuild: truncated 1 bytes of 2-byte build log\]' "$local_log"
 HOLBUILD_ECHO_CHILD_LOGS=1 run force-human 0 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
 require_no_grep 'remote execution verdict: PASS' "$tmpdir/force-human.log"
 
+# The worker may return a successful execution without a log or error detail.
+{
+  record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}'
+  printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
+} > "$state/$batch.events"
+run missing-execution-log 0 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
+rm "$state/$batch.events"
+require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/missing-execution-log.log"
+
 # Scripted batches for a forced target whose first batch fails for
 # resubmission: only a done with its own log, from the latest batch that
 # reported the action, marks it.  B's log comes from the first batch each time.
 first_sha=$(seed_worker_log "$tmpdir/resubmitted-first.log" "the first batch's worker log for B")
-for case in "carried done omitted BTheory" "unlogged done unlogged" "late cancelled omitted"; do
+cone_sha=$(seed_worker_log "$tmpdir/resubmitted-cutoff.log" $'holbuild: cone journal\twrite\tcone-test')
+for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   {
@@ -1880,13 +1891,20 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "late cancel
     printf '{"type": "batch", "state": "failed", "failure": "resubmit: an action is still missing theory %s after 3 attempts"}\n' "$key"
   } > "$state/b$((n + 1)).events"
   {
-    [[ $second == omitted ]] || record_action "$key" rxf:BTheory done null "" | sed 's/"log_sha256": ""/"log_sha256": null/'
+    case $second in
+      cached) record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' ;;
+      unlogged) record_action "$key" rxf:BTheory done null "" ;;
+    esac
     printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
   } > "$state/b$((n + 2)).events"
   HOLBUILD_ECHO_CHILD_LOGS=1 run "resubmitted-$name" 0 --json build --remote-exec "$coordinator" --remote-only --force=theory BTheory
   rm "$state/b$((n + 1)).events" "$state/b$((n + 2)).events"
   require_grep "resubmitting" "$tmpdir/resubmitted-$name.log"
   require_grep "the first batch's worker log for B" "$local_log"
+  if [[ $second == cached ]]; then
+    require_grep 'remote rxf:BTheory: cached' "$tmpdir/resubmitted-$name.log"
+    require_no_grep 'could not fetch the remote build log' "$tmpdir/resubmitted-$name.log"
+  fi
   remote_json "resubmitted-$name" "${marked:-}" ${marked:+"$local_log"}
 done
 
@@ -1985,7 +2003,8 @@ rm "$state/cancel-after-actions"
 sed -i 's/ACCEPT_TAC a_thm/FAIL_TAC "review regression"/' "$project/src/BScript.sml"
 run trace-failed-child 1 build --remote-exec "$coordinator" --remote-only --trace-steps BTheory
 require_grep 'review regression' "$tmpdir/trace-failed-child.log"
-require_no_grep 'could not fetch the remote build log\|before theorem=a_thm' "$tmpdir/trace-failed-child.log"
+require_grep 'could not fetch the remote build log for rxf:ATheory' "$tmpdir/trace-failed-child.log"
+require_no_grep 'before theorem=a_thm' "$tmpdir/trace-failed-child.log"
 rm "$state/drop-success-log"
 
 
@@ -2758,7 +2777,7 @@ in_copy local-cas --remote-cache "$remote_url" build --remote-exec "$coordinator
   --remote-only --attach "$priority_batch" --priority 9 PriorityChildTheory > "$tmpdir/priority-attach.log" 2>&1
 require_grep "still missing blob $child_source after 3 attempts; .*; resubmitting$" "$tmpdir/priority-attach.log"
 require_grep_count 2 '^POST /v1/batches?priority=9&probe=false ' "$state/requests.log"
-require_grep 'remote rxlocalcas:PriorityChildTheory: done' "$tmpdir/priority-attach.log"
+require_grep 'remote rxlocalcas:PriorityChildTheory: cached' "$tmpdir/priority-attach.log"
 
 # Timings are execution results, not deterministic cached outputs. A forced
 # rebuild must keep the resident entry and return the worker's diagnostic.
@@ -3223,7 +3242,7 @@ rm -f "$project/.holbuild/obj/src"/BTheory.*
 find "$project/.holbuild" -name 'BScript.sml.key' -delete
 rm -rf "${HOLBUILD_CACHE:?}/actions/$input_b"
 run check-only-cached 0 build --remote-exec "$coordinator" --remote-only --check-only BTheory
-require_grep "holbuild: remote rxcheck:BTheory: done" "$tmpdir/check-only-cached.log"
+require_grep "holbuild: remote rxcheck:BTheory: cached" "$tmpdir/check-only-cached.log"
 [[ ! -e "$HOLBUILD_CACHE/actions/$input_b" ]] || { echo "the check fetched BTheory's entry" >&2; exit 1; }
 [[ ! -e "$project/.holbuild/obj/src/BTheory.dat" ]] || { echo "the client installed BTheory" >&2; exit 1; }
 

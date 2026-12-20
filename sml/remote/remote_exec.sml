@@ -494,7 +494,9 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
               val _ = Option.app (fn heap => with_heap_keys (fn () => heap_keys := Binarymap.insert (!heap_keys, key, heap)))
                         (json_string_field "heap_key" line)
               val raw_state = json_string_field "state" line
-              val state = Option.getOpt (raw_state, "")
+              val rebuilt = if raw_state = SOME "done" then json_int_field "rebuilt" line else NONE
+              val reported_state = if rebuilt = SOME 0 then SOME "cached" else raw_state
+              val state = Option.getOpt (reported_state, "")
               val failure = json_string_field "last_failure" line
               val log = json_string_field "log_sha256" line
               val previous = Binarymap.peek (!states, key)
@@ -521,8 +523,13 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
                else names := Binarymap.insert (!names, key, action_name));
               if state_changed then changed := true else ();
               if report_events andalso (state_changed orelse new_memory_retry) then
-                report_action line (theory, raw_state, failure, detail,
-                  (case memory_attempt of NONE => attempts | SOME _ => memory_attempt), log)
+                (report_action line (theory, reported_state, failure, detail,
+                   (case memory_attempt of NONE => attempts | SOME _ => memory_attempt), log);
+                 if rebuilt = SOME 1 andalso log = NONE then
+                   HolbuildStatus.message_stderr
+                     ("holbuild: warning: could not fetch the remote build log for " ^ action_name ^
+                      " (the worker reported no log hash)\n")
+                 else ())
               else ();
               if Option.map (fn (_, status, detail) => (status, detail)) previous = SOME (status, detail) then ()
               else
@@ -640,7 +647,7 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
   in
     (outcome,
      {built = Binarymap.foldl (fn (_, (_, (state, _, _), _), count) =>
-                 if state = "done" then count + 1 else count) 0 (!states),
+                 if state = "done" orelse state = "cached" then count + 1 else count) 0 (!states),
       total = Binarymap.numItems (!states)})
   end
 

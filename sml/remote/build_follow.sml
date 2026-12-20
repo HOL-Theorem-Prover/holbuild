@@ -23,6 +23,7 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
        if state = "cancelled" then ()
        else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
        if state = "done" then (on_done key; logs := (key, log) :: !logs)
+       else if state = "cached" then on_done key
        else if state = "failed" then note_failure () else ();
        Option.app (fn text =>
          if Option.isSome (HolbuildStatus.find_substring "does not match its parents" text)

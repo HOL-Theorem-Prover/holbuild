@@ -1823,6 +1823,21 @@ fun report_batch_log project theory log_sha256 =
 fun marked_node options project node =
   ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
 
+fun fetch_optional_build_log project node sha =
+  let
+    fun warn () =
+      (Base.warn ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node);
+       NONE)
+  in
+    (case fetch_remote_build_log project node sha of
+         SOME path => SOME path
+       | NONE => warn ())
+    handle HolbuildRemoteCache.Unavailable _ => warn ()
+         | Base.Error _ => warn ()
+         | OS.SysErr _ => warn ()
+         | IO.Io _ => warn ()
+  end
+
 (* A passing theory's log can still report a proof step that needed a retry. *)
 fun restore_finished_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs =
   let
@@ -1841,9 +1856,7 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
           (case Redblackmap.peek (nodes, key) of
                SOME node =>
                  if marked_node options project node then require node sha
-                 else ((ignore (fetch_remote_build_log project node sha))
-                       handle Thread.Interrupt => raise Thread.Interrupt
-                            | _ => ())
+                 else ignore (fetch_optional_build_log project node sha)
              | NONE => ())
       | restore (_, NONE) = ()
   in
@@ -1869,17 +1882,15 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
         val key = HolbuildBuildPlan.input_key_for keys node
         val reported = Redblackmap.peek (log_table, key)
         val reported_sha = Option.join reported
-        val log =
-          Option.mapPartial (fetch_build_log (marked node) project node) reported_sha
-          handle e as HolbuildRemoteCache.Unavailable _ => if required then raise e else NONE
-        val reason =
-          (if Option.isSome reported then "could not fetch the remote build log for "
-           else "remote batch did not execute the required theory ") ^ Base.package node ^ ":" ^ Base.logical_name node
+        val fetch = if required then fetch_build_log (marked node) project node else fetch_optional_build_log project node
       in
-        case log of
+        case Option.mapPartial fetch reported_sha of
             NONE =>
-              if required then raise Base.Error reason
-              else (if Option.isSome reported_sha then Base.warn reason else (); NONE)
+              if required then
+                raise Base.Error
+                  ((if Option.isSome reported then "could not fetch the remote build log for "
+                    else "remote batch did not execute the required theory ") ^ Base.package node ^ ":" ^ Base.logical_name node)
+              else NONE
           | SOME path =>
               let
                 val ran = required andalso
