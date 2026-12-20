@@ -1189,7 +1189,8 @@ fun write_script_error_recorder stage_dir =
            "  val log_path = " ^ HolbuildToolchain.sml_string (Path.concat (stage, script_build_log_file)),
            "  val recorded = ref false",
            "  fun clear_error () = if !recorded then",
-           "    ((OS.FileSys.remove error_path; recorded := false) handle OS.SysErr _ => ()) else ()",
+           "    ((HOLFileSys.remove error_path; recorded := false)",
+           "     handle e as Portable.Interrupt => PolyML.Exception.reraise e | _ => ()) else ()",
            (* A project can replace fileSize with an arbitrary SML function. *)
            "  fun log_offset () = (TextIO.flushOut TextIO.stdOut; TextIO.flushOut TextIO.stdErr;",
            "    SOME (LargeInt.toString (OS.FileSys.fileSize log_path)))",
@@ -1199,7 +1200,8 @@ fun write_script_error_recorder stage_dir =
            "  sink := (fn text => let",
            "    val _ = clear_error ()",
            "    val start = log_offset ()",
-           "    val () = previous (text : String.string)",
+           (* Concatenating the empty literal constrains the sink without a type alias. *)
+           "    val () = previous (text ^ \"\")",
            "  in",
            "    case (start, log_offset ()) of",
            "        (SOME first, SOME last) =>",

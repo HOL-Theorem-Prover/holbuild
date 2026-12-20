@@ -88,6 +88,27 @@ SML
 require_bad_definition "$tmpdir/definition-fallback.jsonl"
 
 cat >> "$project/src/ShadowSize.sml" <<'SML'
+exception ShadowRemove;
+structure OS = struct
+  open OS
+  structure FileSys = struct
+    open FileSys
+    fun remove path =
+      if String.isSuffix "/holbuild-script-error" path then raise ShadowRemove else remove path
+  end
+end;
+SML
+cat >> "$project/src/ShadowClientScript.sml" <<'SML'
+val _ = Feedback.output_ERR (Feedback.exn_to_string (mk_HOL_ERR "ShadowClient" "probe" "handled diagnostic"));
+SML
+(cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints --force ShadowClientTheory) > "$tmpdir/cleanup-build.log" 2>&1
+
+cat >> "$project/src/ShadowSize.sml" <<'SML'
+structure String = struct open String type string = int end;
+SML
+require_bad_definition "$tmpdir/definition-string.jsonl"
+
+cat >> "$project/src/ShadowSize.sml" <<'SML'
 infix run;
 exception ShadowFileSize;
 structure OS = struct
