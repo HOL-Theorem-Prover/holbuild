@@ -72,7 +72,7 @@ class CallPlacement:
                 for worker in workers
                 if "standard" in worker.tiers
                 and worker.accepts_edits
-                and (not control.goal_differences or worker.accepts_goal_differences)
+                and (not control.goal_differences or worker.accepts_goal_differences is not False)
             ]
             compatible |= bool(matching)
             if not any(not worker.draining for worker in matching):

@@ -35,7 +35,7 @@ class WorkerSighting:
     kind: WorkerKind = "ordinary"
     draining: bool = False
     accepts_edits: bool = False
-    accepts_goal_differences: bool = False
+    accepts_goal_differences: bool | None = None
 
 
 
@@ -203,8 +203,8 @@ class HostTracker:
         first_seen = at if previous is None else previous.first_seen
         if accepts_edits is None:
             accepts_edits = previous is not None and previous.accepts_edits
-        if accepts_goal_differences is None:
-            accepts_goal_differences = previous is not None and previous.accepts_goal_differences
+        if accepts_goal_differences is None and previous is not None:
+            accepts_goal_differences = previous.accepts_goal_differences
         workers[worker] = WorkerSighting(
             at, first_seen, tuple(tiers), kind, activity.draining, accepts_edits,
             accepts_goal_differences=accepts_goal_differences,
@@ -327,14 +327,22 @@ class HostTracker:
             return lease if lease.room_active else None
         return self.restored_leases.get(token)
 
-    def refresh_finishing_worker(self, token: UUID, clock: Callable[[], datetime]) -> None:
+    def refresh_finishing_edit_worker(
+        self, token: UUID, clock: Callable[[], datetime], *, goal_differences: bool,
+    ) -> None:
         lease = self.room_lease(token)
         if lease is None or lease.host is None:
             return
         kind = lease.kind or "ordinary"
         sighting = self._sightings(kind).get(lease.host, {}).get(lease.worker)
-        if sighting is not None:
-            self.seen(lease.host, lease.worker, list(sighting.tiers), clock, kind=kind)
+        if sighting is not None and sighting.tiers:
+            tiers = list(sighting.tiers)
+        else:
+            tiers = lease.tiers if isinstance(lease, HostLease) else ["standard"]
+        self.seen(
+            lease.host, lease.worker, tiers, clock, kind=kind, accepts_edits=True,
+            accepts_goal_differences=True if goal_differences else None,
+        )
 
     def revoked_room(self, token: UUID, now: datetime) -> FinishingAction | None:
         return next((

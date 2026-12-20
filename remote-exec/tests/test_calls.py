@@ -32,6 +32,7 @@ from helpers import (
     WORKER,
     WORKER_TOKEN,
     Point,
+    Settled,
     ac_key,
     batch,
     batch_text,
@@ -50,6 +51,7 @@ from helpers import (
     wait_until,
 )
 
+from remote_exec.app import create_app
 from remote_exec.call_work import CallClaim, FrameKind, JsonValue
 from remote_exec.coordinator import Coordinator, call_queries, records
 from remote_exec.coordinator.call_notifications import ReadyEdit
@@ -919,6 +921,33 @@ async def test_edit_finishing_worker_can_claim_the_next_edit(http, cache, coordi
     assert receipt.status_code == 409, receipt.text
     next_lease = await call_claim(http, kind=kind, worker=worker, accept_edits=True)
     assert next_lease.status_code == 200 and next_lease.json()["call_id"] == next_id
+
+
+@pytest.mark.parametrize("kind", ["ordinary", "check"])
+@pytest.mark.parametrize("goal_differences", [False, True])
+async def test_restored_edit_finishing_worker_can_claim_the_next_edit(
+    http, cache, coordinator: Coordinator, kind: str, goal_differences: bool
+) -> None:
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "seed", checkout=checkout)
+    worker = "source-worker" if kind == "ordinary" else "check-worker"
+    call_id = await start_call(http, edit_request(point, checkout))
+    lease = await call_claim(http, kind=kind, worker=worker, accept_edits=True, accept_goal_differences=True)
+    assert lease.status_code == 200 and lease.json()["call_id"] == call_id
+    token = lease.json()["attempt_token"]
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    await restarted.record_startup()
+    app = create_app(restarted, restarted.settings)
+    async with httpx.AsyncClient(transport=Settled(app, restarted), base_url="http://coordinator.test") as after:
+        assert (await call_claim(after, worker="legacy-sibling")).status_code == 204
+        assert (await after.post(f"{attempt_path(call_id, token)}/heartbeat", headers=WORKER)).status_code == 200
+        assert (await finish(after, call_id, token, "failed")).status_code == 200
+        goal_format = "goal_differences=true\n" if goal_differences else ""
+        next_id = await start_call(after, edit_request(point, checkout) + goal_format)
+        receipt = await after.get(f"/v1/calls/{next_id}/receipt", headers=CLIENT)
+        assert receipt.status_code == 409, receipt.text
+        next_lease = await call_claim(after, kind=kind, worker=worker, accept_edits=True, accept_goal_differences=True)
+        assert next_lease.status_code == 200 and next_lease.json()["call_id"] == next_id
 
 
 async def test_edit_down_target_refuses_with_only_local_listener(http, cache, coordinator: Coordinator) -> None:
