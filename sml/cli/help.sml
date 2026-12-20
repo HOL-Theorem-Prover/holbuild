@@ -165,6 +165,12 @@ fun command_text "build" =
     \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\
     \      The timeout of steps calling metis_tac, METIS_TAC or BV_DECIDE_TAC;\n\
     \      0 leaves them untimed.\n\
+    \  --work-limit WORDS\n\
+    \      Fail a timed step whose worker allocates more than WORDS words (twice\n\
+    \      that for metis steps) or whose stack grows past --work-stack-limit.\n\
+    \      The tactic timeout (default 30 s) stays as a backstop. Needs a Poly/ML\n\
+    \      runtime with per-thread work counters; reuses no cache or checkpoint.\n\
+    \  --work-stack-limit WORDS (default: 1048576; only with --work-limit)\n\
     \  --trace-steps\n\
     \  --repl-on-failure\n\
     \  --probes-may-follow\n\

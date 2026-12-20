@@ -1267,6 +1267,35 @@ It applies only where steps are timed at all.
 Also accepted as
 .BR \-\-heavy\-tactic\-timeout=\fISECONDS .
 .TP
+.BI \-\-work\-limit " WORDS"
+Fail a timed proof step whose worker thread allocates more than
+.I WORDS
+words, twice that for the steps that get the heavy timeout, or whose stack
+grows past
+.BR \-\-work\-stack\-limit .
+SMT steps stay unlimited.
+The verdict depends only on the step's counts, not on the machine or its load,
+and a stopped step is not retried.
+The tactic timeout stays as a wall-clock backstop,
+by default 30 seconds.
+Theories under the limit reuse no cache, checkpoint or earlier output and are
+not pipelined.
+Needs a Poly/ML runtime with per-thread work counters; the build fails at once
+without one.
+Not supported with remote execution,
+.BR \-\-skip\-proof\-steps ,
+.BR \-\-repl\-on\-failure ,
+.BR \-\-probes\-may\-follow ,
+.B \-\-trknl
+or a zero tactic timeout.
+.TP
+.BI \-\-work\-stack\-limit " WORDS"
+The stack ceiling of
+.BR \-\-work\-limit ,
+by default 1048576 words.
+Only with
+.BR \-\-work\-limit .
+.TP
 .B \-\-trace\-steps
 Execute and record proof-step traces for theories in the proof scope,
 including up-to-date ones; skips checkpoint replay.
