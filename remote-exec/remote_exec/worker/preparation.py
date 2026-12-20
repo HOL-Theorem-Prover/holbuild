@@ -295,8 +295,13 @@ class PreparationQueue:
             elif not self._current(job):
                 reason = "newer_request"
             if reason is None:
-                _write(self.pending / key, job)
-                update = self._record(job, "queued")
+                pending = self.pending / key
+                _write(pending, job)
+                try:
+                    update = self._record(job, "queued")
+                except OSError:
+                    pending.unlink()
+                    raise
             else:
                 update = self._record(job, "stopped", reason=reason)
         self._report()

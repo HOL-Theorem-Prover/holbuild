@@ -180,6 +180,27 @@ def test_preparation_driver_exit_releases_its_descendants_lease(preparation_host
             os.killpg(pid, signal.SIGKILL)
 
 
+def test_failed_queued_receipt_leaves_no_runnable_wish(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    loop = h.queue("answering")
+    claim = h.edit()
+    loop.begin(claim)
+    replace_file = Path.replace
+
+    def fail_receipt_write(path: Path, target: Path) -> Path:
+        if target.parent == loop.updates:
+            raise OSError(errno.ENOSPC, "disk full")
+        return replace_file(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_receipt_write)
+    with pytest.raises(OSError, match="disk full"):
+        loop.enqueue(claim, PreparationSource(SOURCE, "accepted", h.spec), 3072)
+    assert not list(loop.pending.iterdir())
+
+
 def test_queued_preparation_retries_expiry_after_a_terminal_write_fails(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
