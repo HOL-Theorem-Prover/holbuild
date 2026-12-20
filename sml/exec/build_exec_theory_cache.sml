@@ -264,7 +264,10 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
           failure_env
       in
         (if null tool_env then [] else "env" :: tool_env) @
-        HolbuildToolchain.theory_run_argv tc @ ["--noconfig"] @
+        HolbuildToolchain.theory_run_argv tc @
+        (if String.isSuffix "-prefix" load_context
+         then ["--minheap=" ^ Int.toString (Int.min (32, getOpt (#maxheap tc, 32)))]
+         else []) @ ["--noconfig"] @
         ["--holstate", hol_context_path context] @ map (hol_run_file_arg workdir) files
       end
     val status =
