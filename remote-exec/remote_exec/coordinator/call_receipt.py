@@ -15,6 +15,8 @@ from .call_state import CallStatus
 
 __all__ = ["read_call_receipt"]
 
+_TERMINAL_REPORT_GRACE_US = 10_000_000
+
 
 class _Attempt(BaseModel):
     attempt_token: UUID
@@ -106,13 +108,9 @@ def _now_us() -> int:
 def _unreported_stop(update: PreparationUpdate | None, now: int) -> str | None:
     if update is None or update.preparation.state not in ("queued", "running"):
         return None
-    if (
-        update.expires_us is not None
-        and now >= update.expires_us
-        and (update.deadline_us is None or update.expires_us < update.deadline_us)
-    ):
-        return "worker_lost"
-    if update.deadline_us is not None and now >= update.deadline_us:
+    if update.expires_us is not None and (update.deadline_us is None or update.expires_us < update.deadline_us):
+        return "worker_lost" if now >= update.expires_us + _TERMINAL_REPORT_GRACE_US else None
+    if update.deadline_us is not None and now >= update.deadline_us + _TERMINAL_REPORT_GRACE_US:
         return "deadline"
     return None
 

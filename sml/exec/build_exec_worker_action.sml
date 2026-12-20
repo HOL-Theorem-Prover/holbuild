@@ -931,6 +931,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                          (Option.map #ended (#outcome (observed_child ())))
             val display = Diagnostics.merge_phases (!phases @ view @ !Actions.resume_steps)
             fun measured name = getOpt (Option.map #2 (List.find (fn (key, _) => key = name) display), 0)
+            val prefix_setup_ms = measured "holreplay"
+            fun replay_ms ({declaration_path, resumed_declaration, ...} : Actions.verdict_event) =
+              let
+                val declarations = getOpt (Base.read_declaration_timings false declaration_path (fn _ => fn _ => ()), [])
+                fun count ({start, boundary, elapsed_us, ...} : HolbuildStatus.declaration_timing, (us, resumed)) =
+                  if boundary <= !first_changed then (us + elapsed_us, resumed orelse resumed_declaration = SOME start)
+                  else (us, resumed)
+                val (us, resumed) = foldl count (0, false) declarations
+              in us div 1000 + (if resumed then 0 else prefix_setup_ms) end
+              handle Base.Error _ => prefix_setup_ms | IO.Io _ => prefix_setup_ms | OS.SysErr _ => prefix_setup_ms
+            val replay = getOpt (Option.map (replay_ms o #1) (!edit_verdict), prefix_setup_ms)
             val answer_ms = case !edit_verdict of
                 NONE => 0 | SOME (_, start) => Time.toMilliseconds (Time.- (Time.now (), start))
             val timings =
@@ -940,7 +951,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                ("parents_precheck", measured "editparentsprecheck"), ("parents_recheck", measured "editparentsrecheck"),
                ("hydrate", measured "hydrate"), ("restore", measured "restore"), ("resume_modules", measured "editmodules"),
                ("admit", admit_ms + #2 (Cache.admission_since edit_admission_before)), ("start_hol", measured "holload"),
-               ("replay", measured "holreplay"), ("run", measured "holscript"),
+               ("replay", replay), ("run", measured "holscript"),
                ("print_goal", measured "holprint"), ("answer", answer_ms)]
             val body = "{" ^ String.concatWith ","
               ([Json.json_string_field "verdict" verdict,

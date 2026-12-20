@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
-from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind
+from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind, PreparationUpdate
 from remote_exec.worker.call_pins import CallPins
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator
@@ -87,7 +87,9 @@ class CallCoordinator(Coordinator):
     def finish_call(
         self, claim: CallClaim, outcome: FinishOutcome, timeout: float, *, replayed: bool = False, saved: bool = False,
         phase_ms: dict[str, int] | None = None, detail: str | None = None,
+        preparation: PreparationUpdate | None = None,
     ) -> None:
+        assert preparation is None
         self.outcome = outcome
         self.replayed = replayed
         self.saved = saved

@@ -386,7 +386,7 @@ fun fold_sidecar_lines f initial text =
     scan (Substring.full text) initial
   end
 
-fun read_declaration_timings path parents =
+fun read_declaration_timings require_complete path parents =
   let
     val text = read_probe_sidecar path probe_metadata_limit "checked declaration evidence exceeds 16 MiB"
     val invalid = Error "invalid checked declaration evidence"
@@ -400,8 +400,11 @@ fun read_declaration_timings path parents =
         | "final-parents" :: fields => (parents NONE fields; rows)
         | ["complete"] => rows
         | _ => raise invalid
+    fun last_complete i =
+      if i = 0 orelse String.sub (text, i - 1) = #"\n" then i else last_complete (i - 1)
   in
-    if String.isSuffix "complete\n" text then SOME (rev (fold_sidecar_lines add [] text)) else NONE
+    if require_complete andalso not (String.isSuffix "complete\n" text) then NONE
+    else SOME (rev (fold_sidecar_lines add [] (String.substring (text, 0, last_complete (size text)))))
   end
 
 fun read_proof_executions path =

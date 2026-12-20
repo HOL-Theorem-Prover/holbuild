@@ -410,7 +410,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
                             [name, hash] => (name, hash)
                           | _ => raise Stale) fields else ()
                   | remember NONE _ = ()
-                val rows = valOf (Base.read_declaration_timings evidence remember)
+                val rows = valOf (Base.read_declaration_timings true evidence remember)
                 val elapsed = foldl (fn (d : HolbuildStatus.declaration_timing, acc) => #elapsed_us d + acc) 0 rows
                 val cost = valOf (LargeInt.fromString (Base.read_text timing))
                 val valid = Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec) (!parents)

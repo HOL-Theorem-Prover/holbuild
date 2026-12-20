@@ -431,6 +431,9 @@ val _ =
         assert resumed["used_state"] in retained, (resumed, evidence)
         assert resumed["verdict"] == from_dependencies["verdict"] == "failed", (resumed, from_dependencies)
         assert resumed["goal_log"] == from_dependencies["goal_log"]
+        cold_replay = from_dependencies["statistics"]["phases_ms"]["replay"]
+        prepared_replay = resumed["statistics"]["phases_ms"]["replay"]
+        assert cold_replay >= 150 and cold_replay - prepared_replay >= 150, (cold_replay, prepared_replay)
         after = checked + b"\n(* retain the earlier state in a new source family *)\n"
         carried = edit(after, spec, "prepare", previous=edited, prepare=False)
         assert carried["verdict"] == "passed", carried

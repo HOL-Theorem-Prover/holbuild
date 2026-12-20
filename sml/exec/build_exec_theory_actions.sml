@@ -1445,7 +1445,8 @@ exception ScriptFailure of string
 
 type verdict_event =
   {log : string, handles : string list, executions : string, parents : (string * string) list,
-   failure : string option, scan : HolbuildStatus.scan_summary option}
+   failure : string option, scan : HolbuildStatus.scan_summary option,
+   declaration_path : string, resumed_declaration : int option}
 type verdict_observer =
   {edit : bool, report_parents : bool, time_steps : bool, report : (unit -> unit) -> verdict_event -> unit, scan_report : (string list -> unit) option,
    point_ready : (string list -> unit) option,
@@ -1806,6 +1807,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                   (Storage.children probe_points_dir))
       else 0
     val declaration_path = Path.concat (probe_points_dir, "declarations")
+    val resumed_declaration =
+      if #prefix_complete run_spec then NONE else SOME (#resume_before run_spec)
     fun written_contexts () = List.mapPartial (fn (entry, previous) =>
         if wrote_checkpoint (#path entry) previous then SOME entry else NONE) previous_contexts
     fun observe publishable handles continuations point_saves =
@@ -1832,7 +1835,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
           HolbuildStatus.preparation_declarations
             {generation = run_stamp (Time.now ()), prefix_complete = prefix_complete} (fn row => row) timings
         end)
-        (Base.read_declaration_timings declaration_path (fn _ => fn _ => ()))
+        (Base.read_declaration_timings true declaration_path (fn _ => fn _ => ()))
       handle IO.Io _ => () | OS.SysErr _ => () | Base.Error _ => ()
     val handles_path = Path.concat (probe_points_dir, Base.probe_handles_file)
     val execution_path = Path.concat (probe_points_dir, Base.proof_executions_file)
@@ -2065,6 +2068,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               val (handles, executions) = prepare_probe_footer ()
               val _ = report record_verdict
                 {log = build_log, handles = handles, executions = executions,
+                 declaration_path = declaration_path, resumed_declaration = resumed_declaration,
                  parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE, scan = NONE}
             in passed := true; Base.remove_file ready end
           else if Option.isSome failure_ready andalso Storage.file_exists (valOf failure_ready) then
@@ -2082,6 +2086,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                   in
                     report record_verdict
                       {log = build_log, handles = handles, executions = executions,
+                       declaration_path = declaration_path, resumed_declaration = resumed_declaration,
                        parents = current_parents parents, failure = SOME detail, scan = NONE};
                     failed_reported := true
                   end
@@ -2253,6 +2258,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
              in
                report record_verdict
                  {log = build_log, handles = handles, executions = executions,
+                  declaration_path = declaration_path, resumed_declaration = resumed_declaration,
                   parents = current_parents path, failure = SOME detail, scan = !scan_summary}
              end
          in
