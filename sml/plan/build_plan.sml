@@ -24,6 +24,8 @@ structure HolbuildBuildPlan : sig
     {head: string list, before_inputs: string list, after_inputs: string list, deps: action_dependency list}
   val action_template: t -> (node -> string list) -> string -> node -> action_template
   val action_extra_input_lines: t -> node -> string list
+  val snapshot_input_files: t -> node -> string * string * string -> (string * string) list
+  val snapshot_input_hash: t -> string -> string
   val action_keys_from_template: action_template -> {inputs: string list, source_hash: string,
     input_key_of: string -> string} -> {input_key: string, self_input_key: string}
   val action_parts_with:
@@ -1427,6 +1429,14 @@ fun expand_input plan node (label, base, decl) : input_expansion =
 fun planned_input_expansion plan node (decl as (_, base, rel)) =
   input_expansion plan (fn () => expand_input plan node decl) (#package (source_of node)) base rel
 
+fun extra_input_lines_with expand hash decls =
+  let
+    fun lines (entry as (label, _, decl)) =
+      (label ^ "_decl=" ^ decl) ::
+      map (fn line => label ^ "=" ^ line)
+        (sort_strings (map (fn (rel, abs) => rel ^ "@" ^ hash abs) (expand entry)))
+  in List.concat (map lines decls) end
+
 fun extra_input_lines plan node =
   let
     val source = source_of node
@@ -1436,15 +1446,19 @@ fun extra_input_lines plan node =
         (fn (_, base, decl) =>
            HolbuildComponentProvider.ensure_extra_input (analysis_state plan) source base decl)
         decls
-    fun lines (entry as (label, _, decl)) =
-      (label ^ "_decl=" ^ decl) ::
-      map (fn line => label ^ "=" ^ line)
-        (sort_strings
-          (map (fn (rel, abs) => rel ^ "@" ^ input_hash plan abs)
-             (#files (planned_input_expansion plan node entry))))
   in
-    List.concat (map lines decls)
+    extra_input_lines_with (#files o planned_input_expansion plan node) (input_hash plan) decls
   end
+
+fun snapshot_input_files ({input_expansions, ...} : t) node (_, base, decl) =
+  case Binarymap.peek (!input_expansions, expansion_key (#package (source_of node)) base decl) of
+      SOME {files, ...} => files
+    | NONE => raise Error ("missing planned extra input expansion for " ^ decl)
+
+fun snapshot_input_hash ({input_hashes, ...} : t) path =
+  case Binarymap.peek (!input_hashes, path) of
+      SOME hash => hash
+    | NONE => raise Error ("missing planned extra input digest for " ^ path)
 
 fun extra_input_lines_key [] = NONE
   | extra_input_lines_key lines =
@@ -1579,7 +1593,10 @@ fun action_lines_of {head, tail} source_hash = head @ ["source-sha256=" ^ source
 
 fun action_text_of parts source_hash = HolbuildKVCodec.render (action_lines_of parts source_hash)
 
-val action_extra_input_lines = extra_input_lines
+fun action_extra_input_lines plan node =
+  extra_input_lines_with (snapshot_input_files plan node) (snapshot_input_hash plan) (extra_input_decls plan node)
+
+fun keyed_project_dep name input_key = name ^ "@" ^ input_key
 
 fun action_parts_with plan config_lines_for_node toolchain_key keys node =
   let
@@ -1587,7 +1604,7 @@ fun action_parts_with plan config_lines_for_node toolchain_key keys node =
     val _ = remember_extra_inputs_key plan node inputs
     fun project_dep {key, name} =
       case Binarymap.peek (keys, key) of
-          SOME input_key => name ^ "@" ^ input_key
+          SOME input_key => keyed_project_dep name input_key
         | NONE => raise Error ("missing action key for dependency: " ^ name)
     val parts = action_parts (action_template plan config_lines_for_node toolchain_key node) project_dep inputs
   in
@@ -1610,7 +1627,7 @@ fun self_input_key plan config_lines_for_node toolchain_key node =
 
 fun action_keys_from_template template {inputs, source_hash, input_key_of} =
   let
-    val parts = action_parts template (fn {key, name} => name ^ "@" ^ input_key_of key) inputs
+    val parts = action_parts template (fn {key, name} => keyed_project_dep name (input_key_of key)) inputs
   in {input_key = hash_text (action_text_of parts source_hash),
       self_input_key = self_key template (extra_input_lines_key inputs) source_hash}
   end

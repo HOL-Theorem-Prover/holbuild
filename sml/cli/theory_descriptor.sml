@@ -169,11 +169,11 @@ struct
               else
                 let val {theory_ui, theory_uo, script_uo, ...} = Base.theory_outputs node
                 in
-                  render {root = root, action = Actions.theory_action root plan keys toolchain_key deps_key node,
+                  render {root = root, action = Actions.theory_action_from_planned_inputs root plan keys toolchain_key deps_key node,
                           toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
                           source_sha256 = Plan.source_hash plan node, install_dependencies_first = install_dependencies_first plan node,
                           preload_order_lines = preloads, dependency_timeouts = dependency_timeouts, load_index_key = key, policy = policy,
-                          input_hash = Plan.input_hash plan,
+                          input_hash = Plan.snapshot_input_hash plan,
                           extra_output_path = Plan.extra_output_path node, theory_ui = theory_ui, theory_uo = theory_uo,
                           script_uo = script_uo, script_loads = Cache.theory_script_loads plan node (Base.root_relative root o Base.load_stem)}
                 end

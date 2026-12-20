@@ -80,8 +80,6 @@ fun toolchain check holdir maxheap flags =
   HolbuildCliProjectContext.toolchain_using (acquire check holdir)
     (HolbuildCliProjectContext.command_kernel flags) maxheap
 
-fun string_array values = Schema.array (map Schema.string values)
-
 fun result kind fields =
   Schema.object (JSON.json_int_field "api_version" Records.version ::
     JSON.json_string_field "type" kind :: fields)
@@ -92,8 +90,11 @@ fun config_environment_key names =
       case OS.Process.getEnv name of NONE => [name, "unset"] | SOME value => [name, "set", value]
   in HolbuildHash.string_sha256 (Plan.canonical_fields (List.concat (map binding names))) end
 
-fun render_tables tc project options plan theory_key keys entry_plan =
+fun render_tables encode tc project options plan theory_key keys entry_plan =
   let
+    val _ = Option.app
+      (fn path => raise Options.Error ("plan read different versions of " ^ HolbuildHash.quote path))
+      (Plan.changed_input plan)
     val root = Base.project_artifact_root project
     val source_root = #root project
     val hol_prefix = Path.mkCanonical (#holdir tc) ^ "/"
@@ -162,14 +163,17 @@ fun render_tables tc project options plan theory_key keys entry_plan =
         | HolbuildSourceIndex.Sml => "sml"
         | HolbuildSourceIndex.Sig => "sig"
     fun record node : Records.source =
-      {key = Plan.key node, kind = kind node, facts = node_facts node,
-       extra_inputs = List.mapPartial (fn {from, ...} => file from (Plan.input_hash plan from))
-                        (#inputs (Actions.theory_inputs plan node)),
-       edges = map Plan.key (Plan.direct_project_deps plan node),
-       template = Plan.action_template plan config theory_key node,
-       input_lines = Plan.action_extra_input_lines plan node,
-       input_key = Plan.input_key_for keys node,
-       self_input_key = Plan.self_input_key plan config theory_key node}
+      let
+        val {inputs, ...} = Actions.planned_theory_inputs plan node
+      in
+        {key = Plan.key node, kind = kind node, facts = node_facts node,
+         extra_inputs = List.mapPartial (fn {from, ...} => file from (Plan.snapshot_input_hash plan from)) inputs,
+         edges = map Plan.key (Plan.direct_project_deps plan node),
+         template = Plan.action_template plan config theory_key node,
+         input_lines = Plan.action_extra_input_lines plan node,
+         input_key = Plan.input_key_for keys node,
+         self_input_key = Plan.self_input_key plan config theory_key node}
+      end
     val records = Vector.fromList (map record all)
     val node_policy = Actions.checkpoint_policy_for_node options project
     fun dependency node =
@@ -254,14 +258,14 @@ fun render_tables tc project options plan theory_key keys entry_plan =
     val guards = List.foldl guard_package guards
       ((".holconfig.toml", "config_changed") :: List.concat (map package_guards packages))
     fun load_table ({key, modules, owners} : Descriptor.load_index) =
-      let fun rows entries = Schema.array (map (fn (name, row) => string_array [name, row]) entries)
+      let fun rows entries = Schema.array (map (fn (name, row) => Schema.array (map encode [name, row])) entries)
       in Schema.object [JSON.json_string_field "key" key, Schema.field "modules" (rows modules),
                         Schema.field "owners" (rows owners)] end
   in
-    [Schema.field "records" (Schema.array (Vector.foldr (fn (row, acc) => Records.source row :: acc) [] records)),
-     Schema.field "nodes" (Schema.array (map (Records.theory o theory) theories)),
-     Schema.field "entry_sources" (Schema.array (map Records.facts extra_entries)),
-     Schema.field "guards" (Schema.array (map (fn (path, reason) => Records.guard {path = path, reason = reason})
+    [Schema.field "records" (Schema.array (Vector.foldr (fn (row, acc) => Records.source encode row :: acc) [] records)),
+     Schema.field "nodes" (Schema.array (map (Records.theory encode o theory) theories)),
+     Schema.field "entry_sources" (Schema.array (map (Records.facts encode) extra_entries)),
+     Schema.field "guards" (Schema.array (map (fn (path, reason) => Records.guard encode {path = path, reason = reason})
                                              (Binarymap.listItems guards))),
      Schema.field "load_index" (Schema.nullable load_table load_index)]
   end
@@ -272,22 +276,26 @@ fun render request tc theories project exact_key planned =
     val {git, rev} = hol_pin resolution project
     val theory_key = HolbuildRemoteBuild.action_toolchain_key tc exact_key
     val analyser_key = HolbuildHolSharedCache.analyser_identity_for_holdir (#holdir tc)
-    val env_names = Binaryset.listItems (!HolbuildManifestUtil.path_env_names)
+    val env_names = HolbuildManifestUtil.observed_path_env_names ()
+    val compatible = ref true
+    fun encode value =
+      (if !compatible andalso JSON.replace_invalid_utf8 value <> value then compatible := false else ();
+       Schema.string value)
+    fun strings values = Schema.array (map encode values)
     val tables =
       case planned of
           NONE => [Schema.field "nodes" "[]", Schema.field "records" "[]", Schema.field "entry_sources" "[]",
                    Schema.field "guards" "[]", Schema.field "load_index" "null"]
-        | SOME (options, plan, keys, entry_plan) => render_tables tc project options plan theory_key keys entry_plan
-  in
-    result "plan"
-      ([JSON.json_string_field "minimum_version" HolbuildVersion.version,
-        Schema.field "request" (string_array request),
+        | SOME (options, plan, keys, entry_plan) => render_tables encode tc project options plan theory_key keys entry_plan
+    val fields =
+      [JSON.json_string_field "minimum_version" HolbuildVersion.version,
+        Schema.field "request" (strings request),
         JSON.json_bool_field "pipeline_switch" (LocalBuild.pipeline_switched_on ()),
         JSON.json_object_field "config_environment"
-          [Schema.field "names" (string_array env_names),
+          [Schema.field "names" (strings env_names),
            JSON.json_string_field "key" (config_environment_key env_names)],
         JSON.json_object_field "toolchain"
-          [JSON.json_string_field "git" (HolbuildRemoteCacheConfig.node_identity git),
+          [Schema.field "git" (encode (HolbuildRemoteCacheConfig.node_identity git)),
            JSON.json_string_field "rev" rev,
            JSON.json_string_field "kernel" (TC.kernel_variant_name (#kernel_variant tc)),
            JSON.json_string_field "theory_key" theory_key,
@@ -295,7 +303,9 @@ fun render request tc theories project exact_key planned =
            JSON.json_string_field "heap_runtime" (Proof.heap_runtime_identity ()),
            JSON.json_string_field "analysis_key" analyser_key,
            JSON.json_string_field "base_state" (TC.file_hash (TC.base_state tc)),
-           Schema.field "theories" (string_array theories)]] @ tables)
+           Schema.field "theories" (strings theories)]] @ tables
+  in
+    result "plan" (JSON.json_bool_field "slice_compatible" (!compatible) :: fields)
   end
 
 exception Fallback of string * string
@@ -483,6 +493,7 @@ fun incremental holdir flags request jobs path =
     val {minimum_version, toolchain = base_tc, changes, guards, entry_sources, records, nodes,
          boundary, libraries, ...} = slice
     val _ = if minimum_version = HolbuildVersion.version then () else fallback "planner_changed" ""
+    val _ = if #slice_compatible slice then () else fallback "non_utf8_plan" ""
     val _ = if #request slice = request then () else fallback "request_changed" ""
     val _ = if #pipeline_switch slice = LocalBuild.pipeline_switched_on () then () else fallback "pipeline_changed" ""
     val {names, key} = #config_environment slice
@@ -505,9 +516,9 @@ fun incremental holdir flags request jobs path =
     val refreshed = refresh_nodes theory_key boundary libraries updated rows nodes
   in
     result "delta"
-      [Schema.field "records" (Schema.array (map (Records.source o #1) rows)),
-       Schema.field "nodes" (Schema.array (map Records.theory refreshed)),
-       Schema.field "entry_sources" (Schema.array (map (Records.facts o refresh_facts hashes) entry_sources))]
+      [Schema.field "records" (Schema.array (map (Records.source Schema.string o #1) rows)),
+       Schema.field "nodes" (Schema.array (map (Records.theory Schema.string) refreshed)),
+       Schema.field "entry_sources" (Schema.array (map (Records.facts Schema.string o refresh_facts hashes) entry_sources))]
   end
   handle Fallback (reason, path) =>
     result "fallback"

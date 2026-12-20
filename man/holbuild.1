@@ -207,10 +207,14 @@ read a JSON slice of a plan with the same options and selectors. Supply
 .BR minimum_version ,
 .BR request ,
 .BR pipeline_switch ,
+.BR slice_compatible ,
 .B config_environment
 and
 .B toolchain
-from the base plan. Supply the complete snapshot diff as
+from the base plan. A plan whose machine fields contain non-UTF-8 bytes has
+.B slice_compatible
+set to false. Slice planning returns a typed fallback for such a plan.
+Supply the complete snapshot diff as
 .B changes
 entries with
 .B path
@@ -223,16 +227,17 @@ Change kinds are
 .BR added ,
 and
 .BR deleted .
-Include affected source
+Include in base plan order the dirty
 .B records
-in base plan order and the corresponding theory
-.BR nodes .
-Include matching
-.B guards
-and changed
+and their reverse-edge descendants from the base record graph. Include the
+corresponding theory
+.B nodes
+and matching
+.BR guards .
+Also include the changed
 .B entry_sources
-from the base plan for timeout-root dependencies outside the requested targets.
-The slice must cover reverse-edge descendants across the entry plan.
+facts from outside the selected record graph. These sources can affect
+timeout policies even when the requested theories have unchanged keys.
 .PP
 Supply unchanged direct parents in
 .B boundary

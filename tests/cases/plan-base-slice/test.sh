@@ -110,6 +110,7 @@ def slice_for(base, changes):
         api_version=base["api_version"], minimum_version=base["minimum_version"], request=base["request"],
         toolchain=base["toolchain"], changes=changes, nodes=nodes,
         pipeline_switch=base["pipeline_switch"],
+        slice_compatible=base["slice_compatible"],
         config_environment=base["config_environment"],
         records=[record for key, record in records.items() if key in dirty],
         boundary=list(boundary.values()),
@@ -211,6 +212,26 @@ lib, sig = "src/LocalLib.sml", "src/LocalLib.sig"
 def comment(text):
     return text + "\n(* Source changed. *)\n"
 
+
+def check_non_utf8_input():
+    script = Path(parent)
+    original = script.read_text()
+    path = b"data/caf\xe9"
+    with open(path, "wb") as stream:
+        stream.write(b"input\n")
+    try:
+        script.write_text(original.replace("../data/input", "../data"))
+        cold = plan()
+        assert not cold["slice_compatible"]
+        script.write_text(comment(script.read_text()))
+        result, _ = incremental(cold, edited(parent))
+        assert result == dict(api_version=2, type="fallback", reason="non_utf8_plan", path=None), result.get("type")
+    finally:
+        os.unlink(path)
+        script.write_text(original)
+
+
+check_non_utf8_input()
 
 def check_override_environment():
     manifest = Path("holproject.toml")
@@ -433,6 +454,18 @@ with Path("holproject.toml").open("a") as manifest:
 budget = plan("ParentTheory")
 before = by_name(budget)["ParentTheory"]
 assert before["reuse"]["proof_timeout"] == 0.1
+middle_source = Path(middle)
+original_middle = middle_source.read_text()
+try:
+    middle_source.write_text(comment(original_middle))
+    result, _ = incremental(budget, edited(middle), "ParentTheory")
+    expected = [row for row in plan("ParentTheory")["entry_sources"] if row["file"]["path"] == middle]
+    assert result["type"] == "delta" and not result["records"] and not result["nodes"], result
+    assert len(expected) == 1 and result["entry_sources"] == expected, result
+    assert budget["entry_sources"] != expected
+finally:
+    middle_source.write_text(original_middle)
+
 Path(middle).write_text("Theory Middle\nAncestors bool\n")
 result, sliced = incremental(budget, edited(middle), "ParentTheory")
 assert not sliced["records"] and len(sliced["entry_sources"]) == 1

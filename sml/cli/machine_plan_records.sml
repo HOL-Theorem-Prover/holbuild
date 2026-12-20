@@ -17,14 +17,14 @@ structure HolbuildMachinePlanRecords : sig
   type guard = {path : string, reason : string}
   type slice =
     {minimum_version : string, request : string list, toolchain : toolchain, pipeline_switch : bool,
-     config_environment : {names : string list, key : string}, changes : change list,
+     slice_compatible : bool, config_environment : {names : string list, key : string}, changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
      boundary : ancestor list, libraries : (string * string) list}
   val version : int
-  val source : source -> string
-  val theory : theory -> string
-  val facts : facts -> string
-  val guard : guard -> string
+  val source : (string -> string) -> source -> string
+  val theory : (string -> string) -> theory -> string
+  val facts : (string -> string) -> facts -> string
+  val guard : (string -> string) -> guard -> string
   val read_slice : string -> slice
   val self_key : string -> string list -> string
   val library_line : string -> string
@@ -33,11 +33,11 @@ struct
   structure Plan = HolbuildBuildPlan
   structure Out = HolbuildMachineOutput
   structure Status = HolbuildStatus
-  val str = Status.json_string_field
   val bool = Status.json_bool_field
   val arr = Out.array
   val field = Out.field
-  fun strings name values = field name (arr (map Out.string values))
+  fun str encode name value = field name (encode value)
+  fun strings encode name values = field name (arr (map encode values))
   val version = 2
 
   type file = {path : string, sha256 : string}
@@ -58,48 +58,48 @@ struct
   type guard = {path : string, reason : string}
   type slice =
     {minimum_version : string, request : string list, toolchain : toolchain, pipeline_switch : bool,
-     config_environment : {names : string list, key : string}, changes : change list,
+     slice_compatible : bool, config_environment : {names : string list, key : string}, changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
      boundary : ancestor list, libraries : (string * string) list}
 
-  fun file ({path, sha256} : file) = Out.object [str "path" path, str "sha256" sha256]
-  fun facts ({file = input, dependencies} : facts) =
-    Out.object [field "file" (file input), field "dependencies" (arr (map (arr o map Out.string) dependencies))]
+  fun file encode ({path, sha256} : file) = Out.object [str encode "path" path, str encode "sha256" sha256]
+  fun facts encode ({file = input, dependencies} : facts) =
+    Out.object [field "file" (file encode input), field "dependencies" (arr (map (arr o map encode) dependencies))]
 
-  fun template ({head, before_inputs, after_inputs, deps} : Plan.action_template) =
+  fun template encode ({head, before_inputs, after_inputs, deps} : Plan.action_template) =
     let
-      fun dep (Plan.ExternalAction name) = Out.string name
-        | dep (Plan.ProjectAction {key, name}) = arr (map Out.string [key, name])
+      fun dep (Plan.ExternalAction name) = encode name
+        | dep (Plan.ProjectAction {key, name}) = arr (map encode [key, name])
     in
-      Out.object [strings "head" head, strings "before_inputs" before_inputs,
-                  strings "after_inputs" after_inputs, field "deps" (arr (map dep deps))]
+      Out.object [strings encode "head" head, strings encode "before_inputs" before_inputs,
+                  strings encode "after_inputs" after_inputs, field "deps" (arr (map dep deps))]
     end
 
-  fun source ({key, kind, facts = extracted, extra_inputs, edges, template = action, input_lines,
+  fun source encode ({key, kind, facts = extracted, extra_inputs, edges, template = action, input_lines,
                input_key, self_input_key} : source) =
     Out.object
-      [str "key" key, str "kind" kind, field "facts" (Out.nullable facts extracted),
-       field "extra_inputs" (arr (map file extra_inputs)), strings "edges" edges,
-       field "action" (template action), strings "input_lines" input_lines,
-       str "input_key" input_key, str "self_input_key" self_input_key]
+      [str encode "key" key, str encode "kind" kind, field "facts" (Out.nullable (facts encode) extracted),
+       field "extra_inputs" (arr (map (file encode) extra_inputs)), strings encode "edges" edges,
+       field "action" (template encode action), strings encode "input_lines" input_lines,
+       str encode "input_key" input_key, str encode "self_input_key" self_input_key]
 
-  fun theory ({key, id, stem, input_key, self_key, deps_key, descriptor, preloads, libraries,
+  fun theory encode ({key, id, stem, input_key, self_key, deps_key, descriptor, preloads, libraries,
                run_contract, target, edges, pipeline, proof_timeout, extra_outputs, require_trace} : theory) =
     let fun json_real value = String.map (fn #"~" => #"-" | c => c) (Real.toString value)
     in
       Out.object
-        [str "key" key, str "id" id, str "stem" stem, str "input_key" input_key,
-         str "self_key" self_key, str "deps_key" deps_key,
-         field "descriptor" (Out.nullable Out.string descriptor),
-         strings "preload_order_lines" preloads, strings "libraries" libraries,
-         str "run_contract" run_contract, bool "target" target,
+        [str encode "key" key, str encode "id" id, str encode "stem" stem, str encode "input_key" input_key,
+         str encode "self_key" self_key, str encode "deps_key" deps_key,
+         field "descriptor" (Out.nullable encode descriptor),
+         strings encode "preload_order_lines" preloads, strings encode "libraries" libraries,
+         str encode "run_contract" run_contract, bool "target" target,
          field "edges" (arr (map Int.toString edges)), bool "pipeline" pipeline,
          Status.json_object_field "reuse"
            [field "proof_timeout" (Out.nullable json_real proof_timeout),
-            strings "extra_outputs" extra_outputs, bool "require_trace" require_trace]]
+            strings encode "extra_outputs" extra_outputs, bool "require_trace" require_trace]]
     end
 
-  fun guard ({path, reason} : guard) = Out.object [str "path" path, str "reason" reason]
+  fun guard encode ({path, reason} : guard) = Out.object [str encode "path" path, str encode "reason" reason]
 
   fun self_key self [] = self
     | self_key self lines = HolbuildHash.string_sha256 (HolbuildKVCodec.render (self :: lines))
@@ -229,6 +229,7 @@ struct
                     theory_key = digest (tc "theory_key"), runtime = digest (tc "heap_runtime"),
                     analysis_key = digest (tc "analysis_key")},
        pipeline_switch = boolean (get "pipeline_switch"),
+       slice_compatible = boolean (get "slice_compatible"),
        config_environment = {names = texts (env "names"), key = digest (env "key")},
        changes = map parse_change (array (get "changes")), guards = map parse_guard (array (get "guards")),
        entry_sources = map parse_facts (array (get "entry_sources")),
