@@ -1681,12 +1681,12 @@ class Coordinator:
         route = self._usable_check(check, ctx, now) if check is not None and self.hosts.host_bases else None
         if not self._lease_allowed(row, ctx, reading, route):
             return None
+        saver = self.locality_index.last_host.get(theory_key(row.theory, row.checkout))
         room = None
         if reading.host is not None:
-            saver = (
-                self.locality_index.last_host.get(theory_key(row.theory, row.checkout)) if check is not None else None
+            admission = self._admit_lease(
+                token, reading.host, reading.tiers, ctx, now, saver if check is not None else None
             )
-            admission = self._admit_lease(token, reading.host, reading.tiers, ctx, now, saver)
             if not admission.allowed:
                 return None
             room = admission.observation
@@ -1694,7 +1694,9 @@ class Coordinator:
         update = records.lease_action(row.batch_id, row.input_key, ctx.worker, ahead=bool(ahead_parents))
         try:
             row_state = records.ActionGrant.model_validate((await conn.execute(update)).mappings().one())
-            grant = self._grant_record(token, row, row_state, ctx, reading, route, room, ahead=bool(ahead_parents))
+            grant = self._grant_record(
+                token, row, row_state, ctx, reading, route, room, saver, ahead=bool(ahead_parents)
+            )
             leased_at = await records.record_grant(conn, grant, self.settings.lease_seconds)
         except BaseException:
             if ctx.observation is None:
@@ -1779,6 +1781,7 @@ class Coordinator:
         reading: records.ClaimReading,
         route: CheckRouting | None,
         room: records.Room | None,
+        saver: str | None,
         *,
         ahead: bool,
     ) -> records.Grant:
@@ -1791,7 +1794,6 @@ class Coordinator:
             )
         build = row_state.action_class == "build"
         key = theory_key(row.theory, row_state.checkout)
-        saver = self.locality_index.last_host.get(key)
         target = saver if row_state.check_mark is not None else None
         dispatch = (
             route.dispatch(reading.host)
