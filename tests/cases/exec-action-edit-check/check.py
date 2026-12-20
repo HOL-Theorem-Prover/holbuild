@@ -274,8 +274,8 @@ assert replacement != first_parent
 parent.write_bytes(first_parent)
 build(b, expected=1)
 
-def replay_preparation(offer, cache):
-    with tempfile.TemporaryDirectory(dir=ROOT, prefix="preparation-") as directory:
+def replay_preparation(offer, cache, work_root=ROOT):
+    with tempfile.TemporaryDirectory(dir=work_root, prefix="preparation-") as directory:
         work = Path(directory)
         (work / "request").write_text(offer["file"])
         (work / "checkout").write_text(CHECKOUT)
@@ -348,7 +348,15 @@ val _ =
              BINARY, REMOTE, str(PROJECT), str(ROOT / "prepare"), CHECKOUT, json.dumps(offer)],
             env={**os.environ, "PYTHONPATH": str(remote_exec)}, check=True, timeout=90,
         )
+        scratch_fs = Path("/dev/shm")
+        if not (scratch_fs.is_dir() and os.access(scratch_fs, os.W_OK)):
+            scratch_fs = ROOT
+        evidence = replay_preparation(offer, "prepare", scratch_fs)
+        _, state, _, boundary = evidence[0].split()
+        leaf, = (ROOT / "prepare" / "checkpoint-store").glob(f"*/{state}")
+        leaf.unlink()
         evidence = replay_preparation(offer, "prepare")
+        assert any(line.split()[-1] == boundary for line in evidence[:-1]), evidence
         retained = {line.split()[1] for line in evidence[:-1]}
         edited = checked.replace(b"Theorem first:\n  T", b"Theorem first:\n  F")
         spec = Seed(accepted["action"], seed.spec)
