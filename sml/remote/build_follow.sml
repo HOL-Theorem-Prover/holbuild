@@ -80,9 +80,10 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
     fun diagnose_proof node spans kind sha =
       HolbuildBuildExecRemoteClient.remote_proof_failure build_options tc project plan keys toolchain_key node
         spans {kind = kind, log_sha256 = sha}
-    fun worker_failure name kind =
-      if kind = HolbuildRemoteExec.cache_evicted then name ^ " is no longer in the remote cache after it built"
-      else name ^ " failed on a remote worker: " ^ kind
+    fun worker_failure name kind = name ^ " failed on a remote worker: " ^ kind
+    fun eviction_failure name artifacts : HolbuildStatus.failure =
+      {message = name ^ " is no longer in the remote cache after it built", artifacts = artifacts,
+       confirmed = SOME {kind = "internal", source_file = NONE}}
     val missing_log = "could not fetch the failed theory's build log"
     fun warn_log detail = Base.warn ("remote execution: " ^ missing_log ^ detail)
     fun proof_failed reason failures separate spans early restore_finished_logs later =
@@ -101,7 +102,14 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                     else Scheduling.fetch_remote_build_log project node
                   val previous = if is_proof then Option.mapPartial (fn sha => early (input_key, sha)) log_sha256 else NONE
                   val error =
-                    case previous of
+                    if kind = HolbuildRemoteExec.cache_evicted then
+                      let
+                        val output = Option.mapPartial (fn sha => HolbuildToolchain.time_phase "remote_exec.report"
+                          (fn () => Option.map TheoryCache.RetainedLog (fetch_log sha))) log_sha256
+                      in
+                        SOME (Base.BuildFailure (eviction_failure name (TheoryCache.captured_output_debug_artifacts output)))
+                      end
+                    else case previous of
                         SOME _ => previous
                       | NONE =>
                           Option.mapPartial (fn sha => HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
@@ -163,10 +171,10 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
       Option.app (fn node =>
         let
           val name = HolbuildBuildPlan.logical_name node
-          val confirmed = if kind = HolbuildRemoteExec.cache_evicted
-                          then SOME {kind = "internal", source_file = NONE} else NONE
+          val artifacts = HolbuildStatus.no_debug_artifacts
         in HolbuildStatus.report_remote_failure (Base.status_identity node)
-             {message = worker_failure name kind, artifacts = HolbuildStatus.no_debug_artifacts, confirmed = confirmed}
+             (if kind = HolbuildRemoteExec.cache_evicted then eviction_failure name artifacts
+              else HolbuildStatus.inferred_failure (worker_failure name kind) artifacts)
         end) (node_with_input_key input_key)
 
     fun follow_live has_carried_log batch_keys batch_id =

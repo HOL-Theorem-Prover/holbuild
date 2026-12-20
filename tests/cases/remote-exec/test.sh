@@ -2282,6 +2282,40 @@ assert event["target"] == failure["theory"] == "BTheory", (event, failure)
 assert event["failure"]["kind"] == failure["kind"] == "internal", (event, failure)
 PY
 
+# An independent proof failure must not turn an eviction into a worker failure.
+write_action_theorem "$project" EvictionProof bool eviction_proof 'FAIL_TAC "mixed batch proof failure"'
+mixed_key=$(exec_action_client action-spec EvictionProofTheory | action_field - rxf:EvictionProofTheory 2)
+run eviction-proof-seed 1 build --remote-exec "$coordinator" --remote-only EvictionProofTheory
+mixed_sha=$(result_log_hash "$state/result-$mixed_key")
+for digest in "$first_sha" ""; do
+  suffix=with-log
+  previous=$digest
+  if [[ -z $digest ]]; then suffix=without-log; previous=missing; fi
+  n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+  events="$state/b$((n + 1)).events"
+  {
+    record_action "$key" rxf:BTheory failed null "$digest" '{"rebuilt":1}' "$previous"
+    record_action "$mixed_key" rxf:EvictionProofTheory failed '"proof"' "$mixed_sha" '{"rebuilt":0}'
+    printf '{"type":"batch","state":"failed","failure":"resubmit: rxf:BTheory (theory %s) is not in the cache after it built"}\n' "$key"
+  } > "$events"
+  rm -f "$local_log"
+  run "mixed-eviction-$suffix" 1 --json build --remote-exec "$coordinator" --remote-only \
+    --force=theory BTheory EvictionProofTheory
+  rm "$events"
+  if [[ -n $digest ]]; then cmp "$tmpdir/resubmitted-first.log" "$local_log"; else require_no_file "$local_log"; fi
+  python3 - "$tmpdir/mixed-eviction-$suffix.log" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as events:
+    failed = [(row["target"], row["failure"]["kind"])
+              for row in map(json.loads, (line for line in events if line.startswith("{")))
+              if row["event"] == "node_failed"]
+assert sorted(failed) == [("BTheory", "internal"), ("EvictionProofTheory", "proof_failure")], failed
+PY
+done
+rm "$project/src/EvictionProofScript.sml"
+
 if [[ $(uname -s) == Linux ]]; then
   cc -shared -fPIC -Wall -Wextra -Werror \
     "$SCRIPT_DIR/../../fixtures/fail_reattach_pipe.c" -ldl -o "$tmpdir/fail-reattach-pipe.so"
