@@ -272,6 +272,15 @@ val checked_index_prefix = "checked-"
 
 (* Older workers skip entries ending in .lease when evicting families. *)
 fun checked_index_store store = Path.concat (store, "checked-index.lease")
+val completed_proofs_dir = "completed-proofs.lease"
+fun completed_proofs_store store = Path.concat (store, completed_proofs_dir)
+
+fun local_record_key index_key NONE = index_key
+  | local_record_key index_key (SOME checkout) =
+      HolbuildHash.string_sha256 (index_key ^ "\ncheckout=" ^ checkout ^ "\n")
+
+fun checked_index_identity checkout {package, relative_path} =
+  local_record_key (HolbuildHash.string_sha256 (KV.render ["package=" ^ package, "path=" ^ relative_path])) checkout
 
 fun checked_generation strict dir =
   let val path = Path.concat (dir, "current")
@@ -386,7 +395,8 @@ fun reclaim_store_leases strict store =
         fun visit lease =
           let val family = Base.drop_suffix ".lease" lease
           in
-            if Redblackset.member (present, family) orelse Path.file lease = checked_name then ()
+            if Redblackset.member (present, family) orelse
+               Path.file lease = checked_name orelse Path.file lease = completed_proofs_dir then ()
             else reclaim lease family
           end
       in List.app visit leases end
@@ -413,7 +423,7 @@ fun is_probe_family path = String.isPrefix probe_family_prefix (Path.file path)
 fun unlinked_store_family dir =
   case store_heap_links dir of
       1 => true
-    | 0 => is_probe_family dir orelse String.isPrefix checked_index_prefix (Path.file dir)
+    | 0 => is_probe_family dir orelse is_checked_index_family dir
     | _ => false
 
 fun try_evict_unlinked_store_family dir =

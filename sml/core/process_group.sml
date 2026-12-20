@@ -260,9 +260,34 @@ fun with_inherited NONE launch = launch ()
         (launch () before restore ()) handle e => (restore (); raise e)
       end
 
+(* A path lock uses its own descriptor, preserving all of the inherited
+   worker and memory leases. The lock helper joins the caller's group. *)
+val mutation_shell = probed (fn () =>
+  if have_command "flock" then
+    fn path => "exec flock -x -- " ^ HolbuildHash.quote path ^ " /bin/sh -c "
+  else if have_command "perl" then
+    let val lock_and_run =
+      "open(my $fh, '>>', shift) or die $!; flock($fh, LOCK_EX) or die $!; " ^
+      "fcntl($fh, F_SETFD, 0) or die $!; exec('/bin/sh', '-c', @ARGV) or die $!"
+    in fn path =>
+      "exec perl -MFcntl=:flock,F_SETFD -e " ^ HolbuildHash.quote lock_and_run ^
+      " -- " ^ HolbuildHash.quote path ^ " "
+    end
+  else raise Error ("cannot lock a mutation lease: neither flock " ^
+                    "nor perl is available on PATH"))
+
+val parent_group_lease : Posix.IO.file_desc option Universal.tag = Universal.tag ()
+
+fun with_parent_group lease run =
+  let
+    val previous = Option.join (Thread.getLocal parent_group_lease)
+    fun restore () = Thread.setLocal (parent_group_lease, previous)
+    val _ = Thread.setLocal (parent_group_lease, lease)
+  in (run () before restore ()) handle e => (restore (); raise e) end
+
 (* Runs SCRIPT and returns CONSUME (process, reap), where reap () reaps the
    child; consumers reap only through it. *)
-fun run_shell_process_checked token mutation_lease inherit script consume =
+fun run_shell_group_checked token mutation_lease inherit script consume =
   let
     val {id, process, reaped} =
       register_child_group_checked token
@@ -278,6 +303,30 @@ fun run_shell_process_checked token mutation_lease inherit script consume =
   in
     (consume (process, reap) before cleanup ()) handle e => (abort (); raise e)
   end
+
+fun run_shell_process_checked token mutation_lease inherit script consume =
+  case Option.join (Thread.getLocal parent_group_lease) of
+      SOME lease =>
+        let
+          val _ = Option.app require_uncancelled token
+          val script =
+            case mutation_lease of
+                NONE => script
+              | SOME path => mutation_shell () path ^ HolbuildHash.quote script
+          val process = HolbuildSpawn.with_launch_lock (fn () =>
+            with_inherited inherit (fn () =>
+              with_inherited (SOME lease)
+                (fn () => Unix.execute ("/bin/sh", ["-c", script]))))
+          val reaped = ref false
+          fun reap () = (Unix.reap process before reaped := true)
+            handle e => (reaped := true; raise e)
+        in
+          consume (process, reap)
+          handle e =>
+            (if !reaped then () else (kill_child Posix.Signal.kill process; ignore (reap ()));
+             raise e)
+        end
+    | _ => run_shell_group_checked token mutation_lease inherit script consume
 
 fun run_shell_process mutation_lease inherit script consume =
   run_shell_process_checked NONE mutation_lease inherit script consume

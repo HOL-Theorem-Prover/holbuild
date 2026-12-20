@@ -404,7 +404,8 @@ local
         handle IO.Io _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
              | OS.SysErr _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
       val source_hash = HolbuildHash.string_sha256 source
-      val _ = Descriptor.validate descriptor tc source_hash
+      val _ = Base.detail_time_phase "run-theory.descriptor.validate" (fn () =>
+        Descriptor.validate descriptor tc source_hash)
         handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
       val offset = getOpt (#first_changed request, size source)
       val _ = if offset <= size source then () else raise Options.Error "--first-changed-byte exceeds script size"
@@ -415,7 +416,8 @@ local
       val {load_stem, owner_declares, extra_output_dir} = Cone.resolver cone (Descriptor.load_index_key descriptor)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
-      val scan = HolbuildTheorySpans.scan_with_proof_ir_plans true source_file source
+      val scan = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
+        HolbuildTheorySpans.scan_cached_proof_ir source_file source source_hash)
       val deps_output_key = Cone.deps_output_key cone
       val action : Base.theory_action =
         {input_key = input_key, deps_key = Descriptor.heap_key descriptor deps_output_key, inputs_key = inputs_key,
@@ -540,7 +542,8 @@ local
                (fn () => missing_state "saved state could not be resumed") observe observer
                (SOME {edit = true, report_parents = true, time_steps = true,
                       report = proved, scan_report = NONE, point_ready = NONE, validate = SOME (validate parents)}) NONE NONE false policy
-               tc root (Descriptor.checkout descriptor) checkpoint_root context resume action {original_source = source, script_source = source} checkpoints)
+               tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
+               {original_source = source, script_source = source, completion_checkout = checkout} checkpoints)
           fun from_deps () =
             case Session.with_restored_preload check (Session.preload tc cache checkpoint_root action session_key)
                    context checkpoint_root action {update_store = saves, rejected = fn () => ()}
@@ -549,7 +552,7 @@ local
                 SOME metadata => metadata
               | NONE => missing_state "no usable saved dependency or script state"
           fun resume NONE = from_deps ()
-            | resume (SOME ({resume, modules = saved_modules, parents} : Checked.edit_state)) =
+            | resume (SOME ({resume, modules = saved_modules, parents, ...} : Checked.edit_state)) =
                 SavedPoint.with_modules check modules (Actions.resume_chain resume) saved_modules
                   (fn () =>
                     (Option.app (fn heap => metrics := [("rstdepskb", Shared.file_kb heap)]) (Actions.resume_deps_heap resume);
@@ -1082,7 +1085,8 @@ local
                          time_steps = true, report = proved, scan_report = SOME (send "proof_failure"),
                          point_ready = SOME (send "point_ready"),
                          validate = Option.map validate cached}) NONE NONE false policy
-                  tc root (#root project) directory context resume action {original_source = source, script_source = source} selected)
+                  tc root (#root project) directory context resume action
+                  {original_source = source, script_source = source, completion_checkout = checkout} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
                   {update_store = saves, rejected = fn () => count "rstmodrejn" 1}
@@ -1105,7 +1109,7 @@ local
                 | _ => with_preload ()
             end
           fun resume_edit NONE = execute (SOME Actions.ReplayEdit)
-            | resume_edit (SOME ({resume, modules, parents} : Checked.edit_state)) =
+            | resume_edit (SOME ({resume, modules, parents, ...} : Checked.edit_state)) =
                 let
                   val _ = selected_parents := SOME parents
                   fun run () =
@@ -1386,7 +1390,7 @@ local
                      raise LocalBuild.AheadAbandoned ("speculative run failed: " ^ Schedule.build_error_message e)
                    else plain_build NONE)
               in speculative () handle e as Base.Error _ => fallback e
-                                     | e as Base.ErrorWithDebugArtifacts _ => fallback e end
+                                     | e as Base.BuildFailure _ => fallback e end
             else (plain_build cached handle RestoreDependencies rejected => retry rejected)
           val (built_timeout, published) =
             case restored of

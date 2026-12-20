@@ -47,7 +47,8 @@ class EditTiming:
         return self.start_us <= other.start_us <= other.end_us <= self.end_us
 
 
-def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried: bool) -> None:
+def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried: bool,
+                       release_verdict: str | None) -> None:
     timings = [EditTiming(**json.loads(line.removeprefix(EDIT_TIMING_PREFIX)))
                for line in lines if line.startswith(EDIT_TIMING_PREFIX)]
     assert all(row.attempt == attempt and row.start_us <= row.end_us for row in timings), timings
@@ -57,6 +58,15 @@ def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried
     assert all(left.end_us <= right.start_us for left, right in zip(transport, transport[1:])), timings
     if refused:
         assert timings == transport, timings
+        return
+    if release_verdict is not None:
+        persistence = ["checked_index"]
+        if release_verdict == "failed":
+            persistence = ["edit_spec_local", "probes_ready", "checked_index", "edit_spec_remote"]
+        required = ["verdict", *persistence, "probe_state_remote", "edit_publication", "action_unlocked", "post_result_tail"]
+        intervals = [next(row for row in timings if row.event == event) for event in required]
+        assert all(left.end_us <= right.start_us for left, right in zip(intervals, intervals[1:])), timings
+        assert any(row.event == "probe_state_manifest" for row in timings), timings
         return
     hydrate, = (row for row in timings if row.event == "hydrate")
     staged, = (row for row in timings if row.event == "hydblobs" and hydrate.contains(row))
@@ -106,7 +116,7 @@ def build(seed, cache="worker", expected=0, options=()):
 
 
 def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
-                     on_registered, on_failure, on_point):
+                     on_registered, on_failure, on_point, on_prepare):
     with listener.accept()[0] as connection, connection.makefile("rb") as frames:
         connection.settimeout(30)
 
@@ -143,13 +153,17 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
             return result, None, registered
 
         tag, payload = next_frame()
+        if tag == b"edit-probes-ready":
+            assert result["verdict"] == "failed" and result["handles"]
+            tag, payload = next_frame()
+        if tag == b"prepare-edit":
+            assert on_prepare is not None, payload
+            on_prepare(json.loads(payload))
+            tag, payload = next_frame()
         publication = None
         if result["verdict"] == "passed":
             assert tag == b"edit-publication", (tag, payload)
             publication = json.loads(payload)
-            tag, payload = next_frame()
-        if tag == b"edit-probes-ready":
-            assert result["verdict"] == "failed" and result["handles"]
             tag, payload = next_frame()
         assert tag == b"status" and payload == b"completed", (tag, payload)
         connection.sendall(b"A")
@@ -159,13 +173,15 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
          check_failed_point_timing=False, goal_differences=False, on_registered=lambda: None, request_extra=b"",
-         on_failure=None, on_point=None, *, check_hydrate_retry=False):
+         on_failure=None, on_point=None, on_prepare=None, prepare=True, *, check_hydrate_retry=False,
+         check_release_order=False):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
         record, checkout_root=PROJECT, action=seed.action, attempt=LEASE, invocation=str(identifier),
-        source=source, prepare=True, goal_differences=goal_differences,
+        source=source, prepare=prepare, goal_differences=goal_differences,
     )
+    trace_timing = check_failed_point_timing or refuse_build or check_hydrate_retry or check_release_order
     with tempfile.TemporaryDirectory(dir=ROOT, prefix="edit-") as directory, socket.socket(socket.AF_UNIX) as listener:
         work = Path(directory)
         (work / "request").write_bytes(request + request_extra)
@@ -178,11 +194,12 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         listener.listen(1)
         env = {**os.environ, "HOLBUILD_CACHE": str(ROOT / cache), "HOLBUILD_PROBE_LEASE": str(identifier),
                "HOLBUILD_COMMAND_RECORD": str(work / "command.json"), "TMPDIR": str(WORKER_TMP)}
+        if on_prepare is not None:
+            env["HOLBUILD_REMOTE_EDIT_PREPARATION"] = "1"
         if on_point is not None:
             env["HOLBUILD_EDIT_POINT_READY"] = "1"
         else:
             env.pop("HOLBUILD_EDIT_POINT_READY", None)
-        trace_timing = check_failed_point_timing or refuse_build or check_hydrate_retry
         if trace_timing:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
             env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
@@ -194,16 +211,16 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
             try:
                 result, publication, registered = read_edit_frames(
                     listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered, on_failure,
-                    on_point,
+                    on_point, on_prepare,
                 )
                 if lose_worker:
                     return result
                 assert process.wait(timeout=30) == 0
-                if from_shared_heap or worker_failure:
-                    output.seek(0)
                 if worker_failure:
+                    output.seek(0)
                     assert worker_failure in output.read()
                 if from_shared_heap:
+                    output.seek(0)
                     assert any(
                         line.startswith("holbuild shared-heap lookup ") and line.rstrip().endswith("result=hit")
                         for line in output
@@ -217,7 +234,10 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                     assert checked["declarations"] > 0 and not checked["prefix_complete"], trace
                 if trace_timing:
                     output.seek(0)
-                    check_edit_timings(output.readlines(), str(identifier), refused=refuse_build, retried=check_hydrate_retry)
+                    check_edit_timings(
+                        output.readlines(), str(identifier), refused=refuse_build, retried=check_hydrate_retry,
+                        release_verdict=result["verdict"] if check_release_order else None,
+                    )
             except BaseException:
                 process.kill()
                 output.seek(0)
@@ -245,7 +265,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
     }
     assert statistics["executions"] == len(result["execution_rows"].splitlines())
     assert result["file"] == sha256(source).hexdigest() and result["record"] == record.identity
-    assert result["prepare"] is True
+    assert result["prepare"] is prepare
     return result
 
 
@@ -301,6 +321,114 @@ assert replacement != first_parent
 parent.write_bytes(first_parent)
 build(b, expected=1)
 
+def replay_preparation(offer, cache, work_root=ROOT):
+    with tempfile.TemporaryDirectory(dir=work_root, prefix="preparation-") as directory:
+        work = Path(directory)
+        (work / "request").write_text(offer["file"])
+        (work / "checkout").write_text(CHECKOUT)
+        (work / "spec").write_bytes((ROOT / cache / "blobs" / offer["spec"]).read_bytes())
+        cooperate = work / "memory"
+        cooperate.mkdir()
+        result = subprocess.run(
+            [BINARY, "--remote-cache", REMOTE, "--cooperate-dir", str(cooperate),
+             "--machine-max-mem", "128", "--child-charge", "64",
+             "exec-call", offer["spec"], offer["attempt"], "--prepare-edit", "64"],
+            cwd=work, env={**os.environ, "HOLBUILD_CACHE": str(ROOT / cache),
+                           "HOLBUILD_TOOL_CACHE_DIR": "inherited-tools", "HOLBUILD_SCRATCH_INPUT": "inherited-scratch",
+                           "HOLBUILD_REMOTE_PREPARATION_TRACE": "prepare",
+                           "TMPDIR": str(WORKER_TMP)}, capture_output=True, text=True, timeout=30,
+        )
+        def diagnostics():
+            return result.stdout, result.stderr, {
+                path.name: path.read_text() for pattern in ("preparation-hol.log", "declarations")
+                for path in (ROOT / cache / "action").rglob(pattern)
+            }
+
+        assert result.returncode == 0, diagnostics()
+        prefix = "holbuild-preparation-v1 "
+        trace = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
+        assert any(row["event"] == "reservation-grant" and row["lease"].startswith("lease-preparation")
+                   for row in trace), trace
+        evidence = (work / "preparation-results").read_text().splitlines()
+        assert evidence[-1] == "finished", (evidence, diagnostics())
+        index, = (ROOT / cache / "checkpoint-store" / "checked-index.lease").glob("*/current")
+        for retained in evidence[:-1]:
+            tag, _, _, boundary = retained.split()
+            pending = (work / f"retain-{boundary}").readlink()
+            assert tag == "retained" and pending.parent.parent == index.parent, evidence
+            assert pending.parent.is_dir() and not pending.exists(), evidence
+        return evidence
+
+
+def exercise_preparation():
+    slow = b'''val length = String.size;
+val (prepared_tools, prepared_scratch) = let
+  val input = TextIO.openIn "BScript.sml"
+  val full = TextIO.inputAll input
+  val _ = TextIO.closeIn input
+  val scratch = valOf (OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT")
+  val mode = Posix.FileSys.S.toWord (Posix.FileSys.ST.mode (Posix.FileSys.stat scratch))
+in
+  if String.isSubstring ("check " ^ "original source") full
+  then OS.Process.sleep (Time.fromMilliseconds 160)
+  else raise Fail "incomplete source";
+  if SysWord.andb (mode, 0wx1ff) = 0wx124 then () else raise Fail "writable scratch input";
+  (valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR"), scratch)
+end;
+
+val _ =
+  if OS.FileSys.isDir prepared_tools andalso OS.FileSys.access (prepared_scratch, [OS.FileSys.A_READ])
+  then () else raise Fail "preparation saved a transient input path";
+
+'''
+    marker = b"\n(* check original source *)\n"
+    previous = ORIGINAL.replace(b"Theorem first:", slow.replace(b"160", b"0") + b"Theorem first:") + marker
+    checked = PASSED.replace(b"Theorem first:", slow + b"Theorem first:") + marker
+    offers = []
+    before = os.environ.pop("HOLBUILD_CHECKPOINT_EVERY_CONTEXT", None)
+    try:
+        SCRIPT.write_bytes(previous)
+        scratch = ROOT / "prepare-scratch-input"
+        scratch.write_text("preparation scratch input")
+        seed = action_specs("--probes-may-follow", "--tool-cache", "prepare",
+                            "--scratch-input", str(scratch), "BTheory")["editcheck:BTheory"]
+        build(seed, "prepare", expected=1)
+        build(seed, "prepare-cold", expected=1)
+        accepted = edit(checked, seed, "prepare", previous=previous, on_prepare=offers.append)
+        edit(checked, seed, "prepare-cold", previous=previous, on_prepare=offers.append, prepare=False)
+        assert offers, accepted
+        offer, = offers
+        scratch_fs = Path("/dev/shm")
+        if not (scratch_fs.is_dir() and os.access(scratch_fs, os.W_OK)):
+            scratch_fs = ROOT
+        evidence = replay_preparation(offer, "prepare", scratch_fs)
+        _, state, _, boundary = evidence[0].split()
+        leaf, = (ROOT / "prepare" / "checkpoint-store").glob(f"*/{state}")
+        leaf.unlink()
+        evidence = replay_preparation(offer, "prepare")
+        assert any(line.split()[-1] == boundary for line in evidence[:-1]), evidence
+        retained = {line.split()[1] for line in evidence[:-1]}
+        edited = checked.replace(b"Theorem first:\n  T", b"Theorem first:\n  F")
+        spec = Seed(accepted["action"], seed.spec)
+        resumed = edit(edited, spec, "prepare", previous=checked, prepare=False)
+        from_dependencies = edit(edited, spec, "prepare-cold", previous=checked, prepare=False)
+        assert resumed["used_state"] in retained, (resumed, evidence)
+        assert resumed["verdict"] == from_dependencies["verdict"] == "failed", (resumed, from_dependencies)
+        assert resumed["goal_log"] == from_dependencies["goal_log"]
+        after = checked + b"\n(* retain the earlier state in a new source family *)\n"
+        carried = edit(after, spec, "prepare", previous=edited, prepare=False)
+        assert carried["verdict"] == "passed", carried
+        used = edit(edited, Seed(carried["action"], seed.spec), "prepare", previous=after, prepare=False)
+        assert used["used_state"] == resumed["used_state"], (resumed, used)
+    finally:
+        SCRIPT.write_bytes(ORIGINAL)
+        if before is not None:
+            os.environ["HOLBUILD_CHECKPOINT_EVERY_CONTEXT"] = before
+
+
+exercise_preparation()
+
+
 statement = ORIGINAL.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ (1:num)")
 ill_typed = edit(statement, b)
 assert ill_typed["verdict"] == "failed" and "Type error in function application" in ill_typed["detail"], ill_typed
@@ -346,7 +474,7 @@ def at_verdict(result):
     assert set(probes.glob("probe-*/*.gen")) == prior_generations
 
 
-failure = edit(below, b, on_verdict=at_verdict)
+failure = edit(below, b, on_verdict=at_verdict, check_release_order=True)
 assert set(probes.glob("probe-*/*.gen")) - prior_generations
 assert failure["statistics"]["executions"] == 1, failure
 assert parent_reads() == [ac]
@@ -591,6 +719,7 @@ def seed_conflicting_manifest(cache, action):
     return entry
 
 
+
 # An old local entry under this key must not stand in for this edit's output.
 local_entry = seed_conflicting_manifest("worker", passing_spec.action)
 previous_manifest = local_entry.read_bytes()
@@ -726,6 +855,10 @@ for directory in ("checkpoints", "checkpoint-store"):
         shutil.rmtree(path)
 off_host = edit(PASSED, b, "peer", from_shared_heap=True)
 assert off_host["verdict"] == "passed" and off_host["statistics"]["executions"] == 3, off_host
+hole_source = PASSED.replace(b"Theorem edited:\n  T\nProof\n  ALL_TAC >> simp[]",
+                             b"Theorem edited:\n  T /\\ T\nProof\n  conj_tac >- cheat >- simp[]")
+with_hole = edit(hole_source, Seed(off_host["action"], b.spec), "peer", previous=PASSED, check_release_order=True)
+assert with_hole["verdict"] == "passed" and with_hole["publication"]["status"] == "ready", with_hole
 assert edit(PASSED, b, record=replace(RECORD, theory="editcheck:CTheory"))["reason"] == "stale_seed"
 assert edit(PASSED, b, previous=b"no such source")["reason"] == "source_unavailable"
 # Keep the HOL runtime, but make its analyser unavailable in this worker's cache.
@@ -743,9 +876,19 @@ SCRIPT.write_bytes(ORIGINAL)
 skip_checkpoints = action_specs("--probes-may-follow", "--skip-checkpoints", "BTheory")["editcheck:BTheory"]
 changed_statement = PASSED.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ T")
 build(b, "checkpoint-policy", expected=1)
-without_checkpoints = edit(changed_statement, skip_checkpoints, "checkpoint-policy")
+offers = []
+without_checkpoints = edit(changed_statement, skip_checkpoints, "checkpoint-policy", on_prepare=offers.append)
 assert without_checkpoints["verdict"] == "passed", without_checkpoints
 assert without_checkpoints["statistics"]["executions"] == 3, without_checkpoints
+assert not offers, offers
+
+legacy_text = (CAS / b.spec).read_bytes().replace(b"\naction-text\n", b"\noption theorem-checkpoints=false\naction-text\n", 1)
+legacy_key = sha256(legacy_text).hexdigest()
+(CAS / legacy_key).write_bytes(legacy_text)
+legacy = Seed(b.action, legacy_key)
+build(legacy, "legacy-checkpoint-policy", expected=1)
+without_theorem_checkpoints = edit(changed_statement, legacy, "legacy-checkpoint-policy", on_prepare=offers.append)
+assert without_theorem_checkpoints["verdict"] == "passed" and not offers, (without_theorem_checkpoints, offers)
 for source, cache in ((PASSED, "stale-pass"), (below, "stale-fail")):
     parent.write_bytes(first_parent)
     build(b, cache, expected=1)
@@ -1020,3 +1163,38 @@ rejected_spec = subprocess.run(
 )
 assert rejected_spec.returncode == 1 and "fleet batch protocol" in rejected_spec.stderr, rejected_spec
 assert not any(line.startswith("action ") for line in rejected_spec.stdout.splitlines()), rejected_spec
+
+
+# The checked theorem's suffix timing survives in the next revision.
+# Preparation must still use the full timing of a later declaration.
+later = b"\nval _ = OS.Process.sleep (Time.fromMilliseconds 0);\n"
+from_seed = ORIGINAL + later
+SCRIPT.write_bytes(from_seed)
+timing_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+build(timing_seed, "prepare-timing", expected=1)
+broken = from_seed + b"\n(* below the failed proof *)\n"
+failed = edit(broken, timing_seed, "prepare-timing", previous=from_seed, prepare=False)
+assert failed["verdict"] == "failed", failed
+completed = PASSED + later
+resumed = edit(completed, Seed(failed["action"], timing_seed.spec), "prepare-timing", previous=broken,
+               check_failed_point_timing=True, prepare=False)
+assert resumed["verdict"] == "passed", resumed
+offers = []
+before = os.environ.pop("HOLBUILD_CHECKPOINT_EVERY_CONTEXT", None)
+try:
+    latest = edit(PASSED + later.replace(b"Milliseconds 0", b"Milliseconds 160"),
+                  Seed(resumed["action"], timing_seed.spec), "prepare-timing", previous=completed,
+                  on_prepare=offers.append)
+finally:
+    if before is not None:
+        os.environ["HOLBUILD_CHECKPOINT_EVERY_CONTEXT"] = before
+assert latest["verdict"] == "passed", latest
+offer, = offers
+index, = (ROOT / "prepare-timing" / "checkpoint-store").glob("checked-index.lease/*/current")
+pending = index.read_text().splitlines()
+untimed, = (line for line in pending if line.startswith("untimed="))
+partial, = [int(at) for at in untimed.removeprefix("untimed=").split(",")]
+assert partial == PASSED.index(b"Theorem edited:"), untimed
+replay_preparation(offer, "prepare-timing")
+kept = [line.split() for line in index.read_text().splitlines() if line.startswith("context ")]
+assert any(int(row[2]) > len(PASSED) for row in kept), kept

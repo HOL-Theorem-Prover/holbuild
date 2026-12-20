@@ -76,6 +76,169 @@ if grep -q "JTheory built" "$json_stdout"; then
   exit 1
 fi
 
+cat > "$project/src/BadDefinitionScript.sml" <<'SML'
+Theory BadDefinition
+Ancestors arithmetic
+
+val _ = print "Uncaught exception in earlier output";
+val _ =
+  let val render = !Feedback.ERR_to_string
+  in Feedback.ERR_to_string := fn error =>
+       let val header = "while checking the definition:\n" ^ render error ^
+             "\ntactic timed out in diagnostic text\ntheorem: unrelated (line 99)\nsource: unrelated.sml:99\n"
+           (* Put the first byte of a multibyte character across the excerpt limit. *)
+           val padding = String.implode (List.tabulate (65535 - String.size header, fn _ => #"x"))
+       in header ^ padding ^ "\226\128\166\n" ^
+          String.concat (List.tabulate (100, fn _ => "continued diagnostic\n")) ^
+          "BadDefinitionScript.sml:19:20: parse error: in diagnostic text\n"
+       end
+  end;
+
+val _ = OS.FileSys.chDir ".hol";
+Definition malformed_def:
+  malformed (n:num) = < n
+End
+SML
+cat > "$project/src/KilledScript.sml" <<'SML'
+Theory Killed
+Ancestors bool
+
+val _ =
+  (Feedback.output_ERR (Feedback.exn_to_string (mk_HOL_ERR "Optional" "branch" "handled diagnostic"));
+   Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill));
+SML
+cat > "$project/src/LaterExceptionScript.sml" <<'SML'
+Theory LaterException
+Ancestors bool
+
+val _ = ((raise mk_HOL_ERR "Optional" "branch" "handled diagnostic")
+         handle e as HOL_ERR _ => print (Feedback.exn_to_string e));
+SML
+cat >> "$project/src/LaterExceptionScript.sml" <<'SML'
+val _ = print (String.concat (List.tabulate (100, fn _ => "ordinary output\n")));
+val _ = raise Fail "terminal Basis exception";
+SML
+sed -e 's/^Theory LaterException$/Theory NativeException/' \
+  -e '$d' "$project/src/LaterExceptionScript.sml" > "$project/src/NativeExceptionScript.sml"
+cat >> "$project/src/NativeExceptionScript.sml" <<'SML'
+val _ = TextIO.flushOut TextIO.stdOut;
+val _ =
+  if OS.Process.isSuccess (OS.Process.system
+    "printf '%s\\n' 'val _ = raise Fail \"terminal Basis exception\";' | poly -q --error-exit")
+  then raise Fail "expected Poly/ML to fail"
+  else OS.Process.exit OS.Process.failure;
+SML
+
+cat > "$project/src/PlainExitScript.sml" <<'SML'
+Theory PlainExit
+Ancestors bool
+
+val _ =
+  (print (Feedback.exn_to_string (mk_HOL_ERR "Optional" "branch" "handled diagnostic"));
+   print (String.concat (List.tabulate (100, fn _ => "ordinary output\n")));
+   print "leaving with a failure status\n";
+   OS.Process.exit OS.Process.failure);
+SML
+cat > "$project/src/SinkThenExitScript.sml" <<'SML'
+Theory SinkThenExit
+Ancestors bool
+
+val _ =
+  (Feedback.output_ERR (Feedback.exn_to_string (mk_HOL_ERR "Optional" "branch" "handled diagnostic"));
+   print "holbuild check failed, exiting\n";
+   TextIO.flushOut TextIO.stdOut;
+   OS.Process.exit OS.Process.failure);
+SML
+sed -e 's/^Theory SinkThenExit$/Theory PartialTimingExit/' \
+  -e 's/holbuild check failed, exiting/holbuild hol-phases srclib=7/' \
+  "$project/src/SinkThenExitScript.sml" > "$project/src/PartialTimingExitScript.sml"
+sed -e 's/^Theory SinkThenExit$/Theory ShortPhaseExit/' \
+  -e 's/holbuild check failed, exiting/holbuild hol-phases holpartend=7 holexitmark=8/' \
+  "$project/src/SinkThenExitScript.sml" > "$project/src/ShortPhaseExitScript.sml"
+cat > "$project/src/SinkThenSilentExitScript.sml" <<'SML'
+Theory SinkThenSilentExit
+Ancestors bool
+
+val _ =
+  (Feedback.output_ERR (Feedback.exn_to_string (mk_HOL_ERR "Optional" "branch" "handled diagnostic"));
+   OS.FileSys.chDir ".hol");
+val _ = OS.Process.exit OS.Process.failure;
+SML
+
+for theory in BadDefinition Killed LaterException NativeException PlainExit SinkThenExit PartialTimingExit ShortPhaseExit SinkThenSilentExit; do
+  if (cd "$project" && "$HOLBUILD_BIN" --json build "${theory}Theory") > "$tmpdir/$theory.jsonl"; then
+    echo "expected ${theory}Theory build to fail" >&2
+    exit 1
+  fi
+done
+if (cd "$project" && "$HOLBUILD_BIN" --json build BadDefinitionTheory ShortPhaseExitTheory) > "$tmpdir/combined.jsonl"; then
+  echo "expected both theory builds to fail" >&2
+  exit 1
+fi
+
+python3 - "$tmpdir/BadDefinition.jsonl" "$tmpdir/Killed.jsonl" \
+  "$tmpdir/LaterException.jsonl" "$tmpdir/NativeException.jsonl" \
+  "$tmpdir/PlainExit.jsonl" "$tmpdir/SinkThenExit.jsonl" "$tmpdir/PartialTimingExit.jsonl" "$tmpdir/ShortPhaseExit.jsonl" \
+  "$tmpdir/SinkThenSilentExit.jsonl" "$tmpdir/combined.jsonl" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+def failure_events(path):
+    events = [json.loads(line) for line in Path(path).read_text().splitlines()]
+    node, = [e for e in events if e['event'] == 'node_failed']
+    error, = [e for e in events if e['event'] == 'error']
+    return node, error
+
+node, error = failure_events(sys.argv[1])
+assert node['target'] == 'BadDefinitionTheory', node
+assert node['failure']['source_file'] == 'src/BadDefinitionScript.sml', node
+assert node['failure']['kind'] == error['failure']['kind'] == 'child_failure', (node, error)
+assert error['failure']['source_file'] == node['failure']['source_file'], error
+for event in (node, error):
+    assert 'theorem' not in event['failure'] and 'source_line' not in event['failure'], event
+assert 'child failure:\nException raised at TotalDefn.xDefine:' in error['message'], error
+assert "Don't expect to find a <" in error['message'], error
+assert 'tactic timed out in diagnostic text' in error['message'], error
+assert 'source: unrelated.sml:99' in error['message'], error
+assert "\ufffd" not in error['message'], error
+
+node, error = failure_events(sys.argv[2])
+assert node['target'] == 'KilledTheory', node
+assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
+assert 'HOL was killed by signal' in error['message'], error
+assert 'Exception raised at Optional.branch:' in error['message'], error
+
+node, error = failure_events(sys.argv[3])
+assert node['target'] == 'LaterExceptionTheory', node
+assert 'terminal Basis exception' in error['message'], error
+assert 'handled diagnostic' not in error['message'], error
+
+node, error = failure_events(sys.argv[4])
+assert node['target'] == 'NativeExceptionTheory', node
+assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
+assert 'Exception- Fail "terminal Basis exception" raised' in error['message'], error
+assert 'handled diagnostic' not in error['message'], error
+
+exit_reasons = ('leaving with a failure status', 'holbuild check failed, exiting',
+                'holbuild hol-phases srclib=7', 'holbuild hol-phases holpartend=7 holexitmark=8')
+for path, reason in zip(sys.argv[5:9], exit_reasons):
+    node, error = failure_events(path)
+    assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
+    assert reason in error['message'], error
+
+node, error = failure_events(sys.argv[9])
+assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
+
+combined = [json.loads(line) for line in Path(sys.argv[10]).read_text().splitlines()]
+assert {e['target']: e['failure']['kind'] for e in combined if e['event'] == 'node_failed'} == {
+    'BadDefinitionTheory': 'child_failure', 'ShortPhaseExitTheory': 'unknown'
+}, combined
+error, = [e for e in combined if e['event'] == 'error']
+assert error['failure']['kind'] == 'child_failure', error
+assert 'tactic timed out in diagnostic text' in error['message'], error
+PY
+
 check_source_path() {
   python3 - "$@" <<'PY'
 import json

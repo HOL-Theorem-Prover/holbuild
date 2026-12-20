@@ -34,8 +34,15 @@ class WorkerSighting:
     tiers: tuple[str, ...]
     kind: WorkerKind = "ordinary"
     draining: bool = False
-    accepts_edits: bool = False
-    accepts_goal_differences: bool = False
+    accepts_edits: bool | None = None
+    accepts_goal_differences: bool | None = None
+
+    def may_accept_edit(self, *, goal_differences: bool) -> bool:
+        return (
+            (not self.tiers or "standard" in self.tiers)
+            and self.accepts_edits is not False
+            and (not goal_differences or self.accepts_goal_differences is not False)
+        )
 
 
 
@@ -58,6 +65,11 @@ class FinishingAction:
     kind: WorkerKind
     expires_at: datetime
     revoked: bool = False
+    tiers: tuple[str, ...] = ()
+    draining: bool = False
+
+    def in_turnaround(self, now: datetime) -> bool:
+        return not self.revoked and self.expires_at - RESULT_ROOM_TTL + timedelta(seconds=TURNAROUND_SECONDS) > now
 
 
 @dataclass
@@ -144,6 +156,8 @@ class _HostEntries[K, V: _Hosted](MutableMapping[K, V]):
 class HostTracker:
     def __init__(self, checks_above_base_per_32: int = 3) -> None:
         self.reports: dict[str, HostObservation] = {}
+        self.check_reports: dict[str, HostObservation] = {}
+        self.disk_reports: dict[str, HostObservation] = {}
         self.workers: dict[str, dict[str, WorkerSighting]] = {}
         self.check_workers: dict[str, dict[str, WorkerSighting]] = {}
         self.host_bases: dict[str, int] = {}
@@ -162,11 +176,14 @@ class HostTracker:
         self.probe_at: dict[tuple[str, WorkerKind], datetime] = {}
         self._burst_host_peaks: dict[str, int] = {}
 
-    def report(self, report: HostReport, clock: Callable[[], datetime]) -> bool:
+    def report(
+        self, report: HostReport, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary",
+    ) -> bool:
         if report.memory_short is None:
             return False
-        previous = self.reports.get(report.id)
-        if previous is None and len(self.reports) >= MAX_HOSTS:
+        reports = self.reports if kind == "ordinary" else self.check_reports
+        previous = reports.get(report.id)
+        if previous is None and len(reports) >= MAX_HOSTS:
             return False
         if previous is not None and report.cpu_idle_pct is None:
             report = replace(report, cpu_idle_pct=previous.report.cpu_idle_pct)
@@ -174,7 +191,10 @@ class HostTracker:
         short_since = now if report.memory_short else None
         if short_since is not None and previous is not None and now - previous.at < MEMORY_WINDOW:
             short_since = previous.short_since or now
-        self.reports[report.id] = HostObservation(now, report, short_since)
+        observation = HostObservation(now, report, short_since)
+        reports[report.id] = observation
+        if report.disk_free is not None:
+            self.disk_reports[report.id] = observation
         return True
 
     def seen(
@@ -193,14 +213,16 @@ class HostTracker:
             (host_id, worker), WorkerActivity(at, rank, tuple(tiers), kind=kind),
         )
         activity.at = at
+        if tiers:
+            activity.tiers = tuple(tiers)
         activity.draining |= draining
         workers = sightings.setdefault(host_id, {})
         previous = workers.get(worker)
         first_seen = at if previous is None else previous.first_seen
-        if accepts_edits is None:
-            accepts_edits = previous is not None and previous.accepts_edits
-        if accepts_goal_differences is None:
-            accepts_goal_differences = previous is not None and previous.accepts_goal_differences
+        if accepts_edits is None and previous is not None:
+            accepts_edits = previous.accepts_edits
+        if accepts_goal_differences is None and previous is not None:
+            accepts_goal_differences = previous.accepts_goal_differences
         workers[worker] = WorkerSighting(
             at, first_seen, tuple(tiers), kind, activity.draining, accepts_edits,
             accepts_goal_differences=accepts_goal_differences,
@@ -250,6 +272,39 @@ class HostTracker:
     def ordinary_workers(self, host: str) -> Iterator[tuple[str, WorkerSighting]]:
         return iter(self.workers.get(host, {}).items())
 
+    def live_workers(self, host: str, kind: WorkerKind, now: datetime) -> Iterator[WorkerSighting]:
+        leased = {lease.worker for lease in self._room_leases(now, host=host, include_pending=True)}
+        sightings = self._sightings(kind).get(host, {})
+        finishing = self._finishing_sightings(host, kind, now)
+        yield from (
+            sighting for worker, sighting in sightings.items()
+            if worker not in finishing and (worker in leased or self._active(host, worker, now, consult_drain=False))
+        )
+        for lease in self.restored_leases.values_for(host):
+            if (
+                (lease.kind or "ordinary") == kind
+                and lease.expires_at > now
+                and (lease.worker not in sightings or not sightings[lease.worker].tiers)
+            ):
+                yield WorkerSighting(
+                    now, now, tuple(lease.tiers or ()), kind, draining=self.draining(host, lease.worker),
+                )
+        yield from finishing.values()
+
+    def _finishing_sightings(self, host: str, kind: WorkerKind, now: datetime) -> dict[str, WorkerSighting]:
+        sightings = self._sightings(kind).get(host, {})
+        finishing: dict[str, WorkerSighting] = {}
+        for action in self.finishing.values_for(host):
+            if action.kind != kind or not action.in_turnaround(now):
+                continue
+            sighting = sightings.get(action.worker)
+            if sighting is None:
+                sighting = WorkerSighting(now, now, action.tiers, kind, draining=self.draining(host, action.worker))
+            finishing[action.worker] = replace(
+                sighting, tiers=sighting.tiers or action.tiers, draining=sighting.draining or action.draining,
+            )
+        return finishing
+
     def probe_due(self, host_id: str, now: datetime, *, kind: WorkerKind) -> bool:
         key = host_id, kind
         probe = self.probe_at.get(key)
@@ -283,6 +338,7 @@ class HostTracker:
             ):
                 self.finishing[attempt.host, attempt.worker] = FinishingAction(
                     attempt.attempt_token, attempt.host, attempt.worker, attempt.kind or "ordinary", deadline, stopping,
+                    tiers=tuple(attempt.tiers or ()),
                 )
         self.host_bases.update(
             (lease.host, lease.host_workers)
@@ -316,31 +372,52 @@ class HostTracker:
             return lease if lease.room_active else None
         return self.restored_leases.get(token)
 
+    def refresh_finishing_worker(
+        self, token: UUID, clock: Callable[[], datetime], *, edit: bool, goal_differences: bool,
+    ) -> None:
+        lease = self.room_lease(token)
+        if lease is None or lease.host is None:
+            return
+        kind = lease.kind or "ordinary"
+        sighting = self._sightings(kind).get(lease.host, {}).get(lease.worker)
+        if sighting is None and not edit:
+            return
+        tiers = list(sighting.tiers) if sighting is not None and sighting.tiers else lease.tiers or ["standard"]
+        self.seen(
+            lease.host, lease.worker, tiers, clock, kind=kind, accepts_edits=True if edit else None,
+            accepts_goal_differences=True if goal_differences else None,
+        )
+
     def revoked_room(self, token: UUID, now: datetime) -> FinishingAction | None:
         return next((
             action for action in self.finishing.values()
             if action.token == token and action.revoked and action.expires_at > now
         ), None)
 
-    def finish_revoked_room(self, action: FinishingAction, at: datetime, *, spawned: bool) -> None:
+    def finish_revoked_room(self, action: FinishingAction, at: datetime, *, spawned: bool, draining: bool = False) -> None:
         key = action.host, action.worker
         if self.finishing.get(key) != action:
             return
         if spawned:
-            self.finishing[key] = replace(action, expires_at=at + RESULT_ROOM_TTL, revoked=False)
+            self.finishing[key] = replace(
+                action, expires_at=at + RESULT_ROOM_TTL, revoked=False, draining=action.draining or draining,
+            )
         else:
             del self.finishing[key]
 
-    def finish_room(self, token: UUID, now: datetime, *, spawned: bool) -> None:
+    def finish_room(self, token: UUID, now: datetime, *, spawned: bool, draining: bool = False) -> None:
         # Completion is visible before a worker can release its action root.
-        self._move_to_finishing(token, now + RESULT_ROOM_TTL if spawned else None)
+        self._move_to_finishing(token, now + RESULT_ROOM_TTL if spawned else None, draining=draining)
 
-    def _move_to_finishing(self, token: UUID, deadline: datetime | None, *, revoked: bool = False) -> str | None:
+    def _move_to_finishing(
+        self, token: UUID, deadline: datetime | None, *, revoked: bool = False, draining: bool = False,
+    ) -> str | None:
         origin = self.room_lease(token)
         self.restored_leases.pop(token, None)
         if deadline is not None and origin is not None and origin.host is not None:
             self.finishing[origin.host, origin.worker] = FinishingAction(
                 token, origin.host, origin.worker, origin.kind or "ordinary", deadline, revoked,
+                tiers=tuple(origin.tiers or ()), draining=draining,
             )
         for leases in (self.leases, self.pending):
             if (lease := leases.get(token)) is not None:
@@ -537,7 +614,7 @@ class HostTracker:
     def quarantine(
         self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary",
     ) -> Quarantine | None:
-        entry = self.reports.get(host_id)
+        entry = self.disk_reports.get(host_id)
         if entry is not None and (clock() - entry.at).total_seconds() < HOST_REPORT_SECONDS:
             free = entry.report.disk_free
             if free is not None and free < DISK_FLOOR:
@@ -616,11 +693,15 @@ class HostTracker:
                     warm += 1
         return MemoryBlockedWorkers(warm=warm, burst=burst)
 
-    def memory_short(self, host_id: str, clock: Callable[[], datetime]) -> bool:
-        entry = self.reports.get(host_id)
-        return (
-            entry is not None and bool(entry.report.memory_short)
-            and (clock() - entry.at).total_seconds() < HOST_REPORT_SECONDS
+    def memory_short(
+        self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary", edit: bool = False,
+    ) -> bool:
+        reports = self.reports if kind == "ordinary" else self.check_reports
+        entry = reports.get(host_id)
+        if entry is None or (clock() - entry.at).total_seconds() >= HOST_REPORT_SECONDS:
+            return False
+        return bool(entry.report.memory_short) or (
+            edit and entry.report.mem_available is not None and entry.report.mem_available < MEMORY_FLOOR
         )
 
     def forget_silent(self, now: datetime) -> bool:
@@ -649,6 +730,16 @@ class HostTracker:
         forgotten |= len(bases) < len(self.host_bases) or len(reports) < len(self.reports)
         self.host_bases = bases
         self.reports = reports
+        self.check_reports = {
+            host: observation for host, observation in self.check_reports.items()
+            if (now - observation.at).total_seconds() < HOST_REPORT_SECONDS or host in self.check_workers
+        }
+        disks = {
+            host: observation for host, observation in self.disk_reports.items()
+            if (now - observation.at).total_seconds() < HOST_REPORT_SECONDS
+        }
+        forgotten |= len(disks) < len(self.disk_reports)
+        self.disk_reports = disks
         return forgotten
 
     def forget_quarantines(self) -> None:

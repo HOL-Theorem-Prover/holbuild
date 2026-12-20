@@ -908,3 +908,26 @@ CONVOY
 cmp "$cache10/locks/worker-cache-cap-v3.state" "$tmpdir/handled-state" ||
   { echo "a sibling swept again below a floor already handled" >&2; exit 1; }
 kept "$cache10/checkpoint-store/2004" "a family while the floor was already handled"
+
+completion_cache=$tmpdir/completion-cache
+completion_family=$completion_cache/checkpoint-store/completed-proofs.lease/script
+sparse "$completion_family/marker" 2
+HOLBUILD_CACHE=$completion_cache "$HOLBUILD_BIN" exec-action --sweep-only \
+  --cache-limit-gb 1 --cache-reserve-gb 0 --cache-min-free-gb 0 > "$tmpdir/completion-sweep.log" 2>&1
+if [[ -e $completion_family ]]; then
+  echo "the dedicated sweep left the completion store over its limit" >&2
+  cat "$tmpdir/completion-sweep.log" >&2
+  exit 1
+fi
+
+sparse "$completion_family/marker" 2
+status=0
+HOLBUILD_CACHE=$completion_cache "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$absent" \
+  --result "$tmpdir/result" --cache-limit-gb 10 --cache-reserve-gb 1 --cache-min-free-gb 1000000 \
+  > "$tmpdir/completion-action.log" 2>&1 || status=$?
+[[ $status -eq 4 ]] || { cat "$tmpdir/completion-action.log" >&2; exit 1; }
+assert_floor_handled "$completion_cache"
+kept "$completion_family" "a completion family during an ordinary action sweep"
+HOLBUILD_CACHE=$completion_cache "$HOLBUILD_BIN" exec-action --sweep-only \
+  --cache-limit-gb 10 --cache-reserve-gb 1 --cache-min-free-gb 1000000 > "$tmpdir/completion-floor.log" 2>&1
+evicted "$completion_family" "a completion family below the free-space floor after an ordinary sweep"

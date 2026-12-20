@@ -115,5 +115,30 @@ val _ = assert "scoped argv reports a signal"
        Posix.Process.W_SIGNALED signal => signal = Posix.Signal.term
      | _ => false);
 val _ = assert "completed children remained registered" (null (G.active_child_group_snapshot ()));
+val lease_path = tmp ^ "/mutation";
+val reservation = Posix.FileSys.creat (tmp ^ "/reservation", Posix.FileSys.S.irwxu);
+val _ = Posix.IO.setfd (reservation, Posix.IO.FD.cloexec);
+val pid = G.pid_text (Posix.ProcEnv.getpid ());
+val ps_group = HolbuildHash.quote ps ^ " -o pgid= -p ";
+val own_group = #output (G.run_shell_output (ps_group ^ pid));
+val ready_path = HolbuildHash.quote (tmp ^ "/mutation-ready");
+val release_path = HolbuildHash.quote (tmp ^ "/mutation-release");
+val mutation = start (fn () => G.with_parent_group (SOME reservation) (fn () =>
+  G.run_shell_output_with_mutation_lease
+    {lease_path = lease_path,
+     script = ps_group ^ "$$ > " ^ ready_path ^
+       "; while [ ! -f " ^ release_path ^ " ]; do sleep 0.02; done"}));
+val _ = ready "mutation-ready";
+val same_group = read (tmp ^ "/mutation-ready") = own_group;
+fun mutation_available () = OS.Process.isSuccess (#status (G.run_shell_output
+  ("exec 9>" ^ HolbuildHash.quote lease_path ^ "; " ^ G.try_lease_lock ())));
+val held = not (mutation_available ());
+val _ = TextIO.closeOut (TextIO.openOut (tmp ^ "/mutation-release"));
+val result = finish "mutation" mutation;
+val _ = Posix.IO.close reservation;
+val _ = assert "mutation left the preparation's process group" same_group;
+val _ = assert "mutation did not hold the lock" held;
+val _ = assert "mutation failed" (OS.Process.isSuccess (#status result));
+val _ = assert "completed mutation did not release the lock" (mutation_available ());
 val _ = print "process-group cancellation tests passed\n";
 val _ = OS.Process.exit OS.Process.success;

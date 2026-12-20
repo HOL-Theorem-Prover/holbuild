@@ -69,4 +69,8 @@ async def read_call_receipt(engine: AsyncEngine, call_id: UUID) -> EditCallRecei
         answering_host=answering_host,
         outputs=publication.outputs if isinstance(publication, TheoryReady) else None,
         attempts=attempts,
+        ready_at=call.ready_at,
+        saver_hold_end_at=call.control.saver_hold_end_at,
+        saver_released_at=call.control.saver_released_at,
+        detail=call.control.detail,
     )
