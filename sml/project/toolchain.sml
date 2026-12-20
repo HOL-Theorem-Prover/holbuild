@@ -56,7 +56,7 @@ structure HolbuildToolchain : sig
   val run_scored_in_dir_to_file_prepared:
      bool ref option ->
        ((unit -> unit) -> 'a) ->
-         (unit -> 'b) ->
+         (unit -> unit) -> (unit -> bool) option ->
            string list ->
              int option ->
                string ->
@@ -320,7 +320,7 @@ fun child_script environment oom_score dir argv run output stderr =
 (* Theory children, generators and heap exports all start here, so this is
    where they take a machine memory reservation (--cooperate-dir).  A theory
    child passes its OOM_SCORE (oom_score_setup). *)
-fun run_scored_in_dir_to_file_prepared token on_lease on_start environment oom_score dir prepare output =
+fun run_scored_in_dir_to_file_prepared token on_lease on_start monitor environment oom_score dir prepare output =
   HolbuildMachineMemory.reserve (not (Option.isSome token)) on_lease
     (fn lease =>
         let val argv = prepare ()
@@ -329,14 +329,20 @@ fun run_scored_in_dir_to_file_prepared token on_lease on_start environment oom_s
             (fn () =>
                 HolbuildActionSandbox.launch argv
                   (fn run =>
-                      HolbuildProcessGroup.run_shell_inheriting_checked token lease on_start
-                        (child_script environment oom_score dir argv run output NONE))
+                      let val script = child_script environment oom_score dir argv run output NONE
+                      in
+                        case monitor of
+                            NONE => HolbuildProcessGroup.run_shell_inheriting_checked token lease on_start script
+                          | SOME expired =>
+                              #status (HolbuildProcessGroup.run_shell_inheriting_monitor_checked token lease on_start
+                                         expired (Time.fromMilliseconds 5) script)
+                      end)
                   (fn status => status))
         end)
   handle HolbuildMachineMemory.Error msg => raise Error msg
 
 fun launch_in_dir_to_file on_start dir argv output =
-  valOf (run_scored_in_dir_to_file_prepared NONE (fn _ => ()) on_start [] NONE dir (fn () => argv) output)
+  valOf (run_scored_in_dir_to_file_prepared NONE (fn _ => ()) on_start NONE [] NONE dir (fn () => argv) output)
 
 val run_in_dir_to_file = launch_in_dir_to_file (fn () => ())
 val run_hol_in_dir_to_file = launch_in_dir_to_file HolbuildHolSharedCache.note_hol_start

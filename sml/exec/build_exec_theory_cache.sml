@@ -162,7 +162,6 @@ fun exit_detail status log =
 
 (* Specs carry the tool cache name. Children get its directory through HOLBUILD_TOOL_CACHE_DIR. *)
 val tool_cache_name : string option ref = ref NONE
-val tool_cache_dir : string option ref = ref NONE
 
 (* Specs carry scratch input content hashes for transport, but action keys
    omit them, so scratch contents must not affect build outputs.
@@ -215,7 +214,7 @@ exception PreloadUnavailable
 
 datatype failure_barrier = PrefixFailure of string | EditFailure of string
 
-fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, ready, missing_loads}
+fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, ready, missing_loads, monitor}
                                      (observation : child_observation ref)
                                      tc oom_score stage workdir prepare log_name current_log error_message =
   let
@@ -270,7 +269,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
       end
     val status =
       (case HolbuildToolchain.run_scored_in_dir_to_file_prepared token on_lease
-              on_start [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
+              on_start monitor [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
            SOME status => status
          | NONE => raise PreloadUnavailable)
       before record_admission ()
@@ -293,14 +292,14 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
         ([error_message] @ exit_detail status log @ [child_log_detail detail_log]))
   end
 
-fun run_hol_files_to_log_with_failure ready observation tc load_context oom_score stage workdir context files log_name current_log error_message =
+fun run_hol_files_to_log_with_failure ready monitor observation tc load_context oom_score stage workdir context files log_name current_log error_message =
   run_hol_files_to_log_prepared
     {token = NONE, on_lease = fn _ => (), child_time = fn (started, ended) => ended - started,
-     tools = !tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
-     missing_loads = !Base.report_missing_loads}
+     tools = !Base.tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
+     missing_loads = !Base.report_missing_loads, monitor = monitor}
     observation tc oom_score stage workdir (fn () => (load_context, context, files)) log_name current_log error_message
 
-val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE
+val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE NONE
 
 fun toolchain_base_context tc = HolState (HolbuildToolchain.base_state tc)
 
@@ -433,6 +432,21 @@ fun script_error_excerpt stage =
            Byte.bytesToString (Posix.IO.readVec (fd, Position.toInt count)))
         val lines = String.fields (fn c => c = #"\n")
         val blank = CharVector.all Char.isSpace
+        fun natural value = value <> "" andalso CharVector.all Char.isDigit value
+        fun timing_field field =
+          case KV.pair field of SOME (name, value) => name <> "" andalso natural value | NONE => false
+        fun named_time key field = Option.getOpt (Option.map natural (KV.value key field), false)
+        (* These are the timing reports written by the child's exit hooks. *)
+        fun exit_report line =
+          case String.tokens Char.isSpace line of
+              "holbuild" :: "hol-phases" :: fields =>
+                List.all timing_field fields andalso
+                List.exists (fn field => named_time "holexitmark" field orelse named_time "srclib" field) fields
+            | ["holbuild", "source-load", context, kind, name, count, total, self] =>
+                String.isPrefix "ctx=" context andalso String.isPrefix "kind=" kind andalso
+                String.isPrefix "name=" name andalso named_time "n" count andalso
+                named_time "total_us" total andalso named_time "self_us" self
+            | _ => false
         fun drop_blank [] = []
           | drop_blank (line :: rest) = if blank line then drop_blank rest else line :: rest
         fun excerpt () =
@@ -441,7 +455,7 @@ fun script_error_excerpt stage =
             let val suffix = read ending (total - ending)
             in
               if size suffix <> Position.toInt (total - ending) orelse
-                 not (List.all (fn line => blank line orelse String.isPrefix "holbuild " line) (lines suffix))
+                 not (List.all (fn line => blank line orelse exit_report line) (lines suffix))
               then NONE
               else
                 case drop_blank (lines (read (ending - length) (Position.min (length, limit)))) of
@@ -516,7 +530,7 @@ fun captured_output_debug_artifacts output =
     HolbuildStatus.no_debug_artifacts
   else
     case output of
-        SOME (RetainedLog path) => {log = SOME path}
+        SOME (RetainedLog path) => {log = SOME path, scan = NONE}
       | _ => HolbuildStatus.no_debug_artifacts
 
 fun error_with_captured_output message output =

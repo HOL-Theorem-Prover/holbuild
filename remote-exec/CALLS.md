@@ -148,8 +148,15 @@ expires.
 An edit check streams an `edit-result` frame with its verdict. A
 `failed` verdict supplies `handles`, the ordinary marked probe-point lines,
 and `goal_log`, the ordinary goal report including its header and all rendered
-goals. An empty list or string denotes absent handles or goal output. Older
-workers omit these fields. The verdict anchors calls to its revision and
+goals. An edit request with `goal_differences=true` shows later goals as
+differences from the first, as with `build --goal-differences`. The field
+defaults to `false`. Goal differences require a seed from holbuild 0.15.90
+or later. An older seed returns `unavailable` for a goal-differences edit
+without a failure scan. A requested scan reports its own driver version
+error.
+Follow the [coordinator rollout and rollback order](README.md#rolling-out-edit-check-goal-differences) before sending this field.
+An empty list or string denotes absent handles or goal output. Older drivers
+omit these fields. The verdict anchors calls to its revision and
 checkout as soon as the frame arrives. The coordinator holds those calls
 until the edited spec and probe points are installed in the edit host's
 cache, then offers them there while the worker publishes the remote copies.
@@ -157,6 +164,17 @@ The pending deadline is 60 seconds. A local installation failure
 returns HTTP 409 with `probe_publication_failed` on submission, or an
 `unavailable` tail with optional `detail` for a queued call. A newer edit
 verdict in the same checkout and theory makes the handles stale.
+
+An edit request may set `scan_failures` to a duration in seconds. Its seed
+must use a holbuild driver at version 0.15.90 or later. A worker
+streams an `edit-failure` JSON frame for each failed proof it finds during
+the scan, starting with the original failure. Later frames name the earlier
+failed theorems that were assumed and carry elapsed time in microseconds
+from the first failure. The final `edit-result` remains the verdict and
+includes `additional_failures` and `scan_stop`. On failure the usual first
+probe point is kept when eligible. Failed edits with this option skip shared
+checkpoint and tool publication, including when the first failure ends
+the check.
 
 After a `passed` verdict, the same HOL run finishes the ordinary build and the
 worker streams an `edit-publication` frame. Its JSON content has an
@@ -190,6 +208,9 @@ completion endpoints refuse it, and ordinary build hints have no effect.
 
 - Capable workers set `accept_calls: true` on `POST /v1/work/claim` to wait
   for either a build or a proof call and receive at most one lease.
+- Only workers that set `accept_goal_differences: true` alongside
+  `accept_edits: true` on either claim endpoint can claim an edit that sets
+  `goal_differences=true`.
 - `POST /v1/call-work/claim` takes a worker report in the same shape as the
   build claim. Check host memory before asking and report a refusal with
   `host.memory_short: true`. The reply is HTTP 204 when no call can be

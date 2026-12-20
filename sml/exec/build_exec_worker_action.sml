@@ -73,6 +73,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val release_prefix_save = ref (fn () => ())
     val attempt_id = HolbuildTempPath.new_token ()
     val edit_request = Option.map #request edit
+    val scan_failures = Option.mapPartial #scan_failures edit_request
     val edit_admission_before = Cache.admission_totals ()
     val tools_first = ref (fn () => ())
     fun publish_tools_now () =
@@ -362,7 +363,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let val dir = tool_path name
       in
         Base.ensure_dir dir;
-        Cache.tool_cache_dir := SOME dir;
+        Base.tool_cache_dir := SOME dir;
         Cache.tool_cache_name := SOME name;
         dir
       end
@@ -884,7 +885,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     let val seed_text = if #sha256 (#source seed) = #previous_source request then previous
                                         else old_text (#sha256 (#source seed))
                     in valOf (#deps (scan seed_text)) end
-            val recipe = Shared.Checked.inputs spec_text seed prior_deps
+            val recipe = Shared.Checked.inputs {edit_goal_differences = SOME (#goal_differences request)}
+                           spec_text seed prior_deps
             val scanned = scan (#source request)
             val _ = if #deps scanned = SOME prior_deps then ()
                     else raise Edit.Decline (Edit.DependenciesChanged, "the script's dependency facts changed")
@@ -910,7 +912,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   fun quote row = "\"" ^ Json.json_escape row ^ "\""
                 in
                   ["\"handles\":[" ^ String.concatWith "," (map quote handles) ^ "]",
-                   Json.json_string_field "goal_log" (HolbuildTheoryDiagnostics.failed_goal_log log)]
+                   Json.json_string_field "goal_log" (HolbuildTheoryDiagnostics.failed_goal_log log)] @
+                  Json.scan_summary_fields (Option.mapPartial (#scan o #1) (!edit_verdict))
                 end
             val view = Diagnostics.hol_log_phases true log (#started (observed_child ()))
                          (Option.map #ended (#outcome (observed_child ())))
@@ -1272,7 +1275,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                           (fn token => Cache.run_hol_files_to_log_prepared
                              {token = SOME token, on_lease = fn await => await_lease := await,
                               child_time = child_time, tools = Option.map tool_path (#tool_cache spec),
-                              scratch = map scratch_path (#scratch_inputs spec), ready = Option.map Cache.PrefixFailure ready, missing_loads = true}
+                              scratch = map scratch_path (#scratch_inputs spec), ready = Option.map Cache.PrefixFailure ready, missing_loads = true, monitor = NONE}
                              observation tc Cache.theory_child_oom_score stage stage prepare "holbuild-build.log"
                              (SOME (Checkpoints.current_build_log (Checkpoints.current_log_dir root (#package spec) (#logical spec))))
                              "hol run failed while building theory script"))
@@ -1444,7 +1447,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       val {heap, stored, ...} = LocalBuild.host_heap_location store (Shared.checked_preload_family heap_key)
                       fun publish deps preload_family =
                         Shared.Checked.write slot
-                          {generation = generation, carry_previous = true, attempt = attempt_id, inputs = SOME (Shared.Checked.inputs (!marked_spec) spec deps),
+                          {generation = generation, carry_previous = true, attempt = attempt_id,
+                           inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE} (!marked_spec) spec deps),
                            action = action, base_state = HolbuildToolchain.base_state tc,
                            source = source, source_hash = #sha256 (#source spec), context_paths = [],
                            resumed = NONE, resume_before = size source, prefix_complete = true,
@@ -1543,14 +1547,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
            phases := ("lightrerun", 1) :: !phases;
            build spec tc forced cutoff NONE false)
       in
-        light_build ()
-        handle LightRerun => rerun ()
-             | e as Inputs.ActionFailed (kind, msg) =>
-                 if not (isSome (!edit_passed_at)) andalso
-                    (kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure) andalso
-                    needs_light_rerun spec msg (build_log ())
-                 then rerun ()
-                 else raise e
+        if isSome scan_failures then (before_preload (); build spec tc forced cutoff NONE false)
+        else
+          light_build ()
+          handle LightRerun => rerun ()
+               | e as Inputs.ActionFailed (kind, msg) =>
+                   if not (isSome (!edit_passed_at)) andalso
+                      (kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure) andalso
+                      needs_light_rerun spec msg (build_log ())
+                   then rerun ()
+                   else raise e
       end
     (* The early cutoff from the dependencies' records in RECORDS, and
        whether a manifest was read from disk for it. *)
@@ -1686,7 +1692,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec cutoff)
         val _ = note_heap_key_inputs tc spec cutoff action
         val _ = (cone_modules := NONE; Modules.store_missing_modules := NONE)
-        val policy = Inputs.spec_policy spec
+        val policy = ProofSetup.with_scan_failures scan_failures (Inputs.spec_policy spec)
         (* A local entry that didn't restore must not stand in for this
            build's when the publication is checked, and, as in a local
            build, its theory's checkpoints may hold parents other than
@@ -1706,11 +1712,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           else policy
         val log_dir = Checkpoints.current_log_dir root (#package spec) (#logical spec)
         val oom_before = Diagnostics.cgroup_oom_kills ()
-        fun validated_child_failure status log_path msg =
+        fun validated_child_failure scan status log_path msg =
           let
-            val (failure, text) = Diagnostics.classify_run_failure_with_status status stage log_path oom_before msg
+            val (failure, text) =
+              if isSome scan
+              then (Inputs.ProofFailure, msg)
+              else Diagnostics.classify_run_failure_with_status status stage log_path oom_before msg
+            val failure_log = if isSome scan then Actions.first_scan_failure_log stage else log_path
           in
-            if failure = Inputs.ProofFailure andalso Diagnostics.lost_restored_file (!resident) root msg log_path then
+            if failure = Inputs.ProofFailure andalso Diagnostics.lost_restored_file (!resident) root msg failure_log then
               (Base.remove_file resident_file;
                (Inputs.InternalFailure, "the action root lost a file the hydrate restored:\n" ^ text))
             else if (failure = Inputs.ProofFailure orelse failure = Inputs.TacticTimeoutFailure) andalso scratch_input_lost () then
@@ -1736,6 +1746,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
              tools_first := (fn () => ());
              raise Inputs.ActionFailed (Inputs.AheadAbandoned, "built on an outline: " ^
                                  (case e of Inputs.ActionFailed (_, msg) => msg | _ => General.exnMessage e)))
+        fun child_failure scan msg =
+          (peak := Diagnostics.peak_rss_mb stage;
+           if not (!HolbuildActionSandbox.child_completed) orelse !Base.probe_storage_failed then
+             raise Inputs.action_failed Inputs.InternalFailure msg
+           else
+             let
+               val status =
+                 case #outcome (observed_child ()) of
+                     SOME {status, ...} => (not (OS.Process.isSuccess status), Cache.death_signal status)
+                   | NONE => (false, NONE)
+             in raise Inputs.ActionFailed (validated_child_failure scan status (build_log ()) msg) end)
         val generated_metadata =
           (let
             (* A child loading ahead can write the source by now. *)
@@ -2040,7 +2061,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                             case retain_preload () of
                                 SOME preload_family => Shared.Checked.write slot
                                   {generation = Actions.run_stamp start, carry_previous = true, attempt = attempt_id,
-                                   inputs = SOME (Shared.Checked.inputs (!marked_spec) spec (valOf (#deps checkpoints))),
+                                   inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE}
+                                                    (!marked_spec) spec (valOf (#deps checkpoints))),
                                    action = action, base_state = HolbuildToolchain.base_state tc,
                                    source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
@@ -2144,7 +2166,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               in chosen_parents := SOME (parents, await_check, stop) end
             fun stop_parent_checks () =
               (Option.app (fn (_, _, stop) => stop ()) (!chosen_parents); chosen_parents := NONE)
-            fun report_edit (event as {log, parents, failure, ...} : Actions.verdict_event) =
+            fun report_edit (event as {log, parents, failure, scan, ...} : Actions.verdict_event) =
               let
                 val _ = edit_verdict := SOME (event, Time.now ())
                 val _ = check_cancelled ()
@@ -2156,7 +2178,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                       case #outcome (observed_child ()) of
                           SOME {status, ...} => (not (OS.Process.isSuccess status), Cache.death_signal status)
                         | NONE => (true, NONE)
-                    val result as (kind, _) = validated_child_failure status log detail
+                    val result as (kind, _) = validated_child_failure scan status log detail
                   in if kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure then ()
                      else raise Inputs.ActionFailed result
                   end
@@ -2186,7 +2208,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             fun execute resume =
               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
-                (Option.map (fn _ => {edit = true, report_parents = true, report = report_edit, validate = NONE}) edit)
+                (Option.map (fn {emit, ...} =>
+                  {edit = true, report_parents = true, report = report_edit, validate = NONE,
+                   scan_report = SOME (emit "edit-failure" o Json.json_fields)}) edit)
                 early_failure (if pipelined then SOME log_dir else NONE) true policy tc
                 root checkpoint_root base_context resume action
                 {original_source = original_source, script_source = source_text} checkpoints
@@ -2232,7 +2256,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 (finish_deps_heap_phases ();
                  Actions.set_attached_child NONE;
                  tools_first := (fn () => ());
-                 deferred := (fn () =>
+                 (if isSome scan_failures then () else
+                 (deferred := (fn () =>
                    (publish_shared true (if isSome (!early_result) then Shared.PublishEarly else Shared.PublishNow);
                     publish_failed_tools ()));
                  stage_failed := (fn attempt =>
@@ -2243,7 +2268,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                  (case e of
                       Inputs.ActionFailed (Inputs.AheadAbandoned, _) => ()
                     | _ => if outlined orelse ProofSetup.checks_only policy orelse Option.isSome (!light_records) then ()
-                           else set_write_modules ());
+                           else set_write_modules ())));
                  raise e)
           in
             finish_deps_heap_phases ();
@@ -2260,20 +2285,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints)));
             metadata
           end
-          handle Base.Error msg =>
-            (* The child's exporter may have recorded its peak before
-               a later step failed. *)
-            (peak := Diagnostics.peak_rss_mb stage;
-             if not (!HolbuildActionSandbox.child_completed) orelse !Base.probe_storage_failed then
-               raise Inputs.action_failed Inputs.InternalFailure msg
-             else
-             let
-               val log_path = build_log ()
-               val status =
-                 case #outcome (observed_child ()) of
-                     SOME {status, ...} => (not (OS.Process.isSuccess status), Cache.death_signal status)
-                   | NONE => (false, NONE)
-             in raise Inputs.ActionFailed (validated_child_failure status log_path msg) end))
+          handle Base.Error msg => child_failure NONE msg
+               | Base.ErrorWithDebugArtifacts (msg, {scan, ...}) => child_failure scan msg)
           handle e => build_failure e
         val _ = peak := Diagnostics.peak_rss_mb stage
         val cutoff =

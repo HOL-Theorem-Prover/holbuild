@@ -132,9 +132,16 @@ val _ =
    print "leaving with a failure status\n";
    OS.Process.exit OS.Process.failure);
 SML
-sed -e 's/^Theory PlainExit$/Theory SinkThenExit/' \
-  -e 's/(print (Feedback.exn_to_string/(Feedback.output_ERR (Feedback.exn_to_string/' \
-  "$project/src/PlainExitScript.sml" > "$project/src/SinkThenExitScript.sml"
+cat > "$project/src/SinkThenExitScript.sml" <<'SML'
+Theory SinkThenExit
+Ancestors bool
+
+val _ =
+  (Feedback.output_ERR (Feedback.exn_to_string (mk_HOL_ERR "Optional" "branch" "handled diagnostic"));
+   print "holbuild check failed, exiting\n";
+   TextIO.flushOut TextIO.stdOut;
+   OS.Process.exit OS.Process.failure);
+SML
 cat > "$project/src/SinkThenSilentExitScript.sml" <<'SML'
 Theory SinkThenSilentExit
 Ancestors bool
@@ -187,10 +194,10 @@ assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, 
 assert 'Exception- Fail "terminal Basis exception" raised' in error['message'], error
 assert 'handled diagnostic' not in error['message'], error
 
-for path in sys.argv[5:7]:
+for path, reason in zip(sys.argv[5:7], ('leaving with a failure status', 'holbuild check failed, exiting')):
     node, error = failure_events(path)
     assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
-    assert 'leaving with a failure status' in error['message'], error
+    assert reason in error['message'], error
 
 node, error = failure_events(sys.argv[7])
 assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)

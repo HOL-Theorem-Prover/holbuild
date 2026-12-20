@@ -239,7 +239,7 @@ fun raise_build_failures failures =
         let
           val msg = Int.toString (length failures) ^ " build failures:\n\n" ^
                     String.concatWith "\n\n" (map (fn (name, e) => name ^ ": " ^ build_error_message e) failures)
-          val artifacts = build_error_debug_artifacts first
+          val artifacts = {log = #log (build_error_debug_artifacts first), scan = NONE}
         in
           if HolbuildStatus.debug_artifacts_empty artifacts then raise Base.Error msg
           else raise Base.ErrorWithDebugArtifacts (msg, artifacts)
@@ -1656,19 +1656,19 @@ fun build options tc project plan toolchain_key jobs =
 fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_targets, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps,
                            proof_scope, node_tactic_timeouts, heavy_tactic_timeout, repl_on_failure,
                            emit_output_hashes, allow_cache_timeout_discrepancy, trknl, fail_fast, all_checkpoints, promote_preload,
-                           check_only_targets, probes_may_follow, ...} : ProofSetup.build_options)
+                           check_only_targets, probes_may_follow, goal_differences, ...} : ProofSetup.build_options)
     : ProofSetup.build_options =
   {use_cache = use_cache, force = ProofSetup.ForceNone, force_targets = force_targets,
    checkpoint_targets = checkpoint_targets, check_only_targets = check_only_targets, skip_checkpoints = skip_checkpoints,
    no_checkpoint_saves = no_checkpoint_saves, checkpoint_seconds = checkpoint_seconds,
    proof_steps = proof_steps, proof_scope = proof_scope,
    node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = heavy_tactic_timeout,
-   trace_steps = false, repl_on_failure = repl_on_failure,
+   trace_steps = false, repl_on_failure = repl_on_failure, scan_failures = NONE,
    emit_output_hashes = emit_output_hashes,
    allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy, trknl = trknl,
    restore_only = restore_only, fail_fast = if restore_only then false else fail_fast,
    all_checkpoints = all_checkpoints, promote_preload = promote_preload,
-   probes_may_follow = probes_may_follow}
+   probes_may_follow = probes_may_follow, goal_differences = goal_differences}
 
 (* Settle only after all dependencies have their final outputs; publish reused entries at the next export. *)
 fun settle_deferred (settled : settled option) (options : ProofSetup.build_options) tc project plan keys toolchain_key deferred =

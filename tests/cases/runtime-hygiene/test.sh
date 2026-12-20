@@ -28,3 +28,18 @@ val size = 0;
 SML
 
 (cd "$project" && "$HOLBUILD_BIN" build HygieneTheory) > "$tmpdir/build.log" 2>&1
+
+# The start file runs after project's libraries have loaded.
+cat > "$project/src/ShadowSize.sml" <<'SML'
+val size = 64;
+structure ShadowSize = struct end;
+SML
+cat > "$project/src/ShadowClientScript.sml" <<'SML'
+Theory ShadowClient
+Ancestors bool
+
+open ShadowSize;
+SML
+
+(cd "$project" && "$HOLBUILD_BIN" --json build ShadowClientTheory) > "$tmpdir/json-build.log" 2>&1
+require_file "$project/.holbuild/obj/src/ShadowClientTheory.dat"

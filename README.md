@@ -326,9 +326,10 @@ pass `--trknl` to each child HOL process.
 root-package theories as `--skip-checkpoints --skip-proof-steps` would, as
 dependency packages are by default. Kernel inference checking and the `.tr.gz`
 outputs are unaffected. An explicit debugging flag turns back on what it needs:
-`--trace-steps`, `--tactic-timeout`, and `--proof-scope=all` enable proof steps, and
-`--repl-on-failure` enables proof steps and checkpoints. Explicit
-`--skip-proof-steps` or `--skip-checkpoints` still conflicts with those flags.
+`--trace-steps`, `--tactic-timeout`, `--proof-scope=all`, and `--goal-differences`
+enable proof steps, and `--repl-on-failure` enables proof steps and
+checkpoints. Explicit `--skip-proof-steps` conflicts with those flags.
+`--skip-checkpoints` conflicts with `--repl-on-failure`.
 
 ## Common commands
 
@@ -1447,6 +1448,17 @@ holbuild build --skip-checkpoints MyTheory
   `BV_DECIDE_TAC` (a bit-vector decision procedure that calls an external SAT
   solver), matched the same way, get twice the timeout (5 seconds at the 2.5
   second default).
+- `--scan-failures SECONDS` lets local `build` and `run-theory` report more failures
+  after an ordinary theorem proof fails. The budget starts at the first
+  failure and includes its normal diagnostic and checkpoint save. Later
+  failures list which failed theorems they assumed. A scan still fails the
+  build and exports no theory or reusable scan state. JSON builds emit
+  `proof_failure` events as failures are found. The final failure includes
+  `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
+  to scan when a pipelined attempt fails. The fleet batch protocol does
+  not carry this option, so `build --remote-exec` and `action-spec` reject it.
+  Local builds and sessions reject combinations with `--tool-cache` and
+  `--tool-cache-dir` to keep the scan from writing to a persistent tool cache.
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
   `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them
   untimed. It applies only where steps are timed at all.
@@ -1469,7 +1481,14 @@ holbuild build --skip-checkpoints MyTheory
   replay so their trace covers every proof step.
 - `--repl-on-failure` starts a HOL REPL from the newest useful checkpoint after a
   theory failure. It serialises the build and is not supported with `--json`.
-- `HOLBUILD_FAILED_GOALS_LIMIT` sets the byte limit for the all-input-goals
+- `build --goal-differences` and `run-theory --goal-differences` keep the first
+  failed input goal in full and give the later goals a separate 4096-byte
+  section. Each later goal keeps its original number and shows its shared
+  leading assumptions, remaining assumptions, and conclusion. A goal is
+  shown in full when it has no shared prefix or when that is shorter.
+  The log marks omissions due to the byte limit or printer deadline.
+  This option requires proof steps and conflicts with `--skip-proof-steps`.
+- `HOLBUILD_FAILED_GOALS_LIMIT` sets the byte limit for the default all-input-goals
   section of `instrumented-failure.log`; `HOLBUILD_GOAL_STATE_LIMIT` separately
   sets the top-goal preview limit in text and JSON diagnostics. Both default to
   `4096`. Set either environment variable to a nonnegative decimal integer to

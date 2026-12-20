@@ -222,6 +222,7 @@ class _ClaimRequest(_WorkerReport):
     phases: dict[str, float]
     accept_calls: bool
     accept_edits: bool
+    accept_goal_differences: bool
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -407,6 +408,7 @@ class Coordinator:
                     host=self._host_report(for_call=accept_calls),
                     accept_calls=accept_calls,
                     accept_edits=accept_calls,
+                    accept_goal_differences=accept_calls,
                 )
                 reply = self._post_json("/v1/work/claim", body, 30 + wait_s)
         except COORDINATOR_ERRORS as error:

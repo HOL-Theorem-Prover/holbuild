@@ -2,6 +2,7 @@ structure HolbuildCliBuildOptions =
 struct
 local
   structure Options = HolbuildCliOptions
+  structure Base = HolbuildBuildExecBase
   structure ProofSetup = HolbuildBuildExecProofSetup
   structure TheoryCache = HolbuildBuildExecTheoryCache
   exception Error = Options.Error
@@ -60,13 +61,14 @@ fun parse_flags build args =
     val fail_fast = ref false
     val check_only = ref false
     val no_checkpoint_saves = ref false
+    val goal_differences = ref false
     val probes_may_follow = ref false
     val args = Options.split_switches
       [("--emit-output-hashes", emit_output_hashes),
        ("--allow-cache-timeout-discrepancy", allow_cache_timeout_discrepancy),
        ("--all-checkpoints", all_checkpoints), ("--fail-fast", fail_fast),
        ("--check-only", check_only), ("--no-checkpoint-saves", no_checkpoint_saves),
-       ("--probes-may-follow", probes_may_follow)] args
+       ("--probes-may-follow", probes_may_follow), ("--goal-differences", goal_differences)] args
     (* Early switches are removed even where a later scan would read a value. *)
     val (checkpoint_seconds, args) =
       Options.split_value "--checkpoint-seconds" "--checkpoint-seconds requires SECONDS"
@@ -75,6 +77,9 @@ fun parse_flags build args =
       Options.split_value "--heavy-tactic-timeout" "--heavy-tactic-timeout requires SECONDS"
         (SOME o tactic_timeout_value "--heavy-tactic-timeout") NONE args
 
+    val (scan_failures, args) =
+      Options.split_value "--scan-failures" "--scan-failures requires SECONDS"
+        (SOME o nonnegative_real "--scan-failures") NONE args
     val dry_run = ref false
     val watch = ref false
     val force = ref ProofSetup.ForceNone
@@ -137,6 +142,10 @@ fun parse_flags build args =
             if String.isPrefix "--" arg then raise Error ("unknown build option: " ^ arg)
             else Options.Keep ()
     val ((), targets) = Options.split_options parse () args
+    val _ =
+      if !goal_differences andalso not (!proof_steps) then
+        raise Error "--goal-differences requires proof steps and conflicts with --skip-proof-steps"
+      else ()
   in
     ({dry_run = !dry_run, watch = !watch, force = !force, use_cache = !use_cache,
       skip_checkpoints = !skip_checkpoints,
@@ -144,12 +153,12 @@ fun parse_flags build args =
       fail_fast = !fail_fast, all_checkpoints = !all_checkpoints,
       proof_steps = !proof_steps, proof_scope = !proof_scope,
       tactic_timeout = !tactic_timeout, tactic_timeout_set = !tactic_timeout_set,
-      heavy_tactic_timeout = heavy_tactic_timeout, trace_steps = !trace_steps,
+      heavy_tactic_timeout = heavy_tactic_timeout, scan_failures = scan_failures, trace_steps = !trace_steps,
       repl_on_failure = !repl_on_failure, retain_debug_artifacts = !retain_debug_artifacts,
       reachability = !reachability, library_warnings = !library_warnings, emit_output_hashes = !emit_output_hashes,
       allow_cache_timeout_discrepancy = !allow_cache_timeout_discrepancy,
       promote_preload = false, check_only = !check_only,
-      probes_may_follow = !probes_may_follow}, targets)
+      goal_differences = !goal_differences, probes_may_follow = !probes_may_follow}, targets)
   end
 
 val split_flags = parse_flags false
@@ -163,11 +172,11 @@ fun prebuild_request {for_check} targets =
     skip_checkpoints = for_check, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
     fail_fast = false, all_checkpoints = false, proof_steps = false,
     proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
-    tactic_timeout = NONE, tactic_timeout_set = false, heavy_tactic_timeout = NONE,
+    tactic_timeout = NONE, tactic_timeout_set = false, heavy_tactic_timeout = NONE, scan_failures = NONE,
     trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
     reachability = IgnoreUnreachable, library_warnings = false, emit_output_hashes = false,
     allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false,
-    probes_may_follow = false},
+    goal_differences = false, probes_may_follow = false},
    targets)
 
 fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
@@ -175,11 +184,11 @@ fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
    force_targets = [], checkpoint_targets = [], check_only_targets = [],
    skip_checkpoints = false, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
    proof_steps = proof_steps, proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
-   node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = NONE,
+   node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = NONE, scan_failures = NONE,
    trace_steps = false, repl_on_failure = false, emit_output_hashes = false,
    allow_cache_timeout_discrepancy = false, trknl = trknl,
    restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false,
-   probes_may_follow = false}
+   goal_differences = false, probes_may_follow = false}
 
 fun split_action_operands args =
   let
@@ -193,7 +202,7 @@ fun split_action_operands args =
         in
           HolbuildFileUtil.ensure_dir dir;
           TheoryCache.tool_cache_name := SOME name;
-          TheoryCache.tool_cache_dir := SOME (OS.FileSys.fullPath dir)
+          Base.tool_cache_dir := SOME (OS.FileSys.fullPath dir)
         end
       else raise Error ("--tool-cache NAME takes letters, digits, '.', '_' and '-', not " ^
                         HolbuildHash.quote name)

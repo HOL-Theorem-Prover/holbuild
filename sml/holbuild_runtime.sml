@@ -3,6 +3,8 @@ struct
   (* The script loader is compiled before the proof runtime may be loaded. *)
   val on_edit_exception = ref (fn (_ : exn) => ())
   val on_edit_script_failure = ref (fn () => ())
+  val is_scan_export_rejection = ref (fn (_ : exn) => false)
+  val on_scan_interrupt = ref (fn () => ())
 
   (* Poly/ML's GC no longer shares common data by itself, and loading a
      theory keeps its decoded .dat live.  Where each theory's .dat repeats

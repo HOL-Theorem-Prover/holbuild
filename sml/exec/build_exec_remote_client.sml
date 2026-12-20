@@ -75,7 +75,7 @@ fun remote_proof_error policy (action : Base.theory_action) log
     TheoryCache.error_with_captured_output
       (heading ^ "\n" ^
        TheoryActions.failure_detail policy action source_text boundaries terminations
-         output {message = "hol run failed while building theory script",
+         output {message = "hol run failed while building theory script", primary_log = NONE, proof_reported = false,
                  statement_source_matches = fn () => HolbuildHash.string_sha256 source_text = source_sha256})
       output
   end
@@ -336,6 +336,8 @@ fun theory_load_spec_line token (Base.LoadTheory name) = "load theory " ^ token 
 
 fun bool_option name value = "option " ^ name ^ "=" ^ ProofSetup.bool_text value
 
+val goal_differences_option = bool_option "goal-differences" true
+
 fun dependency_spec_lines_with spec_file root plan keys token deps =
   let
     val theory_deps = List.filter is_theory_node deps
@@ -453,7 +455,8 @@ fun action_spec_parts spec_file bundle {root, plan, keys, deps_key, runtime, too
        (if ProofSetup.trace_steps policy then [bool_option "trace-steps" true] else []) @
        (if pipeline then [bool_option "pipeline" true] else []) @
        (if install_dependencies_first then [bool_option "install-dependencies-first" true] else []) @
-       (case !TheoryCache.tool_cache_name of SOME name => ["option tool-cache=" ^ name] | NONE => []),
+       (case !TheoryCache.tool_cache_name of SOME name => ["option tool-cache=" ^ name] | NONE => []) @
+       (if ProofSetup.goal_differences policy then [goal_differences_option] else []),
      timing = if Base.timing_source_loads () then [bool_option "source-load-timing" true] else [],
      files = map #from (#inputs action) @ library_files @ #files deps}
   end
