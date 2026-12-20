@@ -79,22 +79,27 @@ def marks():
     return {path: path.stat().st_mtime_ns for path in records.glob("*/*")}
 
 
-def run(script, *, scan, fails=(), cache_dir=None):
+def run(script, *, scan, fails=(), cache_dir=None, checkpoints=False):
     source.write_text(header + script)
     command = [binary, "--json"]
     if cache_dir is not None:
         command += ["--cache-dir", os.path.relpath(cache_dir)]
-    command += ["build", "--skip-checkpoints", "--force=theory"]
+    command += ["build", "--force=theory"]
+    if not checkpoints:
+        command += ["--skip-checkpoints"]
     if scan:
         command += ["--scan-failures", "5", "--retain-debug-artifacts"]
     env = {**os.environ, "HOLBUILD_ECHO_CHILD_LOGS": "1", "HOLBUILD_PIPELINE": "off"}
+    if checkpoints:
+        env["HOLBUILD_CHECKPOINT_EVERY_CONTEXT"] = "1"
     result = subprocess.run(command + ["ATheory"], capture_output=True, text=True, env=env)
     assert (result.returncode != 0) == bool(fails), (result.stdout, result.stderr)
     events = list(map(json.loads, result.stdout.splitlines()))
     log = Path(".holbuild/logs/current/scan/ATheory/instrumented-failure.log")
-    output = log.read_text() if scan and fails else "\n".join(
-        event["message"] for event in events if event["event"] == "message"
-    )
+    messages = "\n".join(event["message"] for event in events if event["event"] == "message")
+    output = log.read_text() if scan and fails else messages
+    if scan and fails and checkpoints:
+        output += "\n" + messages
     reports = [event["theorem"] for event in events if event["event"] == "proof_failure"]
     assert reports == (list(fails) if scan else []), reports
     return output, [event["failure"] for event in events if event["event"] == "node_failed"]
@@ -171,8 +176,27 @@ QED
 Finalise grouped
 """
 run(opener + outer + first + inner, scan=True)
+output, _ = run(opener + outer + first_fails + inner, scan=True, fails=("first",))
+assert "ran inner resume" not in output, output
+assert "holbuild scan skipped proof: grouped[inner]" in output, output
 changed_outer = outer.replace('  suspend "inner"', '  ALL_TAC >> suspend "inner"')
 output, _ = run(opener + changed_outer + first_fails + inner, scan=True, fails=("first",))
+assert "ran inner resume" in output, output
+
+run(opener + first + outer + inner, scan=True)
+output, _ = run(opener + first_fails + outer + inner, scan=True, fails=("first",))
+assert "holbuild scan skipped proof: grouped[tail]" in output, output
+assert "holbuild scan skipped proof: grouped[inner]" in output, output
+assert "ran inner resume" not in output, output
+
+run(opener + first + outer + inner, scan=True, checkpoints=True)
+output, _ = run(opener + first_fails + outer + inner, scan=True, fails=("first",), checkpoints=True)
+assert "from: theorem-context checkpoint after grouped" in output, output
+assert "holbuild scan skipped proof: grouped[tail]" in output, output
+assert "holbuild scan skipped proof: grouped[inner]" in output, output
+assert "ran inner resume" not in output, output
+output, _ = run(opener + first_fails + changed_outer + inner, scan=True, fails=("first",), checkpoints=True)
+assert "from: failed-prefix checkpoint in first" in output, output
 assert "ran inner resume" in output, output
 
 local_group = (

@@ -1273,31 +1273,32 @@ fun scan_proof_entries (action : Base.theory_action) source
       Redblackmap.insert (table, start, prefix)) (Redblackmap.mkDict Int.compare) (ordered, prefixes)
     fun proof_key ({theorem_start, theorem_stop, ...} : HolbuildTheoryCheckpoints.checkpoint) =
       HolbuildHash.string_sha256 (KV.render
-        ["holbuild-completed-proof-v2", #deps_key action, getOpt (#inputs_key action, ""),
+        ["holbuild-completed-proof-v3", #deps_key action, getOpt (#inputs_key action, ""),
          Redblackmap.find (prefix_at, theorem_start),
          String.substring (source, theorem_start, theorem_stop - theorem_start)])
     (* A proof can suspend through an arbitrary tactic. Collect the possible
        later resumptions here and let the HOL child identify their owner. *)
-    fun assign (cp as {kind, name, theorem_start, binds_smlname, ...}, (later, entries)) =
+    fun assign (cp as {kind, name, theorem_start, binds_smlname, ...}, (later, entries, groups)) =
       let
         val key = proof_key cp
         val resume = kind = "resume"
         val owner = if resume then resumed_theorem name else name
         val (resumes, named_resume) = getOpt (Redblackmap.peek (later, owner), ([], false))
-        val group =
-          if resume orelse null resumes orelse named_resume then NONE
-          else SOME (HolbuildHash.string_sha256 (KV.render (key :: resumes)), resumes)
+        val groups =
+          if resume orelse null resumes orelse named_resume then groups
+          else (key, (HolbuildHash.string_sha256 (KV.render (key :: resumes)), resumes)) :: groups
         val later =
           if resume then
             Redblackmap.insert (later, owner, (key :: resumes, named_resume orelse binds_smlname))
           else later
       in
-        (later, Redblackmap.insert (entries, theorem_start, {key = key, owner = owner, group = group}))
+        (later, Redblackmap.insert (entries, theorem_start, {key = key, owner = owner}), groups)
       end
-    val (_, by_start) = List.foldr assign
-      (Redblackmap.mkDict String.compare, Redblackmap.mkDict Int.compare) proofs
+    val (_, by_start, groups) = List.foldr assign
+      (Redblackmap.mkDict String.compare, Redblackmap.mkDict Int.compare, []) proofs
   in
-    fn (cp : HolbuildTheoryCheckpoints.checkpoint) => Redblackmap.peek (by_start, #theorem_start cp)
+    {entry = fn (cp : HolbuildTheoryCheckpoints.checkpoint) => Redblackmap.peek (by_start, #theorem_start cp),
+     groups = groups}
   end
 
 fun termination_repl_path stage = Path.concat(stage, "holbuild-termination-repl.save")

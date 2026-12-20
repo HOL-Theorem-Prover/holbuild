@@ -34,11 +34,10 @@ local
      checkpoint_key: string,
      context_ok: string,
      context_path: string, definition_start: int, deps_key: string, name: string, prefix_hash: string, safe_name: string}
-  type scan_entry =
-   {key: string, owner: string, group: (string * string list) option}
   type scan =
    {seconds: real, directory: string,
-    entry: checkpoint -> scan_entry option}
+    entry: checkpoint -> {key: string, owner: string} option,
+    groups: (string * (string * string list)) list}
   type declaration_scan = {line_pragmas: {col: int option, line: int, offset: int} list, spans: (int * int) list}
   type termination =
    {boundary: int,
@@ -276,10 +275,17 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
      ", trace_all = " ^ (if trace_all then "true" else "false") ^
      ", plan_only_marker = NONE : string option};"] @
   (case (scan_failures, timeout_marker) of
-       (SOME ({seconds, directory, ...} : scan), SOME path) =>
-         ["val _ = HolbuildProofRuntime.install_scan " ^
-          HolbuildToolchain.sml_string (OS.Path.concat (OS.Path.dir path, "holbuild-failure-scan")) ^
-          " " ^ Real.toString seconds ^ " " ^ HolbuildToolchain.sml_string directory ^ ";"]
+       (SOME ({seconds, directory, groups, ...} : scan), SOME path) =>
+         let
+           fun group (key, (digest, members)) =
+             "(" ^ HolbuildToolchain.sml_string key ^ ", (" ^
+             HolbuildToolchain.sml_string digest ^ ", " ^ HolbuildToolchain.sml_list members ^ "))"
+         in
+           ["val _ = HolbuildProofRuntime.install_scan " ^
+            HolbuildToolchain.sml_string (OS.Path.concat (OS.Path.dir path, "holbuild-failure-scan")) ^
+            " " ^ Real.toString seconds ^ " " ^ HolbuildToolchain.sml_string directory ^
+            " [" ^ String.concatWith ", " (map group groups) ^ "];"]
+         end
      | _ => [])
 
 (* A process resuming from a heap that holds the save runtime starts its
@@ -393,15 +399,12 @@ datatype deferral =
 fun start_scan_proof scan checkpoint =
   case Option.mapPartial (fn ({entry, ...} : scan) => entry checkpoint) scan of
       NONE => ("", "")
-    | SOME {key, owner, group} =>
+    | SOME {key, owner} =>
         ("val _ = HolbuildProofRuntime.begin_scan_proof {key = " ^
          HolbuildToolchain.sml_string key ^ ", owner = " ^
          HolbuildToolchain.sml_string owner ^ ", resume = " ^
          Bool.toString (#kind checkpoint = "resume") ^ ", start = " ^
-         Int.toString (#theorem_start checkpoint) ^ ", group = " ^
-         (case group of NONE => "NONE"
-             | SOME (digest, keys) => "SOME (" ^ HolbuildToolchain.sml_string digest ^
-                                       ", " ^ HolbuildToolchain.sml_list keys ^ ")") ^ "};\n",
+         Int.toString (#theorem_start checkpoint) ^ "};\n",
          "val _ = HolbuildProofRuntime.finish_scan_proof ();\n")
 
 (* DEFER: how a pipelined build runs a theorem's proof.  A deferred proof

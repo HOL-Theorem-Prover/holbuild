@@ -812,9 +812,9 @@ fun write_theory_script capture defer_proofs policy checkout root checkpoint_roo
         val directory = Path.mkAbsolute
           {path = Path.concat (store, identity), relativeTo = FS.getDir ()}
         val _ = Base.ensure_dir directory
+        val {entry, groups} = ProofSetup.scan_proof_entries action source_text checkpoints terminations
       in
-        {seconds = seconds, directory = directory,
-         entry = ProofSetup.scan_proof_entries action source_text checkpoints terminations}
+        {seconds = seconds, directory = directory, entry = entry, groups = groups}
       end
     val scan = if isSome defer_proofs then NONE else Option.map proof_record (ProofSetup.scan_failures policy)
   in
