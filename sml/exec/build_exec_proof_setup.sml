@@ -1274,27 +1274,21 @@ fun scan_proof_entries (action : Base.theory_action) source
         ["holbuild-completed-proof-v1", #deps_key action, getOpt (#inputs_key action, ""),
          Redblackmap.find (prefix_at, theorem_start),
          String.substring (source, theorem_start, theorem_stop - theorem_start)])
-    val entries = map (fn cp => (cp, proof_key cp)) proofs
-    val resumed = Redblackset.addList
-      (Redblackset.empty String.compare, resumed_theorems (map (fn {kind, name, ...} => (kind, name)) proofs))
-    fun owner ({kind, name, ...} : HolbuildTheoryCheckpoints.checkpoint) =
-      if kind = "resume" then resumed_theorem name else name
-    fun group ((cp, key), table) =
-      let
-        val name = owner cp
-        val (theorems, keys) = getOpt (Redblackmap.peek (table, name), (0, []))
-      in
-        Redblackmap.insert (table, name, (theorems + (if #kind cp = "resume" then 0 else 1), key :: keys))
+    fun assign (cp as {kind, name, theorem_start, ...}, (last_theorem, entries)) =
+      let val key = proof_key cp in
+        if kind = "resume" then
+          let val owner = Redblackmap.peek (last_theorem, resumed_theorem name)
+          in (last_theorem, (theorem_start, key, owner) :: entries) end
+        else (Redblackmap.insert (last_theorem, name, theorem_start),
+              (theorem_start, key, SOME theorem_start) :: entries)
       end
-    val groups = List.foldl group (Redblackmap.mkDict String.compare)
-      (List.filter (fn (cp, _) => Redblackset.member (resumed, owner cp)) entries)
-    val by_start = List.foldl (fn ((cp, key), table) =>
-      let
-        val required = case Redblackmap.peek (groups, owner cp) of
-                           NONE => SOME [key]
-                         | SOME (1, keys) => SOME keys
-                         | SOME _ => NONE
-      in Redblackmap.insert (table, #theorem_start cp, (key, required)) end)
+    val (_, entries) = List.foldl assign (Redblackmap.mkDict String.compare, []) proofs
+    fun group ((_, _, NONE), groups) = groups
+      | group ((_, key, SOME owner), groups) =
+          Redblackmap.insert (groups, owner, key :: getOpt (Redblackmap.peek (groups, owner), []))
+    val groups = List.foldl group (Redblackmap.mkDict Int.compare) entries
+    val by_start = List.foldl (fn ((start, key, owner), table) =>
+      Redblackmap.insert (table, start, (key, Option.map (fn pos => Redblackmap.find (groups, pos)) owner)))
       (Redblackmap.mkDict Int.compare) entries
   in
     fn (cp : HolbuildTheoryCheckpoints.checkpoint) => Redblackmap.peek (by_start, #theorem_start cp)

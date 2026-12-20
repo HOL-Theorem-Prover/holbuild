@@ -132,14 +132,16 @@ output, without_record = run(first_fails + later, scan=False, fails=("first",))
 assert "ran later" not in output and not marks()
 assert with_record == without_record, (with_record, without_record)
 
-run(first + group, scan=True)
-changed_resume = group.replace('print "ran group resume', 'print "ran group resume again')
+same_name = repeated.replace("Triviality aux:", "Triviality grouped:")
+run(first + same_name + group, scan=True)
+changed_resume = same_name + group.replace('print "ran group resume', 'print "ran group resume again')
 output, _ = run(first_fails + changed_resume, scan=True, fails=("first",))
+assert "ran first aux" not in output and "ran second aux" not in output, output
 assert "ran group theorem" in output and "ran group resume again" in output, output
 saved = marks()
 output, _ = run(first_fails + changed_resume, scan=True, fails=("first",))
 assert "ran group theorem" not in output and "ran group resume again" not in output, output
-assert "holbuild scan skipped proof: grouped" in output and marks() == saved, output
+assert output.count("holbuild scan skipped proof: grouped") == 3 and marks() == saved, output
 output, _ = run(first + changed_resume, scan=False)
 assert "ran group theorem" in output and "ran group resume again" in output, output
 assert marks() == saved
