@@ -460,15 +460,21 @@ def test_a_failed_terminal_write_releases_the_slot_and_reports_the_retained_stat
     wait_for_file(h.started)
     report = loop.coordinator.report_preparation
     failed = False
+    report_time = 0.0
+    monkeypatch.setattr(
+        "remote_exec.worker.preparation.time",
+        Mock(wraps=time, monotonic=lambda: time.monotonic() + report_time),
+    )
 
     def report_after_release(call: str, token: str, body: str) -> None:
-        nonlocal failed
+        nonlocal failed, report_time
         if json.loads(body)["preparation"]["state"] == "stopped":
             with SharedPreparationWait() as waiting:
                 assert not waiting.running()
             if not failed:
                 failed = True
-                raise OSError("coordinator temporarily unavailable")
+                report_time += 2
+                raise TimeoutError("preparation report timed out")
         report(call, token, body)
 
     monkeypatch.setattr(loop.coordinator, "report_preparation", report_after_release)
@@ -488,6 +494,42 @@ def test_a_failed_terminal_write_releases_the_slot_and_reports_the_retained_stat
     assert receipt["reason"] == ("idle_exit" if closing else "foreground")
     assert receipt["worker_seconds"] > 0
     assert receipt["retained"] == [{"file": SOURCE, "state": SAVED, "host": "home", "bytes": 4096}]
+
+
+def test_close_sends_all_disk_receipts_after_a_slow_success(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    loop = h.queue("draining")
+    first = h.edit()
+    second = h.edit()
+    assert second.trace is not None
+    second = replace(second, trace=replace(second.trace, file="checkout:second-theory"))
+    for claim in (first, second):
+        h.enqueue(loop, claim)
+
+    report = loop.coordinator.report_preparation
+    reports: set[str] = set()
+    report_time = 0.0
+    monkeypatch.setattr(
+        "remote_exec.worker.preparation.time",
+        Mock(wraps=time, monotonic=lambda: time.monotonic() + report_time),
+    )
+
+    def slow_report(call: str, token: str, body: str) -> None:
+        nonlocal report_time
+        report(call, token, body)
+        if json.loads(body)["preparation"]["state"] == "stopped":
+            if not reports:
+                report_time += 1.5
+            reports.add(call)
+
+    monkeypatch.setattr(loop.coordinator, "report_preparation", slow_report)
+    loop.coordinator.drain.stop.set()
+    loop.close()
+    assert reports == {str(first.call_id), str(second.call_id)}
+    assert all(h.terminal(claim)["reason"] == "drain" for claim in (first, second))
 
 
 def test_charge_flush_and_close_errors_allow_the_next_preparation(preparation_host: PreparationHost) -> None:

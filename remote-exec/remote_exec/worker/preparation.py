@@ -44,7 +44,6 @@ __all__ = ["PreparationQueue", "PreparationSource"]
 
 _REPORT_TTL_US = 120_000_000
 _REPORT_INTERVAL_S = 30
-_CLOSE_REPORT_RETRY_S = 1.0
 _STAGING_PREFIX = "holbuild-prepare-"
 
 
@@ -528,40 +527,36 @@ class PreparationQueue:
                     self._reporter = None
 
     def _finish_reports(self) -> None:
-        deadline = time.monotonic() + _CLOSE_REPORT_RETRY_S
-        while not self._flush_deferred(deadline):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.1, remaining))
+        self._flush_deferred(retry=True)
         try:
-            self._flush(deadline)
+            self._flush()
         except OSError as error:
             print(f"could not update edit preparation reports: {error}", file=sys.stderr)
 
-    def _flush_deferred(self, deadline: float | None = None) -> bool:
+    def _flush_deferred(self, *, retry: bool = False) -> None:
         with self._report_lock:
             deferred = self._deferred_updates.copy()
         for (call, token), update in deferred.items():
-            if deadline is not None and time.monotonic() >= deadline:
-                return False
-            try:
-                self.coordinator.report_preparation(call, token, json.dumps(update, default=vars))
-            except COORDINATOR_ERRORS as error:
-                print(f"could not report edit preparation: {error}", file=sys.stderr)
-                return False
-            with self._report_lock:
-                del self._deferred_updates[call, token]
-        return True
+            body = json.dumps(update, default=vars)
+            for _ in range(2 if retry else 1):
+                try:
+                    self.coordinator.report_preparation(call, token, body)
+                except COORDINATOR_ERRORS as error:
+                    print(f"could not report edit preparation: {error}", file=sys.stderr)
+                else:
+                    with self._report_lock:
+                        del self._deferred_updates[call, token]
+                    break
+            else:
+                if not retry:
+                    return
 
-    def _flush(self, deadline: float | None = None) -> None:
+    def _flush(self) -> None:
         lock = _try_lock(self._flush_lock)
         if lock is None:
             return
         with lock:
             for path in self.updates.iterdir():
-                if deadline is not None and time.monotonic() >= deadline:
-                    return
                 if path.name.startswith("."):
                     continue
                 try:
