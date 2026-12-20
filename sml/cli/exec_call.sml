@@ -116,7 +116,7 @@ fun drive maxheap (limit, floor, preparation) spec_digest attempt =
           in (TextIO.output (output, line ^ "\n") before TextIO.closeOut output)
              handle e => (TextIO.closeOut output; raise e) end
         val _ = if HolbuildHash.valid_sha256 body then () else raise Error "invalid preparation source digest"
-        val status = HolbuildCallReplay.prepare remote (toolchain (fn () => ()))
+        val status = HolbuildCallReplay.prepare remote (fn () => toolchain (fn () => ()))
           {spec = spec, attempt = attempt, checkout = checkout, file = body, next_charge_mb = next_charge_mb} cwd report
       in report status end
   in
