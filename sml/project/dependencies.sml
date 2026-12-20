@@ -25,6 +25,8 @@ structure HolbuildDependencies : sig
   val is_word_char: char -> bool
   val outcome_value: 'a outcome -> 'a
   type analysis = {deps : t, headers : string list}
+  val analyse_edited_theory: {source_path: string, source_hash: string, source_text: string} -> analysis
+  val cached_theory_analysis: string -> string -> string list list option
   val analyse_inputs: {cache_path: string option, source_hash: string, source_path: string} list -> analysis list
   val prefetch_cached_with_hash:
      {cache_path: string, source_hash: string, source_path: string} list ->
@@ -298,7 +300,7 @@ fun analyser_failure {status, stderr, pressure, ...} =
 
 (* Capture every attempt's stderr; CAPTURE_STDERR retains successful stderr
    for the caller instead of echoing it. *)
-fun run_analyser {analyser, request, capture_stderr} =
+fun run_analyser_prepared {analyser, prepare_request, capture_stderr} =
   HolbuildProcessGroup.with_cancellation_token (fn token =>
   let
     fun command dir =
@@ -326,7 +328,7 @@ fun run_analyser {analyser, request, capture_stderr} =
         fun remove () = HolbuildRemoveTree.remove_untrusted dir handle _ => ()
         fun go () =
           (OS.FileSys.mkDir dir;
-           write_file (OS.Path.concat(dir, "request")) request;
+           write_file (OS.Path.concat(dir, "request")) (prepare_request dir);
            result dir before_events
              (HolbuildProcessGroup.run_shell_output_cancellable token
                 (HolbuildActionSandbox.child_shell (command dir))))
@@ -353,6 +355,9 @@ fun run_analyser {analyser, request, capture_stderr} =
   in
     run 0 ""
   end)
+
+fun run_analyser {analyser, request, capture_stderr} =
+  run_analyser_prepared {analyser = analyser, prepare_request = fn _ => request, capture_stderr = capture_stderr}
 
 (* The response to REQUEST, or NONE after reporting the failed attempt. *)
 fun analyser_response analyser request =
@@ -593,6 +598,163 @@ fun analyse_inputs requests =
     fun result (_, SOME analysis) = analysis
       | result (request, NONE) = extract_cached request
   in ListPair.mapEq result (requests, prefetch_cached requests) end
+
+local
+  structure P = HolbuildAnalysisProtocol
+  val format = "holbuild-theory-analysis-v1"
+
+  fun identity source_hash = P.join [format, extractor_version, analyser_identity (), source_hash]
+  fun entry_path key =
+    Path.concat (Path.concat (HolbuildCacheConfig.cache_root (), "analysis"), HolbuildHash.string_sha256 key)
+
+  fun diagnostics_path from_path to_path fields =
+    case fields of
+        [kind, text] =>
+          if kind <> "parse-error" andalso kind <> "terminations-error" then fields
+          else
+            let
+              val marker = "\nsource: " ^ from_path ^ ":"
+              val (prefix, rest) = Substring.position marker (Substring.full text)
+            in
+              if Substring.isEmpty rest then raise Error "missing analyser diagnostic location"
+              else [kind, Substring.string prefix ^ "\nsource: " ^ to_path ^ ":" ^
+                          Substring.string (Substring.triml (size marker) rest)]
+            end
+      | _ => fields
+
+  fun dependencies path rows =
+    case parse_analyser_response (HolbuildKVCodec.render rows) [("1", path)] of
+        [(_, result)] => result
+      | _ => raise Error ("holbuild-hol-analyser returned no result for " ^ path)
+
+  fun with_full key use =
+    let
+      val path = entry_path key
+      fun read input =
+        let
+          fun read_deps rows =
+            case TextIO.inputLine input of
+                SOME "end\n" => use input (rev ("end" :: rows))
+              | SOME row => read_deps (String.substring (row, 0, size row - 1) :: rows)
+              | NONE => NONE
+        in
+          if TextIO.inputLine input = SOME (key ^ "\n") then read_deps [] else NONE
+        end
+      val result = HolbuildFileUtil.with_input path read
+      val _ = if isSome result then (OS.FileSys.setTime (path, NONE) handle OS.SysErr _ => ()) else ()
+    in result end
+    handle IO.Io _ => NONE | OS.SysErr _ => NONE | Error _ => NONE
+
+  (* Frame the decoded fields so large proof expressions can be sliced from
+     the cache without unescaping them again. *)
+  fun payload rows =
+    let
+      fun number n = Int.toString n ^ ":"
+      fun field text = number (size text) ^ text
+      fun row fields = number (length fields) ^ String.concat (map field fields)
+    in String.concat (map row rows @ ["0:"]) end
+
+  fun read_payload input =
+    let
+      fun number cursor =
+        let
+          val (digits, rest) = Substring.splitl Char.isDigit cursor
+        in
+          case (Int.fromString (Substring.string digits), Substring.getc rest) of
+              (SOME n, SOME (#":", after)) => (n, after)
+            | _ => raise Error "invalid analyser cache frame"
+        end
+      fun fields 0 cursor acc = (rev acc, cursor)
+        | fields count cursor acc =
+            let
+              val (bytes, rest) = number cursor
+              val (field, next) = Substring.splitAt (rest, bytes)
+            in fields (count - 1) next (Substring.string field :: acc) end
+      fun rows cursor acc =
+        case number cursor of
+            (0, rest) =>
+              if Substring.isEmpty rest then rev acc else raise Error "trailing analyser cache data"
+          | (count, rest) =>
+              let val (row, next) = fields count rest []
+              in rows next (row :: acc) end
+      fun read chunks =
+        case TextIO.inputN (input, 65536) of
+            "" => String.concat (rev chunks)
+          | chunk => read (chunk :: chunks)
+    in rows (Substring.full (read [])) [] end
+    handle Subscript => raise Error "truncated analyser cache frame"
+         | Overflow => raise Error "invalid analyser cache frame"
+
+  fun analyse_full analyser source_path source_text key =
+    let
+      val staged = ref ""
+      fun prepare dir =
+        let
+          val path = Path.concat (dir, Path.file source_path)
+          val _ = write_file path source_text
+          val _ = staged := path
+        in
+          HolbuildKVCodec.render
+            [P.join ["version", P.protocol_version], P.join ["command", "analyse"],
+             P.join ["file", "1", path, "deps", "headers", "boundaries-recovering", "terminations-strict",
+                     "proof-ir-plans", "declarations"], "end"]
+        end
+      val {output, response, ...} =
+        run_analyser_prepared {analyser = analyser, prepare_request = prepare, capture_stderr = true}
+    in
+      case response of
+          NONE => NONE
+        | SOME text =>
+            let
+              fun collect (row, (deps, spans)) =
+                if List.exists (fn tag => String.isPrefix tag row)
+                     ["boundary ", "termination ", "begin-proof-ir ", "parse-error ",
+                      "terminations-error ", "declaration ", "line-pragma "] then
+                  (deps, diagnostics_path (!staged) "" (P.split row) :: spans)
+                else if String.isPrefix "proof-step " row orelse String.isPrefix "end-proof-ir " row then
+                  (deps, spans)
+                else (row :: deps, spans)
+              val (deps, spans) = List.foldl collect ([], []) (HolbuildKVCodec.lines text)
+              val deps = rev deps
+              val result = dependencies source_path deps
+              val path = entry_path key
+              val _ = (ensure_parent path;
+                HolbuildFileUtil.write_text_atomic path (HolbuildKVCodec.render (key :: deps) ^ payload (rev spans)))
+                handle IO.Io _ => () | OS.SysErr _ => ()
+            in
+              HolbuildBoundedOutput.print output;
+              SOME result
+            end
+    end
+    handle Error _ => NONE | IO.Io _ => NONE | OS.SysErr _ => NONE
+in
+
+fun cached_theory_analysis source_hash source_path =
+  with_full (identity source_hash) (fn input => fn deps =>
+    let
+      val envelope = map P.split deps
+      val spans = map (diagnostics_path "" source_path) (read_payload input)
+      fun insert (["end-file", "1"] :: rest) = spans @ (["end-file", "1"] :: rest)
+        | insert (row :: rest) = row :: insert rest
+        | insert [] = raise Error "missing analyser cache envelope"
+    in SOME (insert envelope) end)
+
+fun analyse_edited_theory {source_path, source_hash, source_text} =
+  let
+    val key = identity source_hash
+    val cached = with_full key (fn _ => SOME o dependencies source_path)
+    fun regular () = hd (analyse_inputs [{cache_path = NONE, source_path = source_path, source_hash = source_hash}])
+  in
+    case cached of
+        SOME analysis => analysis
+      | NONE =>
+          case Option.mapPartial (fn analyser => analyse_full analyser source_path source_text key)
+                                 (current_analyser_path ()) of
+              SOME analysis => analysis
+            | NONE => regular ()
+  end
+
+end
 
 fun extract path = #deps (extract_uncached path)
 

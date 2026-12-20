@@ -96,9 +96,12 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def plan_document(*flags):
+    return json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "TargetTheory"]))
+
+
 def plan(*flags, target="TargetTheory"):
-    document = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "TargetTheory"]))
-    return next(node for node in document["nodes"] if node["id"] == target)
+    return next(node for node in plan_document(*flags)["nodes"] if node["id"] == target)
 
 
 def run_full(node, *args, expected=0):
@@ -118,7 +121,8 @@ def loaded_heap(events):
 
 original_text = source.read_text()
 handoff = work / "target.handoff"
-original = plan("--plan-out", str(handoff))
+original_plan = plan_document("--plan-out", str(handoff))
+original = next(node for node in original_plan["nodes"] if node["target"])
 cone_root = work / "cones"
 parent_descriptor = plan(target="ParentTheory")
 assert not parent_descriptor["target"]
@@ -149,9 +153,32 @@ for leaf in (source, Path("data/value")):
     dest = minimal / leaf
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(leaf.read_bytes())
+records = {record["key"]: record for record in original_plan["records"]}
+target_record = records[original["key"]]
+base_slice = {name: original_plan[name] for name in (
+    "api_version", "minimum_version", "request", "toolchain", "pipeline_switch",
+    "slice_compatible", "config_environment",
+)}
+base_slice.update(
+    changes=[{"kind": "modified", "path": str(source)}],
+    nodes=[original], records=[target_record],
+    guards=[guard for guard in original_plan["guards"] if guard["path"] == str(source)],
+    entry_sources=[],
+    boundary=[{name: records[key][name] for name in ("key", "input_key")} for key in target_record["edges"]],
+    libraries=[{name: records[key][name] for name in ("key", "self_input_key")} for key in original["libraries"]],
+)
+slice_path = work / "base-slice.json"
+slice_path.write_text(json.dumps(base_slice))
+analysis_before = set((cache / "analysis").iterdir())
+delta = json.loads(subprocess.check_output([*base, "plan", "--json", "--base-slice", str(slice_path), "TargetTheory"],
+                                           cwd=minimal))
+assert delta["nodes"] == [edited], delta
+analysis_entry, = set((cache / "analysis").iterdir()) - analysis_before
+os.utime(analysis_entry, ns=(0, 0))
 code, warm, log = run_saved(edited, "--edit-base-sha", digest(original_text))
 assert code == 0 and [event["type"] for event in warm] == ["deps_loaded", "verdict", "outputs"], (warm, log)
 assert warm[1]["resume_kind"] == "context", warm
+assert analysis_entry.stat().st_mtime_ns > 0
 assert not list(minimal.rglob("ParentTheory.dat"))
 manifest = cache / "actions" / edited["input_key"] / "manifest"
 warm_manifest = manifest.read_bytes()
