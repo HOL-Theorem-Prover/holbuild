@@ -179,6 +179,7 @@ use "sml/exec/local_run.sml";
 use "sml/exec/build_exec_worker_modules.sml";
 use "sml/exec/remote_call_state.sml";
 use "sml/exec/edit_check_request.sml";
+use "sml/exec/edit_check_publication.sml";
 use "sml/exec/call_request.sml";
 use "sml/exec/call_channel.sml";
 use "sml/exec/call_results.sml";

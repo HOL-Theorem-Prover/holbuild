@@ -2,7 +2,8 @@ structure HolbuildEditCheckRequest : sig
   type request =
     {theory : string, previous_action : string, file : string, source : string, previous_source : string,
      record : string, prepare : bool, goal_differences : bool, scan_failures : real option, attempt : string}
-  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit}
+  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit,
+                   complete : unit -> unit}
   datatype decline = StaleSeed | IneligibleSeed | SourceUnavailable | AnalysisFailed |
                      DependenciesChanged | ConeMissing | ConeChanged | ParentChanged | BuildInFlight
   exception Decline of decline * string
@@ -19,7 +20,8 @@ struct
   type request =
     {theory : string, previous_action : string, file : string, source : string, previous_source : string,
      record : string, prepare : bool, goal_differences : bool, scan_failures : real option, attempt : string}
-  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit}
+  type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit,
+                   complete : unit -> unit}
 
   datatype decline = StaleSeed | IneligibleSeed | SourceUnavailable | AnalysisFailed |
                      DependenciesChanged | ConeMissing | ConeChanged | ParentChanged | BuildInFlight

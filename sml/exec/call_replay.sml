@@ -163,7 +163,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
     val start = Path.concat (stage, Base.script_start_file)
     val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
     val generated = Path.concat (stage, Base.generated_script_file)
-    fun run boundary chain deps_heap =
+    fun run pinned_stores boundary chain deps_heap =
       let
         val _ = check ()
         val _ = Base.write_plain_preload (map (Base.theory_load_line root) (#loads action)) preload
@@ -190,7 +190,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
               val publish_chain = Actions.checkpoint_publisher store family (TC.base_state tc)
               val ancestry = {restored = rev chain, deps_heap = deps_heap}
               val _ = List.app (Actions.publish_probe_handle store family publish_chain ancestry points) lines
-              val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc
+              val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc pinned_stores
                 {store = store, family = family, handles = lines, stop = check} attempt) remote
             in lines end
       in launch {directory = stage, state = TC.base_state tc, chain = chain,
@@ -201,7 +201,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         val present = OS.FileSys.isDir resident_root handle OS.SysErr _ => false
       in
         case if present then cutoff else NONE of
-            NONE => run 0 [] NONE
+            NONE => run [] 0 [] NONE
           | SOME cone =>
               let
                 val heap_key = Shared.shared_heap_key tc resident_root action
@@ -217,9 +217,9 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                         val chain = rev restored
                         val launched = ref false
                       in
-                        SOME (HolbuildSavedPoint.with_modules check NONE chain (Checked.state_modules state)
-                          (fn () => (launched := true;
-                            TC.time_phase "call-replay-context" (fn () => run boundary chain deps_heap))))
+                        SOME (HolbuildSavedPoint.with_pinned_modules check NONE chain (Checked.state_modules state)
+                          (fn pinned_stores => (launched := true;
+                            TC.time_phase "call-replay-context" (fn () => run pinned_stores boundary chain deps_heap))))
                         handle RestoreFailed => NONE
                              | e as HolbuildSavedPoint.Unavailable _ => if !launched then raise e else NONE
                       end
@@ -236,12 +236,14 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                     val base = Cache.toolchain_base_context tc
                     val path = Storage.deps_loaded_path (Actions.action_checkpoint_base checkpoints action) deps
                     val location = Local.host_heap_location store (Shared.checked_preload_family heap_key)
+                    val module_store = Base.module_store tc
+                    val run_from_deps = run [module_store] 0
                   in
-                    HolbuildCache.with_module_store_pin (Base.module_store tc) check (fn () =>
+                    HolbuildCache.with_module_store_pin module_store check (fn () =>
                       case Local.restore_local_heap ignore location base checkpoints action of
-                          SOME _ => (TC.time_phase "call-replay-deps" (fn () => run 0 (rev (Actions.saved_chain [] path)) (SOME path))
-                                     handle RestoreFailed => run 0 [] NONE)
-                        | NONE => run 0 [] NONE)
+                          SOME _ => (TC.time_phase "call-replay-deps" (fn () => run_from_deps (rev (Actions.saved_chain [] path)) (SOME path))
+                                     handle RestoreFailed => run_from_deps [] NONE)
+                        | NONE => run_from_deps [] NONE)
                   end
               in
                 if placeholders then from_deps ()
