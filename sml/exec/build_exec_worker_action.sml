@@ -2163,7 +2163,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               in chosen_parents := SOME (parents, await_check, stop) end
             fun stop_parent_checks () =
               (Option.app (fn (_, _, stop) => stop ()) (!chosen_parents); chosen_parents := NONE)
-            fun report_edit (event as {log, parents, failure, scan, ...} : Actions.verdict_event) =
+            fun report_edit record_verdict (event as {log, parents, failure, scan, ...} : Actions.verdict_event) =
               let
                 val _ = edit_verdict := SOME (event, Time.now ())
                 val _ = check_cancelled ()
@@ -2200,6 +2200,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 val _ = phase "editcone" cone_at_verdict
                 val _ = check_cancelled ()
               in
+                record_verdict ();
                 edit_result (if isSome failure then "failed" else "passed") NONE detail
               end
             fun execute resume =

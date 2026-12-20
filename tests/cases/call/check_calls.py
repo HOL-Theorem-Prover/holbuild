@@ -220,6 +220,7 @@ candidate = ("candidate", "T ∧ T | T*,T*")
 
 scan_source = project / "src/ScanScript.sml"
 release_scan = root / "release-scan"
+second_tactic = 'CONJ_TAC >- (FAIL_TAC "alternative" ORELSE (DISCH_TAC >> FAIL_TAC "second")) >- simp[]'
 scan_script = f'''
 Theory Scan
 Ancestors Parent
@@ -239,9 +240,9 @@ Proof
 QED
 
 Theorem second:
-  (T /\\ T) /\\ T
+  (T ==> T /\\ T) /\\ T
 Proof
-  CONJ_TAC >- FAIL_TAC "second" >- simp[]
+  {second_tactic}
 QED
 
 val _ =
@@ -378,15 +379,18 @@ scan_source.write_text(passing_source)
 other_output = root / "other-output"
 other_output.mkdir()
 restored = subprocess.run(
-    [binary, "--source-dir", project, "build", "ScanTheory"], cwd=other_output,
+    [binary, "--json", "--source-dir", project, "build", "ScanTheory"], cwd=other_output,
     text=True, capture_output=True, timeout=60,
 )
-assert restored.returncode == 0 and "restored" in restored.stdout, restored
+assert restored.returncode == 0, restored
+restored_events = [json.loads(line) for line in restored.stdout.splitlines()]
+[restored_scan] = [event for event in restored_events
+                   if event["event"] == "node_finished" and event["target"] == "ScanTheory"]
+assert restored_scan["outcome"] == "restored from cache", restored_scan
 with call(before_cached, "scan") as child:
     check(child, "stale")
 
-terminal_script = scan_script.replace('CONJ_TAC >- FAIL_TAC "second" >- simp[]',
-                                    'TRY (fn goal => (while true do (); ALL_TAC goal))')
+terminal_script = scan_script.replace(second_tactic, 'TRY (fn goal => (while true do (); ALL_TAC goal))')
 scan_source.write_text(terminal_script.lstrip())
 terminal = finished_scan("--tactic-timeout", "0.5")
 assert [event["theorem"] for event in terminal if event["event"] == "proof_failure"] == ["first", "second"], terminal
@@ -439,6 +443,33 @@ assert generation(warm_first) == first_generation
 assert first_generation.read_bytes() == first_manifest
 assert all(hashlib.sha256((first_generation.parent / state).read_bytes()).digest() == digest
            for state, digest in state_hashes.items())
+
+if linux:
+    before_streamed = second_point(finished_scan())
+    scan_source.write_text(passing_source)
+    plan = json.loads(subprocess.check_output([binary, "plan", "--json", "ScanTheory"], cwd=project))
+    key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ScanTheory")
+    event_log = root / "verdict-events"
+    command = [binary, "run-theory", "--target", "ScanTheory", "--input-key", key, "--event-fd", "1"]
+    verdict_lock = scan_store / "verdict.lock"
+    with verdict_lock.open("a+") as lock, event_log.open("w") as output:
+        fcntl.lockf(lock, fcntl.LOCK_EX)
+        with subprocess.Popen(command, cwd=project, stdout=output) as run:
+            def waiting_for_verdict_lock() -> bool:
+                return any(fd.resolve() == verdict_lock for fd in Path(f"/proc/{run.pid}/fd").iterdir())
+
+            try:
+                wait_until(waiting_for_verdict_lock, run, event_log)
+                assert '"type":"verdict"' not in event_log.read_text(), event_log.read_text()
+            finally:
+                fcntl.lockf(lock, fcntl.LOCK_UN)
+            wait_until(lambda: '"type":"verdict"' in event_log.read_text(), run, event_log)
+            with call(before_streamed, "scan") as child:
+                check(child, "stale")
+            assert run.wait(timeout=30) == 0, event_log.read_text()
+    events = [json.loads(line) for line in event_log.read_text().splitlines()]
+    [verdict] = [event for event in events if event["type"] == "verdict"]
+    assert verdict["ok"] and verdict["hol_started_at_ms"] is None, verdict
 
 
 def check_saved_points(*, tmpdir: str | None = None) -> None:

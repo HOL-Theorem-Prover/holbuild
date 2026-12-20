@@ -346,6 +346,9 @@ local
              List.mapPartial (fn (name, value) => if value > 0 then SOME (name, LargeInt.fromInt value) else NONE)
                [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)])
         in
+          (case operation of
+               Build _ => Actions.record_local_scan_verdict project node (Time.toMicroseconds start)
+             | Probe _ => ());
           send "verdict"
             ([Status.json_bool_field "ok" (not (isSome failed)),
              Wire.field "failure" (Wire.nullable Wire.string (Option.map kind failed)),
@@ -360,9 +363,6 @@ local
              Wire.field "timings" (Wire.object
                (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))]
             @ Status.scan_summary_fields scan);
-          (case operation of
-               Build _ => Actions.record_local_scan_verdict project node (Time.toMicroseconds start)
-             | Probe _ => ());
           verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
         end
       fun recorded_verdict failure detail scan =
@@ -694,7 +694,7 @@ local
                 then () else need_dependencies ()
               val _ = if passed then prepare_export parents else ()
             in Deps.refresh view; verified := true end
-          fun proved ({log, handles, executions, parents, failure, scan} : Actions.verdict_event) =
+          fun proved _ ({log, handles, executions, parents, failure, scan} : Actions.verdict_event) =
             if marked andalso isSome failure then ()
             else let
               val _ = check ()

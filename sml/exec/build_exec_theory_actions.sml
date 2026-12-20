@@ -1397,7 +1397,7 @@ type verdict_event =
   {log : string, handles : string list, executions : string, parents : (string * string) list,
    failure : string option, scan : HolbuildStatus.scan_summary option}
 type verdict_observer =
-  {edit : bool, report_parents : bool, report : verdict_event -> unit,
+  {edit : bool, report_parents : bool, report : (unit -> unit) -> verdict_event -> unit,
    scan_report : (string list -> unit) option, point_ready : (string list -> unit) option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
@@ -1981,9 +1981,10 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             let
               val _ = validate_attempt true edit_parents
               val (handles, executions) = prepare_probe_footer ()
-              val _ = report {log = build_log, handles = handles, executions = executions,
-                              parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE, scan = NONE}
-            in record_verdict (); passed := true; Base.remove_file ready end
+              val _ = report record_verdict
+                {log = build_log, handles = handles, executions = executions,
+                 parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE, scan = NONE}
+            in passed := true; Base.remove_file ready end
           else if Option.isSome failure_ready andalso Storage.file_exists (valOf failure_ready) then
             let
               val marker = valOf failure_ready
@@ -1997,9 +1998,10 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                     val detail = failure_message_text (describe_failure msg)
                     val (handles, executions) = failure_footer (SOME (marker ^ ".handles"))
                   in
-                    report {log = build_log, handles = handles, executions = executions,
-                            parents = current_parents parents, failure = SOME detail, scan = NONE};
-                    record_verdict (); failed_reported := true
+                    report record_verdict
+                      {log = build_log, handles = handles, executions = executions,
+                       parents = current_parents parents, failure = SOME detail, scan = NONE};
+                    failed_reported := true
                   end
             in Base.remove_file marker end
           else (OS.Process.sleep (Time.fromMilliseconds 1); watch ())
@@ -2158,9 +2160,9 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                val detail = failure_message_text (describe_failure msg)
                val (handles, executions) = failure_footer NONE
              in
-               report {log = build_log, handles = handles, executions = executions,
-                       parents = current_parents path, failure = SOME detail, scan = !scan_summary};
-               record_verdict ()
+               report record_verdict
+                 {log = build_log, handles = handles, executions = executions,
+                  parents = current_parents path, failure = SOME detail, scan = !scan_summary}
              end
          in
            (if !passed orelse invalid_state orelse invalid_resume orelse isSome invalid_prefix then ()
