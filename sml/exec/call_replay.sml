@@ -57,7 +57,8 @@ fun location_limit source place =
     | Request.Visit {declaration, ...} => declaration
     | Request.End => size source
 
-fun stage_source check remote tc {spec = text, file, deps, parents} dir root resident {scratch_path, tool_path} =
+fun stage_source check remote tc {spec = text, file, deps, parents} dir root resident
+      {scratch_path, tool_path, load_base} =
   let
     val checkpoints = Path.concat (dir, "checkpoints")
     val spec = Inputs.parse_action_spec
@@ -76,7 +77,7 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir root res
             let
               val _ = Inputs.hydrate_action_root NONE remote NONE root resident spec Inputs.Full
               val snapshots = [HolbuildActionResident.snapshot resident]
-              val loaded = Worker.base_loaded_modules {check_cancelled = check, record_phase = ignore} tc
+              val loaded = load_base {check_cancelled = check, record_phase = ignore} tc
             in
               Worker.spec_early_cutoff_with
                 {dep_hashes = Worker.resident_hashes root snapshots,
@@ -132,7 +133,8 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
     val {checkpoints, cutoff, action, policy, source, analysis, stage, environment, ...} =
       stage_source check remote tc {spec = text, file = file, deps = SOME deps, parents = parents}
         dir root (HolbuildActionResident.empty ())
-        {scratch_path = fn sha => Path.concat (dir, "scratch/" ^ sha), tool_path = fn _ => Path.concat (dir, "tools")}
+        {scratch_path = fn sha => Path.concat (dir, "scratch/" ^ sha), tool_path = fn _ => Path.concat (dir, "tools"),
+         load_base = Worker.base_loaded_modules}
     val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val _ = List.app (fn place =>
       case place of Request.End => ()
@@ -274,7 +276,8 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
   let
     val cache = HolbuildCache.cache_root ()
     val root = Path.concat (cache, "action")
-    fun replay lease = HolbuildCacheMaintenance.with_action_root_lock cache (fn () =>
+    fun replay lease = HolbuildProcessGroup.with_parent_group lease (fn () =>
+      HolbuildCacheMaintenance.with_action_root_lock cache (fn () =>
       let
         (* The saved HOL state keeps absolute load paths. Hydrate the
            foreground root under its lock, and leave resident records only
@@ -285,7 +288,8 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
         val _ = Base.ensure_dir root
         val {checkpoints, spec, cutoff, action, policy, source, analysis, stage, environment, ...} =
           stage_source (fn () => ()) (SOME remote) tc {spec = text, file = file, deps = NONE, parents = []} dir root resident
-            {scratch_path = Cache.action_scratch_path root, tool_path = Cache.action_tool_path root}
+            {scratch_path = Cache.action_scratch_path root, tool_path = Cache.action_tool_path root,
+             load_base = Worker.base_loaded_modules_reserved (fn run => run lease)}
         val _ = Base.write_text (Path.concat (stage, Path.file (#source_file action))) source
         val _ = Base.write_text (Path.concat (root, ".holbuild/resident")) ""
         val {boundaries, theorem_checkpoints, termination_diagnostics, declarations, ...} = analysis
@@ -331,7 +335,7 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
                             else choose anchor spent rest
                           end
           in choose NONE 0 rows end
-        fun run_one slot (d : Checked.declaration) restored deps_heap parent before_byte =
+        fun run_one slot (d : Checked.declaration) restored deps_heap before_byte =
           let
             val {start, boundary, ...} = d
             val save = Path.concat (checkpoints, "prepared-" ^ Int.toString boundary ^ ".save")
@@ -352,16 +356,18 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
                "depth = length (PolyML.SaveState.showHierarchy ())};\n" ^
                "HolbuildRuntime.write_lines " ^ TC.sml_string timing ^
                " [LargeInt.toString (Time.toMicroseconds (Time.- (Time.now (), began)))] end;\n")
+            val direct = Storage.direct_checkpoint_leaf base restored
+            val restore_files =
+              if null restored orelse isSome direct then []
+              else
+                let val restore = Path.concat (stage, "holbuild-resume-point.sml")
+                in Base.write_text restore (Actions.load_hierarchy_code "could not load checked state" restored); [restore] end
             val argv = ["env", Base.statement_error_env ^ "=1"] @ environment @
-              TC.theory_run_argv tc @ ["--noconfig", "--holstate", parent,
-                Path.concat (stage, "holbuild-child-policy.sml")] @
+              TC.theory_run_argv tc @ ["--noconfig", "--holstate", Option.getOpt (direct, base)] @
+              restore_files @ [Path.concat (stage, "holbuild-child-policy.sml")] @
               (if null restored then [preload] else []) @ [start_script]
-            fun launch run =
-              let
-                val shell = TC.child_script [] (SOME Cache.theory_child_oom_score) stage argv run log NONE
-                val child = HolbuildSpawn.with_launch_lock (fn () =>
-                  HolbuildProcessGroup.with_inherited lease (fn () => Unix.execute ("/bin/sh", ["-c", shell])))
-              in Unix.reap child end
+            fun launch run = HolbuildProcessGroup.run_shell
+              (TC.child_script [] (SOME Cache.theory_child_oom_score) stage argv run log NONE)
             val _ = HolbuildHolSharedCache.note_hol_start ()
             val status = HolbuildActionSandbox.launch argv launch (fn status => status)
           in
@@ -384,12 +390,9 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
                   if not valid then NONE
                   else Checked.retain_prepared slot
                     {attempt = attempt, action = action, source = source, base = base, restored = restored,
-                     deps_heap = deps_heap, declaration = d, path = save, parents = !parents, timeouts = timeouts}
-              in
-                Option.map (fn (state : Checked.state) =>
-                  (report ("retained " ^ #reference state ^ " " ^ Position.toString (OS.FileSys.fileSize save));
-                   (elapsed, cost))) state
-              end
+                     deps_heap = deps_heap, declaration = d, path = save, parents = !parents, timeouts = timeouts,
+                     staging = dir, report = report}
+              in Option.map (fn _ => (elapsed, cost)) state end
           end
         fun step slot replayed saved completed =
           if completed andalso saved >= 3 * replayed then "finished"
@@ -411,19 +414,18 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
                               Actions.checked_context_ancestry (Actions.store_path store (#family record)) (#files state)
                           in
                             HolbuildSavedPoint.with_modules (fn () => ()) NONE (rev restored) (Checked.state_modules state)
-                              (fn () => run_one slot declaration restored deps_heap (hd restored) (#boundary state))
+                              (fn () => run_one slot declaration restored deps_heap (#boundary state))
                           end
                       | NONE =>
                           let
                             val context = Cache.toolchain_base_context tc
                             val path = Storage.deps_loaded_path (Actions.action_checkpoint_base checkpoints action) deps_key
-                            fun restore family =
-                              Local.restore_local_heap ignore (Local.host_heap_location store family) context checkpoints action
+                            val location = Local.host_heap_location store (Shared.checked_preload_family heap_key)
                           in
                             HolbuildCache.with_module_store_pin (Base.module_store tc) (fn () => ()) (fn () =>
-                              case Option.mapPartial restore (#preload_family record) of
-                                  SOME _ => run_one slot declaration (Actions.saved_chain [] path) (SOME path) path 0
-                                | NONE => run_one slot declaration [] NONE base 0)
+                              case Local.restore_local_heap ignore location context checkpoints action of
+                                  SOME _ => run_one slot declaration (Actions.saved_chain [] path) (SOME path) 0
+                                | NONE => run_one slot declaration [] NONE 0)
                           end
                 in
                   case next_target contexts (#declarations record) of
@@ -437,7 +439,7 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
               | SOME (End result) => result
               | NONE => "stale"
         val identity = {package = #package action, relative_path = #relative_path action}
-      in Checked.with_slot cache checkout identity (fn slot => step slot 0 0 false) end)
+      in Checked.with_slot cache checkout identity (fn slot => step slot 0 0 false) end))
   in
     Option.getOpt (HolbuildMachineMemory.reserve_preparation next_charge_mb replay, "memory")
   end
