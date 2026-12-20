@@ -169,6 +169,7 @@ def test_worker_spec_read_asks_every_node_before_a_miss_and_its_preferred_node_f
 
     from remote_exec.cache import ranked_nodes
     from remote_exec.worker import Releases
+    from remote_exec.worker.releases import MissingSpec
 
     nodes = [f'https://cache-{n}.example' for n in range(1, 7)]
     key = 'new-spec'
@@ -190,10 +191,9 @@ def test_worker_spec_read_asks_every_node_before_a_miss_and_its_preferred_node_f
     assert releases.read_spec(key).version == '1.2.3'
     assert len(asked) == 6
     asked.clear()
-    # A spec found nowhere under /cas/ is looked for compressed under /ac/, where 0.15.0 and later write it.
-    with pytest.raises(RuntimeError):
+    with pytest.raises(MissingSpec):
         releases.read_spec('missing-spec')
-    assert len(asked) == 12
+    assert asked == [f'{node}/cas/missing-spec' for node in ranked_nodes(nodes, 'missing-spec')]
     other_status[0] = 503
     asked.clear()
     assert releases.read_spec(key).version == '1.2.3'
