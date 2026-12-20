@@ -90,7 +90,8 @@ fun config_environment_key names =
       case OS.Process.getEnv name of NONE => [name, "unset"] | SOME value => [name, "set", value]
   in HolbuildHash.string_sha256 (Plan.canonical_fields (List.concat (map binding names))) end
 
-fun render_tables encode tc project options plan theory_key keys entry_plan =
+fun render_tables (encoding as {text = encode, ...} : Records.encoding)
+                  tc project options plan theory_key keys entry_plan =
   let
     fun reject_changed_input path =
       raise Options.Error ("plan read different versions of " ^ HolbuildHash.quote path)
@@ -272,15 +273,15 @@ fun render_tables encode tc project options plan theory_key keys entry_plan =
       ((".holconfig.toml", "config_changed") :: List.concat (map package_guards packages))
     fun load_table ({key, modules, owners} : Descriptor.load_index) =
       let fun rows entries = Schema.array (map (fn (name, row) => Schema.array (map encode [name, row])) entries)
-      in Schema.object [JSON.json_string_field "key" key, Schema.field "modules" (rows modules),
+      in Schema.object [Schema.field "key" (encode key), Schema.field "modules" (rows modules),
                         Schema.field "owners" (rows owners)] end
-    val nodes = map (Records.theory encode o theory) theories
+    val nodes = map (Records.theory encoding o theory) theories
     val _ = if generator_runs () = runs_before_render then ()
             else raise Options.Error "a generator ran while rendering the machine plan"
   in
-    [Schema.field "records" (Schema.array (Vector.foldr (fn (row, acc) => Records.source encode row :: acc) [] records)),
+    [Schema.field "records" (Schema.array (Vector.foldr (fn (row, acc) => Records.source encoding row :: acc) [] records)),
      Schema.field "nodes" (Schema.array nodes),
-     Schema.field "entry_sources" (Schema.array (map (Records.facts encode) extra_entries)),
+     Schema.field "entry_sources" (Schema.array (map (Records.facts encoding) extra_entries)),
      Schema.field "guards" (Schema.array (map (fn (path, reason) => Records.guard encode {path = path, reason = reason})
                                              (Binarymap.listItems guards))),
      Schema.field "load_index" (Schema.nullable load_table load_index)]
@@ -298,11 +299,13 @@ fun render request tc theories project exact_key planned =
       (if !compatible andalso JSON.replace_invalid_utf8 value <> value then compatible := false else ();
        Schema.string value)
     fun strings values = Schema.array (map encode values)
+    val (encoding, shared_tables) = Records.compact encode
     val tables =
       case planned of
           NONE => [Schema.field "nodes" "[]", Schema.field "records" "[]", Schema.field "entry_sources" "[]",
                    Schema.field "guards" "[]", Schema.field "load_index" "null"]
-        | SOME (options, plan, keys, entry_plan) => render_tables encode tc project options plan theory_key keys entry_plan
+        | SOME (options, plan, keys, entry_plan) =>
+            render_tables encoding tc project options plan theory_key keys entry_plan
     val fields =
       [JSON.json_string_field "minimum_version" HolbuildVersion.version,
         Schema.field "request" (strings request),
@@ -319,7 +322,7 @@ fun render request tc theories project exact_key planned =
            JSON.json_string_field "heap_runtime" (Proof.heap_runtime_identity ()),
            JSON.json_string_field "analysis_key" analyser_key,
            JSON.json_string_field "base_state" (TC.file_hash (TC.base_state tc)),
-           Schema.field "theories" (strings theories)]] @ tables
+           Schema.field "theories" (strings theories)]] @ tables @ shared_tables ()
   in
     result "plan" (JSON.json_bool_field "slice_compatible" (!compatible) :: fields)
   end
@@ -466,7 +469,62 @@ fun refresh_records hashes boundary records =
     val (done, rows) = List.foldl refresh (Binarymap.mkDict String.compare, []) records
   in (done, rev rows) end
 
-fun refresh_nodes theory_key boundary base_libraries updated rows nodes =
+fun dependency_chunks (boundary : (string, Records.ancestor) Binarymap.dict)
+                      (updated : (string, Records.source) Binarymap.dict) =
+  let
+    val entries = Vector.fromList
+      (map (fn (key, {input_key, edges, ...}) => (key, input_key, edges))
+        (Binarymap.listItems boundary) @
+       map (fn (key, {input_key, edges, ...}) => (key, input_key, SOME edges))
+        (Binarymap.listItems updated))
+    val ids = Vector.foldli (fn (id, (key, _, _), table) => Binarymap.insert (table, key, id))
+      (Binarymap.mkDict String.compare) entries
+    val adjacency = Array.array (Vector.length entries, NONE)
+    val lines = Vector.map (fn (key, input_key, _) => Proof.project_input_line key input_key ^ "\n") entries
+    fun successors id =
+      case Array.sub (adjacency, id) of
+          SOME edges => edges
+        | NONE =>
+            let
+              val (key, _, ordered) = Vector.sub (entries, id)
+              val edges =
+                case ordered of
+                    SOME keys => map (lookup ids) keys
+                  | NONE => invalid ("missing ordered edges for " ^ HolbuildHash.quote key)
+            in Array.update (adjacency, id, SOME edges); edges end
+    val joined = Array.array (Vector.length entries, ([], ""))
+    fun bytes end_id ids =
+      let val (prior_ids, prior_chunk) = Array.sub (joined, end_id)
+      in
+        if ids = prior_ids then prior_chunk
+        else
+          let val chunk = String.concat (List.foldl (fn (id, acc) => Vector.sub (lines, id) :: acc) [] ids)
+          in Array.update (joined, end_id, (ids, chunk)); chunk end
+      end
+    (* Split on IDs so overlapping traversals can reuse the same byte chunks
+       even when their earlier dependencies differ. *)
+    val pending = ref []
+    val count = ref 0
+    val chunks = ref []
+    fun flush id =
+      (chunks := bytes id (!pending) :: !chunks; pending := []; count := 0)
+    fun collect (id, ()) =
+      (pending := id :: !pending;
+       if id mod 64 = 0 orelse !count = 127 then flush id
+       else count := !count + 1)
+    val fold = Plan.closure_fold (Vector.length entries) successors collect
+    fun collect_chunks key =
+      let
+        val () = fold (successors (lookup ids key)) ()
+        val () = case !pending of [] => () | id :: _ => flush id
+        val result = rev (!chunks)
+      in
+        chunks := [];
+        result
+      end
+  in collect_chunks end
+
+fun refresh_nodes jobs theory_key boundary base_libraries updated rows nodes =
   let
     val theories = index #key (nodes : Records.theory list)
     val libraries = index #1 base_libraries
@@ -475,48 +533,53 @@ fun refresh_nodes theory_key boundary base_libraries updated rows nodes =
         (case Binarymap.peek (updated, key) of
              SOME row => #self_input_key row
            | NONE => #2 (lookup libraries key))
-    fun ancestor key =
-      case Binarymap.peek (updated, key) of
-          SOME {edges, input_key, ...} => (input_key, edges)
-        | NONE =>
-            case lookup boundary key : Records.ancestor of
-                {input_key, edges = SOME edges, ...} => (input_key, edges)
-              | _ => invalid ("missing ordered edges for " ^ HolbuildHash.quote key)
-    fun dep_lines edges =
+    val digest = Proof.dependency_input_digest_for_chunks theory_key
+    fun refresh rows =
       let
-        fun visit (key, (visited, lines)) =
-          if Binaryset.member (visited, key) then (visited, lines)
+        val chunks = ref NONE
+        fun deps_key_for key preloads =
+          case !chunks of
+              SOME collect => digest (collect key) preloads
+            | NONE =>
+                let val collect = dependency_chunks boundary updated
+                in chunks := SOME collect; digest (collect key) preloads end
+        fun update (({key, input_key, self_input_key, kind, facts, ...} : Records.source),
+                    deps_changed) =
+          if kind <> "theory" then NONE
           else
             let
-              val (input_key, edges) = ancestor key
-              val (visited, lines) = List.foldl visit (Binaryset.add (visited, key), lines) edges
-            in (visited, Proof.project_input_line key input_key :: lines) end
-      in rev (#2 (List.foldl visit (Binaryset.empty String.compare, []) edges)) end
-    fun update (({key, input_key, self_input_key, kind, edges = parents, facts, ...} : Records.source),
-                deps_changed) =
-      if kind <> "theory" then NONE
-      else
-        let
-          val {id, stem, deps_key, descriptor, preloads, libraries, run_contract, target, edges, pipeline,
-               proof_timeout, extra_outputs, require_trace, ...} = lookup theories key
-          val deps_key =
-            if deps_changed then
-              Proof.dependency_input_digest_for_order theory_key (dep_lines parents) preloads
-            else deps_key
-          val descriptor =
-            case (descriptor, facts) of
-                (SOME text, SOME source) =>
-                  SOME (Descriptor.rekey {input_key = input_key, deps_key = deps_key,
-                                          source_sha256 = #sha256 (source_file source)} text)
-              | _ => descriptor
-        in
-          SOME ({key = key, id = id, stem = stem, input_key = input_key,
-            self_key = Records.self_key self_input_key (map library libraries),
-            deps_key = deps_key, descriptor = descriptor, preloads = preloads, libraries = libraries,
-            run_contract = run_contract, target = target, edges = edges, pipeline = pipeline,
-            proof_timeout = proof_timeout, extra_outputs = extra_outputs, require_trace = require_trace} : Records.theory)
-        end
-  in List.mapPartial update rows end
+              val {id, stem, deps_key, descriptor, preloads, libraries, run_contract, target, edges, pipeline,
+                   proof_timeout, extra_outputs, require_trace, ...} = lookup theories key
+              val deps_key =
+                if deps_changed then
+                  deps_key_for key preloads
+                else deps_key
+              val descriptor =
+                case (descriptor, facts) of
+                    (SOME text, SOME source) =>
+                      SOME (Descriptor.rekey {input_key = input_key, deps_key = deps_key,
+                                              source_sha256 = #sha256 (source_file source)} text)
+                  | _ => descriptor
+            in
+              SOME ({key = key, id = id, stem = stem, input_key = input_key,
+                self_key = Records.self_key self_input_key (map library libraries),
+                deps_key = deps_key, descriptor = descriptor, preloads = preloads, libraries = libraries,
+                run_contract = run_contract, target = target, edges = edges, pipeline = pipeline,
+                proof_timeout = proof_timeout, extra_outputs = extra_outputs, require_trace = require_trace} : Records.theory)
+            end
+      in List.mapPartial update rows end
+
+    fun parallel_refresh () =
+      let
+        val middle = length rows div 2
+        val first = ref []
+        val rest = ref []
+        val () = Proof.parallel_all 2 (fn (batch, output) => output := refresh batch)
+          [(List.take (rows, middle), first), (List.drop (rows, middle), rest)]
+      in !first @ !rest end
+    val dirty = List.foldl (fn ((row : Records.source, changed), n) =>
+      if changed andalso #kind row = "theory" then n + 1 else n) 0 rows
+  in if jobs > 1 andalso dirty >= 128 then parallel_refresh () else refresh rows end
 
 fun incremental holdir flags request jobs path =
   let
@@ -541,17 +604,23 @@ fun incremental holdir flags request jobs path =
          Proof.heap_runtime_identity () = #runtime base_tc andalso
          HolbuildHolSharedCache.analyser_identity_for_holdir chosen = #analysis_key base_tc then ()
       else fallback "toolchain_changed" ""
-    val _ = Deps.set_analyser_jobs (getOpt (jobs, HolbuildCliProjectContext.default_jobs ()))
+    val jobs = getOpt (jobs, HolbuildCliProjectContext.default_jobs ())
+    val _ = Deps.set_analyser_jobs jobs
     val hashes = Base.detail_time_phase "plan.slice.analysis" (fn () =>
       refresh_sources tc paths records entry_sources)
     val boundary = index #key boundary
-    val (updated, rows) = refresh_records hashes boundary records
-    val refreshed = refresh_nodes theory_key boundary libraries updated rows nodes
+    val (updated, rows) = Base.detail_time_phase "plan.slice.action-keys" (fn () =>
+      refresh_records hashes boundary records)
+    val refreshed = Base.detail_time_phase "plan.slice.nodes" (fn () =>
+      refresh_nodes jobs theory_key boundary libraries updated rows nodes)
   in
-    result "delta"
-      [Schema.field "records" (Schema.array (map (Records.source Schema.string o #1) rows)),
-       Schema.field "nodes" (Schema.array (map (Records.theory Schema.string) refreshed)),
-       Schema.field "entry_sources" (Schema.array (map (Records.facts Schema.string o refresh_facts hashes) entry_sources))]
+    Base.detail_time_phase "plan.slice.render" (fn () =>
+      let val encoding = Records.inline ()
+      in result "delta"
+        [Schema.field "records" (Schema.array (map (Records.source encoding o #1) rows)),
+         Schema.field "nodes" (Schema.array (map (Records.theory encoding) refreshed)),
+         Schema.field "entry_sources" (Schema.array (map (Records.facts encoding o refresh_facts hashes) entry_sources))]
+      end)
   end
   handle Fallback (reason, path) =>
     result "fallback"

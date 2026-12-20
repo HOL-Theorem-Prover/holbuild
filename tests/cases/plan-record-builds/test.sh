@@ -6,8 +6,13 @@ _HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 
 fail() { echo "$*" >&2; exit 1; }
+
+require_a_plan() {
+  python3 -c 'from machine_plan import load_plan; import sys; assert [n["id"] for n in load_plan(sys.stdin.read())["nodes"]] == ["ATheory"]' < "$1"
+}
 
 # Builds that plan from the plan record behave as builds that plan in full:
 # they rebuild what the cache lacks, honour --force, warn about unreachable
@@ -196,7 +201,7 @@ SML
   HOLBUILD_PLAN_RECORD=off reject_machine_plan "$p" "$rejected" GenTheory
   require_no_file "$p/src/GenML.sml"
   (cd "$p" && "$HOLBUILD_BIN" plan --json ATheory) > "$tmpdir/ordinary-plan.json"
-  python3 -c 'import json, sys; assert [n["id"] for n in json.load(sys.stdin)["nodes"]] == ["ATheory"]' < "$tmpdir/ordinary-plan.json"
+  require_a_plan "$tmpdir/ordinary-plan.json"
   sleep 1.1
   expect_build "full (no plan record" "$p" "$tmpdir/generated1.log"
   require_grep "plan record not written: GenTheory writes SML sources and is not up to date" "$tmpdir/generated1.log"
@@ -262,7 +267,7 @@ SML
     reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
   done
   (cd "$p" && "$HOLBUILD_BIN" plan --json ATheory) > "$tmpdir/text-owner-plan.json"
-  require_grep '"id":"ATheory"' "$tmpdir/text-owner-plan.json"
+  require_a_plan "$tmpdir/text-owner-plan.json"
   mkdir "$p/src/results"
   echo stale > "$p/src/results/message.txt"
   build "$p" "$tmpdir/generated-text-build.log" FileTheory DirectoryTheory GlobTheory > /dev/null
@@ -310,8 +315,11 @@ SML
   expect_build "from record" "$p" "$tmpdir/generator4.log"
   (cd "$p" && "$HOLBUILD_BIN" plan --json BTheory) > "$tmpdir/manifest-generator-plan.json"
   python3 - "$tmpdir/manifest-generator-plan.json" "$(sed -n 's/^input_key=//p' "$tmpdir/generator2.key")" <<'PY'
-import json, sys
-nodes = {node["id"]: node for node in json.load(open(sys.argv[1]))["nodes"]}
+from machine_plan import load_plan
+from pathlib import Path
+import sys
+
+nodes = {node["id"]: node for node in load_plan(Path(sys.argv[1]).read_text())["nodes"]}
 assert nodes["BTheory"]["input_key"] == sys.argv[2], (nodes["BTheory"]["input_key"], sys.argv[2])
 PY
   if ! cmp -s "$tmpdir/generator2.key" "$p/.holbuild/dep/record_builds/src/BScript.sml.key"; then

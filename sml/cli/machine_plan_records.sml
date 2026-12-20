@@ -21,9 +21,12 @@ structure HolbuildMachinePlanRecords : sig
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
      boundary : ancestor list, libraries : (string * string) list}
   val version : int
-  val source : (string -> string) -> source -> string
-  val theory : (string -> string) -> theory -> string
-  val facts : (string -> string) -> facts -> string
+  type encoding = {text : string -> string, texts : string list -> string, descriptor : string -> string}
+  val inline : unit -> encoding
+  val compact : (string -> string) -> encoding * (unit -> string list)
+  val source : encoding -> source -> string
+  val theory : encoding -> theory -> string
+  val facts : encoding -> facts -> string
   val guard : (string -> string) -> guard -> string
   val read_slice : string -> slice
   val self_key : string -> string list -> string
@@ -37,8 +40,54 @@ struct
   val arr = Out.array
   val field = Out.field
   fun str encode name value = field name (encode value)
-  fun strings encode name values = field name (arr (map encode values))
-  val version = 2
+  val version = 3
+
+  type encoding = {text : string -> string, texts : string list -> string, descriptor : string -> string}
+
+  fun inline () : encoding =
+    let
+      val escaped = ref (Binarymap.mkDict String.compare)
+      fun text value =
+        case Binarymap.peek (!escaped, value) of
+            SOME json => json
+          | NONE =>
+              let val json = Out.string value
+              in escaped := Binarymap.insert (!escaped, value, json); json end
+    in {text = text, texts = arr o map text, descriptor = Out.string} end
+
+  fun compact encode =
+    let
+      fun table render =
+        let
+          val indices = ref (Binarymap.mkDict String.compare)
+          val rows = ref []
+          val next = ref 0
+          fun intern value =
+            case Binarymap.peek (!indices, value) of
+                SOME id => id
+              | NONE =>
+                  let val id = Int.toString (!next)
+                  in
+                    indices := Binarymap.insert (!indices, value, id);
+                    rows := render value :: !rows;
+                    next := !next + 1;
+                    id
+                  end
+        in (intern, fn () => arr (rev (!rows))) end
+      val (text, strings) = table encode
+      val (list, lists) = table (fn row => row)
+      fun texts values = list (arr (map text values))
+      fun descriptor packed =
+        let
+          fun row [""] = NONE
+            | row ("L" :: fields) =
+                SOME (arr (text "L" :: map (texts o HolbuildPlanRecord.split_items) fields))
+            | row fields = SOME (arr (map text fields))
+        in arr (List.mapPartial row (HolbuildPlanRecord.lines_fields packed)) end
+    in
+      ({text = text, texts = texts, descriptor = descriptor},
+       fn () => [field "strings" (strings ()), field "lists" (lists ())])
+    end
 
   type file = {path : string, sha256 : string}
   type facts = {file : file, dependencies : string list list}
@@ -63,40 +112,41 @@ struct
      boundary : ancestor list, libraries : (string * string) list}
 
   fun file encode ({path, sha256} : file) = Out.object [str encode "path" path, str encode "sha256" sha256]
-  fun facts encode ({file = input, dependencies} : facts) =
-    Out.object [field "file" (file encode input), field "dependencies" (arr (map (arr o map encode) dependencies))]
+  fun facts ({text, texts, ...} : encoding) ({file = input, dependencies} : facts) =
+    Out.object [field "file" (file text input), field "dependencies" (arr (map texts dependencies))]
 
-  fun template encode ({head, before_inputs, after_inputs, deps} : Plan.action_template) =
+  fun template ({text, texts, ...} : encoding) ({head, before_inputs, after_inputs, deps} : Plan.action_template) =
     let
-      fun dep (Plan.ExternalAction name) = encode name
-        | dep (Plan.ProjectAction {key, name}) = arr (map encode [key, name])
+      fun dep (Plan.ExternalAction name) = text name
+        | dep (Plan.ProjectAction {key, name}) = arr [text key, text name]
     in
-      Out.object [strings encode "head" head, strings encode "before_inputs" before_inputs,
-                  strings encode "after_inputs" after_inputs, field "deps" (arr (map dep deps))]
+      Out.object [field "head" (texts head), field "before_inputs" (texts before_inputs),
+                  field "after_inputs" (texts after_inputs), field "deps" (arr (map dep deps))]
     end
 
-  fun source encode ({key, kind, facts = extracted, extra_inputs, edges, template = action, input_lines,
+  fun source (encoding as {text, texts, ...} : encoding) ({key, kind, facts = extracted, extra_inputs, edges, template = action, input_lines,
                input_key, self_input_key} : source) =
     Out.object
-      [str encode "key" key, str encode "kind" kind, field "facts" (Out.nullable (facts encode) extracted),
-       field "extra_inputs" (arr (map (file encode) extra_inputs)), strings encode "edges" edges,
-       field "action" (template encode action), strings encode "input_lines" input_lines,
-       str encode "input_key" input_key, str encode "self_input_key" self_input_key]
+      [str text "key" key, str text "kind" kind, field "facts" (Out.nullable (facts encoding) extracted),
+       field "extra_inputs" (arr (map (file text) extra_inputs)), field "edges" (texts edges),
+       field "action" (template encoding action), field "input_lines" (texts input_lines),
+       str text "input_key" input_key, str text "self_input_key" self_input_key]
 
-  fun theory encode ({key, id, stem, input_key, self_key, deps_key, descriptor, preloads, libraries,
+  fun theory ({text, texts, descriptor = describe} : encoding)
+              ({key, id, stem, input_key, self_key, deps_key, descriptor, preloads, libraries,
                run_contract, target, edges, pipeline, proof_timeout, extra_outputs, require_trace} : theory) =
     let fun json_real value = String.map (fn #"~" => #"-" | c => c) (Real.toString value)
     in
       Out.object
-        [str encode "key" key, str encode "id" id, str encode "stem" stem, str encode "input_key" input_key,
-         str encode "self_key" self_key, str encode "deps_key" deps_key,
-         field "descriptor" (Out.nullable encode descriptor),
-         strings encode "preload_order_lines" preloads, strings encode "libraries" libraries,
-         str encode "run_contract" run_contract, bool "target" target,
+        [str text "key" key, str text "id" id, str text "stem" stem, str text "input_key" input_key,
+         str text "self_key" self_key, str text "deps_key" deps_key,
+         field "descriptor" (Out.nullable describe descriptor),
+         field "preload_order_lines" (texts preloads), field "libraries" (texts libraries),
+         str text "run_contract" run_contract, bool "target" target,
          field "edges" (arr (map Int.toString edges)), bool "pipeline" pipeline,
          Status.json_object_field "reuse"
            [field "proof_timeout" (Out.nullable json_real proof_timeout),
-            strings encode "extra_outputs" extra_outputs, bool "require_trace" require_trace]]
+            field "extra_outputs" (texts extra_outputs), bool "require_trace" require_trace]]
     end
 
   fun guard encode ({path, reason} : guard) = Out.object [str encode "path" path, str encode "reason" reason]
@@ -186,10 +236,13 @@ struct
         | _ => bad "expected modified, added or deleted"
     end
 
-  fun parse_ancestor item : ancestor =
+  fun parse_ancestor source_keys item : ancestor =
     let val get = member item
+        fun edge value =
+          Vector.sub (source_keys, integer value)
+          handle Subscript => bad "boundary edge out of range"
         val edges =
-          case item of JSON.OBJECT fields => Option.map (texts o #2)
+          case item of JSON.OBJECT fields => Option.map ((map edge o array) o #2)
                  (List.find (fn (name, _) => name = "edges") fields)
                      | _ => NONE
     in {key = text (get "key"), input_key = digest (get "input_key"), edges = edges} end
@@ -248,6 +301,9 @@ struct
       val _ = if integer (get "api_version") = version then () else bad "unsupported api_version"
       val tc = member (get "toolchain")
       val env = member (get "config_environment")
+      val records = map parse_source (array (get "records"))
+      val boundary = array (get "boundary")
+      val source_keys = Vector.fromList (map (fn row => text (member row "key")) boundary @ map #key records)
     in
       {minimum_version = text (get "minimum_version"), request = texts (get "request"),
        toolchain = {git = text (tc "git"), rev = text (tc "rev"), exact_key = digest (tc "exact_key"),
@@ -258,7 +314,7 @@ struct
        config_environment = {names = texts (env "names"), key = digest (env "key")},
        changes = map parse_change (array (get "changes")), guards = map parse_guard (array (get "guards")),
        entry_sources = map parse_facts (array (get "entry_sources")),
-       records = map parse_source (array (get "records")), nodes = map parse_theory (array (get "nodes")),
-       boundary = map parse_ancestor (array (get "boundary")), libraries = map parse_library (array (get "libraries"))}
+       records = records, nodes = map parse_theory (array (get "nodes")),
+       boundary = map (parse_ancestor source_keys) boundary, libraries = map parse_library (array (get "libraries"))}
     end
 end

@@ -6,6 +6,7 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 # shellcheck source=../../lib/remote_exec.sh
 source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
@@ -151,7 +152,7 @@ require_grep "ATheory restored from cache" "$missing_trace_log"
 
 # A tracing run leaves the standard kernel's shared dependency heap alone.
 plan_key() {
-  python3 -c 'import json, sys; print(json.load(sys.stdin)["nodes"][-1]["input_key"])'
+  python3 -c 'from machine_plan import load_plan; import sys; print(load_plan(sys.stdin.read())["nodes"][-1]["input_key"])'
 }
 cp "$project/src/AScript.sml" "$tmpdir/original.sml"
 printf '\n(* Machine run. *)\n' >> "$project/src/AScript.sml"

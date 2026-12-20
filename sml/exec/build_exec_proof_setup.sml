@@ -282,14 +282,28 @@ fun project_input_line key input_key = "project " ^ key ^ " " ^ input_key
 fun dependency_input_line keys dep =
   project_input_line (HolbuildBuildPlan.key dep) (HolbuildBuildPlan.input_key_for keys dep)
 
+(* Deps heaps include the heap runtime. Artifact action keys are independent of it. *)
+fun dependency_input_header toolchain_key =
+  ["holbuild-dependency-context-v4", "toolchain_key=" ^ toolchain_key,
+   "runtime=" ^ heap_runtime_identity ()]
+
 fun dependency_input_digest_for_order toolchain_key project_lines preload_order =
   HolbuildToolchain.hash_text
-    (KV.render
-       (* Deps heaps contain the heap runtime, so they are keyed on it.
-          Artifact action keys don't depend on it. *)
-       (["holbuild-dependency-context-v4",
-         "toolchain_key=" ^ toolchain_key,
-         "runtime=" ^ heap_runtime_identity ()] @ project_lines @ preload_order))
+    (KV.render (dependency_input_header toolchain_key @ project_lines @ preload_order))
+
+(* The project chunks already include their terminating newlines. *)
+fun dependency_input_digest_for_chunks toolchain_key =
+  let val header = KV.render (dependency_input_header toolchain_key)
+  in fn project_chunks => fn preload_order =>
+    let
+      val chunks = header :: (project_chunks @
+        (if null preload_order then [] else [KV.render preload_order]))
+    in
+      case HolbuildHash.native_stream_sha256 (fn write => List.app write chunks) of
+          SOME key => key
+        | NONE => HolbuildToolchain.hash_text (String.concat chunks)
+    end
+  end
 
 fun dependency_input_digest toolchain_key plan node project_lines =
   dependency_input_digest_for_order toolchain_key project_lines (preload_order_lines plan node)

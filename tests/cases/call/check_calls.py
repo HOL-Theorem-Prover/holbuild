@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
 
+from machine_plan import load_plan
+
 binary = os.environ.get("REAL_HOLBUILD_BIN", sys.argv[1])
 root = Path(sys.argv[2])
 project = root / "project"
@@ -344,7 +346,7 @@ with call(ready[0], "once") as child:
     check(child, "completed", ("candidate", "T | T*"))
 assert int(observation.read_text()) == ordinary_count
 
-plan = json.loads(subprocess.check_output([binary, "plan", "--json", "--probes-may-follow", "ScanTheory"], cwd=project))
+plan = load_plan(subprocess.check_output([binary, "plan", "--json", "--probes-may-follow", "ScanTheory"], cwd=project))
 key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ScanTheory")
 probe_script = root / "ordinary-probe.sml"
 probe_script.write_text('val _ = raise Fail "loaded scan state as an ordinary probe";')
@@ -402,7 +404,7 @@ with call(before_cached, "scan") as child:
     check(child, "stale")
 
 descriptor_path = root / "scan-descriptor"
-descriptor_plan = json.loads(subprocess.check_output(
+descriptor_plan = load_plan(subprocess.check_output(
     [binary, "--source-dir", project, "plan", "--json", "ScanTheory"], cwd=root, timeout=60,
 ))
 descriptor_path.write_text(next(node["descriptor"] for node in descriptor_plan["nodes"] if node["id"] == "ScanTheory"))
@@ -503,7 +505,7 @@ assert all(hashlib.sha256((first_generation.parent / state).read_bytes()).digest
 
 def queued_verdict_expires_scan(*, force: bool, session: bool = False) -> None:
     scan_source.write_text(passing_source)
-    plan = json.loads(subprocess.check_output([binary, "plan", "--json", "ScanTheory"], cwd=project))
+    plan = load_plan(subprocess.check_output([binary, "plan", "--json", "ScanTheory"], cwd=project))
     key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ScanTheory")
     event_log = root / "verdict-events"
     command = [binary, "run-theory", "--target", "ScanTheory", "--input-key", key, "--event-fd", "1"]

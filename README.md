@@ -491,6 +491,36 @@ holbuild gc
 status 4. A missing or incomplete HOL toolchain exits with status 3.
 An explicit SML or signature target must be a dependency of a planned theory.
 
+A full plan has `api_version: 3`. Its `strings` and `lists` arrays provide
+zero-based references for the plan tables. Each row of `lists` contains
+indices into `strings`. The request, config environment and toolchain
+fields keep their JSON values.
+
+- Text fields in `nodes`, `records`, `entry_sources`, `guards` and
+  `load_index` are string references. This includes both columns of a
+  module or owner row in `load_index`.
+- An ordered list of text values in those tables is a list reference.
+  Theory scheduling edges remain indices into `nodes`. Record edges are
+  a list reference whose decoded strings are record keys. A source's
+  `facts.dependencies` is an array of list references.
+- In a record's `action.deps` array, an external dependency is a string
+  reference and a project dependency is a pair of string references
+  for its record key and name.
+- A non-null `descriptor` is an array of rows. Resolve the first element
+  of each row as a string. For the `L` row, resolve the remaining
+  elements as lists and join each list with byte `0x02`. For other
+  rows, resolve each remaining element as a string. Join the resulting
+  fields of each row, including its first element, with byte `0x01`
+  and append a newline. The resulting bytes are the theory descriptor.
+
+`--base-slice` accepts a standalone v3 slice with expanded text, lists
+and descriptor strings. The optional ordered `edges` in a boundary
+row are zero-based indices into the slice's `boundary` rows followed by
+its `records` rows. The command returns expanded replacement records
+and nodes or a typed fallback. Scheduling edges in a delta refer to
+indices in the full plan. `--plan-out` writes a separate handoff file
+for `run-theory --plan`.
+
 `run-theory` uses the local cache and requires the input key from the current
 `plan --json`. The matching HOL toolchain must already be ready in the cache.
 If supplied, `--holdir` must point to that toolchain.
@@ -505,10 +535,10 @@ The verdict's `hol_start_ms` measures the HOL load phase. Its
 `hol_started_at_ms` gives the HOL child's start time in Unix milliseconds
 when a child ran.
 
-`plan --json` includes each portable theory's opaque `descriptor` string.
-Write that string to a file and pass `--descriptor FILE` to use the plan's
-target and input key. Supply the same build flags as the plan for a full
-run. A full run can also take
+`plan --json` includes each portable theory's descriptor in its node.
+Expand it as described above, write the bytes to a file, and pass
+`--descriptor FILE` with the plan's target and input key. Supply the same
+build flags as the plan for a full run. A full run can also take
 `--write-cone-index DIR` to index the verified dependency outputs and emit
 a `cone_index` event with the completed index's path. Keep that index on
 the worker that holds the saved states, alongside the shared load index
