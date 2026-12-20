@@ -119,11 +119,11 @@ def slice_for(base, changes):
         entry_sources=[row for row in base["entry_sources"] if row["file"]["path"] in changed],
     )
 
-def incremental(base, changes, *targets, env=None):
+def incremental(base, changes, *targets, env=None, ensure_ascii=True):
     sparse = project / "sparse"
     sparse.mkdir(exist_ok=True)
     base_slice = slice_for(base, changes)
-    base_path.write_text(json.dumps(base_slice))
+    base_path.write_text(json.dumps(base_slice, ensure_ascii=ensure_ascii), encoding="utf-8")
     paths = []
     for change in changes:
         path = Path(change["path"])
@@ -251,12 +251,14 @@ def check_del_input():
         row = next(row for row in cold["records"] if row["key"] == by_name(cold)["ParentTheory"]["key"])
         assert [entry["path"] for entry in row["extra_inputs"]] == ["data/a", "data/input", "data/z\x7f"]
         script.write_text(comment(script.read_text()))
-        result, _ = incremental(cold, edited(parent))
-        assert result["type"] == "delta", result
         updated = plan()
-        assert by_name(result) == by_name(updated)
         records = {row["key"]: row for row in updated["records"]}
-        assert all(records[row["key"]] == row for row in result["records"])
+        for ensure_ascii in (True, False):
+            result, _ = incremental(cold, edited(parent), ensure_ascii=ensure_ascii)
+            assert ("\x7f" in base_path.read_text(encoding="utf-8")) == (not ensure_ascii)
+            assert result["type"] == "delta", result
+            assert by_name(result) == by_name(updated)
+            assert all(records[row["key"]] == row for row in result["records"])
     finally:
         for path in paths:
             path.unlink()

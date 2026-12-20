@@ -204,9 +204,8 @@ struct
 
   fun read_slice path : slice =
     let
-      fun read () =
+      fun parse input =
         let
-          val input = JSONParser.openFile path
           fun complete () =
             let
               val value = JSONParser.parse input
@@ -218,6 +217,28 @@ struct
           (complete () before JSONParser.close input)
           handle error => (JSONParser.close input; raise error)
         end
+      (* The vendored reader rejects literal DEL, which JSON strings allow.
+         Leave existing escape sequences for the reader to validate. *)
+      fun escape_del raw =
+        let
+          val size = String.size raw
+          fun scan start i pieces =
+            if i = size then
+              String.concat (rev (String.extract (raw, start, NONE) :: pieces))
+            else
+              case String.sub (raw, i) of
+                  #"\\" => scan start (Int.min (i + 2, size)) pieces
+                | #"\127" =>
+                    scan (i + 1) (i + 1)
+                      ("\\u007f" :: String.substring (raw, start, i - start) :: pieces)
+                | _ => scan start (i + 1) pieces
+        in scan 0 0 [] end
+      fun read () =
+        parse (JSONParser.openFile path)
+        handle error as Fail message =>
+          if String.isSuffix ": non-printing ASCII character" message then
+            parse (JSONParser.openString (escape_del (HolbuildFileUtil.read_text path)))
+          else raise error
       val json = read () handle Fail message => bad message | IO.Io _ => bad ("cannot read " ^ path)
       val get = member json
       val _ = if integer (get "api_version") = version then () else bad "unsupported api_version"
