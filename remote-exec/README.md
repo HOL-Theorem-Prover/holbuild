@@ -690,8 +690,8 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   build can't finish it. When that build succeeds, the coordinator marks the
   waiting and ready copies of the action with its spec in other running
   batches done, with its execution log if it has one, and releases their children. Copies
-  finished by a cache hit carry `timings.rebuilt=0`. Cache-hit diagnostics stay on the
-  reporting action until it is requeued. Once the build fails or
+  carry `timings.rebuilt=1` for an execution and `timings.rebuilt=0` for a cache hit.
+  Cache-hit diagnostics stay on the reporting action until it is requeued. Once the build fails or
   its lease expires, they are claimable again and waiting claims are woken. A
   build claim locks its key and spec until it commits and rechecks for a live
   lease, so two batches claiming one key and spec at the same moment lease it

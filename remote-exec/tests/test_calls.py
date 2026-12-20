@@ -1609,7 +1609,7 @@ async def test_marked_result_exposes_the_runtime_of_its_proof_source(
         assert action["proof_lease"] == point.attempt
         assert action["toolchain_exact"] == runtime
         assert action["proof_source"] == {"file": point.file, "deps": point.deps}
-    assert action["timings"] == ({"rebuilt": 0} if status == "cached" else None)
+    assert action["timings"] == {"rebuilt": int(status == "built")}
     request = replace(point, attempt=action["proof_lease"]).request("exact-toolchain")
     call_id = await start_call(http, request)
     await take_call(http, call_id)

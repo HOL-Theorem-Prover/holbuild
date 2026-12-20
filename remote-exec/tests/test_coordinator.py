@@ -1172,10 +1172,13 @@ async def test_the_copies_of_a_build_are_done_by_a_release_and_no_claim_takes_on
     assert coordinator.peers_done == {}
 
 
-@pytest.mark.parametrize("second_status", ["built", "cached"])
+@pytest.mark.parametrize(
+    ("second_status", "with_log"), [("built", True), ("built", False), ("cached", True)],
+    ids=["built", "built-without-log", "cached"],
+)
 async def test_one_release_finishes_peer_builds_with_only_execution_logs(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch,
-    second_status: str,
+    second_status: str, with_log: bool,
 ) -> None:
     await submit(http, ["a"])
     first = await claim_named(http, "a")
@@ -1187,16 +1190,19 @@ async def test_one_release_finishes_peer_builds_with_only_execution_logs(
     cache.keys |= {ac_key("a"), ac_key("b")}
     assert (await complete(http, first, result("a", "built"))).status_code == 200
     rebuilt = int(second_status == "built")
-    second_result = result("b", second_status, phase_ms=f"rebuilt:{rebuilt}", log=f"{'b' * 64} 12")
+    log_hash = "b" * 64
+    second_result = result("b", second_status, phase_ms=f"rebuilt:{rebuilt}", log=f"{log_hash} 12")
+    if not with_log:
+        second_result = second_result.replace(f"log={log_hash} 12\n", "")
     assert (await complete(http, second, second_result)).status_code == 200
     assert await states(http, copy) == {"a": "ready", "b": "ready", "c": "waiting"}
     await coordinator.release(UUID(copy))
     assert await states(http, copy) == {"a": "done", "b": "done", "c": "ready"}
     actions = {a["theory"]: a for a in (await batch(http, copy))["actions"]}
     assert actions["pkg:a"]["log_sha256"] == "a" * 64
-    assert actions["pkg:b"]["log_sha256"] == ("b" * 64 if rebuilt else None)
-    assert actions["pkg:b"]["timings"] == (None if rebuilt else {"rebuilt": 0})
-    assert (await batch(http, second_batch))["actions"][0]["log_sha256"] == "b" * 64
+    assert actions["pkg:b"]["log_sha256"] == (log_hash if rebuilt and with_log else None)
+    assert actions["pkg:b"]["timings"] == {"rebuilt": rebuilt}
+    assert (await batch(http, second_batch))["actions"][0]["log_sha256"] == (log_hash if with_log else None)
 
 
 async def test_a_copy_with_another_spec_is_claimed_while_the_build_runs_and_not_done_by_it(

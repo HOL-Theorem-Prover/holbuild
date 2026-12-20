@@ -1897,6 +1897,7 @@ for completion in hashless replaced cached legacy-peer attached-cache; do
         record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' ;;
       legacy-peer) record_action "$key" rxf:BTheory done null "" ;;
       attached-cache) record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' "$first_sha" ;;
+      replaced) record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}' "$first_sha" ;;
       *) record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}' ;;
     esac
     printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
@@ -1904,7 +1905,9 @@ for completion in hashless replaced cached legacy-peer attached-cache; do
   rm -f "$local_log"
   run "execution-log-$completion" 0 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
   case $completion in
-    hashless|replaced) require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/execution-log-$completion.log" ;;
+    hashless|replaced)
+      require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/execution-log-$completion.log"
+      [[ ! -e "$local_log" ]] || { echo "a hashless execution left a stale build log" >&2; exit 1; } ;;
     *) cmp "$tmpdir/resubmitted-first.log" "$local_log" ;;
   esac
 done
