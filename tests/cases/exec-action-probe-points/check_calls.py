@@ -54,6 +54,15 @@ class Sweep:
     active: Path
     evictable: Path
 
+    def stage_pressure(self) -> None:
+        self.evictable.mkdir(parents=True)
+        manifest = self.evictable / "manifest"
+        manifest.touch()
+        os.utime(manifest, (1, 1))
+        for directory in (self.generation.parent, self.evictable):
+            with (directory / "sweep-pressure").open("wb") as pressure:
+                pressure.truncate(2 * 1024**3)
+
     def run(self) -> None:
         subprocess.run(
             [self.binary, "exec-action", "--sweep-only", "--cache-limit-gb", "1", "--cache-reserve-gb", "0",
@@ -321,10 +330,16 @@ def check_waiting_reservation(root: Path, args: argparse.Namespace, call: Callab
     assert recorded == sorted(recorded, key=lambda row: row["at_us"]), recorded
 
 
-def check_input_cache(cache: Path, remote: Path, data: str, use: Callable[[str], None]) -> None:
+def check_input_cache(
+    cache: Path, remote: Path, data: str, worker: CallCoordinator, tactic: bytes, call: Callable[[str], None],
+) -> None:
     cached = cache / "blobs" / data
     original = remote / "cas" / data
     hidden = original.with_suffix(".hidden")
+
+    def use(arguments: str) -> None:
+        call(arguments)
+        assert worker.outcome == "done" and worker.frames == [("candidate", tactic)], worker.detail
 
     def use_cached(arguments: str) -> None:
         assert cached.read_bytes() == b"call input"
@@ -367,7 +382,7 @@ def main(
     data = put_blob(remote / "cas", b"call input")
     worker = CallCoordinator(url)
     releases = Releases(str(root / "releases"), "", url, None, baked_root=str(baked), drain=worker.drain)
-    worker_args = argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=0, cache_min_free_gb=0)
+    worker_args = argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=4, cache_min_free_gb=0)
 
     def call(
         pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None, lease_s: int = 60,
@@ -402,27 +417,14 @@ def main(
     evictable = cache / "actions" / "unused-call-cache-entry"
     sweep = Sweep(binary, generation, unrelated.generation(cache), evictable)
     with closing(CallPins(cache, worker)) as pins:
-        worker_args.cache_limit_gb = 4
         check_waiting_reservation(root, worker_args,
                                   lambda: check_default_timing(worker, lambda: call(pins, point, "find"), tactic))
         assert generation.is_file()
-
-        def use_input(arguments: str) -> None:
-            call(pins, point, arguments)
-            assert worker.outcome == "done" and worker.frames == [("candidate", tactic)], worker.detail
-
-        check_input_cache(cache, remote, data, use_input)
+        check_input_cache(cache, remote, data, worker, tactic, lambda arguments: call(pins, point, arguments))
         worker_args.cache_limit_gb = 0
         # Subsequent calls must use this worker's saved copy.
         published.unlink()
-        with (generation.parent / "sweep-pressure").open("wb") as pressure:
-            pressure.truncate(2 * 1024**3)
-        evictable.mkdir(parents=True)
-        manifest = evictable / "manifest"
-        manifest.touch()
-        os.utime(manifest, (1, 1))
-        with (evictable / "sweep-pressure").open("wb") as pressure:
-            pressure.truncate(2 * 1024**3)
+        sweep.stage_pressure()
         worker.sweep = sweep
         call(pins, unrelated, "find")
         assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]

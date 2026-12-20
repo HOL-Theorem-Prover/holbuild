@@ -565,7 +565,8 @@ fun keep_verified_call_blob cache {hash, src} =
   in
     (keep () before remove ()) handle e => (remove (); raise e)
   end
-  handle e => HolbuildCacheBackend.Conflict (General.exnMessage e)
+  handle e as OS.SysErr _ => HolbuildCacheBackend.Conflict (General.exnMessage e)
+       | e as IO.Io _ => HolbuildCacheBackend.Conflict (General.exnMessage e)
 
 in
 
