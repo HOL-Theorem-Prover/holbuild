@@ -578,10 +578,7 @@ class CallCoordinator:
         call = await self._read(conn, call_id)
         if call is None or not call.claimable or not scan.accepts(call.control) or await disconnected():
             return None
-        host = report.id
-        if not self._placement.worker_available(host, worker, kind):
-            return None
-        if not await self._offered(conn, call, report, kind):
+        if not await self._offered(conn, call, report, worker, kind):
             return None
         request = await self._request(conn, call)
         anchor = await self._claim_anchor(conn, call, request)
@@ -594,11 +591,11 @@ class CallCoordinator:
                 and not await self._placement.fits_packing(conn, reading, kind)
             )
             or await disconnected()
-            or not self._placement.worker_available(host, worker, kind)
+            or (not call.control.edit and not self._placement.worker_available(report.id, worker, kind))
         ):
             return None
 
-        if call.control.edit and not await self._offered(conn, call, report, kind):
+        if call.control.edit and not await self._offered(conn, call, report, worker, kind):
             return None
         return await self._lease_call(conn, call, token, reading, worker, kind, request, anchor, timer)
 
@@ -698,14 +695,24 @@ class CallCoordinator:
             return None
         return reason
 
-    async def _offered(self, conn: AsyncConnection, call: _Call, report: HostReport, kind: WorkerKind) -> bool:
+    async def _offered(
+        self,
+        conn: AsyncConnection,
+        call: _Call,
+        report: HostReport,
+        worker: str,
+        kind: WorkerKind,
+    ) -> bool:
+        available = self._placement.worker_available(report.id, worker, kind)
         if call.control.edit:
             if call.control.target != report.id or await self._edit_expired(conn, call):
                 return False
-            if self._placement.has_memory(report, kind, edit=True):
+            if available and self._placement.has_memory(report, kind, edit=True):
                 return True
             if (reason := await self._edit_refusal(conn, call.control)) is not None:
                 await self._refuse_edit(conn, call, reason)
+            return False
+        if not available:
             return False
         if not self._placement.has_memory(report, kind):
             if report.id == call.control.target:

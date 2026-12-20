@@ -145,6 +145,7 @@ class HostTracker:
     def __init__(self, checks_above_base_per_32: int = 3) -> None:
         self.reports: dict[str, HostObservation] = {}
         self.check_reports: dict[str, HostObservation] = {}
+        self.disk_reports: dict[str, HostObservation] = {}
         self.workers: dict[str, dict[str, WorkerSighting]] = {}
         self.check_workers: dict[str, dict[str, WorkerSighting]] = {}
         self.host_bases: dict[str, int] = {}
@@ -178,7 +179,10 @@ class HostTracker:
         short_since = now if report.memory_short else None
         if short_since is not None and previous is not None and now - previous.at < MEMORY_WINDOW:
             short_since = previous.short_since or now
-        reports[report.id] = HostObservation(now, report, short_since)
+        observation = HostObservation(now, report, short_since)
+        reports[report.id] = observation
+        if report.disk_free is not None:
+            self.disk_reports[report.id] = observation
         return True
 
     def seen(
@@ -197,6 +201,8 @@ class HostTracker:
             (host_id, worker), WorkerActivity(at, rank, tuple(tiers), kind=kind),
         )
         activity.at = at
+        if tiers:
+            activity.tiers = tuple(tiers)
         activity.draining |= draining
         workers = sightings.setdefault(host_id, {})
         previous = workers.get(worker)
@@ -335,10 +341,7 @@ class HostTracker:
             return
         kind = lease.kind or "ordinary"
         sighting = self._sightings(kind).get(lease.host, {}).get(lease.worker)
-        if sighting is not None and sighting.tiers:
-            tiers = list(sighting.tiers)
-        else:
-            tiers = lease.tiers if isinstance(lease, HostLease) else ["standard"]
+        tiers = list(sighting.tiers) if sighting is not None and sighting.tiers else lease.tiers or ["standard"]
         self.seen(
             lease.host, lease.worker, tiers, clock, kind=kind, accepts_edits=True,
             accepts_goal_differences=True if goal_differences else None,
@@ -565,12 +568,7 @@ class HostTracker:
     def quarantine(
         self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary",
     ) -> Quarantine | None:
-        entry = self.reports.get(host_id)
-        check = self.check_reports.get(host_id)
-        if check is not None and check.report.disk_free is not None and (
-            entry is None or entry.report.disk_free is None or check.at > entry.at
-        ):
-            entry = check
+        entry = self.disk_reports.get(host_id)
         if entry is not None and (clock() - entry.at).total_seconds() < HOST_REPORT_SECONDS:
             free = entry.report.disk_free
             if free is not None and free < DISK_FLOOR:
@@ -690,6 +688,12 @@ class HostTracker:
             host: observation for host, observation in self.check_reports.items()
             if (now - observation.at).total_seconds() < HOST_REPORT_SECONDS or host in self.check_workers
         }
+        disks = {
+            host: observation for host, observation in self.disk_reports.items()
+            if (now - observation.at).total_seconds() < HOST_REPORT_SECONDS
+        }
+        forgotten |= len(disks) < len(self.disk_reports)
+        self.disk_reports = disks
         return forgotten
 
     def forget_quarantines(self) -> None:

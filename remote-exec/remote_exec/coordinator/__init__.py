@@ -4513,7 +4513,7 @@ class Coordinator:
                 worker=leased.worker,
                 draining=draining,
             )
-            self.report_worker(leased.host, leased.worker, leased.tiers, kind=leased.kind)
+            self.report_worker(leased.host, leased.worker, leased.tiers, kind=leased.kind, draining=draining)
             self._end_quarantined_publications(leased.host)
             self._learn_locality(
                 leased.host,

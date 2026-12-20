@@ -1,5 +1,6 @@
 """Transactional records of fleet attempts and queue changes."""
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from typing import Literal, cast
@@ -178,6 +179,7 @@ attempt_start_mem = sa.column("start_mem_available", number)
 attempt_prior = sa.column("prior_saver", string)
 attempt_workers = sa.column("host_workers", integer)
 attempt_worker = sa.column("worker", string)
+attempt_tiers = sa.column("tiers", tiers)
 attempt_kind = sa.column("kind", string)
 attempt_outcome = sa.column("outcome", string)
 attempt_target = sa.column("target", string)
@@ -201,7 +203,7 @@ attempts = sa.table(
     attempt_start_mem,
     sa.column("leased_ahead", boolean),
     attempt_worker,
-    sa.column("tiers", tiers),
+    attempt_tiers,
     attempt_kind,
     sa.column("rank", integer),
     sa.column("ready_at", ts),
@@ -874,6 +876,7 @@ class RestoredLease(BaseModel):
     saver: str | None
     expires_at: datetime
     host_workers: int | None
+    tiers: list[str] | None
 
 
 class RecentRoomAttempt(BaseModel):
@@ -981,7 +984,7 @@ async def restore_check_hosts(conn: AsyncConnection, since: datetime) -> list[Ch
     return [CheckHostBase.model_validate(row) for row in (await conn.execute(recent_check_hosts(since))).mappings()]
 
 
-def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime, int]]:
+def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime, int, Sequence[str]]]:
     return (
         sa.select(
             lease_token,
@@ -991,6 +994,7 @@ def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime, in
             attempt_target.label("saver"),
             lease_expiry,
             attempt_workers,
+            attempt_tiers,
         )
         .select_from(leases.outerjoin(attempts, lease_token == attempt_token))
         .where(
