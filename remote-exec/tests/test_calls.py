@@ -1849,12 +1849,12 @@ async def test_worker_reports_source_unavailable(
     [
         ("0.15.78", "", False, False),
         ("0.15.79", "", True, False),
-        ("0.15.88", "false", True, False),
-        ("0.15.88", "true", False, False),
-        ("0.15.89", "true", True, False),
-        ("0.15.88", "", False, True),
-        ("0.15.88", "true", False, True),
-        ("0.15.89", "true", True, True),
+        ("0.15.89", "false", True, False),
+        ("0.15.89", "true", False, False),
+        ("0.15.90", "true", True, False),
+        ("0.15.89", "", False, True),
+        ("0.15.89", "true", False, True),
+        ("0.15.90", "true", True, True),
     ],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
@@ -1963,7 +1963,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
             (tail,) = rows
             if scan_requested:
                 assert tail["outcome"] == "failed"
-                assert "failure scan" in tail["detail"] and "0.15.89" in tail["detail"]
+                assert "failure scan" in tail["detail"] and "0.15.90" in tail["detail"]
             else:
                 assert tail["outcome"] == "unavailable"
     finally:

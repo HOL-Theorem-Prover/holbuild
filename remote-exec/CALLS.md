@@ -150,7 +150,7 @@ An edit check streams an `edit-result` frame with its verdict. A
 and `goal_log`, the ordinary goal report including its header and all rendered
 goals. An edit request with `goal_differences=true` shows later goals as
 differences from the first, as with `build --goal-differences`. The field
-defaults to `false`. Goal differences require a seed from holbuild 0.15.89
+defaults to `false`. Goal differences require a seed from holbuild 0.15.90
 or later. An older seed returns `unavailable` for a goal-differences edit
 without a failure scan. A requested scan reports its own driver version
 error.
@@ -166,7 +166,7 @@ returns HTTP 409 with `probe_publication_failed` on submission, or an
 verdict in the same checkout and theory makes the handles stale.
 
 An edit request may set `scan_failures` to a duration in seconds. Its seed
-must use a holbuild driver at version 0.15.89 or later. A worker
+must use a holbuild driver at version 0.15.90 or later. A worker
 streams an `edit-failure` JSON frame for each failed proof it finds during
 the scan, starting with the original failure. Later frames name the earlier
 failed theorems that were assumed and carry elapsed time in microseconds

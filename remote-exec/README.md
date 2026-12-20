@@ -1562,7 +1562,7 @@ and any rows in it.
 
 Upgrade every coordinator replica to a version that accepts the
 `goal_differences` field, then upgrade the edit workers before enabling the
-field on clients. Use a seed built by holbuild 0.15.89 or later for the opt-in.
+field on clients. Use a seed built by holbuild 0.15.90 or later for the opt-in.
 Clients using the default format can omit the field throughout the rollout.
 
 Before rolling back any coordinator to a version without this field, stop
