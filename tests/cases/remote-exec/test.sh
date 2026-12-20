@@ -1933,7 +1933,8 @@ done
 force_a_key=$(action_field "$state/$(batch_ids force-seed).batch" rxf:ATheory 2)
 force_a_log=$project/.holbuild/logs/current/rxf/ATheory/build.log
 force_a_sha=$(seed_worker_log "$tmpdir/finished-ancestor.log" "the worker log for A")
-for case in "done done" "cancelled cancelled" "cancelled-requeue cancelled" "disconnected disconnected"; do
+stopped_a_sha=$(seed_worker_log "$tmpdir/stopped-ancestor.log" "the partial log from A's stopped retry")
+for case in "done done" "cancelled cancelled" "cancelled-requeue cancelled" "cancelled-partial cancelled" "disconnected disconnected"; do
   read -r scenario outcome <<< "$case"
   if [[ $outcome == cancelled ]]; then
     expected=1
@@ -1947,6 +1948,9 @@ for case in "done done" "cancelled cancelled" "cancelled-requeue cancelled" "dis
     if [[ $scenario == cancelled-requeue ]]; then
       record_action "$force_a_key" rxf:ATheory waiting null "$force_a_sha"
       record_action "$force_a_key" rxf:ATheory cancelled null "$force_a_sha"
+    elif [[ $scenario == cancelled-partial ]]; then
+      record_action "$force_a_key" rxf:ATheory waiting null "$force_a_sha"
+      record_action "$force_a_key" rxf:ATheory cancelled null "$stopped_a_sha" null "$force_a_sha"
     fi
     record_action "$key" rxf:BTheory done null "$missing_sha" '{"rebuilt":1}'
     if [[ $outcome != disconnected ]]; then
@@ -1975,6 +1979,9 @@ for case in "done done" "cancelled cancelled" "cancelled-requeue cancelled" "dis
   if [[ $scenario == cancelled-requeue ]]; then
     require_grep 'the worker log for A' "$tmpdir/finished-logs-$scenario.log"
     require_grep_count 1 "^GET /cas/$force_a_sha$" "$tmpdir/server/requests.log"
+  elif [[ $scenario == cancelled-partial ]]; then
+    require_grep "the partial log from A's stopped retry" "$tmpdir/finished-logs-$scenario.log"
+    cmp "$tmpdir/stopped-ancestor.log" "$project/.holbuild/logs/remote/$stopped_a_sha.log"
   elif [[ $scenario == cancelled ]]; then
     require_no_grep 'the worker log for A' "$tmpdir/finished-logs-$scenario.log"
   fi
@@ -2000,7 +2007,7 @@ rm "$state/$batch.events"
 # resubmission: only a done with its own log, from the latest batch that
 # reported the action, marks it. Preserve the first log unless another
 # execution replaces it, including when that execution has no hash.
-for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "hashless done hashless" "refused done refused" "export-error done export-error"; do
+for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "hashless done hashless" "refused done refused" "export-error done export-error" "prepare-error done prepare-error"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   {
@@ -2029,6 +2036,11 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       printf 'echo 403 > %q\nrm %q\n' "$tmpdir/cache-control/cas-put-status" "$state/on-submit" > "$state/on-submit"
       expected=75
       ;;
+    prepare-error)
+      blocked_lock=$HOLBUILD_CACHE/action-locks/${key:0:2}/$key.lock
+      printf 'rm -f %q\nmkdir -p %q\nrm %q\n' "$blocked_lock" "$blocked_lock" "$state/on-submit" > "$state/on-submit"
+      expected=1
+      ;;
   esac
   rm -f "$local_log"
   HOLBUILD_ECHO_CHILD_LOGS=1 run "resubmitted-$name" "$expected" --json build --remote-exec "$coordinator" --remote-only --force=theory BTheory
@@ -2048,6 +2060,10 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
     export-error)
       rm "$tmpdir/cache-control/cas-put-status"
       require_grep 'could not upload .*HTTP 403' "$tmpdir/resubmitted-$name.log"
+      ;;
+    prepare-error)
+      rmdir "$blocked_lock"
+      require_grep "could not acquire lock: .*/$key.lock" "$tmpdir/resubmitted-$name.log"
       ;;
   esac
   require_grep "the first batch's worker log for B" "$local_log"
