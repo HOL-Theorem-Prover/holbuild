@@ -150,7 +150,10 @@ action recipe, keys and ordered project edges. The
 array describes scheduled theories. Each scheduling edge is an index into
 that array. A node references its source record and its ordered library
 records by key. Use those records' source and extra input paths to stage the
-theory. Paths within the source root are relative to it.
+theory. Paths within the source root are relative to it. External paths are
+absolute. Sources supplied by the HOL toolchain have
+.B facts
+set to JSON null.
 The shared
 .B load_index
 contains the module and output-owner tables referenced by descriptors.
@@ -202,7 +205,8 @@ With
 read a JSON slice of a plan with the same options and selectors. Supply
 .BR api_version ,
 .BR minimum_version ,
-.B request
+.BR request ,
+.B pipeline_switch
 and
 .B toolchain
 from the base plan. Supply the complete snapshot diff as
@@ -244,6 +248,8 @@ and
 .BR self_input_key .
 .PP
 The files supplied to the planner need only include the modified sources.
+For a sparse snapshot, run in its source root or specify
+.BR \-\-source\-dir .
 The output has type
 .B delta
 and contains replacement
@@ -258,8 +264,8 @@ with a machine-readable
 and optional
 .BR path .
 On fallback, plan again from the full snapshot. Changes to dependency facts,
-source inventory, toolchain, manifests, generator files and declared extra
-inputs require a full plan.
+source inventory, toolchain, manifests, generator files, declared extra
+inputs and the pipelining switch require a full plan.
 .B \-\-base\-slice
 and
 .B \-\-plan\-out

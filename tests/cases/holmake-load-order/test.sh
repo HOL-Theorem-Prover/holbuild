@@ -196,20 +196,32 @@ from pathlib import Path
 import sys
 
 plan, dep = map(Path, sys.argv[1:])
-nodes = {node["id"]: node for node in json.loads(plan.read_text())["nodes"]}
+graph = json.loads(plan.read_text())
+nodes = {node["id"]: node for node in graph["nodes"]}
+records = {row["key"]: row for row in graph["records"]}
+
+def sources(name):
+    node = nodes[name]
+    return [records[key]["facts"]["file"] for key in [node["key"], *node["libraries"]]
+            if records[key]["facts"] is not None]
+
+def extra_inputs(name):
+    node = nodes[name]
+    return [entry for key in [node["key"], *node["libraries"]] for entry in records[key]["extra_inputs"]]
+
+
 for node in nodes.values():
     assert not Path(node["stem"]).is_absolute() and ".." not in Path(node["stem"]).parts, node
-for node, field, path in (
-    ("depTheory", "sources", dep / "a/depScript.sml"),
-    ("depTheory", "extra_inputs", dep / "a/message.txt"),
+for entry, path in (
+    (sources("depTheory")[0], dep / "a/depScript.sml"),
+    (extra_inputs("depTheory")[0], dep / "a/message.txt"),
 ):
-    entry = nodes[node][field][0]
     actual = Path(entry["path"])
     assert actual == path.resolve(), entry
     assert entry["sha256"] == hashlib.sha256(actual.read_bytes()).hexdigest(), entry
 for theory in ("countcharsTheory", "sortingTheory"):
-    assert nodes[theory]["sources"] == [], nodes[theory]["sources"]
-assert {file["path"] for file in nodes["useTheory"]["sources"]} == {
+    assert sources(theory) == [], sources(theory)
+assert {file["path"] for file in sources("useTheory")} == {
     "src/top/useScript.sml", "src/b/aLib.sml",
 }
 PYTEST

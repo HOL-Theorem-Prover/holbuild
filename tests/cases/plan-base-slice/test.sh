@@ -32,6 +32,8 @@ Libs LocalLib
 
 fun holbuild_extra_deps (_ : string list) = ();
 val _ = holbuild_extra_deps ["../data/input"];
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs [];
 val true = LocalLib.value;
 val _ = Option.map;
 
@@ -44,6 +46,7 @@ SML
 "$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol
 HOLBUILD_PLAN_RECORD=off python3 - "$HOLBUILD_BIN" "$tmp" <<'PY'
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -58,8 +61,8 @@ base_path = work / "base.json"
 descriptor = work / "descriptor"
 project = Path.cwd()
 
-def cli(args, *, cwd=project, expected=0):
-    run = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=120)
+def cli(args, *, cwd=project, expected=0, env=None):
+    run = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=120, env=env)
     assert run.returncode == expected, (args, run.returncode, run.stdout, run.stderr)
     return run.stdout
 
@@ -103,6 +106,7 @@ def slice_for(base, changes):
     return dict(
         api_version=base["api_version"], minimum_version=base["minimum_version"], request=base["request"],
         toolchain=base["toolchain"], changes=changes, nodes=nodes,
+        pipeline_switch=base["pipeline_switch"],
         records=[record for key, record in records.items() if key in dirty],
         boundary=list(boundary.values()),
         libraries=[{name: records[key][name] for name in ("key", "self_input_key")} for key in libraries - dirty],
@@ -110,7 +114,7 @@ def slice_for(base, changes):
         entry_sources=[row for row in base["entry_sources"] if row["file"]["path"] in changed],
     )
 
-def incremental(base, changes, *targets):
+def incremental(base, changes, *targets, env=None):
     sparse = work / "sparse"
     sparse.mkdir(exist_ok=True)
     base_slice = slice_for(base, changes)
@@ -118,13 +122,16 @@ def incremental(base, changes, *targets):
     paths = []
     for change in changes:
         path = Path(change["path"])
-        if path.is_file():
+        if path.is_symlink() or path.is_file():
             dest = sparse / path
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(path.read_bytes())
+            if path.is_symlink():
+                dest.symlink_to(path.resolve())
+            else:
+                dest.write_bytes(path.read_bytes())
             paths.append(dest)
     try:
-        result = cli([*planner, "--base-slice", str(base_path), *targets], cwd=sparse)
+        result = cli([*planner, "--base-slice", str(base_path), *targets], cwd=sparse, env=env)
         return json.loads(result), base_slice
     finally:
         for path in paths:
@@ -172,6 +179,7 @@ def compare(edits, expected_nodes, run_targets, *, failing=False, leaf_only=Fals
                 assert node["deps_key"] == by_name(base)[name]["deps_key"]
         for name, node in by_name(delta).items():
             assert node == by_name(cold)[name], name
+        assert [row["key"] for row in delta["records"]] == [row["key"] for row in sliced["records"]]
         all_cold_records = {row["key"]: row for row in cold["records"]}
         for row in delta["records"]:
             assert row == all_cold_records[row["key"]], row["key"]
@@ -223,16 +231,62 @@ structural(parent, lambda text: text.replace("Libs LocalLib\n", ""))
 structural(parent, lambda text: text.replace("val _ = Option.map;", "val _ = List.map;"))
 structural(parent, lambda text: text.replace("val _ = Option.map;\n", ""))
 structural(parent, lambda text: text.replace("../data/input", "../data/other"))
+structural(parent, lambda text: text.replace('holbuild_extra_outputs [];', 'holbuild_extra_outputs [""];'))
 
 for path, kind, reason in (
     ("src/Added.sml", "added", "file_added"),
     (left, "deleted", "file_deleted"),
     ("holproject.toml", "modified", "manifest_changed"),
+    ("holbuild.toml", "modified", "manifest_changed"),
     (".holconfig.toml", "modified", "config_changed"),
     ("data/input", "modified", "extra_input_changed"),
 ):
     result, _ = incremental(base, [dict(path=path, kind=kind)])
     assert result == dict(api_version=2, type="fallback", reason=reason, path=path), result
+
+pipeline_off = {**os.environ, "HOLBUILD_PIPELINE": "off"}
+result, _ = incremental(base, edited(left), env=pipeline_off)
+assert result == dict(api_version=2, type="fallback", reason="pipeline_changed", path=None), result
+
+source = Path(left)
+original = source.read_bytes()
+linked = work / "linked.sml"
+linked.write_bytes(original)
+source.unlink()
+source.symlink_to(linked)
+try:
+    result, _ = incremental(base, edited(left))
+    assert result == dict(api_version=2, type="fallback", reason="file_kind_changed", path=left), result
+finally:
+    source.unlink()
+    source.write_bytes(original)
+
+extra = Path("data/input")
+original_extra = extra.read_bytes()
+source = Path(lib)
+original = source.read_text()
+extra.unlink()
+extra.symlink_to(source.resolve())
+try:
+    symlink_base = plan()
+    source.write_text(comment(original))
+    result, _ = incremental(symlink_base, edited(lib))
+    assert result == dict(api_version=2, type="fallback", reason="extra_input_changed", path=lib), result
+finally:
+    source.write_text(original)
+    extra.unlink()
+    extra.write_bytes(original_extra)
+
+source = Path(left)
+original = source.read_text()
+try:
+    source.write_text(comment(original))
+    base_path.write_text(json.dumps(slice_for(base, edited(left))))
+    result = json.loads(cli([*planner, "--base-slice", str(base_path)], cwd=project / "src"))
+    assert result["type"] == "delta", result
+    assert by_name(result)["LeftTheory"] == by_name(plan())["LeftTheory"]
+finally:
+    source.write_text(original)
 
 stale_toolchain = dict(base, toolchain=dict(base["toolchain"], exact_key="0" * 64))
 result, _ = incremental(stale_toolchain, edited(left))

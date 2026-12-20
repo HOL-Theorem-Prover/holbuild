@@ -23,7 +23,8 @@ local
   structure Deps = HolbuildDependencies
   structure Path = OS.Path
 
-  fun dependency_facts ({deps, headers} : Deps.analysis) = HolbuildPlanRecord.deps_fields deps @ headers
+  fun dependency_facts ({deps = {loads, uses, extra_deps, extra_outputs, holdep_mentions}, headers} : Deps.analysis) =
+    [loads, uses, extra_deps, extra_outputs, holdep_mentions, headers]
 
   val switches = Options.theory_run_flags
 
@@ -218,6 +219,16 @@ fun render_tables tc project options plan theory_key keys entry_plan =
         (Binarymap.mkDict String.compare) records
     val guards = List.foldl (fn ((path, reason), acc) => Binarymap.insert (acc, path, reason))
       guards (List.concat (map generator_guards (Plan.analysis_packages (Plan.analysis_state plan))))
+    fun guard_target (path, reason, table) =
+      let
+        val abs = absolute path
+        val target = OS.FileSys.fullPath abs
+          handle error as OS.SysErr (_, SOME err) =>
+            if err = Posix.Error.noent orelse err = Posix.Error.notdir then abs else raise error
+      in
+        if abs = target then table else Binarymap.insert (table, display_path target, reason)
+      end
+    val guards = Binarymap.foldl guard_target guards guards
     fun load_table ({key, modules, owners} : Descriptor.load_index) =
       let fun rows entries = Schema.array (map (fn (name, row) => string_array [name, row]) entries)
       in Schema.object [JSON.json_string_field "key" key, Schema.field "modules" (rows modules),
@@ -245,6 +256,7 @@ fun render request tc theories project exact_key planned =
     result "plan"
       ([JSON.json_string_field "minimum_version" HolbuildVersion.version,
         Schema.field "request" (string_array request),
+        JSON.json_bool_field "pipeline_switch" (LocalBuild.pipeline_switched_on ()),
         JSON.json_object_field "toolchain"
           [JSON.json_string_field "git" (HolbuildRemoteCacheConfig.node_identity git),
            JSON.json_string_field "rev" rev,
@@ -288,21 +300,27 @@ fun modified_paths guards changes =
         case Binarymap.peek (table, path) of
             SOME {reason, ...} => fallback reason path
           | NONE =>
-              case Path.file path of
-                  "holproject.toml" => fallback "manifest_changed" path
-                | ".holconfig.toml" => fallback "config_changed" path
-                | "Holmakefile" => fallback "manifest_changed" path
-                | _ =>
-                    case change of
-                        Records.Modified _ => path
-                      | Records.Added _ => fallback "file_added" path
-                      | Records.Deleted _ => fallback "file_deleted" path
+              let val name = Path.file path
+              in
+                if name = ".holconfig.toml" then fallback "config_changed" path
+                else if name = "Holmakefile" orelse
+                        List.exists (fn manifest => manifest = name) HolbuildManifestUtil.manifest_filenames
+                then fallback "manifest_changed" path
+                else
+                  case change of
+                      Records.Modified _ => path
+                    | Records.Added _ => fallback "file_added" path
+                    | Records.Deleted _ => fallback "file_deleted" path
+              end
       end
   in map path_of changes end
 
 fun refresh_sources tc paths expected =
   let
-    val root = HolbuildProject.source_dir ()
+    val search = HolbuildProject.source_dir ()
+    val root = case HolbuildProject.find_manifest_from search of
+                   SOME manifest => Path.dir manifest
+                 | NONE => search
     fun collect (facts : Records.facts, table) =
       let val path = #path (source_file facts)
       in case Binarymap.peek (table, path) of
@@ -318,7 +336,11 @@ fun refresh_sources tc paths expected =
               SOME value => value
             | NONE => fallback "unindexed_file_changed" path
         val source_path = Path.concat (root, path)
-        val _ = if OS.FileSys.access (source_path, []) then () else fallback "file_deleted" path
+        val stat = Posix.FileSys.lstat source_path
+          handle error as OS.SysErr (_, SOME err) =>
+            if err = Posix.Error.noent orelse err = Posix.Error.notdir then fallback "file_deleted" path
+            else raise error
+        val _ = if Posix.FileSys.ST.isReg stat then () else fallback "file_kind_changed" path
         val hash = HolbuildHash.file_sha256 source_path
       in ({source_path = source_path, source_hash = hash}, before_edit) end
     val requested = map request paths
@@ -362,7 +384,7 @@ fun refresh_records hashes boundary records =
             let
               val source_hash =
                 case fresh of SOME f => #sha256 (source_file f)
-                            | NONE => invalid "an affected action requires its source hash"
+                            | NONE => fallback "toolchain_source_affected" ""
             in Plan.action_keys_from_template template
                  {inputs = input_lines, source_hash = source_hash, input_key_of = parent} end
           else {input_key = input_key, self_input_key = self_input_key}
@@ -432,6 +454,7 @@ fun incremental holdir flags request jobs path =
          boundary, libraries, ...} = slice
     val _ = if minimum_version = HolbuildVersion.version then () else fallback "planner_changed" ""
     val _ = if #request slice = request then () else fallback "request_changed" ""
+    val _ = if #pipeline_switch slice = LocalBuild.pipeline_switched_on () then () else fallback "pipeline_changed" ""
     val paths = modified_paths guards changes
     val kernel_variant = HolbuildCliProjectContext.command_kernel flags
     val chosen = acquire NONE holdir {git = #git base_tc, rev = #rev base_tc, kernel_variant = kernel_variant}

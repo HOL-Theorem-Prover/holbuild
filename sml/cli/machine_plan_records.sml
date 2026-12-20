@@ -1,6 +1,6 @@
 structure HolbuildMachinePlanRecords : sig
   type file = {path : string, sha256 : string}
-  type facts = {file : file, dependencies : string list}
+  type facts = {file : file, dependencies : string list list}
   type source =
     {key : string, kind : string, facts : facts option, extra_inputs : file list,
      edges : string list, template : HolbuildBuildPlan.action_template, input_lines : string list,
@@ -15,7 +15,8 @@ structure HolbuildMachinePlanRecords : sig
   type ancestor = {key : string, input_key : string, edges : string list option}
   type guard = {path : string, reason : string}
   type slice =
-    {minimum_version : string, request : string list, toolchain : toolchain, changes : change list,
+    {minimum_version : string, request : string list, toolchain : toolchain, pipeline_switch : bool,
+     changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
      boundary : ancestor list, libraries : (string * string) list}
   val version : int
@@ -39,7 +40,7 @@ struct
   val version = 2
 
   type file = {path : string, sha256 : string}
-  type facts = {file : file, dependencies : string list}
+  type facts = {file : file, dependencies : string list list}
   type source =
     {key : string, kind : string, facts : facts option, extra_inputs : file list,
      edges : string list, template : Plan.action_template, input_lines : string list,
@@ -54,13 +55,14 @@ struct
   type ancestor = {key : string, input_key : string, edges : string list option}
   type guard = {path : string, reason : string}
   type slice =
-    {minimum_version : string, request : string list, toolchain : toolchain, changes : change list,
+    {minimum_version : string, request : string list, toolchain : toolchain, pipeline_switch : bool,
+     changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
      boundary : ancestor list, libraries : (string * string) list}
 
   fun file ({path, sha256} : file) = Out.object [str "path" path, str "sha256" sha256]
   fun facts ({file = input, dependencies} : facts) =
-    Out.object [field "file" (file input), strings "dependencies" dependencies]
+    Out.object [field "file" (file input), field "dependencies" (arr (map (arr o map Out.string) dependencies))]
 
   fun template ({head, before_inputs, after_inputs, deps} : Plan.action_template) =
     let
@@ -135,7 +137,7 @@ struct
 
   fun parse_facts item : facts =
     let val get = member item
-    in {file = parse_file (get "file"), dependencies = texts (get "dependencies")} end
+    in {file = parse_file (get "file"), dependencies = map texts (array (get "dependencies"))} end
 
   fun parse_template item : Plan.action_template =
     let
@@ -210,6 +212,7 @@ struct
       {minimum_version = text (get "minimum_version"), request = texts (get "request"),
        toolchain = {git = text (tc "git"), rev = text (tc "rev"), exact_key = digest (tc "exact_key"),
                     theory_key = digest (tc "theory_key"), runtime = digest (tc "heap_runtime")},
+       pipeline_switch = boolean (get "pipeline_switch"),
        changes = map parse_change (array (get "changes")), guards = map parse_guard (array (get "guards")),
        entry_sources = map parse_facts (array (get "entry_sources")),
        records = map parse_source (array (get "records")), nodes = map parse_theory (array (get "nodes")),

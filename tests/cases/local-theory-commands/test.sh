@@ -111,7 +111,7 @@ def plan(file):
     assert len(lines) == 1, lines
     graph = json.loads(lines[0])
     assert set(graph) == {"api_version", "type", "minimum_version", "toolchain", "request",
-                          "nodes", "records", "entry_sources", "guards", "load_index"}
+                          "nodes", "records", "entry_sources", "guards", "load_index", "pipeline_switch"}
     assert graph["api_version"] == 2 and graph["type"] == "plan"
     assert re.fullmatch(r"\d+\.\d+\.\d+", graph["minimum_version"])
     toolchain = graph["toolchain"]
