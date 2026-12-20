@@ -204,19 +204,16 @@ struct
 
   fun read_slice path : slice =
     let
+      fun with_source input read =
+        (read input before JSONParser.close input)
+        handle error => (JSONParser.close input; raise error)
       fun parse input =
         let
-          fun complete () =
-            let
-              val value = JSONParser.parse input
-              val (tail, _) = valOf (!input)
-              val _ = if CharVector.all Char.isSpace (#1 (TextIO.StreamIO.inputAll tail)) then ()
-                      else raise Fail "unexpected text after base slice"
-            in value end
-        in
-          (complete () before JSONParser.close input)
-          handle error => (JSONParser.close input; raise error)
-        end
+          val value = JSONParser.parse input
+          val (tail, _) = valOf (!input)
+          val _ = if CharVector.all Char.isSpace (#1 (TextIO.StreamIO.inputAll tail)) then ()
+                  else raise Fail "unexpected text after base slice"
+        in value end
       (* The vendored reader rejects literal DEL, which JSON strings allow.
          Leave existing escape sequences for the reader to validate. *)
       fun escape_del raw =
@@ -233,13 +230,20 @@ struct
                       ("\\u007f" :: String.substring (raw, start, i - start) :: pieces)
                 | _ => scan start (i + 1) pieces
         in scan 0 0 [] end
-      fun read () =
-        parse (JSONParser.openFile path)
+      fun read input =
+        parse input
         handle error as Fail message =>
           if String.isSuffix ": non-printing ASCII character" message then
-            parse (JSONParser.openString (escape_del (HolbuildFileUtil.read_text path)))
+            let
+              (* A failed parse leaves the source at the original position. *)
+              val (start, _) = valOf (!input)
+              val stream = TextIO.mkInstream start
+              val _ = input := NONE
+              val raw = HolbuildFileUtil.read_text_and_close stream
+            in with_source (JSONParser.openString (escape_del raw)) parse end
           else raise error
-      val json = read () handle Fail message => bad message | IO.Io _ => bad ("cannot read " ^ path)
+      val json = with_source (JSONParser.openFile path) read
+        handle Fail message => bad message | IO.Io _ => bad ("cannot read " ^ path)
       val get = member json
       val _ = if integer (get "api_version") = version then () else bad "unsupported api_version"
       val tc = member (get "toolchain")

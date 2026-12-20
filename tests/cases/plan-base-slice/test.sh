@@ -61,8 +61,10 @@ base_path = work / "base.json"
 descriptor = work / "descriptor"
 project = Path.cwd()
 
-def cli(args, *, cwd=project, expected=0, env=None):
-    run = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=120, env=env)
+def cli(args, *, cwd=project, expected=0, env=None, input_text=None):
+    run = subprocess.run(
+        args, cwd=cwd, capture_output=True, text=True, timeout=120, env=env, input=input_text,
+    )
     assert run.returncode == expected, (args, run.returncode, run.stdout, run.stderr)
     return run.stdout
 
@@ -119,11 +121,12 @@ def slice_for(base, changes):
         entry_sources=[row for row in base["entry_sources"] if row["file"]["path"] in changed],
     )
 
-def incremental(base, changes, *targets, env=None, ensure_ascii=True):
+def incremental(base, changes, *targets, env=None, ensure_ascii=True, stdin=False):
     sparse = project / "sparse"
     sparse.mkdir(exist_ok=True)
     base_slice = slice_for(base, changes)
-    base_path.write_text(json.dumps(base_slice, ensure_ascii=ensure_ascii), encoding="utf-8")
+    payload = json.dumps(base_slice, ensure_ascii=ensure_ascii)
+    base_path.write_text(payload, encoding="utf-8")
     paths = []
     for change in changes:
         path = Path(change["path"])
@@ -136,7 +139,11 @@ def incremental(base, changes, *targets, env=None, ensure_ascii=True):
                 dest.write_bytes(path.read_bytes())
             paths.append(dest)
     try:
-        result = cli([*planner, "--base-slice", str(base_path), *targets], cwd=sparse, env=env)
+        path = "/dev/stdin" if stdin else str(base_path)
+        result = cli(
+            [*planner, "--base-slice", path, *targets], cwd=sparse, env=env,
+            input_text=payload if stdin else None,
+        )
         return json.loads(result), base_slice
     finally:
         for path in paths:
@@ -253,12 +260,12 @@ def check_del_input():
         script.write_text(comment(script.read_text()))
         updated = plan()
         records = {row["key"]: row for row in updated["records"]}
-        for ensure_ascii in (True, False):
-            result, _ = incremental(cold, edited(parent), ensure_ascii=ensure_ascii)
+        for ensure_ascii, stdin in ((True, False), (False, False), (False, True)):
+            result, sliced = incremental(cold, edited(parent), ensure_ascii=ensure_ascii, stdin=stdin)
             assert ("\x7f" in base_path.read_text(encoding="utf-8")) == (not ensure_ascii)
             assert result["type"] == "delta", result
             assert by_name(result) == by_name(updated)
-            assert all(records[row["key"]] == row for row in result["records"])
+            assert result["records"] == [records[row["key"]] for row in sliced["records"]]
     finally:
         for path in paths:
             path.unlink()
