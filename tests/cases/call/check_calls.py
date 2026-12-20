@@ -212,6 +212,8 @@ if module_heaps:
 for target, name, passes in builds:
     log = root / name
     assert (marked_build(target, log).wait(timeout=60) == 0) == passes, log.read_text()
+if module_heaps:
+    [theory_module] = (cache / "theory-modules").glob("*/*-Parent-*.pmo")
 
 module = put_blob((root / "CallTest.pmo").read_bytes())
 [failed] = handles("fail.log", "failed")
@@ -359,18 +361,20 @@ assert "from: failed-prefix checkpoint" in resume.stdout + resume.stderr, resume
 with call(second, "scan") as child:
     check(child, "stale")
 
-def finished_scan(*flags: str) -> list[dict]:
+def finished_scan(*flags: str, output_dir: Path = project) -> list[dict]:
     completed = subprocess.run(
-        [binary, "--json", "build", "--probes-may-follow", "--force=theory", "--scan-failures", "5", *flags, "ScanTheory"],
-        cwd=project, text=True, capture_output=True, timeout=60,
+        [binary, "--json", "--source-dir", project, "build", "--probes-may-follow", "--force=theory",
+         "--scan-failures", "5", *flags, "ScanTheory"],
+        cwd=output_dir, text=True, capture_output=True, timeout=60,
     )
     assert completed.returncode == 1, completed
     return [json.loads(line) for line in completed.stdout.splitlines()]
 
 
 def second_point(events: list[dict]) -> str:
-    [point] = [event["handle"] for event in events if event["event"] == "point_ready" and event["failure_index"] == 1]
-    return point
+    points = [event["handle"] for event in events if event["event"] == "point_ready" and event["failure_index"] == 1]
+    assert len(points) == 1, events
+    return points[0]
 
 
 scan_source.write_text(scan_script.lstrip())
@@ -444,22 +448,32 @@ assert first_generation.read_bytes() == first_manifest
 assert all(hashlib.sha256((first_generation.parent / state).read_bytes()).digest() == digest
            for state, digest in state_hashes.items())
 
-if linux:
-    before_streamed = second_point(finished_scan())
+def queued_verdict_expires_scan(*, force: bool) -> None:
     scan_source.write_text(passing_source)
     plan = json.loads(subprocess.check_output([binary, "plan", "--json", "ScanTheory"], cwd=project))
     key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ScanTheory")
     event_log = root / "verdict-events"
     command = [binary, "run-theory", "--target", "ScanTheory", "--input-key", key, "--event-fd", "1"]
+    if force:
+        command.append("--force=theory")
+    run_lock = project / ".holbuild/dep/call/src/ScanScript.sml.key.run.lock"
     verdict_lock = scan_store / "verdict.lock"
-    with verdict_lock.open("a+") as lock, event_log.open("w") as output:
-        fcntl.lockf(lock, fcntl.LOCK_EX)
+    with run_lock.open("a+") as gate, verdict_lock.open("a+") as lock, event_log.open("w") as output:
+        fcntl.lockf(gate, fcntl.LOCK_EX)
         with subprocess.Popen(command, cwd=project, stdout=output) as run:
-            def waiting_for_verdict_lock() -> bool:
-                return any(fd.resolve() == verdict_lock for fd in Path(f"/proc/{run.pid}/fd").iterdir())
+            def waiting_for(path: Path) -> bool:
+                return any(fd.resolve() == path for fd in Path(f"/proc/{run.pid}/fd").iterdir())
 
             try:
-                wait_until(waiting_for_verdict_lock, run, event_log)
+                wait_until(lambda: waiting_for(run_lock), run, event_log)
+                scan_source.write_text(scan_script.lstrip())
+                before_streamed = second_point(finished_scan(output_dir=other_output))
+                fcntl.lockf(lock, fcntl.LOCK_EX)
+            finally:
+                scan_source.write_text(passing_source)
+                fcntl.lockf(gate, fcntl.LOCK_UN)
+            try:
+                wait_until(lambda: waiting_for(verdict_lock), run, event_log)
                 assert '"type":"verdict"' not in event_log.read_text(), event_log.read_text()
             finally:
                 fcntl.lockf(lock, fcntl.LOCK_UN)
@@ -469,7 +483,12 @@ if linux:
             assert run.wait(timeout=30) == 0, event_log.read_text()
     events = [json.loads(line) for line in event_log.read_text().splitlines()]
     [verdict] = [event for event in events if event["type"] == "verdict"]
-    assert verdict["ok"] and verdict["hol_started_at_ms"] is None, verdict
+    assert verdict["ok"] and (verdict["hol_started_at_ms"] is not None) == force, verdict
+
+
+if linux:
+    queued_verdict_expires_scan(force=True)
+    queued_verdict_expires_scan(force=False)
 
 
 def check_saved_points(*, tmpdir: str | None = None) -> None:
@@ -912,7 +931,6 @@ phases = json.loads(record.read_text())["client_phases"]
 assert waiting["ended_at_ms"] > waiting["started_at_ms"], waiting
 
 if module_heaps:
-    [theory_module] = (cache / "theory-modules").glob("*/*-Parent-*.pmo")
     assert any(
         row.startswith("module ") and row.endswith(" " + theory_module.name)
         for row in ready.read_text().splitlines()

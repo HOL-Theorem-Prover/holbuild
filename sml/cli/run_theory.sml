@@ -261,6 +261,7 @@ local
       val notified = ref false
       datatype verdict_state = AwaitingVerdict | PassingVerdict | FailingVerdict of Failure.action_failure
       val verdict = ref AwaitingVerdict
+      val locked_started = ref (0 : LargeInt.int)
       val event_lock = Mutex.mutex ()
       fun locked f =
         (Mutex.lock event_lock;
@@ -327,7 +328,11 @@ local
           if isSome started then Diagnostics.merge_phases (Diagnostics.hol_log_phases early path started (Option.map #ended outcome))
           else []
         end
-      fun send_verdict phases handles proof_us failed detail scan =
+      fun record_locked_verdict () =
+        case operation of
+            Build _ => Actions.record_local_scan_verdict project node (!locked_started)
+          | Probe _ => ()
+      fun send_verdict record_verdict phases handles proof_us failed detail scan =
         let
           val {started, launched_at, ...} = !(!observation)
           fun resume [] = NONE
@@ -346,9 +351,7 @@ local
              List.mapPartial (fn (name, value) => if value > 0 then SOME (name, LargeInt.fromInt value) else NONE)
                [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)])
         in
-          (case operation of
-               Build _ => Actions.record_local_scan_verdict project node (Time.toMicroseconds start)
-             | Probe _ => ());
+          record_verdict ();
           send "verdict"
             ([Status.json_bool_field "ok" (not (isSome failed)),
              Wire.field "failure" (Wire.nullable Wire.string (Option.map kind failed)),
@@ -369,7 +372,7 @@ local
         let
           val text = if marked andalso isSome (#started (!(!observation))) then (Base.read_text log handle IO.Io _ => "") else ""
         in
-          send_verdict (observed_phases false log) (getOpt (Base.probe_handle_block text, []))
+          send_verdict record_locked_verdict (observed_phases false log) (getOpt (Base.probe_handle_block text, []))
             (proof_time (getOpt (Base.proof_execution_rows text, []))) failure detail scan
         end
       fun output_fields manifest export_ms =
@@ -551,7 +554,7 @@ local
                     handle e => (TextIO.closeOut log; raise e)) before TextIO.closeOut log
                 in
                   if OS.Process.isSuccess status andalso Storage.file_exists ready then
-                    (send_verdict [] [] NONE NONE "" NONE; 0)
+                    (send_verdict (fn () => ()) [] [] NONE NONE "" NONE; 0)
                   else if Posix.Process.fromStatus status = Posix.Process.W_EXITSTATUS 0w4 andalso
                           not (Storage.file_exists ready)
                   then raise Options.Error "the inputs or environment have changed since the probe point was saved"
@@ -694,8 +697,8 @@ local
                 then () else need_dependencies ()
               val _ = if passed then prepare_export parents else ()
             in Deps.refresh view; verified := true end
-          fun proved _ ({log, handles, executions, parents, failure, scan} : Actions.verdict_event) =
-            if marked andalso isSome failure then ()
+          fun proved record_verdict ({log, handles, executions, parents, failure, scan} : Actions.verdict_event) =
+            if marked andalso isSome failure then record_verdict ()
             else let
               val _ = check ()
               val _ = if !verified orelse parents_match NONE parents then ()
@@ -711,7 +714,7 @@ local
                         let val (cause, msg) = Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
                         in (SOME cause, msg) end
             in
-              send_verdict (observed_phases true log) handles
+              send_verdict record_verdict (observed_phases true log) handles
                 (proof_time (String.tokens (fn c => c = #"\n") executions)) failed detail scan;
               if isSome failed then () else export_start := SOME (Time.now ())
             end
@@ -946,7 +949,7 @@ local
                           else abandon "staged theory no longer matches its final parents"
                   val phases = observed_phases false log
                   val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
-                  val _ = send_verdict phases [] NONE NONE "" NONE
+                  val _ = send_verdict record_locked_verdict phases [] NONE NONE "" NONE
                   val export_started = Time.now ()
                   val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
                   val _ = Actions.install_theory_stage check false policy
@@ -1081,7 +1084,8 @@ local
           end
     in
       lock_theory node (fn () =>
-        (check ();
+        (locked_started := Time.toMicroseconds (Time.now ());
+         check ();
          case operation of
              Build edit_base => build edit_base
            | Probe (point, script) => (restore_deps (); run_probe point script))
