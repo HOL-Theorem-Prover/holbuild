@@ -19,6 +19,7 @@ struct
   open Theory
   fun parents name = (parent_reads := !parent_reads + 1; Theory.parents name)
 end;
+datatype preloaded_layout = rows | columns;
 val _ = List.app load ["probe_points_runtime.sml", "diagnostic_limits.sml", "proof_ir_types.sml",
                        "tactic_compat_runtime.sml", "proof_runtime.sml"];
 
@@ -49,14 +50,22 @@ val _ =
 
 val expected_parents = map (fn name => name ^ " " ^ Theory.hash name) (Theory.parents "-");
 val before_finish = !parent_reads;
-fun report_parents rows =
-  if rows = expected_parents then () else raise Fail "incorrect verdict parents";
-val _ = HolbuildProbePoints.finish_edit_declarations report_parents (fn () => ());
+fun report_parents parent_rows =
+  if parent_rows = expected_parents then () else raise Fail "incorrect verdict parents";
+val report_order = ref ([] : string list);
+val _ = HolbuildProbePoints.finish_edit_declarations
+  (fn parent_rows => (report_parents parent_rows; report_order := "report" :: !report_order))
+  (fn () =>
+    if !report_order = ["report"] andalso not (String.isSuffix "complete\n" (evidence ())) then
+      report_order := "clock" :: !report_order
+    else raise Fail "script end was marked outside the verdict evidence boundary");
+val finished_evidence = evidence ();
 val _ = HolbuildProbePoints.finish_declarations ();
 val _ =
-  if !parent_reads = before_finish + 1 andalso
-     evidence () = elapsed ^ String.concatWith "\t" ("parents" :: "10" :: expected_parents) ^ "\n" ^
-       String.concatWith "\t" ("final-parents" :: expected_parents) ^ "\ncomplete\n"
+  if !report_order = ["clock", "report"] andalso !parent_reads = before_finish + 1 andalso
+     finished_evidence = elapsed ^ String.concatWith "\t" ("parents" :: "10" :: expected_parents) ^ "\n" ^
+       String.concatWith "\t" ("final-parents" :: expected_parents) ^ "\ncomplete\n" andalso
+     evidence () = finished_evidence
   then ()
   else raise Fail "the passing verdict and final declaration record did not share one parent read";
 
@@ -68,7 +77,7 @@ val _ = List.app (fn start => (HolbuildProbePoints.begin_declaration start (star
 val incomplete = evidence ();
 val reported = ref false;
 val _ = HolbuildProbePoints.finish_edit_declarations
-  (fn rows => (report_parents rows; reported := true)) (fn () => ());
+  (fn parent_rows => (report_parents parent_rows; reported := true)) (fn () => ());
 val _ =
   if size incomplete <= 256 andalso not (String.isSuffix "complete\n" incomplete) andalso
      evidence () = incomplete andalso !reported then ()

@@ -386,10 +386,10 @@ fun finish_declarations () = finish_declarations_with parents
 
 fun finish_edit_declarations write_parents mark_script_end =
   let
-    val rows = parents ()
-    val read_parents = if isSome (!declaration) then parents else fn () => rows
+    val holbuild_parent_snapshot = parents ()
+    val read_parents = if isSome (!declaration) then parents else fn () => holbuild_parent_snapshot
   in
-    write_parents rows;
+    write_parents holbuild_parent_snapshot;
     mark_script_end ();
     finish_declarations_with read_parents
   end
