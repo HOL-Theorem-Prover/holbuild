@@ -389,13 +389,13 @@ fun lease_charge open_file dir name =
           handle e => (close fd; raise e)
   end
 
-fun lease_names dir =
+fun names_with_prefix dir prefix =
   let
     val stream = OS.FileSys.openDir dir
     fun loop acc =
       case OS.FileSys.readDir stream of
           NONE => acc
-        | SOME name => loop (if String.isPrefix "lease-" name then name :: acc else acc)
+        | SOME name => loop (if String.isPrefix prefix name then name :: acc else acc)
   in
     (loop [] before OS.FileSys.closeDir stream)
     handle e => (OS.FileSys.closeDir stream; raise e)
@@ -411,21 +411,25 @@ fun reserved_bytes open_file dir =
          {reserved = reserved + #charge lease,
           starting = if #starting lease then starting + #charge lease else starting}
        end)
-    {reserved = 0, starting = 0} (lease_names dir)
+    {reserved = 0, starting = 0} (names_with_prefix dir "lease-")
 
 type lease = {path : string, fd : Posix.IO.file_desc}
 
-fun create_lease dir charge : lease =
-  let
-    val path = Path.concat(dir, "lease-" ^ HolbuildTempPath.suffix ())
-  in
-    case create_file path (Int.toString charge ^ "\n") of
-        NONE => create_lease dir charge
-      | SOME fd =>
-          (if try_lock path fd then {path = path, fd = fd}
-           else raise Error ("could not lock new lease " ^ path))
-          handle e => (close fd; remove_file path; raise e)
-  end
+val preparation_name = "lease-preparation"
+val waiter_prefix = "preparation-wait-"
+
+fun create_named_lease path charge : lease option =
+  case create_file path (Int.toString charge ^ "\n") of
+      NONE => NONE
+    | SOME fd =>
+        ((if try_lock path fd then SOME {path = path, fd = fd}
+          else raise Error ("could not lock new lease " ^ path))
+         handle e => (close fd; remove_file path; raise e))
+
+fun create_lease dir prefix charge =
+  case create_named_lease (Path.concat (dir, prefix ^ HolbuildTempPath.suffix ())) charge of
+      SOME lease => lease
+    | NONE => create_lease dir prefix charge
 
 (* Closes the parent's copy; never LOCK_UN, which would also unlock the
    child's inherited copy.  The child's group holds the lock until its last
@@ -435,7 +439,7 @@ fun release ({fd, ...} : lease) = close fd
 
 (* Wait carries why, for the status line. Busy means no admission check ran. *)
 datatype attempt = Admitted of lease * (Time.time * int) option | Wait of string | Busy
-datatype admission = Blocking | Try | Polling of (unit -> unit)
+datatype admission = Blocking | Try | Polling of (unit -> unit) | Preparation of int
 datatype pressure = Fits of int option | Short of int * string
 
 fun mib_text bytes = Int.toString (bytes div mib) ^ " MiB"
@@ -499,6 +503,17 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
           ((if try_lock (lock_path dir) fd then f () else Busy)
            before close fd) handle e => (close fd; raise e)
         end
+    val waiter = ref (NONE : lease option)
+    fun preparation_held () = #charge (lease_charge open_file dir preparation_name) > 0
+    fun ask_preparation_to_yield () =
+      if not (preparation_held ()) then ()
+      else
+        let
+          val _ = if isSome (!waiter) orelse mode_is_try () then ()
+                  else waiter := SOME (create_lease dir waiter_prefix 1)
+          val _ = Option.app close (create_file (Path.concat (dir, "preparation-yield")) "")
+        in () end
+    and mode_is_try () = case mode of Try => true | _ => false
     fun try () =
       lock (fn () =>
         let
@@ -515,22 +530,45 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
               fun limit room NONE = room | limit room (SOME bound) = Int.min (room, bound)
               fun grant cgroup live =
                 let
-                  val lease = create_lease dir charge
+                  val lease = create_lease dir "lease-" charge
                   val snapshot = if recording then SOME (Time.now (), Int.max (0, limit (limit spare cgroup) live)) else NONE
                 in Admitted (lease, snapshot) end
             in
-              if spare < charge then
-                Wait (mib_text reserved ^ " of " ^ mib_text budget ^ " reserved in " ^ dir)
-              else
-                case cgroup_pressure dir charge starting of
-                    Short (_, why) => Wait why
-                  | Fits cgroup =>
-                      if reserved = 0 andalso not recording then grant cgroup NONE
+              case mode of
+                  Preparation next_mb =>
+                    let
+                      val needed = charge + next_mb * mib
+                      fun fits (Fits _) = true | fits (Short _) = false
+                      val waiting = List.exists (fn name => #charge (lease_charge open_file dir name) > 0)
+                                        (names_with_prefix dir waiter_prefix)
+                    in
+                      if spare < needed orelse waiting orelse preparation_held () orelse
+                         not (fits (cgroup_pressure dir charge (starting + next_mb * mib))) orelse
+                         not (fits (live_pressure budget needed starting)) then Busy
                       else
-                        case live_pressure budget charge starting of
-                            Fits live => grant cgroup live
-                          | Short (room, why) =>
-                              if reserved = 0 then grant cgroup (SOME room) else Wait why
+                        (remove_file (Path.concat (dir, "preparation-yield"));
+                         case create_named_lease (Path.concat (dir, preparation_name)) charge of
+                             SOME lease => Admitted (lease, NONE)
+                           | NONE => Busy)
+                    end
+                | _ =>
+                    let
+                      val result =
+                      if spare < charge then
+                        Wait (mib_text reserved ^ " of " ^ mib_text budget ^ " reserved in " ^ dir)
+                      else
+                        case cgroup_pressure dir charge starting of
+                            Short (_, why) => Wait why
+                          | Fits cgroup =>
+                              if reserved = 0 andalso not recording then grant cgroup NONE
+                              else
+                                case live_pressure budget charge starting of
+                                    Fits live => grant cgroup live
+                                  | Short (room, why) =>
+                                      if reserved = 0 then grant cgroup (SOME room) else Wait why
+                    in
+                      case result of Wait _ => (ask_preparation_to_yield (); result) | _ => result
+                    end
             end
         end)
     fun loop waiting =
@@ -542,7 +580,7 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
              if waiting then (case mode of Blocking => HolbuildStatus.set_waiting_for_memory NONE | _ => ()) else ();
              SOME lease)
         | Busy =>
-            (case mode of Try => NONE
+            (case mode of Try => NONE | Preparation _ => NONE
              | _ => (check_not_stopped (); OS.Process.sleep coordinator_poll; loop waiting))
         | Wait why =>
             (case mode of Try => NONE
@@ -554,9 +592,13 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
                          (SOME ("needs " ^ mib_text charge ^ ", " ^ why))
                        | _ => ());
                  retry true)))
-    and retry waiting = (OS.Process.sleep (retry_delay ()); loop waiting)
+    and retry waiting =
+      (OS.Process.sleep (if isSome (!waiter) then Time.fromMilliseconds 5 else retry_delay ());
+       loop waiting)
+    fun clear_waiter () = Option.app (fn lease => (remove_file (#path lease); release lease)) (!waiter)
   in
-    loop false handle e => (HolbuildStatus.set_waiting_for_memory NONE; raise e)
+    (loop false before clear_waiter ())
+    handle e => (clear_waiter (); HolbuildStatus.set_waiting_for_memory NONE; raise e)
   end
 
 (* How many children this process has had admitted, and the milliseconds
@@ -613,6 +655,9 @@ fun reserve wait on_lease launch = reserve_with (open_existing false) (if wait t
 fun reserve_regular before_try launch =
   valOf (reserve_with (open_existing true) (Polling before_try) (fn _ => ()) launch)
 fun with_reservation launch = valOf (reserve true (fn _ => ()) launch)
+fun reserve_preparation next_mb launch =
+  if isSome (!settings) then reserve_with (open_existing true) (Preparation next_mb) (fn _ => ()) launch
+  else NONE
 end
 
 end

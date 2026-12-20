@@ -479,13 +479,17 @@ sig
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
      heap_key : string, declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts} -> state option
   type edit_state =
-    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list}
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list, reference : string}
   val with_edit_resume : slot -> string ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string, heap_key : string,
      declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts,
      theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list,
      parents_match : (string * string) list -> bool} ->
     (edit_state option -> 'a) -> 'a
+  val retain_prepared : slot -> {attempt : string, action : Base.theory_action, source : string,
+      base : string, restored : string list, deps_heap : string option, declaration : declaration,
+      path : string, parents : (string * string) list, timeouts : ProofSetup.proof_timeouts}
+      -> state option
   val accept_cached : slot -> {generation : string, deps_output_key : string, heap_key : string} ->
                       string -> WorkerInputs.action_spec -> bool
   val write : slot -> {generation : string, carry_previous : bool, attempt : string, inputs : inputs option,
@@ -878,7 +882,7 @@ struct
     in List.mapPartial point handles @ map (fn (start, reference) => saved start reference false) continuations end
 
   type edit_state =
-    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list}
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list, reference : string}
 
   fun with_edit_resume (slot as {store, ...} : slot) base
         {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeouts, theorem_checkpoints,
@@ -888,10 +892,10 @@ struct
         let
           val family = #family prior
           fun path sha = TheoryActions.store_path store family sha
-          fun resume_context (state as {boundary, files, parents, ...} : state) =
+          fun resume_context (state as {boundary, files, parents, reference, ...} : state) =
             let val {restored, deps_heap} = TheoryActions.checked_context_ancestry path files
             in SOME ({resume = TheoryActions.CheckedContext {boundary = boundary, chain = restored, deps_heap = deps_heap},
-                      modules = state_modules state, parents = parents} : edit_state)
+                      modules = state_modules state, parents = parents, reference = reference} : edit_state)
             end handle Base.Error _ => NONE
           fun context_resume () =
             let
@@ -923,7 +927,7 @@ struct
                               in (start, SOME {resume = TheoryActions.CheckedFailedPoint
                                 {start = start, chain = chain, deps_heap = deps_heap, timeouts = timeouts,
                                  source_name_key = source_name_key, continuation_ok = ok},
-                               modules = modules, parents = parents}) end
+                               modules = modules, parents = parents, reference = reference}) end
                             else best
                         | NONE => best
                     end handle CheckpointStorage.UnusableState _ => best
@@ -968,6 +972,46 @@ struct
           (update () before HolbuildFileLock.release lock)
           handle e => (HolbuildFileLock.release lock; raise e)
         end
+    end
+
+  fun retain_prepared (slot as {store, path = index} : slot)
+        {attempt, action, source, base, restored, deps_heap, declaration, path, parents, timeouts} =
+    let
+      val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = Path.concat (Path.dir index, ".write.lock")}
+      fun retain (record as {family, contexts, declarations, ...} : record) =
+        if #attempt record <> attempt orelse
+           List.exists (fn state => #boundary state = #boundary declaration) contexts then NONE
+        else
+          let
+            val publish = TheoryActions.checkpoint_publisher store family base
+            val saved = TheoryActions.store_checked_contexts store family publish source
+              {restored = restored, deps_heap = deps_heap}
+              [{start = #start declaration, boundary = #boundary declaration, path = path}]
+            fun commit ({start, boundary, prefix, state, files, modules} : TheoryActions.context_reference) =
+              let
+                val retained : state =
+                  {start = start, boundary = boundary, prefix = prefix_key action prefix,
+                   reference = state, kind = Context timeouts, deps_key = #deps_key record,
+                   deps_output_key = #deps_output_key record, parents = parents, files = files,
+                   modules = NewModules modules}
+                fun kept (d : declaration) =
+                  if #boundary d = boundary then
+                    {start = #start d, boundary = boundary, prefix = #prefix d,
+                     elapsed_us = #elapsed_us d, finished = #finished d, kept = true}
+                  else d
+                val merged : record =
+                  {input_key = #input_key record, attempt = attempt, source_hash = #source_hash record,
+                   family = family, inputs = #inputs record, runtime = #runtime record,
+                   deps_key = #deps_key record, deps_output_key = #deps_output_key record, heap_key = #heap_key record,
+                   preload_family = #preload_family record, prefix_complete = #prefix_complete record,
+                   declarations = map kept declarations, contexts = retained :: contexts, points = #points record}
+                val generation = valOf (CheckpointStorage.checked_generation false (Path.dir index))
+              in write_index index generation (#inputs record) merged; retained end
+          in Option.map (commit o #1) (List.getItem saved) end
+      fun update () = Option.mapPartial retain (read slot)
+    in
+      (update () before HolbuildFileLock.release lock)
+      handle e => (HolbuildFileLock.release lock; raise e)
     end
 
   fun trace_declarations generation ({prefix_complete, declarations, ...} : record) =

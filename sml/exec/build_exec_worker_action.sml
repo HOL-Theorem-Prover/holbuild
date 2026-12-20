@@ -897,6 +897,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = edit_scan := SOME scanned
       in (#spec assembled, tc) end
 
+    val used_edit_state = ref (NONE : string option)
+
     fun edit_result verdict decline detail =
       Option.app (fn ({request, admit_ms, emit} : Edit.observer) =>
         if !edit_answered then () else
@@ -941,7 +943,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   [Json.json_object_field "phases_ms"
                      (map (fn (name, ms) => "\"" ^ name ^ "\":" ^ LargeInt.toString (LargeInt.max (0, ms))) timings),
                    Json.json_int_field "executions" counts]] @
-                evidence @ Json.json_optional_string_field "reason" (Option.map Edit.reason decline) @
+                evidence @ Json.json_optional_string_field "used_state"
+                  (if List.exists (fn (phase, _) => phase = "resctxn" orelse phase = "resfpn") (!Actions.resume_steps)
+                   then !used_edit_state else NONE) @ Json.json_optional_string_field "reason" (Option.map Edit.reason decline) @
                 Json.json_optional_string_field "action" (if !input_key = "" then NONE else SOME (!input_key))) ^ "}"
 
           in
@@ -2059,7 +2063,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                  (Shared.Checked.recorded_parents evidence points))
                           then
                             case retain_preload () of
-                                SOME preload_family => Shared.Checked.write slot
+                                SOME preload_family =>
+                                  (Shared.Checked.write slot
                                   {generation = Actions.run_stamp start, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE}
                                                     (!marked_spec) spec (valOf (#deps checkpoints))),
@@ -2069,7 +2074,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
-                                   timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family}
+                                   timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family};
+                                   Option.app (fn ({request, emit, ...} : Edit.observer) =>
+                                     if not (#prepare request) orelse OS.Process.getEnv "HOLBUILD_REMOTE_EDIT_PREPARATION" <> SOME "1" then ()
+                                     else
+                                       ignore (Shared.Checked.with_record slot (fn current =>
+                                         if #attempt current <> attempt_id then ()
+                                         else ((!store_edit_spec) ();
+                                           emit "prepare-edit" ("{" ^ String.concatWith ","
+                                             [Json.json_string_field "file" source_hash,
+                                              Json.json_string_field "attempt" attempt_id,
+                                              Json.json_string_field "spec" (HolbuildHash.string_sha256 (!marked_spec))] ^ "}"))))) edit)
                               | NONE => Base.warn "not retaining the deps-loaded heap or its checked index: it doesn't match the verified preload"
                           else ()
                         end
@@ -2224,14 +2239,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   in
                     case picked of
                         NONE => replay ()
-                      | SOME ({resume, modules, parents, ...} : Shared.Checked.edit_state) =>
+                      | SOME ({resume, modules, parents, reference} : Shared.Checked.edit_state) =>
                           let
                             val started = Time.now ()
                             fun record_modules () = phases :=
                               ("editmodules", Time.toMilliseconds (Time.- (Time.now (), started))) :: !phases
                           in
                             HolbuildSavedPoint.with_modules check_cancelled NONE (Actions.resume_chain resume) modules
-                              (fn () => (record_modules (); start_parent_checks parents; execute (SOME resume)))
+                              (fn () => (record_modules (); used_edit_state := SOME reference; start_parent_checks parents; execute (SOME resume)))
                             handle HolbuildSavedPoint.Unavailable _ => (record_modules (); replay ())
                           end
                   end

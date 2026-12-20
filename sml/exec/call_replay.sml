@@ -9,6 +9,9 @@ structure HolbuildCallReplay : sig
      parents : HolbuildBuildExecRemoteClient.replay_parent_file list,
      locations : HolbuildCallRequest.location list, placeholders : bool, statement : string option} ->
     string -> (launch -> 'a) -> 'a
+  val prepare : HolbuildRemoteCache.t -> HolbuildToolchain.t ->
+    {spec : string, attempt : string, checkout : string option, file : string, next_charge_mb : int} ->
+    string -> (string -> unit) -> string
 end =
 struct
 
@@ -29,6 +32,8 @@ structure Path = OS.Path
 
 exception Stale
 exception RestoreFailed
+datatype preparation_step = End of string | Saved of LargeInt.int * LargeInt.int
+
 type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
                  publish : unit -> string list}
@@ -52,11 +57,10 @@ fun location_limit source place =
     | Request.Visit {declaration, ...} => declaration
     | Request.End => size source
 
-fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement} dir launch =
+fun stage_source check remote tc {spec = text, file, deps, parents} dir =
   let
     val root = Path.concat (dir, "action")
     val checkpoints = Path.concat (dir, "checkpoints")
-    val points = Path.concat (dir, "points")
     val spec = Inputs.parse_action_spec
       (fn sha => Inputs.fetch_spec_text_from remote {hash = sha, dst = Path.concat (dir, "deps-bundle")}) text
     val _ = Inputs.verify_action_spec_for (isSome remote) spec
@@ -83,20 +87,14 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                 root spec
             end
     val action = Inputs.spec_theory_action root spec (Worker.cutoff_context spec cutoff)
-    val _ = if #deps_key action = deps then () else raise Stale
+    val _ = if Option.getOpt (Option.map (fn key => #deps_key action = key) deps, true) then () else raise Stale
     val policy = Setup.without_checkpoints (Inputs.spec_policy spec)
     val _ = if Setup.probe_points_enabled policy then () else raise Stale
     val source = Base.read_text (#source_file action)
     val _ = if HolbuildHash.string_sha256 source = file then () else raise Stale
-    val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} =
-      Local.action_checkpoints tc policy checkpoints action source
-    val _ = List.app (fn place =>
-      case place of Request.End => ()
-      | _ => if List.exists (fn (start, _) => start = location_limit source place) (#spans declarations)
-             then () else raise Stale) locations
+    val analysis = Local.action_checkpoints tc policy checkpoints action source
     val stage = Actions.action_stage root action
     val _ = Actions.prepare_theory_stage false true true tc root action
-    val _ = Base.ensure_dir points
     fun scratch_file sha =
       let val path = Path.concat (dir, "scratch/" ^ sha)
       in Base.ensure_parent path; Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; path end
@@ -127,6 +125,20 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                       (Storage.share_store (HolbuildCache.cache_root ())) key tools)
       in tools end) (#tool_cache spec)
     val environment = Cache.theory_input_env {tools = tools, scratch = scratch}
+  in {root = root, checkpoints = checkpoints, spec = spec, cutoff = cutoff, action = action, policy = policy,
+      source = source, analysis = analysis, stage = stage, environment = environment} end
+
+fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement} dir launch =
+  let
+    val {root, checkpoints, cutoff, action, policy, source, analysis, stage, environment, ...} =
+      stage_source check remote tc {spec = text, file = file, deps = SOME deps, parents = parents} dir
+    val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} = analysis
+    val _ = List.app (fn place =>
+      case place of Request.End => ()
+      | _ => if List.exists (fn (start, _) => start = location_limit source place) (#spans declarations)
+             then () else raise Stale) locations
+    val points = Path.concat (dir, "points")
+    val _ = Base.ensure_dir points
     val family = Actions.probe_family deps file
     val cache = HolbuildCache.cache_root ()
     val store = Storage.share_store cache
@@ -253,5 +265,168 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
               end
       end
   in Storage.with_store_family_lease store family from_context end
+
+(* A completed save is private until the driver verifies it and appends it
+   to the same accepted revision's index. The worker may kill the group at
+   any point, including while Poly/ML is writing the next save. *)
+fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir report =
+  let
+    fun replay lease =
+      let
+        val {root, checkpoints, spec, cutoff, action, policy, source, analysis, stage, environment, ...} =
+          stage_source (fn () => ()) (SOME remote) tc {spec = text, file = file, deps = NONE, parents = []} dir
+        val {boundaries, theorem_checkpoints, termination_diagnostics, declarations, ...} = analysis
+        val cache = HolbuildCache.cache_root ()
+        val store = Storage.share_store cache
+        val deps_key = #deps_key action
+        val resident = Path.concat (cache, "action")
+        val _ = Base.ensure_dir resident
+        val heap_key = Shared.shared_heap_key tc resident action
+        val base = TC.base_state tc
+        val timeouts = Setup.proof_timeouts policy
+        val ends = map #2 (#spans declarations)
+        val points = Path.concat (stage, "preparation-evidence")
+        val evidence = Path.concat (points, "declarations")
+        val timing = Path.concat (stage, "preparation-save-us")
+        val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
+        val generated = Path.concat (stage, Base.generated_script_file)
+        val start_script = Path.concat (stage, Base.script_start_file)
+        val preload = Path.concat (stage, "holbuild-preload.sml")
+        val _ = Base.write_plain_preload (map (Base.theory_load_line root) (#loads action)) preload
+        val config = Path.concat (stage, Base.probe_config_file)
+        val _ = Base.ensure_dir points
+        val _ = Base.ensure_dir checkpoints
+        val _ = Actions.write_probe_config (Setup.without_probes policy) false action
+          {probe_config = config, probe_store = store, probe_points_dir = points,
+           family = Actions.probe_family deps_key file, source_hash = file, probe_inputs = attempt, plumbing = [],
+           depth = "", boundaries = boundaries, termination_diagnostics = termination_diagnostics,
+           probe_attempt = attempt, lease = ""}
+        fun next_target contexts (rows : Checked.declaration list) =
+          let
+            val kept = foldl (fn (state : Checked.state, index) => Binarymap.insert (index, #boundary state, state))
+                             (Binarymap.mkDict Int.compare) contexts
+            fun choose _ _ [] = NONE
+              | choose anchor elapsed ((declaration : Checked.declaration) :: rest) =
+                  if not (#finished declaration) then NONE
+                  else
+                    case Binarymap.peek (kept, #boundary declaration) of
+                        SOME state => choose (SOME state) 0 rest
+                      | NONE =>
+                          let val spent = elapsed + #elapsed_us declaration
+                          in
+                            if spent > 100000 then SOME (anchor, declaration)
+                            else choose anchor spent rest
+                          end
+          in choose NONE 0 rows end
+        fun run_one slot (d : Checked.declaration) restored deps_heap parent before_byte =
+          let
+            val {start, boundary, ...} = d
+            val save = Path.concat (checkpoints, "prepared-" ^ Int.toString boundary ^ ".save")
+            val log = Path.concat (stage, "preparation-hol.log")
+            val _ = Base.remove_file evidence
+            val _ = Base.remove_file timing
+            val _ = Base.write_text generated
+              (Setup.instrumented_source NONE policy false (SOME timeout) (#source_name action)
+                (String.substring (source, 0, boundary)) before_byte
+                (List.filter (fn cp => #boundary cp <= boundary) theorem_checkpoints) []
+                (List.filter (fn t => #boundary t <= boundary) termination_diagnostics)
+                {spans = List.filter (fn (_, stop) => stop <= boundary) (#spans declarations),
+                 line_pragmas = List.filter (fn {offset, ...} => offset <= boundary) (#line_pragmas declarations)} ^
+               "\nval _ = HolbuildProbePoints.finish_declarations ();\n" ^
+               "val _ = let val began = Time.now () in\n" ^
+               "HolbuildCheckpointSaveRuntime.save_checkpoint {label = \"prepared_context\", default_share = false, " ^
+               "path = " ^ TC.sml_string save ^ ", ok_text = \"holbuild-prepared-context-v1\\n\", " ^
+               "depth = length (PolyML.SaveState.showHierarchy ())};\n" ^
+               "HolbuildRuntime.write_lines " ^ TC.sml_string timing ^
+               " [LargeInt.toString (Time.toMicroseconds (Time.- (Time.now (), began)))] end;\n")
+            val argv = ["env", Base.statement_error_env ^ "=1"] @ environment @
+              TC.theory_run_argv tc @ ["--noconfig", "--holstate", parent,
+                Path.concat (stage, "holbuild-child-policy.sml")] @
+              (if null restored then [preload] else []) @ [start_script]
+            fun launch run =
+              let
+                val shell = TC.child_script [] (SOME Cache.theory_child_oom_score) stage argv run log NONE
+                val child = HolbuildSpawn.with_launch_lock (fn () =>
+                  HolbuildProcessGroup.with_inherited lease (fn () => Unix.execute ("/bin/sh", ["-c", shell])))
+              in Unix.reap child end
+            val _ = HolbuildHolSharedCache.note_hol_start ()
+            val status = HolbuildActionSandbox.launch argv launch (fn status => status)
+          in
+            if not (OS.Process.isSuccess status andalso Storage.checkpoint_exists save) then
+              (Base.warn "the preparation child did not complete a context save"; NONE)
+            else
+              let
+                val parents = ref ([] : (string * string) list)
+                fun remember (SOME at) fields =
+                      if start = at then parents := map (fn text =>
+                        case String.fields (fn c => c = #" ") text of
+                            [name, hash] => (name, hash)
+                          | _ => raise Stale) fields else ()
+                  | remember NONE _ = ()
+                val rows = valOf (Base.read_declaration_timings evidence remember)
+                val elapsed = foldl (fn (d : HolbuildStatus.declaration_timing, acc) => #elapsed_us d + acc) 0 rows
+                val cost = valOf (LargeInt.fromString (Base.read_text timing))
+                val valid = Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec) (!parents)
+                val state =
+                  if not valid then NONE
+                  else Checked.retain_prepared slot
+                    {attempt = attempt, action = action, source = source, base = base, restored = restored,
+                     deps_heap = deps_heap, declaration = d, path = save, parents = !parents, timeouts = timeouts}
+              in
+                Option.map (fn (state : Checked.state) =>
+                  (report ("retained " ^ #reference state ^ " " ^ Position.toString (OS.FileSys.fileSize save));
+                   (elapsed, cost))) state
+              end
+          end
+        fun step slot replayed saved completed =
+          if completed andalso saved >= 3 * replayed then "finished"
+          else
+            case Checked.with_record slot (fn record =>
+              if #attempt record <> attempt orelse #source_hash record <> file orelse
+                 #heap_key record <> SOME heap_key orelse #deps_key record <> deps_key orelse
+                 Option.map #deps_output_key cutoff <> SOME (#deps_output_key record) then End "stale"
+              else
+                let
+                  val contexts = Checked.replay_contexts slot record
+                    {action = action, source = source, first_changed = size source, deps_output_key = #deps_output_key record,
+                     heap_key = heap_key, declaration_ends = ends, requested_timeouts = timeouts}
+                  fun run (anchor, declaration) =
+                    case anchor of
+                        SOME state =>
+                          let
+                            val {restored, deps_heap} =
+                              Actions.checked_context_ancestry (Actions.store_path store (#family record)) (#files state)
+                          in
+                            HolbuildSavedPoint.with_modules (fn () => ()) NONE (rev restored) (Checked.state_modules state)
+                              (fn () => run_one slot declaration restored deps_heap (hd restored) (#boundary state))
+                          end
+                      | NONE =>
+                          let
+                            val context = Cache.toolchain_base_context tc
+                            val path = Storage.deps_loaded_path (Actions.action_checkpoint_base checkpoints action) deps_key
+                            fun restore family =
+                              Local.restore_local_heap ignore (Local.host_heap_location store family) context checkpoints action
+                          in
+                            HolbuildCache.with_module_store_pin (Base.module_store tc) (fn () => ()) (fn () =>
+                              case Option.mapPartial restore (#preload_family record) of
+                                  SOME _ => run_one slot declaration (Actions.saved_chain [] path) (SOME path) path 0
+                                | NONE => run_one slot declaration [] NONE base 0)
+                          end
+                in
+                  case next_target contexts (#declarations record) of
+                      NONE => End (if completed then "finished" else "unused")
+                    | SOME target =>
+                        case run target of
+                            NONE => End "stale"
+                          | SOME times => Saved times
+                end) of
+                SOME (Saved (elapsed, cost)) => step slot (replayed + elapsed) (saved + cost) true
+              | SOME (End result) => result
+              | NONE => "stale"
+        val identity = {package = #package action, relative_path = #relative_path action}
+      in Checked.with_slot cache checkout identity (fn slot => step slot 0 0 false) end
+  in
+    Option.getOpt (HolbuildMachineMemory.reserve_preparation next_charge_mb replay, "memory")
+  end
 
 end

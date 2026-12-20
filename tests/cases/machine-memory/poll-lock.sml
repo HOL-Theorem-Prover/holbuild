@@ -36,3 +36,52 @@ fun before_try () =
 val _ = HolbuildMachineMemory.reserve_regular before_try
   (fn SOME _ => if isSome (!first_poll) then raise Fail "lock was bypassed" else ()
     | NONE => raise Fail "child started without a reservation");
+
+val preparation_dir = OS.Path.concat (dir, "preparation");
+val _ = OS.FileSys.mkDir preparation_dir;
+val budget = TextIO.openOut (OS.Path.concat (preparation_dir, "budget"));
+val _ = TextIO.output (budget, "2147483648\n");
+val _ = TextIO.closeOut budget;
+val _ = HolbuildMachineMemory.configure {dir = preparation_dir, budget_mb = NONE, charge_mb = 1024};
+val mark = OS.Path.concat (preparation_dir, "preparation-yield");
+val ready = ref false;
+val granted_a = ref NONE : LargeInt.int option ref;
+val granted_b = ref NONE : LargeInt.int option ref;
+val finish = ref false;
+
+fun until description predicate =
+  let
+    val deadline = Time.+ (Time.now (), Time.fromSeconds 5)
+    fun wait () =
+      if predicate () then ()
+      else if Time.now () > deadline then raise Fail description
+      else (OS.Process.sleep (Time.fromMilliseconds 1); wait ())
+  in wait () end;
+
+fun foreground grant () =
+  (until "preparation never acquired its lease" (fn () => !ready);
+   let val began = Time.now () in
+     HolbuildMachineMemory.reserve_regular (fn () => ()) (fn _ =>
+       (grant := SOME (Time.toMicroseconds (Time.- (Time.now (), began)));
+        until "foreground reservation was never released" (fn () => !finish)))
+   end);
+
+val first = Thread.fork (foreground granted_a, []);
+val second = Thread.fork (foreground granted_b, []);
+val SOME () = HolbuildMachineMemory.reserve_preparation 1024 (fn SOME _ =>
+  (ready := true;
+   until "foreground reservations did not ask the preparation to yield"
+     (fn () => OS.FileSys.access (mark, [])))
+  | NONE => raise Fail "preparation ran without an admission lease");
+val _ = until "foreground reservations did not take the preparation's memory"
+  (fn () => isSome (!granted_a) andalso isSome (!granted_b));
+val a = valOf (!granted_a);
+val b = valOf (!granted_b);
+val _ = print ("foreground reservation handoffs took " ^ LargeInt.toString a ^ " and " ^
+  LargeInt.toString b ^ " us\n");
+val _ = if IntInf.max (a, b) < 100000 then () else raise Fail "foreground reservation missed 0.1 s";
+val NONE = HolbuildMachineMemory.reserve_preparation 1024 (fn _ =>
+  raise Fail "preparation admitted while foreground held both reservations");
+val _ = finish := true;
+val _ = until "foreground reservations did not finish"
+  (fn () => not (Thread.isActive first orelse Thread.isActive second));

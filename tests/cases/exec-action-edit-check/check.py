@@ -66,7 +66,7 @@ def build(seed, cache="worker", expected=0, options=()):
 
 
 def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
-                     on_registered, on_failure):
+                     on_registered, on_failure, on_prepare):
     with listener.accept()[0] as connection, connection.makefile("rb") as frames:
         connection.settimeout(30)
 
@@ -99,6 +99,10 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
             return result, None, registered
 
         tag, payload = next_frame()
+        if tag == b"prepare-edit":
+            assert on_prepare is not None, payload
+            on_prepare(json.loads(payload))
+            tag, payload = next_frame()
         publication = None
         if result["verdict"] == "passed":
             assert tag == b"edit-publication", (tag, payload)
@@ -114,12 +118,13 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
-         check_failed_point_timing=False, goal_differences=False, on_registered=lambda: None, request_extra=b"", on_failure=None):
+         check_failed_point_timing=False, goal_differences=False, on_registered=lambda: None, request_extra=b"", on_failure=None,
+         on_prepare=None, prepare=True):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
         record, checkout_root=PROJECT, action=seed.action, attempt=LEASE, invocation=str(identifier),
-        source=source, prepare=True, goal_differences=goal_differences,
+        source=source, prepare=prepare, goal_differences=goal_differences,
     )
     with tempfile.TemporaryDirectory(dir=ROOT, prefix="edit-") as directory, socket.socket(socket.AF_UNIX) as listener:
         work = Path(directory)
@@ -133,6 +138,8 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         listener.listen(1)
         env = {**os.environ, "HOLBUILD_CACHE": str(ROOT / cache), "HOLBUILD_PROBE_LEASE": str(identifier),
                "HOLBUILD_COMMAND_RECORD": str(work / "command.json"), "TMPDIR": str(WORKER_TMP)}
+        if on_prepare is not None:
+            env["HOLBUILD_REMOTE_EDIT_PREPARATION"] = "1"
         if check_failed_point_timing or refuse_build:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
             env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
@@ -143,7 +150,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         ) as process:
             try:
                 result, publication, registered = read_edit_frames(
-                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered, on_failure,
+                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered, on_failure, on_prepare,
                 )
                 if lose_worker:
                     return result
@@ -202,7 +209,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
     }
     assert statistics["executions"] == len(result["execution_rows"].splitlines())
     assert result["file"] == sha256(source).hexdigest() and result["record"] == record.identity
-    assert result["prepare"] is True
+    assert result["prepare"] is prepare
     return result
 
 
@@ -257,6 +264,61 @@ replacement = parent.read_bytes()
 assert replacement != first_parent
 parent.write_bytes(first_parent)
 build(b, expected=1)
+
+def exercise_preparation():
+    slow = b"val _ = OS.Process.sleep (Time.fromMilliseconds 160);\n\n"
+    previous = ORIGINAL.replace(b"Theorem first:", slow.replace(b"160", b"0") + b"Theorem first:")
+    checked = PASSED.replace(b"Theorem first:", slow + b"Theorem first:")
+    offers = []
+    before = os.environ.pop("HOLBUILD_CHECKPOINT_EVERY_CONTEXT", None)
+    try:
+        SCRIPT.write_bytes(previous)
+        seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+        build(seed, "prepare", expected=1)
+        build(seed, "prepare-cold", expected=1)
+        accepted = edit(checked, seed, "prepare", previous=previous, on_prepare=offers.append)
+        edit(checked, seed, "prepare-cold", previous=previous, on_prepare=offers.append, prepare=False)
+        assert offers, accepted
+        offer, = offers
+        with tempfile.TemporaryDirectory(dir=ROOT, prefix="preparation-") as directory:
+            work = Path(directory)
+            (work / "request").write_text(offer["file"])
+            (work / "checkout").write_text(CHECKOUT)
+            (work / "spec").write_bytes((ROOT / "prepare" / "blobs" / offer["spec"]).read_bytes())
+            cooperate = work / "memory"
+            cooperate.mkdir()
+            result = subprocess.run(
+                [BINARY, "--remote-cache", REMOTE, "--cooperate-dir", str(cooperate),
+                 "--machine-max-mem", "128", "--child-charge", "64",
+                 "exec-call", offer["spec"], offer["attempt"], "--prepare-edit", "64"],
+                cwd=work, env={**os.environ, "HOLBUILD_CACHE": str(ROOT / "prepare"),
+                               "TMPDIR": str(WORKER_TMP)}, capture_output=True, text=True, timeout=30,
+            )
+            def diagnostics():
+                return result.stdout, result.stderr, {
+                    path.name: path.read_text() for pattern in ("preparation-hol.log", "declarations")
+                    for path in work.glob("action/**/" + pattern)
+                }
+
+            assert result.returncode == 0, diagnostics()
+            evidence = (work / "preparation-results").read_text().splitlines()
+            assert evidence[-1] == "finished", (evidence, diagnostics())
+            retained = {line.split()[1] for line in evidence[:-1]}
+        edited = checked.replace(b"Theorem first:\n  T", b"Theorem first:\n  F")
+        spec = Seed(accepted["action"], seed.spec)
+        resumed = edit(edited, spec, "prepare", previous=checked, prepare=False)
+        from_dependencies = edit(edited, spec, "prepare-cold", previous=checked, prepare=False)
+        assert resumed["used_state"] in retained, (resumed, evidence)
+        assert resumed["verdict"] == from_dependencies["verdict"] == "failed", (resumed, from_dependencies)
+        assert resumed["goal_log"] == from_dependencies["goal_log"]
+    finally:
+        SCRIPT.write_bytes(ORIGINAL)
+        if before is not None:
+            os.environ["HOLBUILD_CHECKPOINT_EVERY_CONTEXT"] = before
+
+
+exercise_preparation()
+
 
 statement = ORIGINAL.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ (1:num)")
 ill_typed = edit(statement, b)
@@ -546,6 +608,7 @@ def seed_conflicting_manifest(cache, action):
     entry.parent.mkdir(parents=True, exist_ok=True)
     entry.write_bytes(manifest)
     return entry
+
 
 
 # An old local entry under this key must not stand in for this edit's output.

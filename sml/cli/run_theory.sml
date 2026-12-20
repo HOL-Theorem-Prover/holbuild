@@ -548,7 +548,7 @@ local
                 SOME metadata => metadata
               | NONE => missing_state "no usable saved dependency or script state"
           fun resume NONE = from_deps ()
-            | resume (SOME ({resume, modules = saved_modules, parents} : Checked.edit_state)) =
+            | resume (SOME ({resume, modules = saved_modules, parents, ...} : Checked.edit_state)) =
                 SavedPoint.with_modules check modules (Actions.resume_chain resume) saved_modules
                   (fn () =>
                     (Option.app (fn heap => metrics := [("rstdepskb", Shared.file_kb heap)]) (Actions.resume_deps_heap resume);
@@ -1091,7 +1091,7 @@ local
                 | _ => with_preload ()
             end
           fun resume_edit NONE = execute (SOME Actions.ReplayEdit)
-            | resume_edit (SOME ({resume, modules, parents} : Checked.edit_state)) =
+            | resume_edit (SOME ({resume, modules, parents, ...} : Checked.edit_state)) =
                 let
                   val _ = selected_parents := SOME parents
                   fun run () =

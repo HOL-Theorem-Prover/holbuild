@@ -8,13 +8,13 @@ structure Inputs = HolbuildBuildExecWorkerInputs
 structure Edit = HolbuildEditCheckRequest
 exception Error = HolbuildCliOptions.Error
 
-fun drive maxheap (limit, floor) spec_digest attempt =
+fun drive maxheap (limit, floor, preparation) spec_digest attempt =
   let
     val cwd = OS.FileSys.getDir ()
     val body = HolbuildFileUtil.read_regular_text "request"
     val is_edit = String.isPrefix Edit.header body
     val _ =
-      if is_edit then
+      if is_edit orelse isSome preparation then
         let
           open Foreign
           val setenv = buildCall3 (getSymbol (loadExecutable ()) "setenv", (cString, cString, cInt), cInt)
@@ -50,8 +50,9 @@ fun drive maxheap (limit, floor) spec_digest attempt =
         val _ = HolbuildHolSharedCache.adopt_published_archive := true
         val holdir =
           HolbuildHolSharedCache.require_call_runtime check dependency
-          handle HolbuildHolSharedCache.Error _ =>
-            (check (); HolbuildHolSharedCache.ensure_built_with_kernel (SOME 1) dependency)
+          handle e as HolbuildHolSharedCache.Error _ =>
+            if isSome preparation then raise e
+            else (check (); HolbuildHolSharedCache.ensure_built_with_kernel (SOME 1) dependency)
       in {holdir = holdir, maxheap = maxheap, kernel_variant = kernel_variant} end
     fun check channel () =
       if Channel.disconnected channel then raise Error "the call worker disconnected" else ()
@@ -108,17 +109,32 @@ fun drive maxheap (limit, floor) spec_digest attempt =
           {remote = remote, attempt = attempt, checkout = checkout, lost = fn () => Channel.disconnected channel,
            admit = admit, emit = emit})
       end
-  in Channel.with_sender "bridge" (if is_edit then edit_check else proof_call) end
+    fun prepare next_charge_mb =
+      let
+        fun report line =
+          let val output = TextIO.openAppend "preparation-results"
+          in (TextIO.output (output, line ^ "\n") before TextIO.closeOut output)
+             handle e => (TextIO.closeOut output; raise e) end
+        val _ = if HolbuildHash.valid_sha256 body then () else raise Error "invalid preparation source digest"
+        val status = HolbuildCallReplay.prepare remote (toolchain (fn () => ()))
+          {spec = spec, attempt = attempt, checkout = checkout, file = body, next_charge_mb = next_charge_mb} cwd report
+      in report status end
+  in
+    case preparation of
+        SOME charge => prepare charge
+      | NONE => Channel.with_sender "bridge" (if is_edit then edit_check else proof_call)
+  end
 
 fun run maxheap args =
   let
     open HolbuildCliOptions
-    fun parse (state as (limit, floor)) (name, _, _) =
+    fun parse (state as (limit, floor, preparation)) (name, _, _) =
       case name of
-          "--cache-limit-gb" => read_gb name (fn n => (SOME n, floor))
-        | "--cache-min-free-gb" => read_gb name (fn n => (limit, n))
+          "--cache-limit-gb" => read_gb name (fn n => (SOME n, floor, preparation))
+        | "--cache-min-free-gb" => read_gb name (fn n => (limit, n, preparation))
+        | "--prepare-edit" => read_operand "--prepare-edit requires a charge" (fn text => (limit, floor, SOME (positive_int name text)))
         | _ => Keep state
-    val (cache_cap, operands) = split_options parse (NONE, 0) args
+    val (cache_cap, operands) = split_options parse (NONE, 0, NONE) args
   in
     case operands of
         [spec_digest, attempt] =>
