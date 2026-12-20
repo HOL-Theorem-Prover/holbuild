@@ -100,15 +100,33 @@ val _ = ((raise mk_HOL_ERR "Optional" "branch" "handled diagnostic")
 val _ = TextIO.flushOut TextIO.stdOut;
 val _ = Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill);
 SML
+sed -e 's/^Theory Killed$/Theory LaterException/' \
+  -e '/^val _ = TextIO.flushOut/,$d' "$project/src/KilledScript.sml" \
+  > "$project/src/LaterExceptionScript.sml"
+cat >> "$project/src/LaterExceptionScript.sml" <<'SML'
+val _ = print (String.concat (List.tabulate (100, fn _ => "ordinary output\n")));
+val _ = raise Fail "terminal Basis exception";
+SML
+sed -e 's/^Theory LaterException$/Theory NativeException/' \
+  -e '$d' "$project/src/LaterExceptionScript.sml" > "$project/src/NativeExceptionScript.sml"
+cat >> "$project/src/NativeExceptionScript.sml" <<'SML'
+val _ = TextIO.flushOut TextIO.stdOut;
+val _ =
+  if OS.Process.isSuccess (OS.Process.system
+    "printf '%s\\n' 'val _ = raise Fail \"terminal Basis exception\";' | poly -q --error-exit")
+  then raise Fail "expected Poly/ML to fail"
+  else OS.Process.exit OS.Process.failure;
+SML
 
-for theory in BadDefinition Killed; do
+for theory in BadDefinition Killed LaterException NativeException; do
   if (cd "$project" && "$HOLBUILD_BIN" --json build "${theory}Theory") > "$tmpdir/$theory.jsonl"; then
     echo "expected ${theory}Theory build to fail" >&2
     exit 1
   fi
 done
 
-python3 - "$tmpdir/BadDefinition.jsonl" "$tmpdir/Killed.jsonl" <<'PY'
+python3 - "$tmpdir/BadDefinition.jsonl" "$tmpdir/Killed.jsonl" \
+  "$tmpdir/LaterException.jsonl" "$tmpdir/NativeException.jsonl" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -131,6 +149,17 @@ assert node['target'] == 'KilledTheory', node
 assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
 assert 'HOL was killed by signal' in error['message'], error
 assert 'Exception raised at Optional.branch:' in error['message'], error
+
+node, error = failure_events(sys.argv[3])
+assert node['target'] == 'LaterExceptionTheory', node
+assert 'terminal Basis exception' in error['message'], error
+assert 'handled diagnostic' not in error['message'], error
+
+node, error = failure_events(sys.argv[4])
+assert node['target'] == 'NativeExceptionTheory', node
+assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
+assert 'Exception- Fail "terminal Basis exception" raised' in error['message'], error
+assert 'handled diagnostic' not in error['message'], error
 PY
 
 check_source_path() {
