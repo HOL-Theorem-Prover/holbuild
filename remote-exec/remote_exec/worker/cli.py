@@ -436,16 +436,22 @@ def main() -> None:
                         drain.stop.wait(CLAIM_RETRY_SECONDS)
                     continue
             if not reaper.busy():
-                preparations.start(releases)
+                try:
+                    preparations.start(releases)
+                except (OSError, ValueError) as error:
+                    print(f"could not start edit preparation: {error}", file=sys.stderr)
             started = time.monotonic()
             started_us = now_us()
             claim = coordinator.claim(tiers, args.name, args.claim_wait_seconds, phases)
             call = claim.call
             action = claim.action
-            if call is not None:
-                preparations.begin(call)
             if call is not None or action is not None:
                 preparations.stop_for_claim(call)
+            if call is not None:
+                try:
+                    preparations.begin(call)
+                except (OSError, ValueError) as error:
+                    print(f"could not update edit preparation for {call.call_id}: {error}", file=sys.stderr)
             if trace is not None:
                 work = call if call is not None else action
                 trace.claim(

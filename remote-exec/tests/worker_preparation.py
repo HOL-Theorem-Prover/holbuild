@@ -42,6 +42,10 @@ class PreparationHost:
     def started(self) -> Path:
         return self.root / "preparation-starts"
 
+    @property
+    def driver_pid(self) -> Path:
+        return self.root / "preparation-driver"
+
     def queue(self, worker: str, *, checks_only: bool = False) -> PreparationQueue:
         host = HostTelemetry(str(self.memory.dir), 3 * GIB)
         host.id = "home"
@@ -121,6 +125,7 @@ if "--prepare-edit" in args:
         Path("preparation-results").write_text(
             "retained {SAVED} 4096 9\\nretained {"b" * 64} 2048 10\\nretained partial"
         )
+        (root / "preparation-driver").write_text(str(os.getpid()))
         with (root / "preparation-starts").open("a") as starts:
             print(time.monotonic_ns(), file=starts, flush=True)
         signal.pause()

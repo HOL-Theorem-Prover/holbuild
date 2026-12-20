@@ -142,12 +142,10 @@ class _Running:
     thread: threading.Thread | None = None
     stop_seconds: float = 0.0
 
-    def start(
-        self, command: list[str], root: Path, env: dict[str, str], output: IO[bytes]
-    ) -> subprocess.Popen[bytes] | None:
+    def start(self, command: list[str], root: Path, env: dict[str, str], output: IO[bytes]) -> bool:
         with self.mutex:
             if self.stopped.is_set():
-                return None
+                return False
             self.process = subprocess.Popen(
                 command,
                 cwd=root,
@@ -158,7 +156,23 @@ class _Running:
                 stdout=output,
                 stderr=output,
             )
-            return self.process
+            return True
+
+    def running(self) -> bool:
+        with self.mutex:
+            process = self.process
+            return process is not None and not self._reap_if_exited(process)
+
+    @staticmethod
+    def _reap_if_exited(process: subprocess.Popen[bytes]) -> bool:
+        if process.returncode is not None:
+            return True
+        # Keep the process-group ID reserved until its descendants have been signalled.
+        if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            return False
+        kill_group(process)
+        process.wait()
+        return True
 
     def stop(self, reason: str) -> None:
         began = time.monotonic()
@@ -166,7 +180,7 @@ class _Running:
             if self.reason is not None:
                 return
             process = self.process
-            if process is not None and process.poll() is not None:
+            if process is not None and self._reap_if_exited(process):
                 return
             self.reason = reason
             self.stopped.set()
@@ -285,11 +299,12 @@ class PreparationQueue:
                         continue
                     job = _Job.read(path)
                     reason = self._queued_stop_reason(path, job)
-                    path.unlink()
                     if reason is not None:
                         self._record(job, "stopped", reason=reason)
+                        path.unlink()
                         self._report()
                     else:
+                        path.unlink()
                         active = _Running(job, lock)
                         thread = threading.Thread(target=self._run, args=(active, releases, cooperate), daemon=True)
                         self._active = active
@@ -365,8 +380,8 @@ class PreparationQueue:
                     continue
                 job = _Job.read(path)
                 if reason := self._queued_stop_reason(path, job):
-                    path.unlink()
                     self._record(job, "stopped", reason=reason)
+                    path.unlink()
                 elif job.deadline_us is not None:
                     next_poll = min(next_poll, max(0.0, (job.deadline_us - now_us()) / 1_000_000))
         return next_poll
@@ -405,18 +420,34 @@ class PreparationQueue:
                 self._reporter.start()
 
     def _report_loop(self) -> None:
-        while True:
-            self._report_wake.clear()
-            delay = self._expire_queued()
-            self._flush()
+        try:
+            while True:
+                self._report_wake.clear()
+                delay = 1.0
+                try:
+                    try:
+                        delay = self._expire_queued()
+                    finally:
+                        self._flush()
+                    with self._report_lock:
+                        if not self._report_wake.is_set() and (
+                            self._closing.is_set()
+                            or (
+                                next(self.pending.iterdir(), None) is None
+                                and next(self.updates.iterdir(), None) is None
+                            )
+                        ):
+                            self._reporter = None
+                            return
+                except OSError as error:
+                    print(f"could not update edit preparation reports: {error}", file=sys.stderr)
+                    if self._closing.is_set():
+                        return
+                self._report_wake.wait(delay)
+        finally:
             with self._report_lock:
-                if not self._report_wake.is_set() and (
-                    self._closing.is_set()
-                    or (next(self.pending.iterdir(), None) is None and next(self.updates.iterdir(), None) is None)
-                ):
+                if self._reporter is threading.current_thread():
                     self._reporter = None
-                    return
-            self._report_wake.wait(delay)
 
     def _flush(self) -> None:
         lock = _try_lock(self._flush_lock)
@@ -491,13 +522,11 @@ class PreparationQueue:
                 if reason := self._stop_reason(active, cooperate):
                     active.stop(reason)
                 with (root / "preparation.log").open("wb") as output:
-                    process = active.start(command, root, env, output)
-                    if process is not None:
+                    if active.start(command, root, env, output):
                         try:
-                            self._monitor(active, cooperate, process, began)
+                            self._monitor(active, cooperate, began)
                         finally:
-                            if process.poll() is None:
-                                active.stop("unavailable")
+                            active.stop("unavailable")
                             seconds = time.monotonic() - began
                 status, retained = self._read_result(root, job)
         except (OSError, ValueError, RuntimeError, Unreleased, subprocess.SubprocessError) as error:
@@ -540,10 +569,10 @@ class PreparationQueue:
                 file=sys.stderr,
             )
 
-    def _monitor(self, active: _Running, cooperate: Path, process: subprocess.Popen[bytes], began: float) -> None:
+    def _monitor(self, active: _Running, cooperate: Path, began: float) -> None:
         next_report = began
         published_charge = False
-        while process.poll() is None:
+        while active.running():
             stopped_at = time.monotonic()
             reason = self._stop_reason(active, cooperate)
             if reason is not None:

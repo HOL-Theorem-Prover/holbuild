@@ -31,6 +31,7 @@ from starlette.types import Receive, Scope, Send
 from remote_exec.app import create_app
 from remote_exec.auth import cache_discovery_token
 from remote_exec.cache import blob_key
+from remote_exec.call_work import CallClaim
 from remote_exec.coordinator import Coordinator as FleetCoordinator
 from remote_exec.coordinator.locality import theory_key
 from remote_exec.formats import DISK_FLOOR, AheadParent, InlineBlob, parse_result
@@ -389,6 +390,56 @@ def test_last_ordinary_worker_keeps_an_open_claim_while_preparing(
         finally:
             worker.send_signal(signal.SIGTERM)
     assert h.sink.claims
+
+
+def test_preparation_marker_write_failure_preserves_the_foreground_edit(
+    preparation_host: PreparationHost, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(
+        h.root, h.sink, "--cooperate-dir", str(h.memory.dir), "--baked-releases", h.releases.baked_root,
+    ))
+    pending, foreground = h.edit(), h.edit()
+    inbox = h.queue("answered")
+    h.enqueue(inbox, pending)
+    real_replace = Path.replace
+    failed = False
+
+    def replace_file(path: Path, target: Path) -> Path:
+        nonlocal failed
+        if target.parent == inbox.latest:
+            failed = True
+            raise OSError(errno.ENOSPC, "disk full")
+        return real_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", replace_file)
+    claims = iter([foreground])
+    ran: list[CallClaim] = []
+
+    def wait_for_claim(*_: object) -> ClaimResult:
+        work = next(claims, None)
+        if work is None:
+            raise KeyboardInterrupt
+        wait_for_file(h.started)
+        assert not h.lease_free()
+        return ClaimResult(call=work)
+
+    def run_call(
+        _coordinator: Coordinator, _args: argparse.Namespace, _releases: Releases, _protection: Protection,
+        call: CallClaim, *_rest: object,
+    ) -> bool:
+        ran.append(call)
+        return False
+
+    monkeypatch.setattr(Coordinator, "claim", wait_for_claim)
+    monkeypatch.setattr(cli, "run_call", run_call)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main()
+    assert failed and ran == [foreground]
+    assert h.terminal(pending)["reason"] == "newer_request"
+    assert h.lease_free()
 
 
 def test_check_worker_waits_for_starting_charges_before_claiming(

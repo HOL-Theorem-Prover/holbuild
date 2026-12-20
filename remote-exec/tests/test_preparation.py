@@ -1,4 +1,6 @@
 import errno
+import os
+import signal
 import subprocess
 import threading
 import time
@@ -68,6 +70,50 @@ def test_a_drain_stops_running_and_never_started_work(preparation_host: Preparat
     assert h.lease_free()
 
 
+def test_preparation_driver_exit_releases_its_descendants_lease(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    loop = h.queue("preparing")
+    claim = h.edit()
+    h.enqueue(loop, claim)
+    loop.start(h.releases)
+    wait_for_file(h.started)
+    pid = int(h.driver_pid.read_text())
+    os.kill(pid, signal.SIGKILL)
+    try:
+        assert h.terminal(claim)["reason"] == "failed"
+        assert h.lease_free()
+    finally:
+        if not h.lease_free():
+            os.killpg(pid, signal.SIGKILL)
+
+
+def test_queued_preparation_retries_expiry_after_a_terminal_write_fails(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    loop = h.queue("expiring")
+    claim = h.edit(elapsed=0.65, wall=1)
+    h.enqueue(loop, claim)
+    failed = threading.Event()
+    real_replace = Path.replace
+
+    def replace_file(path: Path, target: Path) -> Path:
+        if target.parent == loop.updates:
+            failed.set()
+            raise OSError(errno.ENOSPC, "disk full")
+        return real_replace(path, target)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "replace", replace_file)
+        assert failed.wait(3)
+    assert h.terminal(claim)["reason"] == "deadline"
+
+    following = h.edit(elapsed=0.65, wall=1)
+    h.enqueue(loop, following)
+    assert h.terminal(following)["reason"] == "deadline"
+
+
 @pytest.mark.parametrize("running", [False, True])
 def test_preparation_uses_the_request_deadline_including_queue_time(
     preparation_host: PreparationHost, running: bool
@@ -106,6 +152,10 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(
     loop.start(h.releases)
     wait_for_file(h.started)
     report = loop.coordinator.host.report(for_call=True)
+    deadline = time.monotonic() + 2
+    while report is None and time.monotonic() < deadline:
+        time.sleep(0.005)
+        report = loop.coordinator.host.report(for_call=True)
     assert report is not None and not report.memory_short
     assert h.memory.memory().shortfall(3 * GIB) is not None
     h.memory.available(5 * GIB)
