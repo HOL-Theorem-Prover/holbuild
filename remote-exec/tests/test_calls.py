@@ -1857,6 +1857,24 @@ async def check_edit_tail(reaper: Reaper, tail: Path, stop: Path, *, ready: bool
     assert not scratch.exists()
 
 
+def set_up_edit_tail(monkeypatch: pytest.MonkeyPatch, tail: Path, claim: CallClaim, source: str, handoff: str) -> None:
+    tail.with_name("action.lock").touch()
+    monkeypatch.setenv("HOLBUILD_TEST_CALL_TAIL", str(tail))
+    monkeypatch.setenv("HOLBUILD_TEST_CALL_HANDOFF", handoff)
+    failed = Point(str(claim.call_id), str(claim.attempt_token), "edit", file=source)
+    handle = failed.request("fixture").splitlines()[1].removeprefix("handle=")
+    monkeypatch.setenv("HOLBUILD_TEST_CALL_HANDLE", handle if handoff.startswith("failed") else "")
+    if handoff == "no_reaper_thread":
+        start = threading.Thread.start
+
+        def start_except_reaper(thread: threading.Thread) -> None:
+            if thread.name.endswith("(_reap)"):
+                raise RuntimeError("can't start new thread")
+            start(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", start_except_reaper)
+
+
 @pytest.mark.parametrize(
     ("version", "goal_differences", "edit_driver", "scan_requested", "handoff"),
     [
@@ -1873,6 +1891,7 @@ async def check_edit_tail(reaper: Reaper, tail: Path, stop: Path, *, ready: bool
         ("0.15.90", "", True, False, "passed"),
         ("0.15.90", "", True, False, "failed_ready"),
         ("0.15.90", "", True, False, "failed_pending"),
+        ("0.15.90", "", True, False, "no_reaper_thread"),
         ("0.15.89", "", True, False, "older"),
     ],
 )
@@ -1924,12 +1943,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     stop_tail = tmp_path / "stop-tail"
     action_lock = tmp_path / "action.lock"
     if handoff:
-        action_lock.touch()
-        monkeypatch.setenv("HOLBUILD_TEST_CALL_TAIL", str(tail))
-        monkeypatch.setenv("HOLBUILD_TEST_CALL_HANDOFF", handoff)
-        failed = Point(call_id, str(claim.attempt_token), "edit", file=digest)
-        handle = failed.request("fixture").splitlines()[1].removeprefix("handle=")
-        monkeypatch.setenv("HOLBUILD_TEST_CALL_HANDLE", handle if handoff.startswith("failed") else "")
+        set_up_edit_tail(monkeypatch, tail, claim, digest, handoff)
     if version != "0.15.78":
         driver = Path(proof_call_driver.baked_root) / f"v{version}/bin/holbuild"
         driver.parent.mkdir(parents=True)
@@ -2014,7 +2028,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
         rows = await follow(http, call_id)
         if reaper is not None:
             await check_edit_tail(reaper, tail, stop_tail, ready=handoff in {"passed", "failed_ready"})
-            if handoff in {"passed", "older"}:
+            if handoff in {"passed", "no_reaper_thread", "older"}:
                 frame, publication, terminal = rows
                 assert publication["frame"]["kind"] == "edit-publication"
                 rows = [frame, terminal]
@@ -2025,6 +2039,10 @@ with socket.socket(socket.AF_UNIX) as bridge:
             expected_verdict = "failed" if handoff.startswith("failed") else "passed"
             assert (verdict["verdict"], verdict["file"]) == (expected_verdict, digest)
             assert terminal["state"] == "done"
+            receipt = await http.get(f"/v1/calls/{call_id}/receipt", headers=CLIENT)
+            receipt.raise_for_status()
+            [finished] = receipt.json()["attempts"]
+            assert finished["outcome"] == "done"
         else:
             (terminal,) = rows
             if scan_requested:
@@ -2330,7 +2348,6 @@ from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator
 from remote_exec.worker.protection import Protection
 from remote_exec.worker.releases import Releases
-from remote_exec.worker.runner import Reaper
 from remote_exec.worker.telemetry import Phases
 
 url, cache, baked, release_root, data = sys.argv[1:]

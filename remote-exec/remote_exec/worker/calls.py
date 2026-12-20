@@ -18,7 +18,7 @@ from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FinishOutcome, F
 
 from .call_pins import CallPins
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
-from .lifecycle import DrainStopped, stop_group
+from .lifecycle import DrainStopped, kill_group, stop_group
 from .preparation_trace import now_us
 from .protection import Protection
 from .releases import RELEASE, MissingSpec, Releases, Unreleased, exec_action_env
@@ -382,10 +382,10 @@ def _drive(
         with _driver(command, root, env, heap, attempt) as driver:
 
             def release_tail(admission: PendingStart | None) -> bool:
-                if not supports_handoff or not driver.handoff(attempt, lease, reaper, admission, scratch.cleanup):
-                    return False
-                scratch_owner.pop_all()
-                return True
+                finished = supports_handoff and driver.finish_tail(attempt, lease, reaper, admission, scratch.cleanup)
+                if driver.handed:
+                    scratch_owner.pop_all()
+                return finished
 
             outcome = _run_bridge(listener, driver.process, lease, attempt, cooperate_dir, release_tail)
         if outcome == "done" and previous_source is None:
@@ -455,7 +455,7 @@ class _Driver:
     memory: ActionMemory
     handed: bool = False
 
-    def handoff(
+    def finish_tail(
         self,
         attempt: _Attempt,
         lease: Lease,
@@ -469,9 +469,6 @@ class _Driver:
             or reaper is None
             or result_at is None
             or not attempt.edit_ready
-            or attempt.cancelled
-            or attempt.stopping_at is not None
-            or lease.check()
             or attempt.coordinator.drain.stop.is_set()
             or self.process.poll() is not None
             or not released(reaper.lock)
@@ -480,9 +477,16 @@ class _Driver:
         with self.memory.result_lock:
             if self.memory.detail is not None:
                 return False
-        if admission is not None:
-            admission.release()
-        reaper.hand(self.process, result_at + POST_RESULT_SECONDS, "edit check", self.memory, cleanup=cleanup)
+        try:
+            if admission is not None:
+                admission.release()
+            if not attempt.tick(self.process, lease) or attempt.stopping_at is not None:
+                return False
+            reaper.hand(self.process, result_at + POST_RESULT_SECONDS, "edit check", self.memory, cleanup=cleanup)
+        except (OSError, RuntimeError) as error:
+            print(f"edit check: could not hand off post-result work: {error}", file=sys.stderr, flush=True)
+            kill_group(self.process)
+            return True
         self.handed = True
         return True
 
