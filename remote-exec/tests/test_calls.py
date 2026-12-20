@@ -992,6 +992,34 @@ async def test_edit_target_claim_rechecks_check_budget_after_row_lock(http, cach
     assert lease.status_code == 200 and lease.json()["call_id"] == call_id
 
 
+@pytest.mark.parametrize("kind", ["ordinary", "check"])
+async def test_edit_target_claim_rechecks_shared_disk_after_row_lock(
+    http, cache, coordinator: Coordinator, kind: str
+) -> None:
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "seed", checkout=checkout)
+    call_id = await start_call(http, edit_request(point, checkout))
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, call_id) as (observer, blocker):
+            claiming = tasks.create_task(call_claim(http, kind=kind, accept_edits=True))
+            await blocked_by(observer, blocker)
+            response = await http.post(
+                "/v1/work/report",
+                json={
+                    "tier": "standard",
+                    "worker": "disk-short",
+                    "host": asdict(make_host_report("saver", disk_free=1)),
+                    "kind": "check" if kind == "ordinary" else "ordinary",
+                    "host_workers": 32,
+                },
+                headers=WORKER,
+            )
+            assert response.status_code == 204
+    assert claiming.result().status_code == 204
+    assert coordinator.hosts.quarantine("saver", coordinator.clock, kind="ordinary") == "disk"
+    assert coordinator.hosts.quarantine("saver", coordinator.clock, kind="check") == "disk"
+
+
 @pytest.mark.parametrize("short_check", [False, True])
 async def test_edit_ready_wakes_one_compatible_worker_on_target_across_replicas(
     http,

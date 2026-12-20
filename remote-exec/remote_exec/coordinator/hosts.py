@@ -549,10 +549,11 @@ class HostTracker:
         self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary",
     ) -> Quarantine | None:
         entry = self.reports.get(host_id)
-        if kind == "check":
-            check = self.check_reports.get(host_id)
-            if check is not None and (entry is None or check.at > entry.at):
-                entry = check
+        check = self.check_reports.get(host_id)
+        if check is not None and check.report.disk_free is not None and (
+            entry is None or entry.report.disk_free is None or check.at > entry.at
+        ):
+            entry = check
         if entry is not None and (clock() - entry.at).total_seconds() < HOST_REPORT_SECONDS:
             free = entry.report.disk_free
             if free is not None and free < DISK_FLOOR:

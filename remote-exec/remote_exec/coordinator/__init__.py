@@ -3871,11 +3871,11 @@ class Coordinator:
             if any(peer.ahead_batch for peer in queued.values()):
                 self._ahead_changed()  # their children may now be claimed ahead
 
-    def _apply_host_report(self, report: HostReport) -> bool:
-        if not self.hosts.report(report, self.clock):
+    def _apply_host_report(self, report: HostReport, *, kind: WorkerKind = "ordinary") -> bool:
+        if not self.hosts.report(report, self.clock, kind=kind):
             return False
         self._end_quarantined_publications(report.id)
-        if report.memory_short:
+        if kind == "ordinary" and report.memory_short:
             for upload in self.holds.publication_attempts():
                 if upload.host == report.id:
                     self._release_holds(upload)
@@ -3903,10 +3903,7 @@ class Coordinator:
     ) -> None:
         """An idle worker has released its previous action root or stopped the driver."""
         if host_report is not None:
-            if kind == "ordinary":
-                self._apply_host_report(host_report)
-            else:
-                self.hosts.report(host_report, self.clock, kind=kind)
+            self._apply_host_report(host_report, kind=kind)
         if idle:
             self.hosts.worker_idle(host_id, worker)
             for token in list(self.hosts.worker_leases(host_id, worker)):
