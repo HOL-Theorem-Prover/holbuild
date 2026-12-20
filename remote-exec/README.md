@@ -689,8 +689,9 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   spec (a forced, traced or untimed copy of a plain build) is not held: that
   build can't finish it. When that build succeeds, the coordinator marks the
   waiting and ready copies of the action with its spec in other running
-  batches done, with its execution log if it has one, and releases their children. Cache-hit
-  diagnostics stay on the reporting action until it is requeued. Once the build fails or
+  batches done, with its execution log if it has one, and releases their children. Copies
+  finished by a cache hit carry `timings.rebuilt=0`. Cache-hit diagnostics stay on the
+  reporting action until it is requeued. Once the build fails or
   its lease expires, they are claimable again and waiting claims are woken. A
   build claim locks its key and spec until it commits and rechecks for a live
   lease, so two batches claiming one key and spec at the same moment lease it
@@ -1209,7 +1210,8 @@ remain unmarked regardless of the parameter.
         "attempts": 1,
         "interruptions": 0,
         "last_failure": "<failure class>|null",
-        "log_sha256": "<sha256 of the last build log a run uploaded, in /cas/; a failure without a log keeps the earlier one>|null",
+        "log_sha256": "<sha256 of the current build log or cache-hit diagnostic, in /cas/; a failure without a log keeps the earlier one>|null",
+        "previous_execution_log_sha256": "<sha256 of the last execution log retained when this action was requeued, in /cas/>|null",
         "failure_detail": "<the last result's detail: why it failed without a log, or why one that didn't fail has no log or built plain after its pipelined attempt failed; after lease expiries in a row (last_failure \"lease expired\", or \"lease expired N times\" once it fails), the workers that held it>|null",
         "last_claimed_at": "<ISO 8601 timestamp>|null",
         "finished_at": "<ISO 8601 timestamp>|null",

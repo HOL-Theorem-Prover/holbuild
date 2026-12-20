@@ -417,9 +417,12 @@ fun keep_inline_log sha hex =
          end
          handle OS.SysErr _ => ())
 
+type action_change =
+  {key : string, theory : string, state : string, failure : string option, log : string option,
+   detail : string option, rebuilt : LargeInt.int option, previous_execution_log : string option}
+
 (* Follows a batch's event stream until the batch finishes, printing state
-   changes and new memory retries, and passing on_change the input key, the
-   new state, last failure, log hash and failure detail, if any, of each.
+   changes and new memory retries, and passing changed actions to on_change.
    A failed action's log its event carries (log_inline) goes into the local
    blob store first, so a report of the failure needn't fetch it.  A stream
    that breaks (the connection drops,
@@ -432,7 +435,7 @@ fun keep_inline_log sha hex =
    on a quiet stream, so a proxy doesn't close a healthy one for being
    idle.  The coordinator ends a batch at its deadline, so this ends too.  A failed
    batch comes with the action whose proof failed, when one did. *)
-fun follow_reporting report_events url batch_id (on_change : string * string * string option * string option * string option -> unit)
+fun follow_reporting report_events url batch_id (on_change : action_change -> unit)
     : outcome * progress =
   let
     val followed_at = Time.now ()
@@ -507,10 +510,12 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
               val state = Option.getOpt (reported_state, "")
               val failure = json_string_field "last_failure" line
               val log = json_string_field "log_sha256" line
+              val previous_execution_log = json_string_field "previous_execution_log_sha256" line
               val previous = Binarymap.peek (!states, key)
               val state_changed = Option.map (fn (_, (s, _, _), _) => s) previous <> SOME state
               val status = (state, failure, log)
               val detail = json_string_field "failure_detail" line
+              val metadata = (detail, rebuilt, previous_execution_log)
               val attempts = json_int_field "attempts" line
               val _ = if state = "running" orelse Option.getOpt (attempts, 0) > 0
                       then ran := Binaryset.add (!ran, key) else ()
@@ -535,14 +540,15 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
                   (case memory_attempt of NONE => attempts | SOME _ => memory_attempt), log)
               else ();
               if report_events andalso rebuilt = SOME 1 andalso log = NONE then warn_missing_log key else ();
-              if Option.map (fn (_, status, detail) => (status, detail)) previous = SOME (status, detail) then ()
+              if Option.map (fn (_, status, metadata) => (status, metadata)) previous = SOME (status, metadata) then ()
               else
                 (sequence := !sequence + 1;
-                 states := Binarymap.insert (!states, key, (!sequence, status, detail));
+                 states := Binarymap.insert (!states, key, (!sequence, status, metadata));
                  (case (state, log, json_string_field "log_inline" line) of
                       ("failed", SOME sha, SOME hex) => keep_inline_log sha hex
                     | _ => ());
-                 on_change (key, state, failure, log, detail));
+                 on_change {key = key, theory = action_name, state = state, failure = failure, log = log,
+                            detail = detail, rebuilt = rebuilt, previous_execution_log = previous_execution_log});
               let
                 val heap_line = (state, Option.getOpt (json_string_field "deps_heap" line, "unknown"))
                 val last = Binarymap.peek (!heap_lines, key)

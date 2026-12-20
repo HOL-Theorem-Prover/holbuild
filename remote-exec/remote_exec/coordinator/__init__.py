@@ -3821,6 +3821,7 @@ class Coordinator:
                             "of_batch": batch_id,
                             "keys": list(queued),
                             "logs": [peer.log_sha256 for peer in queued.values()],
+                            "timings": ['{"rebuilt":0}' if peer.cached else None for peer in queued.values()],
                             "proof_attempts": [peer.proof_attempt for peer in queued.values()],
                             "heap_keys": [peer.heap_key for peer in queued.values()],
                             "outputs": [
@@ -4530,6 +4531,7 @@ class Coordinator:
                 peer.ahead_batch,
                 result.outputs,
                 receipt,
+                cached=result.status == "cached",
             )
             self.request_release(peer.batch_id)
 

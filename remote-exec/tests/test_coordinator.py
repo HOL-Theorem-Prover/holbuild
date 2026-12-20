@@ -1192,8 +1192,10 @@ async def test_one_release_finishes_peer_builds_with_only_execution_logs(
     assert await states(http, copy) == {"a": "ready", "b": "ready", "c": "waiting"}
     await coordinator.release(UUID(copy))
     assert await states(http, copy) == {"a": "done", "b": "done", "c": "ready"}
-    logs = {a["theory"]: a["log_sha256"] for a in (await batch(http, copy))["actions"]}
-    assert (logs["pkg:a"], logs["pkg:b"]) == ("a" * 64, "b" * 64 if rebuilt else None)
+    actions = {a["theory"]: a for a in (await batch(http, copy))["actions"]}
+    assert actions["pkg:a"]["log_sha256"] == "a" * 64
+    assert actions["pkg:b"]["log_sha256"] == ("b" * 64 if rebuilt else None)
+    assert actions["pkg:b"]["timings"] == (None if rebuilt else {"rebuilt": 0})
     assert (await batch(http, second_batch))["actions"][0]["log_sha256"] == "b" * 64
 
 
@@ -3615,9 +3617,16 @@ async def test_missing_parent_in_the_batch_is_requeued(
     requeued = next(a for a in (await batch(http, batch_id))["actions"] if a["theory"] == "pkg:a")
     assert requeued["log_sha256"] == ("a" * 64 if parent_status == "built" else None)
 
-    await build(http, cache, "a")
+    parent = await claim_named(http, "a")
+    cache.keys.add(ac_key("a"))
+    journal = result("a", "cached", phase_ms="rebuilt:0", log=f"{'d' * 64} 12")
+    assert (await complete(http, parent, journal)).status_code == 200
     await build(http, cache, "b")
-    assert (await batch(http, batch_id))["state"] == "done"
+    snapshot = await batch(http, batch_id)
+    assert snapshot["state"] == "done"
+    retried = next(action for action in snapshot["actions"] if action["theory"] == "pkg:a")
+    assert retried["log_sha256"] == "d" * 64
+    assert retried["previous_execution_log_sha256"] == ("a" * 64 if parent_status == "built" else None)
 
 
 async def test_a_parent_missing_again_once_requeued_costs_the_next_child_no_attempt(

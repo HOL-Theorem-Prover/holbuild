@@ -680,7 +680,7 @@ STATEMENTS = [
     Statement(
         sql.FINISH_PEERS,
         lambda f: {"logs": ["log"], "proof_attempts": [None], "heap_keys": [None], "outputs": [None],
-                   "proof_receipts": [PEER_PROOF_RECEIPT],
+                   "proof_receipts": [PEER_PROOF_RECEIPT], "timings": [None],
                    "of_batch": f.steady, "keys": f.steady_arrival.keys("ready")[:1]},
         11_000,
     ),

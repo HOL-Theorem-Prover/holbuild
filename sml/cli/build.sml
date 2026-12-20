@@ -525,21 +525,23 @@ fun run_once mode tc cli_jobs prepared
         execute (build_options_for index entry_plan theory_plan targets (#checkpoint_targets build_options)
                    (#check_only_targets build_options)) theory_plan toolchain_key
       end
-    fun execute_build () =
+    fun execute_build before_execute () =
       let
         val initial as ({plan, ...}, _, _) = plan_build_with false
         val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, actual_keys), _) =
           plan_after_source_owners false (fn (options, plan, key) => execute options plan key) initial
           handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
         val _ = HolbuildCommandSummary.observe_plan project actual
+        val keys = actual_keys ()
+        val _ = before_execute (actual_options, actual, keys)
       in
-        let fun run () = execute_local actual_options actual actual_key (actual_keys ())
+        let fun run () = execute_local actual_options actual actual_key keys
         in
           (if not probes_may_follow then run ()
           else
             let val write =
               HolbuildResubmit.prepare_checkout project tc (CommandLine.arguments ()) targets (!last_plan_record) (!last_checkout)
-                actual_options actual (actual_keys ()) actual_key
+                actual_options actual keys actual_key
             in HolbuildResubmit.on_local_failure actual write run; write () end;
            after_success actual)
         end
@@ -637,7 +639,7 @@ fun run_once mode tc cli_jobs prepared
           else HolbuildCliRunAction.run_local tc project planned_runs (with_build_lock "run-action") request
       | BuildTargets =>
           with_build_lock (if dry_run then "dry-run" else "build")
-            (if dry_run then describe_dry_run else execute_build)
+            (if dry_run then describe_dry_run else execute_build ignore)
       | RemoteExec remote =>
           with_build_lock "build" (fn () =>
             HolbuildRemoteBuild.after_remote_build write_pending_plan (fn () =>

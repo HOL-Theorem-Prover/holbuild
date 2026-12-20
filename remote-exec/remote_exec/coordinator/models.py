@@ -144,6 +144,7 @@ class ActionStatus:
     worker: str | None
     timings: Json[dict[str, int]] | None  # stored as JSON text in action queries
     log_inline: str | None  # the last result's log, as hex, when it carried it; see formats.Result.log_inline
+    previous_execution_log_sha256: str | None = None
     # A ready build held back behind another batch's live lease of its key and spec (single-flight): that batch, and
     # when it claimed the key.
     held_by: UUID | None = None
@@ -180,6 +181,7 @@ class PeerResult:
     ahead_batch: bool
     outputs: TheoryOutputs | None = None
     proof_receipt: ProofSourceReceipt | None = None
+    cached: bool = field(kw_only=True)
 
 
 ACTION_STATUS = TypeAdapter(MarkedActionStatus | ActionStatus)

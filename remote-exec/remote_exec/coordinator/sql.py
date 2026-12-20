@@ -53,6 +53,11 @@ RETURNING c.input_key, c.state, (
 """)
 
 # A done cache hit can leave a journal hash. Only execution logs belong to the requeued attempt's history.
+_empty_display = sa.cast(sa.literal("{}", type_=r.string), postgresql.JSONB())
+_cached_attempt = sa.func.jsonb_extract_path_text(r.actions.c.timings, "rebuilt") == "0"
+_requeued_display = sa.func.coalesce(r.action_display_timings, _empty_display).op("-")(
+    sa.cast("proof_attempt", r.string)
+)
 REQUEUE_PARENT = (
     r.actions.update()
     .where(
@@ -63,11 +68,14 @@ REQUEUE_PARENT = (
     .values(
         state="waiting",
         ready_at=None,
-        display_timings=r.action_display_timings.op("-")(sa.cast("proof_attempt", r.string)),
-        log_sha256=sa.case(
-            (sa.func.jsonb_extract_path_text(r.actions.c.timings, "rebuilt") == "0", sa.null()),
-            else_=r.action_log,
+        display_timings=sa.case(
+            (
+                sa.and_(_cached_attempt.is_not(True), r.action_log.is_not(None)),
+                _requeued_display.op("||")(sa.func.jsonb_build_object("previous_execution_log_sha256", r.action_log)),
+            ),
+            else_=_requeued_display,
         ),
+        log_sha256=sa.case((_cached_attempt, sa.null()), else_=r.action_log),
     )
 )
 
@@ -95,6 +103,7 @@ _toolchain_exact_sql = _toolchain_exact.compile(dialect=postgresql.dialect(), co
 # The actions of a batch written by transactions numbered :since or later; see Coordinator.changes.
 ACTION_COLUMNS = f"""input_key, spec_sha256, theory, state, tier, attempts, interruptions, last_failure,
        log_sha256, failure_detail,
+       display_timings ->> 'previous_execution_log_sha256' AS previous_execution_log_sha256,
        last_claimed_at, finished_at, worker, CAST(timings AS text) AS timings, encode(display_log, 'hex') AS log_inline,
        display_timings ->> 'proof_attempt' AS proof_attempt,
        display_timings ->> 'proof_lease' AS proof_lease,
@@ -698,12 +707,11 @@ MAKE_READY = (
 # Coordinator._finish_peers. An earlier local attempt's timings do not describe this completion.
 _peer_fields = (
     ("keys", "input_key"), ("logs", "log"), ("proof_attempts", "proof_attempt"),
-    ("heap_keys", "heap_key"), ("outputs", "outputs"), ("proof_receipts", "proof_receipt"),
+    ("heap_keys", "heap_key"), ("outputs", "outputs"), ("proof_receipts", "proof_receipt"), ("timings", "timings"),
 )
 _peer = sa.func.unnest(
     *(sa.bindparam(param, type_=sa.ARRAY(r.string)) for param, _ in _peer_fields)
 ).table_valued(*(column for _, column in _peer_fields)).render_derived().c
-_empty_display = sa.cast(sa.literal("{}", type_=r.string), postgresql.JSONB())
 _peer_receipt = sa.cast(_peer.proof_receipt, postgresql.JSONB())
 _peer_lease = sa.func.jsonb_extract_path_text(_peer_receipt, "lease", type_=r.string)
 _peer_source_display = sa.case(
@@ -722,7 +730,8 @@ FINISH_PEERS = (
         r.action_state.in_(("waiting", "ready")),
     )
     .values(
-        state="done", log_sha256=_peer.log, last_failure=None, failure_detail=None, display_log=None, timings=sa.null(),
+        state="done", log_sha256=_peer.log, last_failure=None, failure_detail=None, display_log=None,
+        timings=sa.cast(_peer.timings, postgresql.JSONB()),
         display_timings=sa.func.coalesce(r.action_display_timings, _empty_display)
         .op("-")(postgresql.array(["proof_attempt", "proof_lease", "deps_heap", "heap_key", "outputs"], type_=r.string))
         .op("||")(sa.func.jsonb_strip_nulls(sa.func.jsonb_build_object(

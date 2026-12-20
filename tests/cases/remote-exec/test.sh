@@ -199,6 +199,14 @@ batch_ids() {
   sed -n 's/^holbuild: remote batch //p' "$tmpdir/$1.log"
 }
 
+record_action() {
+  local key=$1 theory=$2 status=$3 failure=$4 sha=$5 timings=${6:-null} previous=${7:-}
+  if [[ -n $sha ]]; then sha=\"$sha\"; else sha=null; fi
+  if [[ -n $previous ]]; then previous=\"$previous\"; else previous=null; fi
+  printf '{"type": "action", "input_key": "%s", "theory": "%s", "state": "%s", "tier": "standard", "attempts": 1, "last_failure": %s, "log_sha256": %s, "timings": %s, "previous_execution_log_sha256": %s}\n' \
+    "$key" "$theory" "$status" "$failure" "$sha" "$timings" "$previous"
+}
+
 require_grep_count() {
   local expected=$1 pattern=$2 log=$3
   if [[ $(grep -c "$pattern" "$log") -ne $expected ]]; then
@@ -800,12 +808,23 @@ require_grep 'UseLib.sml:.*warning: Value identifier (consumerUnused) has not be
 require_no_grep 'GenML.sml:.*warning:.*generatedUnused' "$tmpdir/generated.log"
 require_no_grep "GenTheory built" "$tmpdir/generated.log"
 gen_batch=$(batch_ids generated | head -n 1)
-rm "$generated/src/GenML.sml"
+gen_key=$(action_field "$state/$gen_batch.batch" rxgen:GenTheory 2)
+gen_log_sha=$(result_log_hash "$state/result-$gen_key")
+gen_log=$generated/.holbuild/logs/current/rxgen/GenTheory/build.log
+# Replay the original execution as a real coordinator does on attachment.
+{
+  record_action "$gen_key" rxgen:GenTheory done null "$gen_log_sha" '{"rebuilt":1}'
+  record_action "$(printf '%064d' 0)" rxgen:OutsideTheory done null "$gen_log_sha" '{"rebuilt":1}'
+  printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
+} > "$state/$gen_batch.events"
+rm "$generated/src/GenML.sml" "$gen_log"
 : > "$state/requests.log"
 project=$generated run generated-done 0 build --remote-exec "$coordinator" --remote-only --attach "$gen_batch" UseLib
 require_grep "remote execution: batch $gen_batch finished; theories that write SML sources build before the rest is planned; restoring from the cache" \
   "$tmpdir/generated-done.log"
 require_grep "GenTheory restored from cache" "$tmpdir/generated-done.log"
+cmp "$remote_root/cas/$gen_log_sha" "$gen_log"
+require_grep 'could not fetch the remote build log for rxgen:OutsideTheory' "$tmpdir/generated-done.log"
 [[ -f "$generated/src/GenML.sml" ]] || { echo "the restore after the attach wrote no GenML.sml" >&2; exit 1; }
 require_grep "^GET /v1/batches/$gen_batch/events" "$state/requests.log"
 require_no_grep "^POST" "$state/requests.log"
@@ -1399,13 +1418,6 @@ seed_worker_log() {
     printf '%s\n' "$sha"
 }
 
-record_action() {
-  local key=$1 theory=$2 status=$3 failure=$4 sha=$5 timings=${6:-null}
-  if [[ -n $sha ]]; then sha=\"$sha\"; else sha=null; fi
-  printf '{"type": "action", "input_key": "%s", "theory": "%s", "state": "%s", "tier": "standard", "attempts": 1, "last_failure": %s, "log_sha256": %s, "timings": %s}\n' \
-    "$key" "$theory" "$status" "$failure" "$sha" "$timings"
-}
-
 recorded() {
   local sha
   sha=$(seed_worker_log "$tmpdir/$2.log" "$2") || return
@@ -1873,27 +1885,28 @@ require_no_grep 'remote execution verdict: PASS' "$tmpdir/force-human.log"
 # the follower missed the intermediate states.
 first_sha=$(seed_worker_log "$tmpdir/resubmitted-first.log" "the first batch's worker log for B")
 cone_sha=$(seed_worker_log "$tmpdir/resubmitted-cutoff.log" $'holbuild: cone journal\twrite\tcone-test')
-for completion in hashless replaced cached; do
+for completion in hashless replaced cached legacy-peer attached-cache; do
   {
-    if [[ $completion != hashless ]]; then
+    if [[ $completion != hashless && $completion != attached-cache ]]; then
       record_action "$key" rxf:BTheory done null "$first_sha" '{"rebuilt":1}'
     fi
-    if [[ $completion == cached ]]; then
-      record_action "$key" rxf:BTheory waiting null "$first_sha"
-      record_action "$key" rxf:BTheory running null "$first_sha"
-      record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}'
-    else
-      record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}'
-    fi
+    case $completion in
+      cached)
+        record_action "$key" rxf:BTheory waiting null "$first_sha"
+        record_action "$key" rxf:BTheory running null "$first_sha"
+        record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' ;;
+      legacy-peer) record_action "$key" rxf:BTheory done null "" ;;
+      attached-cache) record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' "$first_sha" ;;
+      *) record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}' ;;
+    esac
     printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
   } > "$state/$batch.events"
   rm -f "$local_log"
   run "execution-log-$completion" 0 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
-  if [[ $completion == cached ]]; then
-    cmp "$tmpdir/resubmitted-first.log" "$local_log"
-  else
-    require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/execution-log-$completion.log"
-  fi
+  case $completion in
+    hashless|replaced) require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/execution-log-$completion.log" ;;
+    *) cmp "$tmpdir/resubmitted-first.log" "$local_log" ;;
+  esac
 done
 
 # One missing required log, or cancellation, must still account for a
@@ -1901,14 +1914,16 @@ done
 force_a_key=$(action_field "$state/$(batch_ids force-seed).batch" rxf:ATheory 2)
 force_a_log=$project/.holbuild/logs/current/rxf/ATheory/build.log
 force_a_sha=$(seed_worker_log "$tmpdir/finished-ancestor.log" "the worker log for A")
-for outcome in done cancelled; do
+for outcome in done cancelled disconnected; do
   {
     record_action "$force_a_key" rxf:ATheory done null "$force_a_sha" '{"rebuilt":1}'
     record_action "$key" rxf:BTheory done null "$(printf '%064d' 0)" '{"rebuilt":1}'
-    printf '{"type": "batch", "state": "%s", "failure": null}\n' "$outcome"
+    if [[ $outcome != disconnected ]]; then
+      printf '{"type": "batch", "state": "%s", "failure": null}\n' "$outcome"
+    fi
   } > "$state/$batch.events"
   rm -f "$force_a_log"
-  if [[ $outcome == done ]]; then expected=75; else expected=1; fi
+  if [[ $outcome == cancelled ]]; then expected=1; else expected=75; fi
   run "finished-logs-$outcome" "$expected" build --remote-exec "$coordinator" --remote-only --attach "$batch" --force=theory BTheory
   require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/finished-logs-$outcome.log"
   cmp "$tmpdir/finished-ancestor.log" "$force_a_log"

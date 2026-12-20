@@ -1839,6 +1839,29 @@ fun fetch_optional_build_log project node sha =
          | IO.Io _ => warn ()
   end
 
+fun attempt_log_restores node_for restore items =
+  let
+    val results = Array.array (length items, (NONE, NONE))
+    val indexed = ListPair.zip (List.tabulate (length items, fn i => i), items)
+    fun attempt item =
+      let fun missing e = (warn_missing_build_log (node_for item); (NONE, SOME e))
+      in
+        (restore item, NONE)
+        handle e as Base.Error _ => missing e
+             | e as HolbuildRemoteCache.Unavailable _ => missing e
+             | e as OS.SysErr _ => missing e
+             | e as IO.Io _ => missing e
+      end
+  in
+    ProofSetup.parallel_all remote_probe_width (fn (i, item) => Array.update (results, i, attempt item)) indexed;
+    Array.foldr op:: [] results
+  end
+
+fun completed_log_restores (results : ('a option * exn option) list) =
+  case List.mapPartial #2 results of
+      e :: _ => raise e
+    | [] => List.mapPartial #1 results
+
 (* A passing theory's log can still report a proof step that needed a retry. *)
 fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_options) project plan keys logs =
   let
@@ -1853,16 +1876,14 @@ fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_opt
       case fetch_build_log true project node sha of
           SOME _ => ()
         | NONE => raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node)
-    fun restore (key, SOME sha) =
-          (case Redblackmap.peek (nodes, key) of
-               SOME node =>
-                 if require_marked andalso marked_node options project node then require node sha
-                 else ignore (fetch_optional_build_log project node sha)
-             | NONE => ())
-      | restore (_, NONE) = ()
+    fun reported (key, sha) =
+      Option.mapPartial (fn node => Option.map (fn hash => (node, hash)) sha) (Redblackmap.peek (nodes, key))
+    fun restore (node, sha) =
+      if require_marked andalso marked_node options project node then (require node sha; SOME ())
+      else Option.map (fn _ => ()) (fetch_optional_build_log project node sha)
   in
     Base.detail_time_phase "build.remote_failure.finished_logs"
-      (fn () => ProofSetup.parallel_all remote_probe_width restore logs)
+      (fn () => ignore (completed_log_restores (attempt_log_restores #1 restore (List.mapPartial reported logs))))
   end
 
 (* Logs belong to this execution, not the cached theory entry. *)
@@ -1915,30 +1936,12 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
       else ()) theories
     (* Fetch required logs first so an optional outage cannot put the transport into cooldown.
        Retain failures until both passes have accounted for their logs. *)
-    fun restore_all nodes =
-      let
-        val results = Array.array (length nodes, (NONE, NONE))
-        val indexed = ListPair.zip (List.tabulate (length nodes, fn i => i), nodes)
-        fun attempt node =
-          let fun missing e = (warn_missing_build_log node; (NONE, SOME e))
-          in
-            (restore node, NONE)
-            handle e as Base.Error _ => missing e
-                 | e as HolbuildRemoteCache.Unavailable _ => missing e
-                 | e as OS.SysErr _ => missing e
-                 | e as IO.Io _ => missing e
-          end
-      in
-        ProofSetup.parallel_all remote_probe_width (fn (i, node) => Array.update (results, i, attempt node)) indexed;
-        Array.foldr op:: [] results
-      end
     fun optional_log node =
       not (required_log node) andalso
       Redblackmap.inDomain (log_table, HolbuildBuildPlan.input_key_for keys node)
-    val required_results = restore_all (List.filter required_log theories)
-    val results = required_results @ restore_all (List.filter optional_log theories)
-    val _ = case List.mapPartial #2 results of e :: _ => raise e | [] => ()
-    val restored = List.mapPartial #1 results
+    val required_results = attempt_log_restores (fn node => node) restore (List.filter required_log theories)
+    val optional_results = attempt_log_restores (fn node => node) restore (List.filter optional_log theories)
+    val restored = completed_log_restores (required_results @ optional_results)
     fun note_run (node, _, path, ran) =
       let val key = HolbuildBuildPlan.input_key_for keys node
       in
