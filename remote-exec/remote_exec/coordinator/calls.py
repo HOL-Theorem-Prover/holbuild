@@ -927,8 +927,10 @@ class CallCoordinator:
             return False
         previous = call.control.preparation
         state = update.preparation.state
+        now_us = int(datetime.now(UTC).timestamp() * 1_000_000)
         if previous is not None and (
             previous.preparation.state in ("finished", "stopped")
+            or (previous.expires_us is not None and now_us >= previous.expires_us)
             or (previous.preparation.state == "running" and state == "queued")
         ):
             return False

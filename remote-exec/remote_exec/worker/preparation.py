@@ -31,9 +31,7 @@ from .preparation_trace import now_us
 from .releases import Releases, Unreleased, exec_action_env
 from .telemetry import (
     MIB,
-    PREPARATION_LEASE,
     PREPARATION_POLL_SECONDS,
-    PREPARATION_YIELD,
     child_charge,
     preparation_directory,
     preparation_running_lock,
@@ -114,14 +112,14 @@ def _write(path: Path, value: _Job | PreparationUpdate | str) -> None:
 
 
 @contextlib.contextmanager
-def _locked(path: Path, *, existing: bool = False) -> Generator[None]:
-    with path.open("r" if existing else "a") as file:
+def _locked(path: Path) -> Generator[None]:
+    with path.open("a") as file:
         fcntl.flock(file, fcntl.LOCK_EX)
         yield
 
 
-def _try_lock(path: Path, *, existing: bool = False) -> IO[str] | None:
-    file = path.open("r" if existing else "a")
+def _try_lock(path: Path) -> IO[str] | None:
+    file = path.open("a")
     try:
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -272,7 +270,7 @@ class PreparationQueue:
             return
         try:
             with _locked(self._index_lock):
-                if preparation_waiting(self.directory):
+                if preparation_waiting(self.directory / "waiters"):
                     return
                 for path in self.pending.iterdir():
                     if path.name.startswith("."):
@@ -357,7 +355,13 @@ class PreparationQueue:
         seconds: float = 0.0,
         retained: list[PreparedState] | None = None,
     ) -> PreparationUpdate:
-        expires = now_us() + _REPORT_TTL_US if state in ("queued", "running") else None
+        # A loop can take the wish just before its local queue limit. Keep
+        # its receipt queued through the handoff until its next report.
+        expires = (
+            now_us() + 2 * _REPORT_TTL_US
+            if state == "queued"
+            else (now_us() + _REPORT_TTL_US if state == "running" else None)
+        )
         receipt = PreparationReceipt(state, seconds, [] if retained is None else retained, reason)
         update = PreparationUpdate(receipt, expires, job.deadline_us)
         _write(self.updates / f"{job.call}.{job.token}", update)
@@ -412,18 +416,8 @@ class PreparationQueue:
             return "drain"
         if not self._current(active.job):
             return "newer_request"
-        if preparation_waiting(self.directory):
+        if preparation_waiting(self.directory / "waiters") or preparation_waiting(cooperate):
             return "memory"
-        if (cooperate / PREPARATION_YIELD).exists():
-            with _locked(cooperate / "lock", existing=True):
-                if (cooperate / PREPARATION_YIELD).exists():
-                    try:
-                        lease = _try_lock(cooperate / PREPARATION_LEASE, existing=True)
-                    except OSError:
-                        return None
-                    if lease is None:
-                        return "memory"
-                    lease.close()
         return None
 
     def _run(self, active: _Running, releases: Releases, cooperate: Path) -> None:

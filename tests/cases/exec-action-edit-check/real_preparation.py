@@ -1,5 +1,6 @@
 """Interrupt real HOL preparation through the worker queue."""
 
+import fcntl
 import json
 import os
 import signal
@@ -16,7 +17,7 @@ from remote_exec.worker.client import Coordinator
 from remote_exec.worker.preparation import PreparationQueue, PreparationSource
 from remote_exec.worker.preparation_trace import now_us
 from remote_exec.worker.releases import Releases
-from remote_exec.worker.telemetry import HostTelemetry
+from remote_exec.worker.telemetry import HostTelemetry, check_preparation_env
 
 
 class Receipts(Coordinator):
@@ -40,6 +41,10 @@ def exercise(binary, remote, project, cache, checkout, offer):
         work = Path(directory)
         tempfile.tempdir = directory
         os.environ["HOLBUILD_CACHE"] = str(cache)
+        abundant_memory = work / "abundant-meminfo"
+        abundant_memory.write_text("MemTotal: 67108864 kB\nMemAvailable: 67108864 kB\n")
+        os.environ["HOLBUILD_TEST_MEMINFO"] = str(abundant_memory)
+        os.environ["HOLBUILD_TEST_CGROUP"] = ""
         cooperate = work / "memory"
         cooperate.mkdir()
         (cooperate / "budget").write_text(str(1024 * 1024**2))
@@ -142,7 +147,8 @@ def exercise(binary, remote, project, cache, checkout, offer):
         try:
             first = start()
             wait_for(
-                lambda: (cooperate / "lease-preparation").exists(), "preparation lease"
+                lambda: next(cooperate.glob("lease-preparation-*"), None),
+                "preparation lease",
             )
             queue.begin(edit())
             coordinator.stopped(first, "newer_request")
@@ -168,40 +174,99 @@ def exercise(binary, remote, project, cache, checkout, offer):
             coordinator.stopped(foreground, "foreground")
             assert index.read_bytes() == checked
 
-            memory = start()
-            at_save()
-            result = subprocess.run(
-                [
+            def check_reservation(result):
+                assert result.returncode == 0, result.stderr
+                prefix = "holbuild-preparation-v1 "
+                rows = [
+                    json.loads(line.removeprefix(prefix))
+                    for line in result.stderr.splitlines()
+                    if line.startswith(prefix)
+                ]
+                events = {row["event"]: row["at_us"] for row in rows}
+                waited = events["reservation-grant"] - events["reservation-request"]
+                assert "reservation-wait" in events and 0 < waited < 100_000, (
+                    waited,
+                    rows,
+                )
+                return waited / 1000
+
+            def memory_command(directory):
+                return [
                     binary,
                     "--cooperate-dir",
-                    str(cooperate),
+                    str(directory),
                     "--child-charge",
                     "1024",
                     *command[1:],
-                ],
+                ]
+
+            memory = start()
+            at_save()
+            env = {
+                **os.environ,
+                "HOLBUILD_REMOTE_PREPARATION_TRACE": "foreground-real-save",
+            }
+            result = subprocess.run(
+                memory_command(cooperate),
                 cwd=project,
-                env={
-                    **os.environ,
-                    "HOLBUILD_REMOTE_PREPARATION_TRACE": "foreground-real-save",
-                },
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=20,
             )
-            assert result.returncode == 0, result.stderr
-            prefix = "holbuild-preparation-v1 "
-            rows = [
-                json.loads(line.removeprefix(prefix))
-                for line in result.stderr.splitlines()
-                if line.startswith(prefix)
-            ]
-            events = {row["event"]: row["at_us"] for row in rows}
-            waited = events["reservation-grant"] - events["reservation-request"]
-            assert "reservation-wait" in events and 0 < waited < 100_000, (waited, rows)
             print(
-                f"real save: foreground reservation request to grant {waited / 1000:.1f} ms"
+                f"real save: foreground reservation request to grant {check_reservation(result):.1f} ms"
             )
             coordinator.stopped(memory, "memory")
+            assert index.read_bytes() == checked
+
+            # A repeat-check slot has already passed its Python start check.
+            # The HOL reservation now sees pressure in its own budget.
+            queue.close()
+            cooperate = work / "ordinary-memory"
+            cooperate.mkdir()
+            (cooperate / "budget").write_text(str(1024 * 1024**2))
+            queue = PreparationQueue(
+                cache,
+                coordinator,
+                worker="real-preparation",
+                cooperate_dir=str(cooperate),
+                max_heap=512,
+            )
+            check_dir = work / "cooperate-check"
+            check_dir.mkdir()
+            (check_dir / "budget").write_text(str(3 * 1024**3))
+            check_preparation_env(env)
+            meminfo = work / "meminfo"
+            env["HOLBUILD_TEST_MEMINFO"] = str(meminfo)
+            meminfo.write_text("MemTotal: 67108864 kB\nMemAvailable: 16777216 kB\n")
+            other = check_dir / "lease-other-check"
+            other.write_text(str(512 * 1024**2))
+            memory = start()
+            at_save()
+            with other.open() as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX)
+                with subprocess.Popen(
+                    memory_command(check_dir),
+                    cwd=project,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as action:
+                    coordinator.stopped(memory, "memory")
+                    reopened = work / "meminfo-after-yield"
+                    reopened.write_text(
+                        "MemTotal: 67108864 kB\nMemAvailable: 20971520 kB\n"
+                    )
+                    reopened.replace(meminfo)
+                    out, err = action.communicate(timeout=20)
+            result = subprocess.CompletedProcess(
+                action.args, action.returncode, out, err
+            )
+            print(
+                f"real save: repeat-check reservation request to grant {check_reservation(result):.1f} ms"
+            )
             assert index.read_bytes() == checked
         finally:
             queue.close()

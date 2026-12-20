@@ -639,11 +639,15 @@ def execute(
         cooperate_dir, telemetry.child_charge(args.max_heap), claim, args.name,
     )
     cleanup = contextlib.closing(admission) if admission is not None else contextlib.nullcontext()
-    with tempfile.TemporaryDirectory() as scratch, cleanup, telemetry.legacy_preparation_wait(
-        version, cooperate_dir, drain,
-    ):
+    heap = effective_max_heap(args, claim.max_heap_mb) or args.max_heap
+    with tempfile.TemporaryDirectory() as scratch, cleanup:
         try:
-            action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
+            with telemetry.legacy_preparation_wait(
+                version, cooperate_dir, telemetry.child_charge(heap), drain, checks_only=args.checks_only,
+            ):
+                action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
+        except DrainStopped:
+            return failed_record(spec, "unavailable", DRAINING)
         except _CheckMemoryRefused as refusal:
             return failed_record(spec, "memory_refused", str(refusal))
         return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission)
@@ -696,6 +700,8 @@ def _start_action(
     stepped = time.monotonic()
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
     env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = claim.attempt_token
+    if args.checks_only and cooperate_dir is not None:
+        telemetry.check_preparation_env(env)
     if claim.trace is not None and claim.trace.recheck:
         env["HOLBUILD_REMOTE_PREPARATION_RECHECK"] = "1"
     if release >= MIN_PROBE_LEASE_RELEASE:

@@ -23,7 +23,7 @@ from .preparation_trace import now_us
 from .protection import Protection
 from .releases import RELEASE, MissingSpec, Releases, Unreleased, exec_action_env
 from .runner import ANON_HEADROOM_MIB, DEFAULT_MAX_HEAP_MB, Lease, effective_max_heap
-from .telemetry import ActionMemory, CheckMemory, Phases, legacy_preparation_wait
+from .telemetry import ActionMemory, CheckMemory, Phases, check_preparation_env, child_charge, legacy_preparation_wait
 
 __all__ = ["run_call"]
 
@@ -366,16 +366,18 @@ def _drive(
         env = _driver_env(head.version, releases, attempt.claim, timing)
         if attempt.preparations is not None and attempt.claim.previous_source is not None:
             env["HOLBUILD_REMOTE_EDIT_PREPARATION"] = "1"
-        with (
-            legacy_preparation_wait(head.version, cooperate_dir, releases.drain),
-            _driver(
-                command,
-                root,
-                env,
-                heap,
-                attempt,
-            ) as process,
-        ):
+        checks_only = cast(bool, getattr(args, "checks_only", False))
+        if checks_only and cooperate_dir is not None:
+            check_preparation_env(env)
+        with contextlib.ExitStack() as resources:
+            with legacy_preparation_wait(
+                head.version,
+                cooperate_dir,
+                child_charge(heap),
+                releases.drain,
+                checks_only=checks_only,
+            ):
+                process = resources.enter_context(_driver(command, root, env, heap, attempt))
             outcome = _run_bridge(listener, process, lease, attempt, cooperate_dir, heap)
         if outcome == "done" and previous_source is None:
             attempt.phase_ms = _call_phases(timing)

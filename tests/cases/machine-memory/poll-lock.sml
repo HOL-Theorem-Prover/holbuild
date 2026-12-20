@@ -43,7 +43,14 @@ val budget = TextIO.openOut (OS.Path.concat (preparation_dir, "budget"));
 val _ = TextIO.output (budget, "2147483648\n");
 val _ = TextIO.closeOut budget;
 val _ = HolbuildMachineMemory.configure {dir = preparation_dir, budget_mb = NONE, charge_mb = 1024};
-val mark = OS.Path.concat (preparation_dir, "preparation-yield");
+fun waiter_present () =
+  let
+    val dir = OS.FileSys.openDir preparation_dir
+    fun scan () =
+      case OS.FileSys.readDir dir of
+          NONE => false
+        | SOME name => String.isPrefix "preparation-wait-" name orelse scan ()
+  in scan () before OS.FileSys.closeDir dir end;
 val ready = ref false;
 val granted_a = ref NONE : LargeInt.int option ref;
 val granted_b = ref NONE : LargeInt.int option ref;
@@ -71,7 +78,7 @@ val second = Thread.fork (foreground granted_b, []);
 val SOME () = HolbuildMachineMemory.reserve_preparation 1024 (fn SOME _ =>
   (ready := true;
    until "foreground reservations did not ask the preparation to yield"
-     (fn () => OS.FileSys.access (mark, [])))
+     waiter_present)
   | NONE => raise Fail "preparation ran without an admission lease");
 val _ = until "foreground reservations did not take the preparation's memory"
   (fn () => isSome (!granted_a) andalso isSome (!granted_b));

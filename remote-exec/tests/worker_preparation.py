@@ -85,7 +85,7 @@ class PreparationHost:
         pytest.fail(f"no terminal preparation for {claim.call_id}: {self.sink.preparations}")
 
     def lease_free(self) -> bool:
-        with (self.memory.dir / "lease-preparation").open() as lease:
+        with (self.memory.dir / "lease-preparation-test").open() as lease:
             try:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -112,7 +112,7 @@ root = Path({str(tmp_path)!r})
 args = sys.argv[1:]
 if "--prepare-edit" in args:
     # Hold the lease in a descendant too, as Poly/ML does during a save.
-    with (root / "cooperate/lease-preparation").open("w") as lease:
+    with (root / "cooperate/lease-preparation-test").open("w") as lease:
         fcntl.flock(lease, fcntl.LOCK_EX)
         lease.write(str({3 * GIB}) + "\\n")
         lease.flush()

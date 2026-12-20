@@ -2,7 +2,7 @@ import time
 from dataclasses import replace
 
 import pytest
-
+from remote_exec.worker.preparation import PreparationSource
 from remote_exec.worker.runner import wait_for_memory
 from remote_exec.worker.telemetry import CheckMemory, legacy_preparation_wait
 from worker_host import GIB, wait_for_file
@@ -14,6 +14,7 @@ def test_only_one_idle_ordinary_loop_prepares_and_a_new_edit_can_stop_it(prepara
     first, second, reserved = (h.queue("first"), h.queue("second"), h.queue("reserved", checks_only=True))
     claim = h.edit()
     h.enqueue(reserved, claim)
+    (h.memory.dir / "preparation-yield").touch()
     reserved.start(h.releases)
     assert not h.started.exists()
     concurrently(lambda: first.start(h.releases), lambda: second.start(h.releases))
@@ -88,6 +89,10 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(preparation
     report = loop.coordinator.host.report(for_call=True)
     assert report is not None and not report.memory_short
     assert h.memory.memory().shortfall(3 * GIB) is not None
+    h.memory.available(5 * GIB)
+    report = loop.coordinator.host.report(for_call=True)
+    assert report is not None and report.mem_available == 8 * GIB
+    h.memory.available(40 * GIB)
     began = time.monotonic()
     wait_for_memory(str(h.memory.dir), 3 * GIB)
     elapsed = time.monotonic() - began
@@ -111,12 +116,17 @@ def test_other_foreground_admissions_reclaim_preparation_memory(
     loop.start(h.releases)
     wait_for_file(h.started)
     check = CheckMemory(str(h.root / "cooperate-check"))
-    h.memory.available(5 * GIB)
-    started = time.monotonic()
     if path == "legacy":
-        with legacy_preparation_wait("0.15.89", str(h.memory.dir), loop.coordinator.drain):
+        (h.memory.dir / "budget").write_text(f"{6 * GIB}\n")
+        with legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain):
+            assert not h.lease_free()
+        h.memory.lease(3 * GIB)
+        started = time.monotonic()
+        with legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain):
             assert h.lease_free()
     else:
+        h.memory.available(5 * GIB)
+        started = time.monotonic()
 
         def released_room() -> None:
             while not h.lease_free():
@@ -147,6 +157,10 @@ def test_never_started_wish_stops_without_a_deadline(
     h = preparation_host
     loop = h.queue("only-check-worker", checks_only=True)
     claim = h.edit()
-    h.enqueue(loop, claim)
+    loop.begin(claim)
+    before = time.time_ns() // 1000
+    queued = loop.enqueue(claim, PreparationSource(SOURCE, "accepted", h.spec), 3072)
+    assert queued is not None and queued.expires_us is not None
+    assert queued.expires_us >= before + 50_000
     assert h.terminal(claim)["reason"] == "unavailable"
     assert not h.started.exists()

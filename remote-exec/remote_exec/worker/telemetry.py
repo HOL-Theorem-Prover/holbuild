@@ -25,8 +25,7 @@ CPU_SAMPLE_SECONDS = 1.0
 HOL_SAMPLE_SECONDS = 1.0
 MIB = 2**20
 GIB = 1024 * MIB
-PREPARATION_LEASE = "lease-preparation"
-PREPARATION_YIELD = "preparation-yield"
+PREPARATION_LEASE_PREFIX = "lease-preparation-"
 FIRST_PREPARATION_RELEASE = (0, 15, 90)
 PREPARATION_POLL_SECONDS = 0.005
 
@@ -72,7 +71,7 @@ class HostMemory:
             self, budget=budget, reserved=sum(charge.bytes for charge in charges),
             starting=_starting_bytes(charges),
             leases=len(charges),
-            preparation=next((charge for charge in charges if charge.path.name == PREPARATION_LEASE), None),
+            preparation=next((charge for charge in charges if charge.path.name.startswith(PREPARATION_LEASE_PREFIX)), None),
         )
 
     def spare_for_preparation(self) -> int | None:
@@ -82,16 +81,19 @@ class HostMemory:
         margin = min(reserve(self.total), max(GIB, self.total - self.budget))
         return min(self.budget - self.reserved, self.available - self.starting - margin)
 
-    def foreground_shortfall(self, charge: int) -> str | None:
+    def foreground(self) -> "HostMemory":
         lease = self.preparation
         if lease is None:
-            return self.shortfall(charge)
+            return self
+        available = None if self.available is None else self.available + lease.bytes
+        if available is not None and self.total is not None:
+            available = min(available, self.total)
         return replace(
             self,
-            available=None if self.available is None else self.available + lease.bytes,
+            available=available,
             reserved=self.reserved - lease.bytes,
             starting=self.starting - (lease.bytes if lease.age < STARTUP_SECONDS else 0),
-        ).shortfall(charge)
+        )
 
     def shortfall(self, charge: int) -> str | None:
         # With no held lease or budget, exec-action's own admission decides.
@@ -193,15 +195,22 @@ class ForegroundMemoryWait:
                 if memory.preparation is None:
                     return False
                 self.register()
-                with contextlib.suppress(FileExistsError):
-                    (directory / PREPARATION_YIELD).touch(exist_ok=False)
                 return True
         except FileNotFoundError:
             return False
 
 
 def preparation_waiting(directory: Path) -> bool:
-    return any(True for _ in _locked_files((directory / "waiters").glob("preparation-wait-*")))
+    return any(True for _ in _locked_files(directory.glob("preparation-wait-*")))
+
+
+def check_preparation_env(env: dict[str, str]) -> None:
+    if cache := env.get("HOLBUILD_CACHE"):
+        directory = preparation_directory(Path(cache))
+        waiters = directory / "waiters"
+        waiters.mkdir(parents=True, exist_ok=True)
+        env["HOLBUILD_REMOTE_PREPARATION_WAITER_DIR"] = str(waiters.resolve())
+        env["HOLBUILD_REMOTE_PREPARATION_RUNNING_LOCK"] = str(preparation_running_lock(directory).resolve())
 
 
 class SharedPreparationWait:
@@ -237,15 +246,22 @@ class SharedPreparationWait:
 
 
 @contextlib.contextmanager
-def legacy_preparation_wait(version: str, cooperate_dir: str | None, drain: lifecycle.Drain) -> Iterator[None]:
-    # Older children sleep out their interval once acquire sees a shortage.
-    # Prevent preparation from taking memory they cannot take back themselves.
-    with SharedPreparationWait() as foreground:
-        if cooperate_dir is not None and tuple(map(int, version.split("."))) < FIRST_PREPARATION_RELEASE:
-            foreground.register()
-            while foreground.running():
-                if drain.stop.wait(PREPARATION_POLL_SECONDS):
-                    raise lifecycle.DrainStopped()
+def legacy_preparation_wait(
+    version: str, cooperate_dir: str | None, charge: int, drain: lifecycle.Drain, *, checks_only: bool = False,
+) -> Iterator[None]:
+    if cooperate_dir is None or tuple(map(int, version.split("."))) >= FIRST_PREPARATION_RELEASE:
+        yield
+        return
+
+    check = CheckMemory(cooperate_dir) if checks_only else None
+    # Older children cannot request a yield during their reservation. Check
+    # just before launch and keep any waiter until the process has started.
+    with SharedPreparationWait() as foreground, ForegroundMemoryWait(cooperate_dir) as local:
+        while (check.shortfall() if check is not None else HostMemory.read(cooperate_dir).shortfall(charge)) is not None:
+            if not (foreground.request_yield() or (check is None and local.request_yield(charge))):
+                break
+            if drain.stop.wait(PREPARATION_POLL_SECONDS):
+                raise lifecycle.DrainStopped()
         yield
 
 
@@ -432,15 +448,16 @@ class HostTelemetry:
                 if self.cpu is not None and total > self.cpu[2] and 0 <= idle - self.cpu[1] <= total - self.cpu[2]:
                     idle_pct = round(100 * (idle - self.cpu[1]) / (total - self.cpu[2]), 1)
                 self.cpu = (now, idle, total)
+        foreground = memory.foreground()
         return HostReport(
             self.id,
             idle_pct,
             memory.total,
-            memory.available,
+            foreground.available,
             memory.budget,
             memory.reserved,
             memory.leases,
-            memory.foreground_shortfall(self.charge) is not None,
+            foreground.shortfall(self.charge) is not None,
             self.rank,
             disk_free,
         )
