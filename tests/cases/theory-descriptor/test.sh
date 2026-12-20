@@ -148,6 +148,7 @@ import fcntl
 import hashlib
 import json
 from machine_plan import load_plan
+from machine_run import stream_run
 import os
 import shutil
 import select
@@ -209,6 +210,277 @@ def loaded_heap(events):
     return next(event["heap_key"] for event in events if event["type"] == "deps_loaded")
 
 
+if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
+    pipeline_root = work / "pipeline"
+    pipeline_src = pipeline_root / "src"
+    pipeline_src.mkdir(parents=True)
+    shutil.copyfile("holproject.toml", pipeline_root / "holproject.toml")
+    seed_source = pipeline_src / "SeedScript.sml"
+    seed_source.write_text(
+        "Theory Seed\nAncestors bool\nLibs SeedSupport SeedExtra\n\n"
+        'val _ = Theory.add_ML_dependency "SeedSupport";\n'
+        "Theorem seed: T\nProof\n  simp[]\nQED\n")
+    for library in ("SeedSupport", "SeedExtra"):
+        (pipeline_src / f"{library}.sml").write_text(f"structure {library} = struct end\n")
+    (pipeline_src / "OrderScript.sml").write_text(
+        "Theory Order\nAncestors bool\n\nTheorem ordered: T\nProof\n  simp[]\nQED\n")
+    (pipeline_src / "ChildScript.sml").write_text(
+        "Theory Child\nAncestors bool\nLibs SeedLib\n\n"
+        "Theorem child: T\nProof\n  ACCEPT_TAC SeedLib.result\nQED\n"
+        "val _ = ();\n")
+    (pipeline_src / "SeedLib.sig").write_text("signature SeedLib = sig val result : Thm.thm end\n")
+    (pipeline_src / "SeedLib.sml").write_text(
+        "structure SeedLib :> SeedLib = struct val result = boolTheory.TRUTH end\n")
+    (pipeline_src / "Detached.sig").write_text("signature Detached = sig end\n")
+    pipeline_config = pipeline_root / "holproject.toml"
+    with pipeline_config.open("a") as config:
+        config.write('\n[actions.ChildTheory]\ndeps = ["OrderTheory"]\n')
+        config.write('\n[actions.SeedLib]\ndeps = ["SeedTheory", "Detached"]\n')
+        config.write('\n[actions.Detached]\ndeps = ["OrderTheory"]\n')
+    pipeline_deps = work / "pipeline.deps"
+    pipeline_loads = work / "pipeline.loads"
+    pipeline_handoff = work / "pipeline.handoff"
+    pipeline_plan = [*base, "plan", "--json", "--plan-deps-out", str(pipeline_deps),
+                     "--load-index-out", str(pipeline_loads), "--plan-out", str(pipeline_handoff)]
+
+    def child_plan(*flags):
+        return load_plan(subprocess.check_output(
+            [*pipeline_plan, *flags, "ChildTheory"], cwd=pipeline_root))
+
+    def cold_args(plan, directory):
+        return ["--cone-index-dir", str(directory), "--plan-deps-key", plan["plan_deps_key"], "--plan-deps",
+                str(pipeline_deps), "--load-index", str(pipeline_loads)]
+
+    pipeline = child_plan("--skip-checkpoints")
+    nodes = {node["id"]: node for node in pipeline["nodes"]}
+    seed_node, order_node, child_node = (nodes[name] for name in ("SeedTheory", "OrderTheory", "ChildTheory"))
+    assert seed_node["pipeline"] and child_node["pipeline"]
+    stream_base = [*base, "run-theory", "--holdir", holdir, "--event-fd", "1"]
+    seed_action = cache / "actions" / seed_node["input_key"] / "manifest"
+    child_action = cache / "actions" / child_node["input_key"] / "manifest"
+
+    def controlled(node, *args, cwd=pipeline_root, early=(), react=None, on_start=None, env=None):
+        descriptor.write_text(node["descriptor"])
+        return stream_run([*stream_base, "--descriptor", str(descriptor), *args],
+                          cwd=cwd, early=early, react=react, on_start=on_start, env=env)
+
+    def answer_modules(event, send):
+        if event["type"] == "module_need":
+            send("module_ready", key=event["key"], found=False)
+
+    code, events, log = controlled(seed_node, *cold_args(pipeline, work / "seed-cones"), react=answer_modules)
+    assert code == 0, (events, log)
+    outline, = [event for event in events if event["type"] == "outline_ready"]
+    parent_outline = ("parent_outline", {"input_key": seed_node["input_key"], "outline_key": outline["outline_key"]})
+    code, events, log = controlled(order_node, *cold_args(pipeline, work / "order-cones"))
+    assert code == 0, (events, log)
+
+    code, full, log = controlled(child_node, "--plan", str(pipeline_handoff), "--skip-checkpoints",
+                                 "--write-cone-index", str(work / "full-pipeline-cones"), react=answer_modules)
+    assert code == 0 and any(event["type"] == "outline_ready" for event in full), (full, log)
+    child_action.unlink()
+    minimal_pipeline = work / "pipeline-cold"
+    shutil.copytree(pipeline_src, minimal_pipeline / "src",
+                    ignore=shutil.ignore_patterns("SeedScript.sml", "OrderScript.sml"))
+    child_script = minimal_pipeline / "src/ChildScript.sml"
+    child_text = child_script.read_text()
+
+    def edit_before_launch(event, send):
+        if event["type"] == "tool_cache_need":
+            child_script.write_text(child_text.replace("ACCEPT_TAC SeedLib.result", 'FAIL_TAC "unexpected edit"'))
+            send("tool_cache_ready", key=event["key"], found=False)
+        else:
+            answer_modules(event, send)
+
+    try:
+        code, zero_late, log = controlled(child_node, *cold_args(pipeline, work / "zero-late-cones"),
+                                          "--write-cone-index", "--tool-cache-dir", str(work / "tool-cache"),
+                                          cwd=minimal_pipeline, react=edit_before_launch)
+    finally:
+        child_script.write_text(child_text)
+    assert code == 0 and any(event["type"] == "outline_ready" for event in zero_late), (zero_late, log)
+    child_action.unlink()
+    pipeline_cones = work / "pipeline-cones"
+    late_root = work / "pipeline-late"
+    shutil.copytree(minimal_pipeline / "src", late_root / "src")
+
+    def finish_parents(event, send):
+        if event["type"] == "outline_ready":
+            assert not list(pipeline_cones.rglob("keys")), event
+            for parent in ("SeedTheory.dat", "OrderTheory.dat"):
+                assert not list((late_root / ".holbuild/obj").rglob(parent)), parent
+            for node in (seed_node, order_node):
+                send("parent_final", input_key=node["input_key"])
+
+    late = ["--late-parent", "SeedTheory", "--late-parent", "OrderTheory"]
+    code, settled, log = controlled(child_node, *cold_args(pipeline, pipeline_cones), "--write-cone-index",
+                                     *late, cwd=late_root, early=(parent_outline,), react=finish_parents)
+    assert code == 0, (settled, log)
+    assert [event["type"] for event in settled] == ["deps_loaded", "outline_ready", "cone_index",
+                                                   "verdict", "outputs"], settled
+    for events in (zero_late, settled):
+        for field in ("input_key", "cutoff", "manifest_sha256"):
+            assert events[-1][field] == full[-1][field], (events, full)
+        assert emitted_cone(events)["deps_output_key"] == emitted_cone(full)["deps_output_key"]
+    assert {parent["name"] for parent in settled[-1]["cutoff"]["dat_parents"]} >= {"Seed"}
+    assert "Order" not in {parent["name"] for parent in settled[-1]["cutoff"]["dat_parents"]}
+
+    mismatch_cones = work / "mismatched-cones"
+    final_manifest = seed_action.read_bytes()
+    sig_hash = next(line.split()[2] for line in final_manifest.splitlines() if line.startswith(b"blob sig "))
+    changed_sig = (cache / "blobs" / sig_hash.decode()).read_bytes() + b"\n(* changed signature *)\n"
+    changed_hash = digest(changed_sig.decode())
+    (cache / "blobs" / changed_hash).write_bytes(changed_sig)
+
+    def mismatch(event, send):
+        if event["type"] == "outline_ready":
+            seed_action.write_bytes(final_manifest.replace(b"blob sig " + sig_hash,
+                                                           b"blob sig " + changed_hash.encode()))
+            send("parent_final", input_key=seed_node["input_key"])
+
+    try:
+        code, events, log = controlled(child_node, *cold_args(pipeline, mismatch_cones), "--write-cone-index",
+                                        *late, cwd=minimal_pipeline, early=(parent_outline,), react=mismatch)
+        assert code == 3 and events[-1]["type"] == "abandoned", (events, log)
+        assert "signature differs" in events[-1]["why"], events
+        assert not list(mismatch_cones.rglob("keys")), events
+        assert all(event["type"] not in ("cone_index", "verdict", "outputs") for event in events), events
+    finally:
+        seed_action.write_bytes(final_manifest)
+
+    def close_before_final():
+        close = None
+
+        def remember_control(process, _send):
+            nonlocal close
+            close = process.stdin.close
+
+        def close_on_outline(event, _send):
+            if event["type"] == "outline_ready":
+                close()
+
+        directory = work / "closed-control-cones"
+        code, events, log = controlled(child_node, *cold_args(pipeline, directory), "--write-cone-index",
+                                      *late, cwd=minimal_pipeline, early=(parent_outline,),
+                                      react=close_on_outline, on_start=remember_control)
+        assert code == 3 and events[-1]["type"] == "abandoned", (events, log)
+        assert any(event["type"] == "outline_ready" for event in events), events
+        assert not list(directory.rglob("keys")), events
+        assert all(event["type"] not in ("cone_index", "verdict", "outputs") for event in events), events
+
+    close_before_final()
+
+    wrong_outline = ("parent_outline", {"input_key": seed_node["input_key"], "outline_key": "0" * 64})
+    code, events, log = controlled(child_node, *cold_args(pipeline, work / "wrong-outline-cones"),
+                                   *late, cwd=minimal_pipeline, early=(wrong_outline,))
+    assert code == 4 and events[-1]["kind"] == "rejected", (events, log)
+
+    for invalid in (("--late-parent", "MissingTheory"), ("--late-parent", "SeedTheory") * 2):
+        code, events, log = controlled(child_node, *cold_args(pipeline, pipeline_cones),
+                                        *invalid, cwd=minimal_pipeline, react=answer_modules)
+        assert code == 4 and events[-1]["kind"] == "rejected", (events, log)
+
+    # A plain run supplies the saved state. The speculative run supplies the cone.
+    warm_plan = child_plan()
+    warm_child = next(node for node in warm_plan["nodes"] if node["id"] == "ChildTheory")
+    pipeline_session = ["--session-checkpoints", str(work / "pipeline-session")]
+    code, events, log = controlled(warm_child, *cold_args(warm_plan, pipeline_cones), *pipeline_session,
+                                    "--force=theory", cwd=minimal_pipeline)
+    assert code == 0, (events, log)
+    warm_args = ["--cone-index-dir", str(pipeline_cones), "--deps-output-key",
+                 emitted_cone(settled)["deps_output_key"], *pipeline_session]
+    code, events, log = controlled(warm_child, *warm_args, cwd=minimal_pipeline)
+    assert code == 0 and events[-1]["cutoff"] == settled[-1]["cutoff"], (events, log)
+    code, events, log = controlled(warm_child, *warm_args, "--late-parent", "SeedTheory",
+                                    cwd=minimal_pipeline, react=answer_modules)
+    assert code == 4 and events[-1]["kind"] == "rejected", (events, log)
+
+    # The slice updates a literal load prediction without staging the changed parent script.
+    base_slice = {key: pipeline[key] for key in (
+        "api_version", "minimum_version", "request", "toolchain", "pipeline_switch", "slice_compatible",
+        "config_environment", "load_index_key", "plan_deps_key", "guards", "nodes", "records",
+    )}
+    base_slice.update(changes=[{"kind": "modified", "path": "src/SeedScript.sml"}],
+                      boundary=[], libraries=[], entry_sources=[])
+    slice_path = work / "pipeline-slice.json"
+    slice_path.write_text(json.dumps(base_slice))
+    seed_text = seed_source.read_text()
+    seed_source.write_text(seed_text.replace('dependency "SeedSupport"', 'dependency "SeedExtra"'))
+    delta_file = work / "pipeline.delta"
+    delta = json.loads(subprocess.check_output(
+        [*base, "plan", "--json", "--skip-checkpoints", "--base-slice", str(slice_path),
+         "--plan-deps-delta-out", str(delta_file), "ChildTheory"], cwd=pipeline_root))
+    delta_nodes = {node["id"]: node for node in delta["nodes"]}
+    changed_seed, changed_child = (delta_nodes[name] for name in ("SeedTheory", "ChildTheory"))
+    delta_root = work / "pipeline-delta-cold"
+    shutil.copytree(minimal_pipeline / "src", delta_root / "src")
+    delta_flags = [*cold_args(pipeline, work / "pipeline-delta-cones"), "--plan-deps-delta", str(delta_file)]
+    code, events, log = controlled(changed_seed, *delta_flags, react=answer_modules)
+    assert code == 0, (events, log)
+    outline = next(event for event in events if event["type"] == "outline_ready")
+    revised_outline = ("parent_outline", {"input_key": changed_seed["input_key"], "outline_key": outline["outline_key"]})
+
+    def finish_delta(event, send):
+        if event["type"] == "outline_ready":
+            send("parent_final", input_key=changed_seed["input_key"])
+
+    code, events, log = controlled(changed_child, *delta_flags, "--late-parent", "SeedTheory",
+                                    cwd=delta_root, early=(revised_outline,), react=finish_delta)
+    assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+    seed_source.write_text(seed_text)
+
+    restricted = work / "restricted.deps"
+    rows = pipeline_deps.read_text().splitlines(keepends=True)
+    seed_row = next(index for index, row in enumerate(rows)
+                    if row.startswith("N\x01" + seed_node["key"] + "\x01"))
+    assert rows[seed_row + 1].startswith("T\x01"), rows[seed_row + 1]
+    rows[seed_row + 1] = rows[seed_row + 1].rstrip("\n") + "\x01=\x01cache-only\n"
+    restricted.write_text("".join(rows))
+    code, events, log = controlled(
+        child_node, "--cone-index-dir", str(work / "restricted-cones"), "--plan-deps", str(restricted),
+        "--plan-deps-key", digest(restricted.read_text()), "--load-index", str(pipeline_loads),
+        "--late-parent", "SeedTheory", cwd=minimal_pipeline, react=answer_modules)
+    assert code == 4 and events[-1]["kind"] == "rejected" and "SeedTheory" in events[-1]["detail"], (events, log)
+
+    pipeline_child = pipeline_src / child_script.name
+    failing_child = child_text.replace("ACCEPT_TAC SeedLib.result", "NO_TAC")
+    pipeline_child.write_text(failing_child)
+    failing_plan = child_plan("--skip-checkpoints")
+    failing_node = next(node for node in failing_plan["nodes"] if node["id"] == "ChildTheory")
+    assert failing_node["pipeline"]
+    shutil.rmtree(cache / "analysis", ignore_errors=True)
+
+    def replace_failing_proof(event, send):
+        if event["type"] == "tool_cache_need":
+            child_script.write_text(failing_child.replace("NO_TAC", "simp[]"))
+            send("tool_cache_ready", key=event["key"], found=False)
+        else:
+            answer_modules(event, send)
+
+    try:
+        for flags in ((), ("--force=theory",)):
+            child_script.write_text(failing_child)
+            code, events, log = controlled(
+                failing_node, *cold_args(failing_plan, work / "failing-cones"), *flags,
+                "--tool-cache-dir", str(work / "failing-tool-cache"), cwd=minimal_pipeline,
+                react=replace_failing_proof)
+            assert code == 1 and events[-1]["type"] == "failed", (events, log)
+            assert any(event["type"] == "tool_cache_need" for event in events), events
+            assert not (cache / "actions" / failing_node["input_key"] / "manifest").exists()
+    finally:
+        pipeline_child.write_text(child_text)
+        child_script.write_text(child_text)
+
+    deferred = child_plan("--skip-checkpoints", "--skip-proof-steps")
+    deferred_child = next(node for node in deferred["nodes"] if node["id"] == "ChildTheory")
+    assert deferred_child["pipeline"]
+    (cache / "actions" / deferred_child["input_key"] / "manifest").unlink(missing_ok=True)
+    code, events, log = controlled(
+        deferred_child, *cold_args(deferred, work / "deferred-timing-cones"), cwd=minimal_pipeline,
+        react=answer_modules, env={**os.environ, "HOLBUILD_REMOTE_PREPARATION_RECHECK": "1"})
+    assert code == 0 and any(event["type"] == "outline_ready" for event in events), (events, log)
+
+
 original_text = source.read_text()
 handoff = work / "target.handoff"
 load_index = work / "load-index"
@@ -251,6 +523,16 @@ def run_cold(node, *args, expected=0, flags=cold_flags, cwd=cold_root, cache_dir
     assert result.returncode == expected, (events, result.stderr)
     return events
 
+
+old_deps = work / "old-plan-deps"
+deps_header, deps_rows = deps_file.read_text().split("\n", 1)
+assert deps_header == "holbuild-plan-deps-v3", deps_header
+old_deps.write_text("holbuild-plan-deps-v2\n" + deps_rows)
+rejected = run_cold(original, "--plan-deps", str(old_deps), "--load-index", str(load_index), expected=3,
+                    flags=["--cone-index-dir", str(work / "old-cones"),
+                           "--plan-deps-key", digest(old_deps.read_text())])
+assert rejected[-1]["reason"] == "invalid_descriptor" and "expected " + deps_header in rejected[-1]["detail"], rejected
+assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
 
 library_input = cold_root / "data/library-value"
 library_input.write_text("changed library input\n")
@@ -388,6 +670,14 @@ delta_file = work / "target.delta"
 delta = json.loads(subprocess.check_output([*base, "plan", "--json", "--base-slice", str(slice_path),
                                            "--plan-deps-delta-out", str(delta_file), "TargetTheory"], cwd=minimal))
 assert delta["nodes"] == [edited], delta
+old_delta = work / "old-plan-delta"
+delta_header, delta_rows = delta_file.read_text().split("\n", 1)
+assert delta_header == "holbuild-plan-deps-delta-v2", delta_header
+old_delta.write_text("holbuild-plan-deps-delta-v1\n" + delta_rows)
+rejected = run_cold(edited, "--plan-deps-delta", str(old_delta), expected=3)
+assert rejected[-1]["reason"] == "invalid_descriptor" and "expected " + delta_header in rejected[-1]["detail"], rejected
+assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
+
 analysis_entry, = set((cache / "analysis").iterdir()) - analysis_before
 os.utime(analysis_entry, ns=(0, 0))
 load_dir = cone_root / "loads"

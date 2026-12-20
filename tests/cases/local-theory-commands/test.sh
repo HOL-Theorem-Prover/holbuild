@@ -141,7 +141,7 @@ def plan(file):
         assert set(node) == {"key", "id", "stem", "input_key", "self_key", "deps_key", "run_contract",
                              "target", "edges", "pipeline", "reuse", "libraries", "preload_order_lines",
                              "descriptor"}
-        assert node["descriptor"].splitlines()[0] == "holbuild-theory-descriptor-v2"
+        assert node["descriptor"].splitlines()[0] == "holbuild-theory-descriptor-v3"
         assert set(node["reuse"]) == {"proof_timeout", "extra_outputs", "require_trace"}
         assert isinstance(node["pipeline"], bool) and isinstance(node["target"], bool)
         assert all(0 <= index < len(nodes) for index in node["edges"])
@@ -400,6 +400,7 @@ import fcntl
 import hashlib
 import json
 from machine_plan import load_plan
+from machine_run import stream_run
 import os
 import re
 import shlex
@@ -519,38 +520,8 @@ signal.signal(signal.SIGALRM, timed_out)
 
 def streamed(target, key, *extra, react=None, early=(), prefix=(), on_start=None, env=None,
              command=None, cwd=None):
-    with (temp / "streamed.stderr").open("w+") as diagnostics:
-        controlled = react is not None or bool(early) or on_start is not None
-        command = [*prefix, *(args(target, key, *extra) if command is None else command)]
-        if controlled:
-            command.extend(("--control-fd", "0"))
-        process = subprocess.Popen(command, stdin=subprocess.PIPE if controlled else None,
-                                   stdout=subprocess.PIPE, stderr=diagnostics, text=True, env=env, cwd=cwd)
-        def send(type, **fields):
-            process.stdin.write(json.dumps({"type": type, **fields}) + "\n")
-            process.stdin.flush()
-        events = []
-        try:
-            signal.alarm(90)
-            for type, fields in early:
-                send(type, **fields)
-            if on_start is not None:
-                on_start(process, send)
-            for line in process.stdout:
-                events.append(json.loads(line))
-                if react is not None:
-                    react(events[-1], send)
-            code = process.wait(timeout=5)
-        finally:
-            signal.alarm(0)
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=10)
-            process.stdout.close()
-            if process.stdin is not None:
-                process.stdin.close()
-        diagnostics.seek(0)
-        return code, events, diagnostics.read()
+    command = [*prefix, *(args(target, key, *extra) if command is None else command)]
+    return stream_run(command, react=react, early=early, on_start=on_start, env=env, cwd=cwd)
 
 if sys.platform == "linux":
     watcher_script = Path("src/WatcherScript.sml")

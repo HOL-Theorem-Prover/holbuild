@@ -1537,8 +1537,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val _ =
       if isSome attached orelse isSome preloaded then
         (* An ahead child is still waiting for the parent to release it. *)
-        if record_script_error then Base.write_theory_script_start scan edit_parents recording true script_start source_file
-        else ()
+        Base.write_theory_script_start scan edit_parents recording record_script_error script_start source_file
       else prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_script_error speculative
              (ProofSetup.checks_only policy) recording tc root action
     (* A script can read its own source even when the child runs only a suffix. *)
@@ -2729,32 +2728,33 @@ fun same_theory_parent_deps left right =
     List.all (fn node => contains node left) right
   end
 
-fun theory_parent_hash_matches_at dat_hash_cache parent_hashes path_of dep =
-  let
-    val parent_name = theory_name_from_logical (Base.logical_name dep)
-  in
+fun theory_parent_hash_matches_at dat_hash_cache parent_hashes parent_name path =
     (* Every selected exported theory parent must be represented by a valid hash.
        Treating a missing entry as a match lets truncated metadata or a
        malformed child .dat suppress a necessary rebuild. *)
-    case Storage.cached_file_hash dat_hash_cache (path_of dep) of
+    case Storage.cached_file_hash dat_hash_cache path of
         NONE => false
       | SOME parent_hash =>
           (case Binarymap.peek (parent_hashes, parent_name) of
                NONE => false
              | SOME recorded_hash => recorded_hash = parent_hash)
-  end
 
 fun theory_parent_hash_matches dat_hash_cache parent_hashes dep =
-  theory_parent_hash_matches_at dat_hash_cache parent_hashes (#data_path o Base.theory_outputs) dep
+  theory_parent_hash_matches_at dat_hash_cache parent_hashes
+    (theory_name_from_logical (Base.logical_name dep)) (#data_path (Base.theory_outputs dep))
 
-fun dat_parent_hashes_match_at dat_hash_cache plan node dat_path path_of =
-  let val parent_hashes = read_dat_parent_hashes dat_path
-  in List.all (theory_parent_hash_matches_at dat_hash_cache parent_hashes path_of)
-              (project_theory_parent_deps parent_hashes (project_theory_deps plan node))
-  end
+fun dat_parent_hashes_match_in dat_hash_cache logical deps dat_path path_of =
+  let
+    val parent_hashes = read_dat_parent_hashes dat_path
+    fun matches dep =
+      let val name = theory_name_from_logical (logical dep)
+      in not (isSome (Binarymap.peek (parent_hashes, name))) orelse
+         theory_parent_hash_matches_at dat_hash_cache parent_hashes name (path_of dep) end
+  in List.all matches deps end
 
 fun dat_parent_hashes_match dat_hash_cache plan node dat_path =
-  dat_parent_hashes_match_at dat_hash_cache plan node dat_path (#data_path o Base.theory_outputs)
+  dat_parent_hashes_match_in dat_hash_cache Base.logical_name (project_theory_deps plan node)
+    dat_path (#data_path o Base.theory_outputs)
 
 fun metadata_parent_hashes_match dat_hash_cache plan node text =
   let

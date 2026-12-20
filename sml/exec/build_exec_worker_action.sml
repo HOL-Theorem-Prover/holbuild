@@ -2655,7 +2655,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                            lib_manifests = map (fn {stem, suffix, loads, ...} =>
                                                   (Base.in_root root stem ^ suffix, map lib_load loads))
                                                (#libs parent)},
-                 source_text = Base.read_text parent_source}
+                 literal_mldeps = LocalBuild.literal_ml_dependencies (Base.read_text parent_source)}
           in
             LocalBuild.write_stand_in {dir = dir, name = name, stem = Base.in_root root stem, predicted = predicted}
           end

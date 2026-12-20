@@ -6,7 +6,8 @@ structure HolbuildPlanDeps : sig
     {stem : string, relative_path : string, source_file : string, ordered_loads : string list,
      has_sig_companion : bool, sig_ui : string, preload_edges : string list}
   type theory =
-    {stem : string, script_loads : string list, extra_outputs : (string * string) list, require_trace : bool}
+    {stem : string, script_loads : string list, extra_outputs : (string * string) list,
+     require_trace : bool, preload_edges : string list, cache_only : bool}
   type change =
     {key : string, input_key : string, self_input_key : string, source_hash : string option,
      literal_ml_dependencies : string list option}
@@ -19,6 +20,7 @@ structure HolbuildPlanDeps : sig
   val public_git : string -> string
   val portable_git : string -> bool
   val literal_ml_dependencies : string -> string list
+  val decode_load : string -> HolbuildBuildExecBase.theory_load
   val empty : unit -> t
   val entry : row -> entry
   val portable : row -> bool
@@ -40,8 +42,9 @@ structure HolbuildPlanDeps : sig
   val read : {dir : string, key : string, seed : string option, delta : string option} -> t
   val warm_checkouts : {dir : string, key : string, seed : string option} ->
     HolbuildTheoryDescriptor.t -> checkout list
-  val verified_closure : {root : string, holdir : string, descriptor : HolbuildTheoryDescriptor.t, materialize : checkout list -> unit} -> t ->
-    {target : entry, dependencies : entry list, git_deps : checkout list}
+  val verified_closure : {root : string, holdir : string, descriptor : HolbuildTheoryDescriptor.t,
+                          validate : entry list -> 'a, materialize : checkout list -> unit} -> t ->
+    {target : entry, dependencies : entry list, git_deps : checkout list, validation : 'a}
 end =
 struct
   structure Base = HolbuildBuildExecBase
@@ -64,7 +67,8 @@ struct
     {stem : string, relative_path : string, source_file : string, ordered_loads : string list,
      has_sig_companion : bool, sig_ui : string, preload_edges : string list}
   type theory =
-    {stem : string, script_loads : string list, extra_outputs : (string * string) list, require_trace : bool}
+    {stem : string, script_loads : string list, extra_outputs : (string * string) list,
+     require_trace : bool, preload_edges : string list, cache_only : bool}
   type change =
     {key : string, input_key : string, self_input_key : string, source_hash : string option,
      literal_ml_dependencies : string list option}
@@ -77,8 +81,8 @@ struct
   datatype update = Keys of change | Whole of row | Dropped of string
   type t = {key : string, text : string, rows : row list, git_deps : checkout list}
 
-  val format = "holbuild-plan-deps-v2"
-  val delta_format = "holbuild-plan-deps-delta-v1"
+  val format = "holbuild-plan-deps-v3"
+  val delta_format = "holbuild-plan-deps-delta-v2"
   fun bad reason = raise Invalid ("invalid plan dependency table: " ^ reason)
   fun digest value = if Hash.valid_sha256 value then value else bad "expected SHA-256 digest"
   fun dict () = Binarymap.mkDict String.compare
@@ -87,6 +91,18 @@ struct
     else Binarymap.insert (table, key, value)
   fun lookup table key =
     case Binarymap.peek (table, key) of SOME value => value | NONE => bad "missing dependency"
+
+  fun decode_load line =
+    let val (kind, suffix) = Substring.position " " (Substring.full line)
+        val value = Substring.string (Substring.triml 1 suffix)
+    in
+      if value = "" then bad "dependency load"
+      else case Substring.string kind of
+          "theory" => Base.LoadTheory value
+        | "library" => Base.LoadLibrary value
+        | "object" => Base.LoadObject value
+        | _ => bad "dependency load"
+    end
 
   val items = Record.items o map Record.check_text
   val split = Record.split_items
@@ -142,9 +158,16 @@ struct
               [Bool.toString has_sig_companion, items ordered_loads, items preload_edges,
                items head, items before_inputs, items after_inputs, template_deps deps, items input_lines,
                Record.items (map (fn (label, base, decl) => parts [label, base, decl]) input_decls)])
-        | (NONE, NONE, SOME {stem, script_loads, extra_outputs, require_trace}) =>
-            node ^ line "T" [Record.check_text stem, items script_loads,
-              Record.items (map (fn (name, path) => parts [name, path]) extra_outputs), Bool.toString require_trace]
+        | (NONE, NONE, SOME {stem, script_loads, extra_outputs, require_trace, preload_edges, cache_only}) =>
+            let
+              val more = case (preload_edges = edges, cache_only) of
+                  (true, false) => []
+                | (false, false) => [items preload_edges]
+                | (true, true) => ["=", "cache-only"]
+                | (false, true) => [items preload_edges, "cache-only"]
+            in node ^ line "T" ([Record.check_text stem, items script_loads,
+                 Record.items (map (fn (name, path) => parts [name, path]) extra_outputs),
+                 Bool.toString require_trace] @ more) end
         | _ => node
     end
 
@@ -318,11 +341,12 @@ struct
           val used_checkouts = List.concat (map materialization_owners read_paths)
           val checkout_names = Plan.unique_strings (List.mapPartial (Option.map #name o #checkout) used_checkouts)
           val relative_path = Plan.relative_path node
+          val cache_only = isSome (Base.cache_only_restriction node)
           val allowed = List.all isSome encoded andalso List.all #2 trails andalso
             #usable pkg andalso List.all #usable used_checkouts andalso
             not (List.exists #generates used_packages) andalso
             not (List.exists generated_input read_paths) andalso
-            not (isSome (Base.cache_only_restriction node))
+            not cache_only
           val dependencies = Plan.direct_project_deps plan node
           val keys = {key = key, input_key = input_key, self_input_key = self_input_key,
             source_hash = if theory then NONE else SOME (source_hash node),
@@ -333,7 +357,8 @@ struct
               {stem = stem node,
                script_loads = map Base.theory_load_key_line (Base.ordered_loads plan node stem dependencies),
                extra_outputs = map (fn name => (name, getOpt (encode_output (Plan.extra_output_path node name), ""))) outputs,
-               require_trace = trace node}
+               require_trace = trace node, cache_only = cache_only,
+               preload_edges = map Plan.key (Base.project_preload_deps plan node)}
             else NONE
           fun library_input (entry as (label, base, decl)) =
             let
@@ -345,17 +370,12 @@ struct
             if theory then NONE
             else
               let
-                val companion =
-                  if kind = "sml" then
-                    List.find (fn dep => #kind (Plan.source_of dep) = HolbuildSourceIndex.Sig andalso
-                      Plan.package dep = Plan.package node andalso Plan.logical_name dep = Plan.logical_name node)
-                      dependencies
-                  else NONE
+                val companion = List.find (Base.is_signature_companion node) dependencies
               in SOME
                 {stem = stem node, relative_path = relative_path, source_file = source_file,
                  ordered_loads = map Base.theory_load_key_line (Base.ordered_loads plan node stem dependencies),
                  has_sig_companion = isSome companion, sig_ui = stem (getOpt (companion, node)) ^ ".ui",
-                 preload_edges = map Plan.key (Base.project_preload_deps plan node)}
+                 preload_edges = map Plan.key (Base.library_preload_deps node dependencies)}
               end
         in
           {entry = {keys = keys, edges = edges, source_file = source_file,
@@ -405,22 +425,35 @@ struct
              input_decls = map input (split input_decls)}) end
     | parse_library _ _ = bad "library row"
 
-  fun parse_theory ["T", stem, loads, extras, trace] =
-        let fun extra row =
-              case Record.split_parts row of [name, path] => (name, path) | _ => bad "extra output"
-        in {stem = stem, script_loads = split loads, extra_outputs = map extra (split extras), require_trace = bool trace} end
-    | parse_theory _ = bad "theory row"
+  fun parse_theory edges ("T" :: stem :: loads :: extras :: trace :: more) =
+        let
+          fun extra row =
+            case Record.split_parts row of [name, path] => (name, path) | _ => bad "extra output"
+          val (preload_edges, cache_only) =
+            case more of
+                [] => (edges, false)
+              | [preloads] => (split preloads, false)
+              | ["=", "cache-only"] => (edges, true)
+              | [preloads, "cache-only"] => (split preloads, true)
+              | _ => bad "theory preload fields"
+          val _ = if preload_edges = edges orelse List.all
+            (fn key => List.exists (fn edge => key = edge) edges) preload_edges then ()
+            else bad "theory preload dependency is not an edge"
+        in {stem = stem, script_loads = split loads, extra_outputs = map extra (split extras),
+            require_trace = bool trace, preload_edges = preload_edges, cache_only = cache_only} end
+    | parse_theory _ _ = bad "theory row"
 
   (* The row at the head of LINES, and the lines after it. *)
   fun parse_row (("N" :: key :: input :: self :: source :: has_literals :: literals ::
                   [edges, source_file, paths, timeout, portable, checkouts]) :: recipe :: rest) : row * string list list =
         let
+          val edges = split edges
           val (library, library_inputs, theory) =
             if timeout = "" then
               let val (library, inputs) = parse_library source_file recipe in (SOME library, SOME inputs, NONE) end
-            else (NONE, NONE, SOME (parse_theory recipe))
+            else (NONE, NONE, SOME (parse_theory edges recipe))
         in
-          ({entry = {keys = parse_change [key, input, self, source, has_literals, literals], edges = split edges,
+          ({entry = {keys = parse_change [key, input, self, source, has_literals, literals], edges = edges,
                      source_file = source_file, paths = split paths, timeout = optional timeout,
                      library = library, theory = theory, checkouts = split checkouts},
             portable = bool portable, library_inputs = library_inputs}, rest)
@@ -431,7 +464,7 @@ struct
     case Record.lines_fields text of
         [header] :: rest =>
           (case rev rest of
-               [""] :: body => if header = format then rev body else bad "table format"
+               [""] :: body => if header = format then rev body else bad ("unsupported format (expected " ^ format ^ ")")
              | _ => bad "unterminated table")
       | _ => bad "table format"
 
@@ -558,7 +591,7 @@ struct
     handle IO.Io _ => bad "cannot publish Git checkout recipes"
          | OS.SysErr _ => bad "cannot publish Git checkout recipes"
 
-  fun verified_closure {root, holdir, descriptor, materialize} ({key, rows, git_deps, ...} : t) =
+  fun verified_closure {root, holdir, descriptor, materialize, validate} ({key, rows, git_deps, ...} : t) =
     let
       val nodes = Vector.fromList rows
       val ids = Vector.foldli (fn (id, {entry = {keys, ...}, ...}, acc) => add (#key keys) id acc) (dict ()) nodes
@@ -584,6 +617,7 @@ struct
            plan_deps_key = (if null (#checkouts target) then NONE else SOME key) andalso
            resolve (#source_file target) = #source_file action then ()
         else bad "descriptor does not match the closure"
+      val validation = validate dependencies
       val needed = List.foldl (fn ({checkouts, ...} : entry, set) => Binaryset.addList (set, checkouts))
         (Binaryset.empty String.compare) ordered
       val recipes = checkout_recipes git_deps
@@ -627,7 +661,7 @@ struct
               | _ => bad "missing library source digest"
         in () end
       val _ = List.app verify ordered_ids
-    in {target = target, dependencies = dependencies, git_deps = git_deps} end
+    in {target = target, dependencies = dependencies, git_deps = git_deps, validation = validation} end
     handle IO.Io _ => bad "library source or input unavailable"
          | OS.SysErr _ => bad "library source or input unavailable"
          | Plan.Error detail => bad detail

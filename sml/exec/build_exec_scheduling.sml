@@ -82,7 +82,8 @@ fun finish_ahead_child marker outcome parents {replace, released, joined, abando
      | _ => ())
 
 (* The local scheduler cancels the caller thread's children. *)
-fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in, arrived, check, observe_child}
+fun load_ahead_locally {tc, root, base_context, view, dir, late, stand_in, arrived, check, observe_child,
+                        load_stem, node_key, logical, literal_mldeps, preload_loads}
                        (action : Base.theory_action) stage log_dir run =
   let
     val _ = (TheoryActions.prepare_theory_stage true false false tc root action; Base.remove_tree dir; Base.ensure_dir dir)
@@ -99,7 +100,7 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
     fun abandon_stopped () = abandon (stopped_ahead_child marker child "before its parents arrived")
     fun wait_until ready =
       wait_for_ahead {ready = ready, outcome = child, check = check, stopped = abandon_stopped, pause = ahead_pause}
-    fun resolve name = Option.map (fn (stem, order) => (LocalBuild.view_stem view stem, order)) (TheoryCache.plan_load_stem plan name)
+    fun resolve name = Option.map (fn (stem, order) => (LocalBuild.view_stem view stem, order)) (load_stem name)
     fun load (Base.LoadObject stem) = Base.LoadObject (LocalBuild.view_stem view (Base.in_root root stem))
       | load other = other
     fun write_parent_stand_in base parents_memo parent =
@@ -109,14 +110,14 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
           LocalBuild.predicted_theory_loads
             {root = root, cwd = OS.FileSys.fullPath stage, holdir = OS.FileSys.fullPath (#holdir tc), base = base,
              resolve = resolve, parents_memo = parents_memo,
-             parent = {logical = Base.logical_name parent, loads = map load (Base.preload_loads root plan parent),
+             parent = {logical = logical parent, loads = map load (preload_loads parent),
                        lib_manifests = []},
-             source_text = Base.read_text (Base.source_file parent)}
+             literal_mldeps = literal_mldeps parent}
       in
         LocalBuild.write_stand_in {dir = dir, name = OS.Path.file stem, stem = stem, predicted = predicted}
       end
       handle e as LocalBuild.AheadAbandoned _ => raise e
-           | e => raise LocalBuild.AheadAbandoned ("cannot predict the load manifest of " ^ Base.logical_name parent ^ ": " ^
+           | e => raise LocalBuild.AheadAbandoned ("cannot predict the load manifest of " ^ logical parent ^ ": " ^
                                         General.exnMessage e)
     fun arrive (parent, from) = deliver_ahead_parent marker from (OS.Path.file (stand_in parent))
     val seen_waiting = ref ([] : string list)
@@ -125,14 +126,14 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
       in
         if List.exists (fn n => n = name) (!seen_waiting) orelse not (Checkpoints.file_exists (marker ("waiting-" ^ name))) then ()
         else (seen_waiting := name :: !seen_waiting;
-              LocalBuild.pipeline_trace ("ahead waiting: " ^ #logical action ^ " for " ^ Base.logical_name parent))
+              LocalBuild.pipeline_trace ("ahead waiting: " ^ #logical action ^ " for " ^ logical parent))
       end
     fun poll [] = check ()
       | poll pending =
           let
             val _ = check ()
             val came = List.mapPartial (fn parent => Option.map (fn from => (parent, from)) (arrived parent)) pending
-            fun has_come parent = List.exists (fn (p, _) => HolbuildBuildPlan.key p = HolbuildBuildPlan.key parent) came
+            fun has_come parent = List.exists (fn (p, _) => node_key p = node_key parent) came
           in
             List.app arrive came;
             if not (null came) then ()
@@ -170,42 +171,51 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
     await_result ()
   end
 
-fun build_speculative {check, observe_child, current_log_dir} options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node =
+fun build_speculative {check, observe_child, current_log_dir, tc, root, checkout, base_context, policy}
+                      run_dir view name on_outline ahead {action = original_action, source_text} =
   let
-    val root = Base.project_artifact_root project
-    val policy = LocalBuild.speculative_policy (TheoryActions.checkpoint_policy_for_node options project node)
-    val key = HolbuildBuildPlan.input_key_for keys node ^ ".spec" ^ name
-    val action = LocalBuild.speculative_action root plan keys toolchain_key view key node
+    val policy = LocalBuild.speculative_policy policy
+    val key = #input_key (original_action : Base.theory_action) ^ ".spec" ^ name
+    val action = LocalBuild.speculative_action root view key original_action
     val stage = TheoryActions.action_stage root action
     val checkpoint_root = OS.Path.concat(run_dir, "checkpoints/" ^ name)
     val log_dir = getOpt (current_log_dir, OS.Path.concat (run_dir, "logs/" ^ name))
-    val source = Base.source_file node
-    val source_text = Base.read_text source
-    val deferred =
-      if ProofSetup.proof_steps_enabled policy then source_text
-      else LocalBuild.deferred_source (ProofSetup.has_suspension_pruning tc) source_text
-             (ProofSetup.discover_theorem_boundaries_strict source source_text)
-    fun run () =
+    val snapshot_dir = OS.Path.concat (run_dir, "sources/" ^ name)
+    val snapshot = OS.Path.concat (snapshot_dir, OS.Path.file (#source_file action))
+    fun run deferred () =
       let
         val generated_metadata =
           LocalBuild.with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
                 LocalBuild.run_theory_action_checkpoints check (fn () => ()) observe_child NONE NONE NONE
-                  (SOME {log_dir = log_dir, time_steps = isSome current_log_dir}) false policy tc root (#root project) checkpoint_root base_context NONE
+                  (SOME {log_dir = log_dir, time_steps = isSome current_log_dir}) false policy tc root checkout checkpoint_root base_context NONE
                   action {original_source = source_text, script_source = deferred, completion_checkout = NONE}
-                  (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
+                  (LocalBuild.action_checkpoints_at snapshot NONE tc policy checkpoint_root action deferred))
         val _ =
           if Checkpoints.path_exists (Base.stage_finalized_marker stage) then ()
-          else raise Base.Error (Base.logical_name node ^ ": the pipelined build ended before its deferred proofs were finalized")
+          else raise Base.Error ( #logical action ^ ": the pipelined build ended before its deferred proofs were finalized")
       in
         {stage_root = Checkpoints.stage_root_at root key, stage = stage, log_dir = log_dir,
          generated_metadata = generated_metadata}
       end
+    fun build () =
+      let
+        val _ = Base.ensure_dir snapshot_dir
+        val _ = Base.write_text snapshot source_text
+        val deferred =
+          if ProofSetup.proof_steps_enabled policy then source_text
+          else LocalBuild.deferred_source (ProofSetup.has_suspension_pruning tc) source_text
+                 (ProofSetup.discover_theorem_boundaries_strict snapshot source_text)
+        val _ = if ProofSetup.proof_steps_enabled policy orelse not (ProofSetup.timed_declarations policy)
+                then () else Base.write_text snapshot deferred
+      in
+        case ahead of
+            NONE => run deferred ()
+          | SOME start => start action stage log_dir (run deferred)
+      end
   in
-    (case ahead of
-         NONE => run ()
-       | SOME start => start action stage log_dir run)
-    handle e => (Base.remove_tree (Checkpoints.stage_root_at root key); raise e)
+    (build () before Base.remove_tree snapshot_dir)
+    handle e => (Base.remove_tree snapshot_dir; Base.remove_tree (Checkpoints.stage_root_at root key); raise e)
   end
 
 fun build_failure e =
@@ -1155,7 +1165,7 @@ fun build_parallel prepare_probe is_settled is_failed dat_hash_cache status opti
         val base = OS.Path.concat(run_dir, Int.toString gen)
         val outcome =
           speculate
-            (fn () => (LocalBuild.build_outline project plan (LocalBuild.outline_view root view) base (Vector.sub (nodes, id));
+            (fn () => (LocalBuild.outline_plan_library root plan (LocalBuild.outline_view root view) base (Vector.sub (nodes, id));
                        Succeeded ()))
       in
         with_lock (fn () => finish_outline_locked id gen base outcome)
@@ -1178,7 +1188,7 @@ fun build_parallel prepare_probe is_settled is_failed dat_hash_cache status opti
                                       (Vector.sub (nodes, id));
                                     Succeeded ())) of
               Succeeded () =>
-                let val unchanged = LocalBuild.outline_mismatch root run_dir base (Vector.sub (nodes, id)) = NONE
+                let val unchanged = LocalBuild.outline_mismatch root run_dir base (Base.load_stem (Vector.sub (nodes, id))) = NONE
                 in
                   with_lock
                     (fn () =>
@@ -1261,7 +1271,10 @@ fun build_parallel prepare_probe is_settled is_failed dat_hash_cache status opti
           if null late then NONE
           else
             SOME (load_ahead_locally
-                    {tc = tc, root = root, plan = plan, base_context = base_context, view = ahead_view, dir = dir,
+                    {tc = tc, root = root, base_context = base_context, view = ahead_view, dir = dir,
+                     load_stem = TheoryCache.plan_load_stem plan, node_key = HolbuildBuildPlan.key,
+                     logical = Base.logical_name, preload_loads = Base.preload_loads root plan,
+                     literal_mldeps = LocalBuild.literal_ml_dependencies o Base.read_text o Base.source_file,
                      late = late_nodes, stand_in = stand_in, check = fn () => (), observe_child = fn _ => (),
                      arrived = fn parent =>
                        arrived id gen (valOf (List.find (fn (p, _) => p = node_id parent) late))})
@@ -1271,9 +1284,15 @@ fun build_parallel prepare_probe is_settled is_failed dat_hash_cache status opti
                 if not (cold_node id) then NotCold
                 else
                   Succeeded
-                    (build_speculative {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE} options tc project base_context plan keys toolchain_key run_dir
-                       (if null late then outlines else ahead_view) (Int.toString gen)
-                       (publish_theory_outline id gen) ahead node))
+                    (build_speculative
+                       {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE, tc = tc,
+                        root = root, checkout = #root project, base_context = base_context,
+                        policy = TheoryActions.checkpoint_policy_for_node options project node}
+                       run_dir (if null late then outlines else ahead_view) (Int.toString gen)
+                       (publish_theory_outline id gen) ahead
+                       {action = TheoryActions.theory_action root plan keys toolchain_key
+                          (ProofSetup.dependency_input_context_key toolchain_key plan keys node) node,
+                        source_text = Base.read_text (Base.source_file node)}))
         val _ = if null late then () else Base.remove_tree dir
       in
         with_lock (fn () => finish_attempt_locked id gen outcome)
@@ -1295,7 +1314,7 @@ fun build_parallel prepare_probe is_settled is_failed dat_hash_cache status opti
         case base of
             NONE => ()
           | SOME base =>
-              case if is_theory id then LocalBuild.outline_mismatch root run_dir base node else NONE of
+              case if is_theory id then LocalBuild.outline_mismatch root run_dir base (Base.load_stem node) else NONE of
                   NONE => LocalBuild.pipeline_trace ("gate passed: " ^ node_name id)
                 | SOME reason =>
                 (LocalBuild.pipeline_trace ("gate failed: " ^ node_name id ^ " (" ^ reason ^ ")");

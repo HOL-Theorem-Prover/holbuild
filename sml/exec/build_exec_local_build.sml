@@ -119,9 +119,9 @@ fun reject_unenforced_tactic_timeout policy (action : Base.theory_action) detail
                      #logical action ^ " because theorem instrumentation is unavailable\n" ^
                      detail)
 
-fun source_boundaries_for_action policy (action : Base.theory_action) source_text =
+fun source_boundaries_for_action policy (action : Base.theory_action) source_path source_text =
   SOME (Base.detail_time_phase "build.exec.node.analyse_boundaries"
-          (fn () => ProofSetup.discover_theorem_boundaries_recovering (#source_file action) source_text))
+          (fn () => ProofSetup.discover_theorem_boundaries_recovering source_path source_text))
   handle Base.Error msg =>
     (reject_unenforced_tactic_timeout policy action msg;
      Base.warn ("could not safely instrument theorem boundaries for " ^ #logical action ^
@@ -231,14 +231,14 @@ fun available_termination_diagnostics policy (action : Base.theory_action) error
              "; building without termination goal diagnostics for this theory\n" ^ msg);
        [])
 
-fun source_spans_for_action policy (action : Base.theory_action) source_text =
+fun source_spans_for_action policy (action : Base.theory_action) source_path source_text =
   if ProofSetup.proof_steps_enabled policy then
     let
       val combined =
         Base.detail_time_phase "build.exec.node.analyse_boundaries"
           (fn () =>
               Base.detail_time_phase "build.exec.node.analyse_terminations"
-                (fn () => ProofSetup.discover_boundaries_and_terminations (#source_file action) source_text))
+                (fn () => ProofSetup.discover_boundaries_and_terminations source_path source_text))
     in
       {source_boundaries = SOME {boundaries = #boundaries combined, errors = #errors combined},
        termination_diagnostics =
@@ -246,7 +246,7 @@ fun source_spans_for_action policy (action : Base.theory_action) source_text =
     end
     handle Base.Error msg => source_spans_unavailable policy action msg
   else
-    {source_boundaries = source_boundaries_for_action policy action source_text,
+    {source_boundaries = source_boundaries_for_action policy action source_path source_text,
      termination_diagnostics = []}
 
 fun declaration_checkpoints_for_action policy checkpoint_root (action : Base.theory_action) source_text terminations =
@@ -262,7 +262,7 @@ fun declaration_checkpoints_for_action policy checkpoint_root (action : Base.the
              "; building without termination-definition checkpoints for this theory\n" ^ msg);
        [])
 
-fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theory_action) source_text =
+fun action_checkpoints_at source_path early tc policy checkpoint_root (action : Base.theory_action) source_text =
   let
     (* On a failed combined scan, retrying either request would reread the same source. *)
     val (scanned, source_spans) =
@@ -279,14 +279,14 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
                                   SOME wait => wait ()
                                 | NONE => HolbuildTheorySpans.scan_with_proof_ir_plans
                                     (ProofSetup.timed_declarations policy)
-                                    (#source_file action) source_text)))
+                                    source_path source_text)))
         in
           (SOME scanned,
            {source_boundaries = SOME {boundaries = boundaries, errors = errors},
             termination_diagnostics = available_termination_diagnostics policy action termination_error terminations})
         end
         handle HolbuildTheoryCheckpoints.Error msg => (NONE, source_spans_unavailable policy action msg)
-      else (NONE, source_spans_for_action policy action source_text)
+      else (NONE, source_spans_for_action policy action source_path source_text)
     val theorem_checkpoints =
       case #source_boundaries source_spans of
           NONE => []
@@ -303,7 +303,7 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
       case scanned of SOME scan => #declarations scan
       | NONE =>
           if ProofSetup.proof_steps_enabled policy orelse not (ProofSetup.timed_declarations policy) then no_declarations
-          else HolbuildTheorySpans.scan_declarations (#source_file action) source_text
+          else HolbuildTheorySpans.scan_declarations source_path source_text
                handle HolbuildTheoryCheckpoints.Error _ => no_declarations
     val termination_checkpoints =
       if null declaration_checkpoints orelse not (ProofSetup.has_staged_termination tc) then []
@@ -318,6 +318,9 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
      declarations = declarations,
      deps = Option.mapPartial #deps scanned}
   end
+
+fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theory_action) source_text =
+  action_checkpoints_at (#source_file action) early tc policy checkpoint_root action source_text
 
 fun action_checkpoints tc policy checkpoint_root action source_text =
   action_checkpoints_with NONE tc policy checkpoint_root action source_text
@@ -1263,23 +1266,24 @@ fun pipeline_enabled (options : ProofSetup.build_options) =
   not (#restore_only options) andalso not (#trknl options) andalso not (#trace_steps options) andalso
   not (#repl_on_failure options)
 
-fun pipeline_compatible policy plan node =
+fun pipeline_compatible policy extra_outputs =
   not (ProofSetup.trace_steps policy) andalso not (ProofSetup.probe_points_enabled policy) andalso
   not (ProofSetup.repl_on_failure policy) andalso not (ProofSetup.trknl_enabled policy) andalso not (ProofSetup.checks_only policy) andalso
-  null (Base.source_extra_output_declarations plan node) andalso not (Base.always_reexecute node)
+  null extra_outputs
 
 fun pipelinable (options : ProofSetup.build_options) project plan node =
   let val policy = TheoryActions.checkpoint_policy_for_node options project node
   in
     (not (ProofSetup.theorem_checkpoints_enabled policy) orelse
      not (#all_checkpoints options orelse TheoryActions.force_target_node (#force_targets options) node)) andalso
-    pipeline_compatible policy plan node
+    not (Base.always_reexecute node) andalso
+    pipeline_compatible policy (Base.source_extra_output_declarations plan node)
   end
 
-fun pipelinable_machine_theory policy plan node =
+fun pipelinable_machine_theory policy extra_outputs =
   (not (ProofSetup.theorem_saves_enabled policy) orelse
    not (ProofSetup.checkpoint_target_enabled policy)) andalso
-  pipeline_compatible policy plan node
+  pipeline_compatible policy extra_outputs
 
 (* Deferred proofs run in the context their goal was stated in, which needs
    the context-taking tactics of TC's HOL. *)
@@ -1481,9 +1485,12 @@ fun export_mismatch (real : {sig_path : string, sml_path : string, data_path : s
   handle BadTheoryData => SOME "theory data unreadable"
        | IO.Io {name, ...} => SOME ("cannot read " ^ name)
 
-fun outline_mismatch root run_dir base node =
+fun outline_mismatch root run_dir base stem =
   let
-    val {sig_path, sml_path, data_path, theory_uo, ...} = Base.theory_outputs node
+    val sig_path = stem ^ ".sig"
+    val sml_path = stem ^ ".sml"
+    val data_path = stem ^ ".dat"
+    val theory_uo = stem ^ ".uo"
     fun outlined path = outline_path root base path
   in
     export_mismatch {sig_path = sig_path, sml_path = sml_path, data_path = data_path,
@@ -1550,7 +1557,7 @@ fun literal_ml_dependencies text =
 fun predicted_theory_loads {root, cwd, holdir, base = {loaded, path}, resolve, parents_memo,
                             parent : {logical : string, loads : Base.theory_load list,
                                       lib_manifests : (string * string list) list},
-                            source_text} =
+                            literal_mldeps} =
   let
     fun subst entry =
       if String.isPrefix "$(HOLDIR)" entry then holdir ^ String.extract (entry, size "$(HOLDIR)", NONE) else entry
@@ -1636,7 +1643,7 @@ fun predicted_theory_loads {root, cwd, holdir, base = {loaded, path}, resolve, p
     val _ = parents_memo := Binarymap.insert (!parents_memo, #logical parent, fringe)
   in
     TheoryCache.generated_theory_loads resolve
-      {parents = map (Base.drop_suffix "Theory") fringe, mldeps = literal_ml_dependencies source_text}
+      {parents = map (Base.drop_suffix "Theory") fringe, mldeps = literal_mldeps}
   end
 
 fun read_base_report path =
@@ -1693,10 +1700,8 @@ fun write_ahead_preload {load_lines, dir, share, path} =
     Base.write_text path (String.concatWith "\n" lines ^ "\n")
   end
 
-fun speculative_action root plan keys toolchain_key view key node : Base.theory_action =
+fun speculative_action root view key (action : Base.theory_action) : Base.theory_action =
   let
-    val action = TheoryActions.theory_action root plan keys toolchain_key
-                   (ProofSetup.dependency_input_context_key toolchain_key plan keys node) node
     fun load (Base.LoadObject stem) = Base.LoadObject (view_stem view (Base.in_root root stem))
       | load other = other
   in
@@ -1735,28 +1740,30 @@ fun unshared_checkpoints_policy save_heap
                     trace_steps = trace_steps, repl_on_failure = repl_on_failure, trknl = trknl,
                     promote_preload = promote_preload, check_only = check_only, probe_points = probe_points, goal_differences = goal_differences}
 
-fun signature_companion plan node =
-  List.find
-    (fn candidate => TheoryActions.same_package_logical candidate node andalso
-                     #kind (HolbuildBuildPlan.source_of candidate) = HolbuildSourceIndex.Sig)
-    (HolbuildBuildPlan.lookup plan (HolbuildBuildPlan.logical_name node))
-
-fun build_outline project plan view base node =
+fun build_outline root view base {stem, source, signature_only, sig_ui, loads} =
   let
-    val place = outline_path (Base.project_artifact_root project) base
+    val destination = outline_path root base stem
+    fun load (Base.LoadObject stem) = view_stem view (Base.in_root root stem)
+      | load entry = Base.load_name entry
+    val _ = Base.write_object_manifest (destination ^ (if signature_only then ".ui" else ".uo"))
+              (map load loads @ [source])
   in
-    case #kind (HolbuildBuildPlan.source_of node) of
-        HolbuildSourceIndex.Sig => TheoryActions.write_sml_like_manifest plan node ".ui" place (view_stem view)
-      | HolbuildSourceIndex.Sml =>
-          (TheoryActions.write_sml_like_manifest plan node ".uo" place (view_stem view);
-           case signature_companion plan node of
-               NONE => Base.write_object_manifest (place (Base.one_with_suffix ".ui" (#objects (Base.source_artifacts node)))) []
-             | SOME companion =>
-                 let val ui = Base.one_with_suffix ".ui" (#objects (Base.source_artifacts companion))
-                     val from = view_stem view (Base.drop_suffix ".ui" ui) ^ ".ui"
-                 in Base.write_object_manifest (place ui) (lines_of (Base.read_text from)) end)
-      | HolbuildSourceIndex.TheoryScript =>
-          raise Base.Error ("internal error: theory " ^ Base.logical_name node ^ " outlined on its own")
+    if signature_only then ()
+    else case sig_ui of
+        NONE => Base.write_object_manifest (destination ^ ".ui") []
+      | SOME sig_stem =>
+          let val from = view_stem view sig_stem ^ ".ui"
+              val into = destination ^ ".ui"
+          in if from = into then () else Base.write_object_manifest into (lines_of (Base.read_text from)) end
+  end
+
+fun outline_plan_library root plan view base node =
+  let val deps = HolbuildBuildPlan.direct_project_deps plan node
+  in
+    build_outline root view base
+      {stem = Base.load_stem node, source = Base.source_file node, signature_only = Base.signature_node node,
+       sig_ui = Option.map Base.load_stem (List.find (Base.is_signature_companion node) deps),
+       loads = Base.ordered_loads plan node Base.load_stem deps}
   end
 
 fun install_theory_outline root plan view stage base node =

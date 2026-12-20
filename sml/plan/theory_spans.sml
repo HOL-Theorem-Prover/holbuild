@@ -12,7 +12,7 @@ structure HolbuildTheorySpans : sig
      deps: HolbuildDependencies.t option, errors: string list, termination_error: string option,
      termination_plans: (string * string) option list, terminations: HolbuildTheoryCheckpoints.termination list}
   val scan_with_proof_ir_plans: bool -> string -> string -> proof_scan
-  val scan_cached_proof_ir: string -> string -> string -> proof_scan
+  val scan_cached_proof_ir: string -> string -> string -> (unit -> string) -> proof_scan
   val scan_with_recovery: string -> string ->
     {boundaries: HolbuildTheoryCheckpoints.boundary list, errors: string list}
 end =
@@ -94,9 +94,8 @@ fun parse_termination fields =
          proof_ir_plan = NONE}
     | _ => raise HolbuildTheoryCheckpoints.Error "bad analyser termination record"
 
-fun parse_records source_path source_text lines =
+fun parse_records source_path annotate lines =
   let
-    val annotate = HolbuildTheoryDiagnostics.annotate_analyser_parse_error source_path source_text
     fun incomplete detail =
       raise HolbuildTheoryCheckpoints.Error
         ("incomplete analyser response for " ^ source_path ^ ": " ^ detail)
@@ -132,12 +131,16 @@ fun parse_records source_path source_text lines =
     loop lines false false [] []
   end
 
-fun response_records wants source_path source_text =
-  let val lines = run wants source_path
-        handle HolbuildTheoryCheckpoints.Error msg =>
-          raise HolbuildTheoryCheckpoints.Error
-            (HolbuildTheoryDiagnostics.annotate_analyser_parse_error source_path source_text msg)
-  in parse_records source_path source_text (map P.split lines) end
+fun response_records_at wants read_path source_path source_text =
+  let
+    fun annotate msg =
+      HolbuildTheoryDiagnostics.annotate_analyser_parse_error source_path source_text
+        (if read_path = source_path then msg else getOpt (P.move_diagnostic read_path source_path msg, msg))
+    val lines = run wants read_path
+      handle HolbuildTheoryCheckpoints.Error msg => raise HolbuildTheoryCheckpoints.Error (annotate msg)
+  in parse_records source_path annotate (map P.split lines) end
+
+fun response_records wants source_path = response_records_at wants source_path source_path
 
 fun boundary_record fields =
   case fields of
@@ -236,20 +239,23 @@ fun proof_scan record_declarations source_path (records, errors) =
        termination_plans = map (plan "t") (numbered (List.drop (plans, nb)))}
   end
 
-fun scan_with_proof_ir_plans record_declarations source_path source_text =
+fun scan_proof_ir_at record_declarations read_path source_path source_text =
   proof_scan record_declarations source_path
-    (response_records (["boundaries-recovering", "terminations-strict", "proof-ir-plans"] @
-                      (if record_declarations then ["declarations", "deps"] else [])) source_path source_text)
+    (response_records_at (["boundaries-recovering", "terminations-strict", "proof-ir-plans"] @
+                        (if record_declarations then ["declarations", "deps"] else [])) read_path source_path source_text)
 
-fun scan_cached_proof_ir source_path source_text source_hash =
+fun scan_with_proof_ir_plans record_declarations source_path =
+  scan_proof_ir_at record_declarations source_path source_path
+
+fun scan_cached_proof_ir source_path source_text source_hash snapshot =
   let
-    val cached = Option.map (proof_scan true source_path o parse_records source_path source_text)
+    val cached = Option.map (proof_scan true source_path o parse_records source_path (HolbuildTheoryDiagnostics.annotate_analyser_parse_error source_path source_text))
       (HolbuildDependencies.cached_theory_analysis source_hash source_path)
       handle HolbuildTheoryCheckpoints.Error _ => NONE | Fail _ => NONE
   in
     case cached of
         SOME scan => scan
-      | NONE => scan_with_proof_ir_plans true source_path source_text
+      | NONE => scan_proof_ir_at true (snapshot ()) source_path source_text
   end
 
 end

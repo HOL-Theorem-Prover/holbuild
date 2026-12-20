@@ -147,8 +147,9 @@ local
       fun saved flag cone =
         let val descriptor = required "--descriptor" descriptor
         in
-          if isSome (!plan_file) orelse isSome (!write_cone) orelse !write_directory_cone orelse
-             isSome (!plan_deps_key) orelse isSome (!plan_deps_delta) orelse not (null (!late)) orelse
+          if not (null (!late)) then raise Options.Error "--late-parent requires a cold descriptor or full plan run"
+          else if isSome (!plan_file) orelse isSome (!write_cone) orelse !write_directory_cone orelse
+             isSome (!plan_deps_key) orelse isSome (!plan_deps_delta) orelse
              List.exists (fn flag => flag <> "--allow-cache-timeout-discrepancy") flags orelse !checkpoint_target
           then raise Options.Error (flag ^ " uses the policy in --descriptor")
           else Saved {descriptor = #resolve descriptor holdir, cone = cone}
@@ -161,7 +162,7 @@ local
                 let
                   val descriptor = required "--descriptor" descriptor
                   val _ = if isSome (!plan_file) orelse isSome (!write_cone) orelse isSome (!deps_output_key) orelse
-                             not (null (!late)) orelse !checkpoint_target orelse isSome (!probe_point) orelse
+                             !checkpoint_target orelse isSome (!probe_point) orelse
                              List.exists (fn flag => flag <> "--force=theory" andalso
                                flag <> "--allow-cache-timeout-discrepancy") flags
                           then raise Options.Error "cold descriptor execution uses the policy in --descriptor"
@@ -272,7 +273,7 @@ local
 
   datatype verdict_state = AwaitingVerdict | PassingVerdict | FailingVerdict of Failure.action_failure
 
-  fun verdict_reporter {send, observation, metrics, attempt_log, operation, first_changed, verdict, proof_failure} =
+  fun verdict_reporter {send, observation, metrics, attempt_log, operation, first_changed, verdict, proof_failure, before_verdict} =
     let
       fun observed_phases early path =
         let val {started, outcome, ...} = !(!observation)
@@ -307,6 +308,7 @@ local
              List.mapPartial (fn (name, value) => if value > 0 then SOME (name, LargeInt.fromInt value) else NONE)
                [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)])
         in
+          before_verdict ();
           record_verdict ();
           send "verdict"
             (fields @ [Status.json_bool_field "ok" (not (isSome failed)),
@@ -519,12 +521,237 @@ local
       handle SavedPoint.Unavailable msg => unavailable msg
     end
 
+  fun await_parent_final control key =
+    let fun final (Control.ParentFinal actual) = if actual = key then SOME () else NONE
+          | final _ = NONE
+    in Control.await control final end
+
+  fun named_late_theories target names deps theory logical require_cacheable =
+    let
+      val _ = if length (Plan.unique_strings names) = length names then ()
+              else raise Options.Error "duplicate --late-parent"
+      val theories = List.filter theory deps
+      fun find name =
+        case List.filter (fn dep => logical dep = name) theories of
+            [dep] => (require_cacheable dep; dep)
+          | _ => raise Options.Error ("--late-parent must name a theory dependency of " ^ target ^ ": " ^ name)
+    in map find names end
+
+  fun late_dependencies {named, deps, preload, preload_deps, theory, node_key, pipelined} =
+    if null named then {named_late = fn _ => false, is_late = fn _ => false, pending = [], late_nodes = []}
+    else let
+      val late_keys = Binaryset.addList (Binaryset.empty String.compare, map node_key named)
+      fun named_late dep = Binaryset.member (late_keys, node_key dep)
+      fun visit (dep, seen) =
+        if Binaryset.member (seen, node_key dep) then seen
+        else List.foldl visit (Binaryset.add (seen, node_key dep)) (preload_deps dep)
+      fun add_parents (dep, needed) =
+        if (theory dep andalso not (named_late dep)) orelse Binaryset.member (needed, node_key dep)
+        then Binaryset.addList (needed, map node_key (preload_deps dep))
+        else needed
+      val empty = Binaryset.empty String.compare
+      val needed = List.foldr add_parents empty deps
+      val loaded = List.foldl visit empty (preload ())
+      fun is_late dep = pipelined andalso named_late dep andalso not (Binaryset.member (needed, node_key dep))
+      val pending = List.filter (fn dep => theory dep andalso is_late dep) deps
+      val late_nodes = List.filter (fn dep => Binaryset.member (loaded, node_key dep)) pending
+    in {named_late = named_late, is_late = is_late, pending = pending, late_nodes = late_nodes} end
+
+  fun run_speculative
+      {root, cache, tc, checkout, policy, context, action : Base.theory_action, source, log_dir, control,
+       check, send, loaded, watch_log, observe, allow_timeout_discrepancy, prepare_aux}
+      {deps, pending, late_nodes, node_key, logical, stem, literal_mldeps, input_key, load_stem, theory,
+       preload_loads, preload_deps, theory_deps, theory_contract, build_library, restore}
+      {observed_phases, validate_export, passing_verdict, publish} =
+    let
+      val late_loaded = Binaryset.addList (Binaryset.empty String.compare, map node_key late_nodes)
+      fun await_final dep = await_parent_final control (input_key dep)
+      val {input_key = key, logical = target, ...} = action
+      val attempt = HolbuildTempPath.new_token ()
+      val home = Path.concat (root, ".holbuild/run-theory/" ^ attempt)
+      val ahead_dir = Path.concat (home, "ahead")
+      val library_dir = Path.concat (home, "libraries")
+      val loaded_dir = Path.concat (home, "loaded")
+      val arrivals = ref (Binarymap.mkDict String.compare)
+      fun stem_at dir dep = LocalBuild.outline_path root dir (stem dep)
+      fun is_loaded dep = Binaryset.member (late_loaded, node_key dep)
+      fun mark_library (dep, (affected, views)) =
+        if not (theory dep) andalso
+           List.exists (fn parent => Binaryset.member (affected, node_key parent))
+             (preload_deps dep)
+        then (Binaryset.add (affected, node_key dep),
+              Binarymap.insert (views, stem dep, stem_at library_dir dep))
+        else (affected, views)
+      val no_views = Binarymap.mkDict String.compare
+      val library_views =
+        if null late_nodes then no_views else #2 (List.foldl mark_library (late_loaded, no_views) deps)
+      val ahead_views = List.foldl (fn (dep, views) =>
+        Binarymap.insert (views, stem dep, stem_at ahead_dir dep)) library_views late_nodes
+      fun view stem = Binarymap.peek (ahead_views, stem)
+      fun resolve name =
+        Option.map (fn (stem, order) => (LocalBuild.view_stem view stem, order)) (load_stem name)
+      fun restore_snapshot dep entry_key stem =
+        let
+          val {timeout, require_trace} = theory_contract dep
+          val entry = Cache.checked_cache_entry allow_timeout_discrepancy
+            {root = cache, input_key = entry_key, subject = logical dep,
+             expected_extra_outputs = NONE, requested_timeout = timeout,
+             require_trace = require_trace}
+          val fetch = Cache.install_blob (HolbuildCache.restore_blob cache)
+          fun manifests metadata =
+            (Base.write_object_manifest (stem ^ ".ui") [stem ^ ".sig"];
+             Base.write_object_manifest (stem ^ ".uo")
+               (Cache.generated_theory_loads resolve metadata @ [stem ^ ".sml"]))
+        in
+          ignore (Cache.install_cache_entry
+            {theory_blob = fetch, sml_text = fn hash => fn dst => (fetch hash dst; Base.read_text dst),
+             object = Base.place_root_object, refresh = fn () => HolbuildCache.touch_action cache entry_key}
+            entry_key (logical dep) entry
+            {outputs = {sig_path = stem ^ ".sig", sml_path = stem ^ ".sml", data_path = stem ^ ".dat"},
+             install_extra = fn _ => (), write_manifests = manifests})
+        end
+      fun abandon why = raise LocalBuild.AheadAbandoned why
+      fun arrive dep =
+        let
+          val dep_key = input_key dep
+          fun select (Control.ParentOutline {input_key, outline_key}) =
+                if input_key = dep_key then SOME (SOME outline_key) else NONE
+            | select (Control.ParentFinal key) = if key = dep_key then SOME NONE else NONE
+            | select _ = NONE
+          fun available parent = not (is_loaded parent) orelse
+            isSome (Binarymap.peek (!arrivals, node_key parent))
+          fun install outline =
+            let
+              val _ =
+                if Option.isSome outline andalso outline <> SOME (Modules.outline_action_key dep_key)
+                then raise Options.Error "unexpected parent outline key" else ()
+              val staged = stem_at loaded_dir dep
+              val destination = stem_at ahead_dir dep
+              fun dat_path parent = LocalBuild.view_stem view (stem parent) ^ ".dat"
+              val _ =
+                (restore_snapshot dep (getOpt (outline, dep_key)) staged;
+                 if Actions.dat_parent_hashes_match_in (Storage.new_file_hash_cache ()) logical (theory_deps dep) (staged ^ ".dat") dat_path
+                 then () else abandon ("parent outputs changed for " ^ logical dep))
+                handle e => abandon ("could not load " ^ logical dep ^ ": " ^ Schedule.build_error_message e)
+              fun copy suffix =
+                let val path = destination ^ suffix
+                in Base.copy_binary (staged ^ suffix) path; Base.place_root_object path end
+            in
+              List.app copy [".sig", ".sml", ".dat"];
+              arrivals := Binarymap.insert (!arrivals, node_key dep, isSome outline);
+              staged
+            end
+        in
+          if List.all available (theory_deps dep)
+          then Option.map install (Control.take control select) else NONE
+        end
+      fun settle dep =
+        case Binarymap.peek (!arrivals, node_key dep) of
+            NONE => (await_final dep; restore dep)
+          | SOME false => restore dep
+          | SOME true =>
+              let
+                val _ = await_final dep
+                val reason =
+                  (restore dep; LocalBuild.outline_mismatch root home ahead_dir (stem dep))
+                  handle e => (check (); SOME (Schedule.build_error_message e))
+              in
+                Option.app (fn why => abandon ("outline for " ^ logical dep ^
+                                               " differs from its final export: " ^ why)) reason
+              end
+      fun outline stage =
+        let
+          val _ = check ()
+          val _ = loaded ()
+          val cached =
+            Modules.cache_outline key target policy stage (Path.concat (home, "own-outline"))
+            handle e => (Base.warn ("could not publish outline: " ^ General.exnMessage e); NONE)
+        in
+          Option.app (fn {key, manifest} =>
+            send "outline_ready" [Status.json_string_field "outline_key" key,
+                Status.json_string_field "manifest_sha256" (HolbuildHash.string_sha256 manifest)]) cached
+        end
+        handle e as Wire.EventOutput _ => (HolbuildToolchain.cleanup_active_children (); raise e)
+      fun launch action stage log_dir run =
+        let
+          val _ = watch_log (Cache.stage_build_output stage)
+          val f = if null late_nodes then run else fn () =>
+            Schedule.load_ahead_locally {tc = tc, root = root, base_context = context,
+              load_stem = load_stem, node_key = node_key, logical = logical, literal_mldeps = literal_mldeps,
+              preload_loads = preload_loads,
+              view = view, dir = ahead_dir, late = late_nodes, stand_in = stem_at ahead_dir,
+              arrived = arrive, check = check, observe_child = observe} action stage log_dir run
+        in with_marker (Path.concat (stage, Base.deps_loaded_marker)) loaded (fn _ => f ()) end
+      fun run () =
+        let
+          val _ = List.app (fn dep =>
+            if not (theory dep) andalso isSome (Binarymap.peek (library_views, stem dep))
+            then build_library view library_dir dep else ()) deps
+          val finish_aux = prepare_aux ()
+          val result =
+            Schedule.build_speculative
+              {check = check, observe_child = observe, current_log_dir = SOME log_dir, tc = tc,
+               root = root, checkout = checkout, base_context = context, policy = policy}
+              home view attempt outline (SOME launch) {action = action, source_text = source}
+            handle e as Wire.EventOutput _ => raise e
+                 | Control.Closed => raise Control.Closed
+                 | e as Options.Error _ => raise e
+                 | e => (check ();
+                         if List.exists #2 (Binarymap.listItems (!arrivals))
+                         then abandon ("built on an unconfirmed outline: " ^ Schedule.build_error_message e)
+                         else raise e)
+          fun finish () =
+            let
+              val {stage, log_dir, generated_metadata, ...} = result
+              val _ = List.app settle pending
+              val _ = check ()
+              val log = Cache.stage_build_output stage
+              val phases = observed_phases false log
+              val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
+              val rows = getOpt (Base.proof_execution_rows (Base.read_text log), [])
+              val _ = validate_export (Storage.staged_theory_file stage target ".dat")
+              val _ = passing_verdict phases rows
+              val export_started = Time.now ()
+              val _ = Actions.install_theory_stage check false policy
+                {stage = stage, logical = target, source_file = #source_file action, input_key = key,
+                 outputs = Actions.action_outputs root action, staged_extra_outputs = [],
+                 generated_metadata = generated_metadata, log_dir = log_dir}
+              val _ = finish_aux ()
+            in publish stage generated_metadata (fn () => hol_export + millis export_started) end
+          fun clean_stage () = Base.remove_tree (#stage_root result)
+        in
+          (finish () before clean_stage ())
+          handle e => (clean_stage (); raise e)
+        end
+    in
+      (run () before Base.remove_tree home) handle e => (Base.remove_tree home; raise e)
+    end
+
+
+  fun speculative_fallback check verdict must_abandon metrics plain =
+    let
+      val started = Time.now ()
+      val admission_before = !Cache.hol_children_admission_ms
+    in
+      fn error =>
+        (check ();
+         if !verdict <> AwaitingVerdict then raise error
+         else if must_abandon then
+           raise LocalBuild.AheadAbandoned ("speculative run failed: " ^ Schedule.build_error_message error)
+         else
+           (metrics := Diagnostics.fallback_phases started
+              (!Cache.hol_children_admission_ms - admission_before)
+              (HolbuildStatus.failure_kind (Schedule.build_failure error)) @ !metrics;
+            plain ()))
+    end
+
   datatype dependency_view =
       SavedCone of Cone.t
-    | RestoredCone of {resolver : Cone.resolver, snapshot : Cone.snapshot}
+    | RestoredCone of {resolver : Cone.resolver, output_key : unit -> string,
+                       parents_match : (string * string) list -> bool, index : unit -> unit}
 
   fun execute_descriptor_build root emit control (request : request)
-      {start, tc, descriptor, view, source, source_hash, action : Base.theory_action, check, edit_base} =
+      {start, tc, descriptor, view, source, source_hash, action : Base.theory_action, check, edit_base, speculate} =
     let
       val {input_key, package, logical, relative_path, source_file, outputs, ...} = action
       val policy = Descriptor.policy descriptor
@@ -539,17 +766,28 @@ local
            | RestoredCone {resolver, ...} => resolver)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
-      fun scan () = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
-        HolbuildTheorySpans.scan_cached_proof_ir source_file source source_hash)
-      val deps_output_key = case view of SavedCone cone => Cone.deps_output_key cone
-                                         | RestoredCone {snapshot, ...} => #deps_output_key snapshot
+      fun deps_output_key () = case view of SavedCone cone => Cone.deps_output_key cone
+                                            | RestoredCone {output_key, ...} => output_key ()
+      val has_late = not (null (#late request))
+      val pipelined = isSome speculate
+      val has_pending = case speculate of SOME {pending, ...} => not (null pending) | NONE => false
+      val settled = ref (not has_pending)
+      fun commit_cone () =
+        case view of
+            SavedCone _ => ()
+          | RestoredCone {index, ...} =>
+              (check ();
+               if !settled then index ()
+               else raise LocalBuild.AheadAbandoned "late parents have not settled")
       val marked = Proof.probe_points_enabled policy
       val parents_match = case view of SavedCone cone => Cone.parents_match tc cone
-                                     | RestoredCone {snapshot, ...} => Cone.snapshot_parents_match tc snapshot
+                                     | RestoredCone {parents_match, ...} => parents_match
       val target = #logical action
       val stage = Actions.action_stage root action
       val stage_root = Storage.stage_root_at root input_key
-      val log = Storage.current_build_log (Storage.current_log_dir root (#package action) target)
+      val log_dir = Storage.current_log_dir root package target
+      val log = Storage.current_build_log log_dir
+      val attempt_log = ref (Cache.stage_build_output stage)
       val metadata_path = Base.build_metadata_path_at root {package = package, source = relative_path}
       val owner = Base.ExtraOutputOwner {package = package, source = relative_path, logical = logical}
       val extra_paths = Descriptor.extra_output_paths descriptor
@@ -576,15 +814,19 @@ local
          handle e => (Mutex.unlock event_lock; raise e))
       fun send kind fields = locked (fn () => event emit kind fields)
       val notified = ref false
-      fun loaded () = locked (fn () =>
+      fun loaded heap_key = locked (fn () =>
         if !notified then () else
-          (event emit "deps_loaded" [Status.json_string_field "heap_key" (#deps_key action)]; notified := true))
+          (event emit "deps_loaded" [Status.json_string_field "heap_key" heap_key]; notified := true))
+      fun loaded_output () = loaded (#deps_key action)
+      val input_action = Descriptor.action descriptor
+      fun loaded_input () = loaded (#deps_key input_action)
       val finish_tools = Option.map (fn dir => prepare_tool_cache send control (Descriptor.tool_key descriptor (Path.file dir)) dir)
                                     (#tool_cache request)
+      fun finish_aux () = Option.app (fn finish => finish ()) finish_tools
       val {observed_phases, send_verdict, recorded_verdict, ...} = verdict_reporter
-        {send = send, observation = observation, metrics = metrics, attempt_log = fn () => SOME (Cache.stage_build_output stage),
+        {send = send, observation = observation, metrics = metrics, attempt_log = fn () => SOME (!attempt_log),
          operation = #operation request, first_changed = #first_changed request,
-         verdict = verdict, proof_failure = proof_failure}
+         verdict = verdict, proof_failure = proof_failure, before_verdict = commit_cone}
       fun missing_state detail = raise IncrementalFallback (MissingState, detail)
       fun validate selected {log, parents, declaration_path, passed} =
         let
@@ -605,6 +847,10 @@ local
                 else raise IncrementalFallback (InvalidCone, "saved or current HOL parents changed")
             | NONE => if warm then missing_state "HOL did not report its parents" else ()
         end
+      fun claim_outputs () =
+        Base.claim_extra_outputs_at root owner owner_declares extra_paths
+        handle Cone.Invalid detail => raise IncrementalFallback (ChangedDependencies, detail)
+             | Base.Error detail => raise IncrementalFallback (ChangedDependencies, detail)
       fun proved record_verdict ({log, executions, handles, failure, ...} : Actions.verdict_event) =
           let
             val _ = check ()
@@ -615,12 +861,9 @@ local
                     let val (cause, msg) = Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
                     in (SOME cause, msg) end
             val installs = not (isSome failed orelse Proof.checks_only policy)
-            val _ = if not installs then ()
-                    else (Base.claim_extra_outputs_at root owner owner_declares extra_paths
-                          handle Cone.Invalid detail => raise IncrementalFallback (ChangedDependencies, detail)
-                               | Base.Error detail => raise IncrementalFallback (ChangedDependencies, detail))
+            val _ = if installs then claim_outputs () else ()
           in
-            loaded ();
+            loaded_output ();
             send_verdict record_verdict (observed_phases true log) handles (String.tokens (fn c => c = #"\n") executions) failed detail NONE;
             if installs then (OS.FileSys.remove metadata_path
                               handle e => if HolbuildFileUtil.missing_entry e then () else raise e) else ();
@@ -657,18 +900,28 @@ local
         else HolbuildHash.string_sha256 (Shared.shared_heap_key tc root action ^ "\n" ^ Actions.probe_inputs tc action)
       fun run checkpoint_root =
         let
-          val checkpoints = LocalBuild.action_checkpoints_with (SOME scan)
-            tc policy checkpoint_root action source
+          fun snapshot () =
+            let val path = Path.concat (checkpoint_root, Path.file source_file)
+            in Base.write_text path source; path end
+          fun scan () = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
+            HolbuildTheorySpans.scan_cached_proof_ir source_file source source_hash snapshot)
+          val checkpoints =
+            if Proof.proof_steps_enabled policy then
+              LocalBuild.action_checkpoints_with (SOME scan) tc policy checkpoint_root action source
+            else LocalBuild.action_checkpoints_at (snapshot ()) NONE tc policy checkpoint_root action source
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
           val theorem_checkpoints = #theorem_checkpoints checkpoints
-          val record = record_checked
-            {checkpoint_cache = checkpoint_cache, checkout = checkout, identity = identity, action = action, tc = tc,
-             start = start, carry_previous = true, source = source,
-             declaration_ends = declaration_ends, theorem_checkpoints = theorem_checkpoints,
-             heap_key = checked_key, policy = policy, parents_match = parents_match, deps_output_key = deps_output_key}
-          val observer = if marked orelse (session andalso saves)
-                         then SOME (fn evidence => if warm orelse !validated then record evidence else ())
-                         else NONE
+          fun record evidence =
+            if warm orelse !validated then
+              record_checked
+                {checkpoint_cache = checkpoint_cache, checkout = checkout, identity = identity, action = action, tc = tc,
+                 start = start, carry_previous = true, source = source,
+                 declaration_ends = declaration_ends, theorem_checkpoints = theorem_checkpoints,
+                 heap_key = checked_key, policy = policy, parents_match = parents_match, deps_output_key = deps_output_key ()}
+                evidence
+            else ()
+          val observer = if not has_pending andalso (marked orelse (session andalso Proof.checkpoint_enabled policy andalso saves))
+            then SOME record else NONE
           val marker = Path.concat (stage, Base.deps_loaded_marker)
           val _ = Base.remove_file marker
           fun execute resume parents =
@@ -683,10 +936,10 @@ local
                  tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
                  {original_source = source, script_source = source, completion_checkout = checkout} checkpoints
             in
-              if warm then (loaded (); run check)
-              else with_marker marker loaded (fn marker_check => run (fn () => (marker_check (); check ())))
+              if warm then (loaded_output (); run check)
+              else with_marker marker loaded_output (fn marker_check => run (fn () => (marker_check (); check ())))
             end
-          val preload = not (forced orelse Proof.checks_only policy orelse Proof.trace_steps policy orelse
+          val preload = not (pipelined orelse forced orelse Proof.checks_only policy orelse Proof.trace_steps policy orelse
                              Proof.trknl_enabled policy) andalso Proof.checkpoint_enabled policy
           val dependency_heap = Session.preload tc cache checkpoint_root action session_key
           fun from_deps resume =
@@ -708,11 +961,11 @@ local
                   if warm then missing_state detail else from_deps (SOME Actions.ReplayEdit)
           val base = getOpt (edit_base, source_hash)
           fun build () =
-            if Proof.checkpoint_enabled policy andalso (warm orelse isSome edit_base) then
+            if not has_pending andalso Proof.checkpoint_enabled policy andalso (warm orelse isSome edit_base) then
               Checked.with_slot checkpoint_cache checkout identity (fn slot =>
                 Checked.with_edit_resume slot base
                   {action = action, source = source, first_changed = offset,
-                   deps_output_key = deps_output_key, heap_key = checked_key, declaration_ends = declaration_ends,
+                   deps_output_key = deps_output_key (), heap_key = checked_key, declaration_ends = declaration_ends,
                    requested_timeouts = Proof.proof_timeouts policy, theorem_checkpoints = theorem_checkpoints,
                    parents_match = parents_match}
                   resume)
@@ -746,25 +999,26 @@ local
             ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected input_key text)
           else ()
         end handle Base.Error _ => ()
+      fun publish stage metadata elapsed =
+        let
+          val paths = Actions.action_outputs root action
+          val parents = verify_dat (#data_path paths)
+          val _ = Base.materialize_extra_outputs_at root owner extra_scope extra_paths
+            (fn () => Descriptor.install_extra_outputs descriptor stage)
+          val _ = Descriptor.install_manifests descriptor load_stem metadata
+          val extras = map (fn name => (name, Base.staged_extra_output_path stage name)) (#extra_outputs action)
+          val _ = if warm then () else Option.app drop_rejected (HolbuildCache.get_action cache input_key)
+          val manifest = publish_outputs input_key policy target source_file paths parents extras metadata
+        in send "outputs" (output_fields start input_key paths verify_dat manifest elapsed) end
       fun build () =
         let
+          val _ = attempt_log := Cache.stage_build_output stage
           val metadata = with_temporary_checkpoints root run
           val _ = check ()
           val _ = if !verdict <> AwaitingVerdict then () else publication "execution ended without an EOF verdict"
-          val _ = Option.app (fn finish => finish ()) finish_tools
-          val _ =
-            if Proof.checks_only policy then ()
-            else
-              let
-                val paths = Actions.action_outputs root action
-                val parents = verify_dat (#data_path paths)
-                val _ = Base.materialize_extra_outputs_at root owner extra_scope extra_paths
-                  (fn () => Descriptor.install_extra_outputs descriptor stage)
-                val _ = Descriptor.install_manifests descriptor load_stem metadata
-                val extras = map (fn name => (name, Base.staged_extra_output_path stage name)) (#extra_outputs action)
-                val _ = if warm then () else Option.app drop_rejected (HolbuildCache.get_action cache input_key)
-                val manifest = publish_outputs input_key policy target source_file paths parents extras metadata
-              in send "outputs" (output_fields start input_key paths verify_dat manifest (Option.map millis (!export_start))) end
+          val _ = finish_aux ()
+          val _ = if Proof.checks_only policy then () else
+            publish stage metadata (Option.map millis (!export_start))
         in 0 end
       fun restore_target () =
         let
@@ -795,20 +1049,56 @@ local
       fun record_locked_verdict locked_started () =
         Actions.record_scan_verdict
           (Actions.scan_family (Descriptor.checkout descriptor) {package = package, relative_path = relative_path}) locked_started
-      fun build_or_restore locked_started =
-        case if warm orelse forced orelse Proof.checks_only policy orelse isSome edit_base then NONE else restore_target () of
+      fun build_target locked_started =
+        case speculate of
             NONE => build ()
+          | SOME dependencies =>
+              let
+                fun validate_export path =
+                  let
+                    val parents = Actions.read_dat_parents path
+                      handle Actions.DatParentHeaderError detail => raise LocalBuild.AheadAbandoned detail
+                    val _ = if parents_match (map (fn {thy, hash} => (thy, hash)) parents) then ()
+                      else raise LocalBuild.AheadAbandoned "staged theory no longer matches its final parents"
+                    val _ = claim_outputs ()
+                    val _ = check ()
+                  in settled := true end
+                fun passing_verdict phases rows =
+                  (send_verdict (record_locked_verdict locked_started) phases [] rows NONE "" NONE;
+                   Base.remove_file metadata_path)
+                val fallback = speculative_fallback check verdict has_pending metrics build
+              in
+                (run_speculative
+                  {root = root, cache = cache, tc = tc, checkout = Descriptor.checkout descriptor,
+                   policy = policy, context = context, action = input_action, source = source,
+                   log_dir = log_dir, control = control, check = check, send = send, loaded = loaded_input,
+                   watch_log = fn path => attempt_log := path, observe = observe,
+                   allow_timeout_discrepancy = relaxed, prepare_aux = fn () => finish_aux}
+                  dependencies
+                  {observed_phases = observed_phases, validate_export = validate_export,
+                   passing_verdict = passing_verdict,
+                   publish = fn stage => fn metadata => fn elapsed => (publish stage metadata (SOME (elapsed ())); 0)})
+                handle e as Base.Error _ => fallback e
+                     | e as Base.BuildFailure _ => fallback e
+                     | e as Failure.ActionFailed _ => if has_pending then fallback e else raise e
+              end
+      fun build_or_restore locked_started =
+        case if warm orelse forced orelse has_late orelse Proof.checks_only policy orelse isSome edit_base then NONE else restore_target () of
+            NONE => build_target locked_started
           | SOME (paths, manifest) =>
               (check ();
-               loaded ();
+               loaded_input ();
                send_verdict (record_locked_verdict locked_started) [] [] [] NONE "" NONE;
-               Option.app (fn finish => finish ()) finish_tools;
+               finish_aux ();
                send "outputs" (output_fields start input_key paths verify_dat manifest NONE);
                0)
       fun report_failure locked_started e =
         (check ();
          case e of
              Wire.EventOutput _ => raise e
+           | Control.Closed => raise Control.Closed
+           | Options.Error _ => raise e
+           | LocalBuild.AheadAbandoned why => (send "abandoned" [Status.json_string_field "why" why]; 3)
            | IncrementalFallback _ => if !verdict = AwaitingVerdict then raise e
                else (failed emit "publish" (General.exnMessage e) [] NONE; 3)
            | _ =>
@@ -918,7 +1208,7 @@ local
           val {send_verdict, probe_verdict, ...} = verdict_reporter
             {send = event emit, observation = ref (ref Cache.unstarted_child), metrics = ref [],
              attempt_log = fn () => NONE, operation = operation, first_changed = NONE,
-             verdict = ref AwaitingVerdict, proof_failure = ref NONE}
+             verdict = ref AwaitingVerdict, proof_failure = ref NONE, before_verdict = fn () => ()}
           fun verdict cause detail = send_verdict (fn () => ()) [] [] [] cause detail NONE
         in
           run_probe {root = root, tc = tc, action = action, modules = SOME (Base.module_store tc),
@@ -940,7 +1230,7 @@ local
         | Build edit_base =>
             execute_descriptor_build root emit control request
               {start = start, tc = tc, descriptor = descriptor, view = SavedCone index, source = source,
-               source_hash = source_hash, action = action, check = check, edit_base = edit_base}
+               source_hash = source_hash, action = action, check = check, edit_base = edit_base, speculate = NONE}
     end
 
   fun execute_cold root emit interrupted control (request : request) holdir maxheap
@@ -965,13 +1255,28 @@ local
         List.app (fn {name, git, rev} =>
           (check (); ignore (HolbuildGitCache.materialize
             {name = name, git = git, rev = rev, artifact_root = root, shared = true}))) recipes
-      val {dependencies, ...} =
-        (PlanDeps.verified_closure {root = root, holdir = discovery_holdir, descriptor = descriptor, materialize = materialize}
+      val original = Descriptor.action descriptor
+      val names = #late request
+      fun node_key (dep : PlanDeps.entry) = #key (#keys dep)
+      fun input_key (dep : PlanDeps.entry) = #input_key (#keys dep)
+      fun theory (dep : PlanDeps.entry) = isSome (#theory dep)
+      fun logical dep =
+        case String.fields (fn c => c = #"\000") (node_key dep) of
+            [_, _, name] => name
+          | _ => raise PlanDeps.Invalid "invalid dependency node key"
+      fun require_cacheable (dep : PlanDeps.entry) =
+        if #cache_only (valOf (#theory dep))
+        then raise Options.Error (logical dep ^ " cannot be restored from cache") else ()
+      fun validate deps =
+        if null names then []
+        else named_late_theories (#logical original) names deps theory logical require_cacheable
+      val {target, dependencies, validation = named, ...} =
+        (PlanDeps.verified_closure {root = root, holdir = discovery_holdir, descriptor = descriptor,
+                                   materialize = materialize, validate = validate}
           (PlanDeps.read {dir = directory, key = plan_deps_key, seed = plan_deps, delta = delta}))
         handle PlanDeps.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
              | HolbuildGitCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail)
              | HolbuildOffline.Error detail => raise IncrementalFallback (InvalidDescriptor, detail)
-      val original = Descriptor.action descriptor
       val source = Base.read_text (#source_file original)
         handle IO.Io _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
              | OS.SysErr _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
@@ -985,23 +1290,89 @@ local
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
              | Descriptor.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val relaxed = List.exists (fn flag => flag = "--allow-cache-timeout-discrepancy") (#flags request)
-      val snapshot = HolbuildDescriptorDependencies.restore
-        {root = root, tc = tc, discovery_holdir = discovery_holdir, dependencies = dependencies, resolver = resolver,
+      val {install, parents_match, snapshot} = HolbuildDescriptorDependencies.prepare
+        {root = root, tc = tc, discovery_holdir = discovery_holdir, resolver = resolver,
          allow_timeout_discrepancy = relaxed, check = check}
-      val {input_key, deps_key, inputs_key, package, logical, relative_path, source_file,
-           source_name, script_dir, inputs, loads, outputs, extra_outputs} = original
-      val action : Base.theory_action =
-        {input_key = input_key, deps_key = Descriptor.heap_key descriptor (#deps_output_key snapshot),
-         inputs_key = inputs_key, package = package, logical = logical, relative_path = relative_path,
-         source_file = source_file, source_name = source_name, script_dir = script_dir, inputs = inputs,
-         loads = loads, outputs = outputs, extra_outputs = extra_outputs}
-      val _ = check ()
-      val _ = if write_cone then
-          let val receipt = Cone.write_snapshot directory {deps_key = deps_key,
-                timeout_key = Descriptor.dependency_timeouts descriptor, snapshot = snapshot}
+      val forced = List.exists (fn flag => flag = "--force=theory") (#flags request)
+      val pipelined =
+        (case #operation request of Build NONE => true | _ => false) andalso
+        Control.present control andalso not forced andalso LocalBuild.pipeline_switched_on () andalso
+        LocalBuild.pipelinable_machine_theory policy (#extra_outputs original) andalso
+        LocalBuild.has_context_tactics tc andalso (null names orelse not (isSome (!HolbuildMachineMemory.settings)))
+      val nodes = if null names then Binarymap.mkDict String.compare else
+        List.foldl (fn (dep, table) => Binarymap.insert (table, node_key dep, dep))
+          (Binarymap.mkDict String.compare) dependencies
+      fun entries keys = map (fn key => Binarymap.find (nodes, key)) keys
+      fun preload_deps (dep : PlanDeps.entry) =
+        entries (case #library dep of SOME lib => #preload_edges lib
+                  | NONE => #preload_edges (valOf (#theory dep)))
+      val {named_late, is_late, pending, late_nodes} = late_dependencies
+        {named = named, deps = dependencies, preload = fn () => preload_deps target,
+         preload_deps = preload_deps, theory = theory, node_key = node_key, pipelined = pipelined}
+      fun restore dep =
+        if is_late dep then ()
+        else (if named_late dep then await_parent_final control (input_key dep) else (); install dep)
+      val _ = List.app restore dependencies
+      val recorded = ref NONE
+      fun cone () =
+        case !recorded of
+            SOME value => value
+          | NONE => let val value = snapshot dependencies in recorded := SOME value; value end
+      fun index_cone () =
+        if not write_cone then ()
+        else
+          let val receipt = Cone.write_snapshot directory {deps_key = #deps_key original,
+                timeout_key = Descriptor.dependency_timeouts descriptor, snapshot = cone ()}
           in event emit "cone_index" [Status.json_string_field "path" (#path receipt),
                                       Status.json_string_field "deps_output_key" (#deps_output_key receipt)] end
-        else ()
+      val _ = check ()
+      val action = if not (null pending) then original else
+        let val {input_key, inputs_key, package, logical, relative_path, source_file, source_name,
+                 script_dir, inputs, loads, outputs, extra_outputs, ...} = original
+        in {input_key = input_key, deps_key = Descriptor.heap_key descriptor (#deps_output_key (cone ())),
+            inputs_key = inputs_key, package = package, logical = logical, relative_path = relative_path,
+            source_file = source_file, source_name = source_name, script_dir = script_dir,
+            inputs = inputs, loads = loads, outputs = outputs, extra_outputs = extra_outputs} end
+      val path = Descriptor.resolve_path {root = root, holdir = SOME discovery_holdir}
+      fun encoded_stem (dep : PlanDeps.entry) = case #library dep of SOME lib => #stem lib
+                                     | NONE => #stem (valOf (#theory dep))
+      fun literal_mldeps (dep : PlanDeps.entry) =
+        getOpt (#literal_ml_dependencies (#keys dep), [])
+      fun preload_loads (dep : PlanDeps.entry) =
+        let
+          val stems = Binaryset.addList (Binaryset.empty String.compare, map encoded_stem (preload_deps dep))
+          fun loaded (Base.LoadObject stem) = Binaryset.member (stems, stem)
+            | loaded _ = true
+        in List.filter loaded (map PlanDeps.decode_load (#script_loads (valOf (#theory dep)))) end
+      fun theory_deps (dep : PlanDeps.entry) =
+        let
+          fun visit (parent : PlanDeps.entry, (seen, theories)) =
+            let val key = node_key parent
+            in
+              if Binaryset.member (seen, key) then (seen, theories)
+              else List.foldl visit (Binaryset.add (seen, key), if theory parent then parent :: theories else theories)
+                     (entries (#edges parent))
+            end
+        in #2 (List.foldl visit (Binaryset.empty String.compare, []) (entries (#edges dep))) end
+      fun theory_contract (dep : PlanDeps.entry) =
+        case Option.mapPartial Cache.parse_timeout_text (#timeout dep) of
+            SOME timeout => {timeout = timeout, require_trace = #require_trace (valOf (#theory dep))}
+          | NONE => raise PlanDeps.Invalid "invalid dependency timeout"
+      fun build_library view base (dep : PlanDeps.entry) =
+        let val {stem, source_file, has_sig_companion, sig_ui, ordered_loads, ...} = valOf (#library dep)
+        in LocalBuild.build_outline root view base
+          {stem = path stem, source = path source_file, signature_only = Base.has_suffix ".sig" source_file,
+           sig_ui = if has_sig_companion then SOME (Base.drop_suffix ".ui" (path sig_ui)) else NONE,
+           loads = map (fn Base.LoadObject stem => Base.LoadObject (path stem) | load => load)
+                       (map PlanDeps.decode_load ordered_loads)}
+        end
+      val speculate = if pipelined then SOME
+        {deps = dependencies, pending = pending, late_nodes = late_nodes, node_key = node_key, logical = logical,
+         stem = path o encoded_stem, input_key = input_key, literal_mldeps = literal_mldeps,
+         load_stem = #load_stem resolver, theory = theory, preload_loads = preload_loads,
+         preload_deps = preload_deps, theory_deps = theory_deps, theory_contract = theory_contract,
+         build_library = build_library, restore = install} else NONE
+      val _ = Base.speculative_module_cache := null late_nodes
       val {tool_cache, scratch, ...} = request
       val _ = Cache.scratch_input_paths := scratch
       val _ = Cache.tool_cache_name := Option.map Path.file tool_cache
@@ -1009,8 +1380,11 @@ local
       val edit_base = case #operation request of Build base => base | Probe _ => raise Options.Error "expected a theory build"
     in
       execute_descriptor_build root emit control request
-        {start = start, tc = tc, descriptor = descriptor, view = RestoredCone {resolver = resolver, snapshot = snapshot},
-         source = source, source_hash = source_hash, action = action, check = check, edit_base = edit_base}
+        {start = start, tc = tc, descriptor = descriptor,
+         view = RestoredCone {resolver = resolver, parents_match = parents_match,
+                              output_key = #deps_output_key o cone, index = index_cone},
+         source = source, source_hash = source_hash, action = action, check = check, edit_base = edit_base,
+         speculate = speculate}
     end
     handle Failure.ActionFailed (failure, detail) =>
       (failed emit (kind failure) detail (case failure of Failure.InputMissing keys => keys | _ => []) NONE;
@@ -1057,37 +1431,19 @@ local
       val forced = Actions.force_node options project node
       val deps = Plan.transitive_project_deps plan node
       val theory_deps = List.filter theory deps
-      fun node_keys nodes = Binaryset.addList (Binaryset.empty String.compare, map Plan.key nodes)
-      fun late_node name =
-        case List.filter (fn dep => Base.logical_name dep = name) theory_deps of
-            [dep] => (require_cacheable dep; dep)
-          | _ => raise Options.Error ("--late-parent must name a theory dependency of " ^ target ^ ": " ^ name)
-      val late_keys = node_keys (map late_node late)
-      val _ = if Binaryset.numItems late_keys = length late then () else raise Options.Error "duplicate --late-parent"
-      val can_speculate = case operation of Build NONE => true | _ => false
       val pipelined =
-        can_speculate andalso Control.present control andalso not forced andalso LocalBuild.pipeline_enabled options andalso
-        LocalBuild.pipelinable_machine_theory policy plan node andalso LocalBuild.has_context_tactics tc andalso
-        (null late orelse not (isSome (!HolbuildMachineMemory.settings)))
-      fun visit (dep, seen) =
-        if Binaryset.member (seen, Plan.key dep) then seen
-        else List.foldl visit (Binaryset.add (seen, Plan.key dep)) (Base.project_preload_deps plan dep)
-      val preloaded = if null late then Binaryset.empty String.compare
-                      else List.foldl visit (Binaryset.empty String.compare) (Base.project_preload_deps plan node)
-      fun named_late dep = Binaryset.member (late_keys, Plan.key dep)
-      (* A finished dependency needs its own parents installed before it can be restored. *)
-      val needed_by_finished =
-        if null late then Binaryset.empty String.compare
-        else List.foldr (fn (dep, needed) =>
-                if (theory dep andalso not (named_late dep)) orelse Binaryset.member (needed, Plan.key dep)
-                then List.foldl (fn (parent, set) => Binaryset.add (set, Plan.key parent))
-                       needed (Base.project_preload_deps plan dep)
-                else needed) (Binaryset.empty String.compare) deps
-      fun is_late dep = pipelined andalso named_late dep andalso
-                         not (Binaryset.member (needed_by_finished, Plan.key dep))
-      val has_pending_parents = List.exists is_late theory_deps
-      val late_nodes = List.filter (fn dep => is_late dep andalso Binaryset.member (preloaded, Plan.key dep)) theory_deps
-      val late_loaded = node_keys late_nodes
+        (case operation of Build NONE => true | _ => false) andalso
+        Control.present control andalso not forced andalso LocalBuild.pipeline_enabled options andalso
+        LocalBuild.pipelinable_machine_theory policy (Base.source_extra_output_declarations plan node) andalso
+        LocalBuild.has_context_tactics tc andalso (null late orelse not (isSome (!HolbuildMachineMemory.settings)))
+      val named = if null late then [] else named_late_theories target late deps theory Base.logical_name require_cacheable
+      fun preload_deps dep =
+        if theory dep then Base.project_preload_deps plan dep
+        else Base.library_preload_deps dep (Plan.direct_project_deps plan dep)
+      val {named_late, is_late, pending, late_nodes} = late_dependencies
+        {named = named, deps = deps, preload = fn () => preload_deps node,
+         preload_deps = preload_deps, theory = theory, node_key = Plan.key, pipelined = pipelined}
+      val has_pending_parents = not (null pending)
       val dat_cache = Storage.new_file_hash_cache ()
       fun lock_theory n = HolbuildFileLock.with_exclusive_path_wait {path = Cache.metadata_path project n ^ ".run.lock"}
       val checkpoint_root = Storage.default_checkpoint_root root
@@ -1146,12 +1502,7 @@ local
               handle Cache.NonportableTheorySml msg => missing (input_key dep) msg
                    | Actions.DatParentHeaderError msg => missing (input_key dep) msg
             end)
-      fun await_final dep =
-        let
-          val key = input_key dep
-          fun final (Control.ParentFinal key') = if key' = key then SOME () else NONE
-            | final _ = NONE
-        in Control.await control final end
+      fun await_final dep = await_parent_final control (input_key dep)
       val deps_restored = ref false
       fun restore_deps () =
         if !deps_restored then ()
@@ -1180,7 +1531,7 @@ local
                               Status.json_string_field "deps_output_key" deps_output_key] end) write_cone
       val {observed_phases, send_verdict, recorded_verdict, probe_verdict} = verdict_reporter
         {send = send, observation = observation, metrics = restore_metrics, attempt_log = fn () => !attempt_log,
-         operation = operation, first_changed = #first_changed request, verdict = verdict, proof_failure = proof_failure}
+         operation = operation, first_changed = #first_changed request, verdict = verdict, proof_failure = proof_failure, before_verdict = fn () => ()}
       fun outputs manifest export_ms =
         let val fields = Base.theory_outputs node
         in
@@ -1508,165 +1859,40 @@ local
       fun speculative () =
         let
           val heap_key = Proof.dependency_input_context_key toolchain_key plan keys node
-          val attempt = HolbuildTempPath.new_token ()
-          val home = Path.concat (root, ".holbuild/run-theory/" ^ attempt)
-          val ahead_dir = Path.concat (home, "ahead")
-          val library_dir = Path.concat (home, "libraries")
-          val loaded_dir = Path.concat (home, "loaded")
-          val arrivals = ref (Binarymap.mkDict String.compare)
-          fun stem_at dir dep = LocalBuild.outline_path root dir (Base.load_stem dep)
-          fun is_loaded dep = Binaryset.member (late_loaded, Plan.key dep)
-          fun mark_library (dep, (affected, views)) =
-            if not (theory dep) andalso
-               List.exists (fn parent => Binaryset.member (affected, Plan.key parent))
-                 (Base.project_preload_deps plan dep)
-            then (Binaryset.add (affected, Plan.key dep),
-                  Binarymap.insert (views, Base.load_stem dep, stem_at library_dir dep))
-            else (affected, views)
-          val library_views = #2 (List.foldl mark_library (late_loaded, Binarymap.mkDict String.compare) deps)
-          val ahead_views = List.foldl (fn (dep, views) =>
-            Binarymap.insert (views, Base.load_stem dep, stem_at ahead_dir dep)) library_views late_nodes
-          fun view stem = Binarymap.peek (ahead_views, stem)
-          fun resolve name =
-            Option.map (fn (stem, order) => (LocalBuild.view_stem view stem, order)) (Cache.plan_load_stem plan name)
-          fun restore_snapshot dep entry_key stem =
+          val action = Actions.theory_action root plan keys toolchain_key heap_key node
+          val source = Base.read_text (#source_file action)
+          fun prepare_aux () =
+            let val loads = Base.ordered_loads plan node (Base.root_relative root o Base.load_stem)
+                  (List.filter (not o is_late) (Base.project_preload_deps plan node))
+            in aux (null late_nodes) (List.filter (not o is_late) theory_deps) loads end
+          fun theory_contract dep =
+            let val policy = Actions.checkpoint_policy_for_node options project dep
+            in {timeout = Proof.tactic_timeout policy, require_trace = Proof.trknl_enabled policy} end
+          fun validate_export dat =
+            (if Actions.dat_parent_hashes_match (Storage.new_file_hash_cache ()) plan node dat then ()
+             else raise LocalBuild.AheadAbandoned "staged theory no longer matches its final parents";
+             if has_pending_parents then index_cone () else ())
+          fun passing_verdict phases rows = send_verdict record_locked_verdict phases [] rows NONE "" NONE
+          fun published stage metadata elapsed =
             let
-              val dep_policy = Actions.checkpoint_policy_for_node options project dep
-              val entry = Cache.checked_cache_entry allow_timeout_discrepancy
-                {root = cache, input_key = entry_key, subject = Base.logical_name dep,
-                 expected_extra_outputs = NONE, requested_timeout = Proof.tactic_timeout dep_policy,
-                 require_trace = Proof.trknl_enabled dep_policy}
-              val fetch = Cache.install_blob (HolbuildCache.restore_blob cache)
-              fun manifests metadata =
-                (Base.write_object_manifest (stem ^ ".ui") [stem ^ ".sig"];
-                 Base.write_object_manifest (stem ^ ".uo")
-                   (Cache.generated_theory_loads resolve metadata @ [stem ^ ".sml"]))
-            in
-              ignore (Cache.install_cache_entry
-                {theory_blob = fetch, sml_text = fn hash => fn dst => (fetch hash dst; Base.read_text dst),
-                 object = Base.place_root_object, refresh = fn () => HolbuildCache.touch_action cache entry_key}
-                entry_key (Base.logical_name dep) entry
-                {outputs = {sig_path = stem ^ ".sig", sml_path = stem ^ ".sml", data_path = stem ^ ".dat"},
-                 install_extra = fn _ => (), write_manifests = manifests})
-            end
-          fun abandon why = raise LocalBuild.AheadAbandoned why
-          fun arrive dep =
-            let
-              val dep_key = input_key dep
-              fun select (Control.ParentOutline {input_key, outline_key}) =
-                    if input_key = dep_key then SOME (SOME outline_key) else NONE
-                | select (Control.ParentFinal key) = if key = dep_key then SOME NONE else NONE
-                | select _ = NONE
-              fun available parent = not (is_loaded parent) orelse
-                isSome (Binarymap.peek (!arrivals, Plan.key parent))
-              fun install outline =
-                let
-                  val _ =
-                    if Option.isSome outline andalso outline <> SOME (Modules.outline_action_key dep_key)
-                    then raise Options.Error "unexpected parent outline key" else ()
-                  val staged = stem_at loaded_dir dep
-                  val stem = stem_at ahead_dir dep
-                  fun dat_path parent = LocalBuild.view_stem view (Base.load_stem parent) ^ ".dat"
-                  val _ =
-                    (restore_snapshot dep (getOpt (outline, dep_key)) staged;
-                     if Actions.dat_parent_hashes_match_at (Storage.new_file_hash_cache ()) plan dep (staged ^ ".dat") dat_path
-                     then () else abandon ("parent outputs changed for " ^ Base.logical_name dep))
-                    handle e => abandon ("could not load " ^ Base.logical_name dep ^ ": " ^ Schedule.build_error_message e)
-                  fun copy suffix =
-                    let val path = stem ^ suffix
-                    in Base.copy_binary (staged ^ suffix) path; Base.place_root_object path end
-                in
-                  List.app copy [".sig", ".sml", ".dat"];
-                  arrivals := Binarymap.insert (!arrivals, Plan.key dep, isSome outline);
-                  staged
-                end
-            in
-              if List.all available (Actions.project_theory_deps plan dep)
-              then Option.map install (Control.take control select) else NONE
-            end
-          fun settle dep =
-            case Binarymap.peek (!arrivals, Plan.key dep) of
-                NONE => (await_final dep; restore false dep)
-              | SOME false => restore false dep
-              | SOME true =>
-                  let
-                    val _ = await_final dep
-                    val reason =
-                      (restore false dep; LocalBuild.outline_mismatch root home ahead_dir dep)
-                      handle e => (check (); SOME (Schedule.build_error_message e))
-                  in
-                    Option.app (fn why => abandon ("outline for " ^ Base.logical_name dep ^
-                                                   " differs from its final export: " ^ why)) reason
-                  end
-          fun outline stage =
-            let
-              val _ = check ()
-              val _ = loaded heap_key
-              val cached =
-                Modules.cache_outline key target policy stage (Path.concat (home, "own-outline"))
-                handle e => (Base.warn ("could not publish outline: " ^ General.exnMessage e); NONE)
-            in
-              Option.app (fn {key, manifest} =>
-                send "outline_ready" [Status.json_string_field "outline_key" key,
-                    Status.json_string_field "manifest_sha256" (HolbuildHash.string_sha256 manifest)]) cached
-            end
-            handle e as Wire.EventOutput _ => (HolbuildToolchain.cleanup_active_children (); raise e)
-          fun launch action stage log_dir run =
-            let
-              val _ = attempt_log := SOME (Cache.stage_build_output stage)
-              val f = if null late_nodes then run else fn () =>
-                Schedule.load_ahead_locally {tc = tc, root = root, plan = plan, base_context = context,
-                  view = view, dir = ahead_dir, late = late_nodes, stand_in = stem_at ahead_dir,
-                  arrived = arrive, check = check, observe_child = observe} action stage log_dir run
-            in with_marker (Path.concat (stage, Base.deps_loaded_marker)) (fn () => loaded heap_key) (fn _ => f ()) end
-          fun run () =
-            let
-              val _ = List.app (fn dep =>
-                if not (theory dep) andalso isSome (Binarymap.peek (library_views, Base.load_stem dep))
-                then LocalBuild.build_outline project plan view library_dir dep else ()) deps
-              val loads = Base.ordered_loads plan node (Base.root_relative root o Base.load_stem)
-                            (List.filter (not o is_late) (Base.project_preload_deps plan node))
-              val finish_aux = aux (null late_nodes) (List.filter (not o is_late) theory_deps) loads
-              val result =
-                Schedule.build_speculative {check = check, observe_child = observe, current_log_dir = SOME log_dir}
-                  options tc project context plan keys toolchain_key home view attempt outline (SOME launch) node
-                handle e as Wire.EventOutput _ => raise e
-                     | e => (check ();
-                             if List.exists #2 (Binarymap.listItems (!arrivals))
-                             then abandon ("built on an unconfirmed outline: " ^ Schedule.build_error_message e)
-                             else raise e)
-              fun finish () =
-                let
-                  val {stage, generated_metadata, log_dir, ...} = result
-                  val _ = List.app settle (List.filter is_late theory_deps)
-                  val _ = check ()
-                  val dat = Storage.staged_theory_file stage target ".dat"
-                  val _ = if Actions.dat_parent_hashes_match (Storage.new_file_hash_cache ()) plan node dat then ()
-                          else abandon "staged theory no longer matches its final parents"
-                  val attempt_log = Cache.stage_build_output stage
-                  val phases = observed_phases false attempt_log
-                  val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
-                  val _ = if has_pending_parents then index_cone () else ()
-                  val rows = getOpt (Base.proof_execution_rows (Base.read_text attempt_log), [])
-                  val _ = send_verdict record_locked_verdict phases [] rows NONE "" NONE
-                  val export_started = Time.now ()
-                  val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
-                  val _ = Actions.install_theory_stage check false policy
-                    {stage = stage, logical = target, source_file = Base.source_file node, input_key = key,
-                     outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
-                     staged_extra_outputs = [], generated_metadata = generated_metadata, log_dir = log_dir}
-                  val _ = finish_aux ()
-                in
-                  Cache.write_local_theory_manifests plan node generated_metadata;
-                  SOME (publish NONE (Base.staged_extra_output_path stage) generated_metadata,
-                        SOME (hol_export + millis export_started))
-                end
-              fun clean_stage () = Base.remove_tree (#stage_root result)
-            in
-              (finish () before clean_stage ()) handle e => (clean_stage (); raise e)
-            end
+              val _ = Cache.write_local_theory_manifests plan node metadata
+              val manifest = publish NONE (Base.staged_extra_output_path stage) metadata
+            in SOME (manifest, SOME (elapsed ())) end
         in
-          (run () before Base.remove_tree home) handle e => (Base.remove_tree home; raise e)
+          run_speculative
+            {root = root, cache = cache, tc = tc, checkout = #root project, policy = policy, context = context,
+             action = action, source = source, log_dir = log_dir, control = control, check = check, send = send,
+             loaded = fn () => loaded heap_key, watch_log = fn path => attempt_log := SOME path,
+             observe = observe, allow_timeout_discrepancy = allow_timeout_discrepancy, prepare_aux = prepare_aux}
+            {deps = deps, pending = pending, late_nodes = late_nodes, node_key = Plan.key,
+             logical = Base.logical_name, stem = Base.load_stem, input_key = input_key,
+             literal_mldeps = LocalBuild.literal_ml_dependencies o Base.read_text o Base.source_file,
+             load_stem = Cache.plan_load_stem plan, theory = theory, preload_loads = Base.preload_loads root plan,
+             preload_deps = preload_deps, theory_deps = Actions.project_theory_deps plan,
+             theory_contract = theory_contract, build_library = LocalBuild.outline_plan_library root plan,
+             restore = restore false}
+            {observed_phases = observed_phases, validate_export = validate_export,
+             passing_verdict = passing_verdict, publish = published}
         end
       fun build edit_base =
         let
@@ -1715,19 +1941,7 @@ local
                     handle Cache.NonportableTheorySml _ => (drop_cached existing; Cache.CacheMiss)
           fun build () =
             if pipelined then
-              let
-                val started = Time.now ()
-                val admission_before = !Cache.hol_children_admission_ms
-                fun fallback e =
-                  (check ();
-                   if !verdict <> AwaitingVerdict then raise e
-                   else if has_pending_parents then
-                     raise LocalBuild.AheadAbandoned ("speculative run failed: " ^ Schedule.build_error_message e)
-                   else
-                     (restore_metrics := Diagnostics.fallback_phases started
-                        (!Cache.hol_children_admission_ms - admission_before)
-                        (HolbuildStatus.failure_kind (Schedule.build_failure e)) @ !restore_metrics;
-                      plain_build NONE))
+              let val fallback = speculative_fallback check verdict has_pending_parents restore_metrics (fn () => plain_build NONE)
               in speculative () handle e as Base.Error _ => fallback e
                                      | e as Base.BuildFailure _ => fallback e end
             else (plain_build cached handle RestoreDependencies rejected => retry rejected)
@@ -1777,6 +1991,7 @@ local
         else case (check (); e) handle stopped => stopped of
             Control.Cancelled => (send "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
           | Control.Closed => (send "abandoned" [Status.json_string_field "why" "control fd closed"]; 3)
+          | e as Options.Error _ => raise e
           | LocalBuild.AheadAbandoned why => (send "abandoned" [Status.json_string_field "why" why]; 3)
           | e =>
           let val (classified, detail) = classify e

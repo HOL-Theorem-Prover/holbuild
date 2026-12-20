@@ -271,7 +271,8 @@ fun command_text "build" =
     \The matching HOL toolchain must be ready in the cache. If supplied,\n\
     \--holdir PATH must name that toolchain. --plan FILE consumes a handoff\n\
     \from plan --plan-out and validates the theory, key, HOL and proof options.\n\
-    \Repeat --late-parent THEORY to wait for dependencies on that descriptor.\n\
+    \With --control-fd, repeat --late-parent THEORY in a cold descriptor\n\
+    \or full plan run to wait for a dependency's final export.\n\
     \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
     \  --scratch-input FILE (repeatable), --edit-base-sha SHA256, --scan-failures SECONDS.\n\

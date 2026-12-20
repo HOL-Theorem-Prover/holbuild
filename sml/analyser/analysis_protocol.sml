@@ -1,6 +1,7 @@
 structure HolbuildAnalysisProtocol : sig
   val analyser_format_version: string
   val decode_proof_attrs: string -> (string * string list) list
+  val move_diagnostic: string -> string -> string -> string option
   val encode_proof_attrs: (string * string list) list -> string
   val escape: string -> string
   val join: string list -> string
@@ -12,6 +13,16 @@ struct
 
 val protocol_version = "1"
 val analyser_format_version = "holbuild-hol-analyser-v2"
+
+fun move_diagnostic from_path to_path text =
+  let
+    val marker = "\nsource: " ^ from_path ^ ":"
+    val (prefix, rest) = Substring.position marker (Substring.full text)
+  in
+    if Substring.isEmpty rest then NONE
+    else SOME (Substring.string prefix ^ "\nsource: " ^ to_path ^ ":" ^
+               Substring.string (Substring.triml (size marker) rest))
+  end
 
 fun escape s =
   let

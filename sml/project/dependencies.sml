@@ -613,14 +613,9 @@ local
         [kind, text] =>
           if kind <> "parse-error" andalso kind <> "terminations-error" then fields
           else
-            let
-              val marker = "\nsource: " ^ from_path ^ ":"
-              val (prefix, rest) = Substring.position marker (Substring.full text)
-            in
-              if Substring.isEmpty rest then raise Error "missing analyser diagnostic location"
-              else [kind, Substring.string prefix ^ "\nsource: " ^ to_path ^ ":" ^
-                          Substring.string (Substring.triml (size marker) rest)]
-            end
+            (case P.move_diagnostic from_path to_path text of
+                 SOME diagnostic => [kind, diagnostic]
+               | NONE => raise Error "missing analyser diagnostic location")
       | _ => fields
 
   fun dependencies path rows =

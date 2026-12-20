@@ -8,6 +8,7 @@ structure HolbuildTheoryDescriptor : sig
   val load_index_key : t -> string
   val extra_output_paths : t -> string list
   val version : int
+  val current_format : string -> bool
   val encode_path : {root : string, holdir : string} -> string -> string option
   val encode_output_path : {root : string, holdir : string} -> string -> string option
   val is_toolchain_path : string -> bool
@@ -56,8 +57,9 @@ struct
 
   exception Invalid of string
   exception Nonportable
-  val version = 2
+  val version = 3
   val format = "holbuild-theory-descriptor-v" ^ Int.toString version
+  val current_format = String.isPrefix (format ^ "\n")
   fun bad field = raise Invalid ("invalid theory descriptor " ^ field)
   type load_index = {key : string, modules : (string * string) list, owners : (string * string) list}
 

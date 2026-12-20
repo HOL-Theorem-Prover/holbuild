@@ -1,8 +1,10 @@
 structure HolbuildDescriptorDependencies : sig
-  val restore :
-    {root : string, tc : HolbuildToolchain.t, discovery_holdir : string, dependencies : HolbuildPlanDeps.entry list,
+  val prepare :
+    {root : string, tc : HolbuildToolchain.t, discovery_holdir : string,
      resolver : HolbuildTheoryCone.resolver, allow_timeout_discrepancy : bool, check : unit -> unit} ->
-    HolbuildTheoryCone.snapshot
+    {install : HolbuildPlanDeps.entry -> unit,
+     parents_match : (string * string) list -> bool,
+     snapshot : HolbuildPlanDeps.entry list -> HolbuildTheoryCone.snapshot}
 end =
 struct
   structure Base = HolbuildBuildExecBase
@@ -15,7 +17,7 @@ struct
   structure PlanDeps = HolbuildPlanDeps
   structure Path = OS.Path
 
-  fun restore {root, tc, discovery_holdir, dependencies, resolver = {load_stem, owner_declares, extra_output_dir},
+  fun prepare {root, tc, discovery_holdir, resolver = {load_stem, owner_declares, extra_output_dir},
                allow_timeout_discrepancy, check} =
     let
       val holdir = #holdir (tc : HolbuildToolchain.t)
@@ -24,17 +26,15 @@ struct
       val parents = ref (Binarymap.mkDict String.compare)
       val signatures = ref (Binarymap.mkDict String.compare)
       val exact_timeouts = ref true
+      val digests = ref (Binarymap.mkDict String.compare)
       fun missing key detail = raise Failure.ActionFailed (Failure.InputMissing ["theory " ^ key], detail)
       fun matches (name, hash) =
         case Binarymap.peek (!parents, name) of
             SOME actual => actual = hash
           | NONE => Storage.installed_parent_matches holdir (name, hash)
       fun load line =
-        case String.tokens (fn c => c = #" ") line of
-            ["theory", name] => name
-          | ["library", name] => name
-          | "object" :: _ => path (String.extract (line, size "object ", NONE))
-          | _ => raise PlanDeps.Invalid "invalid dependency load"
+        case PlanDeps.decode_load line of Base.LoadObject stem => path stem
+                                 | load => Base.load_name load
       fun text_hash owner lines = Base.load_manifest_hash root owner (Base.manifest_text lines)
       fun manifest file lines owner =
         (Base.write_object_manifest file lines; text_hash owner lines)
@@ -62,7 +62,7 @@ struct
           val roles = map (fn hash => ("object", hash)) hashes
         in digest ["self " ^ #self_input_key (keys : PlanDeps.change)] (doubled roles) end
       fun theory_digest ({key, input_key, ...} : PlanDeps.change) source_file timeout
-                        ({stem, script_loads, extra_outputs, require_trace} : PlanDeps.theory) =
+                        ({stem, script_loads, extra_outputs, require_trace, ...} : PlanDeps.theory) =
         let
           val (package, relative_path, logical) =
             case String.fields (fn c => c = #"\000") key of
@@ -136,9 +136,14 @@ struct
          handle Base.Error detail => missing (#input_key keys) detail
               | Cache.NonportableTheorySml detail => missing (#input_key keys) detail
               | Actions.DatParentHeaderError detail => missing (#input_key keys) detail)
-      val digests = map (fn (entry : PlanDeps.entry) => (#key (#keys entry), restore_entry entry)) dependencies
-      val deps_output_key = valOf (Proof.deps_output_key_for #1 digests (SOME o #2))
-    in
-      {deps_output_key = deps_output_key, parents = Binarymap.listItems (!parents), exact_timeouts = !exact_timeouts}
-    end
+      fun key (entry : PlanDeps.entry) = #key (#keys entry)
+      fun install entry =
+        let val digest = restore_entry entry
+        in digests := Binarymap.insert (!digests, key entry, digest) end
+      fun snapshot dependencies =
+        let
+          val deps_output_key = valOf (Proof.deps_output_key_for key dependencies
+            (fn entry => Binarymap.peek (!digests, key entry)))
+        in {deps_output_key = deps_output_key, parents = Binarymap.listItems (!parents), exact_timeouts = !exact_timeouts} end
+    in {install = install, parents_match = List.all matches, snapshot = snapshot} end
 end

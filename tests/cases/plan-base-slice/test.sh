@@ -553,6 +553,18 @@ for field in ("exact_key", "analysis_key"):
     result, _ = incremental(stale_toolchain, edited(left))
     assert result == dict(api_version=3, type="fallback", reason="toolchain_changed", path=None), result
 
+obsolete = slice_for(base, edited(left))
+obsolete_count = 0
+for node in obsolete["nodes"]:
+    if node.get("descriptor") is not None:
+        _, tail = node["descriptor"].split("\n", 1)
+        node["descriptor"] = "holbuild-theory-descriptor-v2\n" + tail
+        obsolete_count += 1
+assert obsolete_count > 0
+base_path.write_text(json.dumps(obsolete))
+result = json.loads(cli([*planner, "--base-slice", str(base_path)]))
+assert result == dict(api_version=3, type="fallback", reason="planner_changed", path=None), result
+
 payload = json.dumps(slice_for(base, []))
 base_path.write_text(payload + "\r\n\t ")
 assert json.loads(cli([*planner, "--base-slice", str(base_path)]))["type"] == "delta"

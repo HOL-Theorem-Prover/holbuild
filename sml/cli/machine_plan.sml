@@ -561,6 +561,9 @@ fun incremental {holdir, flags, request, jobs, slice = path, tables, delta, expl
     val {minimum_version, toolchain = base_tc, changes, guards, entry_sources, records, load_index_key, plan_deps_key, ...} =
       slice
     val _ = if minimum_version = HolbuildVersion.version then () else fallback "planner_changed" ""
+    val _ =
+      if List.all (fn node => Option.getOpt (Option.map Descriptor.current_format (#descriptor node), true)) (#nodes slice)
+      then () else fallback "planner_changed" ""
     val _ = if #slice_compatible slice then () else fallback "non_utf8_plan" ""
     val _ = if #request slice = request then () else fallback "request_changed" ""
     val _ = if #pipeline_switch slice = LocalBuild.pipeline_switched_on () then () else fallback "pipeline_changed" ""

@@ -21,7 +21,7 @@ fun action_failure_spans policy (action : Base.theory_action) : failure_spans =
   let
     val source_text = Base.read_text (#source_file action)
     val {source_boundaries, termination_diagnostics} =
-      LocalBuild.source_spans_for_action policy action source_text
+      LocalBuild.source_spans_for_action policy action (#source_file action) source_text
       handle Base.Error _ => {source_boundaries = NONE, termination_diagnostics = []}
   in
     {source_text = source_text,

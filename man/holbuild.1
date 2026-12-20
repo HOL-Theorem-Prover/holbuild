@@ -404,8 +404,9 @@ Index the verified dependency outputs during a full run. With
 .B \-\-cone\-index\-dir
 and
 .B \-\-plan\-deps\-key ,
-use this flag without a directory operand to index the cold run's dependency
-snapshot. The
+use this flag without a directory operand. A cold run indexes verified
+dependency outputs at its verdict, including check-only runs and verdicts
+that report a failed proof. The
 .B cone_index
 event names the published index.
 .TP
@@ -494,8 +495,8 @@ and lists the tool directory's files with
 .BR tool_cache_written .
 .TP
 .BI \-\-late\-parent " THEORY"
-Repeat for each dependency whose final is still pending. Requires a
-control descriptor. Send
+Repeat in a cold descriptor or full plan run for each theory dependency
+whose final export is still pending. Requires a control descriptor. Send
 .B parent_final
 with the dependency's
 .B input_key
@@ -508,7 +509,9 @@ and an
 .B outline_key
 when the outline is in the local cache.
 A run that loaded an outline checks it against the final export before
-publishing. A mismatch or a failed speculative build with late dependencies emits
+publishing. Before a speculative cold run publishes its cone index,
+all parents must be final and the staged theory must match them.
+A mismatch or a failed speculative build with late dependencies emits
 .B abandoned
 and gives exit status 3. The controller can retry without
 .B \-\-late\-parent

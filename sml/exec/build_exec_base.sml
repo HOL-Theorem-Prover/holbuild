@@ -620,6 +620,16 @@ fun direct_external_loads plan node =
     (HolbuildBuildPlan.direct_external_theories plan node @
      HolbuildBuildPlan.direct_external_libs plan node)
 
+fun signature_node node = #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.Sig
+
+fun is_signature_companion node dep =
+  #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.Sml andalso
+  signature_node dep andalso HolbuildBuildPlan.package dep = HolbuildBuildPlan.package node andalso
+  HolbuildBuildPlan.logical_name dep = HolbuildBuildPlan.logical_name node
+
+fun library_preload_deps node =
+  List.filter (fn dep => not (signature_node dep) orelse is_signature_companion node dep)
+
 (* An action `deps` entry orders builds but must not itself be loaded into the
    HOL session: loading it causes HOL to export the dependency as a theory
    parent.  Only source-discovered loads/mentions and explicit action `loads`
@@ -632,13 +642,8 @@ fun project_preload_deps plan node =
       unique_strings
         (#loads deps @ #holdep_mentions deps @
          HolbuildProject.action_loads (#policy source))
-    fun signature_companion dep =
-      #kind source = HolbuildSourceIndex.Sml andalso
-      #kind (HolbuildBuildPlan.source_of dep) = HolbuildSourceIndex.Sig andalso
-      HolbuildBuildPlan.package dep = HolbuildBuildPlan.package node andalso
-      HolbuildBuildPlan.logical_name dep = HolbuildBuildPlan.logical_name node
     fun needed dep = List.exists (fn name => name = HolbuildBuildPlan.logical_name dep) load_names orelse
-                     signature_companion dep
+                     is_signature_companion node dep
   in
     List.filter needed (HolbuildBuildPlan.direct_project_deps plan node)
   end
@@ -653,7 +658,7 @@ fun ordered_loads plan node object deps =
         map (fn name => (HolbuildBuildPlan.external_load_order name, LoadLibrary name))
             (HolbuildBuildPlan.direct_external_libs plan node) @
         map (fn dep => (HolbuildBuildPlan.load_order plan dep, LoadObject (object dep)))
-            (List.filter (fn dep => #kind (HolbuildBuildPlan.source_of dep) <> HolbuildSourceIndex.Sig) deps)))
+            (List.filter (not o signature_node) deps)))
 
 fun preload_loads root plan node =
   ordered_loads plan node (fn dep => root_relative root (load_stem dep)) (project_preload_deps plan node)

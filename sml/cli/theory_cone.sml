@@ -8,7 +8,6 @@ structure HolbuildTheoryCone : sig
   val write_snapshot : string -> {deps_key : string, timeout_key : string, snapshot : snapshot} ->
     {path : string, deps_output_key : string}
   val resolver_at : string -> string -> string -> resolver
-  val snapshot_parents_match : HolbuildToolchain.t -> snapshot -> (string * string) list -> bool
   exception Invalid of string
   val write : string ->
     {project : HolbuildProject.t, plan : HolbuildBuildPlan.t, node : HolbuildBuildPlan.node,
@@ -95,15 +94,6 @@ struct
   fun parents_match tc ({path, deps_key, deps_output_key} : t) parents =
     (#deps_output_key (read path deps_key) = deps_output_key andalso List.all (parent_matches tc path) parents)
     handle IO.Io _ => false | OS.SysErr _ => false | Invalid _ => false
-
-  fun snapshot_parents_match (tc : HolbuildToolchain.t) ({parents, ...} : snapshot) =
-    let val by_name = List.foldl (fn ((name, hash), acc) => Binarymap.insert (acc, name, hash))
-                    (Binarymap.mkDict String.compare) parents
-        fun matches (name, hash) =
-          case Binarymap.peek (by_name, name) of
-              SOME actual => hash = actual
-            | NONE => Storage.installed_parent_matches (#holdir tc) (name, hash)
-    in List.all matches end
 
   fun resolver_at directory holdir index_key =
     let
