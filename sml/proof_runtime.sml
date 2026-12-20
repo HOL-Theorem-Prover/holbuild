@@ -1124,8 +1124,17 @@ fun bounded_goal_output limit =
             val _ = if prefix = "" then () else state := (bytes + size prefix, prefix :: chunks)
           in raise GoalOutputLimit end
       end
+    fun put_choice chunk choose =
+      let
+        val (bytes, chunks) = !state
+        val _ = put chunk
+      in
+        case choose () of
+            NONE => ()
+          | SOME replacement => state := (bytes + size replacement, replacement :: chunks)
+      end
   in
-    {put = put, contents = fn () => String.concat (rev (#2 (!state))),
+    {put = put, put_choice = put_choice, contents = fn () => String.concat (rev (#2 (!state))),
      bytes = fn () => #1 (!state)}
   end
 
@@ -1138,7 +1147,7 @@ fun render_goal put goal =
     if !final_newline then () else put "\n"
   end
 
-fun render_goal_differences all_limit (put, bytes) numbered first rest =
+fun render_goal_differences all_limit (put, bytes, put_choice) numbered first rest =
   let
     val reverse_assumptions = (!goalstack_trace_ref) "Goalstack.print_assums_reversed" > 0
     val assumption_limit = "Goalstack.howmany_printed_assums"
@@ -1176,10 +1185,15 @@ fun render_goal_differences all_limit (put, bytes) numbered first rest =
                (!with_goalstack_trace_ref) (assumption_limit, shown)
                  (fn () => render_goal emit (remaining, conclusion))))
             val full_limit = if complete then size short - 1 else left
-            val (full, full_complete) = candidate full_limit (fn emit => render_goal emit goal)
           in
-            if full_complete then put full
-            else (put short; if complete then () else raise GoalOutputLimit)
+            (* Publish the compact candidate before the comparison can time out. *)
+            put_choice short (fn () =>
+              let val (full, full_complete) = candidate full_limit (fn emit => render_goal emit goal)
+              in
+                if full_complete then SOME full
+                else if complete then NONE
+                else raise GoalOutputLimit
+              end)
           end
       end
 
@@ -1229,7 +1243,7 @@ fun render_failed_goals total goals =
               top := text;
               if null rest then ()
               else if differences then
-                render_goal_differences all_limit (#put all, #bytes all) numbered
+                render_goal_differences all_limit (#put all, #bytes all, #put_choice all) numbered
                   (if !top_overflow then [] else #1 goal) rest
               else (numbered 1 (fn () => Option.app (#put all) text); render_rest 2 rest)
             end

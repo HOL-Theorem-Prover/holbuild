@@ -175,26 +175,34 @@ for mode in top second; do
   fi
 done
 
-# The renderer's timeout may kill a printer inside a temporary trace scope.
-project=$tmpdir/timeout
-write_simple_project "$project" timeout
-cp "$SCRIPT_DIR/GoalDifferencesScript.sml" "$project/src/"
-status=0
-(cd "$project" && GOAL_PRINT_MODE=timeout timeout 45 "$HOLBUILD_BIN" --json -j1 build \
-  --goal-differences --scan-failures 20 GoalDifferencesTheory) > "$tmpdir/timeout.json" || status=$?
-if [[ $status != 1 ]]; then
-  echo "printer cleanup fixture: expected proof failure, got $status" >&2
-  exit 1
-fi
-python3 - "$tmpdir/timeout.json" <<'PYTEST'
+# A timeout during either candidate must restore the trace and preserve completed output.
+for mode in timeout comparison-timeout; do
+  project=$tmpdir/$mode
+  write_simple_project "$project" "$mode"
+  cp "$SCRIPT_DIR/GoalDifferencesScript.sml" "$project/src/"
+  status=0
+  (cd "$project" && GOAL_PRINT_MODE=$mode timeout 45 "$HOLBUILD_BIN" --json -j1 build \
+    --goal-differences --scan-failures 20 GoalDifferencesTheory) > "$tmpdir/$mode.json" || status=$?
+  if [[ $status != 1 ]]; then
+    echo "$mode: expected proof failure, got $status" >&2
+    exit 1
+  fi
+  python3 - "$mode" "$tmpdir/$mode.json" <<'PYTEST'
 import json
 import sys
 from pathlib import Path
 
-events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+mode, log = sys.argv[1:]
+events = [json.loads(line) for line in Path(log).read_text().splitlines()]
 reports = [row for row in events if row["event"] == "proof_failure"]
 assert [row["theorem"] for row in reports] == ["difference_failure", "after_difference"], events[-10:]
-assert "goal rendering timed out" in reports[0]["goal_log"], reports[0]
+goals = reports[0]["goal_log"].split("holbuild all failed tactic input goals:\n", 1)[1]
+assert "goal rendering timed out" in goals, goals
+if mode == "comparison-timeout":
+    assert "holbuild goal 2 of 3:\n" in goals, goals
+    assert "First 1 assumptions as in goal 1:\n" in goals, goals
+    assert "local_context Second" in goals and "result Second" in goals, goals
 [verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
 assert verdict["scan_stop"] == "end_of_file", verdict
 PYTEST
+done

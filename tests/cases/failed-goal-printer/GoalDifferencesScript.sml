@@ -3,7 +3,12 @@ open HolKernel Parse boolLib bossLib;
 val _ = new_theory "GoalDifferences";
 
 val mode = OS.Process.getEnv "GOAL_PRINT_MODE";
-val capped = mode = SOME "capped" orelse mode = SOME "timeout";
+val timeout_cap =
+  case mode of
+      SOME "timeout" => SOME 1
+    | SOME "comparison-timeout" => SOME 2
+    | _ => NONE;
+val capped = mode = SOME "capped" orelse Option.isSome timeout_cap;
 val flags =
   if Option.isSome (#lookupStruct PolyML.globalNameSpace "HOLFlags") then
     "HOLFlags"
@@ -32,10 +37,10 @@ val _ = temp_add_user_printer ("shared_context", ``shared_context (payload : boo
     smpp.add_string ("shared_context " ^ CharVector.tabulate (6000, fn _ => #"x")));
 
 val _ =
-  if mode = SOME "timeout" then
+  if Option.isSome timeout_cap then
     ignore (temp_add_user_printer ("slow_second", ``Second``,
       fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
-        if assumption_limit "Goalstack.howmany_printed_assums" = 1 then
+        if SOME (assumption_limit "Goalstack.howmany_printed_assums") = timeout_cap then
           (Thread.setAttributes [Thread.InterruptState Thread.InterruptDefer];
            OS.Process.sleep (Time.fromSeconds 8);
            raise term_pp_types.UserPP_Failed)
@@ -57,7 +62,7 @@ Proof
 QED
 
 val _ =
-  if mode = SOME "timeout" andalso assumption_limit "Goalstack.howmany_printed_assums" <> 2 then
+  if Option.isSome timeout_cap andalso assumption_limit "Goalstack.howmany_printed_assums" <> 2 then
     raise Fail "assumption display limit was not restored"
   else ();
 
