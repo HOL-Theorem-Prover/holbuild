@@ -10,7 +10,7 @@ from pathlib import Path
 binary, cache = sys.argv[1:]
 source = Path("src/AScript.sml")
 header = """Theory A
-Ancestors bool
+Ancestors bool string
 Libs markerLib
 
 val fail_later = ref false;
@@ -88,7 +88,7 @@ def run(script, *, scan, fails=(), relative_cache=False):
     command += ["build", "--skip-checkpoints", "--force=theory"]
     if scan:
         command += ["--scan-failures", "5", "--retain-debug-artifacts"]
-    env = {**os.environ, "HOLBUILD_ECHO_CHILD_LOGS": "1"}
+    env = {**os.environ, "HOLBUILD_ECHO_CHILD_LOGS": "1", "HOLBUILD_PIPELINE": "off"}
     result = subprocess.run(command + ["ATheory"], capture_output=True, text=True, env=env)
     assert (result.returncode != 0) == bool(fails), (result.stdout, result.stderr)
     events = list(map(json.loads, result.stdout.splitlines()))
@@ -103,9 +103,9 @@ def run(script, *, scan, fails=(), relative_cache=False):
 
 run(first + later, scan=False)
 assert not marks()
-run(first + later, scan=True, relative_cache=True)
+output, _ = run(first + later, scan=True, relative_cache=True)
 seed = marks()
-assert len(seed) == 2, seed
+assert len(seed) == 2, (seed, output)
 
 output, _ = run(first_fails + later, scan=True, fails=("first",), relative_cache=True)
 assert "ran later" not in output and "holbuild scan skipped proof: later" in output, output
@@ -180,3 +180,36 @@ run(first + repeated, scan=True)
 output, _ = run(first_fails + repeated, scan=True, fails=("first",))
 assert "ran first aux" not in output and "ran second aux" not in output, output
 assert output.count("holbuild scan skipped proof: aux") == 2, output
+
+literal = """Definition scan_literal_def:
+  scan_literal (s : string) = s
+End
+val _ = add_strliteral_form {inj = “scan_literal”, ldelim = "«"};
+Theorem literal:
+  «(*» = s ==> T
+Proof
+  DISCH_TAC >> ACCEPT_TAC TRUTH
+QED
+"""
+run(literal + first + later, scan=True)
+output, _ = run(literal.replace("«(*»", "«(* edited»") + first_fails + later,
+                scan=True, fails=("first",))
+assert "ran later" in output and "holbuild scan skipped proof: later" not in output, output
+
+named_resume = r"""Theorem named:
+  p ==> T
+Proof
+  DISCH_TAC >> suspend "tail"
+QED
+Resume named[tail,smlname=sub]:
+  (fn goal => (print "ran named resume\n"; ALL_TAC goal)) >> ACCEPT_TAC TRUTH
+QED
+val _ =
+  if null (Thm.hyp sub) andalso Term.aconv (Thm.concl sub) boolSyntax.T
+  then print "saw checked resume theorem\n"
+  else raise Fail "wrong Resume theorem";
+Finalise named
+"""
+run(first + named_resume, scan=True)
+output, _ = run(first_fails + named_resume, scan=True, fails=("first",))
+assert "ran named resume" in output and "saw checked resume theorem" in output, output

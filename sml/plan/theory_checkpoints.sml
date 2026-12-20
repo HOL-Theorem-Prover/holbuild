@@ -6,6 +6,7 @@ local
      name: string,
      prefix_hash: string,
      proof_attrs: (string * string list) list,
+     proof_body: int * int,
      safe_name: string, tactic_end: int, tactic_start: int, tactic_text: string, theorem_start: int, theorem_stop: int}
   type checkpoint =
    {boundary: int,
@@ -20,6 +21,7 @@ local
      name: string,
      prefix_hash: string,
      proof_attrs: (string * string list) list,
+     proof_body: int * int,
      proof_ir_factories: string option,
      proof_ir_plan: string option,
      safe_name: string,
@@ -43,6 +45,7 @@ local
      in_local: bool,
      induction: string,
      name: string,
+     proof_body: int * int,
      proof_ir_plan: (string * string) option,
      quote_end: int,
      quote_start: int,

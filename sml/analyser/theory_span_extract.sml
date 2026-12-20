@@ -4,12 +4,13 @@ structure HolbuildAnalyserTheorySpanExtract : sig
   type boundary =
     {kind : string, name : string, safe_name : string, in_local : bool, theorem_start : int,
      theorem_stop : int, boundary : int, tactic_start : int, tactic_end : int,
-     tactic_text : string, proof_attrs : (string * string list) list, prefix_hash : string}
+     tactic_text : string, proof_attrs : (string * string list) list, prefix_hash : string,
+     proof_body : int * int}
   type termination =
     {name : string, safe_name : string, in_local : bool, definition_start : int,
      induction : string, scope : string list, definition_stop : int, boundary : int,
      quote_start : int, quote_end : int, quote_text : string,
-     tactic_start : int, tactic_end : int, tactic_text : string}
+     tactic_start : int, tactic_end : int, tactic_text : string, proof_body : int * int}
   datatype boundary_mode = KeepErrored | Strict | Recovering
 
   val scan_spans:
@@ -25,13 +26,14 @@ exception Error of string
 type boundary = {kind : string, name : string, safe_name : string, in_local : bool, theorem_start : int,
                  theorem_stop : int, boundary : int, tactic_start : int,
                  tactic_end : int, tactic_text : string,
-                 proof_attrs : (string * string list) list, prefix_hash : string}
+                 proof_attrs : (string * string list) list, prefix_hash : string,
+                 proof_body : int * int}
 
 type termination = {name : string, safe_name : string, in_local : bool, definition_start : int,
                     induction : string, scope : string list,
                     definition_stop : int, boundary : int,
                     quote_start : int, quote_end : int, quote_text : string,
-                    tactic_start : int, tactic_end : int, tactic_text : string}
+                    tactic_start : int, tactic_end : int, tactic_text : string, proof_body : int * int}
 
 fun is_ident c = Char.isAlphaNum c orelse c = #"_" orelse c = #"'"
 fun safe_name name =
@@ -139,7 +141,7 @@ fun termination_bindings name (attrs : HOLSourceAST.kvals HOLSourceAST.attrs) =
                  ["nocompute", "schematic", "allow_rebind"]
   in (induction, scope) end
 
-fun termination_diagnostic source in_local {definition_, name, attrs, colon, quote, termination_, tac, stop} =
+fun termination_diagnostic source in_local {definition_, name, attrs, colon, quote, termination_, tac, end_, stop} =
   let fun quote_start (SOME colon) _ _ = colon + 1 | quote_start NONE quote fallback = first_qdecl_start quote fallback
       val qstart = quote_start colon quote definition_
       val qend = Int.min(termination_, last_qdecl_stop quote termination_)
@@ -149,7 +151,8 @@ fun termination_diagnostic source in_local {definition_, name, attrs, colon, quo
   in {name = name, safe_name = safe_name name, in_local = in_local,
       definition_start = definition_, definition_stop = stop, induction = induction, scope = scope,
       boundary = b, quote_start = qstart, quote_end = qend, quote_text = slice source qstart qend,
-      tactic_start = ts, tactic_end = te, tactic_text = slice source ts te} end
+      tactic_start = ts, tactic_end = te, tactic_text = slice source ts te,
+      proof_body = (termination_ + size "Termination", end_)} end
 
 (* How a scan treats theorem and resume blocks the parser reported an error
    in.  KeepErrored keeps them and ignores parse errors; Strict fails on the
@@ -178,33 +181,38 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
         if fatal then raise Error (error_text (loc, span, msg))
         else (errors := (loc, span, msg) :: !errors; error_count := !error_count + 1)
       val result = HOLSourceParser.parseSML source_path (parser_reader source) record HOLSourceParser.initialScope
-      fun boundary in_local kind name theorem_start theorem_stop tactic_start tactic_end proof_attrs =
+      fun boundary in_local kind name theorem_start theorem_stop (tactic_start, tactic_end) proof_attrs proof_body =
         {kind = kind, name = name, in_local = in_local,
          theorem_start = theorem_start, theorem_stop = theorem_stop,
          boundary = statement_boundary source theorem_stop, tactic_start = tactic_start,
-         tactic_end = tactic_end, proof_attrs = proof_attrs}
+         tactic_end = tactic_end, proof_attrs = proof_attrs, proof_body = proof_body}
       fun collect keep in_local (dec, acc as (bs, ts)) =
         case dec of
             HOLSourceAST.DecLocal {dec1, dec2, ...} =>
               List.foldl (collect keep true) (List.foldl (collect keep true) acc dec1) dec2
-          | HOLSourceAST.HOLTheoremDecl {theorem_, id = (_, name), proof_, tac, stop, ...} =>
+          | HOLSourceAST.HOLTheoremDecl {theorem_, id = (_, name), proof_, tac, qed_, stop, ...} =>
               if not keep then acc
               else
                 let val (s, e) = HOLSourceAST.expSpan tac
-                    val proof_attrs = case proof_ of SOME {attrs, ...} => proof_kvals (attr_args attrs) | NONE => []
-                in (boundary in_local "theorem" name theorem_ stop s e proof_attrs :: bs, ts) end
-          | HOLSourceAST.HOLResume {resume_, id = (_, id_name), attrs, tac, stop, ...} =>
+                    val (start, proof_attrs) =
+                      case proof_ of
+                          SOME {proof_, attrs} =>
+                            (getOpt (Option.map #stop attrs, proof_ + size "Proof"), proof_kvals (attr_args attrs))
+                        | NONE => (s, [])
+                in (boundary in_local "theorem" name theorem_ stop (s, e) proof_attrs (start, getOpt (qed_, e)) :: bs, ts) end
+          | HOLSourceAST.HOLResume {resume_, id = (_, id_name), attrs, colon, tac, qed_, stop} =>
               if not keep then acc
               else
                 let val (s, e) = HOLSourceAST.expSpan tac
                     val {name, proof_attrs} = resume_label_and_attrs id_name attrs
-                in (boundary in_local "resume" name resume_ stop s e proof_attrs :: bs, ts) end
-          | HOLSourceAST.HOLDefinition {definition_, id = (_, name), attrs, colon, quote, termination = SOME {termination_, tac}, end_ = SOME _, stop} =>
+                    val start = getOpt (Option.map (fn i => i + 1) colon, s)
+                in (boundary in_local "resume" name resume_ stop (s, e) proof_attrs (start, getOpt (qed_, e)) :: bs, ts) end
+          | HOLSourceAST.HOLDefinition {definition_, id = (_, name), attrs, colon, quote, termination = SOME {termination_, tac}, end_ = SOME end_, stop} =>
               if not want_terminations orelse !error_count > 0 then acc
               else
                 (bs, termination_diagnostic source in_local
                        {definition_ = definition_, name = name, attrs = attrs, colon = colon, quote = quote,
-                        termination_ = termination_, tac = tac, stop = stop} :: ts)
+                        termination_ = termination_, tac = tac, end_ = end_, stop = stop} :: ts)
           | _ => acc
       fun record_declaration (HOLSourceAST.DecSemi _) = ()
         | record_declaration (HOLSourceAST.HOLLinePragmaWith _) = ()
@@ -247,10 +255,11 @@ fun scan_spans source_path source {boundaries = mode, terminations = want_termin
             SOME _ => ([], if want_terminations then first_error else NONE)
           | NONE => (terminations, NONE)
       val hashes = HolbuildHash.prefix_sha256s source (map #boundary pending)
-      fun finish ({kind, name, in_local, theorem_start, theorem_stop, boundary, tactic_start, tactic_end, proof_attrs}, hash) =
+      fun finish ({kind, name, in_local, theorem_start, theorem_stop, boundary, tactic_start, tactic_end, proof_attrs, proof_body}, hash) =
         {kind = kind, name = name, safe_name = safe_name name, in_local = in_local, theorem_start = theorem_start,
          theorem_stop = theorem_stop, boundary = boundary, tactic_start = tactic_start, tactic_end = tactic_end,
-         tactic_text = slice source tactic_start tactic_end, proof_attrs = proof_attrs, prefix_hash = hash}
+         tactic_text = slice source tactic_start tactic_end, proof_attrs = proof_attrs, prefix_hash = hash,
+         proof_body = proof_body}
   in
     {boundaries = ListPair.map finish (pending, hashes),
      errors = if mode = SOME Recovering then map error_text parse_errors else [],

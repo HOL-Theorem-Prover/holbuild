@@ -192,7 +192,7 @@ fun proof_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key s
     fun spec ((boundary, termination_induction, proof_ir_plan), pre_theorem_hash) =
       let
         val {kind, name, safe_name, in_local, theorem_start, theorem_stop, boundary = boundary_pos,
-             tactic_start, tactic_end, tactic_text, proof_attrs, prefix_hash = source_prefix_hash} = boundary
+             tactic_start, tactic_end, tactic_text, proof_attrs, proof_body, prefix_hash = source_prefix_hash} = boundary
         val prefix_hash = script_prefix_key inputs_key source_name source_prefix_hash
         val (context_path, context_ok, checkpoint_key) =
           if kind = "termination" then ("", "", "")
@@ -216,7 +216,7 @@ fun proof_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key s
          termination_induction = termination_induction, theorem_start = theorem_start,
          theorem_stop = theorem_stop, boundary = boundary_pos,
          tactic_start = tactic_start, tactic_end = tactic_end,
-         tactic_text = tactic_text, proof_attrs = proof_attrs,
+         tactic_text = tactic_text, proof_attrs = proof_attrs, proof_body = proof_body,
          prefix_hash = prefix_hash, context_path = context_path, context_ok = context_ok,
          failed_prefix_path = theorem_failed_prefix_path base deps_key proof_engine path_name,
          failed_prefix_ok = failed_prefix_ok kind proof_engine proof_timeout deps_key safe_name pre_hash header_hash,
@@ -235,12 +235,12 @@ fun theorem_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key
 fun termination_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source terminations =
   let
     fun proof ({name, safe_name, in_local, induction, definition_start, definition_stop, boundary,
-                tactic_start, tactic_end, tactic_text, proof_ir_plan, ...} : HolbuildTheoryCheckpoints.termination) =
+                tactic_start, tactic_end, tactic_text, proof_body, proof_ir_plan, ...} : HolbuildTheoryCheckpoints.termination) =
       if in_local orelse induction = "" orelse not (Option.isSome proof_ir_plan) then NONE
       else SOME ({kind = "termination", name = name, safe_name = safe_name, in_local = in_local,
                   theorem_start = definition_start, theorem_stop = definition_stop, boundary = boundary,
                   tactic_start = tactic_start, tactic_end = tactic_end, tactic_text = tactic_text,
-                  proof_attrs = [], prefix_hash = ""}, SOME induction, proof_ir_plan)
+                  proof_attrs = [], proof_body = proof_body, prefix_hash = ""}, SOME induction, proof_ir_plan)
   in
     proof_checkpoint_specs proof_engine proof_timeout base deps_key inputs_key source_name source
       (List.mapPartial proof terminations)
@@ -1249,18 +1249,10 @@ fun scan_proof_entries (action : Base.theory_action) source
       (terminations : HolbuildTheoryCheckpoints.termination list) =
   let
     val proofs = List.filter (fn cp => #kind cp <> "termination") checkpoints
-    val blanked = HolbuildDependencies.blank_comments_and_strings source
-    fun body_start start i =
-      if i > start andalso Char.isSpace (String.sub (blanked, i - 1)) then body_start start (i - 1)
-      else i
-    (* The parser stops at the end of QED or End. Keep those tokens and
-       the header, including any Proof attributes, in the prefix. *)
-    val spans = HolbuildBuildPlan.sort_pairs (fn ((a, _, _), (b, _, _)) => Int.compare (a, b))
-      (map (fn {theorem_start, tactic_start, theorem_stop, ...} =>
-         (theorem_start, body_start theorem_start tactic_start, theorem_stop - size "QED")) proofs @
-       map (fn {definition_start, tactic_start, definition_stop, ...} =>
-         (definition_start, body_start definition_start tactic_start, definition_stop - size "End")) terminations)
-    fun erase ((start, body, body_end), (last, length, pieces, positions)) =
+    val spans = HolbuildBuildPlan.sort_pairs (fn ((a, _), (b, _)) => Int.compare (a, b))
+      (map (fn {theorem_start, proof_body, ...} => (theorem_start, proof_body)) proofs @
+       map (fn {definition_start, proof_body, ...} => (definition_start, proof_body)) terminations)
+    fun erase ((start, (body, body_end)), (last, length, pieces, positions)) =
       (body_end, length + body - last + 1,
        "\000" :: String.substring (source, last, body - last) :: pieces,
        (start, length + start - last) :: positions)
@@ -1276,16 +1268,20 @@ fun scan_proof_entries (action : Base.theory_action) source
          String.substring (source, theorem_start, theorem_stop - theorem_start)])
     (* A proof can suspend through an arbitrary tactic. Collect the possible
        later resumptions here and let the HOL child identify their owner. *)
-    fun assign (cp as {kind, name, theorem_start, ...}, (later, entries)) =
+    fun assign (cp as {kind, name, theorem_start, proof_body = (body_start, _), ...}, (later, entries)) =
       let
         val key = proof_key cp
         val resume = kind = "resume"
         val owner = if resume then resumed_theorem name else name
-        val resumes = getOpt (Redblackmap.peek (later, owner), [])
+        val (resumes, binds_smlname) = getOpt (Redblackmap.peek (later, owner), ([], false))
         val group =
-          if resume orelse null resumes then NONE
+          if resume orelse null resumes orelse binds_smlname then NONE
           else SOME (HolbuildHash.string_sha256 (KV.render (key :: resumes)), resumes)
-        val later = if resume then Redblackmap.insert (later, owner, key :: resumes) else later
+        val later =
+          if resume then
+            Redblackmap.insert (later, owner,
+              (key :: resumes, binds_smlname orelse resume_header_names_smlname source theorem_start body_start))
+          else later
       in
         (later, Redblackmap.insert (entries, theorem_start, {key = key, owner = owner, group = group}))
       end
