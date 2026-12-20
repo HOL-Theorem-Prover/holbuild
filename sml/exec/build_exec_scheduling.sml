@@ -1769,21 +1769,25 @@ fun print_probe_logs () =
 (* A failure's log its batch event carried (log_inline) is in the local
    blob store already. *)
 fun download_remote_log log log_sha256 =
-  (Base.ensure_parent log;
-   Base.remove_file log;
-   (if HolbuildHash.valid_sha256 log_sha256 andalso
-       HolbuildCache.fetch_blob (HolbuildCache.cache_root ()) {hash = log_sha256, dst = log} = HolbuildCacheBackend.Hit
-    then SOME log
-    else
-      case HolbuildRemoteCacheConfig.url () of
-          NONE => NONE
-        | SOME url =>
-            case HolbuildRemoteCache.required (fn () =>
-                   HolbuildRemoteCache.fetch_unlisted_blob (HolbuildRemoteCache.remote url)
-                     {hash = log_sha256, dst = log}) of
-                HolbuildCacheBackend.Hit => SOME log
-              | _ => (Base.remove_file log; NONE))
-   handle e => (Base.remove_file log; raise e))
+  if HolbuildCache.is_regular_entry log andalso
+     (HolbuildFileUtil.hash_regular log = log_sha256 handle IO.Io _ => false)
+  then SOME log
+  else
+    (Base.ensure_parent log;
+     Base.remove_file log;
+     (if HolbuildHash.valid_sha256 log_sha256 andalso
+         HolbuildCache.fetch_blob (HolbuildCache.cache_root ()) {hash = log_sha256, dst = log} = HolbuildCacheBackend.Hit
+      then SOME log
+      else
+        case HolbuildRemoteCacheConfig.url () of
+            NONE => NONE
+          | SOME url =>
+              case HolbuildRemoteCache.required (fn () =>
+                     HolbuildRemoteCache.fetch_unlisted_blob (HolbuildRemoteCache.remote url)
+                       {hash = log_sha256, dst = log}) of
+                  HolbuildCacheBackend.Hit => SOME log
+                | _ => (Base.remove_file log; NONE))
+     handle e => (Base.remove_file log; raise e))
 
 fun retain_log_probes required path =
   (if required orelse !Base.show_probe_handles then hold_probe_log required path else (); path)
@@ -1829,13 +1833,10 @@ fun fetch_completed_build_log {required, marked} project node sha =
     val log = build_log_path project node
     val missing = "could not fetch the remote build log for " ^ build_log_theory node
     fun failed e = (Base.warn missing; if required then raise e else NONE)
-    fun already_downloaded () =
-      HolbuildCache.is_regular_entry log andalso (HolbuildFileUtil.hash_regular log = sha handle IO.Io _ => false)
     val downloaded =
-      (if already_downloaded () then SOME log
-       else case download_remote_log log sha of
-                path as SOME _ => path
-              | NONE => raise Base.Error missing)
+      (case download_remote_log log sha of
+           path as SOME _ => path
+         | NONE => raise Base.Error missing)
       handle e as HolbuildRemoteCache.Unavailable _ => failed e
            | e as Base.Error _ => failed e
            | e as OS.SysErr _ => failed e
@@ -1905,11 +1906,12 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
       in
         case Option.join reported of
             NONE =>
-              if required then
-                raise Base.Error
-                  ((if Option.isSome reported then "remote batch reported no log hash for required theory "
-                    else "remote batch did not execute the required theory ") ^ build_log_theory node)
-              else (if Option.isSome reported then Base.remove_file (build_log_path project node) else (); NONE)
+              (if required orelse Option.isSome reported then Base.remove_file (build_log_path project node) else ();
+               if required then
+                 raise Base.Error
+                   ((if Option.isSome reported then "remote batch reported no log hash for required theory "
+                     else "remote batch did not execute the required theory ") ^ build_log_theory node)
+               else NONE)
           | SOME sha =>
               let
                 val ran = required andalso List.exists (fn run => run = (key, sha)) runs
@@ -1923,11 +1925,11 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
     val theories = List.filter
       (fn node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript)
       (HolbuildBuildPlan.selected_nodes plan)
-    (* Clear every required target first, even if an earlier log is missing. *)
+    (* A retry must only publish traces from logs validated in this restore. *)
     val _ = List.app (fn node =>
       if required_log node then
         let val dir = Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)
-        in Base.remove_file (Checkpoints.current_build_log dir); Base.remove_file (Checkpoints.current_proof_trace_log dir) end
+        in Base.remove_file (Checkpoints.current_proof_trace_log dir) end
       else ()) theories
     (* Fetch required logs first so an optional outage cannot put the transport into cooldown.
        Retain failures until both passes have accounted for their logs. *)

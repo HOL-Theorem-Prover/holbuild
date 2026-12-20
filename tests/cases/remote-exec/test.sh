@@ -1863,6 +1863,17 @@ local_log=$project/.holbuild/logs/current/rxf/BTheory/build.log
   { echo "forced log is not the worker's log" >&2; exit 1; }
 require_grep 'remote execution verdict: PASS' "$local_log"
 
+# A forced attachment can use the matching current log after CAS eviction.
+{
+  record_action "$key" rxf:BTheory done null "$log_sha" '{"rebuilt":1}'
+  printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
+} > "$state/$batch.events"
+echo 404 > "$tmpdir/cache-control/cas-get-status-$log_sha"
+run force-attach-retained 0 build --remote-exec "$coordinator" --remote-only --attach "$batch" --force=theory BTheory
+cmp "$remote_root/cas/$log_sha" "$local_log"
+require_no_grep 'could not fetch the remote build log' "$tmpdir/force-attach-retained.log"
+rm "$tmpdir/cache-control/cas-get-status-$log_sha" "$state/$batch.events"
+
 # --json marks a forced target its batch's worker ran, and the echo variable
 # prints that worker's log as fetched, truncation marker and all.
 remote_json() {
@@ -1925,7 +1936,13 @@ force_a_sha=$(seed_worker_log "$tmpdir/finished-ancestor.log" "the worker log fo
 for outcome in done cancelled disconnected; do
   {
     record_action "$force_a_key" rxf:ATheory done null "$force_a_sha" '{"rebuilt":1}'
-    if [[ $outcome == cancelled ]]; then missing_sha=; else missing_sha=$(printf '%064d' 0); fi
+    if [[ $outcome == cancelled ]]; then
+      record_action "$force_a_key" rxf:ATheory waiting null "$force_a_sha"
+      record_action "$force_a_key" rxf:ATheory cancelled null "$force_a_sha"
+      missing_sha=
+    else
+      missing_sha=$(printf '%064d' 0)
+    fi
     record_action "$key" rxf:BTheory done null "$missing_sha" '{"rebuilt":1}'
     if [[ $outcome != disconnected ]]; then
       printf '{"type": "batch", "state": "%s", "failure": null}\n' "$outcome"
@@ -1933,11 +1950,20 @@ for outcome in done cancelled disconnected; do
   } > "$state/$batch.events"
   rm -f "$force_a_log"
   printf 'log from an earlier build\n' > "$local_log"
-  if [[ $outcome == cancelled ]]; then expected=1; else expected=75; fi
+  if [[ $outcome == cancelled ]]; then
+    expected=1
+    : > "$tmpdir/server/requests.log"
+  else
+    expected=75
+  fi
   run "finished-logs-$outcome" "$expected" build --remote-exec "$coordinator" --remote-only --attach "$batch" --force=theory BTheory
   require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/finished-logs-$outcome.log"
   cmp "$tmpdir/finished-ancestor.log" "$force_a_log"
   require_no_file "$local_log"
+  if [[ $outcome == cancelled ]]; then
+    require_grep 'the worker log for A' "$tmpdir/finished-logs-$outcome.log"
+    require_grep_count 1 "^GET /cas/$force_a_sha$" "$tmpdir/server/requests.log"
+  fi
 done
 for outcome in done disconnected; do
   {

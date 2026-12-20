@@ -449,6 +449,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             {url = url, build_options = build_options, tc = tc, project = project,
              plan = plan, keys = keys, toolchain_key = toolchain_key}
         fun submit_refused reason = (restore_pending_logs (); record_pending (); fall_back reason)
+        fun with_pending_log_recovery run = run () handle e => (restore_pending_logs (); raise e)
         val submitted_keys = ref ([] : string list)
         val fast_downloads = Scheduling.start_remote_exec_prefetch build_options project node_with_input_key jobs []
         fun finish fast skip in_batch batch_id =
@@ -598,7 +599,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                       else build_locally ())
                  end)
             | action_keys =>
-                (case submit_batch (later_wave orelse not (null (!held_back))) batch of
+                (case with_pending_log_recovery (fn () => submit_batch (later_wave orelse not (null (!held_back))) batch) of
                      (HolbuildRemoteExec.Refused {reason, ...}, timing) =>
                        (HolbuildToolchain.append_timing timing; submit_refused reason)
                    | (HolbuildRemoteExec.Ok batch_id, timing) =>
@@ -632,9 +633,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             export_and_submit false (SOME settled) skip []
           end
         and export_and_submit defer settled skip forced =
-          case HolbuildRemoteExec.Ok (export defer skip forced)
-               handle Base.Error reason => HolbuildRemoteExec.Refused {reason = reason, http_status = NONE}
-                    | e => (restore_pending_logs (); raise e) of
+          case with_pending_log_recovery (fn () =>
+                 HolbuildRemoteExec.Ok (export defer skip forced)
+                 handle Base.Error reason => HolbuildRemoteExec.Refused {reason = reason, http_status = NONE}) of
               HolbuildRemoteExec.Ok batch => submit settled skip batch
             | HolbuildRemoteExec.Refused {reason, ...} => submit_refused reason
       in
