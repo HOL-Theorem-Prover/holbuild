@@ -706,6 +706,7 @@ class CallCoordinator:
         call.control.pending = False
         call.control.refused = False
         await self._save(conn, call)
+        timer.control_saved()
         return leased_at
 
     async def _claim_anchor(

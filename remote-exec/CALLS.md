@@ -152,9 +152,10 @@ and entering the local transaction context. `begin_and_lock_us` covers
 starting the PostgreSQL transaction and acquiring the batch row lock.
 `grant_us` runs from locking the row through writing the lease and attempt.
 
-The optional `commit` fields measure the time from lease write to commit
-start (`control_write_us`), the commit round trip (`commit_us`), and the
-whole claim loop through commit (`total_us`). These fields are saved on a
+The optional `commit` fields measure the time from writing the lease through
+saving the call control (`control_write_us`), building the claim response
+before commit (`claim_response_us`), the commit round trip (`commit_us`),
+and the whole claim loop through commit (`total_us`). These fields are saved on a
 subsequent control write by the coordinator that granted the lease. They
 may be absent if it restarts, the timing is evicted, or subsequent writes
 go to another replica. These measurements add no database round trips.

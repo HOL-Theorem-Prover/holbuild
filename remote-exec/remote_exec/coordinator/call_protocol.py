@@ -420,6 +420,7 @@ type _Microseconds = Annotated[int, Field(ge=0)]
 
 class EditClaimCommitTiming(BaseModel):
     control_write_us: _Microseconds
+    claim_response_us: _Microseconds
     commit_us: _Microseconds
     total_us: _Microseconds
 

@@ -684,9 +684,8 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
     assert attempt_receipt["leased_seconds"] >= 0
     timing = attempt_receipt["claim_timing"]
     commit = timing["commit"]
-    assert commit["total_us"] >= sum(
-        [value for phase, value in timing.items() if phase != "commit"]
-        + [commit["control_write_us"], commit["commit_us"]]
+    assert commit["total_us"] >= sum(value for phase, value in timing.items() if phase != "commit") + sum(
+        value for phase, value in commit.items() if phase != "total_us"
     )
     assert (await collect(http, call_id, tail["cursor"])).json()["collected"]
     assert (await http.get(receipt_path, headers=CLIENT)).json() == receipt

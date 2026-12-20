@@ -20,7 +20,7 @@ class ClaimAdmissionTimer:
         self._candidate = self._start
         self._turn_wait = self._grant_checkout = self._begin_and_lock = 0
         self._lease_written: int | None = None
-        self._commit_start = self._start
+        self._control_saved = self._commit_start = self._start
 
     def _elapsed(self) -> int:
         now = self._clock()
@@ -66,6 +66,9 @@ class ClaimAdmissionTimer:
             grant_us=grant // _NS_PER_US,
         )
 
+    def control_saved(self) -> None:
+        self._control_saved = self._clock()
+
     def commit_started(self) -> None:
         self._commit_start = self._clock()
 
@@ -74,7 +77,8 @@ class ClaimAdmissionTimer:
             return None
         now = self._clock()
         return EditClaimCommitTiming(
-            control_write_us=(self._commit_start - self._lease_written) // _NS_PER_US,
+            control_write_us=(self._control_saved - self._lease_written) // _NS_PER_US,
+            claim_response_us=(self._commit_start - self._control_saved) // _NS_PER_US,
             commit_us=(now - self._commit_start) // _NS_PER_US,
             total_us=(now - self._start) // _NS_PER_US,
         )
