@@ -4,6 +4,12 @@ struct
 structure RemoteClient = HolbuildBuildExecRemoteClient
 
 datatype missing_input = Theory of string | Blob
+datatype retained_log = Execution of string option | Late of string
+
+fun log_hash (Execution hash) = hash
+  | log_hash (Late hash) = SOME hash
+
+fun log_hashes logs = map (fn (key, log) => (key, log_hash log)) logs
 
 fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
   let
@@ -32,7 +38,7 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
        resubmitted_logs := logs)
 
     fun has_carried_log key =
-      List.exists (fn (carried_key, sha) => carried_key = key andalso Option.isSome sha) (!resubmitted_logs)
+      List.exists (fn (carried_key, log) => carried_key = key andalso Option.isSome (log_hash log)) (!resubmitted_logs)
 
     fun carried_logs () =
       case !resubmitted_from of
@@ -40,12 +46,13 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
         | SOME (batch_id, seen) =>
             let
               val carried = !resubmitted_logs
-              val known = Redblackset.addList (Redblackset.empty String.compare, map #1 carried)
+              val executions = Redblackset.addList (Redblackset.empty String.compare,
+                List.mapPartial (fn (key, Execution _) => SOME key | _ => NONE) carried)
               val _ = resubmitted_from := NONE
               fun late (key, sha) =
-                if Redblackset.member (known, key) orelse
+                if Redblackset.member (executions, key) orelse
                    Option.map #log (Redblackmap.peek (seen, key)) = SOME (SOME sha)
-                then NONE else SOME (key, SOME sha)
+                then NONE else SOME (key, Late sha)
             in carried @ List.mapPartial late (HolbuildRemoteExec.late_logs url batch_id) end
     fun note_runs batch_logs (seen : (string, HolbuildRemoteBuildFollow.observed_action) Redblackmap.dict) =
       runs := List.filter (fn (key, _) => not (Redblackmap.inDomain (seen, key))) (!runs) @
@@ -68,20 +75,21 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
             | _ => false
         val earlier = List.filter (not o superseded) (carried_logs ())
       in
-        (* An empty entry records a newer execution without a hash. *)
-        latest_logs (earlier @ batch_logs) before resubmitted_logs := []
+        latest_logs (earlier @ map (fn (key, hash) => (key, Execution hash)) batch_logs)
+        before resubmitted_logs := []
       end
     fun restore_carried () =
       let val logs = carried_logs ()
       in logs before (if null logs then () else
-           (HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs (!runs);
+           (HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key
+              (log_hashes logs) (!runs);
             resubmitted_logs := []))
       end
     fun restore_pending_logs () =
       case carried_logs () before resubmitted_logs := [] of
           [] => ()
         | logs => HolbuildBuildExecScheduling.restore_finished_build_logs {require_marked = false}
-                    build_options project plan keys (latest_logs logs)
+                    build_options project plan keys (log_hashes (latest_logs logs))
 
     fun retry_batch proof_failure reason {misfit, fast, batch_id, seen, logs} =
       if proof_failure orelse not (can_retry ()) then NONE

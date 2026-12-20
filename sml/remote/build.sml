@@ -486,7 +486,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                      (result, logs, names, seen, misfit,
                       Option.map (fn {settled, ...} => HolbuildToolchain.time_phase "remote_exec.settled" settled) fast_settled,
                       {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
-            val logs = collect_logs (logs_in_plan node_with_input_key names batch_logs) seen_logs
+            val retained_logs = collect_logs (logs_in_plan node_with_input_key names batch_logs) seen_logs
+            val logs = HolbuildRemoteBuildRecovery.log_hashes retained_logs
             (* Whatever follows (a restore, a resubmission, a local build)
                doesn't overlap the span analysis; its results stay readable. *)
             val _ = #stop failure_spans ()
@@ -513,7 +514,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                         (HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ HolbuildRemoteBuildFollow.progress_message progress ^ "\n");
                          if not (null (!deferred)) then submit_deferred settled []
                          else if not (null skip) then restore_after_failures NONE skip
-                         else restore skip logs settled)
+                         else restore skip retained_logs settled)
                 end
             | HolbuildRemoteExec.Failed (reason, failures) =>
               let
@@ -522,7 +523,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
               in
                 case with_log_recovery (fn () => restore_finished_logs false)
                        (fn () => retry_batch proof_failure reason
-                         {misfit = misfit, fast = fast, batch_id = batch_id, seen = seen_logs, logs = logs}) of
+                         {misfit = misfit, fast = fast, batch_id = batch_id, seen = seen_logs, logs = retained_logs}) of
                     SOME forced => export_and_submit false NONE skip forced
                   | NONE =>
                       let

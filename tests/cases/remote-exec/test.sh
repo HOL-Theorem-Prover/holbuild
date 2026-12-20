@@ -2151,6 +2151,50 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
   if [[ $expected == 0 ]]; then remote_json "resubmitted-$name" "${marked:-}" ${marked:+"$local_log"}; fi
 done
 
+# Two revoked attempts can upload their logs after their own streams ended.
+# The later upload should replace the first partial log after a cache hit.
+later_b_sha=$(seed_worker_log "$tmpdir/later-target.log" "the full log from B's second revoked attempt")
+n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+first_batch=b$((n + 1))
+replacement=b$((n + 2))
+final_batch=b$((n + 3))
+for batch in "$first_batch" "$replacement"; do
+  if [[ $batch == "$first_batch" ]]; then
+    failure="resubmit: an action is still missing blob $first_sha after 3 attempts"
+    late_sha=$stopped_b_sha
+  else
+    failure="resubmit: an action is still missing theory $key after 3 attempts"
+    late_sha=$later_b_sha
+  fi
+  {
+    record_action "$key" rxf:BTheory running null ""
+    record_action "$key" rxf:BTheory cancelled null ""
+    printf '{"type":"batch","state":"failed","failure":"%s"}\n' "$failure"
+  } > "$state/$batch.events"
+  {
+    record_action "$key" rxf:BTheory cancelled null "$late_sha"
+    tail -n 1 "$state/$batch.events"
+  } > "$state/$batch.replayed"
+done
+{
+  record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}'
+  printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
+} > "$state/$final_batch.events"
+{
+  printf 'if [[ -f %q && -f %q ]]; then mv %q %q; fi\n' \
+    "$state/$replacement.batch" "$state/$first_batch.replayed" \
+    "$state/$first_batch.replayed" "$state/$first_batch.events"
+  printf 'if [[ -f %q ]]; then mv %q %q; rm %q; fi\n' \
+    "$state/$final_batch.batch" "$state/$replacement.replayed" \
+    "$state/$replacement.events" "$state/on-submit"
+} > "$state/on-submit"
+rm -f "$local_log"
+run resubmitted-later-revocation 1 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
+rm "$state/$first_batch.events" "$state/$replacement.events" "$state/$final_batch.events"
+require_grep_count 2 'resubmitting' "$tmpdir/resubmitted-later-revocation.log"
+require_grep 'remote rxf:BTheory: cached' "$tmpdir/resubmitted-later-revocation.log"
+cmp "$tmpdir/later-target.log" "$local_log"
+
 # A cache eviction keeps the first batch's log. A definitive proof failure
 # or a known hashless rebuild supersedes it even if the replacement stops.
 failed_b_sha=$(seed_worker_log "$tmpdir/failed-target.log" "the proof failure in B's replacement batch")
