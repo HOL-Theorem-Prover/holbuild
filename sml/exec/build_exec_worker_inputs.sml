@@ -325,6 +325,7 @@ fun verify_action_spec_for fleet (spec : action_spec) =
     check (#runtime spec = ProofSetup.runtime_identity ()) "spec is for different holbuild runtime sources";
     check (#kernel (#toolchain spec) = "stdknl") "spec is for a tracing kernel";
     check (not (#trace_steps spec) orelse #proof_steps spec) "trace-steps requires proof-steps";
+    check (not (#goal_differences spec) orelse #proof_steps spec) "goal-differences requires proof-steps";
     check (not (#probe_points spec) orelse (#proof_steps spec andalso not (#no_checkpoint_saves spec)))
       "probes-may-follow requires proof-steps and checkpoint saves";
     check (sha256_text (#deps_key spec)) "deps-key is not a SHA-256";
