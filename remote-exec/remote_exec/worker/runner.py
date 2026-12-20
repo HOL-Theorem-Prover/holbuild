@@ -223,7 +223,7 @@ def released(lock: str) -> bool:
     """The next action needs this lock. Releases before 0.14.94 hold it until exit."""
     try:
         fd = os.open(lock, os.O_RDWR)
-    except FileNotFoundError:
+    except OSError:
         return False
     try:
         fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -389,7 +389,14 @@ class Reaper:
         self.running: _PostResult | None = None
         self._finishing: list[threading.Thread] = []
 
-    def hand(self, process: subprocess.Popen[bytes], deadline: float, theory: str, memory: ActionMemory) -> None:
+    def hand(
+        self,
+        process: subprocess.Popen[bytes],
+        deadline: float,
+        theory: str,
+        memory: ActionMemory,
+        cleanup: Callable[[], None] | None = None,
+    ) -> None:
         self._finishing = [thread for thread in self._finishing if thread.is_alive()]
         if self.running is not None:
             if self.running.process.poll() is None:
@@ -397,14 +404,14 @@ class Reaper:
                 lifecycle.kill_group(process)
                 print(f"{theory}: skipping post-result work while the previous action is still running",
                       file=sys.stderr, flush=True)
-                thread = threading.Thread(target=self._finish_killed, args=(process, memory), daemon=True)
+                thread = threading.Thread(target=self._finish_killed, args=(process, memory, cleanup), daemon=True)
                 thread.start()
                 self._finishing.append(thread)
                 return
             self.running.stop.set()
             self._finishing.append(self.running.thread)
         stop = threading.Event()
-        thread = threading.Thread(target=self._reap, args=(process, deadline, theory, stop, memory), daemon=True)
+        thread = threading.Thread(target=self._reap, args=(process, deadline, theory, stop, memory, cleanup), daemon=True)
         thread.start()
         self.running = _PostResult(process, thread, stop)
 
@@ -421,15 +428,31 @@ class Reaper:
         self._finishing.clear()
 
     @staticmethod
-    def _finish_killed(process: subprocess.Popen[bytes], memory: ActionMemory) -> None:
-        memory.stop()
-        process.wait()
-
-    def _reap(self, process: subprocess.Popen[bytes], deadline: float, theory: str, stop: threading.Event,
-              memory: ActionMemory) -> None:
-        # Enforce the deadline even while stop_group waits for exit.
-        hard_stop = _kill_timer(process, max(0.0, deadline - time.monotonic()))
+    def _finish_killed(
+        process: subprocess.Popen[bytes], memory: ActionMemory, cleanup: Callable[[], None] | None,
+    ) -> None:
         try:
+            memory.stop()
+            process.wait()
+        finally:
+            if cleanup is not None:
+                cleanup()
+
+    def _reap(
+        self, process: subprocess.Popen[bytes], deadline: float, theory: str, stop: threading.Event,
+        memory: ActionMemory, cleanup: Callable[[], None] | None,
+    ) -> None:
+        hard_stop = None
+        try:
+            try:
+                # Enforce the deadline even while stop_group waits for exit.
+                hard_stop = _kill_timer(process, max(0.0, deadline - time.monotonic()))
+            except RuntimeError as error:
+                print(f"{theory}: stopping post-result work without a deadline timer: {error}",
+                      file=sys.stderr, flush=True)
+                lifecycle.kill_group(process)
+                process.wait()
+                return
             while process.poll() is None and not self.drain.stop.is_set() and time.monotonic() < deadline:
                 if stop.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic()))):
                     break
@@ -437,8 +460,13 @@ class Reaper:
                 print(f"{theory}: stopping exec-action's work after its result", file=sys.stderr, flush=True)
             _wait_or_stop(process, memory)
         finally:
-            hard_stop.cancel()
-            memory.stop()
+            if hard_stop is not None:
+                hard_stop.cancel()
+            try:
+                memory.stop()
+            finally:
+                if cleanup is not None:
+                    cleanup()
         print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
 
 

@@ -47,7 +47,8 @@ class EditTiming:
         return self.start_us <= other.start_us <= other.end_us <= self.end_us
 
 
-def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried: bool) -> None:
+def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried: bool,
+                       release_verdict: str | None) -> None:
     timings = [EditTiming(**json.loads(line.removeprefix(EDIT_TIMING_PREFIX)))
                for line in lines if line.startswith(EDIT_TIMING_PREFIX)]
     assert all(row.attempt == attempt and row.start_us <= row.end_us for row in timings), timings
@@ -57,6 +58,15 @@ def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried
     assert all(left.end_us <= right.start_us for left, right in zip(transport, transport[1:])), timings
     if refused:
         assert timings == transport, timings
+        return
+    if release_verdict is not None:
+        persistence = ["checked_index"]
+        if release_verdict == "failed":
+            persistence = ["edit_spec_local", "probes_ready", "checked_index", "edit_spec_remote"]
+        required = ["verdict", *persistence, "probe_state_remote", "edit_publication", "action_unlocked", "post_result_tail"]
+        intervals = [next(row for row in timings if row.event == event) for event in required]
+        assert all(left.end_us <= right.start_us for left, right in zip(intervals, intervals[1:])), timings
+        assert any(row.event == "probe_state_manifest" for row in timings), timings
         return
     hydrate, = (row for row in timings if row.event == "hydrate")
     staged, = (row for row in timings if row.event == "hydblobs" and hydrate.contains(row))
@@ -163,13 +173,15 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
          check_failed_point_timing=False, goal_differences=False, on_registered=lambda: None, request_extra=b"",
-         on_failure=None, on_point=None, on_prepare=None, prepare=True, *, check_hydrate_retry=False, claim_order=None):
+         on_failure=None, on_point=None, on_prepare=None, prepare=True, *, check_hydrate_retry=False,
+         check_release_order=False, claim_order=None):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
         record, checkout_root=PROJECT, action=seed.action, attempt=LEASE, invocation=str(identifier),
         source=source, prepare=prepare, goal_differences=goal_differences,
     )
+    trace_timing = check_failed_point_timing or refuse_build or check_hydrate_retry or check_release_order
     with tempfile.TemporaryDirectory(dir=ROOT, prefix="edit-") as directory, socket.socket(socket.AF_UNIX) as listener:
         work = Path(directory)
         (work / "request").write_bytes(request + request_extra)
@@ -191,7 +203,6 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
             env["HOLBUILD_EDIT_POINT_READY"] = "1"
         else:
             env.pop("HOLBUILD_EDIT_POINT_READY", None)
-        trace_timing = check_failed_point_timing or refuse_build or check_hydrate_retry
         if trace_timing:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
             env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
@@ -208,11 +219,11 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                 if lose_worker:
                     return result
                 assert process.wait(timeout=30) == 0
-                if from_shared_heap or worker_failure:
-                    output.seek(0)
                 if worker_failure:
+                    output.seek(0)
                     assert worker_failure in output.read()
                 if from_shared_heap:
+                    output.seek(0)
                     assert any(
                         line.startswith("holbuild shared-heap lookup ") and line.rstrip().endswith("result=hit")
                         for line in output
@@ -226,7 +237,10 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                     assert checked["declarations"] > 0 and not checked["prefix_complete"], trace
                 if trace_timing:
                     output.seek(0)
-                    check_edit_timings(output.readlines(), str(identifier), refused=refuse_build, retried=check_hydrate_retry)
+                    check_edit_timings(
+                        output.readlines(), str(identifier), refused=refuse_build, retried=check_hydrate_retry,
+                        release_verdict=result["verdict"] if check_release_order else None,
+                    )
             except BaseException:
                 process.kill()
                 output.seek(0)
@@ -476,7 +490,7 @@ def at_verdict(result):
     assert set(probes.glob("probe-*/*.gen")) == prior_generations
 
 
-failure = edit(below, b, on_verdict=at_verdict)
+failure = edit(below, b, on_verdict=at_verdict, check_release_order=True)
 assert set(probes.glob("probe-*/*.gen")) - prior_generations
 assert failure["statistics"]["executions"] == 1, failure
 assert parent_reads() == [ac]
@@ -857,6 +871,10 @@ for directory in ("checkpoints", "checkpoint-store"):
         shutil.rmtree(path)
 off_host = edit(PASSED, b, "peer", from_shared_heap=True)
 assert off_host["verdict"] == "passed" and off_host["statistics"]["executions"] == 3, off_host
+hole_source = PASSED.replace(b"Theorem edited:\n  T\nProof\n  ALL_TAC >> simp[]",
+                             b"Theorem edited:\n  T /\\ T\nProof\n  conj_tac >- cheat >- simp[]")
+with_hole = edit(hole_source, Seed(off_host["action"], b.spec), "peer", previous=PASSED, check_release_order=True)
+assert with_hole["verdict"] == "passed" and with_hole["publication"]["status"] == "ready", with_hole
 assert edit(PASSED, b, record=replace(RECORD, theory="editcheck:CTheory"))["reason"] == "stale_seed"
 assert edit(PASSED, b, previous=b"no such source")["reason"] == "source_unavailable"
 # Keep the HOL runtime, but make its analyser unavailable in this worker's cache.

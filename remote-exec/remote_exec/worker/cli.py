@@ -481,7 +481,9 @@ def main() -> None:
                 releases = replace(releases, remote_cache=",".join(nodes))
             try:
                 if call is not None:
-                    unavailable = run_call(coordinator, args, releases, protection, call, pins, phases, started, preparations)
+                    unavailable = run_call(
+                        coordinator, args, releases, protection, call, pins, phases, started, preparations, reaper=reaper,
+                    )
                 else:
                     assert action is not None
                     unavailable = runner.run_one(

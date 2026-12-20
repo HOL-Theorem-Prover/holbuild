@@ -296,7 +296,10 @@ completion endpoints refuse it, and ordinary build hints have no effect.
   and optional booleans `replayed` and `saved`. A proof call worker can also
   send its `phase_ms` summary. For `failed`, it may send a `detail` string
   of at most 8192 characters. A save must come from a
-  replay. Send finish after draining the child. The newest attempt may set the
+  replay. Send finish after draining the child. A completed edit can finish
+  earlier when the driver supports handoff, the action root is unlocked, and
+  the verdict and required publication or probe readiness frames are committed.
+  The worker reaps optional driver cleanup separately. The newest attempt may set the
   call's status while it holds a lease. A finish without that lease returns
   the current tail. `unavailable` reports that the named generation cannot be
   opened, its source spec has expired, or the source build used a release

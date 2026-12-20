@@ -426,7 +426,7 @@ def test_preparation_marker_write_failure_preserves_the_foreground_edit(
 
     def run_call(
         _coordinator: Coordinator, _args: argparse.Namespace, _releases: Releases, _protection: Protection,
-        call: CallClaim, *_rest: object,
+        call: CallClaim, *_rest: object, reaper: runner.Reaper | None = None,
     ) -> bool:
         ran.append(call)
         return False

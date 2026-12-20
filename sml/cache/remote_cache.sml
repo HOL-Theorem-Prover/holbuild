@@ -1219,7 +1219,8 @@ fun blob_probe cache sha256 =
       | SOME (url, HolbuildHttp.Response 404) => if marked url then BlobMissing else BlobUnknown
       | _ => BlobUnknown
   end
-  handle _ => BlobUnknown
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | _ => BlobUnknown
 
 (* A node can answer HEAD for a blob its store lost. *)
 fun blob_get_status cache sha256 =

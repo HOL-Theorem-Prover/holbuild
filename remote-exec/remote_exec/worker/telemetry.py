@@ -435,6 +435,15 @@ class PendingStart:
             self.file.close()
             self.file = None
 
+    def try_release(self) -> bool:
+        if self.file is not None and self.path is not None:
+            try:
+                with _directory_lock(self.path.parent, wait=False):
+                    self.close()
+            except OSError:
+                return False
+        return True
+
     def track(self, process: subprocess.Popen[bytes]) -> None:
         assert self.file is not None
         self.file.seek(0)
