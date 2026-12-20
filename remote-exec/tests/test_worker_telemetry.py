@@ -312,7 +312,7 @@ def test_worker_ignores_a_stale_pending_start_file(tmp_path, monkeypatch) -> Non
         pending.close()
 
 
-def test_releasing_a_pending_start_does_not_wait_for_other_admissions(host: Host) -> None:
+def test_releasing_a_pending_start_requires_an_available_admission_lock(host: Host) -> None:
     tracker = telemetry_module.CheckMemory(str(host.dir))
     with tracker.reserve() as pending:
         path = pending.path
@@ -320,9 +320,15 @@ def test_releasing_a_pending_start_does_not_wait_for_other_admissions(host: Host
         assert not pending.try_release()
         assert path.is_file()
     try:
+        lock_path = host.dir / "lock"
+        lock_path.unlink()
+        lock_path.mkdir()
+        assert not pending.try_release()
+        assert path.is_file()
+        lock_path.rmdir()
         assert pending.try_release()
         assert not path.exists()
-        with (host.dir / "lock").open("a") as lock:
+        with lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             assert pending.try_release()
     finally:

@@ -208,7 +208,7 @@ class PendingStart:
             try:
                 with _directory_lock(self.path.parent, blocking=False):
                     self.close()
-            except BlockingIOError:
+            except OSError:
                 return False
         return True
 

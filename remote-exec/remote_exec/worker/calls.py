@@ -477,17 +477,17 @@ class _Driver:
         with self.memory.result_lock:
             if self.memory.detail is not None:
                 return False
+        if admission is not None and not admission.try_release():
+            return False
+        if (
+            not attempt.tick(self.process, lease)
+            or attempt.stopping_at is not None
+            or attempt.coordinator.drain.stop.is_set()
+        ):
+            return False
         try:
-            if admission is not None and not admission.try_release():
-                return False
-            if (
-                not attempt.tick(self.process, lease)
-                or attempt.stopping_at is not None
-                or attempt.coordinator.drain.stop.is_set()
-            ):
-                return False
             reaper.hand(self.process, result_at + POST_RESULT_SECONDS, "edit check", self.memory, cleanup=cleanup)
-        except (OSError, RuntimeError) as error:
+        except RuntimeError as error:
             print(f"edit check: could not hand off post-result work: {error}", file=sys.stderr, flush=True)
             kill_group(self.process)
             return True
