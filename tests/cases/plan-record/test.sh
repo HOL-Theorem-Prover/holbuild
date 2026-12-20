@@ -6,6 +6,8 @@ _HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/toolchain.sh
+source "$SCRIPT_DIR/../../lib/toolchain.sh"
 
 # Each scenario changes one planning input after a build recorded its plan
 # and checks which way the next build planned. Builds run in check mode, so a
@@ -22,15 +24,8 @@ export HOLBUILD_PLAN_RECORD=check
 if [[ -L "$HOLBUILD_CACHE/hol-toolchains" ]]; then
   write_simple_project "$tmpdir/toolchain-setup" record
   holdir=$(cd "$tmpdir/toolchain-setup" && "$HOLBUILD_BIN" buildhol | tail -n 1)
-  python3 - "${holdir%/hol}" "$tmpdir/hol-toolchains" <<'PY'
-import sys
-from pathlib import Path
-from shutil import copytree, ignore_patterns
-
-source, destination = map(Path, sys.argv[1:])
-copytree(source, destination / source.name, symlinks=True,
-         ignore=ignore_patterns("*.lock", "analysers", "archive-blob", "last-used"))
-PY
+  entry=${holdir%/hol}
+  copy_test_toolchain "$entry" "$tmpdir/hol-toolchains/${entry##*/}"
   rm "$HOLBUILD_CACHE/hol-toolchains"
   mv "$tmpdir/hol-toolchains" "$HOLBUILD_CACHE/hol-toolchains"
 fi

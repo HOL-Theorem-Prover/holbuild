@@ -414,11 +414,15 @@ class Point:
 
 
 async def save_point(
-    http: httpx.AsyncClient, cache: FakeCache, name: str, *, host: str | None = "saver", checkout: str | None = None
+    http: httpx.AsyncClient, cache: FakeCache, name: str, *, host: str | None = "saver", checkout: str | None = None,
+    checkpoint_target: bool = False,
 ) -> Point:
     batch = await submit_text(http, batch_text([name]), checkout=checkout)
     report = asdict(make_host_report(host)) if host is not None else None
-    lease = await claim(http, worker="source-worker", host=report)
+    lease = await claim(
+        http, worker="source-worker", host=report,
+        accept_calls=host is not None, accept_edits=host is not None, accept_goal_differences=host is not None,
+    )
     assert lease is not None
     point = Point(batch, lease["attempt_token"], name)
     await complete_built(
@@ -429,6 +433,7 @@ async def save_point(
         log=spec("log"),
         proof_attempt="4EE47A86620A764F",
         proof_source=f"{point.file} {point.deps}",
+        **({"checkpoint_target": "true"} if checkpoint_target else {}),
     )
     if report is not None:
         response = await http.post(

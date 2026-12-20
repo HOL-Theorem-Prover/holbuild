@@ -6,11 +6,13 @@ structure HolbuildTheorySpans : sig
   val scan_strict: string -> string -> HolbuildTheoryCheckpoints.boundary list
   val scan_terminations_strict: string -> string -> HolbuildTheoryCheckpoints.termination list
   val scan_declarations: string -> string -> HolbuildTheoryCheckpoints.declaration_scan
-  val scan_with_proof_ir_plans: bool -> string -> string ->
+  type proof_scan =
     {boundaries: HolbuildTheoryCheckpoints.boundary list,
      boundary_plans: (string * string) option list, declarations: HolbuildTheoryCheckpoints.declaration_scan,
      deps: HolbuildDependencies.t option, errors: string list, termination_error: string option,
      termination_plans: (string * string) option list, terminations: HolbuildTheoryCheckpoints.termination list}
+  val scan_with_proof_ir_plans: bool -> string -> string -> proof_scan
+  val scan_cached_proof_ir: string -> string -> string -> proof_scan
   val scan_with_recovery: string -> string ->
     {boundaries: HolbuildTheoryCheckpoints.boundary list, errors: string list}
 end =
@@ -18,14 +20,20 @@ struct
 
 structure P = HolbuildAnalysisProtocol
 
+type proof_scan =
+    {boundaries: HolbuildTheoryCheckpoints.boundary list,
+     boundary_plans: (string * string) option list, declarations: HolbuildTheoryCheckpoints.declaration_scan,
+     deps: HolbuildDependencies.t option, errors: string list, termination_error: string option,
+     termination_plans: (string * string) option list, terminations: HolbuildTheoryCheckpoints.termination list}
+
 fun int field text =
   case Int.fromString text of
       SOME n => n
     | NONE => raise HolbuildTheoryCheckpoints.Error ("bad analyser " ^ field ^ ": " ^ text)
 
-fun parse_in_local "true" = true
-  | parse_in_local "false" = false
-  | parse_in_local text = raise HolbuildTheoryCheckpoints.Error ("bad analyser in_local: " ^ text)
+fun bool _ "true" = true
+  | bool _ "false" = false
+  | bool field text = raise HolbuildTheoryCheckpoints.Error ("bad analyser " ^ field ^ ": " ^ text)
 
 fun analyser () =
   case HolbuildDependencies.current_analyser_path () of
@@ -52,14 +60,16 @@ fun run wants source_path =
 fun parse_boundary fields =
   case fields of
       ["boundary", kind, name, safe_name, theorem_start, theorem_stop, boundary,
-       tactic_start, tactic_end, proof_attrs, prefix_hash, in_local, tactic_text] =>
-        {kind = kind, name = name, safe_name = safe_name, in_local = parse_in_local in_local,
+       tactic_start, tactic_end, proof_attrs, prefix_hash, in_local, tactic_text, body_start, body_end, binds_smlname] =>
+        {kind = kind, name = name, safe_name = safe_name, in_local = bool "in_local" in_local,
          theorem_start = int "theorem_start" theorem_start,
          theorem_stop = int "theorem_stop" theorem_stop,
          boundary = int "boundary" boundary,
          tactic_start = int "tactic_start" tactic_start,
          tactic_end = int "tactic_end" tactic_end,
          tactic_text = tactic_text,
+         proof_body = (int "body_start" body_start, int "body_end" body_end),
+         binds_smlname = bool "binds_smlname" binds_smlname,
          proof_attrs = P.decode_proof_attrs proof_attrs,
          prefix_hash = prefix_hash}
     | _ => raise HolbuildTheoryCheckpoints.Error "bad analyser boundary record"
@@ -67,8 +77,9 @@ fun parse_boundary fields =
 fun parse_termination fields =
   case fields of
       ["termination", name, safe_name, definition_start, definition_stop, boundary,
-       quote_start, quote_end, tactic_start, tactic_end, quote_text, in_local, tactic_text, induction, scope] =>
-        {name = name, safe_name = safe_name, in_local = parse_in_local in_local,
+       quote_start, quote_end, tactic_start, tactic_end, quote_text, in_local, tactic_text, induction, scope,
+       body_start, body_end] =>
+        {name = name, safe_name = safe_name, in_local = bool "in_local" in_local,
          definition_start = int "definition_start" definition_start,
          induction = induction, scope = String.tokens (fn c => c = #",") scope,
          definition_stop = int "definition_stop" definition_stop,
@@ -79,10 +90,11 @@ fun parse_termination fields =
          tactic_start = int "tactic_start" tactic_start,
          tactic_end = int "tactic_end" tactic_end,
          tactic_text = tactic_text,
+         proof_body = (int "body_start" body_start, int "body_end" body_end),
          proof_ir_plan = NONE}
     | _ => raise HolbuildTheoryCheckpoints.Error "bad analyser termination record"
 
-fun response_records wants source_path source_text =
+fun parse_records source_path source_text lines =
   let
     val annotate = HolbuildTheoryDiagnostics.annotate_analyser_parse_error source_path source_text
     fun incomplete detail =
@@ -92,7 +104,7 @@ fun response_records wants source_path source_text =
       case lines of
           [] => incomplete "missing end"
         | line :: rest =>
-            (case P.split line of
+            (case line of
                  ["version", v] =>
                    if v = P.protocol_version then loop rest in_file completed acc errors
                    else raise HolbuildTheoryCheckpoints.Error ("unsupported analyser protocol version: " ^ v)
@@ -117,10 +129,15 @@ fun response_records wants source_path source_text =
                    if in_file then loop rest in_file completed (fields :: acc) errors
                    else loop rest in_file completed acc errors)
   in
-    loop (run wants source_path
-          handle HolbuildTheoryCheckpoints.Error msg => raise HolbuildTheoryCheckpoints.Error (annotate msg))
-      false false [] []
+    loop lines false false [] []
   end
+
+fun response_records wants source_path source_text =
+  let val lines = run wants source_path
+        handle HolbuildTheoryCheckpoints.Error msg =>
+          raise HolbuildTheoryCheckpoints.Error
+            (HolbuildTheoryDiagnostics.annotate_analyser_parse_error source_path source_text msg)
+  in parse_records source_path source_text (map P.split lines) end
 
 fun boundary_record fields =
   case fields of
@@ -185,11 +202,8 @@ fun scan_declarations source_path source_text =
 (* As scan_boundaries_and_terminations_recovering_strict, with each
    boundary's and termination's proof-IR plan expression and factories, in
    their order, from the same analyser process. *)
-fun scan_with_proof_ir_plans record_declarations source_path source_text =
+fun proof_scan record_declarations source_path (records, errors) =
   let
-    val (records, errors) =
-      response_records (["boundaries-recovering", "terminations-strict", "proof-ir-plans"] @
-                        (if record_declarations then ["declarations", "deps"] else [])) source_path source_text
     fun dependency ([kind, value], deps) =
           if List.exists (fn name => name = kind) ["load", "use", "extra-dep", "extra-output", "mention"]
           then HolbuildDependencies.add_response_field (fn () => source_path) kind value deps
@@ -220,6 +234,22 @@ fun scan_with_proof_ir_plans record_declarations source_path source_text =
        termination_error = termination_error records, declarations = declaration_scan records, deps = deps,
        boundary_plans = map (plan "b") (numbered (List.take (plans, nb))),
        termination_plans = map (plan "t") (numbered (List.drop (plans, nb)))}
+  end
+
+fun scan_with_proof_ir_plans record_declarations source_path source_text =
+  proof_scan record_declarations source_path
+    (response_records (["boundaries-recovering", "terminations-strict", "proof-ir-plans"] @
+                      (if record_declarations then ["declarations", "deps"] else [])) source_path source_text)
+
+fun scan_cached_proof_ir source_path source_text source_hash =
+  let
+    val cached = Option.map (proof_scan true source_path o parse_records source_path source_text)
+      (HolbuildDependencies.cached_theory_analysis source_hash source_path)
+      handle HolbuildTheoryCheckpoints.Error _ => NONE | Fail _ => NONE
+  in
+    case cached of
+        SOME scan => scan
+      | NONE => scan_with_proof_ir_plans true source_path source_text
   end
 
 end

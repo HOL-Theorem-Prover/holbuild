@@ -184,7 +184,7 @@ fun termination_proof_plans_for_action policy (action : Base.theory_action) plan
       fun attach (termination, plan) =
         let
           val {name, safe_name, in_local, definition_start, definition_stop, boundary, induction, scope,
-               quote_start, quote_end, quote_text, tactic_start, tactic_end,
+               quote_start, quote_end, quote_text, tactic_start, tactic_end, proof_body,
                tactic_text, ...} = termination
         in
           {name = name, safe_name = safe_name, in_local = in_local, induction = induction, scope = scope,
@@ -192,7 +192,7 @@ fun termination_proof_plans_for_action policy (action : Base.theory_action) plan
            boundary = boundary, quote_start = quote_start, quote_end = quote_end,
            quote_text = quote_text, tactic_start = tactic_start,
            tactic_end = tactic_end, tactic_text = tactic_text,
-           proof_ir_plan = plan}
+           proof_body = proof_body, proof_ir_plan = plan}
         end
     in
       if length plans = length terminations then ListPair.map attach (terminations, plans)
@@ -349,7 +349,7 @@ fun build_theory_action cache_allowed policy tc root checkout checkpoint_root ba
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
       run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE NONE cache_allowed policy tc root checkout checkpoint_root base_context NONE action
-        {original_source = source_text, script_source = source_text} checkpoints
+        {original_source = source_text, script_source = source_text, completion_checkout = SOME ("run-theory:" ^ root)} checkpoints
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
     generated_metadata

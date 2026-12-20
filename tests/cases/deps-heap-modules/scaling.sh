@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 
 trace_action() {
-  local name=$1 cache=$2 spec=$3 status=0
+  local name=$1 cache=$2 spec=$3 status=0 primer_status=0 missing_spec
   shift 3
-  # The primer can reuse a stamp even if its roots have changed.
+  # An ordinary action refreshes the stamp used by the traced action.
+  # A missing spec stops the primer after its sweep, before running HOL.
+  missing_spec=$(printf 'scaling sweep primer' | sha256sum | cut -d' ' -f1)
   rm -f "$cache/locks/worker-cache-cap-v3.state"
   mkdir -p "$cache/checkpoint-store"
   touch "$cache/checkpoint-store/orphan.lease"
-  HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" exec-action --sweep-only --cache-limit-gb 1000 \
-    > "$tmpdir/$name.primer" 2>&1 || { cat "$tmpdir/$name.primer" >&2; return 2; }
+  HOLBUILD_CACHE=$cache "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$missing_spec" \
+    --cache-limit-gb 1000 --result "$tmpdir/$name.primer.result" > "$tmpdir/$name.primer" 2>&1 ||
+    primer_status=$?
+  if [[ $primer_status != 4 ]] || ! grep -qx 'failure=spec-rejected' "$tmpdir/$name.primer.result"; then
+    cat "$tmpdir/$name.primer" >&2
+    return 2
+  fi
   require_no_file "$cache/checkpoint-store/orphan.lease"
   HOLBUILD_CACHE=$cache strace -f -ff -qq -ttt -s 0 -y \
     -e trace=open,openat,openat2,getdents64,rename,renameat,renameat2,link,linkat,execve -o "$tmpdir/$name.trace" \
