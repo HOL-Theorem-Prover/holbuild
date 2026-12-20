@@ -26,6 +26,8 @@ val report_missing_loads_env = "HOLBUILD_REPORT_MISSING_LOADS"
 datatype missing_load_wrappers = DefaultWrappers | InstallWrappers | RequireWrappers
 val checked_load_wrappers = ref DefaultWrappers
 
+val tool_cache_dir : string option ref = ref NONE
+
 (* How HOL says a load or use found no file (tools-poly/poly/poly-init2.ML),
    before the path it was given. *)
 val missing_file_messages = ["Cannot find file ", "Use: non-existent file "]
@@ -1170,7 +1172,7 @@ fun edit_parent_event path =
 
 val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
 
-fun write_theory_script_start verdict_target edit_parents time_declarations path source_file =
+fun write_theory_script_start scan verdict_target edit_parents time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
      A recovered proof can run indefinitely before that check. *)
   let
@@ -1178,13 +1180,26 @@ fun write_theory_script_start verdict_target edit_parents time_declarations path
     val failure_report = Option.map (fn path => edit_parent_event path ^ "; " ^ phase_mark_expression "holscriptend") edit_parents
     val failure_event = if isSome edit_parents then edit_failure_event ^ "; " else ""
     val pending_failure = if isSome edit_parents then "(!HolbuildRuntime.on_edit_exception) e; " else ""
+    val scan_interrupt =
+      if scan then "(case e of Interrupt => (!HolbuildRuntime.on_scan_interrupt) () | _ => ()); "
+      else ""
     val compile = "PolyML.compiler (read, [PolyML.Compiler.CPFileName file, PolyML.Compiler.CPLineNo line]) ()"
+    val compile_one =
+      if time_declarations orelse scan then
+        "(" ^ compile ^ " handle e => (" ^ abort ^
+        (if scan then "if (!HolbuildRuntime.is_scan_export_rejection) e then () else " else "") ^
+        "PolyML.Exception.reraise e))"
+      else compile
   in
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
      "val _ = HolbuildRuntime.on_edit_script_failure := (fn () => (" ^ getOpt (failure_report, "()") ^ "));",
      "val HolbuildQUseFailOnError = ref false;"] @
-    (case verdict_target of
+    (if scan then
+       (* Only the end-of-script barrier may report a pass in a scan. A resumed
+          session can carry an export hook registered by an earlier run. *)
+       ["val _ = Listener.remove_listener Theory.delta_hook \"holbuild verdict\";"]
+     else case verdict_target of
          NONE => []
        | SOME name =>
            (* HOL calls listeners oldest first. Move the other hooks back in
@@ -1215,15 +1230,14 @@ fun write_theory_script_start verdict_target edit_parents time_declarations path
      "in",
      (* HOL's uncaught exception can otherwise share the last line of script output. *)
      "  (while not (eof ()) do (",
-     "    " ^ (if time_declarations then "(" ^ compile ^ " handle e => (" ^ abort ^
-             "PolyML.Exception.reraise e))" else compile) ^ ";",
+     "    " ^ compile_one ^ ";",
      "    if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
        (if time_declarations then "(" ^ abort ^ failure_event ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^
        " else ())",
      "   handle e => (",
      "     ((TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\");",
      "       TextIO.flushOut TextIO.stdErr) handle IO.Io _ => () | OS.SysErr _ => ());",
-     "     " ^ pending_failure ^ failure_event ^ "PolyML.Exception.reraise e));",
+     "     " ^ scan_interrupt ^ pending_failure ^ failure_event ^ "PolyML.Exception.reraise e));",
      "  if marked then OS.FileSys.rename {old = active, new = " ^ HolbuildToolchain.sml_string script_finished_file ^ "} else ();",
      "  HOLFileSys.closeIn input",
      "end;", ""]))
@@ -1235,7 +1249,7 @@ fun write_theory_script_start verdict_target edit_parents time_declarations path
    publishes its outline after the export and then proves them.  CHECK_ONLY:
    the child exports nothing, and only reports its peak memory. *)
 fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only,
-                           verdict_ready, edit_parents} =
+                           verdict_ready, edit_parents, scan} =
   let
     val pending = Path.concat (Path.dir path, verdict_file)
     val barrier =
@@ -1258,6 +1272,8 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
     val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
     val export = "HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path
     val lines =
+      (if scan then [if_structure_has "HolbuildProofRuntime" ["finish_scan"]
+                       "val _ = HolbuildProofRuntime.finish_scan ();"] else []) @
       [barrier] @
       (if check_only then [peak_rss] else
       (if isSome edit_parents then [phase_mark_line "holexportstart"] else []) @

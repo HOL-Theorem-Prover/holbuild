@@ -75,7 +75,7 @@ fun remote_proof_error policy (action : Base.theory_action) log
     TheoryCache.error_with_captured_output
       (heading ^ "\n" ^
        TheoryActions.failure_detail policy action source_text boundaries terminations
-         output {message = "hol run failed while building theory script",
+         output {message = "hol run failed while building theory script", primary_log = NONE, proof_reported = false,
                  statement_source_matches = fn () => HolbuildHash.string_sha256 source_text = source_sha256})
       output
   end

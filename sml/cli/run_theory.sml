@@ -327,7 +327,7 @@ local
           if isSome started then Diagnostics.merge_phases (Diagnostics.hol_log_phases early path started (Option.map #ended outcome))
           else []
         end
-      fun send_verdict phases handles proof_us failed detail =
+      fun send_verdict phases handles proof_us failed detail scan =
         let
           val {started, launched_at, ...} = !(!observation)
           fun resume [] = NONE
@@ -347,7 +347,7 @@ local
                [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)])
         in
           send "verdict"
-            [Status.json_bool_field "ok" (not (isSome failed)),
+            ([Status.json_bool_field "ok" (not (isSome failed)),
              Wire.field "failure" (Wire.nullable Wire.string (Option.map kind failed)),
              Status.json_string_field "detail" detail,
              Wire.field "probe_points" (Wire.array (map Wire.string handles)),
@@ -358,15 +358,16 @@ local
              Wire.field "required_steps_ms" (Wire.nullable LargeInt.toString required_ms),
              Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
              Wire.field "timings" (Wire.object
-               (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))];
+               (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))]
+            @ Status.scan_summary_fields scan);
           verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
         end
-      fun recorded_verdict failure detail =
+      fun recorded_verdict failure detail scan =
         let
           val text = if marked andalso isSome (#started (!(!observation))) then (Base.read_text log handle IO.Io _ => "") else ""
         in
           send_verdict (observed_phases false log) (getOpt (Base.probe_handle_block text, []))
-            (proof_time (getOpt (Base.proof_execution_rows text, []))) failure detail
+            (proof_time (getOpt (Base.proof_execution_rows text, []))) failure detail scan
         end
       fun output_fields manifest export_ms =
         let
@@ -391,7 +392,7 @@ local
       val _ = Base.speculative_module_cache := null late_nodes
       val _ = Cache.scratch_input_paths := scratch
       val _ = Cache.tool_cache_name := Option.map Path.file tool_cache
-      val _ = Cache.tool_cache_dir := tool_cache
+      val _ = Base.tool_cache_dir := tool_cache
       fun drop_cached text =
         ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key text)
       fun drop_rejected text =
@@ -546,7 +547,7 @@ local
                     handle e => (TextIO.closeOut log; raise e)) before TextIO.closeOut log
                 in
                   if OS.Process.isSuccess status andalso Storage.file_exists ready then
-                    (send_verdict [] [] NONE NONE ""; 0)
+                    (send_verdict [] [] NONE NONE "" NONE; 0)
                   else if Posix.Process.fromStatus status = Posix.Process.W_EXITSTATUS 0w4 andalso
                           not (Storage.file_exists ready)
                   then raise Options.Error "the inputs or environment have changed since the probe point was saved"
@@ -608,7 +609,8 @@ local
             else NONE
           val checked_key =
             if session then worker_key
-            else if checked andalso isSome deps_output_key then SOME (input_key (Shared.shared_heap_key tc root action))
+            else if checked andalso isSome deps_output_key then
+              SOME (input_key (Shared.shared_heap_key tc root action))
             else NONE
           val checkout =
             if session then (if marked then NONE else SOME "session-edit")
@@ -688,7 +690,7 @@ local
                 then () else need_dependencies ()
               val _ = if passed then prepare_export parents else ()
             in Deps.refresh view; verified := true end
-          fun proved ({log, handles, executions, parents, failure} : Actions.verdict_event) =
+          fun proved ({log, handles, executions, parents, failure, scan} : Actions.verdict_event) =
             if marked andalso isSome failure then ()
             else let
               val _ = check ()
@@ -699,11 +701,14 @@ local
                 case failure of
                     NONE => (NONE, "")
                   | SOME detail =>
-                      let val (cause, msg) = Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
-                      in (SOME cause, msg) end
+                      if isSome scan
+                      then (SOME Failure.ProofFailure, detail)
+                      else
+                        let val (cause, msg) = Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
+                        in (SOME cause, msg) end
             in
               send_verdict (observed_phases true log) handles
-                (proof_time (String.tokens (fn c => c = #"\n") executions)) failed detail;
+                (proof_time (String.tokens (fn c => c = #"\n") executions)) failed detail scan;
               if isSome failed then () else export_start := SOME (Time.now ())
             end
           fun execute resume =
@@ -712,7 +717,7 @@ local
                 LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
                   require_restored observe observer
                   (SOME {edit = session andalso not marked,
-                         report_parents = isSome cached orelse (session andalso not marked), report = proved,
+                         report_parents = isSome cached orelse (session andalso not marked), report = proved, scan_report = SOME (send "proof_failure"),
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root directory context resume action {original_source = source, script_source = source} selected)
               fun restore key directory selected =
@@ -935,7 +940,7 @@ local
                           else abandon "staged theory no longer matches its final parents"
                   val phases = observed_phases false log
                   val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
-                  val _ = send_verdict phases [] NONE NONE ""
+                  val _ = send_verdict phases [] NONE NONE "" NONE
                   val export_started = Time.now ()
                   val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
                   val _ = Actions.install_theory_stage check false policy
@@ -967,6 +972,7 @@ local
             end
           val cached =
             if isSome edit_base andalso not (null deps) andalso null late andalso not forced andalso
+               not (isSome (Proof.scan_failures policy)) andalso
                Proof.checkpoint_enabled policy andalso not (requires_dependency_files ())
             then Deps.resolve {cache = cache, project = project, plan = plan, toolchain_key = toolchain_key,
                                deps = deps, input_key = input_key,
@@ -1021,7 +1027,7 @@ local
           val _ =
             if check_only then ()
             else Actions.write_metadata false policy built_timeout project plan keys key toolchain_key node
-          val _ = if !verdict <> AwaitingVerdict then () else recorded_verdict NONE ""
+          val _ = if !verdict <> AwaitingVerdict then () else recorded_verdict NONE "" NONE
           val _ = Option.app (send "outputs") outputs
         in
           0
@@ -1037,8 +1043,11 @@ local
                 val detail = Schedule.build_error_message e
               in
                 if isSome started then
-                  let val (failure, detail) =
-                        Diagnostics.classify_run_failure (Option.map #status outcome) root log [] detail
+                  let
+                    val (failure, detail) =
+                      if isSome (#scan (Schedule.build_error_debug_artifacts e))
+                      then (Failure.ProofFailure, detail)
+                      else Diagnostics.classify_run_failure (Option.map #status outcome) root log [] detail
                   in
                     if !verdict = PassingVerdict andalso failure = Failure.ProofFailure then (Failure.PublishFailure, detail)
                     else (failure, detail)
@@ -1058,7 +1067,9 @@ local
               val code = Failure.failure_exit_code failure
               val missing = case failure of Failure.InputMissing keys => keys | _ => []
           in
-            if !verdict = AwaitingVerdict andalso (code = 1 orelse code = 2) then recorded_verdict (SOME failure) detail else ();
+            if !verdict = AwaitingVerdict andalso (code = 1 orelse code = 2) then
+              recorded_verdict (SOME failure) detail (#scan (Schedule.build_error_debug_artifacts e))
+            else ();
             failed emit (kind failure) detail missing (!Diagnostics.memory_cause);
             code
           end
@@ -1091,6 +1102,12 @@ fun run interrupted holdir maxheap jobs args =
     val code = (Wire.with_events event_fd (fn emit =>
       (let
          val request = parse args
+         val parsed as ({scan_failures, ...}, _) =
+           HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
+         val _ =
+           if isSome scan_failures andalso isSome (#tool_cache request) then
+             raise Options.Error "--scan-failures cannot be combined with --tool-cache-dir: a scan cannot write to a persistent tool cache"
+           else ()
          val control_fd = #control_fd request
          val _ =
            if control_fd = SOME event_fd orelse control_fd = SOME 1 orelse control_fd = SOME 2 then
@@ -1113,7 +1130,6 @@ fun run interrupted holdir maxheap jobs args =
                  val runtime_tc =
                    {holdir = OS.FileSys.fullPath holdir, maxheap = maxheap, kernel_variant = kernel_variant}
                  val context = Cache.toolchain_base_context runtime_tc
-                 val parsed = HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
                  val result = ref 3
                  fun execute_plan project options plan key keys =
                    let

@@ -1286,6 +1286,7 @@ Not supported with remote execution,
 .BR \-\-skip\-proof\-steps ,
 .BR \-\-repl\-on\-failure ,
 .BR \-\-probes\-may\-follow ,
+.BR \-\-scan\-failures ,
 .B \-\-trknl
 or a zero tactic timeout.
 .TP
@@ -1295,6 +1296,18 @@ The stack ceiling of
 by default 1048576 words.
 Only with
 .BR \-\-work\-limit .
+.TP
+.BI \-\-scan\-failures " SECONDS"
+For local builds and
+.BR run\-theory ,
+continue checking after an ordinary theorem proof failure for up to
+.I SECONDS
+from the first failure. Report further failures with the names of earlier
+failed theorems assumed during the scan. A failed scan exports no theory.
+This option cannot be combined with
+.B \-\-tool\-cache
+or
+.BR \-\-tool\-cache\-dir .
 .TP
 .B \-\-trace\-steps
 Execute and record proof-step traces for theories in the proof scope,

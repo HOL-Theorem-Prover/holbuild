@@ -282,6 +282,20 @@ run_from "$infer_fallback_log" "$load_b_script"
 require_grep "holbuild: --from BTheory $inferred: $no_checkpoint_reason; starting from \[run\].heap $run_heap" "$infer_fallback_log"
 require_grep "LOAD_B_OK" "$infer_fallback_log"
 
+(cd "$project" && "$HOLBUILD_BIN" build --force=theory --no-cache --tool-cache session BTheory) > "$tmpdir/tool-cache.log" 2>&1 ||
+  { cat "$tmpdir/tool-cache.log" >&2; exit 1; }
+tool_run_log=$tmpdir/tool-cache-run.log
+run_from "$tool_run_log" --from BTheory "$built_script"
+require_grep "$loaded_b" "$tool_run_log"
+require_grep "THEORY_BOUND_OK" "$tool_run_log"
+tool_repl_log=$tmpdir/tool-cache-repl.log
+printf 'val _ = (BTheory.b_thm; print "REPL_FROM_OK\\n");\n' |
+  (cd "$project" && timeout 60 "$HOLBUILD_BIN" repl --from=BTheory) > "$tool_repl_log" 2>&1
+require_grep "$loaded_b" "$tool_repl_log"
+require_grep "REPL_FROM_OK" "$tool_repl_log"
+printf '\n(* changed ancestor *)\n' >> "$project/src/AScript.sml"
+require_heap_fallback tool-cache-stale "the dependencies or HOL toolchain of BTheory changed since its checkpoints were saved"
+
 # Dependency-package theories have no checkpoints.
 dependency_log=$tmpdir/dependency.log
 run_from "$dependency_log" --from CTheory "$fallback_script"

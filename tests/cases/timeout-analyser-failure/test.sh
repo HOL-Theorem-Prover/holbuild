@@ -105,3 +105,14 @@ if grep -R -q -E '^proof[-_]timeout=1\.0$' \
   echo "failed uninstrumented build persisted a finite timeout contract" >&2
   exit 1
 fi
+
+scan_log=$tmpdir/scan.log
+if (cd "$project" &&
+    HOLBUILD_ANALYSER_SRC="$analyser_root/sml/analyser" \
+    HOLBUILD_POLYC="$fake_polyc" \
+    "$HOLBUILD_BIN" build --tactic-timeout 0 --scan-failures 5 ATheory) > "$scan_log" 2>&1; then
+  echo "scanning build succeeded without theorem-boundary instrumentation" >&2
+  cat "$scan_log" >&2
+  exit 1
+fi
+require_grep "cannot scan failures while building ATheory because theorem instrumentation is unavailable" "$scan_log"

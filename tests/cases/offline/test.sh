@@ -308,7 +308,7 @@ val _ = assert "configured remote not suppressed" (HolbuildRemoteCacheConfig.url
 val _ = denied "HTTP setup" (fn () => HolbuildHttp.setup {user = NONE});
 val _ = denied "libcurl GET" (fn () => ignore (HolbuildHttp.get_with_headers NONE {url=url, dst=tmp ^ "/get", headers=[], timeout=1}));
 val _ = denied "libcurl HEAD" (fn () => ignore (HolbuildHttp.head {url=url, headers=[], timeout=1}));
-val _ = denied "libcurl PUT" (fn () => ignore (HolbuildHttp.put {url=url, src=tmp ^ "/version", headers=[], timeout=1}));
+val _ = denied "libcurl PUT" (fn () => ignore (HolbuildHttp.put NONE {url=url, src=tmp ^ "/version", headers=[], timeout=1}));
 val _ = HolbuildRemoteCacheConfig.libcurl_ready := SOME false;
 val _ = assert "curl CLI"
   (case HolbuildRemoteCache.curl_get {url=url, dst=tmp ^ "/cli-get"} of

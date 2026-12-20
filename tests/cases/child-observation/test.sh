@@ -22,7 +22,7 @@ structure Base = HolbuildBuildExecBase;
 val dir = valOf (OS.Process.getEnv "CHILD_TEST_DIR");
 val tc = {holdir = dir, maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};
 val options = {token = NONE, on_lease = fn _ => (), child_time = fn (start : LargeInt.int, stop) => stop - start,
-               tools = NONE, scratch = [], ready = NONE, missing_loads = false};
+               tools = NONE, scratch = [], ready = NONE, missing_loads = false, monitor = NONE};
 val outer = ref Cache.unstarted_child;
 val inner = ref Cache.unstarted_child;
 fun input status = ("test", Cache.toolchain_base_context tc, [OS.Path.concat (dir, status)]);

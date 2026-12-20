@@ -11,6 +11,18 @@ exception Error = HolbuildCliOptions.Error
 fun drive maxheap (limit, floor) spec_digest attempt =
   let
     val cwd = OS.FileSys.getDir ()
+    val body = HolbuildFileUtil.read_regular_text "request"
+    val is_edit = String.isPrefix Edit.header body
+    val _ =
+      if is_edit then
+        let
+          open Foreign
+          val setenv = buildCall3 (getSymbol (loadExecutable ()) "setenv", (cString, cString, cInt), cInt)
+        in
+          if setenv ("TMPDIR", cwd, 1) = 0 then ()
+          else raise Error "could not set the edit driver's temporary directory"
+        end
+      else ()
     val _ = HolbuildActionSandbox.enable (cwd, cwd)
     val _ = HolbuildRemoteCacheConfig.setup_client ()
     val _ = HolbuildRemoteCache.fail_closed := true
@@ -18,7 +30,6 @@ fun drive maxheap (limit, floor) spec_digest attempt =
       case HolbuildRemoteCacheConfig.url () of
           SOME url => HolbuildRemoteCache.remote url
         | NONE => raise Error "exec-call requires a remote cache"
-    val body = HolbuildFileUtil.read_regular_text "request"
     val spec = HolbuildFileUtil.read_regular_text "spec"
     val checkout = if OS.FileSys.access ("checkout", []) then SOME (HolbuildFileUtil.read_regular_text "checkout") else NONE
     val _ = if HolbuildHash.string_sha256 spec = spec_digest then ()
@@ -97,7 +108,7 @@ fun drive maxheap (limit, floor) spec_digest attempt =
           {remote = remote, attempt = attempt, checkout = checkout, lost = fn () => Channel.disconnected channel,
            admit = admit, emit = emit})
       end
-  in Channel.with_sender "bridge" (if String.isPrefix Edit.header body then edit_check else proof_call) end
+  in Channel.with_sender "bridge" (if is_edit then edit_check else proof_call) end
 
 fun run maxheap args =
   let

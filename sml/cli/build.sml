@@ -115,7 +115,7 @@ fun run_once mode tc cli_jobs prepared
     ({dry_run, watch, force, use_cache, skip_checkpoints,
       no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
-      heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts,
+      heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure, retain_debug_artifacts,
       reachability, library_warnings, emit_output_hashes, allow_cache_timeout_discrepancy,
       promote_preload, check_only, probes_may_follow, work_limit, work_stack_limit}, targets) =
   let
@@ -157,6 +157,13 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--repl-on-failure requires checkpoints; remove --skip-checkpoints"
       else if no_checkpoint_saves andalso repl_on_failure then
         raise Error "--repl-on-failure starts from the checkpoints a failure saves; remove --no-checkpoint-saves"
+      else if isSome scan_failures andalso (not proof_steps orelse repl_on_failure orelse trknl) then
+        raise Error "--scan-failures requires standard-kernel proof steps without --repl-on-failure"
+      else if isSome scan_failures andalso
+              (case mode of RemoteExec _ => true | ExportActionSpecs _ => true | _ => false) then
+        raise Error "--scan-failures requires a local build: the fleet batch protocol cannot carry failure scans"
+      else if isSome scan_failures andalso isSome (!HolbuildBuildExecBase.tool_cache_dir) then
+        raise Error "--scan-failures cannot be combined with --tool-cache: a scan cannot write to a persistent tool cache"
       else if not proof_steps andalso tactic_timeout_set then
         raise Error "--tactic-timeout requires proof steps; remove --skip-proof-steps"
       else if not proof_steps andalso Option.isSome heavy_tactic_timeout then
@@ -190,8 +197,8 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--work-limit needs a time backstop; remove --tactic-timeout 0"
       else if (case heavy_tactic_timeout of SOME NONE => true | _ => false) then
         raise Error "--work-limit needs a time backstop; remove --heavy-tactic-timeout 0"
-      else if repl_on_failure orelse probes_may_follow orelse trknl then
-        raise Error "--work-limit does not support --repl-on-failure, --probes-may-follow or --trknl"
+      else if repl_on_failure orelse probes_may_follow orelse trknl orelse isSome scan_failures then
+        raise Error "--work-limit does not support --repl-on-failure, --probes-may-follow, --scan-failures or --trknl"
       else require_work_counters tc
     val _ =
       if proof_scope = HolbuildTacticTimeoutPolicy.ProofAll andalso not work_limited andalso
@@ -228,7 +235,7 @@ fun run_once mode tc cli_jobs prepared
        checkpoint_seconds = checkpoint_seconds,
        proof_steps = proof_steps,
        proof_scope = proof_scope,
-       heavy_tactic_timeout = heavy_tactic_timeout,
+       heavy_tactic_timeout = heavy_tactic_timeout, scan_failures = scan_failures,
 
        node_tactic_timeouts = node_tactic_timeouts,
        trace_steps = trace_steps,

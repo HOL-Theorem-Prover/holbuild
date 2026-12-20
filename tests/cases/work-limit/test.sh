@@ -63,6 +63,11 @@ if build_step huge-stack "${limit[@]}" --work-stack-limit 4611686018427387903; t
   exit 1
 fi
 require_grep 'work-stack-limit must be a positive number of words' "$tmpdir/huge-stack.log"
+if build_step scan "${limit[@]}" --scan-failures 5; then
+  echo "scan: --scan-failures was accepted with --work-limit" >&2
+  exit 1
+fi
+require_grep 'work-limit does not support' "$tmpdir/scan.log"
 
 if ! build_step probe "${limit[@]}"; then
   if grep -q 'needs a Poly/ML runtime with per-thread work counters' "$tmpdir/probe.log" &&

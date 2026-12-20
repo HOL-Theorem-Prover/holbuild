@@ -158,6 +158,17 @@ returns HTTP 409 with `probe_publication_failed` on submission, or an
 `unavailable` tail with optional `detail` for a queued call. A newer edit
 verdict in the same checkout and theory makes the handles stale.
 
+An edit request may set `scan_failures` to a duration in seconds. Its seed
+must use a holbuild driver at version 0.15.89 or later. A worker
+streams an `edit-failure` JSON frame for each failed proof it finds during
+the scan, starting with the original failure. Later frames name the earlier
+failed theorems that were assumed and carry elapsed time in microseconds
+from the first failure. The final `edit-result` remains the verdict and
+includes `additional_failures` and `scan_stop`. On failure the usual first
+probe point is kept when eligible. Failed edits with this option skip shared
+checkpoint and tool publication, including when the first failure ends
+the check.
+
 After a `passed` verdict, the same HOL run finishes the ordinary build and the
 worker streams an `edit-publication` frame. Its JSON content has an
 `action` with the ordinary input key and one of these statuses.

@@ -244,6 +244,7 @@ class _EditFields(BaseModel, extra="forbid"):
     file: Digest
     source: str
     prepare: Literal["true", "false"]
+    scan_failures: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
 
 
 class EditRequest(_EditFields):
@@ -273,7 +274,12 @@ class EditRequest(_EditFields):
         return []
 
     def worker_text(self) -> str:
-        return self.text
+        if self.scan_failures is None:
+            return self.text
+        return "\n".join(
+            f"scan_failures={self.scan_failures}" if line.startswith("scan_failures=") else line
+            for line in self.text.split("\n")
+        )
 
 
 class EditStatistics(BaseModel):

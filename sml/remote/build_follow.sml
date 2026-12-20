@@ -165,7 +165,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                         Mutex.lock early_mutex;
                         early_diagnoses := Redblackmap.insert (!early_diagnoses, key, (sha, e));
                         Mutex.unlock early_mutex;
-                        !HolbuildStatus.command_failure (HolbuildBuildPlan.logical_name node, msg);
+                        !HolbuildStatus.command_failure (HolbuildBuildPlan.logical_name node, msg, HolbuildStatus.no_debug_artifacts);
                         if HolbuildStatus.json_mode () then ()
                         else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n")
                       end
