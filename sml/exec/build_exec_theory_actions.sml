@@ -2493,10 +2493,8 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
 
 (* A work-limited theory is always forced: no earlier output of it was
    checked under this build's limits. *)
-fun force_node (options as {force, force_targets, work_limit, proof_steps, proof_scope, node_tactic_timeouts, ...} : ProofSetup.build_options) project node =
-  (isSome work_limit andalso HolbuildTacticTimeoutPolicy.includes_node proof_scope project node andalso
-   isSome (effective_tactic_timeout proof_steps
-             (HolbuildTacticTimeoutPolicy.timeout_of node_tactic_timeouts (HolbuildBuildPlan.key node)))) orelse
+fun force_node (options as {force, force_targets, work_limit, ...} : ProofSetup.build_options) project node =
+  (isSome work_limit andalso ProofSetup.work_limited (checkpoint_policy_for_node options project node)) orelse
   (case force of
        ProofSetup.ForceNone => false
      | ProofSetup.ForceTargets => force_target_node force_targets node
