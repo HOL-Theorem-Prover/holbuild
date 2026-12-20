@@ -346,11 +346,46 @@ class PreparationQueue:
                 return True
             return False
 
+    def _pending_index(self, marker: Path) -> Path | None:
+        if not marker.is_symlink():
+            return None
+        pending = marker.readlink()
+        directory = pending.parent
+        slot = directory.parent
+        if (
+            slot.parent == self._store.absolute() / "checked-index.lease"
+            and slot.name.startswith("checked-")
+            and directory.name.startswith(".retain-")
+            and pending.name == "index"
+            and not slot.is_symlink()
+            and not directory.is_symlink()
+        ):
+            return pending
+        return None
+
+    def _remove_staging(self, root: Path) -> None:
+        for marker in root.glob("retain-*"):
+            if (pending := self._pending_index(marker)) is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    pending.unlink(missing_ok=True)
+                    pending.parent.rmdir()
+        shutil.rmtree(root)
+
     def _reclaim_staging(self) -> None:
         for path in self._store.glob(f"{_STAGING_PREFIX}*.lease"):
             if path.is_dir() and not path.is_symlink():
                 with contextlib.suppress(FileNotFoundError):
-                    shutil.rmtree(path)
+                    self._remove_staging(path)
+
+    @contextlib.contextmanager
+    def _staging(self) -> Generator[Path]:
+        self._store.mkdir(exist_ok=True)
+        self._reclaim_staging()
+        root = Path(tempfile.mkdtemp(dir=self._store, prefix=_STAGING_PREFIX, suffix=".lease"))
+        try:
+            yield root
+        finally:
+            self._remove_staging(root)
 
     @contextlib.contextmanager
     def quiesce_for_disk(self) -> Generator[None]:
@@ -515,11 +550,7 @@ class PreparationQueue:
         retained: list[PreparedState] = []
         status = "stale"
         try:
-            # The final index rename consumes its staged file on the same volume.
-            self._store.mkdir(exist_ok=True)
-            self._reclaim_staging()
-            with tempfile.TemporaryDirectory(dir=self._store, prefix=_STAGING_PREFIX, suffix=".lease") as scratch:
-                root = Path(scratch)
+            with self._staging() as root:
                 head = releases.read_spec(job.spec, local_cache=str(self.cache), local_only=True)
                 driver = releases.holbuild(head.version, installed_only=True)
                 (root / "spec").write_bytes(head.text)
@@ -633,7 +664,8 @@ class PreparationQueue:
                     case ["retained", state, size, boundary] if (
                         SHA256.fullmatch(state) and size.isdecimal() and boundary.isdecimal() and host is not None
                     ):
-                        if not (root / f"retain-{boundary}").exists():
+                        pending = self._pending_index(root / f"retain-{boundary}")
+                        if pending is not None and pending.parent.is_dir() and not pending.exists():
                             retained.append(PreparedState(job.file, host.id, int(size), state))
                     case [ending] if ending in ("finished", "unused", "memory", "stale"):
                         status = ending

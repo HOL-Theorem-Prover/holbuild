@@ -121,9 +121,17 @@ if "--prepare-edit" in args:
         lease.write(str({3 * GIB}) + "\\n")
         lease.flush()
         subprocess.Popen(["sleep", "120"], pass_fds=(lease.fileno(),))
-        Path("retain-10").write_text("uncommitted index")
+        slot = root / "cache/checkpoint-store/checked-index.lease/checked-test"
+        for boundary in (9, 10, 11):
+            pending = slot / f".retain-{{boundary}}/index"
+            if boundary != 11:
+                pending.parent.mkdir(parents=True)
+            if boundary == 10:
+                pending.write_text("uncommitted index")
+            Path(f"retain-{{boundary}}").symlink_to(pending)
         Path("preparation-results").write_text(
-            "retained {SAVED} 4096 9\\nretained {"b" * 64} 2048 10\\nretained {"c" * 64} 1024 1"
+            "retained {SAVED} 4096 9\\nretained {"b" * 64} 2048 10\\nretained {"d" * 64} 2048 11\\n"
+            "retained {"c" * 64} 1024 1"
         )
         (root / "preparation-driver").write_text(str(os.getpid()))
         with (root / "preparation-starts").open("a") as starts:

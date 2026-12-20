@@ -59,6 +59,7 @@ def test_only_one_idle_ordinary_loop_prepares_and_a_new_edit_can_stop_it(
     assert preparation["reason"] == "newer_request"
     assert preparation["worker_seconds"] > 0
     assert preparation["retained"] == [{"file": SOURCE, "state": SAVED, "host": "home", "bytes": 4096}]
+    assert not list(h.cache.glob("checkpoint-store/checked-index.lease/*/.retain-*"))
     assert h.lease_free()
 
 
