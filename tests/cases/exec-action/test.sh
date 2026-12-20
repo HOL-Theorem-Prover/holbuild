@@ -327,7 +327,8 @@ QED
 val _ = TextIO.output (TextIO.stdErr, "no newline after this")
 SML
 exec_action_client action-spec --upload --skip-proof-steps PlainTheory > "$tmpdir/batch-plain.txt"
-worker plain "$(action_field "$tmpdir/batch-plain.txt" worker:PlainTheory 4)"
+spec_plain=$(action_field "$tmpdir/batch-plain.txt" worker:PlainTheory 4)
+worker plain "$spec_plain"
 expect plain 0 "status=built"
 for phase in holload holscript holexport; do
   grep -qE "^phase-ms=(.*,)?$phase:[0-9]+(,|\$)" "$tmpdir/plain.result" || {
@@ -336,6 +337,15 @@ done
 if grep -qE '^phase-ms=(.*,)?(holtactics|holscriptstart|holscriptend|holexportend):' "$tmpdir/plain.result"; then
   echo "the plain script's record has a proof runtime phase or a raw mark:" >&2; cat "$tmpdir/plain.result" >&2; exit 1
 fi
+
+# Goal differences require the proof runtime at the spec boundary too.
+awk '{print} /^option proof-steps=false$/ {print "option goal-differences=true"}' \
+  "$project/.holbuild/action-specs/$spec_plain" > "$tmpdir/incompatible-goal-format"
+spec_incompatible=$(sha256sum "$tmpdir/incompatible-goal-format" | cut -d' ' -f1)
+curl -fsS -X PUT --data-binary "@$tmpdir/incompatible-goal-format" "$remote_url/cas/$spec_incompatible"
+worker incompatible-goal-format "$spec_incompatible"
+expect incompatible-goal-format 4 "status=failed" "failure=spec-rejected"
+require_grep "goal-differences requires proof-steps" "$tmpdir/incompatible-goal-format.log"
 
 : > "$request_log"
 worker again "$spec_a"

@@ -195,7 +195,7 @@ must name that toolchain's directory.
 Run options are
 .BR \-\-trknl ", " \-\-tactic\-timeout " \fISECONDS\fR|none, "
 .BR \-\-skip\-proof\-steps ", " \-\-check\-only ", " \-\-skip\-checkpoints ", "
-.BR \-\-no\-checkpoint\-saves ", and " \-\-probes\-may\-follow .
+.BR \-\-no\-checkpoint\-saves ", " \-\-probes\-may\-follow ", and " \-\-goal\-differences .
 .TP
 .B run\-theory \-\-target \fITHEORY\fR \-\-input\-key \fISHA256\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
 Run one theory locally. The supplied input key must match the plan and the
@@ -1267,6 +1267,17 @@ It applies only where steps are timed at all.
 Also accepted as
 .BR \-\-heavy\-tactic\-timeout=\fISECONDS .
 .TP
+.B \-\-goal\-differences
+Show a failed step's later goals against its full first goal.
+Each later goal gives its original number, any shared leading assumptions,
+the remaining assumptions, and the conclusion. The printer shows the full goal
+when that is shorter. Later goals share a separate 4096-byte budget.
+The log marks omissions.
+Enables proof steps under
+.B \-\-trknl
+and conflicts with
+.BR \-\-skip\-proof\-steps .
+.TP
 .BI \-\-scan\-failures " SECONDS"
 For local builds and
 .BR run\-theory ,
@@ -1603,7 +1614,7 @@ Number of threads for checking a theory's proofs (default: up to 4 of the
 build's jobs).
 .TP
 .BR HOLBUILD_FAILED_GOALS_LIMIT ", " HOLBUILD_GOAL_STATE_LIMIT
-Byte limits for the all-input-goals section of
+Byte limits for the default-format all-input-goals section of
 .I instrumented\-failure.log
 and for the top-goal preview in diagnostics.
 Both default to 4096; a nonnegative integer sets the limit, and
@@ -1612,7 +1623,9 @@ or
 .B unlimited
 removes the configured limit.
 Goal rendering has a shared five-second budget and hard limits of 1 MiB for
-the logged top goal and 4 MiB for the all-input-goals section.
+the logged top goal and 4 MiB for the default-format all-input-goals section.
+.B \-\-goal\-differences
+uses a separate fixed 4096-byte section for later goals.
 .TP
 .B HOLBUILD_CACHE_TRACE
 .B 1

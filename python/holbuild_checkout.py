@@ -577,6 +577,7 @@ def edit_check_request(
     invocation: str,
     source: bytes,
     prepare: bool,
+    goal_differences: bool = False,
     host: str | None = None,
 ) -> bytes:
     """Encode an edit check for POST /v1/calls on the caller's connection."""
@@ -594,6 +595,8 @@ def edit_check_request(
     ]
     if host is not None:
         fields.append(f"host={host}")
+    if goal_differences:
+        fields.append("goal_differences=true")
     if any("\n" in field or "\r" in field for field in fields):
         raise ValueError("edit check field contains a line break")
     return ("\n".join(fields) + "\n").encode()

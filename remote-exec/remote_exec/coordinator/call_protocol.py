@@ -244,6 +244,7 @@ class _EditFields(BaseModel, extra="forbid"):
     file: Digest
     source: str
     prepare: Literal["true", "false"]
+    goal_differences: Literal["true", "false"] = "false"
     scan_failures: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
 
 

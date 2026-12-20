@@ -121,17 +121,21 @@ async def call_claim(
     tier: str = "standard",
     worker: str | None = None,
     accept_edits: bool = False,
+    accept_goal_differences: bool = False,
+    via_work: bool = False,
     rank: int = 0,
 ) -> httpx.Response:
     return await http.post(
-        "/v1/call-work/claim",
+        "/v1/work/claim" if via_work else "/v1/call-work/claim",
         json={
             "tier": tier,
             "also_claim": ["standard"] if tier != "standard" else [],
             "worker": worker or f"{host}-{uuid4().hex[:8]}",
             "host": asdict(make_host_report(host, memory_short=memory_short, rank=rank)),
             "kind": kind,
+            "accept_calls": True,
             "accept_edits": accept_edits,
+            **({"accept_goal_differences": True} if accept_goal_differences else {}),
             "host_workers": 32 if kind == "check" else None,
         },
         headers=WORKER,
@@ -700,8 +704,12 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
     assert metrics["edit_phases_ms"] == (times if settle != "lease_lost" else {})
 
 
-@pytest.mark.parametrize("mixed_burst", [False, True], ids=["eligible-capacity", "host-order"])
-async def test_edit_packing_excludes_legacy_capacity(http, cache, mixed_burst: bool) -> None:
+@pytest.mark.parametrize(
+    ("mixed_burst", "goal_differences"),
+    [(False, False), (True, False), (False, True)],
+    ids=["eligible-capacity", "host-order", "goal-differences-capacity"],
+)
+async def test_edit_packing_excludes_legacy_capacity(http, cache, mixed_burst: bool, goal_differences: bool) -> None:
     checkout = sha256(b"checkout").hexdigest()
     point = await save_point(http, cache, "edit", host=None, checkout=checkout)
     if mixed_burst:
@@ -709,17 +717,25 @@ async def test_edit_packing_excludes_legacy_capacity(http, cache, mixed_burst: b
             assert (await call_claim(http, "burst", tier="high", rank=1)).status_code == 204
             assert (await call_claim(http, "draining", tier="high", rank=1, accept_edits=True)).status_code == 204
     else:
-        assert (await call_claim(http, "warm")).status_code == 204
+        assert (await call_claim(http, "warm", accept_edits=goal_differences)).status_code == 204
+    goal_format = "goal_differences=true\n" if goal_differences else ""
     edit = await start_call(
         http,
         (
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
             f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
             f"checkout={checkout}\nrecord={spec('record')}\nfile={sha256(b'Theory T').hexdigest()}\n"
-            f"source={b'Theory T'.hex()}\nprepare=false\n"
+            f"source={b'Theory T'.hex()}\nprepare=false\n{goal_format}"
         ),
     )
-    response = await call_claim(http, "burst", tier="high", rank=1, accept_edits=True)
+    response = await call_claim(
+        http,
+        "burst",
+        tier="high",
+        rank=1,
+        accept_edits=True,
+        accept_goal_differences=goal_differences,
+    )
     assert response.status_code == 200, response.text
     assert response.json()["call_id"] == edit
     assert response.json()["off_host"]
@@ -1829,15 +1845,19 @@ async def test_worker_reports_source_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("version", "edit_driver", "scan_requested"),
+    ("version", "goal_differences", "edit_driver", "scan_requested"),
     [
-        ("0.15.78", False, False),
-        ("0.15.79", True, False),
-        ("0.15.89", True, False),
-        ("0.15.89", False, True),
-        ("0.15.90", True, True),
+        ("0.15.78", "", False, False),
+        ("0.15.79", "", True, False),
+        ("0.15.89", "", True, False),
+        ("0.15.89", "false", True, False),
+        ("0.15.89", "true", False, False),
+        ("0.15.90", "true", True, False),
+        ("0.15.89", "", False, True),
+        ("0.15.89", "true", False, True),
+        ("0.15.90", "", True, True),
+        ("0.15.90", "true", True, True),
     ],
-    ids=["old-release", "supported-release", "ordinary-0.15.89", "scan-0.15.89", "scan-0.15.90"],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
     http: httpx.AsyncClient,
@@ -1848,6 +1868,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     version: str,
+    goal_differences: str,
     edit_driver: bool,
     scan_requested: bool,
 ) -> None:
@@ -1855,21 +1876,33 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     point = await save_point(http, cache, "edit", checkout=checkout)
     text = b"Theory edited"
     digest = sha256(text).hexdigest()
+    goal_format = f"goal_differences={goal_differences}\n" if goal_differences else ""
     call_id = await start_call(
         http,
         (
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
             f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
             f"checkout={checkout}\nrecord={spec('record')}\nfile={digest}\n"
-            f"source={text.hex()}\nprepare=false\n" + ("scan_failures=1\n" if scan_requested else "")
+            f"source={text.hex()}\nprepare=false\n{goal_format}" + ("scan_failures=1\n" if scan_requested else "")
         ),
     )
-    response = await call_claim(http, worker="edit-worker", accept_edits=True)
+    opted_in = goal_differences == "true"
+    if opted_in:
+        for via_work in (False, True):
+            legacy = await call_claim(http, accept_edits=True, via_work=via_work)
+            assert legacy.status_code == 204
+    response = await call_claim(
+        http,
+        worker="edit-worker",
+        accept_edits=True,
+        accept_goal_differences=opted_in,
+        via_work=opted_in and edit_driver,
+    )
     response.raise_for_status()
     claim = CallClaim.from_wire(response.json())
     assert str(claim.call_id) == call_id and claim.previous_source == point.file
     server.specs[claim.source_spec_sha256] = f"holbuild-version={version}\n"
-    if edit_driver or scan_requested:
+    if version != "0.15.78":
         driver = Path(proof_call_driver.baked_root) / f"v{version}/bin/holbuild"
         driver.parent.mkdir(parents=True)
         driver.write_text("""#!/usr/bin/env python3
