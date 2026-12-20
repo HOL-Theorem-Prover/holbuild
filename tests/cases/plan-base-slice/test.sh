@@ -273,6 +273,17 @@ def check_del_input():
         script.write_text(original)
 
 
+def append_copy_generator(manifest, name, source, output):
+    with manifest.open("a") as stream:
+        stream.write(f"""
+[[generate]]
+name = "{name}"
+command = {json.dumps(["cp", str(source), str(output)])}
+inputs = {json.dumps([str(source)])}
+outputs = {json.dumps([str(output)])}
+""")
+
+
 def check_generated_input_alias(variant, directory):
     manifest = Path("holproject.toml")
     original_manifest = manifest.read_text()
@@ -318,14 +329,7 @@ def check_generated_input_alias(variant, directory):
         generated.write_text(old_content)
     seed.write_text(new_content)
     try:
-        with manifest.open("a") as stream:
-            stream.write(f"""
-[[generate]]
-name = "{variant}"
-command = {json.dumps(["cp", str(seed), str(declared_output)])}
-inputs = {json.dumps([str(seed)])}
-outputs = {json.dumps([str(declared_output)])}
-""")
+        append_copy_generator(manifest, variant, seed, declared_output)
         if parent_input is not None:
             parent_source.write_text(original_parent.replace("../data/input", str(Path("..") / parent_input)))
         middle_source.write_text(original_middle.replace(
@@ -361,6 +365,49 @@ for variant in ("read_alias", "write_alias", "directory_alias", "source_alias", 
     with TemporaryDirectory(dir="data") as directory:
         check_generated_input_alias(variant, Path(os.path.relpath(directory)))
 check_del_input()
+
+def check_generation_changes_planning_inputs(variant, directory):
+    manifest, config = Path("holproject.toml"), Path(".holconfig.toml")
+    parent_file, middle_file = Path(parent), Path(middle)
+    original = {path: path.read_text() for path in (manifest, parent_file, middle_file)}
+    seed, earlier, later = (directory / name for name in ("seed", "earlier", "later"))
+    try:
+        if variant == "config":
+            later.write_text("[build]\ntactic_timeout = 0.1\n")
+            seed.write_text("[build]\ntactic_timeout = 2.5\n")
+            config.symlink_to(later)
+        else:
+            later.write_text("old\n")
+            seed.write_text("new\n")
+            link = directory / "link"
+            link.symlink_to(later.name)
+            append_copy_generator(manifest, "earlier", link, earlier)
+            parent_file.write_text(original[parent_file].replace("../data/input", f"../{earlier}"))
+        append_copy_generator(manifest, "later", seed, later)
+        middle_file.write_text(original[middle_file].replace(
+            "Theorem middle_true:",
+            'fun holbuild_extra_deps (_ : string list) = ();\n'
+            f'val _ = holbuild_extra_deps ["../{later}"];\nTheorem middle_true:',
+        ))
+        result = subprocess.run(planner, capture_output=True, text=True, timeout=120)
+        assert later.read_text() == seed.read_text(), (variant, result.returncode, result.stderr)
+        first_result = earlier.read_text() if variant == "generator" else None
+        next_plan = plan()
+        if variant == "config":
+            assert by_name(next_plan)["ParentTheory"]["reuse"]["proof_timeout"] == 2.5
+        else:
+            assert first_result == "old\n" and earlier.read_text() == "new\n"
+        assert result.returncode == 4 and not result.stdout, (variant, result.returncode, result.stderr)
+    finally:
+        if variant == "config":
+            config.unlink(missing_ok=True)
+        for path, contents in original.items():
+            path.write_text(contents)
+
+
+for variant in ("config", "generator"):
+    with TemporaryDirectory(dir="data") as directory:
+        check_generation_changes_planning_inputs(variant, Path(os.path.relpath(directory)))
 
 def check_override_environment():
     manifest = Path("holproject.toml")
@@ -478,6 +525,11 @@ for path, kind, reason in (
 ):
     result, _ = incremental(base, [dict(path=path, kind=kind)])
     assert result == dict(api_version=2, type="fallback", reason=reason, path=path), result
+
+for name in (".holconfig.toml", "Holmakefile", "holproject.toml"):
+    path = str(work / "external" / name)
+    result, _ = incremental(base, edited(path))
+    assert result == dict(api_version=2, type="fallback", reason="external_path_changed", path=path), result
 
 pipeline_off = {**os.environ, "HOLBUILD_PIPELINE": "off"}
 result, _ = incremental(base, edited(left), env=pipeline_off)

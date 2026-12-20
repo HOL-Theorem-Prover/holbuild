@@ -2,7 +2,9 @@ structure HolbuildCliMachinePlan : sig
   val build_flags : string list -> string list * string list
   val toolchain : (unit -> unit) option -> string option -> int option -> string list -> HolbuildToolchain.t
   val incremental : string option -> string list -> string list -> int option -> string -> string
+  val local_config_snapshot : unit -> (string * string option) option
   val render : string list -> HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
+               (string * string option) option ->
                (HolbuildBuildExecProofSetup.build_options * HolbuildBuildPlan.t *
                 (string, string) Binarymap.dict * HolbuildBuildPlan.t option) option -> string
 end =
@@ -90,7 +92,30 @@ fun config_environment_key names =
       case OS.Process.getEnv name of NONE => [name, "unset"] | SOME value => [name, "set", value]
   in HolbuildHash.string_sha256 (Plan.canonical_fields (List.concat (map binding names))) end
 
-fun render_tables encode tc project options plan theory_key keys entry_plan =
+fun config_contents path =
+  if HolbuildFileUtil.readable path then SOME (HolbuildFileUtil.read_text path) else NONE
+
+fun local_config_snapshot () =
+  let
+    fun snapshot manifest =
+      let val path = Path.concat (Path.dir manifest, ".holconfig.toml")
+      in (path, config_contents path) end
+  in Option.map snapshot (HolbuildProject.find_manifest_from (HolbuildProject.source_dir ())) end
+
+fun unsettled_input packages paths =
+  let
+    fun unsettled package =
+      #unsettled_outputs (HolbuildGenerators.settled_files {marked = false} (fn _ => fn _ => NONE) package)
+    fun physical path = OS.FileSys.fullPath path handle OS.SysErr _ => path
+  in
+    case List.concat (map unsettled packages) of
+        [] => NONE
+      | outputs =>
+          let val read = Binaryset.addList (Binaryset.empty String.compare, map physical paths)
+          in List.find (fn path => Binaryset.member (read, physical path)) outputs end
+  end
+
+fun render_tables encode tc project options plan theory_key keys entry_plan config_snapshot =
   let
     fun reject_changed_input path =
       raise Options.Error ("plan read different versions of " ^ HolbuildHash.quote path)
@@ -150,6 +175,7 @@ fun render_tables encode tc project options plan theory_key keys entry_plan =
           (file source_path source_hash)
       end
     val inputs = List.mapPartial collect (map (fn node => (plan, node)) all @ entry_nodes)
+    val packages = Plan.analysis_packages (Plan.analysis_state plan)
     fun generator_runs () = HolbuildComponentProvider.generator_runs (Plan.analysis_state plan)
     val runs_before_render = generator_runs ()
     val _ = if runs_before_render > 0 andalso Plan.source_inventory_changed plan then
@@ -159,7 +185,17 @@ fun render_tables encode tc project options plan theory_key keys entry_plan =
     fun check_source (_, {path, sha256} : Records.file, _) =
       if (HolbuildFileUtil.hash_regular (absolute path) = sha256 handle IO.Io _ => false) then ()
       else reject_changed_input path
-    val _ = if runs_before_render > 0 then List.app check_source inputs else ()
+    fun check_config (path, expected) =
+      if config_contents path = expected then () else reject_changed_input path
+    val _ =
+      if runs_before_render > 0 then
+        (Option.app check_config config_snapshot;
+         List.app check_source inputs;
+         Option.app (fn path => raise Options.Error
+           ("plan read unsettled generator output " ^ HolbuildHash.quote path))
+           (unsettled_input packages
+             (map (absolute o #path o #2) inputs @ map #1 (Plan.input_hashes plan))))
+      else ()
     val _ = Deps.configure_analyser_for_holdir (#holdir tc)
     val analyses = Deps.analyse_inputs (map #3 inputs)
     val facts = ListPair.foldlEq (fn ((key, source, _), analysis, table) =>
@@ -264,7 +300,6 @@ fun render_tables encode tc project options plan theory_key keys entry_plan =
     fun guard_package ((path, reason), table) =
       let val table = Binarymap.insert (table, path, reason)
       in guard_target (path, reason, table) handle OS.SysErr _ => table end
-    val packages = Plan.analysis_packages (Plan.analysis_state plan)
     val guards = List.foldl guard_alias (Binarymap.mkDict String.compare) inputs
     val guards = Vector.foldl (fn (node : Records.source, table) =>
       List.foldl guard_input table (#extra_inputs node)) guards records
@@ -286,7 +321,7 @@ fun render_tables encode tc project options plan theory_key keys entry_plan =
      Schema.field "load_index" (Schema.nullable load_table load_index)]
   end
 
-fun render request tc theories project exact_key planned =
+fun render request tc theories project exact_key config_snapshot planned =
   let
     val resolution = HolbuildCliProjectContext.resolution_for_toolchain tc
     val {git, rev} = hol_pin resolution project
@@ -302,7 +337,8 @@ fun render request tc theories project exact_key planned =
       case planned of
           NONE => [Schema.field "nodes" "[]", Schema.field "records" "[]", Schema.field "entry_sources" "[]",
                    Schema.field "guards" "[]", Schema.field "load_index" "null"]
-        | SOME (options, plan, keys, entry_plan) => render_tables encode tc project options plan theory_key keys entry_plan
+        | SOME (options, plan, keys, entry_plan) =>
+            render_tables encode tc project options plan theory_key keys entry_plan config_snapshot
     val fields =
       [JSON.json_string_field "minimum_version" HolbuildVersion.version,
         Schema.field "request" (strings request),
@@ -359,11 +395,11 @@ fun modified_paths guards changes =
           | NONE =>
               let val name = Path.file path
               in
-                if name = ".holconfig.toml" then fallback "config_changed" path
+                if Path.isAbsolute path orelse escapes path then fallback "external_path_changed" path
+                else if name = ".holconfig.toml" then fallback "config_changed" path
                 else if name = "Holmakefile" orelse
                         List.exists (fn manifest => manifest = name) HolbuildManifestUtil.manifest_filenames
                 then fallback "manifest_changed" path
-                else if Path.isAbsolute path orelse escapes path then fallback "external_path_changed" path
                 else
                   case change of
                       Records.Modified _ => path

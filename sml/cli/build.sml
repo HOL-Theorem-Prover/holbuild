@@ -701,10 +701,11 @@ fun machine_plan_command json holdir maxheap jobs args =
           SOME path => emit (HolbuildCliMachinePlan.incremental holdir flags request jobs path)
         | NONE =>
       let
+        val config_snapshot = HolbuildCliMachinePlan.local_config_snapshot ()
         val tc = HolbuildCliMachinePlan.toolchain NONE holdir NONE flags
         val theories = RunClient.toolchain_theories (#holdir tc)
         fun write project key planned =
-          emit (HolbuildCliMachinePlan.render request tc theories project key planned)
+          emit (HolbuildCliMachinePlan.render request tc theories project key config_snapshot planned)
         fun empty project key = write project key NONE
         val selection =
           if run_mode then
