@@ -919,3 +919,15 @@ if [[ -e $completion_family ]]; then
   cat "$tmpdir/completion-sweep.log" >&2
   exit 1
 fi
+
+sparse "$completion_family/marker" 2
+status=0
+HOLBUILD_CACHE=$completion_cache "$HOLBUILD_BIN" --remote-cache "$remote_url" exec-action "$absent" \
+  --result "$tmpdir/result" --cache-limit-gb 10 --cache-reserve-gb 1 --cache-min-free-gb 1000000 \
+  > "$tmpdir/completion-action.log" 2>&1 || status=$?
+[[ $status -eq 4 ]] || { cat "$tmpdir/completion-action.log" >&2; exit 1; }
+assert_floor_handled "$completion_cache"
+kept "$completion_family" "a completion family during an ordinary action sweep"
+HOLBUILD_CACHE=$completion_cache "$HOLBUILD_BIN" exec-action --sweep-only \
+  --cache-limit-gb 10 --cache-reserve-gb 1 --cache-min-free-gb 1000000 > "$tmpdir/completion-floor.log" 2>&1
+evicted "$completion_family" "a completion family below the free-space floor after an ordinary sweep"

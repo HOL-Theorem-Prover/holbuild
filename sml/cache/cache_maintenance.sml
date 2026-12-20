@@ -399,10 +399,6 @@ fun cache_roots strict include_completions cache =
   let
     fun tree name path = {name = name, id = fn () => cache_root_id path, measure = fn () => cache_root_bytes strict path}
     val store = Checkpoints.share_store cache
-    fun store_id () =
-      cache_root_id store ^
-      (if include_completions andalso File.path_exists (Checkpoints.completed_proofs_store store)
-       then "+completions" else "")
     fun store_bytes () =
       if include_completions then cache_root_bytes strict store
       else cache_root_measure false (fn path =>
@@ -426,7 +422,7 @@ fun cache_roots strict include_completions cache =
              sum (map HolbuildHolSharedCache.entry_dir_for_key (HolbuildHolSharedCache.toolchain_keys strict))
       end
   in
-    [{name = "store", id = store_id, measure = store_bytes},
+    [{name = "store", id = fn () => cache_root_id store, measure = store_bytes},
      {name = "toolchain", id = toolchain_id, measure = toolchain_bytes},
      tree "actions" (HolbuildCache.actions_dir cache), tree "blobs" (HolbuildCache.blobs_dir cache),
      tree "modules" (HolbuildCache.theory_modules_dir cache)]
@@ -581,7 +577,9 @@ fun enforce_worker_cache_cap {pinned_module_stores, evict_checkpoints, include_c
     val target = limit_bytes - reserve_bytes
     (* Releases before the theory-modules root keep their four-root stamp in
        worker-cache-cap.state, so a host running both doesn't thrash either. *)
-    val state_path = Path.concat(HolbuildCache.locks_dir cache, "worker-cache-cap-v3.state")
+    val state_file =
+      if include_completions then "worker-cache-cap-dedicated-v3.state" else "worker-cache-cap-v3.state"
+    val state_path = Path.concat(HolbuildCache.locks_dir cache, state_file)
     val state_header = "holbuild-worker-cache-cap-v3"
     (* Bytes to evict to bring the disk back over the floor with an 8 GiB
        buffer, or 0 when it is over. *)
