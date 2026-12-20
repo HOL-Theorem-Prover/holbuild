@@ -372,13 +372,24 @@ fun finish_declaration finished =
 fun end_declaration () = finish_declaration true
 fun abort_declaration () = finish_declaration false
 
-fun finish_declarations () =
+fun finish_declarations_with read_parents =
   if not (recording ()) orelse !declaration_evidence_closed then ()
   else
     (abort_declaration ();
-     declaration_row (fn () => "final-parents" :: parents ());
+     declaration_row (fn () => "final-parents" :: read_parents ());
      declaration_row (fn () => ["complete"]);
      declaration_evidence_closed := true)
+
+fun finish_declarations () = finish_declarations_with parents
+
+fun finish_edit_declarations report =
+  let
+    val rows = parents ()
+    val read_parents = if isSome (!declaration) then parents else fn () => rows
+  in
+    report rows;
+    finish_declarations_with read_parents
+  end
 
 fun record_save f =
   if not (Option.isSome (!declaration)) then f ()
