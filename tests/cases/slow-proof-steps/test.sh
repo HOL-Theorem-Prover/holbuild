@@ -78,7 +78,8 @@ import json
 import sys
 actions = [dict(theory=name, input_key=name, log_sha256=sha)
            for name, sha in (("before", "1" * 64), ("missing", "0" * 64),
-                             ("cached", None), ("after", "2" * 64))]
+                             ("cached", None), ("after", "2" * 64),
+                             ("failed-without-log", "1" * 64))]
 with open(sys.argv[1], "w") as output:
     json.dump(dict(state="done", actions=actions), output)
 PY
@@ -89,7 +90,7 @@ require_grep '^before@before' "$tmpdir/fetched.tsv"
 require_grep '^after@after' "$tmpdir/fetched.tsv"
 require_grep 'timings unavailable: missing@missing (curl exited 22:' "$tmpdir/fetched-coverage.log"
 require_grep 'timings unavailable: cached@cached' "$tmpdir/fetched-coverage.log"
-require_grep '2/4 logs instrumented' "$tmpdir/fetched-coverage.log"
+require_grep '3/5 logs instrumented' "$tmpdir/fetched-coverage.log"
 
 cat > "$tmpdir/batch-retry.json" <<'JSON'
 {"state":"done","actions":[
@@ -112,6 +113,7 @@ cat > "$tmpdir/batch-failed.json" <<'JSON'
 {"state":"failed","actions":[
   {"theory":"new-failure","input_key":"new-failure","state":"failed","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444"},
   {"theory":"after","input_key":"after","state":"failed","last_failure":"tactic-timeout","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+  {"theory":"failed-without-log","input_key":"failed-without-log","state":"failed","last_failure":"proof","timings":{"rebuilt":0},"log_sha256":null},
   {"theory":"before","input_key":"before","state":"done","timings":{"rebuilt":0},"log_sha256":null,"previous_execution_log_missing":true},
   {"theory":"evicted","input_key":"evicted","state":"failed","last_failure":null,"timings":{"rebuilt":0},"log_sha256":null,"previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}
 ]}
@@ -123,6 +125,8 @@ require_grep $'^new-failure@new-failure\tslow_failure\t0\tstep\tfailed\t' "$tmpd
 require_grep $'^after@after\tslow_failure\t0\tstep\tfailed\t' "$tmpdir/failed.tsv"
 require_no_grep $'^after@after\tslow_success\t' "$tmpdir/failed.tsv"
 require_no_grep '^before@before' "$tmpdir/failed.tsv"
+require_no_grep '^failed-without-log@failed-without-log' "$tmpdir/failed.tsv"
+require_grep '^timings unavailable: failed-without-log@failed-without-log' "$tmpdir/failed-coverage.log"
 require_grep $'^evicted@evicted\tslow_success\t' "$tmpdir/failed.tsv"
 
 cat > "$tmpdir/batch-cancelled.json" <<'JSON'

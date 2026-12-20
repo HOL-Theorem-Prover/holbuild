@@ -161,9 +161,12 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
 
     fun report_failed_theory ({input_key, kind, ...} : HolbuildRemoteExec.action_failure) =
       Option.app (fn node =>
-        let val name = HolbuildBuildPlan.logical_name node
+        let
+          val name = HolbuildBuildPlan.logical_name node
+          val confirmed = if kind = HolbuildRemoteExec.cache_evicted
+                          then SOME {kind = "internal", source_file = NONE} else NONE
         in HolbuildStatus.report_remote_failure (Base.status_identity node)
-             (HolbuildStatus.inferred_failure (worker_failure name kind) HolbuildStatus.no_debug_artifacts)
+             {message = worker_failure name kind, artifacts = HolbuildStatus.no_debug_artifacts, confirmed = confirmed}
         end) (node_with_input_key input_key)
 
     fun follow_live has_carried_log batch_keys batch_id =

@@ -2250,6 +2250,38 @@ for outcome in evicted-cache cancelled disconnected missed-hashless; do
   fi
 done
 
+# A second terminal eviction of the same key fails without another retry.
+n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+first_batch=b$((n + 1))
+replacement=b$((n + 2))
+{
+  record_action "$key" rxf:BTheory done null "$first_sha" '{"rebuilt":1}'
+  record_action "$key" rxf:BTheory failed null "" '{"rebuilt":1}' "$first_sha" previous_execution_log_sha256
+  printf '{"type":"batch","state":"failed","failure":"resubmit: rxf:BTheory (theory %s) is not in the cache after it built"}\n' "$key"
+} > "$state/$first_batch.events"
+cp "$state/$first_batch.events" "$state/$replacement.events"
+rm -f "$local_log"
+eviction_status=0
+(cd "$project" && HOLBUILD_COMMAND_RECORD=$tmpdir/eviction-record.json exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
+   "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" --json build --remote-exec "$coordinator" \
+   --remote-only --force=theory BTheory) > "$tmpdir/terminal-eviction.log" 2>&1 || eviction_status=$?
+expect_exit terminal-eviction 75 "$eviction_status"
+rm "$state/$first_batch.events" "$state/$replacement.events"
+require_grep_count 1 'resubmitting' "$tmpdir/terminal-eviction.log"
+cmp "$tmpdir/resubmitted-first.log" "$local_log"
+python3 - "$tmpdir/terminal-eviction.log" "$tmpdir/eviction-record.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as events:
+    event, = (row for row in map(json.loads, (line for line in events if line.startswith("{")))
+              if row["event"] == "node_failed")
+with open(sys.argv[2]) as record:
+    failure, = json.load(record)["failures"]
+assert event["target"] == failure["theory"] == "BTheory", (event, failure)
+assert event["failure"]["kind"] == failure["kind"] == "internal", (event, failure)
+PY
+
 if [[ $(uname -s) == Linux ]]; then
   cc -shared -fPIC -Wall -Wextra -Werror \
     "$SCRIPT_DIR/../../fixtures/fail_reattach_pipe.c" -ldl -o "$tmpdir/fail-reattach-pipe.so"
