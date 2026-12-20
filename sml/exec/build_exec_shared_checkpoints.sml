@@ -468,6 +468,7 @@ sig
   val inputs : {edit_goal_differences : bool option} -> string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
   val edit_dependencies : slot -> {input_key : string, source_hash : string} -> HolbuildDependencies.t option
   val state_modules : state -> TheoryActions.module_reference list
+  val context_modules_available : string -> string -> state -> bool
   val assemble : inputs -> {source_hash : string, source_size : Position.int} ->
                  {input_key : string, action_text : string, spec : string}
   val with_record : slot -> (record -> 'a) -> 'a option
@@ -735,6 +736,12 @@ struct
 
   fun context_files_available store family (context : state) =
     List.all (fn (_, sha) => CheckpointStorage.file_exists (TheoryActions.store_path store family sha)) (#files context)
+
+  fun context_modules_available store family (context : state) =
+    let
+      val {restored, ...} = TheoryActions.checked_context_ancestry (TheoryActions.store_path store family) (#files context)
+    in List.all TheoryActions.module_file_has_id (TheoryActions.chain_module_ids (rev restored)) end
+    handle Fail _ => false | OS.SysErr _ => false
 
   fun matching_contexts store (prior as {contexts, family, ...} : record)
                         {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeouts} =
@@ -1006,7 +1013,8 @@ struct
       fun same_boundary (state : state) = #boundary state = #boundary declaration
       fun retain (record as {family, contexts, declarations, ...} : record) =
         if #attempt record <> attempt orelse
-           List.exists (fn state => same_boundary state andalso context_files_available store family state) contexts then NONE
+           List.exists (fn state => same_boundary state andalso context_files_available store family state andalso
+             context_modules_available store family state) contexts then NONE
         else
           let
             val publish = TheoryActions.checkpoint_publisher store family base
