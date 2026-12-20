@@ -327,6 +327,15 @@ class HostTracker:
             return lease if lease.room_active else None
         return self.restored_leases.get(token)
 
+    def refresh_finishing_worker(self, token: UUID, clock: Callable[[], datetime]) -> None:
+        lease = self.room_lease(token)
+        if lease is None or lease.host is None:
+            return
+        kind = lease.kind or "ordinary"
+        sighting = self._sightings(kind).get(lease.host, {}).get(lease.worker)
+        if sighting is not None:
+            self.seen(lease.host, lease.worker, list(sighting.tiers), clock, kind=kind)
+
     def revoked_room(self, token: UUID, now: datetime) -> FinishingAction | None:
         return next((
             action for action in self.finishing.values()

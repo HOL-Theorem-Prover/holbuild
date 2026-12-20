@@ -902,6 +902,25 @@ async def test_edit_short_local_claim_leaves_call_available_on_another_replica(
     assert lease.status_code == 200 and lease.json()["call_id"] == call_id
 
 
+@pytest.mark.parametrize("kind", ["ordinary", "check"])
+async def test_edit_finishing_worker_can_claim_the_next_edit(http, cache, coordinator: Coordinator, kind: str) -> None:
+    clock = coordinator.clock
+    coordinator.clock = lambda: clock() - timedelta(seconds=20)
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "seed", checkout=checkout)
+    worker = "source-worker" if kind == "ordinary" else "check-worker"
+    call_id = await start_call(http, edit_request(point, checkout))
+    lease = await call_claim(http, kind=kind, worker=worker, accept_edits=True)
+    assert lease.status_code == 200 and lease.json()["call_id"] == call_id
+    coordinator.clock = clock
+    assert (await finish(http, call_id, lease.json()["attempt_token"], "failed")).status_code == 200
+    next_id = await start_call(http, edit_request(point, checkout))
+    receipt = await http.get(f"/v1/calls/{next_id}/receipt", headers=CLIENT)
+    assert receipt.status_code == 409, receipt.text
+    next_lease = await call_claim(http, kind=kind, worker=worker, accept_edits=True)
+    assert next_lease.status_code == 200 and next_lease.json()["call_id"] == next_id
+
+
 async def test_edit_down_target_refuses_with_only_local_listener(http, cache, coordinator: Coordinator) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "seed", checkout=checkout)
