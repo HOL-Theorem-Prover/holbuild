@@ -331,8 +331,7 @@ _scan_anchor = sa.and_(
         & (sa.func.jsonb_extract_path_text(_control, "cancel_requested").is_distinct_from("true"))
     ),
     ~_superseded_edit,
-    ~_superseded_build,
-    ~_superseded_by_peer,
+    sa.case((_scan, ~_superseded_build & ~_superseded_by_peer), else_=True),
 )
 _verdict_anchor = sa.and_(
     ~_scan,

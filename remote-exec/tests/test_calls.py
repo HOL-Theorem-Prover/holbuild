@@ -185,8 +185,10 @@ async def test_ready_scan_point_can_run_before_its_edit_verdict(
     ordinary = point.request("fixture").splitlines()[1].removeprefix("handle=")
     handle = ordinary.replace("\tfamily=probe-", "\tkind=scan-failed\tfamily=probe-scan-")
     handle = handle.replace(f"\tpoint={point.file}", f"\tpoint={spec('second failure')}")
-    await frame(point, 1, "edit-failure", {"theorem": "second", "assumed": ["first"]})
-    await frame(point, 2, "edit-point-ready", {"failure_index": 1, "handle": handle, "local_spec": True})
+    await frame(point, 1, "edit-failure", {"theorem": "first", "assumed": []})
+    await frame(point, 2, "edit-point-ready", {"failure_index": 0, "handle": ordinary, "local_spec": True})
+    await frame(point, 3, "edit-failure", {"theorem": "second", "assumed": ["first"]})
+    await frame(point, 4, "edit-point-ready", {"failure_index": 1, "handle": handle, "local_spec": True})
 
     def request(chosen: str = handle, owner: str = checkout) -> str:
         return point.request(str(uuid4())).replace(ordinary, chosen) + f"checkout={owner}\n"
@@ -199,6 +201,12 @@ async def test_ready_scan_point_can_run_before_its_edit_verdict(
     await stale(request(handle.replace(f"gen={point.deps}", f"gen={spec('unready')}")))
     invalid = await http.post("/v1/calls", content=request(handle.replace(f"\tgen={point.deps}", "")), headers=CLIENT)
     assert invalid.status_code == 422
+
+    first = await start_call(http, request(ordinary))
+    first_offer = await call_claim(http)
+    first_grant = first_offer.json()
+    assert first_grant["call_id"] == first and first_grant["local_spec"]
+    (await finish(http, first, first_grant["attempt_token"])).raise_for_status()
 
     query = request()
     admitted = await start_call(http, query)
@@ -232,7 +240,7 @@ async def test_ready_scan_point_can_run_before_its_edit_verdict(
         )
         (await finish(http, p.batch, p.attempt)).raise_for_status()
 
-    await verdict(point, 3)
+    await verdict(point, 5)
     if superseder == "edit":
         newer = await edit("newer edit", input_key(seed.name), seed.attempt)
         await verdict(newer, 1)
@@ -263,6 +271,8 @@ async def test_ready_scan_point_can_run_before_its_edit_verdict(
         await claim_newer_build(http, checkout)
     await stale(request())
     assert (await call_claim(http)).status_code == 204
+    ordinary_again = await http.post("/v1/calls", content=request(ordinary), headers=CLIENT)
+    assert ordinary_again.status_code == {"edit": 409, "build": 201, "ahead": 201, "peer": 201}[superseder]
 
 
 async def claim_newer_build(http: httpx.AsyncClient, checkout: str) -> None:
