@@ -511,10 +511,13 @@ nodes. Separate holbuild processes must not concurrently mutate the same project
 `.holbuild/`; build and heap commands take a coarse project write lock with an
 owner file for diagnostics. If the lock owner is on the same host and its recorded
 process no longer exists, holbuild removes the stale lock and retries. The machine
-commands (`plan --json` and `run-theory`) instead hold that lock shared, so several
+commands that use a checkout (`plan --json` without `--base-slice` and
+`run-theory`) hold that lock shared, so several
 can run against one checkout while no build does. They plan one at a time under a
 planner lock, run each theory under its own lock and claim extra outputs under the
-registry lock. `run-theory` runs offline: its
+registry lock. `plan --json --base-slice` reads the supplied snapshot without
+taking either project lock and requires the snapshot to stay stable while it
+runs. `run-theory` runs offline: its
 dependencies come from the checkout and the local cache only. The default
 job count may come from local config or CPU detection because HOL/PolyML heaps can
 be memory-heavy and path-sensitive artifact installs need conservative discipline.

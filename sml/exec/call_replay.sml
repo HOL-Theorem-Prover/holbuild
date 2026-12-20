@@ -167,7 +167,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
     val generation = Base.probe_attempt_id ()
     val _ = Actions.write_probe_config policy false action
       {probe_config = Path.concat (stage, Base.probe_config_file), probe_store = store,
-       probe_points_dir = points, family = family, source_hash = file,
+       probe_points_dir = points, family = family, scan_family = "", scan_started = "", source_hash = file,
        probe_inputs = generation, plumbing = [], depth = "", boundaries = boundaries,
        termination_diagnostics = termination_diagnostics,
        probe_attempt = if isSome remote then generation else attempt,

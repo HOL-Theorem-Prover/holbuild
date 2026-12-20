@@ -110,18 +110,28 @@ def plan(file):
     lines = (temp / file).read_text().splitlines()
     assert len(lines) == 1, lines
     graph = json.loads(lines[0])
-    assert set(graph) == {"api_version", "minimum_version", "toolchain", "nodes"}
-    assert graph["api_version"] == 1
+    assert set(graph) == {"api_version", "type", "minimum_version", "toolchain", "request",
+                          "nodes", "records", "entry_sources", "guards", "load_index", "pipeline_switch", "config_environment",
+                          "slice_compatible"}
+    assert graph["api_version"] == 2 and graph["type"] == "plan" and graph["slice_compatible"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", graph["minimum_version"])
     toolchain = graph["toolchain"]
-    assert set(toolchain) == {"git", "rev", "kernel", "theory_key", "exact_key", "base_state", "theories"}
+    assert set(toolchain) == {"git", "rev", "kernel", "theory_key", "exact_key", "base_state", "heap_runtime",
+                              "analysis_key", "theories"}
     assert toolchain["theories"] == theories
-    for name in ("theory_key", "exact_key", "base_state"):
+    for name in ("theory_key", "exact_key", "base_state", "analysis_key"):
         assert re.fullmatch(r"[0-9a-f]{64}", toolchain[name])
     nodes = graph["nodes"]
+    records = {row["key"]: row for row in graph["records"]}
+    assert len(records) == len(graph["records"])
+    for row in records.values():
+        assert set(row["edges"]) <= records.keys()
+        for entry in [row["facts"]["file"], *row["extra_inputs"]]:
+            assert re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+            assert all(part not in ("", ".", "..") for part in entry["path"].split("/")), entry
     for node in nodes:
-        assert set(node) == {"id", "stem", "input_key", "self_key", "deps_key",
-                             "run_contract", "target", "edges", "pipeline", "reuse", "sources", "extra_inputs",
+        assert set(node) == {"key", "id", "stem", "input_key", "self_key", "deps_key", "run_contract",
+                             "target", "edges", "pipeline", "reuse", "libraries", "preload_order_lines",
                              "descriptor"}
         assert node["descriptor"].splitlines()[0] == "holbuild-theory-descriptor-v1"
         assert set(node["reuse"]) == {"proof_timeout", "extra_outputs", "require_trace"}
@@ -129,10 +139,9 @@ def plan(file):
         assert all(0 <= index < len(nodes) for index in node["edges"])
         for name in ("input_key", "self_key", "deps_key", "run_contract"):
             assert re.fullmatch(r"[0-9a-f]{64}", node[name])
-        for entry in node["sources"] + node["extra_inputs"]:
-            assert re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
-        for path in [node["stem"]] + [x["path"] for x in node["sources"] + node["extra_inputs"]]:
-            assert all(part not in ("", ".", "..") for part in path.split("/")), path
+        assert all(part not in ("", ".", "..") for part in node["stem"].split("/"))
+        assert records[node["key"]]["input_key"] == node["input_key"]
+        assert all(records[key]["kind"] in ("sml", "sig") for key in node["libraries"])
     return {n["id"]: n for n in nodes}, nodes
 
 initial, order = plan("plan.json")
@@ -162,12 +171,23 @@ assert {name for name, node in initial.items() if node["target"]} == {"ChildTheo
 assert {name for name, node in timeout.items() if node["target"]} == {"MiddleTheory"}
 assert timeout["ParentTheory"]["reuse"]["proof_timeout"] == 25
 assert [order[i]["id"] for i in initial["ChildTheory"]["edges"]] == ["MiddleTheory"]
-assert {x["path"] for x in initial["ParentTheory"]["sources"]} == {
-    "src/ParentScript.sml", "src/LocalLib.sml", "src/SharedLib.sml"}
+records = {row["key"]: row for row in json.loads((temp / "plan.json").read_text())["records"]}
+
+def files(row):
+    return row["facts"]["file"]["path"], [item["path"] for item in row["extra_inputs"]]
+
+parent = initial["ParentTheory"]
+assert files(records[parent["key"]]) == ("src/ParentScript.sml", ["data/message"])
+assert [files(records[key]) for key in parent["libraries"]] == [
+    ("src/SharedLib.sml", ["data/table"]),
+    ("src/LocalLib.sml", []),
+]
 assert "listRangeTheory" not in initial
-assert initial["ParentTheory"]["extra_inputs"][0]["path"] == "data/message"
-assert {x["path"] for x in initial["ParentTheory"]["extra_inputs"]} == {"data/message", "data/table"}
-assert {x["path"] for x in initial["ChildTheory"]["extra_inputs"]} == {"data/table"}
+child = initial["ChildTheory"]
+assert files(records[child["key"]]) == ("src/ChildScript.sml", [])
+assert [files(records[key]) for key in child["libraries"] if records[key]["extra_inputs"]] == [
+    ("src/SharedLib.sml", ["data/table"]),
+]
 (temp / "parent-key").write_text(changed["ParentTheory"]["input_key"])
 (temp / "middle-key").write_text(changed["MiddleTheory"]["input_key"])
 PY
