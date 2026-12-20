@@ -30,8 +30,10 @@ def advance(process: subprocess.Popen[bytes]) -> None:
     process.stdin.flush()
 
 
-def wait_for(process: subprocess.Popen[bytes], event: str, seen: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 30
+def wait_for(
+    process: subprocess.Popen[bytes], event: str, seen: Callable[[], bool], *, timeout: float = 30
+) -> None:
+    deadline = time.monotonic() + timeout
     while not seen():
         if process.poll() is not None or time.monotonic() >= deadline:
             raise AssertionError(f"worker exited or timed out waiting for {event}")
@@ -91,6 +93,9 @@ def check_race(root: Path) -> None:
     with lease.open("w+b") as old:
         fcntl.lockf(old, fcntl.LOCK_EX)
         with worker(root, "waiter") as waiter, worker(root, "sweeper") as sweeper:
+            wait_for(waiter, "waiter startup", (root / "waiter-ready").exists, timeout=120)
+            wait_for(sweeper, "sweeper startup", (root / "sweeper-ready").exists, timeout=120)
+            advance(waiter)
             wait_for(waiter, "the old lease open", lambda: has_open_inode(waiter, old.fileno()))
             # Keep the waiter on the old descriptor while the sweeper replaces its name.
             waiter.send_signal(signal.SIGSTOP)

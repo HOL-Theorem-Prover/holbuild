@@ -4436,11 +4436,13 @@ class Coordinator:
             completion.peaks.append(
                 records.PeakHint(package, theory, action.profile, result.peak_rss_mb, self._demotes(action, result))
             )
-        await conn.execute(sql.REFRESH_CHILDREN, {"batch_id": batch_id, "keys": [action.input_key]})
+        child_params = {"batch_id": batch_id, "key": action.input_key}
+        if action.action_class == "build":
+            await conn.execute(sql.DECREMENT_CHILDREN, child_params)
+        else:
+            await conn.execute(sql.REFRESH_CHILDREN, {"batch_id": batch_id, "keys": [action.input_key]})
         if action.ahead_batch:
-            refreshed = (
-                await conn.execute(sql.REFRESH_AHEAD_CHILDREN, {"batch_id": batch_id, "key": action.input_key})
-            ).mappings()
+            refreshed = (await conn.execute(sql.DECREMENT_AHEAD_CHILDREN, child_params)).mappings()
             children = list(map(records.AheadChild.model_validate, refreshed))
             if self.settings.ahead_depth == 1:
                 completion.unblocked = any(child.remaining_deps == 0 for child in children)
