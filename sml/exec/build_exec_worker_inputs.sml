@@ -867,8 +867,11 @@ fun remove_resident root (entry as (_, kind)) =
    cutoff and the parent checks; or, when one's .dat hash isn't known
    without its .dat, all are installed and NONE returned, as it is without
    LIGHT. *)
-fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch files (spec : spec_deps) direct mode =
+fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scratch files (spec : spec_deps) direct mode =
   let
+    val count_step = hydrate_step
+    fun trace_step name f = if trace then HolbuildStatus.edit_check_timed name f else f ()
+    fun hydrate_step name f = trace_step name (fn () => count_step name f)
     val light = case mode of Light => true | LightKnown _ => true | _ => false
     val cache = Cache.cache_root ()
     fun library {path, sha256, ...} = {hash = sha256, dst = Base.in_root root path}
@@ -1150,7 +1153,9 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
           let val walked = ref false
               fun walk () =
                 (if !walked then () else
-                   (Stats.phase cache_stats Stats.Walk (fn () => restorable_all record stale); walked := true);
+                   (trace_step "hydrecordwalk" (fn () =>
+                      Stats.phase cache_stats Stats.Walk (fn () => restorable_all record stale));
+                    walked := true);
                  records)
           in (SOME {records = walk, hints = fn () => !hints}, !hints) end
       end
@@ -1176,8 +1181,8 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
       end
     fun write_files () =
       hydrate_step "hydfiles" (fn () =>
-        (Scheduling.transfer_all fetch_file files;
-         List.app write_lib (#libs spec)))
+        (trace_step "hydblobs" (fn () => Scheduling.transfer_all fetch_file files);
+         trace_step "hydlibmanifests" (fn () => List.app write_lib (#libs spec))))
     (* Every path an item writes: two items sharing one would let a kept
        item stand for files another replaced or removed. *)
     fun claim (path, seen) =
@@ -1293,10 +1298,10 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
     end
   end
 
-fun hydrate_spec_deps stats remote = hydrate_spec_deps_from stats (fetch_spec_blob remote) (SOME remote)
+fun hydrate_spec_deps stats remote = hydrate_spec_deps_from false stats (fetch_spec_blob remote) (SOME remote)
 
 fun hydrate_local_run fetch_blob root resident files spec =
-  ignore (hydrate_spec_deps_from NONE fetch_blob NONE root resident [] files spec (fn () => fn _ => false) Full)
+  ignore (hydrate_spec_deps_from false NONE fetch_blob NONE root resident [] files spec (fn () => fn _ => false) Full)
 
 (* The stems of the project objects the build loads: the ones its preload
    names and, through the libraries among them (a library with a signature
@@ -1332,11 +1337,12 @@ fun hydrate_action_root_with stats (remote, edited_source) root resident (spec :
     fun fetch (request as {hash, dst}) =
       case edited_source of
           SOME (sha, text) =>
-            if hash = sha andalso request = source then Base.write_text dst text
+            if hash = sha andalso request = source
+            then HolbuildStatus.edit_check_timed "hydsource" (fn () => Base.write_text dst text)
             else fetch_spec_blob_from remote request
         | NONE => fetch_spec_blob_from remote request
   in
-    hydrate_spec_deps_from stats fetch remote root resident [own_scratch spec]
+    hydrate_spec_deps_from (isSome edited_source) stats fetch remote root resident [own_scratch spec]
       (source :: map file (#inputs spec)) deps
       (fn () => spec_direct_dep spec) mode
   end

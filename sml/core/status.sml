@@ -37,6 +37,7 @@ structure HolbuildStatus : sig
   val json_optional_string_field: string -> string option -> string list
   val json_string_field: string -> string -> string
   val edit_check_timing: string -> LargeInt.int -> unit
+  val edit_check_timed: string -> (unit -> 'a) -> 'a
   val message_stderr: string -> unit
   val message_stdout: string -> unit
   val no_debug_artifacts: debug_artifacts
@@ -539,6 +540,14 @@ fun edit_check_timing event start =
   attempt_record "holbuild-edit-timing-v1 " event (fn () =>
     ["\"start_us\":" ^ LargeInt.toString start,
      "\"end_us\":" ^ LargeInt.toString (Time.toMicroseconds (Time.now ()))])
+
+fun edit_check_timed event f =
+  let
+    val start = Time.toMicroseconds (Time.now ())
+    fun record () = edit_check_timing event start
+  in
+    (f () before record ()) handle e => (record (); raise e)
+  end
 
 type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool}
 
