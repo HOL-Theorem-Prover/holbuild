@@ -461,6 +461,17 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                              raise e)
         val submitted_keys = ref ([] : string list)
         val fast_downloads = Scheduling.start_remote_exec_prefetch build_options project node_with_input_key jobs []
+        fun separate_failure_log logs =
+          let
+            val completed = List.foldl
+              (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
+              (Redblackmap.mkDict String.compare) logs
+          in
+            fn ({input_key, log_sha256, ...} : HolbuildRemoteExec.action_failure) =>
+              case Option.join (Redblackmap.peek (completed, input_key)) of
+                  NONE => false
+                | SOME sha => log_sha256 <> SOME sha
+          end
         fun finish fast skip in_batch batch_id =
           let
             val ((outcome, progress), batch_logs, names, seen_logs, misfit, settled, failure_spans, early) =
@@ -523,6 +534,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                         val build_deferred = not fail_fast andalso not (null (!deferred))
                         val _ = if build_deferred then () else restore_after_failures settled skip
                         val _ = HolbuildHolSharedCache.local_build_needed := false
+                        val separate = separate_failure_log logs
                         fun deferred_errors () =
                           if not build_deferred then []
                           else (submit_deferred settled skip; [])
@@ -530,10 +542,11 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                                     | e => [("theories deferred for early cutoff", e)]
                       in
                         if proof_failure then
-                          proof_failed reason failures (#spans failure_spans) early (fn () => restore_finished_logs true) deferred_errors
+                          proof_failed reason failures separate (#spans failure_spans) early
+                            (fn () => restore_finished_logs true) deferred_errors
                         else
                           (restore_finished_logs true;
-                           List.app report_failed_log failures;
+                           List.app (report_failed_log separate) failures;
                            List.app (fn (_, e) => HolbuildStatus.message_stderr
                                        ("holbuild: remote execution: " ^ Scheduling.build_error_message e ^ "\n"))
                              (deferred_errors ());
@@ -544,19 +557,11 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             | HolbuildRemoteExec.Cancelled (cancelled_logs, _) =>
                 let
                   val reason = batch_status "cancelled"
-                  val completed = List.foldl
-                    (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
-                    (Redblackmap.mkDict String.compare) logs
-                  fun report (log as {input_key, kind, theory, log_sha256} : HolbuildRemoteExec.action_failure) =
-                    let val previous = Option.join (Redblackmap.peek (completed, input_key))
-                    in
-                      if kind = "cancelled" then ()
-                      else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n");
-                      if Option.isSome previous andalso previous <> log_sha256 then
-                        Option.app (fn sha => HolbuildToolchain.time_phase "remote_exec.report"
-                          (fn () => Scheduling.report_batch_log project theory sha)) log_sha256
-                      else report_failed_log log
-                    end
+                  val separate = separate_failure_log logs
+                  fun report (log as {kind, theory, ...} : HolbuildRemoteExec.action_failure) =
+                    (if kind = "cancelled" then ()
+                     else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n");
+                     report_failed_log separate log)
                 in
                   restore_finished_logs false;
                   List.app report cancelled_logs;

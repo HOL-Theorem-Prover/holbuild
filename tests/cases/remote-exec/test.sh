@@ -1951,7 +1951,7 @@ force_a_key=$(action_field "$state/$(batch_ids force-seed).batch" rxf:ATheory 2)
 force_a_log=$project/.holbuild/logs/current/rxf/ATheory/build.log
 force_a_sha=$(seed_worker_log "$tmpdir/finished-ancestor.log" "the worker log for A")
 stopped_a_sha=$(seed_worker_log "$tmpdir/stopped-ancestor.log" "the partial log from A's stopped retry")
-for case in "done done" "cancelled cancelled" "cancelled-requeue cancelled" "cancelled-partial cancelled" "disconnected disconnected"; do
+for case in "done done" "cancelled cancelled" "cancelled-requeue cancelled" "cancelled-partial cancelled" "deadline-partial failed" "disconnected disconnected"; do
   read -r scenario outcome <<< "$case"
   if [[ $outcome == cancelled ]]; then
     expected=1
@@ -1965,16 +1965,21 @@ for case in "done done" "cancelled cancelled" "cancelled-requeue cancelled" "can
     if [[ $scenario == cancelled-requeue ]]; then
       record_action "$force_a_key" rxf:ATheory waiting null "$force_a_sha"
       record_action "$force_a_key" rxf:ATheory cancelled null "$force_a_sha"
-    elif [[ $scenario == cancelled-partial ]]; then
+    elif [[ $scenario == cancelled-partial || $scenario == deadline-partial ]]; then
+      last_failure=null
+      if [[ $scenario == deadline-partial ]]; then last_failure='"deadline"'; fi
       record_action "$force_a_key" rxf:ATheory waiting null "$force_a_sha"
-      record_action "$force_a_key" rxf:ATheory cancelled null "$stopped_a_sha" null "$force_a_sha"
+      record_action "$force_a_key" rxf:ATheory cancelled "$last_failure" "$stopped_a_sha" null "$force_a_sha"
     fi
     record_action "$key" rxf:BTheory done null "$missing_sha" '{"rebuilt":1}'
-    if [[ $outcome != disconnected ]]; then
+    if [[ $outcome == failed ]]; then
+      printf '%s\n' '{"type": "batch", "state": "failed", "failure": "deadline: still running after 12 h"}'
+    elif [[ $outcome != disconnected ]]; then
       printf '{"type": "batch", "state": "%s", "failure": null}\n' "$outcome"
     fi
   } > "$state/$batch.events"
-  rm -f "$force_a_log"
+  stopped_a_log=$project/.holbuild/logs/remote/$stopped_a_sha.log
+  rm -f "$force_a_log" "$stopped_a_log"
   printf 'log from an earlier build\n' > "$local_log"
   log_options=(--force=theory)
   if [[ $outcome != done ]]; then
@@ -1996,9 +2001,9 @@ for case in "done done" "cancelled cancelled" "cancelled-requeue cancelled" "can
   if [[ $scenario == cancelled-requeue ]]; then
     require_grep 'the worker log for A' "$tmpdir/finished-logs-$scenario.log"
     require_grep_count 1 "^GET /cas/$force_a_sha$" "$tmpdir/server/requests.log"
-  elif [[ $scenario == cancelled-partial ]]; then
+  elif [[ $scenario == cancelled-partial || $scenario == deadline-partial ]]; then
     require_grep "the partial log from A's stopped retry" "$tmpdir/finished-logs-$scenario.log"
-    cmp "$tmpdir/stopped-ancestor.log" "$project/.holbuild/logs/remote/$stopped_a_sha.log"
+    cmp "$tmpdir/stopped-ancestor.log" "$stopped_a_log"
   elif [[ $scenario == cancelled ]]; then
     require_no_grep 'the worker log for A' "$tmpdir/finished-logs-$scenario.log"
   fi
