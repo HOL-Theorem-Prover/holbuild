@@ -73,7 +73,7 @@ type action_spec =
    proof_steps : bool, tactic_timeout : real option,
    heavy_tactic_timeout : real option option,
    theorem_checkpoints : bool, checkpoint_target : bool, skip_checkpoints : bool, promote_preload : bool,
-   check_only : bool, no_checkpoint_saves : bool, probe_points : bool,
+   check_only : bool, no_checkpoint_saves : bool, probe_points : bool, goal_differences : bool,
    checkpoint_seconds : real, force : bool, trace_steps : bool,
    pipeline : bool, tool_cache : string option, scratch_inputs : string list, source_load_timing : bool,
    install_dependencies_first : bool, action_text : string}
@@ -251,6 +251,7 @@ fun parse_action_spec bundle text : action_spec =
      check_only = optional_bool "check-only" false,
      no_checkpoint_saves = optional_bool "no-checkpoint-saves" false,
      probe_points = optional_bool "probes-may-follow" false,
+     goal_differences = optional_bool "goal-differences" false,
      checkpoint_seconds =
        (case find_option "checkpoint-seconds" of
             SOME v =>
@@ -324,6 +325,7 @@ fun verify_action_spec_for fleet (spec : action_spec) =
     check (#runtime spec = ProofSetup.runtime_identity ()) "spec is for different holbuild runtime sources";
     check (#kernel (#toolchain spec) = "stdknl") "spec is for a tracing kernel";
     check (not (#trace_steps spec) orelse #proof_steps spec) "trace-steps requires proof-steps";
+    check (not (#goal_differences spec) orelse #proof_steps spec) "goal-differences requires proof-steps";
     check (not (#probe_points spec) orelse (#proof_steps spec andalso not (#no_checkpoint_saves spec)))
       "probes-may-follow requires proof-steps and checkpoint saves";
     check (sha256_text (#deps_key spec)) "deps-key is not a SHA-256";
@@ -471,7 +473,8 @@ fun spec_policy (spec : action_spec) =
                     trknl = false,
                     promote_preload = #promote_preload spec,
                     check_only = #check_only spec,
-                    probe_points = #probe_points spec}
+                    probe_points = #probe_points spec,
+                    goal_differences = #goal_differences spec}
   end
 
 fun spec_action_here (spec : action_spec) source_file : Base.theory_action =

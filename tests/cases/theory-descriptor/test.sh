@@ -177,6 +177,12 @@ target_loads = [text for path, text in warm_artifacts.items() if path.name == "T
 assert all(any(line.endswith(b"/src/generated/OffGraph") for line in text.splitlines()) for text in target_loads)
 assert len(list((cone_root / "loads").glob("*/modules/OffGraph"))) == 1
 
+goal_differences = plan("--goal-differences")
+assert goal_differences["run_contract"] != edited["run_contract"]
+assert run_full(goal_differences, "--goal-differences")[-1]["type"] == "outputs"
+code, events, log = run_saved(goal_differences)
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+
 
 def fallback(node, reason, *args, **options):
     code, events, log = run_saved(node, *args, **options)

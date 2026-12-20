@@ -465,7 +465,7 @@ sig
     {action : Base.theory_action, deps_output_key : string, handles : string list,
      continuations : (int * string) list} -> state list
   val with_slot : string -> string option -> {package : string, relative_path : string} -> (slot -> 'a) -> 'a
-  val inputs : string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
+  val inputs : {edit_goal_differences : bool option} -> string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
   val edit_dependencies : slot -> {input_key : string, source_hash : string} -> HolbuildDependencies.t option
   val state_modules : state -> TheoryActions.module_reference list
   val assemble : inputs -> {source_hash : string, source_size : Position.int} ->
@@ -528,7 +528,7 @@ struct
       CheckpointStorage.with_store_family_lease indexes family (fn () => f {store = store, path = path})
     end
 
-  fun inputs spec_text (spec : WorkerInputs.action_spec) deps : inputs =
+  fun inputs {edit_goal_differences} spec_text (spec : WorkerInputs.action_spec) deps : inputs =
     let
       val (header, _) = WorkerInputs.split_spec_text "action-text" spec_text
       val lines = KV.lines header
@@ -543,6 +543,12 @@ struct
       val (body, option_lines) = split (String.isPrefix "option ") (tl source_and_body)
       val options = List.filter (fn line => not (String.isPrefix "option scratch-input=" line orelse
                                                 String.isPrefix "option source-load-timing=" line)) option_lines
+      val options =
+        case edit_goal_differences of
+            NONE => options
+          | SOME enabled =>
+              List.filter (not o String.isPrefix "option goal-differences=") options @
+              (if enabled then [Remote.goal_differences_option] else [])
       val timing = List.filter (String.isPrefix "option source-load-timing=") option_lines
       val {git, rev = revision, kernel} = #toolchain spec
       val source = "source " ^ #package spec ^ " " ^ #path (#source spec)
@@ -978,7 +984,8 @@ struct
              not (matches_request prior heap_key (#runtime spec)) then NONE
           else Option.mapPartial (fn previous => with_record_paths store prior (fn paths =>
             if List.all CheckpointStorage.file_exists paths then
-              (write_index path generation (SOME (inputs spec_text spec (#deps previous))) prior;
+              (write_index path generation
+                 (SOME (inputs {edit_goal_differences = NONE} spec_text spec (#deps previous))) prior;
                SOME prior)
             else NONE)) (#inputs prior)))
     in

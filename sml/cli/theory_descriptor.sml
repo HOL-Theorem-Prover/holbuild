@@ -66,14 +66,16 @@ struct
   fun run_contract_lines (Proof.CheckpointPolicy
         {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target, checkpoint_seconds,
          proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl,
-         promote_preload, check_only, probe_points, ...}) =
-    let val bool = Proof.bool_text
+         promote_preload, check_only, probe_points, goal_differences, ...}) =
+    let
+      val bool = Proof.bool_text
+      val goal_format = if goal_differences then ["goal-differences"] else []
     in
       ["holbuild-run-contract-v1", bool checkpoint, bool theorem_checkpoints,
        bool checkpoint_saves, bool (checkpoint andalso checkpoint_saves andalso checkpoint_target),
        Real.toString checkpoint_seconds, bool proof_steps, Cache.timeout_text tactic_timeout,
        Cache.timeout_text heavy_tactic_timeout, bool trace_steps, bool repl_on_failure, bool trknl,
-       bool promote_preload, bool check_only, bool probe_points]
+       bool promote_preload, bool check_only, bool probe_points] @ goal_format
     end
 
   fun run_contract policy = Hash.string_sha256 (HolbuildKVCodec.render (run_contract_lines policy))
@@ -192,14 +194,18 @@ struct
         | timeout value = SOME (time value)
       val policy =
         case lines of
-            ["holbuild-run-contract-v1", checkpoint, theorems, saves, target, seconds, steps, normal, heavy,
-             trace, repl, trknl, promote, check_only, probes] =>
+            "holbuild-run-contract-v1" :: checkpoint :: theorems :: saves :: target :: seconds ::
+            steps :: normal :: heavy :: trace :: repl :: trknl :: promote :: check_only :: probes :: goal_format =>
               Proof.CheckpointPolicy
                 {checkpoint = b checkpoint, theorem_checkpoints = b theorems,
                  checkpoint_saves = b saves, checkpoint_target = b target, checkpoint_seconds = time seconds,
                  proof_steps = b steps, tactic_timeout = timeout normal, heavy_tactic_timeout = timeout heavy, scan_failures = NONE,
                  trace_steps = b trace, repl_on_failure = b repl, trknl = b trknl,
-                 promote_preload = b promote, check_only = b check_only, probe_points = b probes}
+                 promote_preload = b promote, check_only = b check_only, probe_points = b probes,
+                 goal_differences = (case goal_format of
+                     [] => false
+                   | ["goal-differences"] => true
+                   | _ => bad "run contract goal format")}
           | _ => bad "run contract"
     in if run_contract_lines policy = lines then policy else bad "run contract" end
 
