@@ -448,6 +448,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                doesn't overlap the span analysis; its results stay readable. *)
             val _ = #stop failure_spans ()
             fun batch_status reason = batch_reason batch_id reason progress
+            fun restore_finished_logs require_marked = HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
+              Scheduling.restore_finished_build_logs {require_marked = require_marked} build_options project plan keys logs)
           in
           case outcome of
               HolbuildRemoteExec.Done =>
@@ -483,8 +485,6 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                         val build_deferred = not fail_fast andalso not (null (!deferred))
                         val _ = if build_deferred then () else restore_after_failures settled skip
                         val _ = HolbuildHolSharedCache.local_build_needed := false
-                        fun restore_finished_logs () = HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
-                          Scheduling.restore_finished_build_logs build_options tc project plan keys toolchain_key logs)
                         fun deferred_errors () =
                           if not build_deferred then []
                           else (submit_deferred settled skip; [])
@@ -492,9 +492,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                                     | e => [("theories deferred for early cutoff", e)]
                       in
                         if proof_failure then
-                          proof_failed reason failures (#spans failure_spans) early restore_finished_logs deferred_errors
+                          proof_failed reason failures (#spans failure_spans) early (fn () => restore_finished_logs true) deferred_errors
                         else
-                          (restore_finished_logs ();
+                          (restore_finished_logs true;
                            List.app report_failed_log failures;
                            List.app (fn (_, e) => HolbuildStatus.message_stderr
                                        ("holbuild: remote execution: " ^ Scheduling.build_error_message e ^ "\n"))
@@ -506,6 +506,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             | HolbuildRemoteExec.Cancelled (cancelled_logs, _) =>
                 let val reason = batch_status "cancelled"
                 in
+                  restore_finished_logs false;
                   List.app (fn (log as {kind, theory, ...} : HolbuildRemoteExec.action_failure) =>
                               (if kind = "cancelled" then ()
                                else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n");

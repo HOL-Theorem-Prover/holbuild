@@ -689,7 +689,8 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   spec (a forced, traced or untimed copy of a plain build) is not held: that
   build can't finish it. When that build succeeds, the coordinator marks the
   waiting and ready copies of the action with its spec in other running
-  batches done, with its log, and releases their children; once it fails or
+  batches done, with its execution log if it has one, and releases their children. Cache-hit
+  diagnostics stay on the reporting action until it is requeued. Once the build fails or
   its lease expires, they are claimable again and waiting claims are woken. A
   build claim locks its key and spec until it commits and rechecks for a live
   lease, so two batches claiming one key and spec at the same moment lease it
@@ -697,7 +698,7 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   A heartbeat or completion with an expired token is refused, and the
   completion is dropped. A batch that ends (cancelled, or failed for good)
   revokes its leases: their heartbeats are refused at once, and for a lease's
-  length a completion still records the stopped action's log and any checked
+  length a completion still records the stopped action's execution log and any checked
   file and dependency digests supplied for its proof point. The action keeps
   its terminal status. Since a worker may run an action twice after a network
   partition, nothing depends on exactly-once execution: a second run finds the

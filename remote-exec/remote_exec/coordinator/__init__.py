@@ -5714,11 +5714,8 @@ class Coordinator:
         """Send a done action back to waiting, to be built again. In a batch that loads ahead, the actions claimed
         ahead of it lose their leases and wait, without the attempt counting (REVOKE_AHEAD)."""
         requeued = await conn.execute(
-            sa.text(
-                "UPDATE actions SET state = 'waiting', ready_at = NULL, display_timings = display_timings - 'proof_attempt' "
-                "WHERE batch_id = :batch_id AND input_key = :input_key AND state = 'done'"
-            ),
-            {"batch_id": batch_id, "input_key": input_key},
+            sql.REQUEUE_PARENT,
+            {"of_batch": batch_id, "parent_key": input_key},
         )
         if requeued.rowcount:
             await records.queue_changes(conn, batch_id, "requeued", [records.QueueChange(input_key, "waiting")])

@@ -442,6 +442,7 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
     val names = ref (Binarymap.mkDict String.compare)
     val retried = ref (Binaryset.empty String.compare)
     val memory_retries = ref (Binarymap.mkDict String.compare)
+    val warned_missing_logs = ref (Binaryset.empty String.compare)
     val ran = ref (Binaryset.empty String.compare)
     val holds = ref (Binarymap.mkDict String.compare)
     (* Each action's last state and deps_heap: a stopped action's dependency
@@ -449,6 +450,13 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
     val heap_lines = ref (Binarymap.mkDict String.compare)
     fun name key = Option.getOpt (Binarymap.peek (!names, key), key)
     fun report key suffix = HolbuildStatus.message_stderr ("holbuild: remote " ^ name key ^ ": " ^ suffix ^ "\n")
+    fun warn_missing_log key =
+      if Binaryset.member (!warned_missing_logs, key) then ()
+      else
+        (warned_missing_logs := Binaryset.add (!warned_missing_logs, key);
+         HolbuildStatus.message_stderr
+           ("holbuild: warning: could not fetch the remote build log for " ^ name key ^
+            " (the worker reported no log hash)\n"))
     fun ordered_actions select =
       let
         fun add (key, (position, status, _), results) =
@@ -523,14 +531,10 @@ fun follow_reporting report_events url batch_id (on_change : string * string * s
                else names := Binarymap.insert (!names, key, action_name));
               if state_changed then changed := true else ();
               if report_events andalso (state_changed orelse new_memory_retry) then
-                (report_action line (theory, reported_state, failure, detail,
-                   (case memory_attempt of NONE => attempts | SOME _ => memory_attempt), log);
-                 if rebuilt = SOME 1 andalso log = NONE then
-                   HolbuildStatus.message_stderr
-                     ("holbuild: warning: could not fetch the remote build log for " ^ action_name ^
-                      " (the worker reported no log hash)\n")
-                 else ())
+                report_action line (theory, reported_state, failure, detail,
+                  (case memory_attempt of NONE => attempts | SOME _ => memory_attempt), log)
               else ();
+              if report_events andalso rebuilt = SOME 1 andalso log = NONE then warn_missing_log key else ();
               if Option.map (fn (_, status, detail) => (status, detail)) previous = SOME (status, detail) then ()
               else
                 (sequence := !sequence + 1;

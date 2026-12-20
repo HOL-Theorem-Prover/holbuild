@@ -52,6 +52,25 @@ RETURNING c.input_key, c.state, (
 ) AS old_state
 """)
 
+# A done cache hit can leave a journal hash. Only execution logs belong to the requeued attempt's history.
+REQUEUE_PARENT = (
+    r.actions.update()
+    .where(
+        r.action_batch == sa.bindparam("of_batch", type_=r.uuid),
+        r.action_key == sa.bindparam("parent_key", type_=r.string),
+        r.action_state == "done",
+    )
+    .values(
+        state="waiting",
+        ready_at=None,
+        display_timings=r.action_display_timings.op("-")(sa.cast("proof_attempt", r.string)),
+        log_sha256=sa.case(
+            (sa.func.jsonb_extract_path_text(r.actions.c.timings, "rebuilt") == "0", sa.null()),
+            else_=r.action_log,
+        ),
+    )
+)
+
 
 # The waiting actions whose parents are all done, with each parent's input and action-cache keys, of every batch
 # or of one; see Coordinator.release. Two statements, so the database plans the one-batch read by its batch.

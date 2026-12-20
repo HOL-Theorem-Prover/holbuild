@@ -3597,15 +3597,23 @@ async def test_a_final_failure_without_a_log_gives_its_detail_in_the_batch_failu
     assert (action["last_failure"], action["log_sha256"], action["failure_detail"]) == ("spec-rejected", None, untrusted)
 
 
-async def test_missing_parent_in_the_batch_is_requeued(http: httpx.AsyncClient, cache: FakeCache) -> None:
+@pytest.mark.parametrize("parent_status", ["built", "cached"])
+async def test_missing_parent_in_the_batch_is_requeued(
+    http: httpx.AsyncClient, cache: FakeCache, parent_status: str,
+) -> None:
     batch_id = await submit(http, ["a", "b"], [("b", "a")])
-    await build(http, cache, "a")
+    parent = await claim_named(http, "a")
+    cache.keys.add(ac_key("a"))
+    parent_result = result("a", parent_status, phase_ms=f"rebuilt:{int(parent_status == 'built')}")
+    assert (await complete(http, parent, parent_result)).status_code == 200
     token = await claim_named(http, "b")
 
     cache.keys.discard(ac_key("a"))  # evicted after the readiness check
     record = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
     assert (await complete(http, token, record)).status_code == 200
     assert await states(http, batch_id) == {"a": "ready", "b": "waiting"}
+    requeued = next(a for a in (await batch(http, batch_id))["actions"] if a["theory"] == "pkg:a")
+    assert requeued["log_sha256"] == ("a" * 64 if parent_status == "built" else None)
 
     await build(http, cache, "a")
     await build(http, cache, "b")

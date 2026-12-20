@@ -1823,11 +1823,12 @@ fun report_batch_log project theory log_sha256 =
 fun marked_node options project node =
   ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
 
+fun warn_missing_build_log node =
+  Base.warn ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node)
+
 fun fetch_optional_build_log project node sha =
   let
-    fun warn () =
-      (Base.warn ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node);
-       NONE)
+    fun warn () = (warn_missing_build_log node; NONE)
   in
     (case fetch_remote_build_log project node sha of
          SOME path => SOME path
@@ -1839,7 +1840,7 @@ fun fetch_optional_build_log project node sha =
   end
 
 (* A passing theory's log can still report a proof step that needed a retry. *)
-fun restore_finished_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs =
+fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_options) project plan keys logs =
   let
     val theories = List.filter
       (fn node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript)
@@ -1855,7 +1856,7 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
     fun restore (key, SOME sha) =
           (case Redblackmap.peek (nodes, key) of
                SOME node =>
-                 if marked_node options project node then require node sha
+                 if require_marked andalso marked_node options project node then require node sha
                  else ignore (fetch_optional_build_log project node sha)
              | NONE => ())
       | restore (_, NONE) = ()
@@ -1912,20 +1913,32 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
         let val dir = Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)
         in Base.remove_file (Checkpoints.current_build_log dir); Base.remove_file (Checkpoints.current_proof_trace_log dir) end
       else ()) theories
-    (* Fetch required logs first so an optional outage cannot put the transport into cooldown. *)
+    (* Fetch required logs first so an optional outage cannot put the transport into cooldown.
+       Retain failures until both passes have accounted for their logs. *)
     fun restore_all nodes =
       let
-        val results = Array.array (length nodes, NONE)
+        val results = Array.array (length nodes, (NONE, NONE))
         val indexed = ListPair.zip (List.tabulate (length nodes, fn i => i), nodes)
+        fun attempt node =
+          let fun missing e = (warn_missing_build_log node; (NONE, SOME e))
+          in
+            (restore node, NONE)
+            handle e as Base.Error _ => missing e
+                 | e as HolbuildRemoteCache.Unavailable _ => missing e
+                 | e as OS.SysErr _ => missing e
+                 | e as IO.Io _ => missing e
+          end
       in
-        ProofSetup.parallel_all remote_probe_width (fn (i, node) => Array.update (results, i, restore node)) indexed;
-        Array.foldr (fn (SOME r, acc) => r :: acc | (NONE, acc) => acc) [] results
+        ProofSetup.parallel_all remote_probe_width (fn (i, node) => Array.update (results, i, attempt node)) indexed;
+        Array.foldr op:: [] results
       end
     fun optional_log node =
       not (required_log node) andalso
       Redblackmap.inDomain (log_table, HolbuildBuildPlan.input_key_for keys node)
-    val restored = restore_all (List.filter required_log theories)
-    val restored = restored @ restore_all (List.filter optional_log theories)
+    val required_results = restore_all (List.filter required_log theories)
+    val results = required_results @ restore_all (List.filter optional_log theories)
+    val _ = case List.mapPartial #2 results of e :: _ => raise e | [] => ()
+    val restored = List.mapPartial #1 results
     fun note_run (node, _, path, ran) =
       let val key = HolbuildBuildPlan.input_key_for keys node
       in

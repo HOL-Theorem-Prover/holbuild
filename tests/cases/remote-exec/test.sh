@@ -1869,20 +1869,55 @@ require_grep '\[holbuild: truncated 1 bytes of 2-byte build log\]' "$local_log"
 HOLBUILD_ECHO_CHILD_LOGS=1 run force-human 0 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
 require_no_grep 'remote execution verdict: PASS' "$tmpdir/force-human.log"
 
-# The worker may return a successful execution without a log or error detail.
-{
-  record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}'
-  printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
-} > "$state/$batch.events"
-run missing-execution-log 0 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
+# A requeued execution can finish from cache, or finish with no log while
+# the follower missed the intermediate states.
+first_sha=$(seed_worker_log "$tmpdir/resubmitted-first.log" "the first batch's worker log for B")
+cone_sha=$(seed_worker_log "$tmpdir/resubmitted-cutoff.log" $'holbuild: cone journal\twrite\tcone-test')
+for completion in hashless replaced cached; do
+  {
+    if [[ $completion != hashless ]]; then
+      record_action "$key" rxf:BTheory done null "$first_sha" '{"rebuilt":1}'
+    fi
+    if [[ $completion == cached ]]; then
+      record_action "$key" rxf:BTheory waiting null "$first_sha"
+      record_action "$key" rxf:BTheory running null "$first_sha"
+      record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}'
+    else
+      record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}'
+    fi
+    printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
+  } > "$state/$batch.events"
+  rm -f "$local_log"
+  run "execution-log-$completion" 0 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
+  if [[ $completion == cached ]]; then
+    cmp "$tmpdir/resubmitted-first.log" "$local_log"
+  else
+    require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/execution-log-$completion.log"
+  fi
+done
+
+# One missing required log, or cancellation, must still account for a
+# completed ancestor. Neither path prints a proof trace.
+force_a_key=$(action_field "$state/$(batch_ids force-seed).batch" rxf:ATheory 2)
+force_a_log=$project/.holbuild/logs/current/rxf/ATheory/build.log
+force_a_sha=$(seed_worker_log "$tmpdir/finished-ancestor.log" "the worker log for A")
+for outcome in done cancelled; do
+  {
+    record_action "$force_a_key" rxf:ATheory done null "$force_a_sha" '{"rebuilt":1}'
+    record_action "$key" rxf:BTheory done null "$(printf '%064d' 0)" '{"rebuilt":1}'
+    printf '{"type": "batch", "state": "%s", "failure": null}\n' "$outcome"
+  } > "$state/$batch.events"
+  rm -f "$force_a_log"
+  if [[ $outcome == done ]]; then expected=75; else expected=1; fi
+  run "finished-logs-$outcome" "$expected" build --remote-exec "$coordinator" --remote-only --attach "$batch" --force=theory BTheory
+  require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/finished-logs-$outcome.log"
+  cmp "$tmpdir/finished-ancestor.log" "$force_a_log"
+done
 rm "$state/$batch.events"
-require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/missing-execution-log.log"
 
 # Scripted batches for a forced target whose first batch fails for
 # resubmission: only a done with its own log, from the latest batch that
 # reported the action, marks it.  B's log comes from the first batch each time.
-first_sha=$(seed_worker_log "$tmpdir/resubmitted-first.log" "the first batch's worker log for B")
-cone_sha=$(seed_worker_log "$tmpdir/resubmitted-cutoff.log" $'holbuild: cone journal\twrite\tcone-test')
 for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
@@ -1998,7 +2033,8 @@ rm "$state/requeue-log" "$state/requeue-snapshot"
 touch "$state/drop-success-log" "$state/cancel-after-actions"
 run trace-cancelled 1 build --remote-exec "$coordinator" --remote-only --trace-steps BTheory
 require_grep 'remote execution: batch .* cancelled' "$tmpdir/trace-cancelled.log"
-require_no_grep 'could not fetch the remote build log\|holbuild proof-ir trace:' "$tmpdir/trace-cancelled.log"
+require_grep 'could not fetch the remote build log for rxf:ATheory' "$tmpdir/trace-cancelled.log"
+require_no_grep 'holbuild proof-ir trace:' "$tmpdir/trace-cancelled.log"
 rm "$state/cancel-after-actions"
 sed -i 's/ACCEPT_TAC a_thm/FAIL_TAC "review regression"/' "$project/src/BScript.sml"
 run trace-failed-child 1 build --remote-exec "$coordinator" --remote-only --trace-steps BTheory

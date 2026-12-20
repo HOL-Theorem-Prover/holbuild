@@ -786,11 +786,7 @@ STATEMENTS = [
     Statement(
         "UPDATE actions SET critical_depth = :depth", lambda f: {**lease(f), "depth": 2, "descendants": 2}, 10_000
     ),
-    Statement(
-        "UPDATE actions SET state = 'waiting', ready_at = NULL, display_timings",
-        lambda f: {"batch_id": f.fresh, "input_key": key(0)},
-        10_000,
-    ),
+    Statement(sql.REQUEUE_PARENT, lambda f: {"of_batch": f.fresh, "parent_key": key(0)}, 10_000),
     Statement(
         "UPDATE actions SET ahead = 'no'",
         lambda f: {"batch_id": f.fresh, "input_key": f.arrival.keys("running", "ahead")[0]},

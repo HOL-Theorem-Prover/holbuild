@@ -14,17 +14,18 @@ fun batch_running (HolbuildRemoteExec.Unfollowable _, _) = true
 
 fun collect url batch_id {on_done, note_failure, on_failure} =
   let
-    val logs = ref []
+    val logs = ref (Redblackmap.mkDict String.compare)
     (* Cancellation can omit the log from an earlier attempt. *)
-    val seen = ref []
+    val seen = ref (Redblackmap.mkDict String.compare)
     val misfit = ref false
     fun on_change (key, state, failure, log, detail) =
-      (logs := List.filter (fn (k, _) => k <> key) (!logs);
-       if state = "cancelled" then ()
-       else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
-       if state = "done" then (on_done key; logs := (key, log) :: !logs)
-       else if state = "cached" then on_done key
-       else if state = "failed" then note_failure () else ();
+      (if state = "cancelled" then ()
+       else seen := Redblackmap.insert (!seen, key, (state, log));
+       (case state of
+            "done" => (on_done key; logs := Redblackmap.insert (!logs, key, log))
+          | "cached" => on_done key
+          | "failed" => (note_failure (); logs := #1 (Redblackmap.remove (!logs, key)) handle Redblackmap.NotFound => ())
+          | _ => ());
        Option.app (fn text =>
          if Option.isSome (HolbuildStatus.find_substring "does not match its parents" text)
          then misfit := true else ()) detail;
@@ -33,7 +34,7 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
          | _ => ())
     val result = HolbuildToolchain.time_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change)
   in
-    {result = result, logs = rev (!logs), seen = !seen, misfit = !misfit}
+    {result = result, logs = Redblackmap.listItems (!logs), seen = !seen, misfit = !misfit}
   end
 
 fun note_done build_options node_with_input_key add key =
