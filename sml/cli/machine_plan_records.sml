@@ -211,7 +211,7 @@ struct
         let
           val value = JSONParser.parse input
           val (tail, _) = valOf (!input)
-          val _ = if CharVector.all Char.isSpace (#1 (TextIO.StreamIO.inputAll tail)) then ()
+          val _ = if CharVector.all (Char.contains " \t\r\n") (#1 (TextIO.StreamIO.inputAll tail)) then ()
                   else raise Fail "unexpected text after base slice"
         in value end
       (* The vendored reader rejects literal DEL, which JSON strings allow.

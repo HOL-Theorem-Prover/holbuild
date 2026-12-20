@@ -105,6 +105,7 @@ structure HolbuildBuildPlan : sig
   val sort_pairs: ('a * 'a -> order) -> 'a list -> 'a list
   val sort_strings: string list -> string list
   val source_hash: t -> node -> string
+  val source_inventory_changed: t -> bool
   val source_key: HolbuildSourceIndex.source -> string
   val source_name: t -> node -> string
   val source_of: node -> HolbuildSourceIndex.source
@@ -689,6 +690,16 @@ fun analysis_packages (analysis : HolbuildComponentProvider.analysis_state) =
 
 fun source_key (source : HolbuildSourceIndex.source) =
   #package source ^ "\000" ^ #relative_path source ^ "\000" ^ #logical_name source
+
+fun source_inventory_changed plan =
+  let
+    val {discovery, ...} = HolbuildSourceIndex.discover_prepared_with_inventories
+      {observe_dirs = false} [] (#preparation (analysis_state plan))
+    fun identity source = (source_key source, #source_path source, #kind source)
+  in
+    map identity (HolbuildSourceIndex.sources_of discovery) <>
+    map (identity o source_of) (universe_nodes plan)
+  end
 
 fun make_node packages external_dirs source =
   {source = source, external_dirs = external_dirs,

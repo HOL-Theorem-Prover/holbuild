@@ -152,6 +152,9 @@ fun render_tables encode tc project options plan theory_key keys entry_plan =
     val inputs = List.mapPartial collect (map (fn node => (plan, node)) all @ entry_nodes)
     fun generator_runs () = HolbuildComponentProvider.generator_runs (Plan.analysis_state plan)
     val runs_before_render = generator_runs ()
+    val _ = if runs_before_render > 0 andalso Plan.source_inventory_changed plan then
+              raise Options.Error "plan source inventory changed during generator execution"
+            else ()
     val _ = Option.app reject_changed_input (Plan.changed_input plan)
     fun check_source (_, {path, sha256} : Records.file, _) =
       if (HolbuildFileUtil.hash_regular (absolute path) = sha256 handle IO.Io _ => false) then ()

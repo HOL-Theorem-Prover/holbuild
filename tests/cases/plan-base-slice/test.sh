@@ -291,6 +291,12 @@ def check_generated_input_alias(variant, directory):
         manifest.write_text(original_manifest.replace('members = ["src"]', f'members = ["src", "{parent}"]'))
         parent_source.unlink()
         parent_source.symlink_to(Path("..") / generated)
+    elif variant == "inventory_alias":
+        manifest.write_text(original_manifest.replace('roots = ["LeftTheory", "RightTheory"]\n', ""))
+        generated = Path("src/AliasAddedScript.sml")
+        alias.symlink_to("../../src", target_is_directory=True)
+        declared_output = alias / generated.name
+        new_content = original_parent.replace("Theory Parent", "Theory AliasAdded")
     elif variant == "directory_alias":
         (files / "other").write_text("unchanged\n")
         alias.symlink_to(files.name, target_is_directory=True)
@@ -301,7 +307,7 @@ def check_generated_input_alias(variant, directory):
             parent_input = alias
         else:
             parent_input, declared_output = generated, alias
-    if variant != "directory_alias":
+    if variant not in ("directory_alias", "inventory_alias"):
         generated.write_text(old_content)
     seed.write_text(new_content)
     try:
@@ -322,11 +328,17 @@ outputs = {json.dumps([str(declared_output)])}
         ))
         result = subprocess.run(planner, capture_output=True, text=True, timeout=120)
         assert generated.read_text() == new_content, (variant, result.returncode, result.stderr)
-        assert result.returncode == 4 and not result.stdout and "plan read different versions of" in result.stderr, (
+        problem = "source inventory changed" if variant == "inventory_alias" else "plan read different versions of"
+        assert result.returncode == 4 and not result.stdout and problem in result.stderr, (
             variant, result.returncode, result.stderr,
         )
-        assert plan()["type"] == "plan"
+        stable = plan()
+        assert stable["type"] == "plan"
+        if variant == "inventory_alias":
+            assert "AliasAddedTheory" in by_name(stable)
     finally:
+        if variant == "inventory_alias":
+            generated.unlink(missing_ok=True)
         if parent_source.is_symlink():
             parent_source.unlink()
         parent_source.write_text(original_parent)
@@ -334,7 +346,7 @@ outputs = {json.dumps([str(declared_output)])}
         manifest.write_text(original_manifest)
 
 
-for variant in ("read_alias", "write_alias", "directory_alias", "source_alias"):
+for variant in ("read_alias", "write_alias", "directory_alias", "source_alias", "inventory_alias"):
     with TemporaryDirectory(dir="data") as directory:
         check_generated_input_alias(variant, Path(os.path.relpath(directory)))
 check_del_input()
@@ -549,11 +561,14 @@ for field in ("exact_key", "analysis_key"):
     assert result == dict(api_version=2, type="fallback", reason="toolchain_changed", path=None), result
 
 payload = json.dumps(slice_for(base, []))
-base_path.write_text(payload + "\n\t ")
+base_path.write_text(payload + "\r\n\t ")
 assert json.loads(cli([*planner, "--base-slice", str(base_path)]))["type"] == "delta"
-base_path.write_text(payload + "\n{}")
-rejected = subprocess.run([*planner, "--base-slice", str(base_path)], capture_output=True, text=True, timeout=120)
-assert rejected.returncode == 4 and not rejected.stdout and "unexpected text after base slice" in rejected.stderr, rejected
+for suffix in ("\n{}", "\f", "\v"):
+    base_path.write_text(payload + suffix)
+    rejected = subprocess.run([*planner, "--base-slice", str(base_path)], capture_output=True, text=True, timeout=120)
+    assert rejected.returncode == 4 and not rejected.stdout and "unexpected text after base slice" in rejected.stderr, (
+        repr(suffix), rejected,
+    )
 
 with Path("holproject.toml").open("a") as manifest:
     manifest.write("\n[build.root_tactic_timeouts]\nLeftTheory = 0.1\n")

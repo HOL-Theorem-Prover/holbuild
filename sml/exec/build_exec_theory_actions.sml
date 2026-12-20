@@ -11,6 +11,7 @@ local
   structure TheoryCache = HolbuildBuildExecTheoryCache
 in
 
+local
 fun theory_inputs_with expand plan node =
   let
     val package_root = #package_root (HolbuildBuildPlan.source_of node)
@@ -42,11 +43,6 @@ fun theory_inputs_with expand plan node =
     {script_dir = stage_script_dir, inputs = source_inputs @ manifest_inputs}
   end
 
-fun theory_inputs plan node = theory_inputs_with (Storage.expand_input plan node) plan node
-
-fun planned_theory_inputs plan node =
-  theory_inputs_with (HolbuildBuildPlan.snapshot_input_files plan node) plan node
-
 fun theory_action_with_inputs {script_dir, inputs} root plan keys toolchain_key deps_key node : Base.theory_action =
   let
     val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
@@ -67,6 +63,12 @@ fun theory_action_with_inputs {script_dir, inputs} root plan keys toolchain_key 
                 data_path = Base.root_relative root data_path},
      extra_outputs = Base.source_extra_output_declarations plan node}
   end
+in
+
+fun theory_inputs plan node = theory_inputs_with (Storage.expand_input plan node) plan node
+
+fun planned_theory_inputs plan node =
+  theory_inputs_with (HolbuildBuildPlan.snapshot_input_files plan node) plan node
 
 fun theory_action root plan keys toolchain_key deps_key node =
   theory_action_with_inputs (theory_inputs plan node) root plan keys toolchain_key deps_key node
@@ -75,6 +77,8 @@ fun theory_action_from_planned_inputs root plan keys toolchain_key deps_key node
   theory_action_with_inputs
     (planned_theory_inputs plan node)
     root plan keys toolchain_key deps_key node
+
+end
 
 fun action_stage root (action : Base.theory_action) =
   let val stage_root = Storage.stage_root_at root (#input_key action)
