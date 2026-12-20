@@ -1066,12 +1066,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   HolbuildCacheBackend.Published => ()
                 | HolbuildCacheBackend.AlreadyPresent => ()
                 | _ => raise Inputs.ActionFailed (Inputs.PublishFailure, "could not store the edited action spec")
+            val stored = ref false
+            fun store () =
+              if !stored then ()
+              else (with_spec (require o HolbuildCache.publish_blob cache); stored := true)
             fun publish () = with_spec (fn blob =>
               require (HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.publish_hashed_blob remote blob)))
           in
             emit "edit-build" ("{" ^ String.concatWith ","
               [Json.json_string_field "input_key" (#input_key spec), Json.json_string_field "spec_sha256" hash] ^ "}");
-            store_edit_spec := (fn () => with_spec (require o HolbuildCache.publish_blob cache));
+            store_edit_spec := store;
             publish_edit_spec := publish
           end) edit
         (* Names the build log, so only once the names are known safe. *)
@@ -2204,6 +2208,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 record_verdict ();
                 edit_result (if isSome failure then "failed" else "passed") NONE detail
               end
+            fun report_point emit fields =
+              let
+                val stored =
+                  ((!store_edit_spec) (); true)
+                  handle Thread.Interrupt => raise Thread.Interrupt
+                       | e => (check_cancelled ();
+                               Base.warn ("could not ready the edited spec: " ^ General.exnMessage e);
+                               false)
+                val fields = if stored then Json.json_bool_field "local_spec" true :: fields else fields
+              in emit "edit-point-ready" (Json.json_fields fields) end
             fun execute resume =
               LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
@@ -2212,7 +2226,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                    scan_report = SOME (emit "edit-failure" o Json.json_fields),
                    point_ready =
                      if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
-                     then SOME (emit "edit-point-ready" o Json.json_fields) else NONE}) edit)
+                     then SOME (report_point emit) else NONE}) edit)
                 early_failure (if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE) true policy tc
                 root (getOpt (checkout, root)) checkpoint_root base_context resume action
                 {original_source = original_source, script_source = source_text} checkpoints

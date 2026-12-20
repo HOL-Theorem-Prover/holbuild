@@ -56,6 +56,8 @@ CALL_TOKEN, ANCHOR_TOKEN, ORPHANED_TOKEN = (UUID(int=105 + i) for i in range(3))
 READY_EDIT, RETAINED_EDIT, EDIT_TOKEN = (UUID(int=108 + i) for i in range(3))
 EDITED_ACTION = "e" * 64
 REQUEST_SHA = "a" * 64
+SCAN_POINT = "c" * 64
+SCAN_GENERATION = "d" * 64
 CALL_CONTROL = '{"pending":true,"target":"saver","outcome":"on_host","off_host":false,"refused":false,"released":false}'
 CALL_SOURCE = '{"file":"' + "a" * 64 + '","deps":"' + "b" * 64 + '"}'
 PEER_PROOF_RECEIPT = f'{{"lease":"{ANCHOR_TOKEN}","source":{CALL_SOURCE},"toolchain_exact":"{REQUEST_SHA}"}}'
@@ -392,7 +394,8 @@ async def seed_edit_calls(connection: sa.ext.asyncio.AsyncConnection, reading: r
                 "edit_receipt": {
                     "file": REQUEST_SHA, "action": EDITED_ACTION, "verdict": "failed", "proof_deps": "b" * 64,
                 },
-                "edit_build": {"spec_sha256": REQUEST_SHA},
+                "edit_build": {"spec_sha256": REQUEST_SHA, "input_key": EDITED_ACTION},
+                "edit_scan": {"file": REQUEST_SHA, "deps": "b" * 64, "ready": [f"{SCAN_POINT}.{SCAN_GENERATION}"]},
             })
         await connection.execute(calls.CREATE_CARRIER, {
             "call_id": call_id, "request_sha": REQUEST_SHA, "control": json.dumps(control),
@@ -834,9 +837,11 @@ STATEMENTS = [
     Statement(calls.EDIT_METRICS, lambda f: {}, 2 * (FINISHED_BATCHES + 30)),
     Statement(calls.END_EDIT_BUILD,
               lambda f: {"call_id": LEASED_CALL, "build_key": EDITED_ACTION, "end_state": "done"}, 8),
-    Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 12),
+    Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE,
+                                          "scan": False, "checkout": None, "generation": None}, 12),
     Statement(calls.FIND_EDIT_ANCHOR,
-              lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "source": CALL_SOURCE, "checkout": REQUEST_SHA}, 16),
+              lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "source": CALL_SOURCE, "checkout": REQUEST_SHA,
+                         "scan": False, "point": None, "generation": None}, 16),
     Statement(calls.FIND_EDIT_SEED, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "theory": "pkg:t0"}, 12),
     Statement(calls.FIND_EDIT_PREDECESSOR,
               lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "theory": "pkg:t0"}, 12),
@@ -1152,6 +1157,20 @@ def test_every_statement_has_a_budget() -> None:
 async def test_each_statement_handles_few_rows_of_a_busy_fleet(
     fleet: Fleet, statement: Statement, nested_loops: bool
 ) -> None:
+    rows = await rows_handled(fleet, statement, nested_loops=nested_loops)
+    assert 0 < rows <= statement.budget, f"{statement.name}: {rows} rows handled, budget {statement.budget}"
+
+
+@pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
+async def test_ready_edit_scan_anchor_handles_few_rows_of_a_busy_fleet(fleet: Fleet, nested_loops: bool) -> None:
+    statement = Statement(
+        calls.FIND_EDIT_ANCHOR,
+        lambda f: {
+            "token": EDIT_TOKEN, "action": EDITED_ACTION, "source": CALL_SOURCE, "checkout": REQUEST_SHA,
+            "scan": True, "point": SCAN_POINT, "generation": SCAN_GENERATION,
+        },
+        16,
+    )
     rows = await rows_handled(fleet, statement, nested_loops=nested_loops)
     assert 0 < rows <= statement.budget, f"{statement.name}: {rows} rows handled, budget {statement.budget}"
 

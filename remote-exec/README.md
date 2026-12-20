@@ -1573,6 +1573,20 @@ terminal state. Older coordinators reject stored unsupported fields while
 selecting edit work,
 which can also prevent them from offering build leases.
 
+### Calling points during an edit scan
+
+With `scan_failures` and probe capture enabled, followers receive
+`edit-failure` and `edit-point-ready` frames while the edit runs.
+A ready frame with `local_spec: true` opens that exact saved point to
+calls from the edit's checkout. The coordinator offers those calls to the
+same host immediately. When the point is lost or superseded, its calls
+cannot replay from source. The final `edit-result` still carries the edit
+verdict. See [edit-check publication](CALLS.md#edit-check-publication).
+
+Upgrade the coordinators and edit workers before depending on early calls.
+Before rolling back either component, stop submitting scan edits and let
+active scans and their calls finish or cancel them.
+
 ## Local test fleet
 
 `local-fleet` runs a command against a private fleet built from one holbuild

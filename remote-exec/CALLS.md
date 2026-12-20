@@ -197,20 +197,26 @@ failed theorems that were assumed and carry elapsed time in microseconds
 from the first failure. The final `edit-result` remains the verdict and
 includes `additional_failures` and `scan_stop`. When the worker supports
 `edit-point-ready` and probe capture is enabled, it sends a ready frame before
-`edit-result`
-for each callable failure state it finishes installing. Its `handle`
+`edit-result` for each callable failure state it finishes installing. Its `handle`
 matches the proof failure at `failure_index`, counted from zero in this
 attempt. The first failure keeps its ordinary handle and state. Later
 saves use the remaining scan budget. A save cut off by the deadline
 produces no ready frame. Scan states are never published to a remote cache.
 Failed edits with this option skip shared checkpoint and tool publication.
 
-Later failures have `kind=scan-failed` handles bound to the attempt, source,
-and dependencies. These handles can be opened by the local `holbuild call`
-on the saving host. HTTP submission currently accepts ordinary handles.
-A missing scan generation returns `unavailable`. A newer verdict in the
-same checkout and theory makes the point stale. A scan handle cannot request
-replay.
+A ready frame with `local_spec: true` confirms that the worker also installed
+the edited action spec. The coordinator records that handle's point and
+generation before streaming the frame. A call with the same checkout,
+source and dependencies can run on the saving host as soon as the frame
+arrives, while the scan continues.
+
+Later failures have `kind=scan-failed` handles and require a saved
+generation. A call against an unregistered generation or another checkout
+returns `stale_handle`. A newer edit verdict or build attempt for the same
+checkout and theory also makes the point stale. If the host loses the saved
+state, the call returns `unavailable`. These calls use only the saved state.
+Their solver input and results include the scan's assumed and skipped
+declarations.
 
 After a `passed` verdict, the same HOL run finishes the ordinary build and the
 worker streams an `edit-publication` frame. Its JSON content has an

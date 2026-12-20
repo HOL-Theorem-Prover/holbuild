@@ -4,6 +4,7 @@ from datetime import datetime
 HOST_LOCALITY_KEYS = 2048
 HOST_KEYS_SECONDS = 1800
 MAX_THEORY_DEPS = 10_000
+EDIT_LOCALITY_PREFIX = "edit "
 
 
 def remember_recent[Key, Value](
@@ -83,4 +84,4 @@ def theory_key(theory: str, checkout: str | None) -> str:
 
 
 def edit_key(theory: str, checkout: str) -> str:
-    return f"edit {theory_key(theory, checkout)}"
+    return EDIT_LOCALITY_PREFIX + theory_key(theory, checkout)
