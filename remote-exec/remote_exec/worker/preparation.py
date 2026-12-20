@@ -514,8 +514,12 @@ class PreparationQueue:
             except OSError as error:
                 print(f"could not record edit preparation {job.call}: {error}", file=sys.stderr)
             finally:
-                active.lock.close()
-                self._active = None
+                try:
+                    active.lock.close()
+                except OSError as error:
+                    print(f"could not close the edit preparation lock for {job.call}: {error}", file=sys.stderr)
+                finally:
+                    self._active = None
             self._report()
             print(
                 "holbuild-preparation-result-v1 "

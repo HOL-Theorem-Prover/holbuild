@@ -4,13 +4,22 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from unittest.mock import patch
+from pathlib import Path
+from typing import IO
+from unittest.mock import Mock, patch
 
 import pytest
 from remote_exec.worker.preparation import PreparationSource
 from remote_exec.worker import runner
 from remote_exec.worker.runner import wait_for_memory
-from remote_exec.worker.telemetry import CheckMemory, HostTelemetry, SharedPreparationWait, legacy_preparation_wait
+from remote_exec.worker.telemetry import (
+    CheckMemory,
+    HostTelemetry,
+    SharedPreparationWait,
+    legacy_preparation_wait,
+    preparation_directory,
+    preparation_running_lock,
+)
 from worker_host import GIB, wait_for_file
 from worker_preparation import SAVED, SOURCE, PreparationHost, concurrently
 
@@ -246,6 +255,50 @@ def test_a_failed_terminal_write_releases_the_preparing_slot(
     assert write.called
     with SharedPreparationWait() as waiting:
         assert not waiting.running()
+
+
+def test_charge_flush_and_close_errors_allow_the_next_preparation(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    loop = h.queue("preparing")
+    original = h.edit()
+    h.enqueue(loop, original)
+    lock_path = preparation_running_lock(preparation_directory(h.cache))
+    real_open = Path.open
+    disk_full = OSError(errno.ENOSPC, "disk full")
+    with lock_path.open("a") as lock:
+        failing_lock = Mock(wraps=lock)
+        failing_lock.flush.side_effect = disk_full
+
+        def close() -> None:
+            lock.close()
+            raise disk_full
+
+        failing_lock.close.side_effect = close
+
+        def open_file(
+            path: Path,
+            mode: str = "r",
+            buffering: int = -1,
+            encoding: str | None = None,
+            errors: str | None = None,
+            newline: str | None = None,
+        ) -> IO[str] | IO[bytes]:
+            if path == lock_path and mode == "a":
+                return failing_lock
+            return real_open(path, mode, buffering, encoding, errors, newline)
+
+        with patch.object(Path, "open", open_file):
+            loop.start(h.releases)
+            assert h.terminal(original)["state"] == "stopped"
+        assert failing_lock.flush.called and failing_lock.close.called
+
+    h.started.unlink()
+    following = h.edit()
+    h.enqueue(loop, following)
+    loop.start(h.releases)
+    wait_for_file(h.started)
+    loop.stop_for_claim(None)
+    assert h.terminal(following)["reason"] == "foreground"
 
 
 @pytest.mark.parametrize("path", ["check_wait", "check_admit", "legacy", "legacy_spawn"])
