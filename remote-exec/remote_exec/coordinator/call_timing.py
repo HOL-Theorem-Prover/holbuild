@@ -5,6 +5,7 @@ from time import monotonic_ns
 from uuid import UUID
 
 from .call_protocol import EditClaimCommitTiming, EditClaimTiming
+from .locality import remember_recent
 
 __all__ = ["ClaimAdmissionTimer", "PendingClaimTimings"]
 
@@ -91,11 +92,8 @@ class PendingClaimTimings:
         self._commits: dict[UUID, EditClaimCommitTiming] = {}
 
     def record(self, token: UUID, timing: EditClaimCommitTiming | None) -> None:
-        if timing is None:
-            return
-        self._commits[token] = timing
-        if len(self._commits) > _PENDING_LIMIT:
-            del self._commits[next(iter(self._commits))]
+        if timing is not None:
+            remember_recent(self._commits, token, timing, limit=_PENDING_LIMIT)
 
     def attach(self, timings: dict[UUID, EditClaimTiming]) -> None:
         for token, timing in timings.items():

@@ -565,7 +565,6 @@ class CallCoordinator:
             for cursor in page:
                 if await disconnected():
                     return None
-                timer.begin_candidate()
                 claim = await self._grant(cursor.call_id, reading, worker, report, kind, disconnected, timer)
                 if claim is not None:
                     return claim
@@ -584,6 +583,7 @@ class CallCoordinator:
     ) -> CallClaim | None:
         token = uuid4()
         try:
+            timer.begin_candidate()
             async with self._turns.enter(call_id):
                 timer.turn_acquired()
                 async with self._engine.connect() as conn:
