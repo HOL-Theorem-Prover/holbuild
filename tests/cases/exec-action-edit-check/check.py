@@ -65,7 +65,8 @@ def build(seed, cache="worker", expected=0, options=()):
             "--cache-limit-gb", "100", *options, expected=expected)
 
 
-def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered):
+def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
+                     on_registered, on_failure):
     with listener.accept()[0] as connection, connection.makefile("rb") as frames:
         connection.settimeout(30)
 
@@ -81,11 +82,14 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
             registered = json.loads(payload)
             on_registered()
             tag, payload = next_frame(b"S" if refuse_build else b"A")
+        while tag == b"edit-failure":
+            assert on_failure is not None, payload
+            on_failure(json.loads(payload))
+            tag, payload = next_frame()
         if worker_failure:
             assert tag == b"status" and payload == b"failed", (tag, payload)
             connection.sendall(b"A")
             return None, None, registered
-
         assert tag == b"edit-result", (tag, payload)
         result = json.loads(payload)
         on_verdict(result)
@@ -110,7 +114,7 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
-         check_failed_point_timing=False, on_registered=lambda: None):
+         check_failed_point_timing=False, on_registered=lambda: None, request_extra=b"", on_failure=None):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -119,7 +123,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
     )
     with tempfile.TemporaryDirectory(dir=ROOT, prefix="edit-") as directory, socket.socket(socket.AF_UNIX) as listener:
         work = Path(directory)
-        (work / "request").write_bytes(request)
+        (work / "request").write_bytes(request + request_extra)
         (work / "spec").write_bytes((CAS / seed.spec).read_bytes())
         (work / "checkout").write_text(CHECKOUT)
         (work / "previous-source").write_text(sha256(previous).hexdigest())
@@ -139,7 +143,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         ) as process:
             try:
                 result, publication, registered = read_edit_frames(
-                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered,
+                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered, on_failure,
                 )
                 if lose_worker:
                     return result
@@ -470,6 +474,11 @@ if shared_memory.is_dir() and os.access(shared_memory, os.W_OK) and shared_memor
         build(scratch_seed, "evicted", expected=1)
         edit(scratch_proof.replace(b"if false then\n", b"if true then\n"), scratch_seed, "evicted",
              previous=scratch_proof, worker_failure="a scratch input left the worker's cache")
+        scratch_reports = []
+        edit(scratch_proof.replace(b"if false then\n", b"if true then\n"), scratch_seed, "evicted",
+             previous=scratch_proof, worker_failure="a scratch input left the worker's cache",
+             request_extra=b"scan_failures=5\n", on_failure=scratch_reports.append)
+        assert [report["theorem"] for report in scratch_reports] == ["edited"], scratch_reports
 
 SCRIPT.write_bytes(PASSED)
 passing_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
@@ -807,3 +816,109 @@ for options in ((), ("--skip-proof-steps",)):
     assert recorded["finished"] and recorded["elapsed_us"] >= 100_000, recorded
 
 print("PASS edit checks resume, bind source and revalidate only the parents before each verdict")
+
+
+additional = b"""
+Theorem another:
+  T
+Proof
+  MP_TAC edited >> FAIL_TAC "second failure"
+QED
+
+Theorem last:
+  T
+Proof
+  FAIL_TAC "third failure"
+QED
+"""
+SCRIPT.write_bytes(ORIGINAL)
+build(b, "scan", expected=1)
+scan_objects = ROOT / "scan/action/.holbuild/obj/src"
+for path in (scan_objects / "CTheory.ui", scan_objects / ".hol/objs/CTheory.ui"):
+    path.unlink(missing_ok=True)
+scan_source = ORIGINAL.replace(b"original failure", b"first scanned failure").replace(
+    b"if false then load", b"if true then load",
+)
+scan_reports = []
+scan = edit(
+    scan_source + additional, b, "scan", request_extra=b"scan_failures=5\n", on_failure=scan_reports.append,
+)
+assert scan["verdict"] == "failed" and scan["scan_stop"] == "end_of_file", scan
+assert [(row["theorem"], row["assumed"]) for row in scan_reports] == [
+    ("edited", []), ("another", ["edited"]), ("last", ["edited", "another"]),
+], scan_reports
+assert scan["additional_failures"] == scan_reports[1:], scan
+assert scan["handles"]
+
+diagnostic = f'\nval _ = print "Cannot find file {scan_objects}/CTheory.ui\\n";\n'.encode()
+after_failure_reports = []
+after_failure = edit(
+    scan_source + diagnostic + additional, b, "scan",
+    request_extra=b"scan_failures=5\n", on_failure=after_failure_reports.append,
+)
+assert after_failure["verdict"] == "failed" and after_failure["scan_stop"] == "end_of_file", after_failure
+assert [report["theorem"] for report in after_failure_reports] == ["edited", "another", "last"]
+
+fork_only_printer = b"""
+val _ =
+  let val proof_pid = Posix.ProcEnv.getpid ()
+  in ignore (Parse.temp_add_user_printer ("fork_only_interrupt", ``T``,
+       fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+         if Posix.ProcEnv.getpid () = proof_pid then smpp.add_string "rendered in proof process"
+         else raise Interrupt))
+  end;
+"""
+preview_source = ORIGINAL.replace(b"Theorem edited:", fork_only_printer + b"Theorem edited:")
+preview_base = preview_source.replace(b"else raise Interrupt", b'else smpp.add_string "seed probe preview"')
+SCRIPT.write_bytes(preview_base)
+preview_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+build(preview_seed, "scan", expected=1)
+SCRIPT.write_bytes(ORIGINAL)
+preview_reports = []
+preview_stopped = edit(
+    preview_source + additional, preview_seed, "scan", previous=preview_base,
+    request_extra=b"scan_failures=5\n", on_failure=preview_reports.append,
+)
+assert [report["theorem"] for report in preview_reports] == ["edited"], (preview_stopped, preview_reports)
+[preview_report] = preview_reports
+assert "rendered in proof process" in preview_report["goal_log"], preview_report
+assert preview_stopped["verdict"] == "failed" and preview_stopped["scan_stop"] == "interrupted", preview_stopped
+assert preview_stopped["additional_failures"] == [], preview_stopped
+assert any("\tstate=saved\t" in handle for handle in preview_stopped["handles"]), preview_stopped
+
+interrupting_printer = b"""
+val _ = Parse.temp_add_user_printer ("interrupted_scan", ``T``,
+  fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => raise Interrupt);
+"""
+timing_out = additional.replace(b'MP_TAC edited >> FAIL_TAC "second failure"',
+                               b"(fn g => (while true do (); ALL_TAC g))")
+timed_seed = action_specs("--probes-may-follow", "--tactic-timeout", "0.5", "BTheory")["editcheck:BTheory"]
+build(timed_seed, "scan", expected=1)
+
+for script, seed, reason, evidence in (
+    (interrupting_printer + additional, b, "interrupted", "goal rendering was interrupted"),
+    (timing_out, timed_seed, "tactic_timeout", "holbuild tactic timeout"),
+):
+    delayed_reports = []
+
+    def delay_terminal_report(report):
+        delayed_reports.append(report)
+        if report["theorem"] == "another":
+            # Keep the bridge ACK pending past the child's five-second deadline.
+            sleep(5.2)
+
+    stopped = edit(
+        scan_source + script, seed, "scan",
+        request_extra=b"scan_failures=5\n", on_failure=delay_terminal_report,
+    )
+    assert [row["theorem"] for row in delayed_reports] == ["edited", "another"], delayed_reports
+    assert evidence in delayed_reports[-1]["error"] + delayed_reports[-1]["goal_log"], delayed_reports
+    assert stopped["scan_stop"] == reason, stopped
+    assert stopped["additional_failures"] == delayed_reports[1:], stopped
+
+rejected_spec = subprocess.run(
+    [BINARY, "--remote-cache", REMOTE, "action-spec", "--upload", "--scan-failures", "5", "BTheory"],
+    cwd=PROJECT, capture_output=True, text=True, timeout=30,
+)
+assert rejected_spec.returncode == 1 and "fleet batch protocol" in rejected_spec.stderr, rejected_spec
+assert not any(line.startswith("action ") for line in rejected_spec.stdout.splitlines()), rejected_spec

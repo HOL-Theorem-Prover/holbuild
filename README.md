@@ -1447,6 +1447,17 @@ holbuild build --skip-checkpoints MyTheory
   `BV_DECIDE_TAC` (a bit-vector decision procedure that calls an external SAT
   solver), matched the same way, get twice the timeout (5 seconds at the 2.5
   second default).
+- `--scan-failures SECONDS` lets local `build` and `run-theory` report more failures
+  after an ordinary theorem proof fails. The budget starts at the first
+  failure and includes its normal diagnostic and checkpoint save. Later
+  failures list which failed theorems they assumed. A scan still fails the
+  build and exports no theory or reusable scan state. JSON builds emit
+  `proof_failure` events as failures are found. The final failure includes
+  `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
+  to scan when a pipelined attempt fails. The fleet batch protocol does
+  not carry this option, so `build --remote-exec` and `action-spec` reject it.
+  Local builds and sessions reject combinations with `--tool-cache` and
+  `--tool-cache-dir` to keep the scan from writing to a persistent tool cache.
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
   `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them
   untimed. It applies only where steps are timed at all.

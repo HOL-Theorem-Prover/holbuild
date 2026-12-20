@@ -239,7 +239,7 @@ fun raise_build_failures failures =
         let
           val msg = Int.toString (length failures) ^ " build failures:\n\n" ^
                     String.concatWith "\n\n" (map (fn (name, e) => name ^ ": " ^ build_error_message e) failures)
-          val artifacts = build_error_debug_artifacts first
+          val artifacts = {log = #log (build_error_debug_artifacts first), scan = NONE}
         in
           if HolbuildStatus.debug_artifacts_empty artifacts then raise Base.Error msg
           else raise Base.ErrorWithDebugArtifacts (msg, artifacts)
@@ -1663,7 +1663,7 @@ fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_t
    no_checkpoint_saves = no_checkpoint_saves, checkpoint_seconds = checkpoint_seconds,
    proof_steps = proof_steps, proof_scope = proof_scope,
    node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = heavy_tactic_timeout,
-   trace_steps = false, repl_on_failure = repl_on_failure,
+   trace_steps = false, repl_on_failure = repl_on_failure, scan_failures = NONE,
    emit_output_hashes = emit_output_hashes,
    allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy, trknl = trknl,
    restore_only = restore_only, fail_fast = if restore_only then false else fail_fast,

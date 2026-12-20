@@ -35,27 +35,40 @@ fun run_from_state tc project plan keys node =
       then ProofSetup.dependency_context_key project toolchain_key plan keys node
       else ProofSetup.dependency_input_context_key toolchain_key plan keys node
     val base = Checkpoints.checkpoint_base project node
+    fun heap_path dir = OS.Path.concat(dir, "deps_loaded.save")
     fun deps_loaded_current dir =
-      HolbuildCheckpointStore.ok_current (OS.Path.concat(dir, "deps_loaded.save"))
+      HolbuildCheckpointStore.ok_current (heap_path dir)
         [("kind", "deps_loaded"), ("deps_key", OS.Path.file dir)]
-    val deps_dir = OS.Path.concat(Checkpoints.deps_checkpoint_root base, deps_key)
-    fun deps_changed () =
-      List.exists (fn dir => dir <> deps_dir andalso deps_loaded_current dir)
-        (Checkpoints.children (Checkpoints.deps_checkpoint_root base))
+    val deps_root = Checkpoints.deps_checkpoint_root base
+    fun deps_dir root = OS.Path.concat(root, deps_key)
+    fun ready dir =
+      DepsLoadedState {path = heap_path dir,
+                       load = if built_for_current_source node then SOME (Base.load_stem node) else NONE}
+    fun search_tool_cache_checkpoints () =
+      let
+        val scoped_roots = map Checkpoints.deps_checkpoint_root
+          (Checkpoints.tool_cache_checkpoint_families base)
+        fun deps_changed root =
+          List.exists (fn dir => OS.Path.file dir <> deps_key andalso deps_loaded_current dir)
+            (Checkpoints.children root)
+      in
+        case List.find deps_loaded_current (map deps_dir scoped_roots) of
+            SOME dir => ready dir
+          | NONE =>
+              if List.exists deps_changed (deps_root :: scoped_roots) then
+                NoRunFromState ("the dependencies or HOL toolchain of " ^ name ^
+                                " changed since its checkpoints were saved")
+              else
+                NoRunFromState (name ^ " has no current checkpoint (not built yet, restored from the cache " ^
+                                "without a local build, " ^
+                                "built with --skip-checkpoints, or removed by gc)")
+      end
   in
     if not (TheoryActions.root_package_node project node) then
       NoRunFromState (name ^ " is in dependency package " ^ Base.package node ^
                       "; holbuild keeps checkpoints only for root-package theories")
-    else if deps_loaded_current deps_dir then
-      DepsLoadedState {path = Checkpoints.deps_loaded_path base deps_key,
-                       load = if built_for_current_source node then SOME (Base.load_stem node) else NONE}
-    else if deps_changed () then
-      NoRunFromState ("the dependencies or HOL toolchain of " ^ name ^
-                      " changed since its checkpoints were saved")
-    else
-      NoRunFromState (name ^ " has no current checkpoint (not built yet, restored from the cache " ^
-                      "without a local build, " ^
-                      "built with --skip-checkpoints, or removed by gc)")
+    else if deps_loaded_current (deps_dir deps_root) then ready (deps_dir deps_root)
+    else search_tool_cache_checkpoints ()
   end
 
 type proof_ir_input = {name : string, tactic_start : int, tactic_end : int, tactic_text : string}
@@ -189,11 +202,18 @@ fun termination_proof_plans_for_action policy (action : Base.theory_action) plan
       (reject_unenforced_tactic_timeout policy action msg;
        raise Base.Error ("could not create termination proof plans for " ^ #logical action ^ "\n" ^ msg))
 
+fun require_scan_instrumentation policy logical kind msg =
+  if isSome (ProofSetup.scan_failures policy)
+  then raise Base.Error ("cannot scan failures while building " ^ logical ^
+                         " because " ^ kind ^ " instrumentation is unavailable\n" ^ msg)
+  else ()
+
 (* The analyser's span request failed, or was killed: build the theory
    without proof steps rather than run the analyser over the whole source
    again, which would fail or be killed the same way. *)
 fun source_spans_unavailable policy (action : Base.theory_action) msg =
   (reject_unenforced_tactic_timeout policy action msg;
+   require_scan_instrumentation policy (#logical action) "theorem" msg;
    if ProofSetup.probe_points_enabled policy
    then raise Base.Error ("cannot report probe points while building " ^ #logical action ^
                           " because theorem instrumentation is unavailable\n" ^ msg)
@@ -202,9 +222,12 @@ fun source_spans_unavailable policy (action : Base.theory_action) msg =
          "; building without proof steps/checkpoints for this theory\n" ^ msg);
    {source_boundaries = NONE, termination_diagnostics = []})
 
-fun without_termination_diagnostics (action : Base.theory_action) NONE terminations = terminations
-  | without_termination_diagnostics action (SOME msg) _ =
-      (Base.warn ("could not safely instrument termination diagnostics for " ^ #logical action ^
+fun available_termination_diagnostics policy (action : Base.theory_action) error terminations =
+  case error of
+      NONE => terminations
+    | SOME msg =>
+      (require_scan_instrumentation policy (#logical action) "termination" msg;
+       Base.warn ("could not safely instrument termination diagnostics for " ^ #logical action ^
              "; building without termination goal diagnostics for this theory\n" ^ msg);
        [])
 
@@ -219,7 +242,7 @@ fun source_spans_for_action policy (action : Base.theory_action) source_text =
     in
       {source_boundaries = SOME {boundaries = #boundaries combined, errors = #errors combined},
        termination_diagnostics =
-         without_termination_diagnostics action (#termination_error combined) (#terminations combined)}
+         available_termination_diagnostics policy action (#termination_error combined) (#terminations combined)}
     end
     handle Base.Error msg => source_spans_unavailable policy action msg
   else
@@ -260,7 +283,7 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
         in
           (SOME scanned,
            {source_boundaries = SOME {boundaries = boundaries, errors = errors},
-            termination_diagnostics = without_termination_diagnostics action termination_error terminations})
+            termination_diagnostics = available_termination_diagnostics policy action termination_error terminations})
         end
         handle HolbuildTheoryCheckpoints.Error msg => (NONE, source_spans_unavailable policy action msg)
       else (NONE, source_spans_for_action policy action source_text)
@@ -332,7 +355,7 @@ fun build_theory_action cache_allowed policy tc root checkpoint_root base_contex
     generated_metadata
   end
 
-(* Host heap keys omit the checkout root so worktrees can share the heaps. *)
+(* Host heap keys can be shared across worktrees with the same inputs. *)
 fun local_heap_context dat_hash_cache toolchain_key plan keys node =
   let
     fun is_theory dep = #kind (HolbuildBuildPlan.source_of dep) = HolbuildSourceIndex.TheoryScript
@@ -351,14 +374,21 @@ fun local_heap_context dat_hash_cache toolchain_key plan keys node =
   end
 
 fun local_heap_key tc heap_context (action : Base.theory_action) =
-  HolbuildHash.string_sha256
-    (HolbuildKVCodec.render
-       ["holbuild-local-heap-v1",
-        "deps=" ^ HolbuildHash.string_sha256 heap_context,
-        "loads=" ^ HolbuildHash.string_sha256 (HolbuildKVCodec.render (map Base.theory_load_key_line (#loads action))),
-        "toolchain-exact=" ^ Base.exact_toolchain_key tc,
-        "holdir=" ^ OS.FileSys.fullPath (#holdir tc),
-        "runtime=" ^ ProofSetup.heap_runtime_identity ()])
+  let
+    val tools =
+      case Checkpoints.local_tool_cache_key () of
+          SOME key => ["tool-cache-dir=" ^ key]
+        | NONE => []
+  in
+    HolbuildHash.string_sha256
+      (HolbuildKVCodec.render
+         (["holbuild-local-heap-v1",
+           "deps=" ^ HolbuildHash.string_sha256 heap_context,
+           "loads=" ^ HolbuildHash.string_sha256 (HolbuildKVCodec.render (map Base.theory_load_key_line (#loads action))),
+           "toolchain-exact=" ^ Base.exact_toolchain_key tc,
+           "holdir=" ^ OS.FileSys.fullPath (#holdir tc),
+           "runtime=" ^ ProofSetup.heap_runtime_identity ()] @ tools))
+  end
 
 fun host_heap_location store heap =
   {store = store, heap = heap, stored = TheoryActions.store_path store heap "deps_loaded.save"}
@@ -1683,6 +1713,7 @@ fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout
                     checkpoint_seconds = ProofSetup.default_checkpoint_seconds, proof_steps = proof_steps,
                     tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
+                    scan_failures = NONE,
                     trace_steps = false, repl_on_failure = false, trknl = false,
                     promote_preload = promote_preload, check_only = false, probe_points = false}
 
@@ -1692,13 +1723,14 @@ fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout
    sharing nothing.  Proof steps and their timeouts stay as the spec says. *)
 fun unshared_checkpoints_policy save_heap
       (ProofSetup.CheckpointPolicy {checkpoint, checkpoint_saves, checkpoint_target, checkpoint_seconds,
-         proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure,
+         proof_steps, tactic_timeout, heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure,
          trknl, promote_preload, check_only, probe_points, ...}) =
   ProofSetup.CheckpointPolicy {checkpoint = checkpoint andalso save_heap, theorem_checkpoints = false,
                     checkpoint_saves = checkpoint_saves, checkpoint_target = checkpoint_target,
                     checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps,
                     tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
+                    scan_failures = scan_failures,
                     trace_steps = trace_steps, repl_on_failure = repl_on_failure, trknl = trknl,
                     promote_preload = promote_preload, check_only = check_only, probe_points = probe_points}
 

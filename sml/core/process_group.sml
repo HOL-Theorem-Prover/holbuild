@@ -304,7 +304,7 @@ fun run_shell script = run_shell_inheriting NONE script
    killed: the shell first, whose parent watch then kills the rest of the
    group.  The shell stays unreaped until its output ends, so its pid can't
    be reused while the watcher may still signal it. *)
-fun run_shell_inheriting_until_checked token inherit deadline script =
+fun run_shell_inheriting_monitor_checked token inherit on_start expired interval script =
   let
     val mutex = Mutex.mutex ()
     val finished = ref false
@@ -317,12 +317,13 @@ fun run_shell_inheriting_until_checked token inherit deadline script =
         fun watch () =
           if locked (fn () =>
                        !finished orelse
-                       (Time.>= (Time.now (), deadline) andalso
+                       (expired () andalso
                         (timed_out := true;
                          kill_process_forcefully process;
                          true)))
           then ()
-          else (OS.Process.sleep (Time.fromReal 0.1); watch ())
+          else (OS.Process.sleep interval; watch ())
+        val _ = on_start ()
         val _ = Thread.fork (watch, [])
         fun finish () = locked (fn () => finished := true)
       in
@@ -334,6 +335,10 @@ fun run_shell_inheriting_until_checked token inherit deadline script =
   in
     {status = status, timed_out = locked (fn () => !timed_out)}
   end
+
+fun run_shell_inheriting_until_checked token inherit deadline =
+  run_shell_inheriting_monitor_checked token inherit (fn () => ())
+    (fn () => Time.>= (Time.now (), deadline)) (Time.fromMilliseconds 100)
 
 val run_shell_inheriting_until = run_shell_inheriting_until_checked NONE
 

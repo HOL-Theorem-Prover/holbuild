@@ -245,11 +245,11 @@ fun record_failure label diagnosed detail = locked (fn () =>
     else ()
   end)
 
-fun observe_failure (label, message) =
+fun observe_failure (label, message, artifacts) =
   let val lines = String.fields (fn c => c = #"\n") message
   in
     record_failure label true
-      (J.json_string_field "kind" (J.failure_kind message) ::
+      (J.json_string_field "kind" (J.failure_kind artifacts message) ::
        J.json_optional_string_field "theorem" (J.theorem_from_lines lines) @
        J.json_optional_int_field "line" (Option.map #line (J.source_location_from_lines lines)) @
        [J.json_string_field "error" (J.failure_error message)])
@@ -368,47 +368,6 @@ fun write_call_record path text =
     HolbuildFileUtil.write_text_atomic_using publish path text
   end
 
-local
-
-(* Diagnostic output can contain arbitrary bytes. Keep valid UTF-8 runs intact. *)
-fun replace_invalid_utf8 text =
-  let
-    val n = size text
-    fun byte i = Char.ord (String.sub (text, i))
-    fun in_range i lo hi =
-      i < n andalso (let val b = byte i in lo <= b andalso b <= hi end)
-    fun continuation i = in_range i 0x80 0xBF
-    fun width i =
-      let val lead = byte i
-      in
-        if lead < 0x80 then 1
-        else if lead < 0xC2 then 0
-        else if lead < 0xE0 then
-          if continuation (i + 1) then 2 else 0
-        else if lead < 0xF0 then
-          if in_range (i + 1) (if lead = 0xE0 then 0xA0 else 0x80)
-                               (if lead = 0xED then 0x9F else 0xBF)
-             andalso continuation (i + 2) then 3 else 0
-        else if lead <= 0xF4 then
-          if in_range (i + 1) (if lead = 0xF0 then 0x90 else 0x80)
-                               (if lead = 0xF4 then 0x8F else 0xBF)
-             andalso continuation (i + 2) andalso continuation (i + 3) then 4 else 0
-        else 0
-      end
-    fun scan start i parts =
-      if i = n then
-        if start = 0 then text
-        else String.concat (rev (String.extract (text, start, NONE) :: parts))
-      else
-        case width i of
-            0 => scan (i + 1) (i + 1) ("\239\191\189" :: String.substring (text, start, i - start) :: parts)
-          | len => scan start (i + len) parts
-  in
-    scan 0 0 []
-  end
-
-in
-
 fun finish () = best_effort (fn () =>
   case !destination of
       NONE => ()
@@ -438,10 +397,8 @@ fun finish () = best_effort (fn () =>
                (["built", "restored_local", "restored_remote", "up_to_date"], [0, 1, 2, 3]))] @
           call_fields () @ !extra_fields ()) ^ "\n"
         in
-          write path (replace_invalid_utf8 summary)
+          write path (J.replace_invalid_utf8 summary)
         end)
-
-end
 
 fun initialize () =
   (started := Time.now ();
