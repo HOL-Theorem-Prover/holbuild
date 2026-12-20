@@ -274,7 +274,7 @@ class CallCoordinator:
         self._rollback_grant = rollback_grant
         self._placement = CallPlacement(hosts, holds, clock, ordinary_allowed)
         self._producers = producers
-        self._notifications = CallNotifications(engine)
+        self._notifications = CallNotifications(engine, self._placement.memory_available)
         self._stale_submissions = 0
         self._edit_rejections: Counter[EditDecline] = Counter()
 
@@ -566,7 +566,7 @@ class CallCoordinator:
         ):
             return None
 
-        if await self._edit_expired(conn, call):
+        if call.control.edit and not await self._offered(conn, call, report, kind):
             return None
         return await self._lease_call(conn, call, token, reading, worker, kind, request, anchor)
 
@@ -654,7 +654,7 @@ class CallCoordinator:
         if call.control.edit:
             if call.control.target != report.id or await self._edit_expired(conn, call):
                 return False
-            if self._placement.has_memory(report, kind):
+            if self._placement.has_memory(report, kind, edit=True):
                 return True
             if (reason := self._placement.edit_unavailable(call.control)) is not None:
                 await self._refuse_edit(conn, call, reason)

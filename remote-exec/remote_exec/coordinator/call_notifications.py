@@ -49,7 +49,7 @@ class CallWaiter:
     ) -> None:
         self.host = host
         self.worker = worker
-        self.kind = kind
+        self.kind: WorkerKind = kind
         self.accept_edits = accept_edits
         self.accept_goal_differences = accept_goal_differences
         self.future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
@@ -93,8 +93,9 @@ class CallWaiter:
 
 
 class CallNotifications:
-    def __init__(self, engine: AsyncEngine) -> None:
+    def __init__(self, engine: AsyncEngine, memory_available: Callable[[str, WorkerKind], bool]) -> None:
         self._dsn = engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+        self._memory_available = memory_available
         self._followers: dict[UUID, set[asyncio.Event]] = {}
         self._waiters: list[CallWaiter] = []
 
@@ -141,7 +142,11 @@ class CallNotifications:
 
     def _dispatch(self, wake: _Wake) -> None:
         waiter = min(
-            (waiter for waiter in self._waiters if waiter.accepts(wake)),
+            (
+                waiter
+                for waiter in self._waiters
+                if waiter.accepts(wake) and self._memory_available(waiter.host, waiter.kind)
+            ),
             key=lambda waiter: waiter.kind != "check",
             default=None,
         )

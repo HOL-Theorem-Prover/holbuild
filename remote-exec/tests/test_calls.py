@@ -877,14 +877,42 @@ async def test_edit_target_claim_rechecks_deadline_after_row_lock(http, cache, c
     assert receipt["outcome"] == "unavailable" and receipt["attempts"] == []
 
 
+async def test_edit_target_claim_rechecks_check_budget_after_row_lock(http, cache, coordinator: Coordinator) -> None:
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "seed", checkout=checkout)
+    call_id = await start_call(http, edit_request(point, checkout))
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, call_id) as (observer, blocker):
+            claiming = tasks.create_task(call_claim(http, kind="check", accept_edits=True))
+            await blocked_by(observer, blocker)
+            response = await http.post(
+                "/v1/work/report",
+                json={
+                    "tier": "standard",
+                    "worker": "short-check-budget",
+                    "host": asdict(make_host_report("saver", memory_short=True)),
+                    "kind": "check",
+                    "host_workers": 32,
+                },
+                headers=WORKER,
+            )
+            assert response.status_code == 204
+    assert claiming.result().status_code == 204
+    lease = await call_claim(http, accept_edits=True)
+    assert lease.status_code == 200 and lease.json()["call_id"] == call_id
+
+
+@pytest.mark.parametrize("short_check", [False, True])
 async def test_edit_ready_wakes_one_compatible_worker_on_target_across_replicas(
     http,
     replica,
     cache,
     coordinator: Coordinator,
+    short_check: bool,
 ) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "seed", checkout=checkout)
+    replica_listener = await notify_backend(coordinator)
     async with asyncio.TaskGroup() as tasks:
         listener = tasks.create_task(coordinator.calls.listen())
         claims: list[asyncio.Task[httpx.Response]] = []
@@ -897,7 +925,7 @@ async def test_edit_ready_wakes_one_compatible_worker_on_target_across_replicas(
 
         sa.event.listen(coordinator.engine.sync_engine, "before_cursor_execute", count_scans)
         try:
-            await notify_backend(coordinator)
+            await notify_backend(coordinator, previous=replica_listener)
             for worker, host, kind, capable in (
                 ("target-check", "saver", "check", True),
                 ("target-ordinary", "saver", "ordinary", True),
@@ -924,12 +952,16 @@ async def test_edit_ready_wakes_one_compatible_worker_on_target_across_replicas(
                     )
                 )
             await wait_until(lambda: len(coordinator.claim_waiters) == len(claims), timeout=3)
+            if short_check:
+                assert (await call_claim(http, kind="check", memory_short=True, accept_edits=True)).status_code == 204
+                await wait_until(lambda: len(coordinator.claim_waiters) == len(claims), timeout=3)
             scans = 0
             call_id = await start_call(replica, edit_request(point, checkout))
-            response = await asyncio.wait_for(claims[0], timeout=2)
+            winner = 1 if short_check else 0
+            response = await asyncio.wait_for(claims[winner], timeout=2)
             assert response.status_code == 200, response.text
             assert response.json()["call_id"] == call_id and not response.json()["off_host"]
-            assert all(not claim.done() for claim in claims[1:])
+            assert all(not claim.done() for index, claim in enumerate(claims) if index != winner)
             assert scans == 1
         finally:
             sa.event.remove(coordinator.engine.sync_engine, "before_cursor_execute", count_scans)

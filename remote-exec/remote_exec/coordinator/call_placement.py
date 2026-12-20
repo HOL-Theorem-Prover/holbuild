@@ -46,8 +46,11 @@ class CallPlacement:
     def worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:
         return not self.hosts.draining(host, worker) and self.hosts.quarantine(host, self.clock, kind=kind) is None
 
-    def has_memory(self, report: HostReport, kind: WorkerKind) -> bool:
-        return not (report.memory_short or (kind == "ordinary" and self.hosts.memory_short(report.id, self.clock)))
+    def memory_available(self, host: str, kind: WorkerKind) -> bool:
+        return not self.hosts.memory_short(host, self.clock, kind=kind)
+
+    def has_memory(self, report: HostReport, kind: WorkerKind, *, edit: bool = False) -> bool:
+        return not report.memory_short and ((kind == "check" and not edit) or self.memory_available(report.id, kind))
 
     def edit_unavailable(self, control: CallControl) -> str | None:
         target = control.target
@@ -76,7 +79,7 @@ class CallPlacement:
             if self.hosts.quarantine(target, self.clock, kind=kind) is not None:
                 continue
             healthy = True
-            if not self.hosts.memory_short(target, self.clock, kind=kind):
+            if self.memory_available(target, kind):
                 return None
         if healthy:
             return "target_short"
