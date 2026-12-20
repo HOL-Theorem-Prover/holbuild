@@ -1902,7 +1902,7 @@ for completion in hashless replaced cached legacy-peer attached-cache; do
     esac
     printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
   } > "$state/$batch.events"
-  rm -f "$local_log"
+  printf 'log from an earlier build\n' > "$local_log"
   run "execution-log-$completion" 0 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
   case $completion in
     hashless|replaced)
@@ -1925,16 +1925,19 @@ force_a_sha=$(seed_worker_log "$tmpdir/finished-ancestor.log" "the worker log fo
 for outcome in done cancelled disconnected; do
   {
     record_action "$force_a_key" rxf:ATheory done null "$force_a_sha" '{"rebuilt":1}'
-    record_action "$key" rxf:BTheory done null "$(printf '%064d' 0)" '{"rebuilt":1}'
+    if [[ $outcome == cancelled ]]; then missing_sha=; else missing_sha=$(printf '%064d' 0); fi
+    record_action "$key" rxf:BTheory done null "$missing_sha" '{"rebuilt":1}'
     if [[ $outcome != disconnected ]]; then
       printf '{"type": "batch", "state": "%s", "failure": null}\n' "$outcome"
     fi
   } > "$state/$batch.events"
   rm -f "$force_a_log"
+  printf 'log from an earlier build\n' > "$local_log"
   if [[ $outcome == cancelled ]]; then expected=1; else expected=75; fi
   run "finished-logs-$outcome" "$expected" build --remote-exec "$coordinator" --remote-only --attach "$batch" --force=theory BTheory
   require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/finished-logs-$outcome.log"
   cmp "$tmpdir/finished-ancestor.log" "$force_a_log"
+  require_no_file "$local_log"
 done
 for outcome in done disconnected; do
   {
@@ -3209,22 +3212,41 @@ json_events restore-miss $'node_finished ATheory\nnode_finished BTheory\nbuild_f
 
 # The same through a batch that finishes: the export sends the edited
 # BTheory and leaves out ATheory, whose restore after the batch misses.
-write_theories restore-miss-done
-run restore-miss-done-base 0 build --remote-exec "$coordinator" --remote-only ATheory
-lose_dat_a
-printf '(* edited *)\n' >> "$project/src/BScript.sml"
-fresh_client restore-miss-done
-run restore-miss-done 0 build --remote-exec "$coordinator" --remote-only BTheory
-batches=($(sed -n 's/.*holbuild: remote batch \(b[0-9]*\).*/\1/p' "$tmpdir/restore-miss-done.log"))
-[[ ${#batches[@]} -eq 2 ]] || { cat "$tmpdir/restore-miss-done.log" >&2; exit 1; }
-require_grep "^action .* rxmiss:BTheory$" "$state/${batches[0]}.batch"
-require_no_grep "^action .* rxmiss:ATheory$" "$state/${batches[0]}.batch"
-finished_at=$(grep -n "remote execution: remote workers finished 1 of 1 theories" "$tmpdir/restore-miss-done.log" | head -1 | cut -d: -f1)
-missed_at=$(grep -n "1 theories the remote cache seemed to hold did not restore; resubmitting with 1 theories rebuilt or rechecked" \
-  "$tmpdir/restore-miss-done.log" | cut -d: -f1)
-[[ -n $finished_at && -n $missed_at && $finished_at -lt $missed_at ]] || { cat "$tmpdir/restore-miss-done.log" >&2; exit 1; }
-[[ -f "$remote_root/cas/$dat_a" ]] || { echo "the resubmission did not publish ATheory's .dat again" >&2; exit 1; }
-require_grep "BTheory restored from cache" "$tmpdir/restore-miss-done.log"
+for outcome in done refused; do
+  scenario=restore-miss-$outcome
+  write_theories "$scenario"
+  run "$scenario-base" 0 build --remote-exec "$coordinator" --remote-only ATheory
+  lose_dat_a
+  printf '(* edited *)\n' >> "$project/src/BScript.sml"
+  fresh_client "$scenario"
+  if [[ $outcome == refused ]]; then
+    printf 'touch %q\nrm %q\n' "$state/refuse" "$state/on-submit" > "$state/on-submit"
+    expected=75
+  else
+    expected=0
+  fi
+  : > "$tmpdir/server/requests.log"
+  run "$scenario" "$expected" build --remote-exec "$coordinator" --remote-only BTheory
+  mapfile -t batches < <(batch_ids "$scenario")
+  [[ ${#batches[@]} -eq $((expected == 0 ? 2 : 1)) ]] || { cat "$tmpdir/$scenario.log" >&2; exit 1; }
+  require_grep '^action .* rxmiss:BTheory$' "$state/${batches[0]}.batch"
+  require_no_grep '^action .* rxmiss:ATheory$' "$state/${batches[0]}.batch"
+  finished_at=$(grep -n 'remote execution: remote workers finished 1 of 1 theories' "$tmpdir/$scenario.log" | head -1 | cut -d: -f1)
+  missed_at=$(grep -n '1 theories the remote cache seemed to hold did not restore; resubmitting with 1 theories rebuilt or rechecked' \
+    "$tmpdir/$scenario.log" | cut -d: -f1)
+  [[ -n $finished_at && -n $missed_at && $finished_at -lt $missed_at ]] || { cat "$tmpdir/$scenario.log" >&2; exit 1; }
+  if [[ $outcome == refused ]]; then
+    rm "$state/refuse"
+    require_grep 'batch refused by the stub' "$tmpdir/$scenario.log"
+    b_key=$(action_field "$state/${batches[0]}.batch" rxmiss:BTheory 2)
+    log_sha=$(result_log_hash "$state/result-$b_key")
+    require_grep_count 1 "^GET /cas/$log_sha$" "$tmpdir/server/requests.log"
+    cmp "$remote_root/cas/$log_sha" "$project/.holbuild/logs/current/rxmiss/BTheory/build.log"
+  else
+    [[ -f "$remote_root/cas/$dat_a" ]] || { echo "the resubmission did not publish ATheory's .dat again" >&2; exit 1; }
+    require_grep 'BTheory restored from cache' "$tmpdir/$scenario.log"
+  fi
+done
 
 # A theory whose remote entry doesn't fit its parent's, as when a
 # nondeterministic parent was built again: the restore rejects it, and the

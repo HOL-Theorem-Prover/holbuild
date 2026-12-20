@@ -36,6 +36,9 @@ fun warn_unmatched_log names key =
   Base.warn ("could not fetch the remote build log for " ^
     Option.getOpt (Redblackmap.peek (names, key), key) ^ " (could not match the action to the build plan)")
 
+fun warn_unmatched_logs names logs =
+  List.app (fn (key, SOME _) => warn_unmatched_log names key | _ => ()) logs
+
 fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                           plan_build_with, planning_ahead, plan_dropped} fast_submission =
   let
@@ -152,8 +155,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
           (SOME submission, SOME ready) => SOME (follow_fast_batch submission ready)
         | _ => NONE
     fun warn_dropped_fast_logs () =
-      Option.app (fn ({logs, names, ...}, _) =>
-        List.app (fn (key, SOME _) => warn_unmatched_log names key | _ => ()) logs) fast_followed
+      Option.app (fn ({logs, names, ...}, _) => warn_unmatched_logs names logs) fast_followed
 
     (* Keep registration until the cancel answers. *)
     fun cancel_fast batch_id =
@@ -631,7 +633,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           end
         and export_and_submit defer settled skip forced =
           case HolbuildRemoteExec.Ok (export defer skip forced)
-               handle Base.Error reason => HolbuildRemoteExec.Refused {reason = reason, http_status = NONE} of
+               handle Base.Error reason => HolbuildRemoteExec.Refused {reason = reason, http_status = NONE}
+                    | e => (restore_pending_logs (); raise e) of
               HolbuildRemoteExec.Ok batch => submit settled skip batch
             | HolbuildRemoteExec.Refused {reason, ...} => submit_refused reason
       in
@@ -670,7 +673,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         val {result = (outcome, _), logs, names, ...} =
           HolbuildRemoteExec.while_followed url batch_id (fn () =>
             HolbuildRemoteBuildFollow.collect url batch_id {on_done = ignore, note_failure = ignore, on_failure = ignore})
-        val pending = ref (List.filter (Option.isSome o #2) logs)
+        val pending = ref logs
         fun restore_logs (options, plan, keys) =
           let
             val matched = logs_in_plan (Scheduling.node_with_input_key plan keys) names (!pending)
@@ -697,7 +700,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           else Base.warn (ended ^ "; building locally");
           write_pending_plan ();
           execute_build restore_logs ())
-         handle e => (List.app (warn_unmatched_log names o #1) (!pending); raise e))
+         handle e => (warn_unmatched_logs names (!pending); raise e))
       end
   in
     case (HolbuildBuildPlan.generated_source_owners plan, detach, attach) of
