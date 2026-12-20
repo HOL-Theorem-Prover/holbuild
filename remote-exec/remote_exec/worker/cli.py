@@ -411,7 +411,10 @@ def main() -> None:
         idle_since: float | None = None
         while not drain.stop.is_set():
             with phases.timed("idle"):
-                runner.wait_for_disk(drain, coordinator, tiers, args.name, sweep, reaper=reaper, before_wait=unprotect)
+                runner.wait_for_disk(
+                    drain, coordinator, tiers, args.name, sweep,
+                    reaper=reaper, before_wait=unprotect, quiesce=preparations.quiesce_for_disk,
+                )
             if args.cooperate_dir is not None:
                 try:
                     with phases.timed("memory_wait"), drain.interruptible():

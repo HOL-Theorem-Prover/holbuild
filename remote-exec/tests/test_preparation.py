@@ -1,9 +1,11 @@
 import subprocess
+import threading
 import time
 from dataclasses import replace
 
 import pytest
 from remote_exec.worker.preparation import PreparationSource
+from remote_exec.worker import runner
 from remote_exec.worker.runner import wait_for_memory
 from remote_exec.worker.telemetry import CheckMemory, HostTelemetry, legacy_preparation_wait
 from worker_host import GIB, wait_for_file
@@ -98,8 +100,20 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(
     report = loop.coordinator.host.report(for_call=True)
     assert report is not None and report.mem_available == 8 * GIB
     check = HostTelemetry(str(h.root / "cooperate-check"), 3 * GIB, checks_only=True)
-    check_report = check.report(for_call=True)
-    assert check_report is not None and check_report.mem_available == 8 * GIB and check_report.reserved == 0
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        check_report = check.report(for_call=True)
+        if check_report is not None and check_report.mem_available == 8 * GIB:
+            break
+        time.sleep(0.005)
+    else:
+        pytest.fail("the preparing worker did not publish its live charge")
+    unmounted = h.memory.dir.rename(h.root / "unmounted-cooperate")
+    try:
+        check_report = check.report(for_call=True)
+        assert check_report is not None and check_report.mem_available == 8 * GIB and check_report.reserved == 0
+    finally:
+        unmounted.rename(h.memory.dir)
     h.memory.available(40 * GIB)
     began = time.monotonic()
     wait_for_memory(str(h.memory.dir), 3 * GIB)
@@ -108,6 +122,88 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(
     assert elapsed < 0.1
     assert h.lease_free()
     assert h.terminal(claim)["reason"] == "memory"
+
+
+def test_legacy_check_does_not_count_its_own_pending_start(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
+    loop = h.queue("preparing")
+    h.enqueue(loop, h.edit())
+    loop.start(h.releases)
+    wait_for_file(h.started)
+    h.memory.available(8 * GIB)
+    check = CheckMemory(str(h.root / "cooperate-check"))
+    samples: list[str | None] = []
+    observed = threading.Event()
+    sample = CheckMemory.shortfall
+
+    def shortfall(memory: CheckMemory, *, excluding: int | None = None) -> str | None:
+        result = sample(memory, excluding=excluding)
+        if excluding is not None:
+            samples.append(result)
+            observed.set()
+        return result
+
+    monkeypatch.setattr(CheckMemory, "shortfall", shortfall)
+    with (
+        legacy_preparation_wait(
+            "0.15.89",
+            str(check.directory),
+            3 * GIB,
+            loop.coordinator.drain,
+            checks_only=True,
+        ) as spawned,
+        subprocess.Popen(["sleep", "120"], start_new_session=True) as driver,
+    ):
+        try:
+            with check.reserve() as pending:
+                assert pending.refusal is None
+                pending.track(driver)
+            spawned(driver)
+            assert observed.wait(2) and samples[0] is None
+            assert not h.lease_free()
+        finally:
+            driver.terminate()
+
+
+def test_disk_recovery_stops_the_preparing_sibling_before_clearing_scratch(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
+    current, sibling = h.queue("current"), h.queue("sibling")
+    old = h.cache / "checkpoint-store" / "holbuild-prepare-abandoned.lease"
+    old.mkdir(parents=True)
+    (old / "partial.save").write_text("abandoned")
+    claim = h.edit()
+    h.enqueue(sibling, claim)
+    sibling.start(h.releases)
+    wait_for_file(h.started)
+    assert not old.exists()
+    input_file = h.cache / "action" / "source"
+    input_file.parent.mkdir()
+    input_file.write_text("input")
+    full = True
+    monkeypatch.setattr(runner, "disk_shortfall", lambda: "disk full" if full else None)
+
+    def sweep() -> None:
+        nonlocal full
+        full = False
+        assert h.lease_free() and not input_file.exists()
+
+    runner.wait_for_disk(
+        current.coordinator.drain,
+        current.coordinator,
+        [],
+        "current",
+        sweep,
+        quiesce=current.quiesce_for_disk,
+    )
+    assert h.terminal(claim)["reason"] == "disk"
 
 
 @pytest.mark.parametrize("path", ["check_wait", "check_admit", "legacy", "legacy_spawn"])

@@ -81,18 +81,19 @@ class HostMemory:
         margin = min(reserve(self.total), max(GIB, self.total - self.budget))
         return min(self.budget - self.reserved, self.available - self.starting - margin)
 
-    def foreground(self, shared_lease: "_HeldCharge | None" = None) -> "HostMemory":
-        lease = self.preparation or shared_lease
-        if lease is None:
+    def foreground(self, shared_charge: int | None = None) -> "HostMemory":
+        lease = self.preparation
+        charge = shared_charge if lease is None else lease.bytes
+        if charge is None:
             return self
-        available = None if self.available is None else self.available + lease.bytes
+        available = None if self.available is None else self.available + charge
         if available is not None and self.total is not None:
             available = min(available, self.total)
         return replace(
             self,
             available=available,
-            reserved=self.reserved - (lease.bytes if self.preparation is not None else 0),
-            starting=self.starting - (lease.bytes if self.preparation is not None and lease.age < STARTUP_SECONDS else 0),
+            reserved=self.reserved - (0 if lease is None else lease.bytes),
+            starting=self.starting - (lease.bytes if lease is not None and lease.age < STARTUP_SECONDS else 0),
         )
 
     def shortfall(self, charge: int) -> str | None:
@@ -157,16 +158,21 @@ def preparation_directory(cache: Path) -> Path:
 def preparation_running_lock(directory: Path) -> Path:
     return directory.parent / "edit-preparation-running.lock"
 
-def _shared_preparation_lease() -> _HeldCharge | None:
+def running_preparation_charge(directory: Path) -> int | None:
+    with contextlib.suppress(FileNotFoundError, BlockingIOError), _directory_lock(directory, existing=True, wait=False):
+        if lease := next(_held_charges(directory.glob(f"{PREPARATION_LEASE_PREFIX}*")), None):
+            return lease.bytes
+    return None
+
+
+def _shared_preparation_charge() -> int | None:
     cache = os.environ.get("HOLBUILD_CACHE")
     if cache is None:
         return None
     lock = preparation_running_lock(preparation_directory(Path(cache)))
     for _, file in _locked_files(iter((lock,))):
-        if location := file.read().rstrip("\n"):
-            directory = Path(location)
-            with contextlib.suppress(FileNotFoundError), _directory_lock(directory, existing=True, wait=False):
-                return next(_held_charges(directory.glob(f"{PREPARATION_LEASE_PREFIX}*")), None)
+        if (text := file.read().strip()).isdecimal():
+            return int(text)
     return None
 
 
@@ -256,8 +262,8 @@ class SharedPreparationWait:
             True for _ in _locked_files(iter((preparation_running_lock(self.directory),)))
         )
 
-    def request_yield(self) -> bool:
-        if not self.running():
+    def request_yield(self, *, observed: bool = False) -> bool:
+        if not observed and not self.running():
             return False
         self.register()
         return True
@@ -291,8 +297,8 @@ class _LegacyAdmission:
         self.foreground.close()
         self.local.close()
 
-    def request_yield(self) -> bool:
-        shortage = self.check.shortfall() if self.check is not None else HostMemory.read(
+    def request_yield(self, *, session: int | None = None) -> bool:
+        shortage = self.check.shortfall(excluding=session) if self.check is not None else HostMemory.read(
             str(self.directory)
         ).shortfall(self.charge)
         return shortage is not None and (
@@ -308,7 +314,7 @@ class _LegacyAdmission:
             while not self.stopped.is_set() and process.poll() is None:
                 if any(lease_session(path.name) == process.pid for path in self.directory.glob("lease-*")):
                     return
-                yielding = self.request_yield()
+                yielding = self.request_yield(session=process.pid)
                 delay = PREPARATION_POLL_SECONDS if yielding or self.foreground.running() else 0.05
                 self.stopped.wait(delay)
         except (OSError, ValueError) as error:
@@ -354,30 +360,32 @@ class CheckMemory:
             finally:
                 Path(name).unlink(missing_ok=True)
 
-    def _shortfall(self, memory: HostMemory) -> str | None:
+    def _shortfall(self, memory: HostMemory, excluding: int | None = None) -> str | None:
         leases = list(_held_charges(self.directory.glob("lease-*")))
         sessions = {lease_session(lease.path.name) for lease in leases}
         starting = _starting_bytes(leases)
         for path, file in _locked_files(self.directory.glob("pending-start-*")):
-            if int(file.read()) in sessions:
+            session = int(file.read())
+            if session in sessions:
                 path.unlink()
-            else:
+            elif session != excluding:
                 starting += DEFAULT_CHARGE_MIB * MIB
         decision = start_memory_decision(memory.available, starting)
         return None if decision == "pass" else decision
 
-    def shortfall(self) -> str | None:
+    def shortfall(self, *, excluding: int | None = None) -> str | None:
         with _directory_lock(self.directory):
-            return self._shortfall(HostMemory.read(None))
+            return self._shortfall(HostMemory.read(None), excluding)
 
     @contextlib.contextmanager
     def reserve(self) -> Iterator["PendingStart"]:
         with SharedPreparationWait() as foreground:
             while True:
                 with _directory_lock(self.directory):
+                    preparing = foreground.running()
                     memory = HostMemory.read(None)
                     start = PendingStart(memory.available, self._shortfall(memory))
-                    if start.refusal is None or not foreground.request_yield():
+                    if start.refusal is None or not foreground.request_yield(observed=preparing):
                         try:
                             if start.refusal is None:
                                 descriptor, name = tempfile.mkstemp(prefix="pending-start-", dir=self.directory)
@@ -499,7 +507,7 @@ class HostTelemetry:
         # A heartbeat must renew its lease even while a child holds the admission lock.
         try:
             memory = HostMemory.read(self.cooperate_dir, wait=False)
-            shared = _shared_preparation_lease() if self.checks_only else None
+            shared = _shared_preparation_charge() if self.checks_only else None
             with open(PROC_STAT) as file:
                 idle, total = cpu_times(file.readline())
             disk_free = least_free_bytes()

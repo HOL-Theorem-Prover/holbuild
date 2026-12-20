@@ -965,6 +965,7 @@ def wait_for_memory(
     try:
         with telemetry.ForegroundMemoryWait(directory) as foreground, telemetry.SharedPreparationWait() as shared:
             while drain is None or not drain.stop.is_set():
+                preparing = check_memory is not None and shared.running()
                 if check_memory is None:
                     sample = HostMemory.read(directory)
                     why = sample.shortfall(charge)
@@ -977,7 +978,10 @@ def wait_for_memory(
                 if waited_since is None:
                     waited_since = now_us()
                     print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
-                if (shared.request_yield() if check_memory is not None else foreground.request_yield(charge)):
+                if (
+                    shared.request_yield(observed=preparing)
+                    if check_memory is not None else foreground.request_yield(charge)
+                ):
                     if drain is None:
                         time.sleep(telemetry.PREPARATION_POLL_SECONDS)
                     else:
@@ -1062,42 +1066,44 @@ def sweep_cache(releases: Releases, cache_limit_gb: int, cache_min_free_gb: int 
 def wait_for_disk(
     drain: Drain, coordinator: Coordinator, tiers: list[str], worker: str, sweep: Callable[[], None],
     *, reaper: Reaper | None = None, before_wait: Callable[[], None] | None = None,
+    quiesce: Callable[[], contextlib.AbstractContextManager[None]] | None = None,
 ) -> None:
-    """Stop the reaper and clear worker-local scratch before sweeping shared cache entries."""
+    """Stop background work before clearing worker scratch and sweeping the cache."""
     if disk_shortfall() is None:
         return
     if before_wait is not None:
         before_wait()
-    if reaper is not None:
-        reaper.stop()
-    cache = os.environ.get("HOLBUILD_CACHE")
-    if cache:
-        writer_roots: list[os.DirEntry[str]] = []
-        with contextlib.suppress(FileNotFoundError), os.scandir(cache) as entries:
-            writer_roots = [entry for entry in entries if entry.name.startswith(WRITER_ROOT_PREFIX)]
-        for entry in writer_roots:
-            remove_entry(entry)
-        # Clear records before the roots they describe, including files left by older releases.
-        for records in ("action-resident", "parked-records", "parked-stats"):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(os.path.join(cache, records))
-        for directory in ("action", "action-scratch", "parked", "action-parked", "tmp"):
-            remove_children(os.path.join(cache, directory))
-    logged = False
-    while disk_shortfall() is not None:
-        sweep()
-        if drain.stop.is_set() or (why := disk_shortfall()) is None:
-            return
-        if not logged:
-            print(f"waiting for disk space before claiming: {why}", file=sys.stderr, flush=True)
-        try:
-            coordinator.report(tiers, worker)
-        except COORDINATOR_ERRORS as error:
+    with contextlib.nullcontext() if quiesce is None else quiesce():
+        if reaper is not None:
+            reaper.stop()
+        cache = os.environ.get("HOLBUILD_CACHE")
+        if cache:
+            writer_roots: list[os.DirEntry[str]] = []
+            with contextlib.suppress(FileNotFoundError), os.scandir(cache) as entries:
+                writer_roots = [entry for entry in entries if entry.name.startswith(WRITER_ROOT_PREFIX)]
+            for entry in writer_roots:
+                remove_entry(entry)
+            # Clear records before the roots they describe, including files left by older releases.
+            for records in ("action-resident", "parked-records", "parked-stats"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(cache, records))
+            for directory in ("action", "action-scratch", "parked", "action-parked", "tmp"):
+                remove_children(os.path.join(cache, directory))
+        logged = False
+        while disk_shortfall() is not None:
+            sweep()
+            if drain.stop.is_set() or (why := disk_shortfall()) is None:
+                return
             if not logged:
-                print(f"reporting the host failed: {error}", file=sys.stderr)
-        logged = True
-        if drain.stop.wait(DISK_POLL_SECONDS):
-            return
+                print(f"waiting for disk space before claiming: {why}", file=sys.stderr, flush=True)
+            try:
+                coordinator.report(tiers, worker)
+            except COORDINATOR_ERRORS as error:
+                if not logged:
+                    print(f"reporting the host failed: {error}", file=sys.stderr)
+            logged = True
+            if drain.stop.wait(DISK_POLL_SECONDS):
+                return
 
 
 def full_disk(error: Exception) -> str | None:

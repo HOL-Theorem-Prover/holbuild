@@ -4,6 +4,7 @@ import contextlib
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,12 +37,14 @@ from .telemetry import (
     preparation_directory,
     preparation_running_lock,
     preparation_waiting,
+    running_preparation_charge,
 )
 
 __all__ = ["PreparationQueue", "PreparationSource"]
 
 _REPORT_TTL_US = 120_000_000
 _REPORT_INTERVAL_S = 30
+_STAGING_PREFIX = "holbuild-prepare-"
 
 
 @dataclass(frozen=True)
@@ -184,6 +187,7 @@ class PreparationQueue:
         max_heap: int | None,
     ) -> None:
         self.cache = cache.resolve()
+        self._store = self.cache / "checkpoint-store"
         self.coordinator = coordinator
         self.directory = preparation_directory(self.cache)
         self.pending = self.directory / "pending"
@@ -194,6 +198,7 @@ class PreparationQueue:
         # The action-lock collector sweeps shard contents using lockf.
         self._index_lock = self.directory.parent / "edit-preparation-index.lock"
         self._running_lock = preparation_running_lock(self.directory)
+        self._disk_lock = self.directory.parent / "edit-preparation-disk.lock"
         self._flush_lock = self.directory.parent / "edit-preparation-report.lock"
         self._active: _Running | None = None
         self._reporter: threading.Thread | None = None
@@ -269,6 +274,8 @@ class PreparationQueue:
         if lock is None:
             return
         try:
+            if self._recovering_disk():
+                return
             with _locked(self._index_lock):
                 if preparation_waiting(self.directory / "waiters"):
                     return
@@ -282,10 +289,7 @@ class PreparationQueue:
                         self._record(job, "stopped", reason=reason)
                         self._report()
                     else:
-                        lock.seek(0)
-                        lock.truncate()
-                        lock.write(f"{cooperate}\n")
-                        lock.flush()
+                        lock.truncate(0)
                         active = _Running(job, lock)
                         thread = threading.Thread(target=self._run, args=(active, releases, cooperate), daemon=True)
                         self._active = active
@@ -301,6 +305,27 @@ class PreparationQueue:
         if active is not None:
             reason = "newer_request" if call is not None and self._key(call) == active.job.key else "foreground"
             active.stop(reason)
+
+    def _recovering_disk(self) -> bool:
+        lock = _try_lock(self._disk_lock)
+        if lock is None:
+            return True
+        lock.close()
+        return False
+
+    def _reclaim_staging(self) -> None:
+        for path in self._store.glob(f"{_STAGING_PREFIX}*.lease"):
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+
+    @contextlib.contextmanager
+    def quiesce_for_disk(self) -> Generator[None]:
+        with _locked(self._disk_lock):
+            if (active := self._active) is not None:
+                active.stop("disk")
+            with _locked(self._running_lock):
+                self._reclaim_staging()
+                yield
 
     def close(self) -> None:
         reason = "drain" if self.coordinator.drain.stop.is_set() else "idle_exit"
@@ -418,6 +443,8 @@ class PreparationQueue:
             return "deadline"
         if self.coordinator.drain.stop.is_set():
             return "drain"
+        if self._recovering_disk():
+            return "disk"
         if not self._current(active.job):
             return "newer_request"
         if preparation_waiting(self.directory / "waiters") or preparation_waiting(cooperate):
@@ -431,9 +458,9 @@ class PreparationQueue:
         status = "stale"
         try:
             # The final index rename consumes its staged file on the same volume.
-            store = self.cache / "checkpoint-store"
-            store.mkdir(exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=store, prefix="holbuild-prepare-", suffix=".lease") as scratch:
+            self._store.mkdir(exist_ok=True)
+            self._reclaim_staging()
+            with tempfile.TemporaryDirectory(dir=self._store, prefix=_STAGING_PREFIX, suffix=".lease") as scratch:
                 root = Path(scratch)
                 head = releases.read_spec(job.spec, local_cache=str(self.cache), local_only=True)
                 driver = releases.holbuild(head.version, installed_only=True)
@@ -506,12 +533,17 @@ class PreparationQueue:
 
     def _monitor(self, active: _Running, cooperate: Path, process: subprocess.Popen[bytes], began: float) -> None:
         next_report = began
+        published_charge = False
         while process.poll() is None:
             stopped_at = time.monotonic()
             reason = self._stop_reason(active, cooperate)
             if reason is not None:
                 active.stop(reason)
                 return
+            if not published_charge and (charge := running_preparation_charge(cooperate)) is not None:
+                active.lock.write(f"{charge}\n")
+                active.lock.flush()
+                published_charge = True
             if stopped_at >= next_report:
                 with _locked(self._index_lock):
                     self._record(active.job, "running", seconds=stopped_at - began)
