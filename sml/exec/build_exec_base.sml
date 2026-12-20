@@ -1200,8 +1200,9 @@ fun write_script_error_recorder stage_dir =
            "  sink := (fn text => let",
            "    val _ = clear_error ()",
            "    val start = log_offset ()",
-           (* Concatenating the empty literal constrains the sink without a type alias. *)
-           "    val () = previous (text ^ \"\")",
+           (* The literal pattern constrains the sink independently of project bindings. *)
+           "    val _ = case text of \"\" => () | _ => ()",
+           "    val () = previous text",
            "  in",
            "    case (start, log_offset ()) of",
            "        (SOME first, SOME last) =>",

@@ -97,6 +97,9 @@ structure OS = struct
       if String.isSuffix "/holbuild-script-error" path then raise ShadowRemove else remove path
   end
 end;
+exception ShadowConcat;
+val original_concat = op ^;
+val op ^ = fn (_, "") => raise ShadowConcat | pair => original_concat pair;
 SML
 cat >> "$project/src/ShadowClientScript.sml" <<'SML'
 val _ = Feedback.output_ERR (Feedback.exn_to_string (mk_HOL_ERR "ShadowClient" "probe" "handled diagnostic"));
