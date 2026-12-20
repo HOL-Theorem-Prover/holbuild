@@ -81,8 +81,8 @@ class HostMemory:
         margin = min(reserve(self.total), max(GIB, self.total - self.budget))
         return min(self.budget - self.reserved, self.available - self.starting - margin)
 
-    def foreground(self) -> "HostMemory":
-        lease = self.preparation
+    def foreground(self, shared_lease: "_HeldCharge | None" = None) -> "HostMemory":
+        lease = self.preparation or shared_lease
         if lease is None:
             return self
         available = None if self.available is None else self.available + lease.bytes
@@ -91,8 +91,8 @@ class HostMemory:
         return replace(
             self,
             available=available,
-            reserved=self.reserved - lease.bytes,
-            starting=self.starting - (lease.bytes if lease.age < STARTUP_SECONDS else 0),
+            reserved=self.reserved - (lease.bytes if self.preparation is not None else 0),
+            starting=self.starting - (lease.bytes if self.preparation is not None and lease.age < STARTUP_SECONDS else 0),
         )
 
     def shortfall(self, charge: int) -> str | None:
@@ -144,9 +144,9 @@ def _starting_bytes(charges: list[_HeldCharge]) -> int:
 
 
 @contextlib.contextmanager
-def _directory_lock(directory: Path, *, existing: bool = False) -> Iterator[None]:
+def _directory_lock(directory: Path, *, existing: bool = False, wait: bool = True) -> Iterator[None]:
     with (directory / "lock").open("r" if existing else "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
 
 
@@ -156,6 +156,18 @@ def preparation_directory(cache: Path) -> Path:
 
 def preparation_running_lock(directory: Path) -> Path:
     return directory.parent / "edit-preparation-running.lock"
+
+def _shared_preparation_lease() -> _HeldCharge | None:
+    cache = os.environ.get("HOLBUILD_CACHE")
+    if cache is None:
+        return None
+    lock = preparation_running_lock(preparation_directory(Path(cache)))
+    for _, file in _locked_files(iter((lock,))):
+        if location := file.read().rstrip("\n"):
+            directory = Path(location)
+            with contextlib.suppress(FileNotFoundError), _directory_lock(directory, existing=True, wait=False):
+                return next(_held_charges(directory.glob(f"{PREPARATION_LEASE_PREFIX}*")), None)
+    return None
 
 
 class ForegroundMemoryWait:
@@ -170,20 +182,28 @@ class ForegroundMemoryWait:
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
         if self._file is not None and self._path is not None:
             self._path.unlink(missing_ok=True)
             self._file.close()
+            self._file = None
+            self._path = None
 
     def register(self) -> None:
         if self._file is not None:
             return
-        fd, name = tempfile.mkstemp(prefix="preparation-wait-", dir=self.directory)
+        fd, name = tempfile.mkstemp(prefix=".preparation-wait-", dir=self.directory)
         self._path = Path(name)
         self._file = os.fdopen(fd, "w")
         os.fchmod(fd, 0o644)
         fcntl.flock(self._file, fcntl.LOCK_EX)
         self._file.write("1\n")
         self._file.flush()
+        visible = self._path.with_name(self._path.name.removeprefix("."))
+        self._path.replace(visible)
+        self._path = visible
 
     def request_yield(self, charge: int) -> bool:
         directory = self.directory
@@ -225,8 +245,11 @@ class SharedPreparationWait:
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
         if self.waiter is not None:
-            self.waiter.__exit__(*exc)
+            self.waiter.close()
 
     def running(self) -> bool:
         return self.directory is not None and any(
@@ -245,24 +268,67 @@ class SharedPreparationWait:
             self.waiter.register()
 
 
+class _LegacyAdmission:
+    def __init__(self, directory: str, charge: int, *, checks_only: bool) -> None:
+        self.directory = Path(directory)
+        self.charge = charge
+        self.check = CheckMemory(directory) if checks_only else None
+        self.foreground = SharedPreparationWait()
+        self.local = ForegroundMemoryWait(self.directory)
+        self.stopped = threading.Event()
+        self.watcher: threading.Thread | None = None
+
+    def __enter__(self) -> "_LegacyAdmission":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stopped.set()
+        if self.watcher is not None:
+            self.watcher.join()
+        self._close_waiters()
+
+    def _close_waiters(self) -> None:
+        self.foreground.close()
+        self.local.close()
+
+    def request_yield(self) -> bool:
+        shortage = self.check.shortfall() if self.check is not None else HostMemory.read(
+            str(self.directory)
+        ).shortfall(self.charge)
+        return shortage is not None and (
+            self.foreground.request_yield() or (self.check is None and self.local.request_yield(self.charge))
+        )
+
+    def spawned(self, process: subprocess.Popen[Any]) -> None:
+        self.watcher = threading.Thread(target=self._watch, args=(process,), daemon=True)
+        self.watcher.start()
+
+    def _watch(self, process: subprocess.Popen[Any]) -> None:
+        try:
+            while not self.stopped.is_set() and process.poll() is None:
+                if any(lease_session(path.name) == process.pid for path in self.directory.glob("lease-*")):
+                    return
+                yielding = self.request_yield()
+                delay = PREPARATION_POLL_SECONDS if yielding or self.foreground.running() else 0.05
+                self.stopped.wait(delay)
+        except (OSError, ValueError) as error:
+            print(f"could not watch older holbuild admission: {error}", file=sys.stderr)
+        finally:
+            self._close_waiters()
+
+
 @contextlib.contextmanager
 def legacy_preparation_wait(
     version: str, cooperate_dir: str | None, charge: int, drain: lifecycle.Drain, *, checks_only: bool = False,
-) -> Iterator[None]:
+) -> Iterator[Callable[[subprocess.Popen[Any]], None]]:
     if cooperate_dir is None or tuple(map(int, version.split("."))) >= FIRST_PREPARATION_RELEASE:
-        yield
+        yield lambda _: None
         return
-
-    check = CheckMemory(cooperate_dir) if checks_only else None
-    # Older children cannot request a yield during their reservation. Check
-    # just before launch and keep any waiter until the process has started.
-    with SharedPreparationWait() as foreground, ForegroundMemoryWait(cooperate_dir) as local:
-        while (check.shortfall() if check is not None else HostMemory.read(cooperate_dir).shortfall(charge)) is not None:
-            if not (foreground.request_yield() or (check is None and local.request_yield(charge))):
-                break
+    with _LegacyAdmission(cooperate_dir, charge, checks_only=checks_only) as admission:
+        while admission.request_yield():
             if drain.stop.wait(PREPARATION_POLL_SECONDS):
                 raise lifecycle.DrainStopped()
-        yield
+        yield admission.spawned
 
 
 class CheckMemory:
@@ -433,6 +499,7 @@ class HostTelemetry:
         # A heartbeat must renew its lease even while a child holds the admission lock.
         try:
             memory = HostMemory.read(self.cooperate_dir, wait=False)
+            shared = _shared_preparation_lease() if self.checks_only else None
             with open(PROC_STAT) as file:
                 idle, total = cpu_times(file.readline())
             disk_free = least_free_bytes()
@@ -448,7 +515,7 @@ class HostTelemetry:
                 if self.cpu is not None and total > self.cpu[2] and 0 <= idle - self.cpu[1] <= total - self.cpu[2]:
                     idle_pct = round(100 * (idle - self.cpu[1]) / (total - self.cpu[2]), 1)
                 self.cpu = (now, idle, total)
-        foreground = memory.foreground()
+        foreground = memory.foreground(shared)
         return HostReport(
             self.id,
             idle_pct,

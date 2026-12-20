@@ -1,10 +1,11 @@
+import subprocess
 import time
 from dataclasses import replace
 
 import pytest
 from remote_exec.worker.preparation import PreparationSource
 from remote_exec.worker.runner import wait_for_memory
-from remote_exec.worker.telemetry import CheckMemory, legacy_preparation_wait
+from remote_exec.worker.telemetry import CheckMemory, HostTelemetry, legacy_preparation_wait
 from worker_host import GIB, wait_for_file
 from worker_preparation import SAVED, SOURCE, PreparationHost, concurrently
 
@@ -77,8 +78,12 @@ def test_preparation_uses_the_request_deadline_including_queue_time(
         assert not h.started.exists()
 
 
-def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(preparation_host: PreparationHost) -> None:
+def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     h = preparation_host
+    monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
     loop = h.queue("preparing")
     h.memory.lease(3 * GIB)
     (h.memory.dir / "budget").write_text(f"{6 * GIB}\n")
@@ -92,6 +97,9 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(preparation
     h.memory.available(5 * GIB)
     report = loop.coordinator.host.report(for_call=True)
     assert report is not None and report.mem_available == 8 * GIB
+    check = HostTelemetry(str(h.root / "cooperate-check"), 3 * GIB, checks_only=True)
+    check_report = check.report(for_call=True)
+    assert check_report is not None and check_report.mem_available == 8 * GIB and check_report.reserved == 0
     h.memory.available(40 * GIB)
     began = time.monotonic()
     wait_for_memory(str(h.memory.dir), 3 * GIB)
@@ -102,7 +110,7 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(preparation
     assert h.terminal(claim)["reason"] == "memory"
 
 
-@pytest.mark.parametrize("path", ["check_wait", "check_admit", "legacy"])
+@pytest.mark.parametrize("path", ["check_wait", "check_admit", "legacy", "legacy_spawn"])
 def test_other_foreground_admissions_reclaim_preparation_memory(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
@@ -116,14 +124,27 @@ def test_other_foreground_admissions_reclaim_preparation_memory(
     loop.start(h.releases)
     wait_for_file(h.started)
     check = CheckMemory(str(h.root / "cooperate-check"))
-    if path == "legacy":
+    if path in ("legacy", "legacy_spawn"):
         (h.memory.dir / "budget").write_text(f"{6 * GIB}\n")
-        with legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain):
-            assert not h.lease_free()
-        h.memory.lease(3 * GIB)
-        started = time.monotonic()
-        with legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain):
-            assert h.lease_free()
+        if path == "legacy_spawn":
+            with legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain) as spawned:
+                assert not h.lease_free()
+                with subprocess.Popen(["sleep", "120"], start_new_session=True) as older:
+                    try:
+                        spawned(older)
+                        h.memory.lease(3 * GIB)
+                        started = time.monotonic()
+                        assert h.terminal(claim)["reason"] == "memory"
+                        assert h.lease_free()
+                    finally:
+                        older.terminate()
+        else:
+            with legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain):
+                assert not h.lease_free()
+            h.memory.lease(3 * GIB)
+            started = time.monotonic()
+            with legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain):
+                assert h.lease_free()
     else:
         h.memory.available(5 * GIB)
         started = time.monotonic()

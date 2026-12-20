@@ -282,6 +282,10 @@ class PreparationQueue:
                         self._record(job, "stopped", reason=reason)
                         self._report()
                     else:
+                        lock.seek(0)
+                        lock.truncate()
+                        lock.write(f"{cooperate}\n")
+                        lock.flush()
                         active = _Running(job, lock)
                         thread = threading.Thread(target=self._run, args=(active, releases, cooperate), daemon=True)
                         self._active = active

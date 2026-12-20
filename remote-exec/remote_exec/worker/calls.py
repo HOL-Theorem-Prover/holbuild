@@ -369,15 +369,17 @@ def _drive(
         checks_only = cast(bool, getattr(args, "checks_only", False))
         if checks_only and cooperate_dir is not None:
             check_preparation_env(env)
-        with contextlib.ExitStack() as resources:
-            with legacy_preparation_wait(
+        with (
+            legacy_preparation_wait(
                 head.version,
                 cooperate_dir,
                 child_charge(heap),
                 releases.drain,
                 checks_only=checks_only,
-            ):
-                process = resources.enter_context(_driver(command, root, env, heap, attempt))
+            ) as spawned,
+            _driver(command, root, env, heap, attempt) as process,
+        ):
+            spawned(process)
             outcome = _run_bridge(listener, process, lease, attempt, cooperate_dir, heap)
         if outcome == "done" and previous_source is None:
             attempt.phase_ms = _call_phases(timing)

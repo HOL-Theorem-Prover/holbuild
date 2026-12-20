@@ -432,6 +432,15 @@ fun create_lease dir prefix charge =
       SOME lease => lease
     | NONE => create_lease dir prefix charge
 
+fun create_waiter dir : lease =
+  let
+    val {path, fd} = create_lease dir ("." ^ waiter_prefix) 1
+    val visible = Path.concat (dir, String.extract (Path.file path, 1, NONE))
+  in
+    (OS.FileSys.rename {old = path, new = visible}; {path = visible, fd = fd})
+    handle e => (close fd; remove_file path; raise e)
+  end
+
 (* Closes the parent's copy; never LOCK_UN, which would also unlock the
    child's inherited copy.  The child's group holds the lock until its last
    process exits (the parent watcher lingers a few hundred milliseconds), and
@@ -514,9 +523,9 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
             (not (try_lock path fd) before close fd) handle e => (close fd; raise e)
     fun ask_preparation_to_yield local_preparation =
       if isSome (!waiter) orelse (case mode of Try => true | _ => false) then ()
-      else if local_preparation then waiter := SOME (create_lease dir waiter_prefix 1)
+      else if local_preparation then waiter := SOME (create_waiter dir)
       else if Option.getOpt (Option.map lock_is_held shared_running_lock, false) then
-        Option.app (fn directory => waiter := SOME (create_lease directory waiter_prefix 1)) shared_waiter_dir
+        Option.app (fn directory => waiter := SOME (create_waiter directory)) shared_waiter_dir
       else ()
     fun try () =
       lock (fn () =>

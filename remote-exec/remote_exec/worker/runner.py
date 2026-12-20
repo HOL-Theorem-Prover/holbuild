@@ -644,13 +644,14 @@ def execute(
         try:
             with telemetry.legacy_preparation_wait(
                 version, cooperate_dir, telemetry.child_charge(heap), drain, checks_only=args.checks_only,
-            ):
+            ) as spawned:
                 action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
+                spawned(action.process)
+                return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission)
         except DrainStopped:
             return failed_record(spec, "unavailable", DRAINING)
         except _CheckMemoryRefused as refusal:
             return failed_record(spec, "memory_refused", str(refusal))
-        return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission)
 
 
 class _CheckMemoryRefused(Exception):
