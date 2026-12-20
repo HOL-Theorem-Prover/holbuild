@@ -23,7 +23,7 @@ fun prepare_ahead_child tc root loads {stage, dir, share} =
         SOME ((let val {load_context, base_context, log} = context ()
                in
                  TheoryCache.run_hol_files_to_log observation tc load_context TheoryCache.ahead_child_oom_score stage stage base_context
-                   files "holbuild-build.log" (SOME log) "hol run failed while building theory script";
+                   files Base.script_build_log_file (SOME log) "hol run failed while building theory script";
                  NONE
                end)
               handle e => SOME e)

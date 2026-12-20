@@ -1626,7 +1626,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             (detail, {log = #log (TheoryCache.captured_output_debug_artifacts failure_output), scan = !scan_summary})
         else TheoryCache.error_with_captured_output detail failure_output
       end
-    val build_log = Path.concat(stage, "holbuild-build.log")
+    val build_log = Path.concat(stage, Base.script_build_log_file)
     val validate = Option.mapPartial #validate on_verdict
     val validated = ref false
     fun validate_attempt passed parents_path =
@@ -2015,7 +2015,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               TheoryCache.theory_child_oom_score stage stage
               run_context
               (restore_files @ [child_policy] @ #files run_spec @ [theory_exporter])
-              "holbuild-build.log"
+              Base.script_build_log_file
               (SOME (Storage.current_build_log log_dir))
               failure_message
           in

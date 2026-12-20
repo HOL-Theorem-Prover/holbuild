@@ -415,7 +415,7 @@ fun captured_output_path (RetainedLog path) = path
 fun captured_output_retained (RetainedLog _) = true
   | captured_output_retained (EphemeralSpool _) = false
 
-fun stage_build_output stage = Path.concat(stage, "holbuild-build.log")
+fun stage_build_output stage = Path.concat(stage, Base.script_build_log_file)
 
 (* Validate the range recorded by the script's error sink. Read a bounded
    excerpt and only the suffix after the diagnostic, never the whole log. *)

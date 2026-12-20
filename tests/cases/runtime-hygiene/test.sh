@@ -44,3 +44,9 @@ SML
 
 (cd "$project" && "$HOLBUILD_BIN" --json build ShadowClientTheory) > "$tmpdir/json-build.log" 2>&1
 require_file "$project/.holbuild/obj/src/ShadowClientTheory.dat"
+
+# Avoid the checkpoint runtime's own Position dependency in this case.
+cat >> "$project/src/ShadowSize.sml" <<'SML'
+structure Position = struct open Position val toString = 64 end;
+SML
+(cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints --force ShadowClientTheory) > "$tmpdir/position-build.log" 2>&1
