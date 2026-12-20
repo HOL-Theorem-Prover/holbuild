@@ -2029,7 +2029,8 @@ rm "$state/$batch.events"
 # resubmission: only a done with its own log, from the latest batch that
 # reported the action, marks it. Preserve the first log unless another
 # execution replaces it, including when that execution has no hash.
-for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "hashless done hashless" "refused done refused" "export-error done export-error" "prepare-error done prepare-error"; do
+stopped_b_sha=$(seed_worker_log "$tmpdir/stopped-target.log" "the partial log from B's deadline-stopped retry")
+for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "hashless done hashless" "deadline done deadline" "refused done refused" "export-error done export-error" "prepare-error done prepare-error"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   {
@@ -2044,12 +2045,17 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       cached) record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' ;;
       unlogged) record_action "$key" rxf:BTheory done null "" ;;
       hashless) record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}' ;;
+      deadline) record_action "$key" rxf:BTheory cancelled '"deadline"' "$stopped_b_sha" ;;
     esac
-    printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
+    if [[ $second == deadline ]]; then
+      printf '%s\n' '{"type": "batch", "state": "failed", "failure": "deadline: still running after 12 h"}'
+    else
+      printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
+    fi
   } > "$state/b$((n + 2)).events"
   expected=0
   case $second in
-    hashless) expected=75 ;;
+    hashless|deadline) expected=75 ;;
     refused)
       printf 'touch %q\nrm %q\n' "$state/refuse" "$state/on-submit" > "$state/on-submit"
       expected=75
@@ -2075,6 +2081,10 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       require_no_file "$local_log"
       continue
       ;;
+    deadline)
+      require_grep "the partial log from B's deadline-stopped retry" "$tmpdir/resubmitted-$name.log"
+      cmp "$tmpdir/stopped-target.log" "$project/.holbuild/logs/remote/$stopped_b_sha.log"
+      ;;
     refused)
       rm "$state/refuse"
       require_grep 'batch refused by the stub' "$tmpdir/resubmitted-$name.log"
@@ -2088,7 +2098,7 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       require_grep "could not acquire lock: .*/$key.lock" "$tmpdir/resubmitted-$name.log"
       ;;
   esac
-  require_grep "the first batch's worker log for B" "$local_log"
+  cmp "$tmpdir/resubmitted-first.log" "$local_log"
   if [[ $second == cached ]]; then
     require_grep 'remote rxf:BTheory: cached' "$tmpdir/resubmitted-$name.log"
     require_no_grep 'could not fetch the remote build log' "$tmpdir/resubmitted-$name.log"

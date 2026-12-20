@@ -48,10 +48,13 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     fun latest_logs logs =
       Redblackmap.listItems (List.foldl (fn ((key, log), table) => Redblackmap.insert (table, key, log))
         (Redblackmap.mkDict String.compare) logs)
-    fun collect_logs batch_logs seen failed =
+    fun collect_logs batch_logs seen (failures : HolbuildRemoteExec.action_failure list) =
       let
         val _ = note_runs batch_logs seen
-        val earlier = List.filter (fn (key, _) => not (List.exists (fn k => k = key) failed)) (carried_logs ())
+        (* A deadline stops an attempt without superseding a completed execution. *)
+        fun superseded (key, _) =
+          List.exists (fn {input_key, kind, ...} => input_key = key andalso kind <> "deadline") failures
+        val earlier = List.filter (not o superseded) (carried_logs ())
       in
         (* An empty entry records a newer execution without a hash. *)
         latest_logs (earlier @ batch_logs) before resubmitted_logs := []
