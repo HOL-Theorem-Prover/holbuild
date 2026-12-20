@@ -296,7 +296,8 @@ def replay_preparation(offer, cache):
 
 
 def exercise_preparation():
-    slow = b'''val (prepared_tools, prepared_scratch, preparation_data) = let
+    slow = b'''val length = String.size;
+val (prepared_tools, prepared_scratch, preparation_data) = let
   val input = TextIO.openIn "BScript.sml"
   val full = TextIO.inputAll input
   val _ = TextIO.closeIn input
