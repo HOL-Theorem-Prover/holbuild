@@ -109,12 +109,24 @@ check_stopped large words "$large"
 check_stopped stack stack "$stack"
 check_stopped handler words 'after runaway'
 check_passes heavy 'X.metis_tac []' "${limit[@]}"
-write_step 'after (fn () => OS.Process.sleep (Time.fromReal 5.0))'
+# The backstop stops a step that doesn't allocate, and under the limit
+# nothing is retried.
+rm -f "$tmpdir/runs"
+write_step 'after (counted (fn () => OS.Process.sleep (Time.fromReal 5.0)))'
 if build_step sleep "${limit[@]}" --tactic-timeout 3; then
   echo "sleep: step escaped the backstop" >&2
   exit 1
 fi
 require_grep 'tactic timed out after 3.0s while building StepTheory' "$tmpdir/sleep.log"
+[[ $(wc -l < "$tmpdir/runs") == 1 ]] || { echo "sleep: the timed-out step ran again" >&2; exit 1; }
+# A step that goes over the limit within its first allocation segment, out
+# of the waiter's sight, and then waits out the backstop is stopped on words.
+write_step 'after (fn () => (sink := Array.array (2000, 0); OS.Process.sleep (Time.fromReal 5.0)))'
+if build_step late --work-limit 1500 --tactic-timeout 3; then
+  echo "late: step escaped the work limit" >&2
+  exit 1
+fi
+require_grep 'tactic stopped by the work limit (words [0-9]*, limit 1500) while building StepTheory' "$tmpdir/late.log"
 
 # Without the flag the over-limit steps build and record the tactic timeout,
 # and a limited build reruns such a theory instead of reusing it.

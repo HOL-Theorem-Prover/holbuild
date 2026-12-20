@@ -1274,10 +1274,11 @@ words, twice that for the steps that get the heavy timeout, or whose stack
 grows past
 .BR \-\-work\-stack\-limit .
 SMT steps stay unlimited.
-The verdict depends only on the step's counts, not on the machine or its load,
-and a stopped step is not retried.
+A stop on a count depends only on the step's counts, not on the machine or
+its load.
 The tactic timeout stays as a wall-clock backstop,
 by default 30 seconds.
+No step is retried, whichever stops it.
 Theories under the limit reuse no cache, checkpoint or earlier output and are
 not pipelined.
 Needs a Poly/ML runtime with per-thread work counters; the build fails at once

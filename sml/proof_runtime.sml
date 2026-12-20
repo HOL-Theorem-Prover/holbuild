@@ -453,11 +453,7 @@ fun timeout clock seconds work_limit f x =
         if ConditionVar.waitUntil (c, m, if Time.< (next, deadline) then next else deadline) then Completed
         else case over_work_limit limit worker of
                  SOME stop => WorkStopped stop
-               | NONE =>
-                   if Time.< (Time.now (), deadline) then wait_polling limit
-                   else case !resultref of
-                            SOME (TimeoutException (FunctionWorkLimit stop)) => WorkStopped stop
-                          | _ => TimedOut
+               | NONE => if Time.< (Time.now (), deadline) then wait_polling limit else TimedOut
       end
     fun wait_deadline () =
       case work_limit of
@@ -497,10 +493,15 @@ fun timeout clock seconds work_limit f x =
             (Thread.setAttributes [Thread.InterruptState Thread.InterruptDefer];
              interruptkill (case outcome of WorkStopped (StackWords, _, _) => 5 | _ => 100) worker;
              Thread.setAttributes curattrib)
-    (* An Interrupt before the deadline didn't come from interruptkill. *)
+    (* An Interrupt before the deadline didn't come from interruptkill.  A
+       worker over its work limit out of the waiter's sight fails its own
+       final check as the kill unwinds it, and that verdict stands. *)
     val result =
       case outcome of
-          TimedOut => TimeoutException FunctionTimeout
+          TimedOut =>
+            (case !resultref of
+                 SOME (stopped as TimeoutException (FunctionWorkLimit _)) => stopped
+               | _ => TimeoutException FunctionTimeout)
         | WorkStopped stop => TimeoutException (FunctionWorkLimit stop)
         | Completed =>
             case !resultref of
@@ -685,7 +686,7 @@ fun tactic_timeout span label program f x =
           val name = Option.getOpt (active_theorem_name (), !trace_current_theorem_ref)
           val position = !failed_plan_position_ref
           val epoch = !theory_epoch_ref
-          fun can_retry () = not (scanning ()) andalso epoch = !theory_epoch_ref
+          fun can_retry () = not (scanning ()) andalso not (isSome work_limit) andalso epoch = !theory_epoch_ref
           fun attempt seconds retrying = measure_execution span retrying (fn clock => timeout clock seconds work_limit f)
           val result = capture_timeout (fn () =>
             attempt seconds can_retry x
