@@ -96,9 +96,9 @@ expect no-project
 complete "$outside" plan-timeout plan --tactic-timeout ""
 expect plan-timeout none
 complete "$outside" plan-handoff plan --plan
-expect plan-handoff --plan-out
+expect plan-handoff --plan-deps-delta-out --plan-deps-out --plan-out
 complete "$outside" plan-slice plan --base
-expect plan-slice --base-slice
+expect plan-slice --base-plan-deps-delta --base-slice
 complete "$outside" run-theory-keys run-theory --input
 expect run-theory-keys --input-key
 complete "$outside" run-theory-control run-theory --control
