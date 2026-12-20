@@ -90,67 +90,55 @@ fun kernel_bypass_findings tc hol components index logical_names =
               (HolbuildBuildPlan.selected_closure plan (HolbuildBuildPlan.lookup plan logical_name)))))
   end
 
-(* Loading from disk preserves oracle tags. Find axioms by scanning the ancestry. *)
-fun check_script load report {source : HolbuildSourceIndex.source, theorem, project_theories, source_findings} =
-  let
-    val sml_string = HolbuildToolchain.sml_string
-    val theory = TheoryActions.theory_name_from_logical (#logical_name source)
-    val selected =
-      case theorem of
-          NONE => "NONE"
-        | SOME name => "SOME " ^ sml_string name
-  in
-    String.concatWith "\n"
-      [load source,
-       "local",
-       "  val theory = " ^ sml_string theory,
-       "  val selected : string option = " ^ selected,
-       "  val project_theories = " ^ HolbuildToolchain.sml_list project_theories,
-       "  val source_findings = " ^ HolbuildToolchain.sml_list source_findings,
+(* Compile the audit and its project-wide set once for all selectors. *)
+fun check_script report project_theories =
+  String.concatWith "\n"
+      ["  val project_theories = Redblackset.addList (Redblackset.empty String.compare,",
+       "    " ^ HolbuildToolchain.sml_list project_theories ^ ")",
        "  fun out s = (TextIO.output(" ^ report ^ ", s ^ \"\\n\"); TextIO.flushOut " ^ report ^ ")",
        "  fun fail s = (TextIO.output(TextIO.stdErr, \"holbuild: \" ^ s ^ \"\\n\");",
        "                TextIO.flushOut TextIO.stdErr; OS.Process.exit OS.Process.failure)",
        "  fun qualified thy name = thy ^ \"Theory.\" ^ name",
        "  fun by_name ((a, _), (b, _)) = String.compare(a, b)",
-       "  val stored = Listsort.sort by_name (DB.thms theory)",
-       "  val checked =",
-       "    case selected of",
-       "        NONE => stored",
-       "      | SOME name =>",
-       "          (case List.filter (fn (n, _) => n = name) stored of",
-       "               [] => fail (\"theorem not found: \" ^ qualified theory name)",
-       "             | found => found)",
-       "  fun theorem_oracles (name, th) =",
+       "  fun theorem_oracles theory (name, th) =",
        "    case List.filter (fn s => s <> \"DISK_THM\") (#1 (Tag.dest_tag (Thm.tag th))) of",
        "        [] => []",
        "      | oracles => [qualified theory name ^ \": \" ^ String.concatWith \", \" oracles]",
-       "  fun theorem_hypotheses (name, th) =",
+       "  fun theorem_hypotheses theory (name, th) =",
        "    if null (Thm.hyp th) then []",
        "    else [qualified theory name ^ \": undischarged hypotheses\"]",
-       "  fun project_theory thy = List.exists (fn t => t = thy) project_theories",
+       "  fun project_theory thy = Redblackset.member (project_theories, thy)",
        "  fun theory_axioms thy =",
        "    map (fn (name, _) => qualified thy name ^ \": axiom\")",
        "        (Listsort.sort by_name (DB.axioms thy))",
-       "  val findings =",
-       "    source_findings @",
-       "    List.concat (map theorem_oracles checked) @",
-       "    List.concat (map theorem_hypotheses checked) @",
-       "    List.concat (map theory_axioms",
-       "                   (List.filter project_theory (theory :: Theory.ancestry theory)))",
        "  fun count n noun = Int.toString n ^ \" \" ^ noun ^ (if n = 1 then \"\" else \"s\")",
-       "  val subject =",
-       "    case selected of NONE => theory ^ \"Theory\" | SOME name => qualified theory name",
-       "in",
-       "  val _ = List.app out findings",
-       "  val _ =",
-       "    if null findings then",
-       "      out (subject ^ \": clean (\" ^ count (length checked) \"theorem\" ^ \")\")",
-       "    else",
-       "      (out (subject ^ \": \" ^ count (length findings) \"finding\");",
-       "       HolbuildCheckFailed := true)",
-       "end;",
+       "  fun check (theory, selected, source_findings) =",
+       "    let",
+       "      val stored = Listsort.sort by_name (DB.thms theory)",
+       "      val checked =",
+       "        case selected of",
+       "            NONE => stored",
+       "          | SOME name =>",
+       "              (case List.filter (fn (n, _) => n = name) stored of",
+       "                   [] => fail (\"theorem not found: \" ^ qualified theory name)",
+       "                 | found => found)",
+       "      val findings =",
+       "        source_findings @",
+       "        List.concat (map (theorem_oracles theory) checked) @",
+       "        List.concat (map (theorem_hypotheses theory) checked) @",
+       "        List.concat (map theory_axioms",
+       "          (List.filter project_theory (theory :: Theory.ancestry theory)))",
+       "      val subject =",
+       "        case selected of NONE => theory ^ \"Theory\" | SOME name => qualified theory name",
+       "    in",
+       "      List.app out findings;",
+       "      if null findings then",
+       "        out (subject ^ \": clean (\" ^ count (length checked) \"theorem\" ^ \")\")",
+       "      else",
+       "        (out (subject ^ \": \" ^ count (length findings) \"finding\");",
+       "         HolbuildCheckFailed := true)",
+       "    end",
        ""]
-  end
 
 (* Fingerprint rows share stdout with build and HOL messages. *)
 fun fingerprint_script load output sources =
@@ -572,11 +560,20 @@ fun check_selectors tc cli_jobs build_mode {with_fingerprints} selectors =
         val project_theories = project_theory_names hol index
         val bypass_findings = kernel_bypass_findings tc hol components index logical_names
         fun block (source : HolbuildSourceIndex.source, {theory = _, theorem}) =
-          check_script load report {source = source, theorem = theorem,
-                        project_theories = project_theories,
-                        source_findings = bypass_findings (#logical_name source)}
+          let
+            val theory = TheoryActions.theory_name_from_logical (#logical_name source)
+            val selected =
+              case theorem of
+                  NONE => "NONE"
+                | SOME name => "SOME " ^ HolbuildToolchain.sml_string name
+            val findings = bypass_findings (#logical_name source)
+          in
+            load source ^ "\nval _ = check (" ^ HolbuildToolchain.sml_string theory ^ ", " ^
+            selected ^ ", " ^ HolbuildToolchain.sml_list findings ^ ");\n"
+          end
       in
-        "local val HolbuildCheckFailed = ref false in\n" ^
+        "local val HolbuildCheckFailed = ref false\n" ^
+        check_script report project_theories ^ "in\n" ^
         String.concat (ListPair.mapEq block (sources, selections)) ^
         fingerprint_script load fingerprints sources ^
         "val _ = if !HolbuildCheckFailed then OS.Process.exit OS.Process.failure else ();\nend;\n"
