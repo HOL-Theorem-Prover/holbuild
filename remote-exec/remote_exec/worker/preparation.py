@@ -167,13 +167,14 @@ class _Running:
         with self.mutex:
             if self.stopped.is_set():
                 return False
+            launcher = Path(__file__).with_name("preparation_process.py")
             self.process = subprocess.Popen(
-                command,
+                [sys.executable, str(launcher), str(self.lock.fileno()), *command],
                 cwd=root,
                 env=env,
                 start_new_session=True,
                 pass_fds=(self.lock.fileno(),),
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=output,
                 stderr=output,
             )
@@ -191,9 +192,15 @@ class _Running:
         # Keep the process-group ID reserved until its descendants have been signalled.
         if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
             return False
+        _Running._kill_and_wait(process)
+        return True
+
+    @staticmethod
+    def _kill_and_wait(process: subprocess.Popen[bytes]) -> None:
         kill_group(process)
         process.wait()
-        return True
+        assert process.stdin is not None
+        process.stdin.close()
 
     def stop(self, reason: str) -> None:
         began = time.monotonic()
@@ -206,8 +213,7 @@ class _Running:
             self.reason = reason
             self.stopped.set()
             if process is not None:
-                kill_group(process)
-                process.wait()
+                self._kill_and_wait(process)
             self.stop_seconds = time.monotonic() - began
 
 
@@ -451,7 +457,7 @@ class PreparationQueue:
         self._report()
         reporter = self._reporter
         if reporter is not None:
-            reporter.join()
+            reporter.join(timeout=max(0.0, self._close_deadline - time.monotonic()))
 
     def _queued_stop_reason(self, path: Path, job: _Job) -> str | None:
         if job.expired():
@@ -606,14 +612,22 @@ class PreparationQueue:
                         return False
                     if not stored and self._keep_unacknowledged_running_report(body):
                         continue
-                    with _locked(self._index_lock):
-                        if path.read_text() == body:
-                            path.unlink()
+                    if not self._forget_report(path, body):
+                        return False
                 except FileNotFoundError:
                     continue
                 except COORDINATOR_ERRORS as error:
                     print(f"could not report edit preparation: {error}", file=sys.stderr)
                     return False
+        return True
+
+    def _forget_report(self, path: Path, body: str) -> bool:
+        index = _try_lock(self._index_lock)
+        if index is None:
+            return False
+        with index:
+            if path.read_text() == body:
+                path.unlink()
         return True
 
     def _keep_unacknowledged_running_report(self, body: str) -> bool:

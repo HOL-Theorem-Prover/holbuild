@@ -84,6 +84,35 @@ def test_a_drain_stops_running_and_never_started_work(preparation_host: Preparat
     assert h.lease_free()
 
 
+def test_close_returns_when_a_receipt_send_outlasts_the_budget(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    loop = h.queue("draining")
+    h.enqueue(loop, h.edit())
+    monkeypatch.setattr("remote_exec.worker.preparation._CLOSE_REPORT_RETRY_S", 0.075)
+    report = loop.coordinator.report_preparation
+    blocked, release = threading.Event(), threading.Event()
+
+    def slow_report(call: str, token: str, body: str, *, remaining: float | None = None) -> bool:
+        if json.loads(body)["preparation"]["state"] == "stopped":
+            blocked.set()
+            assert release.wait(2)
+        return report(call, token, body, remaining=remaining)
+
+    monkeypatch.setattr(loop.coordinator, "report_preparation", slow_report)
+    loop.coordinator.drain.stop.set()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        closing = executor.submit(loop.close)
+        try:
+            assert blocked.wait(2)
+            closing.result(timeout=0.3)
+        finally:
+            release.set()
+        closing.result(timeout=2)
+
+
 def test_close_retries_disk_reports_after_lock_contention_and_timeout(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,

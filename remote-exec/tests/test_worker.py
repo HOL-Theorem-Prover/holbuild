@@ -397,6 +397,29 @@ def test_last_ordinary_worker_keeps_an_open_claim_while_preparing(
     assert h.sink.claims
 
 
+def test_preparation_releases_its_group_on_worker_death(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    h.enqueue(h.queue("answered"), h.edit())
+    h.sink.hold_claim = threading.Event()
+    with running_worker(h.root, h.sink, "0", "--cooperate-dir", str(h.memory.dir),
+                        "--baked-releases", h.releases.baked_root) as worker:
+        wait_for_file(h.started)
+        group = int(h.driver_pid.read_text())
+        assert not h.lease_free()
+        try:
+            worker.kill()
+            worker.wait(timeout=2)
+            deadline = time.monotonic() + 0.3
+            while not h.lease_free() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert h.lease_free()
+        finally:
+            h.sink.hold_claim.set()
+            if not h.lease_free():
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
+
+
 def test_preparation_marker_write_failure_preserves_the_foreground_edit(
     preparation_host: PreparationHost, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
