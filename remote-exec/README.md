@@ -1365,7 +1365,8 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   `memory_short` is true when admission would hold back a child of the
   worker's `--max-heap` now; a worker that starts waiting for memory before
   claiming reports its host at once, and every 10 s while it waits. `disk_free` is null from workers too old
-  to report them; `quarantined` is `"disk"` or `"failures"` while the host is
+  to report them. Disk quarantine uses the most recent concrete reading from
+  either worker kind for two minutes. `quarantined` is `"disk"` or `"failures"` while the host is
   quarantined, else null. `workers` counts the host's workers that, in the
   last 2 minutes, claimed or reported to this coordinator process, or
   heartbeat a lease it handed out: after a restart, a worker busy with one
