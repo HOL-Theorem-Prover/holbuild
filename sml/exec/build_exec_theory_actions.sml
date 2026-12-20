@@ -263,6 +263,17 @@ fun checked_context_ancestry path files =
      if String.isSuffix ".ok" name then NONE else SOME (path sha)) files,
    deps_heap = Option.map (path o #2) (List.find (is_deps_heap_name o #1) files)}
 
+fun load_hierarchy_code failure chain =
+  let val prefix = HolbuildToolchain.sml_string (failure ^ ": ")
+  in
+    "val _ = (PolyML.SaveState.loadHierarchy " ^ HolbuildToolchain.sml_list (rev chain) ^
+    " handle e as Fail _ => raise Fail (" ^ prefix ^ " ^ General.exnMessage e)" ^
+    " | e as OS.SysErr _ => raise Fail (" ^ prefix ^ " ^ General.exnMessage e));\n"
+  end
+
+fun native_checkpoint_load_rejected leaf message =
+  String.isSubstring ("Couldn't load HOL base-state " ^ leaf ^ ":") message
+
 fun checkpoint_publisher store family base =
   let
     val saved = ref (Binarymap.mkDict String.compare)
@@ -1584,11 +1595,9 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         | _ =>
             let
               val restore = Path.concat (stage, "holbuild-resume-point.sml")
-              val prefix = HolbuildToolchain.sml_string (point_load_failure ^ ": ")
               val load = if isSome direct_leaf then "" else
-                "val _ = (PolyML.SaveState.loadHierarchy " ^ HolbuildToolchain.sml_list (rev resumed_chain) ^
-                 " handle e as Fail _ => raise Fail (" ^ prefix ^ " ^ General.exnMessage e)" ^
-                 " | e as OS.SysErr _ => raise Fail (" ^ prefix ^ " ^ General.exnMessage e));\n"
+                load_hierarchy_code point_load_failure resumed_chain
+              val prefix = HolbuildToolchain.sml_string (point_load_failure ^ ": ")
               val validate = if isSome (Base.session_checkpoints ()) then
                   "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
                     HolbuildToolchain.sml_string probe_inputs ^ " " ^ HolbuildToolchain.sml_list plumbing ^
@@ -1710,7 +1719,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     fun invalid_state msg = TheoryCache.invalid_checkpoint_retryable base_context (#context run_spec) msg
     fun native_load_failure msg =
       case direct_leaf of
-          SOME leaf => String.isSubstring ("Couldn't load HOL base-state " ^ leaf ^ ":") msg
+          SOME leaf => native_checkpoint_load_rejected leaf msg
         | NONE => false
     fun invalid_resume msg =
       isSome resume andalso

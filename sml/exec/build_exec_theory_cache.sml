@@ -173,6 +173,9 @@ val scratch_input_paths : string list ref = ref []
 val tool_cache_env = "HOLBUILD_TOOL_CACHE_DIR"
 val scratch_input_env = "HOLBUILD_SCRATCH_INPUT"
 
+fun action_tool_path root name = OS.FileSys.fullPath root ^ "/.holbuild/tool-cache/" ^ name
+fun action_scratch_path root sha = OS.FileSys.fullPath root ^ "/.holbuild/scratch/" ^ sha
+
 fun theory_input_env {tools, scratch} =
   let
     fun unset name = if isSome (OS.Process.getEnv name) then ["-u", name] else []
