@@ -163,7 +163,7 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
          check_failed_point_timing=False, goal_differences=False, on_registered=lambda: None, request_extra=b"",
-         on_failure=None, on_point=None, on_prepare=None, prepare=True, *, check_hydrate_retry=False):
+         on_failure=None, on_point=None, on_prepare=None, prepare=True, *, check_hydrate_retry=False, claim_order=None):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -184,6 +184,9 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                "HOLBUILD_COMMAND_RECORD": str(work / "command.json"), "TMPDIR": str(WORKER_TMP)}
         if on_prepare is not None:
             env["HOLBUILD_REMOTE_EDIT_PREPARATION"] = "1"
+        if claim_order is not None:
+            created, leased = claim_order
+            env["HOLBUILD_REMOTE_EDIT_ORDER"] = f"{created} {leased}"
         if on_point is not None:
             env["HOLBUILD_EDIT_POINT_READY"] = "1"
         else:
@@ -380,10 +383,16 @@ val _ =
                             "--scratch-input", str(scratch), "BTheory")["editcheck:BTheory"]
         build(seed, "prepare", expected=1)
         build(seed, "prepare-cold", expected=1)
-        accepted = edit(checked, seed, "prepare", previous=previous, on_prepare=offers.append)
+        created = time_ns() // 1000
+        accepted = edit(checked, seed, "prepare", previous=previous, on_prepare=offers.append,
+                        claim_order=(created, created))
         edit(checked, seed, "prepare-cold", previous=previous, on_prepare=offers.append, prepare=False)
         assert offers, accepted
         offer, = offers
+        late_offers = []
+        late = edit(checked + b"\n(* previous edit retried late *)\n", seed, "prepare", previous=previous,
+                    on_prepare=late_offers.append, claim_order=(created - 1, time_ns() // 1000))
+        assert late["verdict"] == "passed" and not late_offers, (late, late_offers)
         remote_exec = Path(os.environ["HOLBUILD_ROOT"]) / "remote-exec"
         subprocess.run(
             ["uv", "run", "--frozen", "--project", str(remote_exec),

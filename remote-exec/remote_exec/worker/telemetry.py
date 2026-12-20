@@ -153,6 +153,12 @@ def _directory_lock(directory: Path, *, existing: bool = False, wait: bool = Tru
         yield
 
 
+def _session_has_lease(directory: Path, session: int) -> bool:
+    # The caller holds DIR/lock so the probe cannot take a lease being created.
+    paths = (path for path in directory.glob("lease-*") if lease_session(path.name) == session)
+    return any(True for _ in _locked_files(paths))
+
+
 def preparation_directory(cache: Path) -> Path:
     return cache / "action-locks" / "edit-preparation"
 
@@ -319,10 +325,10 @@ class _LegacyAdmission:
     def _watch(self, process: subprocess.Popen[Any]) -> None:
         try:
             while not self.stopped.is_set() and process.poll() is None:
-                if any(
-                    lease_session(path.name) == process.pid
-                    for path, _ in _locked_files(self.directory.glob("lease-*"))
-                ):
+                leased = False
+                with contextlib.suppress(FileNotFoundError), _directory_lock(self.directory, existing=True):
+                    leased = _session_has_lease(self.directory, process.pid)
+                if leased:
                     self._close_waiters()
                     yielding = False
                 else:
@@ -442,9 +448,7 @@ class PendingStart:
         try:
             while process.poll() is None:
                 with _directory_lock(directory):
-                    if not self.path.exists() or any(
-                        lease_session(lease.path.name) == process.pid for lease in _held_charges(directory.glob("lease-*"))
-                    ):
+                    if not self.path.exists() or _session_has_lease(directory, process.pid):
                         self.close()
                         return
                 try:

@@ -105,6 +105,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     (* The attempt's place among this host's: when its driver started, not
        when its build began, which hydration and reruns delay. *)
     val _ = Actions.run_started := start
+    (* The checked index follows edit submission order even when an older call is retried. *)
+    val checked_generation =
+      case if isSome edit then OS.Process.getEnv "HOLBUILD_REMOTE_EDIT_ORDER" else NONE of
+          NONE => Actions.run_stamp start
+        | SOME order =>
+            (case map LargeInt.fromString (String.tokens Char.isSpace order) of
+                 [SOME created, SOME leased] =>
+                   Actions.run_stamp (Time.fromMicroseconds created) ^ "." ^
+                   Actions.run_stamp (Time.fromMicroseconds leased)
+               | _ => raise Base.Error "invalid remote edit order")
     val remote =
       case HolbuildRemoteCacheConfig.url () of
           SOME url => HolbuildRemoteCache.remote url
@@ -1426,7 +1436,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               else ()
             fun retain identity (cone : Run.early_cutoff) =
               let
-                val generation = Actions.run_stamp start
+                val generation = checked_generation
                 val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec (SOME cone))
                 val heap_key = Shared.shared_heap_key tc root action
                 val deps_output_key = #deps_output_key cone
@@ -2063,7 +2073,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                             case retain_preload () of
                                 SOME preload_family =>
                                   (Shared.Checked.write slot
-                                  {generation = Actions.run_stamp start, carry_previous = true, attempt = attempt_id,
+                                  {generation = checked_generation, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE}
                                                     (!marked_spec) spec (valOf (#deps checkpoints))),
                                    action = action, base_state = HolbuildToolchain.base_state tc,

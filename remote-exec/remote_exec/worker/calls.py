@@ -393,6 +393,7 @@ def _drive(
 def _driver_env(version: str, releases: Releases, claim: CallClaim, timing: Path) -> dict[str, str]:
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
     env.pop("HOLBUILD_PROBE_LEASE", None)
+    env.pop("HOLBUILD_REMOTE_EDIT_ORDER", None)
     env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(claim.attempt_token)
     if claim.previous_source is None:
         env.setdefault("HOLBUILD_TIMING_LOG", str(timing))
@@ -403,6 +404,8 @@ def _driver_env(version: str, releases: Releases, claim: CallClaim, timing: Path
         (root / "call-attempt").write_text(token)
         env["HOLBUILD_PROBE_LEASE"] = token
         env["HOLBUILD_EDIT_POINT_READY"] = "1"
+        if (trace := claim.trace) is not None and trace.created_us is not None:
+            env["HOLBUILD_REMOTE_EDIT_ORDER"] = f"{trace.created_us} {trace.leased_us}"
     for name in ("HOLBUILD_CACHE", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG"):
         if name in env:
             env[name] = os.path.abspath(env[name])

@@ -267,11 +267,18 @@ def test_legacy_driver_reclaims_preparation_after_releasing_its_first_lease(
     h.enqueue(loop, claim)
     h.memory.lease(3 * GIB)
     saw_first_lease = threading.Event()
+    held_admission = False
     original_session = telemetry.lease_session
 
     def session(name: str) -> int | None:
+        nonlocal held_admission
         found = original_session(name)
-        if found is not None:
+        if found == driver.pid:
+            with (h.memory.dir / "lock").open() as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    held_admission = True
             saw_first_lease.set()
         return found
 
@@ -287,7 +294,7 @@ def test_legacy_driver_reclaims_preparation_after_releasing_its_first_lease(
                 lease.write(f"{3 * GIB}\n")
                 lease.flush()
                 spawned(driver)
-                assert saw_first_lease.wait(2)
+                assert saw_first_lease.wait(2) and held_admission
             loop.start(h.releases)
             wait_for_file(h.started)
             h.memory.available(5 * GIB)
@@ -438,8 +445,11 @@ def test_drain_closes_the_reporter_when_expiry_cannot_be_written(preparation_hos
     assert h.terminal(claim)["reason"] == "deadline"
 
 
+@pytest.mark.parametrize("closing", [False, True])
 def test_a_failed_terminal_write_releases_the_slot_and_reports_the_retained_state(
-    preparation_host: PreparationHost, monkeypatch: pytest.MonkeyPatch
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+    closing: bool,
 ) -> None:
     h = preparation_host
     monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
@@ -462,13 +472,20 @@ def test_a_failed_terminal_write_releases_the_slot_and_reports_the_retained_stat
         report(call, token, body)
 
     monkeypatch.setattr(loop.coordinator, "report_preparation", report_after_release)
-    with patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "disk full")) as write:
-        loop.stop_for_claim(None)
+    with (
+        (loop.directory.parent / "edit-preparation-report.lock").open("a") as sibling,
+        patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "disk full")) as write,
+    ):
+        fcntl.flock(sibling, fcntl.LOCK_EX)
+        if closing:
+            loop.close()
+        else:
+            loop.stop_for_claim(None)
         receipt = h.terminal(claim)
     assert write.called and failed
     with SharedPreparationWait() as waiting:
         assert not waiting.running()
-    assert receipt["reason"] == "foreground"
+    assert receipt["reason"] == ("idle_exit" if closing else "foreground")
     assert receipt["worker_seconds"] > 0
     assert receipt["retained"] == [{"file": SOURCE, "state": SAVED, "host": "home", "bytes": 4096}]
 

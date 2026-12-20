@@ -44,6 +44,7 @@ __all__ = ["PreparationQueue", "PreparationSource"]
 
 _REPORT_TTL_US = 120_000_000
 _REPORT_INTERVAL_S = 30
+_CLOSE_REPORT_RETRY_S = 1.0
 _STAGING_PREFIX = "holbuild-prepare-"
 
 
@@ -499,49 +500,68 @@ class PreparationQueue:
         try:
             while True:
                 self._report_wake.clear()
+                if self._closing.is_set():
+                    self._finish_reports()
+                    return
                 delay = 1.0
                 try:
                     try:
                         delay = self._expire_queued()
                     finally:
+                        self._flush_deferred()
                         self._flush()
                     with self._report_lock:
-                        if not self._report_wake.is_set() and (
-                            self._closing.is_set()
-                            or (
-                                not self._deferred_updates
-                                and next(self.pending.iterdir(), None) is None
-                                and next(self.updates.iterdir(), None) is None
-                            )
+                        if (
+                            not self._report_wake.is_set()
+                            and not self._deferred_updates
+                            and next(self.pending.iterdir(), None) is None
+                            and next(self.updates.iterdir(), None) is None
                         ):
                             self._reporter = None
                             return
                 except OSError as error:
                     print(f"could not update edit preparation reports: {error}", file=sys.stderr)
-                    if self._closing.is_set():
-                        return
                 self._report_wake.wait(delay)
         finally:
             with self._report_lock:
                 if self._reporter is threading.current_thread():
                     self._reporter = None
 
-    def _flush(self) -> None:
+    def _finish_reports(self) -> None:
+        deadline = time.monotonic() + _CLOSE_REPORT_RETRY_S
+        while not self._flush_deferred(deadline):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.1, remaining))
+        try:
+            self._flush(deadline)
+        except OSError as error:
+            print(f"could not update edit preparation reports: {error}", file=sys.stderr)
+
+    def _flush_deferred(self, deadline: float | None = None) -> bool:
+        with self._report_lock:
+            deferred = self._deferred_updates.copy()
+        for (call, token), update in deferred.items():
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            try:
+                self.coordinator.report_preparation(call, token, json.dumps(update, default=vars))
+            except COORDINATOR_ERRORS as error:
+                print(f"could not report edit preparation: {error}", file=sys.stderr)
+                return False
+            with self._report_lock:
+                del self._deferred_updates[call, token]
+        return True
+
+    def _flush(self, deadline: float | None = None) -> None:
         lock = _try_lock(self._flush_lock)
         if lock is None:
             return
         with lock:
-            with self._report_lock:
-                deferred = self._deferred_updates.copy()
-            for (call, token), update in deferred.items():
-                try:
-                    self.coordinator.report_preparation(call, token, json.dumps(update, default=vars))
-                except COORDINATOR_ERRORS as error:
-                    print(f"could not report edit preparation: {error}", file=sys.stderr)
-                    break
-                with self._report_lock:
-                    del self._deferred_updates[call, token]
             for path in self.updates.iterdir():
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
                 if path.name.startswith("."):
                     continue
                 try:
@@ -616,47 +636,51 @@ class PreparationQueue:
             status = "unavailable"
             print(f"edit preparation {job.call} ended: {error}", file=sys.stderr)
         finally:
-            reason = active.reason or status
-            state = "finished" if reason == "finished" else "stopped"
-            receipt = PreparationReceipt(state, seconds, retained, None if state == "finished" else reason)
-            update = PreparationUpdate(receipt, deadline_us=job.deadline_us)
-            recorded = False
             try:
-                with _locked(self._index_lock):
-                    _write(self.updates / f"{job.call}.{job.token}", update)
-                recorded = True
-            except OSError as error:
-                print(f"could not record edit preparation {job.call}: {error}", file=sys.stderr)
+                self._finish(active, active.reason or status, seconds, retained)
             finally:
-                try:
-                    active.lock.close()
-                except OSError as error:
-                    print(f"could not close the edit preparation lock for {job.call}: {error}", file=sys.stderr)
-                finally:
-                    self._active = None
-            if not recorded:
-                with self._report_lock:
-                    self._deferred_updates[job.call, job.token] = update
-            self._report()
-            print(
-                "holbuild-preparation-result-v1 "
-                + json.dumps(
-                    {
-                        "event": "preparation",
-                        "invocation": job.call,
-                        "host": None if self.coordinator.host is None else self.coordinator.host.id,
-                        "worker": self._worker,
-                        "state": state,
-                        "reason": reason,
-                        "worker_seconds": seconds,
-                        "stop_seconds": active.stop_seconds,
-                        "saves": len(retained),
-                        "bytes": sum(item.bytes for item in retained),
-                        "retained": [item.state for item in retained],
-                    }
-                ),
-                file=sys.stderr,
-            )
+                self._active = None
+
+    def _finish(self, active: _Running, reason: str, seconds: float, retained: list[PreparedState]) -> None:
+        job = active.job
+        state = "finished" if reason == "finished" else "stopped"
+        receipt = PreparationReceipt(state, seconds, retained, None if state == "finished" else reason)
+        update = PreparationUpdate(receipt, deadline_us=job.deadline_us)
+        recorded = False
+        try:
+            with _locked(self._index_lock):
+                _write(self.updates / f"{job.call}.{job.token}", update)
+            recorded = True
+        except OSError as error:
+            print(f"could not record edit preparation {job.call}: {error}", file=sys.stderr)
+        finally:
+            try:
+                active.lock.close()
+            except OSError as error:
+                print(f"could not close the edit preparation lock for {job.call}: {error}", file=sys.stderr)
+        if not recorded:
+            with self._report_lock:
+                self._deferred_updates[job.call, job.token] = update
+        self._report()
+        print(
+            "holbuild-preparation-result-v1 "
+            + json.dumps(
+                {
+                    "event": "preparation",
+                    "invocation": job.call,
+                    "host": None if self.coordinator.host is None else self.coordinator.host.id,
+                    "worker": self._worker,
+                    "state": state,
+                    "reason": reason,
+                    "worker_seconds": seconds,
+                    "stop_seconds": active.stop_seconds,
+                    "saves": len(retained),
+                    "bytes": sum(item.bytes for item in retained),
+                    "retained": [item.state for item in retained],
+                }
+            ),
+            file=sys.stderr,
+        )
 
     def _monitor(self, active: _Running, cooperate: Path, began: float) -> None:
         next_report = began
