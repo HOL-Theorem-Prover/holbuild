@@ -758,7 +758,7 @@ Sweep the worker cache only, as
 .B \-\-sweep\-only
 below says, and run no action.
 .TP
-.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-answer\-before\-upload\fR] [\fB\-\-cone\-records\fR] [\fB\-\-inline\-log\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-blob\-file \fIFILE\fR ...] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
+.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-answer\-before\-upload\fR] [\fB\-\-cone\-records\fR] [\fB\-\-inline\-log\fR] [\fB\-\-scan\-frames\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-blob\-file \fIFILE\fR ...] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
 Run the action specification stored in the remote cache as
 .I SPEC\-SHA256
 (see
@@ -904,6 +904,12 @@ holbuild release that knows the flag.
 .TP
 .BI \-\-result " FILE"
 Where to write the result record (default: standard output).
+.TP
+.B \-\-scan\-frames
+For fleet workers running an opted-in failure scan, write each progress
+frame atomically beside the result file for the worker to forward while
+the action runs. Requires
+.BR \-\-result .
 .TP
 .BI \-\-spec\-file " FILE"
 Take the spec from
@@ -1399,12 +1405,15 @@ and conflicts with
 .BR \-\-skip\-proof\-steps .
 .TP
 .BI \-\-scan\-failures " SECONDS"
-For local builds and
+For builds and
 .BR run\-theory ,
 continue checking after an ordinary theorem proof failure for up to
 .I SECONDS
 from the first failure. Report further failures with the names of earlier
 failed theorems assumed during the scan. A failed scan exports no theory.
+Fleet builds with
+.B \-\-json
+report failure and ready-point events while the action runs.
 This option cannot be combined with
 .B \-\-tool\-cache
 or
