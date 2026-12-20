@@ -356,6 +356,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     fun hydrate_phase f =
       let fun add_steps () = phases := !Inputs.hydrate_steps @ !phases
       in (phase "hydrate" f before add_steps ()) handle e => (add_steps (); raise e) end
+    fun trace_hydrate name f = if isSome edit then Json.edit_check_timed name f else f ()
     fun add_restore_steps () = phases := !Shared.restore_steps @ !phases
     fun tool_path name = OS.FileSys.fullPath root ^ "/.holbuild/tool-cache/" ^ name
     fun scratch_path sha = OS.FileSys.fullPath root ^ "/.holbuild/scratch/" ^ sha
@@ -767,13 +768,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         | _ => ()
     val hydrate_source = Option.map (fn ({file, source, ...} : Edit.request) => (file, source)) edit_request
     val trace_edit = isSome edit andalso isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")
+    fun trace_edit_result () = trace_edit andalso isSome (!edit_verdict)
     fun time_edit event f =
-      if not trace_edit then f ()
-      else
-        let
-          val start = Time.toMicroseconds (Time.now ())
-          fun record () = Json.edit_check_timing event start
-        in (f () before record ()) handle e => (record (); raise e) end
+      if trace_edit_result () then Json.edit_check_timed event f else f ()
     fun keep_edit_source ({file = hash, source, ...} : Edit.request) =
       let
         val file = HolbuildTempPath.temporary "edit-source"
@@ -859,7 +856,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               handle HolbuildRemoteCache.Unavailable msg => raise Edit.Decline (Edit.SourceUnavailable, msg)
                    | Inputs.ActionFailed (_, msg) => raise Edit.Decline (Edit.SourceUnavailable, msg)
           in
-            (time_edit "pull" read before Base.remove_file file)
+            (Json.edit_check_timed "pull" read before Base.remove_file file)
             handle e => (Base.remove_file file; raise e)
           end
         val previous = old_text (#previous_source request)
@@ -1304,9 +1301,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     in () end
                     handle _ => (discard_unselected states []; saved_preload := NONE))
             end
-        val light = hydrate_phase (fn () => Inputs.hydrate_action_root (SOME cache_stats) remote hydrate_source root (!resident) spec
-                                            (if light_hydrate andalso isSome known_cone then Inputs.LightKnown start_preload
-                                             else if light_hydrate then Inputs.Light else Inputs.Full))
+        val light = trace_hydrate "hydrate" (fn () =>
+          hydrate_phase (fn () => Inputs.hydrate_action_root (SOME cache_stats) remote hydrate_source root (!resident) spec
+            (if light_hydrate andalso isSome known_cone then Inputs.LightKnown start_preload
+             else if light_hydrate then Inputs.Light else Inputs.Full)))
         val _ = if isSome known_cone orelse not (isSome light) then () else start_preload ()
         (* The script's analysis with proof steps, which the build needs
            before it restores, runs while the lookups below do; one nobody
@@ -1543,10 +1541,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (* Nothing of the light run is kept: its failure, checkpoints and
            publications were of a script that lacked a file. *)
         fun rerun () =
-          (stop_preloaded (); saved_preload := NONE; Actions.set_preloaded_child NONE;
-           discard_build ();
-           reset_build_dirs ();
-           install_light spec tc cutoff;
+          (trace_hydrate "hydretry" (fn () =>
+             (stop_preloaded (); saved_preload := NONE; Actions.set_preloaded_child NONE;
+              discard_build ();
+              reset_build_dirs ();
+              install_light spec tc cutoff));
            phases := ("lightrerun", 1) :: !phases;
            build spec tc forced cutoff NONE false)
       in
@@ -1623,12 +1622,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                     (case cutoff_inputs of
                          SOME (key, initial) => SOME key = deps_key andalso Run.same_resident_outputs root spec initial installed
                        | NONE => false) orelse
-                    Inputs.hydrate_step "hydcutofffull" recompute = deps_key
+                    trace_hydrate "hydcutofffull" (fn () => Inputs.hydrate_step "hydcutofffull" recompute) = deps_key
                 in
-                  Inputs.hydrate_step "hydcutoff" same_context
+                  trace_hydrate "hydcutoff" (fn () => Inputs.hydrate_step "hydcutoff" same_context)
                 end
             in
-              if hydrate_phase install then ()
+              if trace_hydrate "hydinstall" (fn () => hydrate_phase install) then ()
               else (Option.app (Run.forget_cone_record cache) cone_hit;
                     let val message = "the dependencies installed differ from the records the build started from"
                     in if isSome edit then raise Edit.Decline (Edit.ConeChanged, message)
@@ -2966,7 +2965,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val (failure, t0, writer) = HolbuildCacheMaintenance.with_action_root_lock cache run_locked
     val _ = time_edit "action_unlocked" close_record_locks
     val _ = if !edit_answered andalso not (!cancelled) then Option.app (fn {complete, ...} => complete ()) edit else ()
-    val tail_start = if trace_edit then Time.toMicroseconds (Time.now ()) else 0
+    val tail_start = if trace_edit_result () then Time.toMicroseconds (Time.now ()) else 0
     (* "busy" means an earlier action still holds the post-result lock.
        "cancelled" means the worker stopped this action. "unscheduled" means no
        writer was staged: outputs were unvalidated, HOL lacked support,
@@ -3018,7 +3017,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               {cache = cache, remote = remote, hints = hints, deadline = Time.+ (finished, Modules.module_writer_budget),
                cancelled = fn () => !cancelled, attempt = attempt_id}
         | _ => ()
-    val _ = if trace_edit then Json.edit_check_timing "post_result_tail" tail_start else ()
+    val _ = if trace_edit_result () then Json.edit_check_timing "post_result_tail" tail_start else ()
   in
     case failure of
         NONE => 0

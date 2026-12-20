@@ -37,6 +37,56 @@ EDIT_TIMING_PREFIX = "holbuild-edit-timing-v1 "
 
 
 @dataclass(frozen=True)
+class EditTiming:
+    event: str
+    attempt: str
+    start_us: int
+    end_us: int
+
+    def contains(self, other: "EditTiming") -> bool:
+        return self.start_us <= other.start_us <= other.end_us <= self.end_us
+
+
+def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried: bool,
+                       release_verdict: str | None) -> None:
+    timings = [EditTiming(**json.loads(line.removeprefix(EDIT_TIMING_PREFIX)))
+               for line in lines if line.startswith(EDIT_TIMING_PREFIX)]
+    assert all(row.attempt == attempt and row.start_us <= row.end_us for row in timings), timings
+    transport = [row for row in timings if row.event in {"exec", "pull", "put"}]
+    assert len(transport) >= 3 and transport[0].event == "exec" and transport[-1].event == "put", timings
+    assert all(row.event == "pull" for row in transport[1:-1]), timings
+    assert all(left.end_us <= right.start_us for left, right in zip(transport, transport[1:])), timings
+    if refused:
+        assert timings == transport, timings
+        return
+    if release_verdict is not None:
+        persistence = ["checked_index"]
+        if release_verdict == "failed":
+            persistence = ["edit_spec_local", "probes_ready", "checked_index", "edit_spec_remote"]
+        required = ["verdict", *persistence, "probe_state_remote", "edit_publication", "action_unlocked", "post_result_tail"]
+        intervals = [next(row for row in timings if row.event == event) for event in required]
+        assert all(left.end_us <= right.start_us for left, right in zip(intervals, intervals[1:])), timings
+        assert any(row.event == "probe_state_manifest" for row in timings), timings
+        return
+    hydrate, = (row for row in timings if row.event == "hydrate")
+    staged, = (row for row in timings if row.event == "hydblobs" and hydrate.contains(row))
+    source, = (row for row in timings if row.event == "hydsource" and staged.contains(row))
+    manifests, = (row for row in timings if row.event == "hydlibmanifests" and hydrate.contains(row))
+    assert source.end_us <= staged.end_us <= manifests.start_us, timings
+    assert {"hydcheck", "hydsave"} <= {row.event for row in timings if hydrate.contains(row)}, timings
+    install, = (row for row in timings if row.event == "hydinstall")
+    assert hydrate.end_us <= install.start_us, timings
+    cutoff, = (row for row in timings if row.event == "hydcutoff" and install.contains(row))
+    assert any(row.event == "hydcutofffull" and cutoff.contains(row) for row in timings), timings
+    retries = [row for row in timings if row.event == "hydretry"]
+    if retried:
+        retry, = retries
+        assert retry.contains(install), timings
+    else:
+        assert not retries, timings
+
+
+@dataclass(frozen=True)
 class Seed:
     action: str
     spec: str
@@ -116,42 +166,17 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
         return result, publication, registered
 
 
-def check_edit_timing(output, identifier, *, failed_point, release_verdict):
-    output.seek(0)
-    lines = output.readlines()
-    if failed_point:
-        trace = [json.loads(line.removeprefix(TIMING_PREFIX)) for line in lines if line.startswith(TIMING_PREFIX)]
-        checked, = (row for row in trace if row["event"] == "checked")
-        assert checked["declarations"] > 0 and not checked["prefix_complete"], trace
-    timings = [json.loads(line.removeprefix(EDIT_TIMING_PREFIX)) for line in lines
-               if line.startswith(EDIT_TIMING_PREFIX)]
-    assert all(row["attempt"] == str(identifier) and row["start_us"] <= row["end_us"] for row in timings), timings
-    source_timings = [row for row in timings if row["event"] in {"exec", "pull", "put"}]
-    assert len(source_timings) >= 3 and source_timings[0]["event"] == "exec", timings
-    assert source_timings[-1]["event"] == "put", timings
-    assert all(row["event"] == "pull" for row in source_timings[1:-1]), timings
-    assert all(left["end_us"] <= right["start_us"] for left, right in zip(source_timings, source_timings[1:])), timings
-    if release_verdict is not None:
-        persistence = ["checked_index"]
-        if release_verdict == "failed":
-            persistence = ["edit_spec_local", "probes_ready", "checked_index", "edit_spec_remote"]
-        required = ["verdict", *persistence, "probe_state_remote", "edit_publication", "action_unlocked", "post_result_tail"]
-        intervals = [next(row for row in timings if row["event"] == event) for event in required]
-        assert all(left["end_us"] <= right["start_us"] for left, right in zip(intervals, intervals[1:])), timings
-        assert any(row["event"] == "probe_state_manifest" for row in timings), timings
-
-
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
          check_failed_point_timing=False, goal_differences=False, on_registered=lambda: None, request_extra=b"",
-         on_failure=None, on_point=None, check_release_order=False):
+         on_failure=None, on_point=None, *, check_hydrate_retry=False, check_release_order=False):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
         record, checkout_root=PROJECT, action=seed.action, attempt=LEASE, invocation=str(identifier),
         source=source, prepare=True, goal_differences=goal_differences,
     )
-    trace_edit = check_failed_point_timing or refuse_build or check_release_order
+    trace_timing = check_failed_point_timing or refuse_build or check_hydrate_retry or check_release_order
     with tempfile.TemporaryDirectory(dir=ROOT, prefix="edit-") as directory, socket.socket(socket.AF_UNIX) as listener:
         work = Path(directory)
         (work / "request").write_bytes(request + request_extra)
@@ -168,7 +193,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
             env["HOLBUILD_EDIT_POINT_READY"] = "1"
         else:
             env.pop("HOLBUILD_EDIT_POINT_READY", None)
-        if trace_edit:
+        if trace_timing:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
             env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
         argv = [BINARY, "--remote-cache", REMOTE, "exec-call", seed.spec, str(LEASE), "--cache-limit-gb", "100"]
@@ -193,9 +218,17 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                         line.startswith("holbuild shared-heap lookup ") and line.rstrip().endswith("result=hit")
                         for line in output
                     ), "the worker did not restore the dependency heap from the shared store"
-                if trace_edit:
-                    check_edit_timing(
-                        output, identifier, failed_point=check_failed_point_timing,
+                if check_failed_point_timing:
+                    output.seek(0)
+                    lines = output.readlines()
+                    trace = [json.loads(line.removeprefix(TIMING_PREFIX)) for line in lines
+                             if line.startswith(TIMING_PREFIX)]
+                    checked, = (row for row in trace if row["event"] == "checked")
+                    assert checked["declarations"] > 0 and not checked["prefix_complete"], trace
+                if trace_timing:
+                    output.seek(0)
+                    check_edit_timings(
+                        output.readlines(), str(identifier), refused=refuse_build, retried=check_hydrate_retry,
                         release_verdict=result["verdict"] if check_release_order else None,
                     )
             except BaseException:
@@ -672,7 +705,7 @@ SCRIPT.write_bytes(failing_source)
 failing_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
 build(failing_seed, "caught-load-failure")
 failing_edit = failing_source.replace(b"if false then\n  let", b"if true then\n  let")
-failed_retry = edit(failing_edit, failing_seed, "caught-load-failure", previous=failing_source)
+failed_retry = edit(failing_edit, failing_seed, "caught-load-failure", previous=failing_source, check_hydrate_retry=True)
 assert failed_retry["verdict"] == "failed" and "loaded C after rerun" in failed_retry["detail"], failed_retry
 
 SCRIPT.write_bytes(caught_source)
@@ -861,6 +894,7 @@ for options in ((), ("--skip-proof-steps",)):
         capture_output=True, text=True, timeout=90,
     )
     assert run.returncode == 0, run.stdout + run.stderr
+    assert not any(line.startswith(EDIT_TIMING_PREFIX) for line in run.stderr.splitlines()), run.stderr
     trace = [json.loads(line.removeprefix(TIMING_PREFIX)) for line in run.stderr.splitlines()
              if line.startswith(TIMING_PREFIX)]
     checked, = (row for row in trace if row["event"] == "checked")
