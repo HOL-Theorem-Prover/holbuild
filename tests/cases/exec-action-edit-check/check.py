@@ -266,9 +266,20 @@ parent.write_bytes(first_parent)
 build(b, expected=1)
 
 def exercise_preparation():
-    slow = b"val _ = OS.Process.sleep (Time.fromMilliseconds 160);\n\n"
-    previous = ORIGINAL.replace(b"Theorem first:", slow.replace(b"160", b"0") + b"Theorem first:")
-    checked = PASSED.replace(b"Theorem first:", slow + b"Theorem first:")
+    slow = b'''val _ = let
+  val input = TextIO.openIn "BScript.sml"
+  val full = TextIO.inputAll input
+  val _ = TextIO.closeIn input
+in
+  if String.isSubstring ("check " ^ "original source") full
+  then OS.Process.sleep (Time.fromMilliseconds 160)
+  else raise Fail "incomplete source"
+end;
+
+'''
+    marker = b"\n(* check original source *)\n"
+    previous = ORIGINAL.replace(b"Theorem first:", slow.replace(b"160", b"0") + b"Theorem first:") + marker
+    checked = PASSED.replace(b"Theorem first:", slow + b"Theorem first:") + marker
     offers = []
     before = os.environ.pop("HOLBUILD_CHECKPOINT_EVERY_CONTEXT", None)
     try:
@@ -297,7 +308,7 @@ def exercise_preparation():
             def diagnostics():
                 return result.stdout, result.stderr, {
                     path.name: path.read_text() for pattern in ("preparation-hol.log", "declarations")
-                    for path in work.glob("action/**/" + pattern)
+                    for path in (ROOT / "prepare" / "action").rglob(pattern)
                 }
 
             assert result.returncode == 0, diagnostics()
@@ -311,6 +322,11 @@ def exercise_preparation():
         assert resumed["used_state"] in retained, (resumed, evidence)
         assert resumed["verdict"] == from_dependencies["verdict"] == "failed", (resumed, from_dependencies)
         assert resumed["goal_log"] == from_dependencies["goal_log"]
+        after = checked + b"\n(* retain the earlier state in a new source family *)\n"
+        carried = edit(after, spec, "prepare", previous=edited, prepare=False)
+        assert carried["verdict"] == "passed", carried
+        used = edit(edited, Seed(carried["action"], seed.spec), "prepare", previous=after, prepare=False)
+        assert used["used_state"] == resumed["used_state"], (resumed, used)
     finally:
         SCRIPT.write_bytes(ORIGINAL)
         if before is not None:

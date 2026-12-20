@@ -57,9 +57,8 @@ fun location_limit source place =
     | Request.Visit {declaration, ...} => declaration
     | Request.End => size source
 
-fun stage_source check remote tc {spec = text, file, deps, parents} dir =
+fun stage_source check remote tc {spec = text, file, deps, parents} dir root resident =
   let
-    val root = Path.concat (dir, "action")
     val checkpoints = Path.concat (dir, "checkpoints")
     val spec = Inputs.parse_action_spec
       (fn sha => Inputs.fetch_spec_text_from remote {hash = sha, dst = Path.concat (dir, "deps-bundle")}) text
@@ -70,7 +69,6 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir =
     val _ = check ()
     val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
     val _ = HolbuildActionSandbox.enable (root, checkpoints)
-    val resident = HolbuildActionResident.empty ()
     val cutoff =
       case remote of
           NONE => (Inputs.hydrate_local_replay root resident spec parents; NONE)
@@ -125,13 +123,15 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir =
                       (Storage.share_store (HolbuildCache.cache_root ())) key tools)
       in tools end) (#tool_cache spec)
     val environment = Cache.theory_input_env {tools = tools, scratch = scratch}
-  in {root = root, checkpoints = checkpoints, spec = spec, cutoff = cutoff, action = action, policy = policy,
+  in {checkpoints = checkpoints, spec = spec, cutoff = cutoff, action = action, policy = policy,
       source = source, analysis = analysis, stage = stage, environment = environment} end
 
 fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement} dir launch =
   let
-    val {root, checkpoints, cutoff, action, policy, source, analysis, stage, environment, ...} =
-      stage_source check remote tc {spec = text, file = file, deps = SOME deps, parents = parents} dir
+    val root = Path.concat (dir, "action")
+    val {checkpoints, cutoff, action, policy, source, analysis, stage, environment, ...} =
+      stage_source check remote tc {spec = text, file = file, deps = SOME deps, parents = parents}
+        dir root (HolbuildActionResident.empty ())
     val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val _ = List.app (fn place =>
       case place of Request.End => ()
@@ -271,17 +271,25 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
    any point, including while Poly/ML is writing the next save. *)
 fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir report =
   let
-    fun replay lease =
+    val cache = HolbuildCache.cache_root ()
+    val root = Path.concat (cache, "action")
+    fun replay lease = HolbuildCacheMaintenance.with_action_root_lock cache (fn () =>
       let
-        val {root, checkpoints, spec, cutoff, action, policy, source, analysis, stage, environment, ...} =
-          stage_source (fn () => ()) (SOME remote) tc {spec = text, file = file, deps = NONE, parents = []} dir
+        (* The saved HOL state keeps absolute load paths. Hydrate the
+           foreground root under its lock, and leave resident records only
+           once the new tree is ready. *)
+        val resident = HolbuildActionResident.fresh (Path.concat (cache, "action-resident"))
+        val _ = HolbuildActionResident.discard resident
+        val _ = HolbuildRemoveTree.remove_untrusted_strict root
+        val _ = Base.ensure_dir root
+        val {checkpoints, spec, cutoff, action, policy, source, analysis, stage, environment, ...} =
+          stage_source (fn () => ()) (SOME remote) tc {spec = text, file = file, deps = NONE, parents = []} dir root resident
+        val _ = Base.write_text (Path.concat (stage, Path.file (#source_file action))) source
+        val _ = Base.write_text (Path.concat (root, ".holbuild/resident")) ""
         val {boundaries, theorem_checkpoints, termination_diagnostics, declarations, ...} = analysis
-        val cache = HolbuildCache.cache_root ()
         val store = Storage.share_store cache
         val deps_key = #deps_key action
-        val resident = Path.concat (cache, "action")
-        val _ = Base.ensure_dir resident
-        val heap_key = Shared.shared_heap_key tc resident action
+        val heap_key = Shared.shared_heap_key tc root action
         val base = TC.base_state tc
         val timeouts = Setup.proof_timeouts policy
         val ends = map #2 (#spans declarations)
@@ -385,6 +393,8 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
               if #attempt record <> attempt orelse #source_hash record <> file orelse
                  #heap_key record <> SOME heap_key orelse #deps_key record <> deps_key orelse
                  Option.map #deps_output_key cutoff <> SOME (#deps_output_key record) then End "stale"
+              (* A declaration resumed inside a failed proof has only a suffix time. *)
+              else if not (#prefix_complete record) then End "unused"
               else
                 let
                   val contexts = Checked.replay_contexts slot record
@@ -424,7 +434,7 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
               | SOME (End result) => result
               | NONE => "stale"
         val identity = {package = #package action, relative_path = #relative_path action}
-      in Checked.with_slot cache checkout identity (fn slot => step slot 0 0 false) end
+      in Checked.with_slot cache checkout identity (fn slot => step slot 0 0 false) end)
   in
     Option.getOpt (HolbuildMachineMemory.reserve_preparation next_charge_mb replay, "memory")
   end

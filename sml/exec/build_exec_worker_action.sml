@@ -2076,7 +2076,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
                                    timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family};
                                    Option.app (fn ({request, emit, ...} : Edit.observer) =>
-                                     if not (#prepare request) orelse OS.Process.getEnv "HOLBUILD_REMOTE_EDIT_PREPARATION" <> SOME "1" then ()
+                                     if not (#prepare request andalso ProofSetup.checkpoint_enabled policy andalso
+                                             ProofSetup.checkpoint_saves_enabled policy andalso
+                                             Actions.checkpoint_source_reusable policy action) orelse
+                                        OS.Process.getEnv "HOLBUILD_REMOTE_EDIT_PREPARATION" <> SOME "1" then ()
                                      else
                                        ignore (Shared.Checked.with_record slot (fn current =>
                                          if #attempt current <> attempt_id then ()

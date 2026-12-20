@@ -1083,13 +1083,13 @@ struct
                            deps_output_key = deps_output_key, parents = parents, modules = modules,
                            files = files, reference = reference} end
                   handle CheckpointStorage.UnusableState _ => NONE
-                fun copy_context (_, files) =
+                fun copy_context (reference, files) =
                   let
                     val (sidecars, states) = List.partition (String.isSuffix ".ok" o #1) files
                     val chain = map (TheoryActions.store_path store previous o #2) states
                     val shas = map Path.file (publish_chain chain)
                     val _ = List.app (TheoryActions.carry_checked_blob store previous family o #2) sidecars
-                  in (hd shas, ListPair.zipEq (map #1 states, shas) @ sidecars) end
+                  in (reference, ListPair.zipEq (map #1 states, shas) @ sidecars) end
                 fun copy_point (reference, _) =
                   let val shas = TheoryActions.carry_probe_generation store previous family publish_chain reference
                   in (reference, map (fn sha => ("state", sha)) shas) end
