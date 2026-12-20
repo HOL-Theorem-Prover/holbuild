@@ -57,6 +57,7 @@ from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator as WorkerCoordinator
 from remote_exec.worker.protection import Protection
 from remote_exec.worker.releases import Releases
+from remote_exec.worker.runner import Reaper
 from remote_exec.worker.telemetry import HostTelemetry, Phases
 from worker_server import Server
 
@@ -1845,18 +1846,19 @@ async def test_worker_reports_source_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("version", "goal_differences", "edit_driver", "scan_requested"),
+    ("version", "goal_differences", "edit_driver", "scan_requested", "handoff"),
     [
-        ("0.15.78", "", False, False),
-        ("0.15.79", "", True, False),
-        ("0.15.89", "", True, False),
-        ("0.15.89", "false", True, False),
-        ("0.15.89", "true", False, False),
-        ("0.15.90", "true", True, False),
-        ("0.15.89", "", False, True),
-        ("0.15.89", "true", False, True),
-        ("0.15.90", "", True, True),
-        ("0.15.90", "true", True, True),
+        ("0.15.78", "", False, False, False),
+        ("0.15.79", "", True, False, False),
+        ("0.15.89", "", True, False, False),
+        ("0.15.89", "false", True, False, False),
+        ("0.15.89", "true", False, False, False),
+        ("0.15.90", "true", True, False, False),
+        ("0.15.89", "", False, True, False),
+        ("0.15.89", "true", False, True, False),
+        ("0.15.90", "", True, True, False),
+        ("0.15.90", "true", True, True, False),
+        ("0.15.90", "", True, False, True),
     ],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
@@ -1871,6 +1873,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     goal_differences: str,
     edit_driver: bool,
     scan_requested: bool,
+    handoff: bool,
 ) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "edit", checkout=checkout)
@@ -1902,15 +1905,23 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     claim = CallClaim.from_wire(response.json())
     assert str(claim.call_id) == call_id and claim.previous_source == point.file
     server.specs[claim.source_spec_sha256] = f"holbuild-version={version}\n"
+    tail = tmp_path / "tail-scratch"
+    stop_tail = tmp_path / "stop-tail"
+    action_lock = tmp_path / "action.lock"
+    if handoff:
+        action_lock.touch()
+        monkeypatch.setenv("HOLBUILD_TEST_CALL_TAIL", str(tail))
     if version != "0.15.78":
         driver = Path(proof_call_driver.baked_root) / f"v{version}/bin/holbuild"
         driver.parent.mkdir(parents=True)
         driver.write_text("""#!/usr/bin/env python3
+import fcntl
 import json
 import os
 import socket
 import sys
 from pathlib import Path
+from time import monotonic, sleep
 
 if sys.argv[1:] == ["sandbox-check"]:
     sys.exit(0)
@@ -1927,12 +1938,29 @@ with socket.socket(socket.AF_UNIX) as bridge:
 
     emit("admit", b"")
     assert any(p.read_text() == str(os.getpid()) for p in cooperate_dir.glob("pending-start-*"))
+    tail = os.environ.get("HOLBUILD_TEST_CALL_TAIL")
+    if tail:
+        action_lock = Path(tail).with_name("action.lock").open("a")
+        fcntl.lockf(action_lock, fcntl.LOCK_EX)
+        emit("edit-build", json.dumps({"input_key": fields["action"], "spec_sha256": "f" * 64}).encode())
     emit("edit-result", json.dumps({
         "verdict": "passed", "action": fields["action"], "file": fields["file"],
         "record": fields["record"], "prepare": False, "detail": "", "execution_rows": "",
         "statistics": {"phases_ms": {"admit": 1}, "executions": 0},
     }).encode())
+    if tail:
+        emit("edit-publication", json.dumps({
+            "action": fields["action"], "status": "not_stored", "error": "fixture", "phases_ms": {},
+        }).encode())
+        action_lock.close()
+        Path(tail).write_text(os.getcwd())
     emit("status", b"completed")
+    if tail:
+        stop = Path(tail).with_name("stop-tail")
+        deadline = monotonic() + 20
+        while not stop.exists() and monotonic() < deadline:
+            sleep(0.01)
+        assert Path("request").is_file()
 """)
         driver.chmod(0o755)
     meminfo = tmp_path / "meminfo"
@@ -1940,6 +1968,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
     monkeypatch.setenv("HOLBUILD_TEST_MEMINFO", str(meminfo))
     worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
     pins = CallPins(tmp_path, worker)
+    reaper = Reaper(proof_call_driver.drain, str(action_lock)) if handoff else None
     try:
         await asyncio.to_thread(
             run_call,
@@ -1953,22 +1982,38 @@ with socket.socket(socket.AF_UNIX) as bridge:
             pins,
             Phases(),
             time.monotonic(),
+            reaper=reaper,
         )
         rows = await follow(http, call_id)
+        if handoff:
+            assert reaper is not None and reaper.busy()
+            scratch = Path(tail.read_text())
+            assert (scratch / "request").is_file()
+            assert not list((tmp_path / "memory").glob("pending-start-*"))
+            frame, publication, terminal = rows
+            assert publication["frame"]["kind"] == "edit-publication"
+            assert terminal["state"] == "done"
+            stop_tail.touch()
+            await asyncio.to_thread(reaper.stop)
+            assert not scratch.exists()
+            rows = [frame, terminal]
         if edit_driver:
-            frame, tail = rows
+            frame, terminal = rows
             assert frame["frame"]["kind"] == "edit-result"
             verdict = json.loads(b64decode(frame["frame"]["content"]))
             assert (verdict["verdict"], verdict["file"]) == ("passed", digest)
-            assert tail["state"] == "done"
+            assert terminal["state"] == "done"
         else:
-            (tail,) = rows
+            (terminal,) = rows
             if scan_requested:
-                assert tail["outcome"] == "failed"
-                assert "failure scan" in tail["detail"] and "0.15.90" in tail["detail"]
+                assert terminal["outcome"] == "failed"
+                assert "failure scan" in terminal["detail"] and "0.15.90" in terminal["detail"]
             else:
-                assert tail["outcome"] == "unavailable"
+                assert terminal["outcome"] == "unavailable"
     finally:
+        if reaper is not None:
+            stop_tail.touch()
+            await asyncio.to_thread(reaper.stop)
         await asyncio.to_thread(pins.close)
         worker.close()
 
@@ -2263,6 +2308,7 @@ from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator
 from remote_exec.worker.protection import Protection
 from remote_exec.worker.releases import Releases
+from remote_exec.worker.runner import Reaper
 from remote_exec.worker.telemetry import Phases
 
 url, cache, baked, release_root, data = sys.argv[1:]

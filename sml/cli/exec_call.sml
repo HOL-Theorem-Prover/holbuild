@@ -62,6 +62,8 @@ fun drive maxheap (limit, floor) spec_digest attempt =
            attempt = HolbuildFileUtil.read_regular_text "call-attempt"}
         val limit_bytes = case limit of SOME bytes => bytes | NONE => raise Error "edit checks need a worker cache limit"
         val answered = ref false
+        val completed = ref false
+        fun complete () = (completed := true; ignore (Channel.send_frame channel "status" "completed"))
         val _ = HolbuildCommandSummary.command_kind := SOME "edit-check"
         fun emit kind text =
           if not (Channel.send_frame channel kind text) then
@@ -82,9 +84,10 @@ fun drive maxheap (limit, floor) spec_digest attempt =
            inline_log = false, cache_cap = {limit_bytes = limit_bytes, reserve_bytes = limit_bytes div 10, min_free_bytes = floor},
            share_heaps = true, deps_heap_only = false, toolchain = fn _ => toolchain (check channel),
            ahead_parents = [], pipeline = false, last_host = false, checkout = checkout,
-           answer_before_upload = false, cone_records = true, edit = SOME {request = request, admit_ms = admit_ms, emit = emit}})
+           answer_before_upload = false, cone_records = true,
+           edit = SOME {request = request, admit_ms = admit_ms, emit = emit, complete = complete}})
         val status = if not admitted then "memory-refused" else if !answered then "completed" else "failed"
-      in ignore (Channel.send_frame channel "status" status) end
+      in if !completed then () else ignore (Channel.send_frame channel "status" status) end
     fun proof_call channel =
       let
         val request = HolbuildCallRequest.parse body handle HolbuildCallRequest.Error msg => raise Error msg
