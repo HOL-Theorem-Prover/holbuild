@@ -1035,17 +1035,15 @@ struct
                 val generation = valOf (CheckpointStorage.checked_generation false (Path.dir index))
                 val number = Int.toString boundary
                 val marker = Path.concat (staging, "retain-" ^ number)
-                val index_dir = Path.dir index
-                fun device path = Posix.FileSys.ST.dev (Posix.FileSys.stat path)
-                val pending =
-                  if device staging = device index_dir then marker
-                  else Path.concat (Path.dir index_dir, ".retain-" ^ HolbuildTempPath.suffix ())
+                val pending_dir = Path.concat (Path.dir index, ".retain-" ^ HolbuildTempPath.suffix ())
+                val pending = Path.concat (pending_dir, "index")
                 val bytes = Position.toString (OS.FileSys.fileSize path)
-                (* The worker counts this report only after the rename
-                   consumes the staged index, even if the driver is killed. *)
-                val _ = write_index_with HolbuildFileUtil.write_text pending generation (#inputs record) merged
-                val _ = if pending = marker then () else Posix.FileSys.symlink
+                (* Keep the replacement on the index mount. The directory
+                   distinguishes a completed rename from slot eviction. *)
+                val _ = Posix.FileSys.symlink
                   {old = Path.mkAbsolute {path = pending, relativeTo = OS.FileSys.getDir ()}, new = marker}
+                val _ = OS.FileSys.mkDir pending_dir
+                val _ = write_index_with HolbuildFileUtil.write_text pending generation (#inputs record) merged
                 val _ = report ("retained " ^ state ^ " " ^ bytes ^ " " ^ number)
                 val _ = OS.FileSys.rename {old = pending, new = index}
               in retained end
