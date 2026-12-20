@@ -558,8 +558,8 @@ def count_params(fleet: Fleet, outlined: list[UUID], *, held: bool = False) -> d
 AHEAD_CANDIDATE_ROW_BUDGET = 66_000
 
 STATEMENTS = [
-    Statement(sql.REFRESH_KEYS, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")[:50]}, 15_000),
-    Statement(sql.REFRESH_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
+    Statement(sql.REFRESH_KEYS, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")[:50]}, 5_200),
+    Statement(sql.REFRESH_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 3_700),
     Statement(sql.RELEASABLE_ALL, lambda f: {}, 13_000),
     Statement(sql.RELEASABLE_BATCH, lambda f: {"batch_id": f.fresh}, 13_000),
     Statement(sql.CHANGED_ACTIONS, lambda f: {"batch_id": f.fresh, "since": str(f.since)}, 100),
@@ -621,12 +621,13 @@ STATEMENTS = [
     ),
     Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined()}, 1_100),
     Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined_plain()}, 1_300),
-    Statement(sql.REFRESH_AHEAD_CHILDREN, lambda f: {"batch_id": f.fresh, "key": f.parent_of_ahead()}, 1_100),
+    Statement(sql.DECREMENT_CHILDREN, lambda f: {"batch_id": f.fresh, "key": f.arrival.keys("running")[0]}, 120),
+    Statement(sql.DECREMENT_AHEAD_CHILDREN, lambda f: {"batch_id": f.fresh, "key": f.parent_of_ahead()}, 150),
     Statement(sql.REVOKE_AHEAD, lambda f: {"batch_id": f.fresh, "keys": [f.parent_of_ahead()]}, 480),
     Statement(
         sql.PEERS,
         lambda f: {"batch_id": f.fresh, "input_key": f.steady_arrival.keys("waiting")[0], "spec_sha256": "s"},
-        13_000,
+        80,
     ),
     Statement(
         sql.REVOKED_PEERS,
@@ -811,7 +812,7 @@ STATEMENTS = [
     ),
     Statement(sql.CANCEL_UNFINISHED, lambda f: {"id": f.fresh}, 10_000),
     Statement(sql.REVOKE_BATCH_LEASES, lambda f: {"id": f.fresh}, 5_000),
-    Statement(sql.REFRESH_REQUEUED_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
+    Statement(sql.REFRESH_REQUEUED_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 3_800),
     # Calls share the batches and leases above. Only the protocol reads these results and request bytes.
     Statement(calls.APPEND_FRAME,
               lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN, "seq": 1, "cursor": 2, "content": b"proof"}, 12),
@@ -1069,6 +1070,51 @@ async def check_ready_claim_plan(
     claimed = await sql.lock_ready_action(conn, batch, tier, "build", [])
     assert claimed is not None and claimed.input_key == expected and claimed.ready_s is not None
     return claimed.ready_s
+
+
+@pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
+async def test_completion_queries_probe_fresh_batches_by_key(coordinator: Coordinator, nested_loops: bool) -> None:
+    parents = dag()
+    for child_parents in parents[-512:]:
+        if 0 not in child_parents:
+            child_parents.append(0)
+    arrival = Arrival.of(parents, done=0, running=1, gen1=0, gen2=0, release=False)
+    # The unfinished probe should reach the end of the key range through the partial index.
+    last = max(range(ACTIONS), key=key)
+    peer_states = ["done"] * ACTIONS
+    peer_states[last] = "waiting"
+    follower = Arrival(peer_states, ["no"] * ACTIONS, [0] * ACTIONS)
+    source, peer, other = uuid4(), uuid4(), uuid4()
+    async with single_action_statistics(coordinator):
+        async with coordinator.engine.begin() as conn:
+            await insert(conn, source, parents, arrival)
+            await insert(conn, peer, [[]] * ACTIONS, follower)
+            await insert(conn, other, [[]] * ACTIONS, follower, "other")
+            await conn.exec_driver_sql("SET LOCAL statement_timeout = '10s'")
+            if nested_loops:
+                await conn.exec_driver_sql("SET LOCAL enable_hashjoin = off")
+                await conn.exec_driver_sql("SET LOCAL enable_mergejoin = off")
+            await conn.execute(sa.update(r.actions).where(
+                r.action_batch == source, r.action_key == key(0),
+            ).values(state="done"))
+            refresh = await explain(conn, sql.DECREMENT_CHILDREN, {"batch_id": source, "key": key(0)}, buffers=True)
+            assert refresh.plan.rows_handled() < 1_600, refresh
+            assert refresh.plan.hit_blocks + refresh.plan.read_blocks < 16_000, refresh
+            deps = await conn.execute(sa.select(r.action_key, r.action_remaining).where(
+                r.action_batch == source, r.action_state == "waiting",
+            ))
+            assert dict(deps.tuples().all()) == {
+                key(i): len(ps) - int(0 in ps) for i, ps in enumerate(parents) if arrival.state[i] == "waiting"
+            }
+            unfinished = await explain(conn, sql.FIRST_UNFINISHED, {"id": peer}, buffers=True)
+            assert unfinished.plan.rows_handled() <= 2, unfinished
+            assert unfinished.plan.hit_blocks + unfinished.plan.read_blocks < 30, unfinished
+            assert await conn.scalar(sql.FIRST_UNFINISHED, {"id": peer}) == key(last)
+            params = {"batch_id": source, "input_key": key(last), "spec_sha256": "s"}
+            peers = await explain(conn, sql.PEERS, params, buffers=True)
+            assert peers.plan.rows_handled() < 60, peers
+            assert peers.plan.hit_blocks + peers.plan.read_blocks < 100, peers
+            assert (await conn.execute(sql.PEERS, params)).scalars().all() == [peer]
 
 
 @pytest.fixture
