@@ -272,7 +272,8 @@ val checked_index_prefix = "checked-"
 
 (* Older workers skip entries ending in .lease when evicting families. *)
 fun checked_index_store store = Path.concat (store, "checked-index.lease")
-fun completed_proofs_store cache = Path.concat (cache, "completed-proofs")
+val completed_proofs_dir = "completed-proofs.lease"
+fun completed_proofs_store store = Path.concat (store, completed_proofs_dir)
 
 fun local_record_key index_key NONE = index_key
   | local_record_key index_key (SOME checkout) =
@@ -363,10 +364,13 @@ fun store_families strict store =
               (HolbuildCache.children_of strict store)
 
 fun evictable_store_families strict store =
-  let val checked = checked_index_store store
+  let
+    val checked = checked_index_store store
+    val completions = completed_proofs_store store
+    fun existing_families dir = if store_directory true dir then store_families true dir else []
   in
     store_families strict store @
-    (if strict andalso not (store_directory true checked) then [] else store_families strict checked)
+    (if strict then existing_families checked @ existing_families completions else store_families false checked)
   end
 
 fun reclaim_store_leases strict store =
@@ -394,7 +398,8 @@ fun reclaim_store_leases strict store =
         fun visit lease =
           let val family = Base.drop_suffix ".lease" lease
           in
-            if Redblackset.member (present, family) orelse Path.file lease = checked_name then ()
+            if Redblackset.member (present, family) orelse
+               Path.file lease = checked_name orelse Path.file lease = completed_proofs_dir then ()
             else reclaim lease family
           end
       in List.app visit leases end

@@ -72,18 +72,18 @@ QED
 end
 """
 
-records = Path(cache, "completed-proofs")
+records = Path(cache, "checkpoint-store", "completed-proofs.lease")
 
 
 def marks():
     return {path: path.stat().st_mtime_ns for path in records.glob("*/*")}
 
 
-def run(script, *, scan, fails=(), relative_cache=False):
+def run(script, *, scan, fails=(), cache_dir=None):
     source.write_text(header + script)
     command = [binary, "--json"]
-    if relative_cache:
-        command += ["--cache-dir", os.path.relpath(cache)]
+    if cache_dir is not None:
+        command += ["--cache-dir", os.path.relpath(cache_dir)]
     command += ["build", "--skip-checkpoints", "--force=theory"]
     if scan:
         command += ["--scan-failures", "5", "--retain-debug-artifacts"]
@@ -102,11 +102,15 @@ def run(script, *, scan, fails=(), relative_cache=False):
 
 run(first + later, scan=False)
 assert not marks()
-output, _ = run(first + later, scan=True, relative_cache=True)
+output, _ = run(first + later, scan=True, cache_dir=cache)
 seed = marks()
 assert len(seed) == 2, (seed, output)
 
-output, _ = run(first_fails + later, scan=True, fails=("first",), relative_cache=True)
+other_cache = Path(cache).with_name("other-cache")
+other_cache.mkdir()
+for shared in ("checkpoint-store", "hol-toolchains", "toolchain-trust"):
+    (other_cache / shared).symlink_to(Path(cache, shared))
+output, _ = run(first_fails + later, scan=True, fails=("first",), cache_dir=other_cache)
 assert "ran later" not in output and "holbuild scan skipped proof: later" in output, output
 assert marks() == seed
 

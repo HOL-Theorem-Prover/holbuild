@@ -256,9 +256,10 @@ fun collect_checkpoint_store cache days =
 fun gc_checkpoint_store days =
   let
     val cache = HolbuildCache.cache_root ()
-    val completed_proofs = Checkpoints.completed_proofs_store cache
+    val store = Checkpoints.share_store cache
+    val completed_proofs = Checkpoints.completed_proofs_store store
   in
-    if File.path_exists (Checkpoints.share_store cache) orelse File.path_exists completed_proofs then
+    if File.path_exists store then
       HolbuildCache.with_lock cache (fn () =>
         let
           val removed = collect_checkpoint_store cache days
@@ -373,10 +374,12 @@ fun toolchains_owned_by_cache strict =
   end
 
 (* Follow other configured root aliases, but never links found inside a tree. *)
-fun cache_root_bytes strict path =
+fun cache_root_measure strict measure path =
   (if strict then ignore (Posix.FileSys.stat path) else ();
-   Checkpoints.measure_tree strict Posix.FileSys.ST.size (FS.fullPath path))
+   measure (FS.fullPath path))
   handle e as OS.SysErr _ => measurement_failed strict path 0 e
+
+fun cache_root_bytes strict = cache_root_measure strict (Checkpoints.measure_tree strict Posix.FileSys.ST.size)
 
 fun cache_root_id path =
   case Checkpoints.file_id path of
@@ -388,6 +391,14 @@ fun cache_root_id path =
 fun cache_roots strict cache =
   let
     fun tree name path = {name = name, id = fn () => cache_root_id path, measure = fn () => cache_root_bytes strict path}
+    val store = Checkpoints.share_store cache
+    fun store_bytes () =
+      if strict then cache_root_bytes true store
+      else cache_root_measure false (fn path =>
+        let
+          val completed = Checkpoints.completed_proofs_store path
+          val children = List.filter (fn child => child <> completed) (HolbuildCache.children path)
+        in List.foldl (fn (child, sum) => sum + Checkpoints.tree_bytes child) 0 children end) store
     fun toolchain_id () =
       let val path = HolbuildHolSharedCache.toolchains_dir ()
       in
@@ -404,7 +415,8 @@ fun cache_roots strict cache =
              sum (map HolbuildHolSharedCache.entry_dir_for_key (HolbuildHolSharedCache.toolchain_keys strict))
       end
   in
-    [tree "store" (Checkpoints.share_store cache), {name = "toolchain", id = toolchain_id, measure = toolchain_bytes},
+    [{name = "store", id = fn () => cache_root_id store, measure = store_bytes},
+     {name = "toolchain", id = toolchain_id, measure = toolchain_bytes},
      tree "actions" (HolbuildCache.actions_dir cache), tree "blobs" (HolbuildCache.blobs_dir cache),
      tree "modules" (HolbuildCache.theory_modules_dir cache)]
   end
