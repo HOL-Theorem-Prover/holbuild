@@ -1,10 +1,11 @@
 """Persisted call state shared by the call writer and receipt reader."""
 
 from datetime import datetime
+from operator import not_
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from remote_exec.call_work import EditDecline, PreparationUpdate
 
@@ -14,6 +15,7 @@ from .call_protocol import (
     CallPhaseMilliseconds,
     CallTail,
     EditBuild,
+    EditClaimTiming,
     EditPublication,
     EditStatistics,
     Outcome,
@@ -75,6 +77,7 @@ class CallControl(BaseModel):
     phase_ms: CallPhaseMilliseconds | None = None
     saver_released_at: datetime | None = None
     saver_hold_end_at: datetime | None = None
+    claim_timings: dict[UUID, EditClaimTiming] = Field(default_factory=dict, exclude_if=not_)
 
     def record_saver_release(self, now: datetime) -> bool:
         if self.edit or self.saver_released_at is not None:

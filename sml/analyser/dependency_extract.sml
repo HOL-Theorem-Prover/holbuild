@@ -5,11 +5,12 @@ structure HolbuildAnalyserDependencyExtract : sig
     {loads : string list, uses : string list, extra_deps : string list,
      extra_outputs : string list, holdep_mentions : string list}
 
-  val extract: string -> t
+  val extract: {headers : bool} -> string -> {deps : t, headers : string list}
 end =
 struct
 
 structure Scan = HolbuildSmlDependencyScan
+structure AST = HOLSourceAST
 exception Error = Scan.Error
 
 type t =
@@ -62,17 +63,56 @@ fun read_all path =
     handle e => (TextIO.closeIn input; raise e)
   end
 
-fun extract path =
+fun has_theory_keyword text =
   let
-    (* Holdep reads the file again itself: keep the text no longer than
-       the scans that need it. *)
-    val ({loads, uses, extra_deps, extra_outputs}, libs) =
-      let val text = read_all path in (Scan.scan_dependencies text, Scan.header_libs text) end
+    fun search from =
+      let val (_, suffix) = Substring.position "Theory" from
+          val (whole, start, size) = Substring.base suffix
+      in
+        size <> 0 andalso
+        ((start = 0 orelse not (Scan.is_word_char (String.sub (whole, start - 1)))) andalso
+         (size = 6 orelse not (Scan.is_word_char (Substring.sub (suffix, 6)))) orelse
+         search (Substring.triml 6 suffix))
+      end
+  in search (Substring.full text) end
+
+fun header_facts path text =
+  if not (has_theory_keyword text) then []
+  else
+    let
+      val fed = ref false
+      fun read _ = if !fed then "" else (fed := true; text)
+      val {parseDec, ...} =
+        HOLSourceParser.parseSML path read (fn _ => fn _ => fn _ => ()) HOLSourceParser.initialScope
+      val join = HolbuildAnalysisProtocol.join
+      fun attr ({key = (_, name), bind} : AST.kvals) =
+        join (name :: (case bind of NONE => [] | SOME {vals, ...} => map #2 vals))
+      fun attrs NONE = []
+        | attrs (SOME {attrs = {args, ...}, ...} : AST.kvals AST.attrs) = map attr args
+      fun elem ({id = (_, name), attrs = flags} : AST.header_elem) =
+        join (name :: attrs flags)
+      fun section name flags elems = join (name :: join (attrs flags) :: map elem elems)
+      fun header (AST.HOLAncestors {attrs, elems, ...}) = section "Ancestors" attrs elems
+        | header (AST.HOLLibs {attrs, elems, ...}) = section "Libs" attrs elems
+      fun scan () =
+        case parseDec () of
+            NONE => []
+          | SOME (AST.HOLTheory {id = (_, name), attrs = flags, elems, ...}) =>
+              join ("Theory" :: name :: attrs flags) :: map header elems
+          | SOME _ => scan ()
+    in scan () end
+
+fun extract {headers = want_headers} path =
+  let
+    val text = read_all path
+    val {loads, uses, extra_deps, extra_outputs} = Scan.scan_dependencies text
+    val libs = Scan.header_libs text
+    val headers = if want_headers then header_facts path text else []
   in
-    {loads = sort_unique loads, uses = sort_unique uses,
-     extra_deps = sort_unique extra_deps,
-     extra_outputs = sort_unique extra_outputs,
-     holdep_mentions = sort_unique (holdep_mentions path @ libs)}
+    {deps = {loads = sort_unique loads, uses = sort_unique uses,
+             extra_deps = sort_unique extra_deps, extra_outputs = sort_unique extra_outputs,
+             holdep_mentions = sort_unique (holdep_mentions path @ libs)},
+     headers = headers}
   end
 
 end

@@ -24,6 +24,8 @@ structure HolbuildDependencies : sig
   val finish_deps : t -> t
   val is_word_char: char -> bool
   val outcome_value: 'a outcome -> 'a
+  type analysis = {deps : t, headers : string list}
+  val analyse_inputs: {cache_path: string option, source_hash: string, source_path: string} list -> analysis list
   val prefetch_cached_with_hash:
      {cache_path: string, source_hash: string, source_path: string} list ->
        t option list
@@ -44,6 +46,8 @@ type t =
     extra_deps : string list,
     extra_outputs : string list,
     holdep_mentions : string list }
+
+type analysis = {deps : t, headers : string list}
 
 type analyser_result =
   {output : string, pressure : string, response : string option, status : OS.Process.status, stderr : string}
@@ -195,15 +199,15 @@ fun parse_analyser_response response id_paths =
                             raise Error ("analyser response has unknown file id: " ^ id)
                           else if Option.isSome (Binarymap.peek(completed, id)) then
                             raise Error ("analyser response has duplicate file id: " ^ id)
-                          else loop more (SOME (id, empty_deps ())) completed acc
-                      | SOME (open_id, _) =>
+                          else loop more (SOME (id, empty_deps (), [])) completed acc
+                      | SOME (open_id, _, _) =>
                           raise Error ("analyser response missing end-file for " ^ source_for open_id))
                | ["end-file", id] =>
                    (case current of
-                        SOME (current_id, deps) =>
+                        SOME (current_id, deps, headers) =>
                           if id = current_id then
                             loop more NONE (Binarymap.insert(completed, id, ()))
-                              ((id, finish_deps deps) :: acc)
+                              ((id, {deps = finish_deps deps, headers = rev headers}) :: acc)
                           else raise Error ("analyser response end-file mismatch: " ^ source_for current_id)
                       | NONE => raise Error ("analyser response end-file without begin-file: " ^ id))
                | ["end"] =>
@@ -211,12 +215,13 @@ fun parse_analyser_response response id_paths =
                         NONE =>
                           if null more then (missing_response completed; rev acc)
                           else raise Error "analyser response has trailing records after end"
-                      | SOME (id, _) =>
+                      | SOME (id, _, _) =>
                           raise Error ("analyser response missing end-file for " ^ source_for id))
                | [field, value] =>
                    (case current of
-                        SOME (id, deps) =>
-                          loop more (SOME (id, add_response_field (fn () => source_for id) field value deps)) completed acc
+                        SOME (id, deps, headers) =>
+                          if field = "header" then loop more (SOME (id, deps, value :: headers)) completed acc
+                          else loop more (SOME (id, add_response_field (fn () => source_for id) field value deps, headers)) completed acc
                       | NONE => raise Error ("analyser response field outside file: " ^ field))
                | _ => raise Error ("bad analyser response line: " ^ line))
     fun require_version line =
@@ -370,7 +375,7 @@ fun outcome_value outcome =
    parsed response, or the error the response or exit status gives. *)
 fun analyse_files analyser files =
   let
-    fun file_line (id, path) = HolbuildAnalysisProtocol.join ["file", id, path, "deps"]
+    fun file_line (id, path) = HolbuildAnalysisProtocol.join ["file", id, path, "deps", "headers"]
     val request = String.concatWith "\n"
       ([HolbuildAnalysisProtocol.join ["version", HolbuildAnalysisProtocol.protocol_version],
         HolbuildAnalysisProtocol.join ["command", "analyse"]] @
@@ -449,7 +454,7 @@ fun extract_with_analyser analyser source_path =
 fun extract_uncached path =
   case current_analyser_path () of
       SOME analyser => extract_with_analyser analyser path
-    | NONE => extract_textual path
+    | NONE => {deps = extract_textual path, headers = []}
 
 fun read_cache cache_path source_hash =
   let
@@ -462,11 +467,12 @@ fun read_cache cache_path source_hash =
              extractor = "extractor=" ^ extractor_version andalso
              analyser_line = "analyser=" ^ analyser_identity () andalso
              hash_line = "source_sha256=" ^ source_hash then
-            SOME {loads = HolbuildKVCodec.values "load" rest,
+            SOME {deps = {loads = HolbuildKVCodec.values "load" rest,
                   uses = HolbuildKVCodec.values "use" rest,
                   extra_deps = HolbuildKVCodec.values "extra_dep" rest,
                   extra_outputs = HolbuildKVCodec.values "extra_output" rest,
-                  holdep_mentions = HolbuildKVCodec.values "mention" rest}
+                  holdep_mentions = HolbuildKVCodec.values "mention" rest},
+                  headers = HolbuildKVCodec.values "header" rest}
           else NONE
       | _ => NONE
   end
@@ -475,7 +481,7 @@ fun read_cache cache_path source_hash =
 val ensure_dir = HolbuildFileUtil.ensure_dir
 val ensure_parent = HolbuildFileUtil.ensure_parent
 
-fun cache_text source_hash ({loads, uses, extra_deps, extra_outputs, holdep_mentions} : t) =
+fun cache_text source_hash ({deps = {loads, uses, extra_deps, extra_outputs, holdep_mentions}, headers} : analysis) =
   HolbuildKVCodec.render
     ([cache_version,
       "extractor=" ^ extractor_version,
@@ -485,7 +491,8 @@ fun cache_text source_hash ({loads, uses, extra_deps, extra_outputs, holdep_ment
      map (fn value => "use=" ^ value) uses @
      map (fn value => "extra_dep=" ^ value) extra_deps @
      map (fn value => "extra_output=" ^ value) extra_outputs @
-     map (fn value => "mention=" ^ value) holdep_mentions)
+     map (fn value => "mention=" ^ value) holdep_mentions @
+     map (fn value => "header=" ^ value) headers)
 
 fun write_cache cache_path source_hash deps =
   (ensure_parent cache_path;
@@ -503,8 +510,11 @@ fun shared_cache_path source_hash =
 
 (* The project's copy, else the shared one, which is then copied into the
    project. A shared entry that cannot be read is a miss. *)
+fun cache_local path source_hash deps =
+  Option.app (fn file => write_cache file source_hash deps handle _ => ()) path
+
 fun read_cached cache_path source_hash =
-  case read_cache cache_path source_hash of
+  case Option.mapPartial (fn path => read_cache path source_hash) cache_path of
       SOME deps => SOME deps
     | NONE =>
         let val shared = shared_cache_path source_hash
@@ -512,26 +522,29 @@ fun read_cached cache_path source_hash =
           case read_cache shared source_hash of
               SOME deps =>
                 (OS.FileSys.setTime (shared, NONE) handle OS.SysErr _ => ();
-                 write_cache cache_path source_hash deps handle _ => ();
+                 cache_local cache_path source_hash deps;
                  SOME deps)
             | NONE => NONE
         end
         handle _ => NONE
 
 fun write_cached cache_path source_hash deps =
-  (write_cache cache_path source_hash deps handle _ => ();
+  (cache_local cache_path source_hash deps;
    write_cache (shared_cache_path source_hash) source_hash deps handle _ => ())
 
-fun extract_cached_with_hash {cache_path, source_path, source_hash} =
+fun extract_cached {cache_path, source_path, source_hash} =
   case read_cached cache_path source_hash of
       SOME deps => deps
     | NONE =>
         let val deps = extract_uncached source_path
         in write_cached cache_path source_hash deps; deps end
 
+fun extract_cached_with_hash {cache_path, source_path, source_hash} =
+  #deps (extract_cached {cache_path = SOME cache_path, source_path = source_path, source_hash = source_hash})
+
 (* Returns, for each request, the dependency facts read from its cache or
    produced by the batch analyser run, or NONE if neither produced them. *)
-fun prefetch_cached_with_hash requests =
+fun prefetch_cached requests =
   let
     fun enumerate i xs =
       case xs of
@@ -570,6 +583,17 @@ fun prefetch_cached_with_hash requests =
     map (fn (id, _) => Binarymap.peek(by_id, id)) (enumerate 1 requests)
   end
 
-fun extract path = extract_uncached path
+fun prefetch_cached_with_hash requests =
+  map (Option.map #deps)
+    (prefetch_cached (map (fn {cache_path, source_hash, source_path} =>
+      {cache_path = SOME cache_path, source_hash = source_hash, source_path = source_path}) requests))
+
+fun analyse_inputs requests =
+  let
+    fun result (_, SOME analysis) = analysis
+      | result (request, NONE) = extract_cached request
+  in ListPair.mapEq result (requests, prefetch_cached requests) end
+
+fun extract path = #deps (extract_uncached path)
 
 end

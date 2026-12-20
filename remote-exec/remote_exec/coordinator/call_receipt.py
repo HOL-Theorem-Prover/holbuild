@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from remote_exec.call_work import PreparationReceipt
 
 from . import call_queries as q
-from .call_protocol import CallError, CallReceiptAttempt, EditCallReceipt, TheoryReady
+from .call_protocol import CallError, CallReceiptAttempt, EditCallReceipt, EditClaimTiming, TheoryReady
 from .call_state import CallStatus
 
 __all__ = ["read_call_receipt"]
@@ -24,7 +24,7 @@ class _Attempt(BaseModel):
     expired_at: datetime | None
     ended_at: datetime | None
 
-    def receipt(self) -> CallReceiptAttempt:
+    def receipt(self, timings: dict[UUID, EditClaimTiming]) -> CallReceiptAttempt:
         if self.ended_at is None or self.outcome is None:
             raise CallError("receipt_not_terminal", 409)
         seconds = ((self.expired_at or self.ended_at) - self.leased_at).total_seconds()
@@ -33,6 +33,7 @@ class _Attempt(BaseModel):
             host=self.host,
             outcome=self.outcome,
             leased_seconds=max(0.0, seconds),
+            claim_timing=timings.get(self.attempt_token),
         )
 
 
@@ -48,7 +49,8 @@ async def read_call_receipt(engine: AsyncEngine, call_id: UUID) -> EditCallRecei
                 raise CallError("unknown_call", 404)
             rows = (await conn.execute(q.READ_CALL_ATTEMPTS, {"call_id": call_id})).mappings().all()
 
-    return _receipt(call_id, call, [_Attempt.model_validate(row).receipt() for row in rows])
+    attempts = [_Attempt.model_validate(row).receipt(call.control.claim_timings) for row in rows]
+    return _receipt(call_id, call, attempts)
 
 
 def _receipt(call_id: UUID, call: CallStatus, attempts: list[CallReceiptAttempt]) -> EditCallReceipt:
