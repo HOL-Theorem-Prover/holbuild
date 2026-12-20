@@ -60,7 +60,7 @@ def read_batches(paths: list[Path], cache_url: str, curl_config: Path | None) ->
             field = "log_sha256"
             executed = False
             match action:
-                case {"timings": {"rebuilt": 0}}:
+                case {"state": "done", "timings": {"rebuilt": 0}}:
                     field = "previous_execution_log_sha256"
                 case {"timings": {"rebuilt": 1}}:
                     executed = True

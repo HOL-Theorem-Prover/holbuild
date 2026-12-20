@@ -65,6 +65,11 @@ if [[ $url == */cas/333* ]]; then
   printf 'holbuild: cone journal\n' > "$out"
   exit 0
 fi
+if [[ $url == */cas/444* ]]; then
+  printf '%s\n' 'holbuild slow-proof-steps v1 coverage=executed limit_ms=1000.000' \
+    $'holbuild slow-proof-step\tslow_failure\t0\tstep\tfailed\t1001.000\t1000.000\tslow_tac' > "$out"
+  exit 0
+fi
 cp "$HOLBUILD_TEST_STEP_LOG" "$out"
 SH
 chmod +x "$tmpdir/bin/curl"
@@ -100,3 +105,16 @@ require_no_grep '^before@before' "$tmpdir/retry.tsv"
 require_grep '^after@after' "$tmpdir/retry.tsv"
 require_grep '^reattached@reattached' "$tmpdir/retry.tsv"
 require_grep '^timings unavailable: before@before' "$tmpdir/retry-coverage.log"
+
+cat > "$tmpdir/batch-failed.json" <<'JSON'
+{"state":"failed","actions":[
+  {"theory":"new-failure","input_key":"new-failure","state":"failed","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444"},
+  {"theory":"after","input_key":"after","state":"failed","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_sha256":"2222222222222222222222222222222222222222222222222222222222222222"}
+]}
+JSON
+PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
+  --batch "$tmpdir/batch-fetch.json" --batch "$tmpdir/batch-failed.json" --cache-url https://unused.example.org \
+  > "$tmpdir/failed.tsv" 2> "$tmpdir/failed-coverage.log"
+require_grep $'^new-failure@new-failure\tslow_failure\t0\tstep\tfailed\t' "$tmpdir/failed.tsv"
+require_grep $'^after@after\tslow_failure\t0\tstep\tfailed\t' "$tmpdir/failed.tsv"
+require_no_grep $'^after@after\tslow_success\t' "$tmpdir/failed.tsv"
