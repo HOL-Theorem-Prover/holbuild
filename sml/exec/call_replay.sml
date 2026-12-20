@@ -203,7 +203,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         val _ = check ()
         val _ = Base.write_plain_preload (map (Base.theory_load_line root) (#loads action)) preload
         val _ = Base.write_text generated
-          (Setup.instrumented_source NONE policy true (SOME timeout) (#source_name action)
+          (Setup.instrumented_source NONE policy NONE true (SOME timeout) (#source_name action)
              source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations)
         val restore =
           if null chain then "val _ = use " ^ TC.sml_string preload ^ ";\n"

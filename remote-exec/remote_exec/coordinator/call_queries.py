@@ -37,6 +37,7 @@ __all__ = [
     "METRICS",
     "NOTIFY",
     "NOTIFY_READY",
+    "OTHER_LISTENER",
     "ORPHANED_LEASES",
     "OVERDUE_PENDING",
     "PAGE",
@@ -135,14 +136,18 @@ _open = _probe_source.is_(None) & (
     _target.is_(None) | _refused | _released | (r.action_ready <= sa.bindparam("hold_cutoff", type_=r.ts))
 )
 _active = (r.batch_state == sa.literal("running", literal_execute=True)) & (r.batch_mark == ACTIVE)
+# Each active call batch has at most one proof carrier.
 COUNT_OPEN = (
     sa.select(sa.func.count())
-    .select_from(_call)
+    .select_from(r.batches)
     .where(
         _active,
-        _runnable,
-        _open,
-        r.action_key == sa.bindparam("carrier", type_=r.string),
+        sa.select(sa.literal(True))
+        .select_from(r.actions)
+        .where(r.action_batch == r.batch_id, r.action_key == ACTION, _runnable, _open)
+        .correlate(r.batches)
+        .scalar_subquery()
+        .is_(True),
     )
 )
 PRODUCER_WAITERS = sa.select(r.batch_id).select_from(_call).where(_active, _pending, _blocked)
@@ -154,10 +159,11 @@ CALLS_READY = (
         _active,
         _runnable,
         _probe_source.is_(None) | _home,
+        (r.action_key == ACTION) | _home,
         sa.bindparam("accept_edits", type_=sa.Boolean()) | (r.action_key == ACTION),
         sa.bindparam("accept_goal_differences", type_=sa.Boolean())
         | sa.func.jsonb_extract_path_text(_control, "goal_differences").is_distinct_from("true"),
-        ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused),
+        ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ((r.action_key != ACTION) | ~_refused)),
         sa.tuple_(*_ready_key)
         > sa.tuple_(
             sa.bindparam("rank", type_=r.integer),
@@ -185,7 +191,8 @@ OVERDUE_PENDING = (
     .where(
         _active,
         _pending,
-        (r.batch_created < sa.func.now() - sa.bindparam("age", type_=sa.Interval()))
+        ((r.action_key != ACTION) & (r.action_ready <= sa.func.now() - sa.bindparam("edit_age", type_=sa.Interval())))
+        | ((r.action_key == ACTION) & (r.batch_created < sa.func.now() - sa.bindparam("age", type_=sa.Interval())))
         | (
             _probe_source.is_not(None)
             & (r.batch_created < sa.func.now() - sa.bindparam("probe_age", type_=sa.Interval()))
@@ -394,11 +401,12 @@ LAST_CLAIM = (
     .values(
         last_claimed_at=sa.func.clock_timestamp(),
     )
+    .returning(r.action_last_claimed)
 )
 PROOF_CLAIM = LAST_CLAIM.values(
     attempts=r.action_attempts + 1,
     worker=sa.bindparam("worker", type_=r.string),
-).returning(r.action_last_claimed)
+)
 _held = (r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
 LEASE_CURRENT = sa.select(r.lease_token).where(*_held).with_for_update()
 LEASE_END = r.leases.delete().where(*_held).returning(r.lease_token)
@@ -461,8 +469,27 @@ PINS = (
     )
 )
 NOTIFY = sa.select(sa.func.pg_notify(sa.literal(CHANNEL), sa.cast(_id, r.string)))
-NOTIFY_READY = sa.select(sa.func.pg_notify(sa.literal(READY_CHANNEL), sa.literal("")))
-LISTENER_READY = sa.select(sa.func.set_config("application_name", "holbuild-call-listener", False))
+NOTIFY_READY = sa.select(
+    sa.func.pg_notify(sa.literal(READY_CHANNEL), sa.bindparam("payload", value="", type_=r.string))
+)
+_listener_name = "holbuild-call-listener"
+LISTENER_READY = sa.select(sa.func.set_config("application_name", _listener_name, False))
+_activity = sa.table(
+    "pg_stat_activity",
+    sa.column("pid", r.integer),
+    sa.column("datname", r.string),
+    sa.column("application_name", r.string),
+    schema="pg_catalog",
+)
+OTHER_LISTENER = sa.select(
+    sa.select(_activity.c.pid)
+    .where(
+        _activity.c.datname == sa.func.current_database(),
+        _activity.c.application_name == _listener_name,
+        _activity.c.pid != sa.bindparam("listener_pid", type_=r.integer),
+    )
+    .exists()
+)
 METRICS = (
     sa.select(
         _outcome.label("outcome"),

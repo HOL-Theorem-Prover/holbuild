@@ -419,6 +419,7 @@ class CallTail(CursorAck):
     publication: EditPublication | None = None
     ready_at: datetime | None = None
     saver_hold_end_at: datetime | None = None
+    saver_released_at: datetime | None = None
     phase_ms: CallPhaseMilliseconds | None = None
     detail: str | None = None
 
@@ -467,6 +468,10 @@ class EditCallReceipt(BaseModel):
     used_state: Digest | None = None
     replay_seconds: float = 0.0
     resumed_host: str | None = None
+    ready_at: datetime
+    saver_hold_end_at: datetime | None = None
+    saver_released_at: datetime | None = None
+    detail: str | None = None
 
 
 class Collected(CursorAck):

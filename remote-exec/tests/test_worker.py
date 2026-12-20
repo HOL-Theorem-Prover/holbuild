@@ -6,7 +6,6 @@ import fcntl
 import hashlib
 import io
 import os
-import shutil
 import signal
 import socket
 import struct
@@ -30,7 +29,6 @@ from starlette.types import Receive, Scope, Send
 
 from remote_exec.app import create_app
 from remote_exec.auth import cache_discovery_token
-from remote_exec.cache import blob_key
 from remote_exec.call_work import CallClaim
 from remote_exec.coordinator import Coordinator as FleetCoordinator
 from remote_exec.coordinator.locality import theory_key
@@ -1810,7 +1808,7 @@ def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it_if_it_has_its
     text = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
     # Unverified: a corrupt body, which exec-action is left to fetch again.
     digest = hashlib.sha256(text.encode()).hexdigest() if verified else SPEC
-    server.zstd_specs[digest] = text
+    server.specs[digest] = text
     claimed = replace(claim(), spec_sha256=digest)
 
     run_one(
@@ -1821,7 +1819,6 @@ def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it_if_it_has_its
     assert len(server.completed) == 1
     assert ("--spec-file" in logs[1].read_text().split()) == handed
     spec = Path(f"{logs[1]}.spec")
-    # Decompressed: as exec-action would have fetched it.
     assert (spec.read_text() if spec.exists() else None) == (text if handed else None)
 
 
@@ -3173,90 +3170,23 @@ def test_bootstrap_spec_distinguishes_miss_from_outage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statuses: tuple[int, ...],
     error: type[RuntimeError], message: str,
 ) -> None:
+    from remote_exec.cache import ranked_nodes
+
+    nodes = ["http://one.test", "http://two.test"]
     asked: list[str] = []
 
     def fetch(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        # /cas/ answers as given; /ac/, asked only after 404s from every node, misses.
         status = statuses[len(asked)] if len(asked) < len(statuses) else 404
         asked.append(command[-1])
         return subprocess.CompletedProcess(command, 22, f"\n{status}".encode(), f"HTTP {status}".encode())
 
     monkeypatch.setattr(subprocess, "run", fetch)
-    ring = Releases(str(tmp_path), "unused", "http://one.test,http://two.test", None)
+    ring = Releases(str(tmp_path), "unused", ",".join(nodes), None)
     # A spec must be there: a node that fails leaves it unavailable, even beside a 404.
     with pytest.raises(error, match=message) as caught:
         ring.read_spec(SPEC)
     assert type(caught.value) is error
-    assert len(asked) == (4 if statuses == (404, 404) else len(statuses))
-    if statuses == (404, 404):
-        from remote_exec.cache import ranked_nodes
-
-        nodes = ["http://one.test", "http://two.test"]
-        assert asked[2:] == [f"{node}/ac/{blob_key(SPEC)}" for node in ranked_nodes(nodes, blob_key(SPEC))]
-
-
-def test_blob_key_is_the_clients() -> None:
-    # The value holbuild's SML blob_key gives, pinned so neither side drifts alone.
-    assert blob_key("0" * 64) == "f88baeae5f54f92e61dcaf2cc69cd2577dd9d5891059c52ee988f0bf3391c9e9"
-
-
-def test_bootstrap_spec_reads_one_written_compressed_under_ac(tmp_path: Path, server: Server) -> None:
-    server.zstd_specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.0\n"
-    assert Releases(str(tmp_path), "unused", server.url, None).read_spec(SPEC).version == "0.15.0"
-
-
-def test_call_reads_large_compressed_spec_after_a_preparation_poll(
-    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    spec = "holbuild-version=0.15.0\n" + hashlib.shake_256(b"spec").hexdigest(256 * 1024) + "\n"
-    server.zstd_specs[SPEC] = spec
-    decoder = shutil.which("zstd")
-    gate = tmp_path / "gate"
-    os.mkfifo(gate)
-    ready = tmp_path / "ready"
-    wrapper = tmp_path / "zstd"
-    wrapper.write_text(
-        f"#!{sys.executable}\n"
-        "import os, sys\nfrom pathlib import Path\n"
-        "if sys.argv[1:] == ['-dcq']:\n"
-        f"    Path({str(ready)!r}).touch()\n"
-        f"    with open({str(gate)!r}, 'rb') as gate:\n"
-        "        gate.read(1)\n"
-        f"os.execv({decoder!r}, [{decoder!r}, *sys.argv[1:]])\n"
-    )
-    wrapper.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    deadline = time.monotonic() + 5
-    polls = 0
-
-    def check_preparing() -> None:
-        nonlocal polls
-        assert time.monotonic() < deadline, "compressed spec did not finish decoding"
-        if ready.exists():
-            polls += 1
-            if polls == 2:
-                gate.write_bytes(b"x")
-
-    release = Releases(str(tmp_path), "unused", server.url, None, check_preparing=check_preparing)
-    assert release.read_spec(SPEC).text == spec.encode()
-    assert polls >= 2
-
-
-def test_bootstrap_spec_under_ac_that_does_not_decompress_is_corrupt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    run = subprocess.run
-
-    def fetch(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        if command[0] == "zstd":
-            return run(command, **kwargs)
-        if "/cas/" in command[-1]:
-            return subprocess.CompletedProcess(command, 22, b"\n404", b"HTTP 404")
-        return subprocess.CompletedProcess(command, 0, b"holbuild-version=1.2.3\n\n200", b"")
-
-    monkeypatch.setattr(subprocess, "run", fetch)
-    with pytest.raises(RuntimeError, match="corrupt"):
-        Releases(str(tmp_path), "unused", "http://one.test", None).read_spec(SPEC)
+    assert asked == [f"{node}/cas/{SPEC}" for node in ranked_nodes(nodes, SPEC)[:len(statuses)]]
 
 
 def test_worker_discovery_exposes_only_a_scoped_token_to_the_action_and_cleans_it_on_exit(

@@ -92,6 +92,10 @@ async def _receipt(conn: AsyncConnection, call_id: UUID, call: CallStatus, now: 
         used_state=None if edit is None else edit.used_state,
         replay_seconds=0.0 if edit is None else edit.statistics.phases_ms.get("replay", 0) / 1000,
         resumed_host=None if edit is None or edit.used_state is None else answering_host,
+        ready_at=call.ready_at,
+        saver_hold_end_at=call.control.saver_hold_end_at,
+        saver_released_at=call.control.saver_released_at,
+        detail=call.control.detail,
     )
 
 

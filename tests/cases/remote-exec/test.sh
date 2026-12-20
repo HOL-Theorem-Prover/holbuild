@@ -1606,6 +1606,26 @@ touch "$state/drop-log"
 run proof-json-nolog 1 --json build --remote-exec "$coordinator" BTheory CTheory
 rm "$state/drop-log"
 json_events proof-json-nolog $'node_finished ATheory\nnode_finished ATheory\nnode_failed BTheory proof_failure b_thm\nerror'
+
+cat > "$project/src/DefinitionNoLogScript.sml" <<'SML'
+Theory DefinitionNoLog
+Ancestors arithmetic
+
+val _ =
+  let val render = !Feedback.ERR_to_string
+  in Feedback.ERR_to_string := fn error => render error ^ "\ntactic timed out in diagnostic text\n" end;
+
+Definition malformed_def:
+  malformed (n:num) = < n
+End
+SML
+touch "$state/drop-log"
+run definition-json-nolog 1 --json build --remote-exec "$coordinator" DefinitionNoLogTheory
+rm "$state/drop-log"
+json_events definition-json-nolog $'node_failed DefinitionNoLogTheory child_failure\nerror'
+require_grep "could not fetch the failed theory's build log; building DefinitionNoLogTheory locally" "$tmpdir/definition-json-nolog.log"
+require_grep '^{"event":"error".*"kind":"child_failure"' "$tmpdir/definition-json-nolog.log"
+
 write_theories json
 run follow-json 0 --json build --remote-exec "$coordinator" --remote-only BTheory
 json_events follow-json $'node_finished ATheory\nnode_finished BTheory\nbuild_finished'

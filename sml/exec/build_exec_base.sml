@@ -6,7 +6,7 @@ structure FS = OS.FileSys
 structure KV = HolbuildKVCodec
 
 exception Error of string
-exception ErrorWithDebugArtifacts of string * HolbuildStatus.debug_artifacts
+exception BuildFailure of HolbuildStatus.failure
 exception RetryInvalidCheckpoint
 
 (* Run before a theory child starts from a fresh preload, not from a
@@ -1160,9 +1160,11 @@ fun phase_mark_line name = "val _ = " ^ phase_mark_expression name ^ ";"
 
 (* This stage file runs after the preload, including on checkpoint resume. *)
 val script_start_file = "holbuild-script-start.sml"
+val script_build_log_file = "holbuild-build.log"
 val generated_script_file = ".hol/holbuild-script.sml"
 val script_active_file = ".hol/holbuild-script-active"
 val script_finished_file = ".hol/holbuild-script-finished"
+val script_error_file = ".hol/holbuild-script-error"
 val deps_loaded_marker = ".hol/holbuild-deps-loaded"
 val mark_deps_loaded = ref false
 
@@ -1172,7 +1174,69 @@ fun edit_parent_event path =
 
 val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
 
-fun write_theory_script_start scan edit_parents time_declarations path source_file =
+fun write_script_error_recorder stage_dir =
+  let
+    val stage = Path.mkAbsolute {path = stage_dir, relativeTo = FS.getDir ()}
+    val error_path = Path.concat (stage, script_error_file)
+    fun write_recorder owner =
+      let val file = error_path ^ "-" ^ owner ^ ".sml"
+      in
+        write_text file (String.concatWith "\n"
+          ["val _ = let",
+           "  nonfix sink error_path log_path recorded clear_error log_offset previous text start first last",
+           "  val sink = " ^ owner ^ ".ERR_outstream",
+           "  val error_path = " ^ HolbuildToolchain.sml_string error_path,
+           "  val log_path = " ^ HolbuildToolchain.sml_string (Path.concat (stage, script_build_log_file)),
+           "  val recorded = ref false",
+           "  fun clear_error () = if !recorded then",
+           "    ((HOLFileSys.remove error_path; recorded := false)",
+           "     handle e as Portable.Interrupt => PolyML.Exception.reraise e | _ => ()) else ()",
+           (* A project can replace fileSize with an arbitrary SML function. *)
+           "  fun log_offset () = (TextIO.flushOut TextIO.stdOut; TextIO.flushOut TextIO.stdErr;",
+           "    SOME (LargeInt.toString (OS.FileSys.fileSize log_path)))",
+           "    handle e as Portable.Interrupt => PolyML.Exception.reraise e | _ => NONE",
+           "  val previous = !sink",
+           "in",
+           "  sink := (fn text => let",
+           "    val _ = clear_error ()",
+           "    val start = log_offset ()",
+           (* The literal pattern constrains the sink independently of project bindings. *)
+           "    val _ = case text of \"\" => () | _ => ()",
+           "    val () = previous text",
+           "  in",
+           "    case (start, log_offset ()) of",
+           "        (SOME first, SOME last) =>",
+           "          ((recorded := true; HolbuildRuntime.write_text error_path (first ^ \" \" ^ last))",
+           "           handle IO.Io _ => () | OS.SysErr _ => ())",
+           "      | _ => ()",
+           "  end);",
+           "  HolbuildClearScriptError := clear_error",
+           "end;", ""]);
+        HolbuildToolchain.sml_string file
+      end
+    val _ = remove_file error_path
+    val kernel_recorder = write_recorder "HolKernel"
+    val feedback_recorder = write_recorder "Feedback"
+  in
+    (* Project libraries can rebind the sink or the recorder's Basis operations. *)
+    ["val HolbuildClearScriptError = ref (fn () => ());",
+     "val _ = let",
+     "  nonfix install file input read installed run code",
+     "  fun install file = let",
+     "    val input = HOLFileSys.openIn file",
+     "    val {read, ...} = HOLSource.streamToReader {quietOpen = true, print = fn _ => ()} file input",
+     "    val installed = ref false",
+     "    fun run (_, NONE) () = ()",
+     "      | run (_, SOME code) () = let val _ = code () in installed := true end",
+     "  in PolyML.compiler (read,",
+     "       [PolyML.Compiler.CPOutStream (fn _ => ()), PolyML.Compiler.CPCompilerResultFun run]) ();",
+     "     HOLFileSys.closeIn input; !installed",
+     "  end",
+     "in install " ^ kernel_recorder ^ " orelse install " ^ feedback_recorder,
+     "end;"]
+  end
+
+fun write_theory_script_start scan edit_parents time_declarations record_script_error path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
      A recovered proof can run indefinitely before that check. *)
   let
@@ -1190,6 +1254,10 @@ fun write_theory_script_start scan edit_parents time_declarations path source_fi
         (if scan then "if (!HolbuildRuntime.is_scan_export_rejection) e then () else " else "") ^
         "PolyML.Exception.reraise e))"
       else compile
+    (* A batch HOL error exits inside the sink caller. Ordinary returns and
+       exceptions escaping the declaration must discard any earlier record. *)
+    val clear_error = if record_script_error then "(!HolbuildClearScriptError) (); " else ""
+    val recorder = if record_script_error then write_script_error_recorder (Path.dir path) else []
   in
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
@@ -1200,12 +1268,13 @@ fun write_theory_script_start scan edit_parents time_declarations path source_fi
        ["val _ = TextIO.closeOut (TextIO.openOut " ^ HolbuildToolchain.sml_string deps_loaded_marker ^ ");"]
      else []) @
     (if time_declarations then ["val HolbuildAbortDeclaration = ref (fn () => ());"] else []) @
-    [if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;",
-     "val _ = let",
+    [if_structure_has "QUse" ["failOnError"] "val HolbuildQUseFailOnError = QUse.failOnError;"] @
+    recorder @
+    ["val _ = let",
      "  val file = " ^ HolbuildToolchain.sml_string (Path.file source_file),
      "  val active = " ^ HolbuildToolchain.sml_string script_active_file,
      "  val marked = OS.FileSys.access (" ^ HolbuildToolchain.sml_string probe_config_file ^ ", [])",
-     "  fun parse_error msg = (" ^ abort ^ failure_event ^ "TextIO.print msg; OS.Process.exit OS.Process.failure)",
+     "  fun parse_error msg = (" ^ clear_error ^ abort ^ failure_event ^ "TextIO.print msg; OS.Process.exit OS.Process.failure)",
      "  val input = HOLFileSys.openIn " ^ HolbuildToolchain.sml_string generated_script_file,
      "  val _ = if marked then TextIO.closeOut (TextIO.openOut active) else ()",
      "  val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input",
@@ -1214,13 +1283,13 @@ fun write_theory_script_start scan edit_parents time_declarations path source_fi
      (* HOL's uncaught exception can otherwise share the last line of script output. *)
      "  (while not (eof ()) do (",
      "    " ^ compile_one ^ ";",
-     "    if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
+     "    " ^ clear_error ^ "if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
        (if time_declarations then "(" ^ abort ^ failure_event ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^
        " else ())",
      "   handle e => (",
      "     ((TextIO.flushOut TextIO.stdOut; TextIO.output (TextIO.stdErr, \"\\n\");",
      "       TextIO.flushOut TextIO.stdErr) handle IO.Io _ => () | OS.SysErr _ => ());",
-     "     " ^ scan_interrupt ^ pending_failure ^ failure_event ^ "PolyML.Exception.reraise e));",
+     "     " ^ clear_error ^ scan_interrupt ^ pending_failure ^ failure_event ^ "PolyML.Exception.reraise e));",
      "  if marked then OS.FileSys.rename {old = active, new = " ^ HolbuildToolchain.sml_string script_finished_file ^ "} else ();",
      "  HOLFileSys.closeIn input",
      "end;", ""]))

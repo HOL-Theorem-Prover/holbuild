@@ -97,8 +97,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
         val diagnosed = map diagnose failures
         val later_errors = later ()
         fun report (SOME identity, _, e, _) =
-              HolbuildStatus.report_remote_failure identity (Scheduling.build_error_message e)
-                (Scheduling.build_error_debug_artifacts e)
+              HolbuildStatus.report_remote_failure identity (Scheduling.build_failure e)
           | report (NONE, _, _, _) = ()
         fun final_error (_, name, e, printed) =
           (name, if printed then Base.Error (HolbuildStatus.failure_brief (Scheduling.build_error_message e))
@@ -129,7 +128,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
       Option.app (fn node =>
         let val name = HolbuildBuildPlan.logical_name node
         in HolbuildStatus.report_remote_failure (Base.status_identity node)
-             (worker_failure name kind) HolbuildStatus.no_debug_artifacts
+             (HolbuildStatus.inferred_failure (worker_failure name kind) HolbuildStatus.no_debug_artifacts)
         end) (node_with_input_key input_key)
 
     fun follow_live batch_keys batch_id =
@@ -165,7 +164,9 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                         Mutex.lock early_mutex;
                         early_diagnoses := Redblackmap.insert (!early_diagnoses, key, (sha, e));
                         Mutex.unlock early_mutex;
-                        !HolbuildStatus.command_failure (HolbuildBuildPlan.logical_name node, msg, HolbuildStatus.no_debug_artifacts);
+                        !HolbuildStatus.command_failure
+                          (HolbuildBuildPlan.logical_name node,
+                           HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts);
                         if HolbuildStatus.json_mode () then ()
                         else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n")
                       end

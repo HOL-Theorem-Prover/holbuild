@@ -373,7 +373,7 @@ fun modified_paths guards changes =
       end
   in map path_of changes end
 
-fun refresh_sources tc paths expected =
+fun refresh_sources tc paths records entry_sources =
   let
     val root = OS.FileSys.fullPath (HolbuildProject.source_dir ())
     fun collect (facts : Records.facts, table) =
@@ -383,7 +383,13 @@ fun refresh_sources tc paths expected =
            | SOME old =>
                if old = facts then table else invalid ("inconsistent dependency facts for " ^ HolbuildHash.quote path)
       end
-    val by_path = List.foldl collect (Binarymap.mkDict String.compare) expected
+    val by_path = List.foldl collect (Binarymap.mkDict String.compare)
+      (List.mapPartial #facts (records : Records.source list) @ entry_sources)
+    val theories = List.foldl (fn ({kind, facts, ...} : Records.source, set) =>
+        case (kind, facts) of
+            ("theory", SOME facts) => Binaryset.add (set, #path (source_file facts))
+          | _ => set)
+      (Binaryset.empty String.compare) records
     fun request path =
       let
         val before_edit =
@@ -397,21 +403,30 @@ fun refresh_sources tc paths expected =
             else raise error
         val _ = if Posix.FileSys.ST.isReg stat andalso OS.FileSys.fullPath source_path = source_path then ()
                 else fallback "file_kind_changed" path
-        val hash = HolbuildHash.file_sha256 source_path
-      in ({source_path = source_path, source_hash = hash}, before_edit) end
+        val source_text =
+          if Binaryset.member (theories, path) then SOME (HolbuildFileUtil.read_regular_text source_path) else NONE
+        val source_hash = case source_text of
+            SOME text => HolbuildHash.string_sha256 text
+          | NONE => HolbuildHash.file_sha256 source_path
+      in ({source_path = source_path, source_hash = source_hash, source_text = source_text}, before_edit) end
     val requested = map request paths
     val fresh = List.filter (fn ({source_hash, ...}, old) => source_hash <> #sha256 (source_file old)) requested
     val _ = if null fresh then () else Deps.configure_analyser_for_holdir (#holdir (tc : TC.t))
-    val deps = Deps.analyse_inputs (map (fn ({source_path, source_hash}, _) =>
-      {cache_path = NONE, source_path = source_path, source_hash = source_hash}) fresh)
-    fun record ((({source_hash, ...}, old : Records.facts), current), acc) =
+    val other = List.mapPartial (fn ({source_path, source_hash, source_text}, _) =>
+      if isSome source_text then NONE
+      else SOME {cache_path = NONE, source_path = source_path, source_hash = source_hash}) fresh
+    fun record (({source_path, source_hash, source_text}, old : Records.facts), (acc, pending)) =
       let
+        val (current, pending) = case source_text of
+            SOME text => (Deps.analyse_edited_theory {source_path = source_path, source_hash = source_hash,
+                                                     source_text = text}, pending)
+          | NONE => (hd pending, tl pending)
         val path = #path (source_file old)
         val after_edit = dependency_facts current
         val _ = if #dependencies old = after_edit then () else fallback "dependency_facts_changed" path
-      in Binarymap.insert (acc, path, source_hash) end
+      in (Binarymap.insert (acc, path, source_hash), pending) end
   in
-    List.foldl record (Binarymap.mkDict String.compare) (ListPair.zipEq (fresh, deps))
+    #1 (List.foldl record (Binarymap.mkDict String.compare, Deps.analyse_inputs other) fresh)
   end
 
 fun refresh_facts hashes (old as {file = {path, ...}, dependencies} : Records.facts) =
@@ -505,7 +520,7 @@ fun refresh_nodes theory_key boundary base_libraries updated rows nodes =
 
 fun incremental holdir flags request jobs path =
   let
-    val slice = Records.read_slice path
+    val slice = Base.detail_time_phase "plan.slice.read" (fn () => Records.read_slice path)
     val {minimum_version, toolchain = base_tc, changes, guards, entry_sources, records, nodes,
          boundary, libraries, ...} = slice
     val _ = if minimum_version = HolbuildVersion.version then () else fallback "planner_changed" ""
@@ -516,9 +531,10 @@ fun incremental holdir flags request jobs path =
     val _ = if key = config_environment_key names then () else fallback "config_changed" ""
     val paths = modified_paths guards changes
     val kernel_variant = HolbuildCliProjectContext.command_kernel flags
-    val chosen = acquire NONE holdir {git = #git base_tc, rev = #rev base_tc, kernel_variant = kernel_variant}
+    val chosen = Base.detail_time_phase "plan.slice.acquire" (fn () =>
+      acquire NONE holdir {git = #git base_tc, rev = #rev base_tc, kernel_variant = kernel_variant})
     val tc : TC.t = {holdir = chosen, kernel_variant = kernel_variant, maxheap = NONE}
-    val exact = Base.exact_toolchain_key tc
+    val exact = Base.detail_time_phase "plan.slice.exact-key" (fn () => Base.exact_toolchain_key tc)
     val theory_key = HolbuildRemoteBuild.action_toolchain_key tc exact
     val _ =
       if exact = #exact_key base_tc andalso theory_key = #theory_key base_tc andalso
@@ -526,7 +542,8 @@ fun incremental holdir flags request jobs path =
          HolbuildHolSharedCache.analyser_identity_for_holdir chosen = #analysis_key base_tc then ()
       else fallback "toolchain_changed" ""
     val _ = Deps.set_analyser_jobs (getOpt (jobs, HolbuildCliProjectContext.default_jobs ()))
-    val hashes = refresh_sources tc paths (List.mapPartial #facts records @ entry_sources)
+    val hashes = Base.detail_time_phase "plan.slice.analysis" (fn () =>
+      refresh_sources tc paths records entry_sources)
     val boundary = index #key boundary
     val (updated, rows) = refresh_records hashes boundary records
     val refreshed = refresh_nodes theory_key boundary libraries updated rows nodes

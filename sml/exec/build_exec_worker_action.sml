@@ -1286,7 +1286,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                              {token = SOME token, on_lease = fn await => await_lease := await,
                               child_time = child_time, tools = Option.map tool_path (#tool_cache spec),
                               scratch = map scratch_path (#scratch_inputs spec), ready = Option.map Cache.PrefixFailure ready, missing_loads = true, monitor = NONE}
-                             observation tc Cache.theory_child_oom_score stage stage prepare "holbuild-build.log"
+                             observation tc Cache.theory_child_oom_score stage stage prepare Base.script_build_log_file
                              (SOME (Checkpoints.current_build_log (Checkpoints.current_log_dir root (#package spec) (#logical spec))))
                              "hol run failed while building theory script"))
                       fun stop () =
@@ -2242,7 +2242,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                      then SOME (emit "edit-point-ready" o Json.json_fields) else NONE}) edit)
                 early_failure (if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE) true policy tc
                 root (getOpt (checkout, root)) checkpoint_root base_context resume action
-                {original_source = original_source, script_source = source_text} checkpoints
+                {original_source = original_source, script_source = source_text, completion_checkout = checkout} checkpoints
             fun edit_run (request : Edit.request) =
               let
                 fun replay () = execute (SOME Actions.ReplayEdit)
@@ -2315,7 +2315,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             metadata
           end
           handle Base.Error msg => child_failure NONE msg
-               | Base.ErrorWithDebugArtifacts (msg, {scan, ...}) => child_failure scan msg)
+               | Base.BuildFailure {message, artifacts, ...} => child_failure (#scan artifacts) message)
           handle e => build_failure e
         val _ = peak := Diagnostics.peak_rss_mb stage
         val cutoff =

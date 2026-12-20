@@ -1822,6 +1822,8 @@ async def test_failure_quarantined_check_workers_probe_only_rechecks_on_their_sa
     coordinator.report_host(make_host_report("home", disk_free=DISK_FLOOR - 1))
     assert await claim(http, worker="check-1", **check_fields) is None
     coordinator.report_host(make_host_report("home"))
+    assert await claim(http, worker="check-1", **check_fields) is None
+    coordinator.report_host(make_host_report("home", disk_free=DISK_FLOOR + 1))
     claims = await asyncio.gather(
         claim(http, worker="check-1", **check_fields), claim(http, worker="check-2", **check_fields),
     )

@@ -126,8 +126,9 @@ posted after collection receives HTTP 410 with `detail: "call_collected"`.
 
 Uncollected results expire with their ordinary batch under
 `REMOTE_EXEC_RETENTION_HOURS`. The default is 168 hours.
-The periodic sweep fails a pending call once it reaches the global batch
-deadline. A granted attempt follows its lease and the request's wall limit.
+The periodic sweep fails a pending proof call once it reaches the global batch
+deadline, and an unclaimed edit once its claim window expires. A granted attempt
+follows its lease and the request's wall limit.
 Exceeding the wall limit ends the call as failed. An explicit cancellation
 ends it as cancelled. Both drain results already emitted by the child.
 
@@ -139,6 +140,19 @@ by submission. HTTP 404 indicates an unknown or non-edit call. HTTP 409
 with `detail: "receipt_not_terminal"` means the call or its attempt evidence
 has not finished.
 
+Edit requests use the saved seed attempt's recorded host. The optional
+request host is advisory. Only compatible workers on that host may claim
+the edit, using either ordinary or check-worker capacity. If the seed has
+no recorded host or the coordinator knows that the host cannot take the
+request, submission returns the call ID with an immediately terminal
+`unavailable` result. Admission checks the fresh memory report for each worker
+kind, including the worker's 6,144 MiB memory floor. When another coordinator
+is listening, local unavailability observations allow the same 500 ms claim
+window as an unknown host because the other replica may have an eligible
+worker. An unclaimed edit expires after that window. A worker's
+memory refusal also ends the edit with `unavailable`. Clients can use the
+ordinary build path in these cases.
+
 The receipt contains `call_id`, `state` and `outcome` (as in the follow tail),
 the accepted edit `verdict`, the registered `input_key` and `spec_sha256`,
 the saved-state `target_host` and the `answering_host` of the accepted
@@ -147,7 +161,9 @@ identities. An absent verdict, registration, host or stored theory is null.
 The `attempts` array lists every lease in grant order, with `attempt_token`,
 `host`, `outcome` and `leased_seconds` measured from the grant to its recorded
 expiry or end. Receipts remain available after collection until batch retention
-expires.
+expires. The receipt also includes `ready_at`, `saver_hold_end_at`,
+`saver_released_at` and optional `detail`. An admission refusal records
+the reason and ends the hold without leasing work.
 
 The `preparation` object reports `state`, `worker_seconds`, `reason` and
 `retained`. Its state is `none`, `queued`, `running`, `finished` or
@@ -284,11 +300,12 @@ completion endpoints refuse it, and ordinary build hints have no effect.
   call's status while it holds a lease. A finish without that lease returns
   the current tail. `unavailable` reports that the named generation cannot be
   opened, its source spec has expired, or the source build used a release
-  without a call driver. `memory_refused` returns the call for another worker.
+  without a call driver. `memory_refused` returns a proof call for another worker
+  and ends an edit with `unavailable`.
 - `POST /v1/call-work/pins` takes `{"call_ids":[...]}` and returns
   `{"release":[...]}` for the collected or expired calls in the list.
 
-The host that ran the source attempt has first access through repeat-check
+For a proof call, the host that ran the source attempt has first access through repeat-check
 routing. A refusal, lack of room for the repeat, or expiry of the placement hold
 opens the call to ordinary workers elsewhere. A call counts against the same
 host room as a check. A check worker's memory sample applies to its own call

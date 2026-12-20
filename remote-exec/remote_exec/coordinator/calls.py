@@ -1,17 +1,15 @@
 """Durable calls, using ordinary batches for retention and leases for host room."""
 
 import asyncio
-import logging
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterable
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Literal, cast
+from typing import Literal
 from uuid import UUID, uuid4, uuid5
 
-import asyncpg
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -21,6 +19,8 @@ from remote_exec.formats import ProofSource, WorkerKind, action_cache_key
 from . import call_queries as q
 from . import records as r
 from . import sql
+from .call_notifications import CallNotifications, CallWaiter, ReadyEdit
+from .call_placement import CALL_HOLD, CallPlacement
 from .call_protocol import (
     BatchState,
     CallError,
@@ -42,28 +42,24 @@ from .call_protocol import (
 )
 from .call_state import CallAnchor, CallControl, CallStatus, StoredEditReceipt
 from .call_timing import ClaimAdmissionTimer, PendingClaimTimings
-from .database import BatchTurns, probe_connection
-from .holds import LOCALITY_HOLD_SECONDS, Holds
+from .database import BatchTurns
+from .holds import Holds
 from .hosts import HostLease, HostTracker
 from .locality import edit_key, theory_key
-from .models import HostReport, QueueCounts, ReadyCheck, Settings
+from .models import HostReport, QueueCounts, Settings
 from .producers import ProducerUnavailable, RunProducers
 
 __all__ = ["CallCoordinator", "CallMetrics", "EditBuildRelease"]
 
 _NAMESPACE = UUID("814277ba-db71-4e7b-8d55-5cc05848cc47")
-_hold = timedelta(seconds=LOCALITY_HOLD_SECONDS)
 _probe_wait = timedelta(seconds=60)
 _probe_publication_failed = "the edit check could not publish its probe points"
-_listener_probe_seconds = 5
 _count = TypeAdapter(int)
 _ids = TypeAdapter(list[UUID])
 _bytes = TypeAdapter(bytes)
 _token = TypeAdapter(UUID | None)
-_uuid = TypeAdapter(UUID)
 _proof_source = TypeAdapter(ProofSource)
 _publication = TypeAdapter(EditPublication)
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -111,7 +107,7 @@ class _Call(CallStatus):
     def saver_hold_end(self, claimed_at: datetime) -> datetime:
         if self.control.target is None:
             return self.ready_at
-        deadline = self.ready_at + _hold
+        deadline = self.ready_at + CALL_HOLD
         return max(self.ready_at, min(claimed_at, deadline, self.control.saver_released_at or deadline))
 
     def join(self, digest: str) -> CallId:
@@ -131,6 +127,7 @@ class _PageRow(BaseModel):
 class _Page:
     tail: CallTail
     frames: list[FollowFrame]
+    edit_pending: bool
 
 
 class _Ready(BaseModel):
@@ -148,6 +145,11 @@ class _ClaimPage:
     rank: int
     ready_at: datetime
     call_id: UUID
+
+    def accepts(self, control: CallControl) -> bool:
+        return not control.edit or (
+            self.accept_edits and (not control.goal_differences or self.accept_goal_differences)
+        )
 
 
 class _OutcomeCount(BaseModel):
@@ -255,77 +257,6 @@ class _StateWrite(_Key):
     failure: str | None
 
 
-class _Notifications:
-    def __init__(self, engine: AsyncEngine) -> None:
-        self._dsn = engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
-        self._followers: dict[UUID, set[asyncio.Event]] = {}
-        self._ready: asyncio.Future[None] | None = None
-
-    @contextmanager
-    def follow(self, call_id: UUID) -> Generator[asyncio.Event]:
-        event = asyncio.Event()
-        watchers = self._followers.setdefault(call_id, set())
-        watchers.add(event)
-        try:
-            yield event
-        finally:
-            watchers.remove(event)
-            if not watchers:
-                del self._followers[call_id]
-
-    def ready(self) -> asyncio.Future[None]:
-        if self._ready is None:
-            self._ready = asyncio.get_running_loop().create_future()
-        return self._ready
-
-    def _wake_ready(self) -> None:
-        if self._ready is not None:
-            self._ready.set_result(None)
-            self._ready = None
-
-    def _received_ready(self) -> None:
-        self._wake_ready()
-        asyncio.get_running_loop().call_later(LOCALITY_HOLD_SECONDS, self._wake_ready)
-
-    def _received(self, payload: str) -> None:
-        call_id = _uuid.validate_python(payload)
-        for event in self._followers.get(call_id, ()):
-            event.set()
-
-    async def listen(self) -> None:
-        while True:
-            try:
-                await self._connected()
-            except (OSError, TimeoutError, asyncpg.PostgresError, asyncpg.InterfaceError) as error:
-                logger.warning("call notification connection lost (%s)", type(error).__name__)
-            await asyncio.sleep(0.25)
-
-    async def _connected(self) -> None:
-        closed = asyncio.Event()
-        conn = await asyncpg.connect(
-            self._dsn,
-            timeout=5,
-            command_timeout=5,
-        )
-        try:
-            conn.add_termination_listener(lambda _: closed.set())
-            await conn.add_listener(q.CHANNEL, lambda _c, _pid, _ch, payload: self._received(cast(str, payload)))
-            await conn.add_listener(q.READY_CHANNEL, lambda _c, _pid, _ch, _payload: self._received_ready())
-            await conn.execute(str(q.LISTENER_READY.compile(compile_kwargs={"literal_binds": True})))
-            self._wake_ready()
-            for watchers in self._followers.values():
-                for event in watchers:
-                    event.set()
-            while not closed.is_set():
-                try:
-                    async with asyncio.timeout(_listener_probe_seconds):
-                        await closed.wait()
-                except TimeoutError:
-                    await probe_connection(conn)
-        finally:
-            conn.terminate()
-
-
 class CallCoordinator:
     def __init__(
         self,
@@ -337,22 +268,21 @@ class CallCoordinator:
         clock: Callable[[], datetime],
         room_released: Callable[[UUID, bool], None],
         rollback_grant: Callable[[UUID], None],
-        ordinary_allowed: Callable[[r.ClaimReading, int, CallControl], bool],
+        ordinary_allowed: Callable[[r.ClaimReading, int], bool],
         producers: RunProducers,
         edit_settled: Callable[[UUID, EditBuildRelease], Awaitable[None]],
     ) -> None:
         self._engine = engine
         self._settings = settings
         self._hosts = hosts
-        self._holds = holds
         self._turns = turns
         self._clock = clock
         self._room_released = room_released
         self._edit_settled = edit_settled
         self._rollback_grant = rollback_grant
-        self._ordinary_allowed = ordinary_allowed
+        self._placement = CallPlacement(hosts, holds, clock, ordinary_allowed)
         self._producers = producers
-        self._notifications = _Notifications(engine)
+        self._notifications = CallNotifications(engine, self._placement.edit_memory_available)
         self._claim_timings = PendingClaimTimings()
         self._stale_submissions = 0
         self._edit_rejections: Counter[EditDecline] = Counter()
@@ -360,8 +290,20 @@ class CallCoordinator:
     async def listen(self) -> None:
         await self._notifications.listen()
 
-    def ready(self) -> asyncio.Future[None]:
-        return self._notifications.ready()
+    def waiting(
+        self,
+        host: str,
+        kind: WorkerKind,
+        *,
+        accept_edits: bool,
+        accept_goal_differences: bool,
+    ) -> AbstractContextManager[CallWaiter]:
+        return self._notifications.waiting(
+            host,
+            kind,
+            accept_edits=accept_edits,
+            accept_goal_differences=accept_goal_differences,
+        )
 
     @staticmethod
     def _parse(text: str) -> CallRequest | EditRequest:
@@ -418,12 +360,18 @@ class CallCoordinator:
                 goal_differences=edit and request.goal_differences == "true",
                 edit_seed=anchor if edit else None,
                 probe_source=anchor.probe_source,
-            ).model_dump_json()
+            )
             carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
             theory = request.theory if edit else "call"
-            await conn.execute(q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control, carrier, theory)))
-            if not producer_wait:
-                await conn.execute(q.NOTIFY_READY)
+            await conn.execute(
+                q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control.model_dump_json(), carrier, theory))
+            )
+            refusal = await self._edit_refusal(conn, control) if edit else None
+            if refusal is not None:
+                call = await self._locked(conn, call_id)
+                await self._refuse_edit(conn, call, refusal)
+            elif not producer_wait:
+                await self._notify_ready(conn, call_id, control)
         if producer_wait:
             await self.release_producers(call_id)
         return CallId(call_id=call_id)
@@ -541,7 +489,11 @@ class CallCoordinator:
         accept_goal_differences: bool = False,
     ) -> CallClaim | None:
         host = report.id
-        if q.TIER not in tiers or report.memory_short is None or not self._worker_available(host, worker, kind):
+        if (
+            q.TIER not in tiers
+            or report.memory_short is None
+            or not self._placement.worker_available(host, worker, kind)
+        ):
             return None
         reading = r.ClaimReading(host, report.rank, tiers, self._clock(), report.mem_available)
         cursor = _Ready(rank=0, ready_at=datetime.min.replace(tzinfo=UTC), call_id=UUID(int=0))
@@ -567,7 +519,7 @@ class CallCoordinator:
             for cursor in page:
                 if await disconnected():
                     return None
-                claim = await self._grant(cursor.call_id, reading, worker, report, kind, disconnected, timer)
+                claim = await self._grant(cursor.call_id, reading, worker, report, kind, disconnected, timer, scan)
                 if claim is not None:
                     return claim
                 timer.candidate_skipped()
@@ -582,6 +534,7 @@ class CallCoordinator:
         kind: WorkerKind,
         disconnected: Callable[[], Awaitable[bool]],
         timer: ClaimAdmissionTimer,
+        scan: _ClaimPage,
     ) -> CallClaim | None:
         token = uuid4()
         try:
@@ -594,7 +547,9 @@ class CallCoordinator:
                         locked = await self._lock(conn, call_id)
                         timer.row_locked()
                         claim = (
-                            await self._place(conn, call_id, token, reading, worker, report, kind, disconnected, timer)
+                            await self._place(
+                                conn, call_id, token, reading, worker, report, kind, disconnected, timer, scan
+                            )
                             if locked
                             else None
                         )
@@ -620,29 +575,48 @@ class CallCoordinator:
         kind: WorkerKind,
         disconnected: Callable[[], Awaitable[bool]],
         timer: ClaimAdmissionTimer,
+        scan: _ClaimPage,
     ) -> CallClaim | None:
         call = await self._read(conn, call_id)
-        if call is None or not call.claimable or await disconnected():
+        if call is None or not call.claimable or not scan.accepts(call.control) or await disconnected():
             return None
-        host = report.id
-        if not self._worker_available(host, worker, kind):
-            return None
-        now = self._clock()
-        if not await self._has_call_memory(conn, call, report, kind, now):
-            return None
-        if not await self._offered(conn, call, report, kind, now):
+        if not await self._offered(conn, call, report, worker, kind):
             return None
         request = await self._request(conn, call)
         anchor = await self._claim_anchor(conn, call, request)
         if anchor is None:
             return None
         if (
-            (anchor.probe_source is None and not await self._fits_packing(conn, reading, kind, call.control))
+            (
+                not call.control.edit
+                and anchor.probe_source is None
+                and not await self._placement.fits_packing(conn, reading, kind)
+            )
             or await disconnected()
-            or not self._worker_available(host, worker, kind)
+            or (not call.control.edit and not self._placement.worker_available(report.id, worker, kind))
         ):
             return None
 
+        if call.control.edit and not await self._offered(conn, call, report, worker, kind):
+            return None
+        return await self._lease_call(conn, call, token, reading, worker, kind, request, anchor, timer)
+
+    async def _lease_call(
+        self,
+        conn: AsyncConnection,
+        call: _Call,
+        token: UUID,
+        reading: r.ClaimReading,
+        worker: str,
+        kind: WorkerKind,
+        request: CallRequest | EditRequest,
+        anchor: CallAnchor,
+        timer: ClaimAdmissionTimer,
+    ) -> CallClaim | None:
+        now = self._clock()
+        host = reading.host
+        assert host is not None
+        call_id = call.call_id
         lease = HostLease(
             host,
             worker,
@@ -696,10 +670,10 @@ class CallCoordinator:
         self, conn: AsyncConnection, call: _Call, grant: r.Grant, timer: ClaimAdmissionTimer
     ) -> datetime:
         if call.control.edit:
-            await conn.execute(q.LAST_CLAIM, vars(_Key(call.call_id)))
+            result = await conn.execute(q.LAST_CLAIM, vars(_Key(call.call_id)))
         else:
             result = await conn.execute(q.PROOF_CLAIM, vars(_ProofClaim(call.call_id, grant.worker)))
-            call.control.saver_hold_end_at = call.saver_hold_end(result.scalar_one())
+        call.control.saver_hold_end_at = call.saver_hold_end(result.scalar_one())
         leased_at = await r.record_grant(conn, grant, self._settings.lease_seconds)
         if call.control.edit:
             call.control.claim_timings[grant.token] = timer.lease_written()
@@ -710,6 +684,48 @@ class CallCoordinator:
         await self._save(conn, call)
         timer.control_saved()
         return leased_at
+
+    async def _edit_expired(self, conn: AsyncConnection, call: _Call) -> bool:
+        if not call.control.edit or self._clock() < call.ready_at + CALL_HOLD:
+            return False
+        await self._refuse_edit(conn, call, "target_claim_timeout")
+        return True
+
+    async def _edit_refusal(self, conn: AsyncConnection, control: CallControl) -> str | None:
+        reason = self._placement.edit_unavailable(control)
+        if reason is not None and control.target is not None and await self._notifications.has_other_listener(conn):
+            return None
+        return reason
+
+    async def _offered(
+        self,
+        conn: AsyncConnection,
+        call: _Call,
+        report: HostReport,
+        worker: str,
+        kind: WorkerKind,
+    ) -> bool:
+        available = self._placement.worker_available(report.id, worker, kind)
+        if call.control.edit:
+            if call.control.target != report.id or await self._edit_expired(conn, call):
+                return False
+            if available and self._placement.has_memory(report, kind, edit=True):
+                return True
+            if (reason := await self._edit_refusal(conn, call.control)) is not None:
+                await self._refuse_edit(conn, call, reason)
+            return False
+        if not available:
+            return False
+        if not self._placement.has_memory(report, kind):
+            if report.id == call.control.target:
+                call.control.refused = True
+                call.control.record_saver_release(self._clock())
+                await self._save(conn, call)
+            return False
+        offer = self._placement.proof_offer(call.call_id, call.control, call.ready_at, report, kind, self._clock())
+        if offer.changed:
+            await self._save(conn, call)
+        return offer.allowed
 
     async def _claim_anchor(
         self, conn: AsyncConnection, call: _Call, request: CallRequest | EditRequest
@@ -725,78 +741,6 @@ class CallCoordinator:
             return None
         return anchor
 
-    def _worker_available(self, host: str, worker: str, kind: WorkerKind) -> bool:
-        return not self._hosts.draining(host, worker) and self._hosts.quarantine(host, self._clock, kind=kind) is None
-
-    async def _fits_packing(
-        self,
-        conn: AsyncConnection,
-        reading: r.ClaimReading,
-        kind: WorkerKind,
-        control: CallControl,
-    ) -> bool:
-        if kind != "ordinary" or reading.tiers[0] == q.TIER:
-            return True
-        carrier = r.EDIT_CALL_ACTION if control.edit else r.CALL_ACTION
-        ready = _count.validate_python(
-            await conn.scalar(q.COUNT_OPEN, dict(hold_cutoff=self._clock() - _hold, carrier=carrier))
-        )
-        return self._ordinary_allowed(reading, max(1, ready), control)
-
-    async def _has_call_memory(
-        self, conn: AsyncConnection, call: _Call, report: HostReport, kind: WorkerKind, now: datetime
-    ) -> bool:
-        if not (report.memory_short or (kind == "ordinary" and self._hosts.memory_short(report.id, self._clock))):
-            return True
-        if report.id == call.control.target:
-            call.control.refused = True
-            call.control.record_saver_release(now)
-            await self._save(conn, call)
-        return False
-
-    async def _offered(
-        self,
-        conn: AsyncConnection,
-        call: _Call,
-        report: HostReport,
-        kind: WorkerKind,
-        now: datetime,
-    ) -> bool:
-        host = report.id
-        target = call.control.target
-        if call.control.probe_source is not None:
-            return host == target and (kind == "ordinary" or not call.control.refused)
-        if target is None or call.control.refused:
-            return kind == "ordinary"
-        if target in self._hosts.host_bases:
-            check = ReadyCheck(call.call_id, q.TIER, r.CALL_ACTION, r.CALL_ACTION, call.ready_at)
-            route = self._holds.route_check(
-                check,
-                self._hosts,
-                target,
-                frozenset,
-                now,
-                asyncio.get_running_loop().time(),
-                memory_report=report if kind == "check" and host == target else None,
-            )
-            if not call.control.released and route.released is not None:
-                call.control.released = True
-                call.control.record_saver_release(now)
-                await self._save(conn, call)
-            return kind == "ordinary" and call.control.released or route.offers(host, kind)
-        return kind == "ordinary" and await self._offer_without_check_base(conn, call, host, target, now)
-
-    async def _offer_without_check_base(
-        self, conn: AsyncConnection, call: _Call, host: str, target: str, now: datetime
-    ) -> bool:
-        if target == host or call.control.released or now >= call.ready_at + _hold:
-            return True
-        if self._hosts.memory_short(target, self._clock) or self._hosts.quarantine(target, self._clock) is not None:
-            if call.control.record_saver_release(now):
-                await self._save(conn, call)
-            return True
-        return False
-
     async def _save(self, conn: AsyncConnection, call: _Call, *, reset_hold: bool = False) -> None:
         if reset_hold:
             call.control.released = False
@@ -807,6 +751,21 @@ class CallCoordinator:
     @staticmethod
     async def _notify(conn: AsyncConnection, call_id: UUID) -> None:
         await conn.execute(q.NOTIFY, vars(_Key(call_id)))
+
+    @staticmethod
+    async def _notify_ready(conn: AsyncConnection, call_id: UUID, control: CallControl) -> None:
+        if control.edit and control.target is not None:
+            edit = ReadyEdit(host=control.target, call_id=call_id, goal_differences=control.goal_differences)
+            await conn.execute(q.NOTIFY_READY, {"payload": edit.model_dump_json()})
+        elif not control.edit:
+            await conn.execute(q.NOTIFY_READY)
+
+    async def _refuse_edit(self, conn: AsyncConnection, call: _Call, reason: str) -> None:
+        now = self._clock()
+        call.control.record_saver_release(now)
+        if call.control.saver_hold_end_at is None:
+            call.control.saver_hold_end_at = call.saver_hold_end(now)
+        await self._end(conn, call, "failed", "unavailable", detail=reason)
 
     @staticmethod
     async def _ensure_current_edit_attempt(conn: AsyncConnection, call: _Call, token: UUID) -> None:
@@ -1001,6 +960,12 @@ class CallCoordinator:
             if finish.preparation is not None:
                 self._record_preparation(call, finish.preparation)
             await self._finish_attempt(conn, call, token, finish)
+        self._hosts.refresh_finishing_worker(
+            ended,
+            self._clock,
+            edit=call.control.edit,
+            goal_differences=call.control.goal_differences,
+        )
         self._room_released(ended, finish.outcome != "memory_refused")
         await self.build_released(call_id, call.edit_build_release(build, token))
         return call.tail()
@@ -1034,7 +999,7 @@ class CallCoordinator:
         elif call.control.cancel_requested or finish.outcome == "cancelled":
             await self._end(conn, call, "cancelled", "cancelled")
         elif finish.outcome == "memory_refused":
-            await self._requeue_memory_refusal(conn, call)
+            await self._memory_refused(conn, call)
         elif finish.outcome == "done" and call.control.edit:
             await self._end(conn, call, "failed", "failed")
         elif finish.outcome == "done":
@@ -1062,7 +1027,10 @@ class CallCoordinator:
             release=False,
         )
 
-    async def _requeue_memory_refusal(self, conn: AsyncConnection, call: _Call) -> None:
+    async def _memory_refused(self, conn: AsyncConnection, call: _Call) -> None:
+        if call.control.edit:
+            await self._refuse_edit(conn, call, "memory_refused")
+            return
         call.control.latest = None
         call.control.pending = True
         call.control.saver_hold_end_at = None
@@ -1111,7 +1079,7 @@ class CallCoordinator:
     async def fail_overdue(self, age: timedelta) -> None:
         async with self._engine.connect() as conn:
             ids = _ids.validate_python(
-                (await conn.scalars(q.OVERDUE_PENDING, dict(age=age, probe_age=_probe_wait))).all()
+                (await conn.scalars(q.OVERDUE_PENDING, dict(age=age, probe_age=_probe_wait, edit_age=CALL_HOLD))).all()
             )
         for call_id in ids:
             async with self._turns.enter(call_id), self._engine.begin() as conn:
@@ -1120,6 +1088,10 @@ class CallCoordinator:
                     await self._expire_pending(conn, call)
 
     async def _expire_pending(self, conn: AsyncConnection, call: _Call) -> None:
+        if call.control.edit:
+            if self._clock() >= call.ready_at + CALL_HOLD:
+                await self._refuse_edit(conn, call, "target_claim_timeout")
+            return
         if call.control.probe_source is None:
             await self._end(conn, call, "failed", "failed")
             return
@@ -1166,14 +1138,19 @@ class CallCoordinator:
             elif call.control.lost >= self._settings.max_attempts:
                 await self._end(conn, call, "failed", "failed")
             else:
-                call.control.pending = True
-                call.control.saver_hold_end_at = None
-                if reason != "give_back":
-                    call.control.saver_released_at = None
-                await self._save(conn, call, reset_hold=reason != "give_back")
-                await conn.execute(q.NOTIFY_READY)
+                await self._requeue_lost(conn, call, reset=call.control.edit or reason != "give_back")
         await r.close_attempts(conn, [token], r.AttemptEnd(reason, charged, call.state, expired=expiry), release=False)
         return call.edit_build_release(build, token)
+
+    async def _requeue_lost(self, conn: AsyncConnection, call: _Call, *, reset: bool) -> None:
+        call.control.pending = True
+        call.control.saver_hold_end_at = None
+        if reset:
+            call.control.saver_released_at = None
+        await self._save(conn, call, reset_hold=reset)
+        await self._notify_ready(conn, call.call_id, call.control)
+        if call.control.edit:
+            await self._notify(conn, call.call_id)
 
     async def cancel(self, call_id: UUID) -> CallTail:
         async with self._turns.enter(call_id), self._engine.begin() as conn:
@@ -1257,7 +1234,10 @@ class CallCoordinator:
             and row.seq is not None
             and row.content is not None
         ]
-        return _Page(CallStatus.model_validate(rows[0]).tail(), frames)
+        status = CallStatus.model_validate(rows[0])
+        return _Page(
+            status.tail(), frames, status.state == "running" and status.control.edit and status.control.pending
+        )
 
     async def follow(self, call_id: UUID, cursor: int) -> AsyncIterator[CallTail | FollowFrame | None]:
         loop = asyncio.get_running_loop()
@@ -1279,17 +1259,34 @@ class CallCoordinator:
                     yield page.tail
                     return
                 if cursor == page.tail.cursor:
-                    async for sent_at in self._keepalives(changed, last_line):
+                    pending_wait = await self._pending_wait(call_id, page)
+                    async for sent_at in self._keepalives(changed, last_line, pending_wait):
                         last_line = sent_at
                         yield None
                 changed.clear()
                 page = await self._page(call_id, cursor)
 
-    async def _keepalives(self, changed: asyncio.Event, last_line: float) -> AsyncIterator[float]:
+    async def _pending_wait(self, call_id: UUID, page: _Page) -> float | None:
+        if not page.edit_pending or page.tail.ready_at is None:
+            return None
+        wait = (page.tail.ready_at + CALL_HOLD - self._clock()).total_seconds()
+        if wait <= 0:
+            async with self._turns.enter(call_id), self._engine.begin() as conn:
+                call = await self._locked(conn, call_id)
+                if call.state == "running" and call.control.pending:
+                    await self._edit_expired(conn, call)
+        return wait
+
+    async def _keepalives(
+        self,
+        changed: asyncio.Event,
+        last_line: float,
+        pending_wait: float | None,
+    ) -> AsyncIterator[float]:
         loop = asyncio.get_running_loop()
         fallback = self._settings.events_fallback_seconds
         keepalive = self._settings.events_keepalive_seconds or fallback
-        read_at = loop.time() + fallback
+        read_at = loop.time() + (fallback if pending_wait is None else max(0, min(fallback, pending_wait)))
         while not changed.is_set():
             blank_at = last_line + keepalive
             try:

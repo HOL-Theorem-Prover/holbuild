@@ -135,7 +135,7 @@ fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
       | "limits" => emit {checked = false, text = HolbuildCall.limits () ^ " " ^ Int.toString (HolbuildCall.cores ())}
       | "scan" =>
           let
-            val {assumed = ["first"], skipped = []} = valOf (HolbuildCall.scan_provenance ())
+            val {assumed = ["first"], skipped = ["between"]} = valOf (HolbuildCall.scan_provenance ())
             val [{goal, focused = true}, {focused = false, ...}] = goals
             val proof = Thm.CONJ (DB.fetch "Scan" "first") (DB.fetch "Parent" "parent")
             val checked = null (Thm.hyp proof) andalso Term.aconv (Thm.concl proof) (#2 goal)
