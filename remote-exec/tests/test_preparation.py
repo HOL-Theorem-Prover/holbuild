@@ -1,4 +1,6 @@
 import errno
+import fcntl
+import json
 import os
 import signal
 import subprocess
@@ -12,10 +14,11 @@ from unittest.mock import Mock, patch
 
 import pytest
 from remote_exec.worker.preparation import PreparationSource
-from remote_exec.worker import runner
+from remote_exec.worker import runner, telemetry
 from remote_exec.worker.runner import wait_for_memory
 from remote_exec.worker.telemetry import (
     CheckMemory,
+    HostMemory,
     HostTelemetry,
     SharedPreparationWait,
     legacy_preparation_wait,
@@ -80,6 +83,29 @@ def test_a_drain_stops_running_and_never_started_work(preparation_host: Preparat
     assert h.terminal(waiting)["reason"] == "drain"
     assert h.terminal(waiting)["worker_seconds"] == 0
     assert h.lease_free()
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_an_older_edit_retried_late_does_not_supersede_a_newer_edit(
+    preparation_host: PreparationHost,
+    running: bool,
+) -> None:
+    h = preparation_host
+    first, second = h.queue("first"), h.queue("second")
+    newer = h.edit()
+    retry = h.edit(elapsed=1)
+    assert retry.trace is not None
+    retry = replace(retry, trace=replace(retry.trace, ready_us=retry.trace.leased_us))
+    h.enqueue(first, newer)
+    if running:
+        first.start(h.releases)
+        wait_for_file(h.started)
+    h.enqueue(second, retry)
+    assert h.terminal(retry)["reason"] == "newer_request"
+    first.start(h.releases)
+    wait_for_file(h.started)
+    first.stop_for_claim(None)
+    assert h.terminal(newer)["reason"] == "foreground"
 
 
 def test_preparation_driver_exit_releases_its_descendants_lease(preparation_host: PreparationHost) -> None:
@@ -198,6 +224,80 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(
     assert h.terminal(claim)["reason"] == "memory"
 
 
+def test_ordinary_preclaim_rechecks_when_the_preparation_disappears_between_samples(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    loop = h.queue("preparing")
+    claim = h.edit()
+    h.enqueue(loop, claim)
+    loop.start(h.releases)
+    wait_for_file(h.started)
+    h.memory.lease(3 * GIB)
+    h.memory.available(5 * GIB)
+    original_read = HostMemory.read
+    after_release = False
+
+    def read(_cls: type[HostMemory], directory: str | None, *, wait: bool = True) -> HostMemory:
+        nonlocal after_release
+        sample = original_read(directory, wait=wait)
+        if directory == str(h.memory.dir) and sample.preparation is not None:
+            loop.stop_for_claim(None)
+        elif directory is None and not after_release:
+            assert h.lease_free()
+            after_release = True
+            h.memory.available(40 * GIB)
+        return sample
+
+    monkeypatch.setattr(HostMemory, "read", classmethod(read))
+    began = time.monotonic()
+    wait_for_memory(str(h.memory.dir), 3 * GIB)
+    assert after_release and time.monotonic() - began < 0.1
+
+
+def test_legacy_driver_reclaims_preparation_after_releasing_its_first_lease(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
+    loop = h.queue("preparing")
+    claim = h.edit()
+    h.enqueue(loop, claim)
+    h.memory.lease(3 * GIB)
+    saw_first_lease = threading.Event()
+    original_session = telemetry.lease_session
+
+    def session(name: str) -> int | None:
+        found = original_session(name)
+        if found is not None:
+            saw_first_lease.set()
+        return found
+
+    monkeypatch.setattr(telemetry, "lease_session", session)
+    with (
+        legacy_preparation_wait("0.15.89", str(h.memory.dir), 3 * GIB, loop.coordinator.drain) as spawned,
+        subprocess.Popen(["sleep", "120"], start_new_session=True) as driver,
+    ):
+        try:
+            first_lease = h.memory.dir / f"lease-{driver.pid:x}"
+            with first_lease.open("w") as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX)
+                lease.write(f"{3 * GIB}\n")
+                lease.flush()
+                spawned(driver)
+                assert saw_first_lease.wait(2)
+            loop.start(h.releases)
+            wait_for_file(h.started)
+            h.memory.available(5 * GIB)
+            began = time.monotonic()
+            assert h.terminal(claim)["reason"] == "memory"
+            assert time.monotonic() - began < 0.1
+        finally:
+            driver.terminate()
+
+
 def test_legacy_check_does_not_count_its_own_pending_start(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
@@ -249,16 +349,22 @@ def test_disk_recovery_stops_the_preparing_sibling_before_clearing_scratch(
 ) -> None:
     h = preparation_host
     monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
-    current, sibling = h.queue("current"), h.queue("sibling")
+    recovering_cache = h.root / "recovering-cache"
+    recovering_cache.mkdir()
+    for shared in ("action-locks", "checkpoint-store"):
+        target = h.cache / shared
+        target.mkdir()
+        (recovering_cache / shared).symlink_to(target, target_is_directory=True)
+    current, sibling = h.queue("current", cache=recovering_cache), h.queue("sibling")
     old = h.cache / "checkpoint-store" / "holbuild-prepare-abandoned.lease"
     old.mkdir(parents=True)
     (old / "partial.save").write_text("abandoned")
-    claim = h.edit()
+    claim = h.edit(wall=3)
     h.enqueue(sibling, claim)
     sibling.start(h.releases)
     wait_for_file(h.started)
     assert not old.exists()
-    input_file = h.cache / "action" / "source"
+    input_file = recovering_cache / "action" / "source"
     input_file.parent.mkdir()
     input_file.write_text("input")
     full = True
@@ -282,6 +388,7 @@ def test_disk_recovery_stops_the_preparing_sibling_before_clearing_scratch(
                 pytest.fail("a sibling could not clean up while this worker was waiting")
 
         monkeypatch.setattr(current.coordinator, "report", report)
+        monkeypatch.setenv("HOLBUILD_CACHE", str(recovering_cache))
         runner.wait_for_disk(
             current.coordinator.drain,
             current.coordinator,
@@ -331,20 +438,39 @@ def test_drain_closes_the_reporter_when_expiry_cannot_be_written(preparation_hos
     assert h.terminal(claim)["reason"] == "deadline"
 
 
-def test_a_failed_terminal_write_releases_the_preparing_slot(
+def test_a_failed_terminal_write_releases_the_slot_and_reports_the_retained_state(
     preparation_host: PreparationHost, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     h = preparation_host
     monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
     loop = h.queue("preparing")
-    h.enqueue(loop, h.edit())
+    claim = h.edit()
+    h.enqueue(loop, claim)
     loop.start(h.releases)
     wait_for_file(h.started)
+    report = loop.coordinator.report_preparation
+    failed = False
+
+    def report_after_release(call: str, token: str, body: str) -> None:
+        nonlocal failed
+        if json.loads(body)["preparation"]["state"] == "stopped":
+            with SharedPreparationWait() as waiting:
+                assert not waiting.running()
+            if not failed:
+                failed = True
+                raise OSError("coordinator temporarily unavailable")
+        report(call, token, body)
+
+    monkeypatch.setattr(loop.coordinator, "report_preparation", report_after_release)
     with patch("tempfile.NamedTemporaryFile", side_effect=OSError(errno.ENOSPC, "disk full")) as write:
-        loop.close()
-    assert write.called
+        loop.stop_for_claim(None)
+        receipt = h.terminal(claim)
+    assert write.called and failed
     with SharedPreparationWait() as waiting:
         assert not waiting.running()
+    assert receipt["reason"] == "foreground"
+    assert receipt["worker_seconds"] > 0
+    assert receipt["retained"] == [{"file": SOURCE, "state": SAVED, "host": "home", "bytes": 4096}]
 
 
 def test_charge_flush_and_close_errors_allow_the_next_preparation(preparation_host: PreparationHost) -> None:
@@ -357,7 +483,12 @@ def test_charge_flush_and_close_errors_allow_the_next_preparation(preparation_ho
     disk_full = OSError(errno.ENOSPC, "disk full")
     with lock_path.open("a") as lock:
         failing_lock = Mock(wraps=lock)
-        failing_lock.flush.side_effect = disk_full
+
+        def flush() -> None:
+            wait_for_file(h.started)
+            raise disk_full
+
+        failing_lock.flush.side_effect = flush
 
         def close() -> None:
             lock.close()

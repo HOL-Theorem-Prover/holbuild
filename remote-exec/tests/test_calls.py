@@ -465,7 +465,7 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
     request = (
         f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:seed\n"
         f"action={input_key(seed.name)}\nattempt={seed.attempt}\n"
-        f"checkout={checkout}\nrecord={record}\nfile={file}\nsource={source.hex()}\nprepare=false\n"
+        f"checkout={checkout}\nrecord={record}\nfile={file}\nsource={source.hex()}\nprepare=false\nwall_s=300\n"
     )
     call_id = await start_call(http, request)
     receipt_path = f"/v1/calls/{call_id}/receipt"
@@ -473,7 +473,8 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
     assert (await http.get(f"/v1/calls/{proof_call}/receipt", headers=CLIENT)).status_code == 404
     assert (await http.get(f"/v1/calls/{uuid4()}/receipt", headers=CLIENT)).status_code == 404
     await http.post(f"/v1/calls/{proof_call}/cancel", headers=CLIENT)
-    first = (await call_claim(http, accept_edits=True)).json()["attempt_token"]
+    first_claim = CallClaim.from_wire((await call_claim(http, accept_edits=True)).json())
+    first = str(first_claim.attempt_token)
 
     async def post(client: httpx.AsyncClient, attempt: str, seq: int, kind: str, content: dict) -> None:
         response = await client.post(
@@ -501,7 +502,13 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
     coordinator.clock = lambda: later
     refused = (await call_claim(http, "elsewhere", accept_edits=True)).json()["attempt_token"]
     assert (await finish(http, call_id, refused, "memory_refused")).json()["state"] == "running"
-    replacement = (await call_claim(http, "elsewhere", accept_edits=True)).json()["attempt_token"]
+    replacement_claim = CallClaim.from_wire((await call_claim(http, "elsewhere", accept_edits=True)).json())
+    replacement = str(replacement_claim.attempt_token)
+    assert first_claim.trace is not None and replacement_claim.trace is not None
+    assert first_claim.trace.created_us == replacement_claim.trace.created_us is not None
+    assert first_claim.trace.ready_us is not None and replacement_claim.trace.ready_us is not None
+    assert replacement_claim.trace.ready_us > first_claim.trace.ready_us
+    assert first_claim.edit_deadline_us(0) == replacement_claim.edit_deadline_us(0)
     key, descriptor = input_key("replacement"), spec("replacement")
     await post(replica, replacement, 0, "edit-build", {"input_key": key, "spec_sha256": descriptor})
     await post(

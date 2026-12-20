@@ -46,12 +46,12 @@ class PreparationHost:
     def driver_pid(self) -> Path:
         return self.root / "preparation-driver"
 
-    def queue(self, worker: str, *, checks_only: bool = False) -> PreparationQueue:
+    def queue(self, worker: str, *, checks_only: bool = False, cache: Path | None = None) -> PreparationQueue:
         host = HostTelemetry(str(self.memory.dir), 3 * GIB)
         host.id = "home"
         coordinator = Coordinator(self.sink.url, "worker", host=host)
         queue = PreparationQueue(
-            self.cache,
+            self.cache if cache is None else cache,
             coordinator,
             worker=worker,
             max_heap=3072,
@@ -70,6 +70,7 @@ class PreparationHost:
             leased_us=now,
             file="checkout:theory",
             recheck=True,
+            created_us=now - int(elapsed * 1_000_000),
         )
         return CallClaim(
             call, uuid4(), uuid4(), self.spec, "", 60, False, wall_s=wall, previous_source=SOURCE, trace=trace

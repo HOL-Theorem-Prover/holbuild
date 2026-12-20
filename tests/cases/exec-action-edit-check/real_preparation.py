@@ -96,6 +96,7 @@ def exercise(binary, remote, project, cache, checkout, offer):
                     leased_us=now,
                     file="theory",
                     recheck=True,
+                    created_us=now,
                 ),
             )
 

@@ -76,6 +76,8 @@ class _Job:
     heap: int
     worker: str
     deadline_us: int | None
+    created_us: int
+    leased_us: int
 
     @classmethod
     def read(cls, path: Path) -> "_Job":
@@ -91,8 +93,10 @@ class _Job:
                 "heap": int(heap),
                 "worker": str(worker),
                 "deadline_us": deadline,
+                "created_us": int(created),
+                "leased_us": int(leased),
             } if (checkout is None or isinstance(checkout, str)) and (deadline is None or isinstance(deadline, int)):
-                return cls(key, call, token, file, attempt, spec, checkout, heap, worker, deadline)
+                return cls(key, call, token, file, attempt, spec, checkout, heap, worker, deadline, created, leased)
             case _:
                 raise FormatError("invalid queued edit preparation")
 
@@ -224,6 +228,7 @@ class PreparationQueue:
         self._active: _Running | None = None
         self._reporter: threading.Thread | None = None
         self._report_lock = threading.Lock()
+        self._deferred_updates: dict[tuple[str, str], PreparationUpdate] = {}
         self._report_wake = threading.Event()
         self._closing = threading.Event()
         self._worker = worker
@@ -239,18 +244,22 @@ class PreparationQueue:
         file = None if claim.trace is None else claim.trace.file
         return None if claim.previous_source is None or file is None else sha256(file.encode()).hexdigest()
 
+    @staticmethod
+    def _order(claim: CallClaim) -> tuple[int, int] | None:
+        trace = claim.trace
+        return None if trace is None or trace.created_us is None else (trace.created_us, trace.leased_us)
+
     def begin(self, claim: CallClaim) -> None:
-        if (key := self._key(claim)) is None:
+        if (key := self._key(claim)) is None or (order := self._order(claim)) is None:
             return
         self._make_directories()
         latest = self.latest / key
         with _locked(self._index_lock):
             token = str(claim.attempt_token)
-            stamp = 0 if claim.trace is None else claim.trace.leased_us
-            if latest.exists() and int(latest.read_text().split()[0]) > stamp:
+            if latest.exists() and tuple(map(int, latest.read_text().split()[:-1])) > order:
                 return
             try:
-                _write(latest, f"{stamp} {token}\n")
+                _write(latest, f"{order[0]} {order[1]} {token}\n")
             except OSError:
                 latest.unlink(missing_ok=True)
                 raise
@@ -262,7 +271,7 @@ class PreparationQueue:
         self._report()
 
     def enqueue(self, claim: CallClaim, source: PreparationSource, heap: int) -> PreparationUpdate | None:
-        if (key := self._key(claim)) is None:
+        if (key := self._key(claim)) is None or (order := self._order(claim)) is None:
             return None
         job = _Job(
             key,
@@ -275,6 +284,7 @@ class PreparationQueue:
             heap,
             self._worker,
             claim.edit_deadline_us(now_us()),
+            *order,
         )
         with _locked(self._index_lock):
             reason = None
@@ -335,11 +345,15 @@ class PreparationQueue:
     def stop_for_claim(self, call: CallClaim | None) -> None:
         active = self._active
         if active is not None:
-            reason = "newer_request" if call is not None and self._key(call) == active.job.key else "foreground"
+            reason = "foreground"
+            if call is not None and self._key(call) == active.job.key:
+                order = self._order(call)
+                if order is not None and order > (active.job.created_us, active.job.leased_us):
+                    reason = "newer_request"
             active.stop(reason)
 
     def _recovering_disk(self) -> bool:
-        with _directory_fd(self.cache) as descriptor:
+        with _directory_fd(self.directory.parent) as descriptor:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -389,8 +403,10 @@ class PreparationQueue:
 
     @contextlib.contextmanager
     def quiesce_for_disk(self) -> Generator[None]:
-        with _directory_fd(self.cache) as descriptor, contextlib.ExitStack() as locks:
-            fcntl.flock(descriptor, fcntl.LOCK_SH)
+        with contextlib.ExitStack() as locks:
+            with contextlib.suppress(FileNotFoundError):
+                descriptor = locks.enter_context(_directory_fd(self.directory.parent))
+                fcntl.flock(descriptor, fcntl.LOCK_SH)
             if (active := self._active) is not None:
                 active.stop("disk")
             with contextlib.suppress(FileNotFoundError):
@@ -459,7 +475,6 @@ class PreparationQueue:
         *,
         reason: str | None = None,
         seconds: float = 0.0,
-        retained: list[PreparedState] | None = None,
     ) -> PreparationUpdate:
         # A loop can take the wish just before its local queue limit. Keep
         # its receipt queued through the handoff until its next report.
@@ -468,7 +483,7 @@ class PreparationQueue:
             if state == "queued"
             else (now_us() + _REPORT_TTL_US if state == "running" else None)
         )
-        receipt = PreparationReceipt(state, seconds, [] if retained is None else retained, reason)
+        receipt = PreparationReceipt(state, seconds, reason=reason)
         update = PreparationUpdate(receipt, expires, job.deadline_us)
         _write(self.updates / f"{job.call}.{job.token}", update)
         return update
@@ -494,7 +509,8 @@ class PreparationQueue:
                         if not self._report_wake.is_set() and (
                             self._closing.is_set()
                             or (
-                                next(self.pending.iterdir(), None) is None
+                                not self._deferred_updates
+                                and next(self.pending.iterdir(), None) is None
                                 and next(self.updates.iterdir(), None) is None
                             )
                         ):
@@ -515,6 +531,16 @@ class PreparationQueue:
         if lock is None:
             return
         with lock:
+            with self._report_lock:
+                deferred = self._deferred_updates.copy()
+            for (call, token), update in deferred.items():
+                try:
+                    self.coordinator.report_preparation(call, token, json.dumps(update, default=vars))
+                except COORDINATOR_ERRORS as error:
+                    print(f"could not report edit preparation: {error}", file=sys.stderr)
+                    break
+                with self._report_lock:
+                    del self._deferred_updates[call, token]
             for path in self.updates.iterdir():
                 if path.name.startswith("."):
                     continue
@@ -592,11 +618,13 @@ class PreparationQueue:
         finally:
             reason = active.reason or status
             state = "finished" if reason == "finished" else "stopped"
+            receipt = PreparationReceipt(state, seconds, retained, None if state == "finished" else reason)
+            update = PreparationUpdate(receipt, deadline_us=job.deadline_us)
+            recorded = False
             try:
                 with _locked(self._index_lock):
-                    self._record(
-                        job, state, reason=None if state == "finished" else reason, seconds=seconds, retained=retained
-                    )
+                    _write(self.updates / f"{job.call}.{job.token}", update)
+                recorded = True
             except OSError as error:
                 print(f"could not record edit preparation {job.call}: {error}", file=sys.stderr)
             finally:
@@ -606,6 +634,9 @@ class PreparationQueue:
                     print(f"could not close the edit preparation lock for {job.call}: {error}", file=sys.stderr)
                 finally:
                     self._active = None
+            if not recorded:
+                with self._report_lock:
+                    self._deferred_updates[job.call, job.token] = update
             self._report()
             print(
                 "holbuild-preparation-result-v1 "
@@ -621,6 +652,7 @@ class PreparationQueue:
                         "stop_seconds": active.stop_seconds,
                         "saves": len(retained),
                         "bytes": sum(item.bytes for item in retained),
+                        "retained": [item.state for item in retained],
                     }
                 ),
                 file=sys.stderr,

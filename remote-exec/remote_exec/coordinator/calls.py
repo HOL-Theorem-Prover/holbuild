@@ -101,10 +101,11 @@ class _Call(CallStatus):
         file = None if edit is None else theory_key(edit.theory, edit.checkout)
         return ClaimTrace.observe(
             str(self.call_id),
-            self.created_at if edit is not None and edit.wall_s is not None else self.ready_at,
+            self.ready_at,
             leased,
             file,
             recheck=edit is not None and edit.prepare == "true",
+            created=self.created_at if edit is not None else None,
         )
 
     def saver_hold_end(self, claimed_at: datetime) -> datetime:

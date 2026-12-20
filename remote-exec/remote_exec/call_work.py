@@ -74,6 +74,7 @@ class ClaimTrace:
     leased_us: int
     file: str | None
     recheck: bool
+    created_us: int | None = None
 
     @classmethod
     def observe(
@@ -84,6 +85,7 @@ class ClaimTrace:
         file: str | None,
         *,
         recheck: bool,
+        created: datetime | None = None,
     ) -> "ClaimTrace":
         return cls(
             request=request,
@@ -91,6 +93,7 @@ class ClaimTrace:
             leased_us=round(leased.timestamp() * 1_000_000),
             file=file,
             recheck=recheck,
+            created_us=None if created is None else round(created.timestamp() * 1_000_000),
         )
 
     @classmethod
@@ -104,8 +107,17 @@ class ClaimTrace:
                 "leased_us": int(leased),
                 "file": (str() | None) as file,
                 "recheck": bool(recheck),
-            } if (ready is None or type(ready) is int) and type(leased) is int:
-                return cls(request=request, ready_us=ready, leased_us=leased, file=file, recheck=recheck)
+            } as trace if (ready is None or type(ready) is int) and type(leased) is int:
+                match trace:
+                    case {"created_us": created} if created is None or type(created) is int:
+                        pass
+                    case _ if "created_us" not in trace:
+                        created = None
+                    case _:
+                        raise FormatError("invalid claim creation time")
+                return cls(
+                    request=request, ready_us=ready, leased_us=leased, file=file, recheck=recheck, created_us=created
+                )
             case _:
                 raise FormatError("invalid claim trace")
 
@@ -143,8 +155,13 @@ class CallClaim:
     def edit_deadline_us(self, received_us: int) -> int | None:
         if self.previous_source is None or self.wall_s is None:
             return None
-        submitted = self.trace.ready_us if self.trace is not None else None
-        return (received_us if submitted is None else submitted) + self.wall_s * 1_000_000
+        submitted = received_us
+        if (trace := self.trace) is not None:
+            if trace.created_us is not None:
+                submitted = trace.created_us
+            elif trace.ready_us is not None:
+                submitted = trace.ready_us
+        return submitted + self.wall_s * 1_000_000
 
     @classmethod
     def from_wire(cls, body: JsonValue) -> "CallClaim":

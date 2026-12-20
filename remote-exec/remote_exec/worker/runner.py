@@ -965,12 +965,13 @@ def wait_for_memory(
     try:
         with telemetry.ForegroundMemoryWait(directory) as foreground, telemetry.SharedPreparationWait() as shared:
             while drain is None or not drain.stop.is_set():
-                preparing = check_memory is not None and shared.running()
                 if check_memory is None:
                     sample = HostMemory.read(directory)
                     why = sample.shortfall(charge)
+                    preparing = sample.preparation is not None
                 else:
                     sample = None
+                    preparing = shared.running()
                     why = check_memory.shortfall()
                 if why is None:
                     admitted = sample
@@ -980,7 +981,7 @@ def wait_for_memory(
                     print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
                 if (
                     shared.request_yield(observed=preparing)
-                    if check_memory is not None else foreground.request_yield(charge)
+                    if check_memory is not None else foreground.request_yield(charge, observed=preparing)
                 ):
                     if drain is None:
                         time.sleep(telemetry.PREPARATION_POLL_SECONDS)

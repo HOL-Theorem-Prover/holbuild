@@ -215,16 +215,16 @@ class ForegroundMemoryWait:
         self._path.replace(visible)
         self._path = visible
 
-    def request_yield(self, charge: int) -> bool:
+    def request_yield(self, charge: int, *, observed: bool = False) -> bool:
         directory = self.directory
         try:
             with _directory_lock(directory, existing=True):
                 memory = HostMemory.read(None).with_leases(directory)
                 if memory.shortfall(charge) is None:
                     return True
-                return self.recheck_after_yield(memory.preparation is not None)
+                return self.recheck_after_yield(observed or memory.preparation is not None)
         except FileNotFoundError:
-            return self.recheck_after_yield(False)
+            return self.recheck_after_yield(observed)
 
     def recheck_after_yield(self, preparing: bool) -> bool:
         if preparing:
@@ -319,9 +319,14 @@ class _LegacyAdmission:
     def _watch(self, process: subprocess.Popen[Any]) -> None:
         try:
             while not self.stopped.is_set() and process.poll() is None:
-                if any(lease_session(path.name) == process.pid for path in self.directory.glob("lease-*")):
-                    return
-                yielding = self.request_yield(session=process.pid)
+                if any(
+                    lease_session(path.name) == process.pid
+                    for path, _ in _locked_files(self.directory.glob("lease-*"))
+                ):
+                    self._close_waiters()
+                    yielding = False
+                else:
+                    yielding = self.request_yield(session=process.pid)
                 delay = PREPARATION_POLL_SECONDS if yielding or self.foreground.running() else 0.05
                 self.stopped.wait(delay)
         except (OSError, ValueError) as error:
