@@ -28,6 +28,7 @@ GIB = 1024 * MIB
 PREPARATION_LEASE_PREFIX = "lease-preparation-"
 FIRST_PREPARATION_RELEASE = (0, 15, 90)
 PREPARATION_POLL_SECONDS = 0.005
+PREPARATION_RECHECK_SECONDS = 0.1
 
 
 def reserve(total: int) -> int:
@@ -184,6 +185,7 @@ class ForegroundMemoryWait:
         self.directory = Path(directory)
         self._file: IO[str] | None = None
         self._path: Path | None = None
+        self._recheck_until = 0.0
 
     def __enter__(self) -> "ForegroundMemoryWait":
         return self
@@ -192,6 +194,7 @@ class ForegroundMemoryWait:
         self.close()
 
     def close(self) -> None:
+        self._recheck_until = 0.0
         if self._file is not None and self._path is not None:
             self._path.unlink(missing_ok=True)
             self._file.close()
@@ -219,12 +222,16 @@ class ForegroundMemoryWait:
                 memory = HostMemory.read(None).with_leases(directory)
                 if memory.shortfall(charge) is None:
                     return True
-                if memory.preparation is None:
-                    return False
-                self.register()
-                return True
+                return self.recheck_after_yield(memory.preparation is not None)
         except FileNotFoundError:
-            return False
+            return self.recheck_after_yield(False)
+
+    def recheck_after_yield(self, preparing: bool) -> bool:
+        if preparing:
+            self.register()
+            self._recheck_until = time.monotonic() + PREPARATION_RECHECK_SECONDS
+            return True
+        return time.monotonic() < self._recheck_until
 
 
 def preparation_waiting(directory: Path) -> bool:
@@ -264,15 +271,12 @@ class SharedPreparationWait:
         )
 
     def request_yield(self, *, observed: bool = False) -> bool:
-        if not observed and not self.running():
+        if self.waiter is None:
             return False
-        self.register()
-        return True
-
-    def register(self) -> None:
-        if self.waiter is not None:
+        preparing = observed or self.running()
+        if preparing:
             self.waiter.directory.mkdir(parents=True, exist_ok=True)
-            self.waiter.register()
+        return self.waiter.recheck_after_yield(preparing)
 
 
 class _LegacyAdmission:

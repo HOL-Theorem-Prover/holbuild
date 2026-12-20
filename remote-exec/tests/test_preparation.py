@@ -429,13 +429,30 @@ def test_other_foreground_admissions_reclaim_preparation_memory(
     else:
         h.memory.available(5 * GIB)
         started = time.monotonic()
+        sampled_after_release = threading.Event()
 
         def released_room() -> None:
             while not h.lease_free():
                 time.sleep(0.001)
+            sampled = path != "check_wait" or sampled_after_release.wait(0.3)
             h.memory.available(8 * GIB)
+            assert sampled, "the waiter missed the preparation release"
 
         if path == "check_wait":
+            read_shortfall = check.shortfall
+            preparation = SharedPreparationWait()
+            samples = 0
+
+            def shortfall() -> str | None:
+                nonlocal samples
+                why = read_shortfall()
+                if why is not None and not preparation.running():
+                    samples += 1
+                    if samples == 2:
+                        sampled_after_release.set()
+                return why
+
+            monkeypatch.setattr(check, "shortfall", shortfall)
             concurrently(released_room, lambda: wait_for_memory(str(check.directory), 3 * GIB, check_memory=check))
         else:
 
