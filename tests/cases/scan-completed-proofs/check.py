@@ -21,7 +21,12 @@ Proof
   ACCEPT_TAC TRUTH
 QED
 """
-first_fails = first.replace("ACCEPT_TAC TRUTH", 'FAIL_TAC "first failed"')
+first_fails = first.replace(
+    "  ACCEPT_TAC TRUTH",
+    '\n    (* QED appears in a comment before the tactic. *)\n'
+    '    FAIL_TAC "first failed"\n'
+    "  (* Another comment after the tactic. *)",
+)
 first_sets_flag = first.replace("ACCEPT_TAC TRUTH", """
   (fn goal => (fail_later := true; ALL_TAC goal)) >> ACCEPT_TAC TRUTH""".strip())
 later = """Theorem later:
@@ -49,6 +54,24 @@ Resume grouped[tail]:
 QED
 Finalise grouped
 """
+repeated = r"""local
+in
+Triviality aux:
+  T
+Proof
+  (fn goal => (print "ran first aux\n"; ALL_TAC goal)) >> ACCEPT_TAC TRUTH
+QED
+end
+
+local
+in
+Triviality aux:
+  T
+Proof
+  (fn goal => (print "ran second aux\n"; ALL_TAC goal)) >> ACCEPT_TAC TRUTH
+QED
+end
+"""
 
 indexes = Path(cache, "checkpoint-store", "checked-index.lease")
 
@@ -57,9 +80,12 @@ def marks():
     return {path: path.stat().st_mtime_ns for path in indexes.glob("completed-*/*")}
 
 
-def run(script, *, scan, fails=()):
+def run(script, *, scan, fails=(), relative_cache=False):
     source.write_text(header + script)
-    command = [binary, "--json", "build", "--skip-checkpoints", "--force=theory"]
+    command = [binary, "--json"]
+    if relative_cache:
+        command += ["--cache-dir", os.path.relpath(cache)]
+    command += ["build", "--skip-checkpoints", "--force=theory"]
     if scan:
         command += ["--scan-failures", "5", "--retain-debug-artifacts"]
     env = {**os.environ, "HOLBUILD_ECHO_CHILD_LOGS": "1"}
@@ -77,11 +103,11 @@ def run(script, *, scan, fails=()):
 
 run(first + later, scan=False)
 assert not marks()
-run(first + later, scan=True)
+run(first + later, scan=True, relative_cache=True)
 seed = marks()
 assert len(seed) == 2, seed
 
-output, _ = run(first_fails + later, scan=True, fails=("first",))
+output, _ = run(first_fails + later, scan=True, fails=("first",), relative_cache=True)
 assert "ran later" not in output and "holbuild scan skipped proof: later" in output, output
 assert marks() == seed
 
@@ -117,3 +143,8 @@ assert "holbuild scan skipped proof: grouped" in output and marks() == saved, ou
 output, _ = run(first + changed_resume, scan=False)
 assert "ran group theorem" in output and "ran group resume again" in output, output
 assert marks() == saved
+
+run(first + repeated, scan=True)
+output, _ = run(first_fails + repeated, scan=True, fails=("first",))
+assert "ran first aux" not in output and "ran second aux" not in output, output
+assert output.count("holbuild scan skipped proof: aux") == 2, output

@@ -1249,9 +1249,17 @@ fun scan_proof_entries (action : Base.theory_action) source
       (terminations : HolbuildTheoryCheckpoints.termination list) =
   let
     val proofs = List.filter (fn cp => #kind cp <> "termination") checkpoints
+    val blanked = HolbuildDependencies.blank_comments_and_strings source
+    fun body_start start i =
+      if i > start andalso Char.isSpace (String.sub (blanked, i - 1)) then body_start start (i - 1)
+      else i
+    (* The parser stops at the end of QED or End. Keep those tokens and
+       the header, including any Proof attributes, in the prefix. *)
     val spans = HolbuildBuildPlan.sort_pairs (fn ((a, _, _), (b, _, _)) => Int.compare (a, b))
-      (map (fn cp => (#theorem_start cp, #tactic_start cp, #tactic_end cp)) proofs @
-       map (fn t => (#definition_start t, #tactic_start t, #tactic_end t)) terminations)
+      (map (fn {theorem_start, tactic_start, theorem_stop, ...} =>
+         (theorem_start, body_start theorem_start tactic_start, theorem_stop - size "QED")) proofs @
+       map (fn {definition_start, tactic_start, definition_stop, ...} =>
+         (definition_start, body_start definition_start tactic_start, definition_stop - size "End")) terminations)
     fun erase ((start, body, body_end), (last, length, pieces, positions)) =
       (body_end, length + body - last + 1,
        "\000" :: String.substring (source, last, body - last) :: pieces,
@@ -1267,6 +1275,8 @@ fun scan_proof_entries (action : Base.theory_action) source
          Redblackmap.find (prefix_at, theorem_start),
          String.substring (source, theorem_start, theorem_stop - theorem_start)])
     val entries = map (fn cp => (cp, proof_key cp)) proofs
+    val resumed = Redblackset.addList
+      (Redblackset.empty String.compare, resumed_theorems (map (fn {kind, name, ...} => (kind, name)) proofs))
     fun owner ({kind, name, ...} : HolbuildTheoryCheckpoints.checkpoint) =
       if kind = "resume" then resumed_theorem name else name
     fun group ((cp, key), table) =
@@ -1276,12 +1286,14 @@ fun scan_proof_entries (action : Base.theory_action) source
       in
         Redblackmap.insert (table, name, (theorems + (if #kind cp = "resume" then 0 else 1), key :: keys))
       end
-    val groups = List.foldl group (Redblackmap.mkDict String.compare) entries
+    val groups = List.foldl group (Redblackmap.mkDict String.compare)
+      (List.filter (fn (cp, _) => Redblackset.member (resumed, owner cp)) entries)
     val by_start = List.foldl (fn ((cp, key), table) =>
       let
-        val required = case Redblackmap.find (groups, owner cp) of
-                           (1, keys) => SOME keys
-                         | _ => NONE
+        val required = case Redblackmap.peek (groups, owner cp) of
+                           NONE => SOME [key]
+                         | SOME (1, keys) => SOME keys
+                         | SOME _ => NONE
       in Redblackmap.insert (table, #theorem_start cp, (key, required)) end)
       (Redblackmap.mkDict Int.compare) entries
   in
