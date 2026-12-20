@@ -230,6 +230,31 @@ a dependency found only in a remote cache is missing, which gives exit status 3.
 SIGTERM or SIGINT stops the run and its HOL child with exit status 3.
 A run stopped before it publishes leaves no final cache entry.
 .TP
+.BI \-\-descriptor " FILE"
+Read the opaque theory descriptor emitted by
+.BR "plan \-\-json" .
+It supplies the theory and input key. For a full run, supply the same
+build flags as the plan.
+.TP
+.BI \-\-write\-cone\-index " DIR"
+Index the verified dependency outputs during a full run. The
+.B cone_index
+event names the published index.
+.TP
+.BI \-\-cone\-index " PATH"
+Use the index with
+.B \-\-descriptor
+and
+.B \-\-holdir
+to resume with only the script and its declared inputs.
+.B incremental_fallback
+and exit status 3 ask the caller to retry with the full dependencies.
+.TP
+.BI \-\-first\-changed\-byte " N"
+Limit saved-state selection and report required proof time from accepted
+execution intervals ending after this byte. With no offset, all accepted
+intervals count.
+.TP
 .BI \-\-control\-fd " M"
 Read JSON lines on a separate readable descriptor. Each line has a
 .B type

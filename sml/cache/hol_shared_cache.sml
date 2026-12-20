@@ -1117,10 +1117,18 @@ fun prepare_ready k =
       (ignore (build_analyser k); true)))
   end
 
+fun require_ready_key_using lease k unready =
+  let
+    val _ = lease k
+    val _ = if prepare_ready k then () else unready ()
+  in
+    touch_last_used k;
+    holdir_for_key k
+  end
+
 fun require_ready_using lease req =
   let
     val k = key req
-    val _ = lease k
     val holdir = holdir_for_key k
     fun unready () =
       let
@@ -1135,15 +1143,22 @@ fun require_ready_using lease req =
         die ("HOL toolchain is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
              "); " ^ repair ^ "seed this cache with holbuild buildhol" ^ kernel)
       end
-    val _ = if prepare_ready k then () else unready ()
-  in
-    touch_last_used k;
-    holdir
-  end
+  in require_ready_key_using lease k unready end
 
 fun require_ready_with_kernel req = require_ready_using hold_usage_lease req
 
 fun require_ready_checking check = require_ready_using (hold_usage_lease_checking check)
+
+fun require_ready_holdir check path =
+  let
+    val holdir = FS.fullPath path
+    val key = Path.file (Path.dir holdir)
+    fun unavailable () = die "HOL toolchain is not ready in this cache"
+    val _ = if size key = 64 andalso CharVector.all Char.isHexDigit key andalso
+               FS.fullPath (holdir_for_key key) = holdir then () else unavailable ()
+    val ready = require_ready_key_using (hold_usage_lease_checking check) key unavailable
+  in if FS.fullPath ready = holdir then holdir else unavailable () end
+  handle OS.SysErr _ => die "HOL toolchain is not ready in this cache"
 
 fun with_toolchain_lock k f =
   let val lock = acquire_lock k

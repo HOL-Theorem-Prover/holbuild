@@ -197,7 +197,7 @@ fun shared_candidates policy base {theorem_checkpoints, declaration_checkpoints,
        boundary = #boundary cp, path = #failed_prefix_path cp,
        sidecars = [".ok", ".meta", ".prefix"],
        proof_span = SOME (#theorem_start cp, #tactic_start cp),
-       accepts = fn () => Option.isSome (ProofSetup.failed_prefix_checkpoint timeout cp),
+       accepts = fn () => Option.isSome (ProofSetup.failed_prefix_checkpoint timeout NONE cp),
        repeats_timeout = fn () => ProofSetup.failed_prefix_repeats_timeout (ProofSetup.heavy_tactic_timeout policy) cp}
     fun before_ (a : shared_candidate) (b : shared_candidate) =
       #boundary a > #boundary b orelse

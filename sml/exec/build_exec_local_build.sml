@@ -537,24 +537,15 @@ fun finish_theory project plan node (action : Base.theory_action) policy generat
     val stage = TheoryActions.action_stage root action
     val extra_output_paths = Base.source_extra_output_paths plan node
   in
-    if ProofSetup.checks_only policy then Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)) else
+    if ProofSetup.checks_only policy then () else
     (Base.claim_extra_outputs project plan node extra_output_paths;
-    List.app
-      (fn declaration =>
-          let
-            val destination = HolbuildBuildPlan.extra_output_path node declaration
-            val staged = Base.staged_extra_output_path stage declaration
-            val matches =
-              case Base.existing_extra_output_hash destination of
-                  SOME hash => HolbuildHash.file_sha256 staged = hash
-                | NONE => false
-          in
-            if matches then () else Base.copy_binary staged destination
-          end)
-      (#extra_outputs action);
-    Base.record_materialized_extra_outputs project node extra_output_paths;
-    TheoryCache.write_local_theory_manifests plan node generated_metadata;
-    Base.remove_tree (Checkpoints.stage_root_at root (#input_key action)))
+     Base.materialize_extra_outputs project node extra_output_paths (fn () =>
+       List.app
+         (fn declaration =>
+           Base.install_staged_extra_output (Base.staged_extra_output_path stage declaration)
+             (HolbuildBuildPlan.extra_output_path node declaration))
+         (#extra_outputs action));
+     TheoryCache.write_local_theory_manifests plan node generated_metadata)
   end
 
 fun build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node =
@@ -596,7 +587,8 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     val generated_metadata = run_action () handle e => (publish_heap (); raise e)
     val _ = publish_heap ()
   in
-    finish_theory project plan node action policy generated_metadata
+    finish_theory project plan node action policy generated_metadata;
+    Base.remove_tree (Checkpoints.stage_root_at root (#input_key action))
   end
 
 (* Deferred settlement leaves aliases for the next export to publish in parallel. *)

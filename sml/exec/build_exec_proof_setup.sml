@@ -281,14 +281,17 @@ fun preload_order_lines plan node =
 fun dependency_input_line keys dep =
   "project " ^ HolbuildBuildPlan.key dep ^ " " ^ HolbuildBuildPlan.input_key_for keys dep
 
-fun dependency_input_digest toolchain_key plan node project_lines =
+fun dependency_input_digest_for_order toolchain_key project_lines preload_order =
   HolbuildToolchain.hash_text
     (KV.render
        (* Deps heaps contain the heap runtime, so they are keyed on it.
           Artifact action keys don't depend on it. *)
        (["holbuild-dependency-context-v4",
          "toolchain_key=" ^ toolchain_key,
-         "runtime=" ^ heap_runtime_identity ()] @ project_lines @ preload_order_lines plan node))
+         "runtime=" ^ heap_runtime_identity ()] @ project_lines @ preload_order))
+
+fun dependency_input_digest toolchain_key plan node project_lines =
+  dependency_input_digest_for_order toolchain_key project_lines (preload_order_lines plan node)
 
 (* The dependency context keyed on the dependencies' input keys.  Remote
    action specs and key dumps use this one: it is known before anything is
@@ -379,25 +382,29 @@ fun best_replay_candidate requested_timeout base theorem_checkpoints declaration
     | first :: rest => SOME (List.foldl (fn (a, b) => if #boundary a >= #boundary b then a else b) first rest)
 
 fun strict_nonnegative_int text =
-  if text <> "" andalso CharVector.all Char.isDigit text then Int.fromString text else NONE
+  if text <> "" andalso CharVector.all Char.isDigit text then
+    (Int.fromString text handle Overflow => NONE)
+  else NONE
 
-fun failed_prefix_metadata path =
+fun failed_prefix_metadata limit path =
   case Storage.current_metadata (path ^ ".meta") of
       NONE => NONE
     | SOME text =>
-        let val lines = KV.lines text
-            fun value key = KV.find key lines
+        let
+          val lines = KV.lines text
+          fun value key = KV.find key lines
+          fun within_limit max_prefix_end =
+            case limit of NONE => true | SOME max_end => max_prefix_end <= max_end
         in
           case (value "proof_ir_failed_prefix_version", value "step_count", value "prefix_end",
-                value "path", value "focus", value "prefix_signature", value "history_count") of
-              (SOME version, SOME step_count_text, SOME _, SOME _, SOME _, prefix_signature, SOME _) =>
-                if version = "6" then
-                  Option.mapPartial
-                    (fn step_count =>
-                       if step_count = 0 orelse Option.isSome prefix_signature then SOME step_count
-                       else NONE)
-                    (strict_nonnegative_int step_count_text)
-                else NONE
+                value "max_prefix_end", value "path", value "focus", value "prefix_signature", value "history_count") of
+              (SOME "6", SOME steps, SOME last, SOME maximum, SOME _, SOME _, prefix_signature, SOME _) =>
+                (case (strict_nonnegative_int steps, strict_nonnegative_int last, strict_nonnegative_int maximum) of
+                     (SOME step_count, SOME prefix_end, SOME max_prefix_end) =>
+                       if (step_count = 0 orelse Option.isSome prefix_signature) andalso
+                          prefix_end <= max_prefix_end andalso within_limit max_prefix_end
+                       then SOME step_count else NONE
+                   | _ => NONE)
             | _ => NONE
         end
 
@@ -413,10 +420,11 @@ fun checkpoint_ok_text_matches_ordered requested_timeout path expected_text =
                     checkpoint_timeout_satisfies requested_timeout path
      | NONE => false)
 
-fun failed_prefix_checkpoint requested_timeout (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
+fun failed_prefix_checkpoint requested_timeout limit (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   if #in_local checkpoint orelse not (null (#proof_attrs checkpoint)) then NONE
   else if checkpoint_ok_text_matches_ordered requested_timeout (#failed_prefix_path checkpoint) (#failed_prefix_ok checkpoint) then
-    case failed_prefix_metadata (#failed_prefix_path checkpoint) of
+    case failed_prefix_metadata (Option.map (fn offset => offset - #tactic_start checkpoint) limit)
+                                (#failed_prefix_path checkpoint) of
         SOME step_count => SOME {checkpoint = checkpoint, step_count = step_count}
       | NONE => NONE
   else NONE
@@ -449,18 +457,19 @@ fun latest_failed_prefix [] = NONE
   | latest_failed_prefix (first :: rest) = SOME (List.foldl later_failed_prefix_candidate first rest)
 
 fun best_failed_prefix_checkpoint requested_timeout checkpoints =
-  latest_failed_prefix (List.mapPartial (failed_prefix_checkpoint requested_timeout) checkpoints)
+  latest_failed_prefix (List.mapPartial (failed_prefix_checkpoint requested_timeout NONE) checkpoints)
 
-fun best_resumable_failed_prefix_checkpoint requested_timeout heavy_timeout checkpoints =
+fun best_resumable_failed_prefix_checkpoint requested_timeout heavy_timeout limit checkpoints =
   let
     fun resumable {checkpoint, ...} =
       not (failed_prefix_repeats_timeout heavy_timeout checkpoint) orelse
       (HolbuildStatus.message_stdout
-         ("holbuild resume: not resuming " ^ #name checkpoint ^
-          " from its failed-prefix checkpoint: this proof already timed out from it\n");
+          ("holbuild resume: not resuming " ^ #name checkpoint ^
+           " from its failed-prefix checkpoint: this proof already timed out from it\n");
        false)
   in
-    latest_failed_prefix (List.filter resumable (List.mapPartial (failed_prefix_checkpoint requested_timeout) checkpoints))
+    latest_failed_prefix (List.filter resumable
+      (List.mapPartial (failed_prefix_checkpoint requested_timeout limit) checkpoints))
   end
 
 datatype force_level = ForceNone | ForceTargets | ForceProject | ForceAll
@@ -870,6 +879,11 @@ fun deps_output_key project toolchain_key plan node =
 fun probe_deps_output_key project toolchain_key plan node =
   deps_output_key_with (output_digests project toolchain_key plan) plan node
 
+fun dependency_output_digest toolchain_key preload_order outputs_key =
+  HolbuildToolchain.hash_text (KV.render
+    (["holbuild-dependency-context-v5", "toolchain_key=" ^ toolchain_key,
+      "runtime=" ^ heap_runtime_identity (), "deps_output_key=" ^ outputs_key] @ preload_order))
+
 fun dependency_context_key_for_outputs toolchain_key plan keys node outputs =
   case outputs of
       NONE => dependency_input_context_key toolchain_key plan keys node
@@ -881,13 +895,7 @@ fun dependency_context_key_for_outputs toolchain_key plan keys node outputs =
               SOME key => key
             | NONE =>
                 let
-                  val key =
-                    HolbuildToolchain.hash_text
-                      (KV.render
-                         (["holbuild-dependency-context-v5",
-                           "toolchain_key=" ^ toolchain_key,
-                           "runtime=" ^ heap_runtime_identity (),
-                           "deps_output_key=" ^ outputs_key] @ preload_order_lines plan node))
+                  val key = dependency_output_digest toolchain_key (preload_order_lines plan node) outputs_key
                 in
                   HolbuildBuildPlan.remember_dependency_context_key plan node context_id key;
                   key

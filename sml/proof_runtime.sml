@@ -775,7 +775,7 @@ fun selector_execution_span _ HolbuildProofIr.SelectFirst = NONE
 fun with_step_timeout kind relative label program f x =
   let
     val span =
-      if HolbuildProbePoints.enabled () then
+      if HolbuildProbePoints.measuring_executions () then
         (HolbuildProbePoints.failed_execution := NONE;
          case (!theorem_info_ref, kind) of
              (_, InternalFocus) => NONE
@@ -1755,18 +1755,23 @@ fun fork_edit_failure path save =
           in (prepared, finish) end
   end
 
-fun save_edit_failure e save =
+fun save_edit_failure e {save, report_location} =
   case OS.Process.getEnv "HOLBUILD_EDIT_FAILURE" of
       NONE => Option.app (fn run => run ()) save
     | SOME path =>
-        if not (!edit_failure_open) orelse not (reportable_failure e) orelse isSome (!pending_edit_failure) then ()
+        if not (!edit_failure_open) orelse isSome (!pending_edit_failure) then ()
+        else if not (reportable_failure e) then
+          (case e of IO.Io _ => Option.app (fn report => report ()) report_location
+                   | OS.SysErr _ => Option.app (fn report => report ()) report_location
+                   | _ => ())
         else
           let
+            val capture =
+              if !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ())
+              then save else report_location
             val (prepared, finish) =
-              case save of
-                  SOME run =>
-                    if !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ())
-                    then fork_edit_failure path run else (fn () => (), fn _ => ())
+              case capture of
+                  SOME run => fork_edit_failure path run
                 | NONE => (fn () => (), fn _ => ())
           in
             pending_edit_failure := SOME (path, prepared, finish);
@@ -1942,7 +1947,15 @@ fun probe_failed_step e note outer ({path, span, goals, application, reported} :
         | SOME (state as {path = outer_path, goals = outer_goals, focus, ...}) =>
             (probe_point "failed" path span "outer-combinator" NONE (length goals) goals;
              probe_point "continuation" outer_path NONE "" (SOME state) focus (take_goals focus outer_goals))
-  in save_edit_failure e (SOME save) end
+    fun report_location () = probe_point "failed" path span note NONE (length goals) goals
+  in
+    if HolbuildProbePoints.enabled ()
+    then save_edit_failure e {save = SOME save, report_location = SOME report_location}
+    else ()
+  end
+
+fun reports_step_failure () =
+  HolbuildProbePoints.enabled () orelse HolbuildProbePoints.measuring_executions ()
 
 (* A structural step that fails (selected goals left open, a case count that
    does not match) is a failing step of the proof too: it is reported as a
@@ -1952,7 +1965,7 @@ fun probe_failed_step e note outer ({path, span, goals, application, reported} :
    it failed (a body that left goals open, a repeat that reached its guard),
    and is empty when the step had done nothing. *)
 fun probe_structural_failure reported note path proof_step e =
-  if not (HolbuildProbePoints.enabled ()) then ()
+  if not (reports_step_failure ()) then ()
   else
     let
       val {goals, generated_count, ...} = active_focus_snapshot "structural" handle _ =>
@@ -1972,7 +1985,7 @@ fun probe_structural_failure reported note path proof_step e =
 (* A leaf whose tactic cannot be constructed fails the proof before its first
    step: the point is that leaf, with the state of the proof's start. *)
 fun probe_construction_failure reported path proof_step e =
-  if not (HolbuildProbePoints.enabled ()) then ()
+  if not (reports_step_failure ()) then ()
   else
     let
       val goals = history_top_goals () handle _ => []
@@ -2204,7 +2217,7 @@ fun save_with_failure_diagnostic e probe diagnostic =
     in
       if isSome (OS.Process.getEnv "HOLBUILD_EDIT_FAILURE") then
         (if HolbuildProbePoints.recording () andalso not (HolbuildProbePoints.enabled ())
-         then save_edit_failure e (checked_prefix_save ()) else ();
+         then save_edit_failure e {save = checked_prefix_save (), report_location = NONE} else ();
          report ())
       else
         case early_failure_path e of
@@ -2222,7 +2235,7 @@ fun emit_step_failure_diagnostic label goals here outer e =
    combinator that chose it.  raise_body_timeout saves one where the outermost
    combinator started the body instead. *)
 fun report_step_failure_with_goals label goals e =
-  let val here = if HolbuildProbePoints.enabled () then SOME (failed_step_now goals) else NONE
+  let val here = if reports_step_failure () then SOME (failed_step_now goals) else NONE
       val _ = step_failure_reported_ref := true
       val _ = case e of Interrupt => () | _ => Option.app (replay_failure "") here
       fun terminal_body_failure () =
@@ -2703,7 +2716,7 @@ fun raise_body_timeout saved path proof_step e =
                 SOME step =>
                   probe_failed_step e "" (SOME (outer_state path proof_step)) step
               | NONE =>
-                  if HolbuildProbePoints.enabled ()
+                  if reports_step_failure ()
                   then (Option.app (fn emit => emit (SOME (outer_state path proof_step))) (!suppressed_failure_diagnostic_ref);
                         suppressed_failure_diagnostic_ref := NONE)
                   else ());
@@ -2986,7 +2999,7 @@ fun run_built_steps resume_after_path display_index steps =
                 val old_path = !current_path_ref
                 val _ = current_path_ref := path
                 val _ = step_failure_reported_ref := false
-                val _ = if HolbuildProbePoints.enabled () then HolbuildProbePoints.failed_execution := NONE else ()
+                val _ = if HolbuildProbePoints.measuring_executions () then HolbuildProbePoints.failed_execution := NONE else ()
                 val count =
                   push_select_focus label (HolbuildProofIr.step_start proof_step)
                     (HolbuildProofIr.step_end proof_step) selector

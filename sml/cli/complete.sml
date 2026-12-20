@@ -58,7 +58,8 @@ fun command name : command =
          valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing), ("--plan", Nothing),
                    ("--event-fd", Nothing), ("--control-fd", Nothing), ("--late-parent", Theories),
                    ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),
-                   ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing),
+                   ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing), ("--first-changed-byte", Nothing),
+                   ("--descriptor", Nothing), ("--cone-index", Nothing), ("--write-cone-index", Nothing),
                    ("--probe-point", Nothing), ("--probe-script", Nothing)], operands = Nothing}
     | "run-script" =>
         {flags = ["--streams", "--fetch-only"],

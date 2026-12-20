@@ -116,16 +116,18 @@ fun read path {project, preparation, index, holdir, toolchain_key, options, targ
              else if saved_options <> options_text options then reject "planning options changed"
              else (tag, sources, Vector.fromList nodes))
         | _ => reject "missing request header"
-    val by_key = List.foldl (fn (source, m) => Binarymap.insert (m, Plan.source_key source, source))
-                   (Binarymap.mkDict String.compare) index
+    val universe = Vector.fromList index
+    val by_key = Vector.foldli (fn (i, source, m) => Binarymap.insert (m, Plan.source_key source, i))
+                   (Binarymap.mkDict String.compare) universe
     fun node_key tag =
       if String.isPrefix "N" tag
       then String.concatWith "\000" (Record.split_items (String.extract (tag, 1, NONE)))
       else reject "unknown entry"
-    fun source_for key =
+    fun position_for key =
       case Binarymap.peek (by_key, key) of
-          SOME source => source
+          SOME position => position
         | NONE => reject ("source no longer exists: " ^ key)
+    fun source_for key = Vector.sub (universe, position_for key)
     val target_tags =
       List.mapPartial (fn source =>
         if #kind source = HolbuildSourceIndex.TheoryScript andalso #logical_name source = target
@@ -156,7 +158,8 @@ fun read path {project, preparation, index, holdir, toolchain_key, options, targ
               tag :: expected :: timeout :: fields =>
                 let
                   val key = node_key tag
-                  val source = source_for key
+                  val position_in_universe = position_for key
+                  val source = Vector.sub (universe, position_in_universe)
                   val hash = File.hash_regular (#source_path source)
                   val _ = if hash = expected then () else reject ("source changed: " ^ #source_path source)
                   val {deps, edges} = Record.decode_dependencies fields
@@ -169,25 +172,25 @@ fun read path {project, preparation, index, holdir, toolchain_key, options, targ
                         SOME value => value
                       | NONE => reject "invalid proof timeout"
                 in
-                  Array.update (included, position, SOME (source, hash, deps, edges, (key, time)))
+                  Array.update (included, position, SOME (position_in_universe, (source, hash, deps), edges, (key, time)))
                 end
             | _ => reject "invalid node entry"
     val _ = include_node root
     val positions = Array.array (Vector.length nodes, ~1)
-    fun collect (old_id, SOME (source, hash, deps, {symbolic, resolved, external}, timeout),
-                 (i, sources, facts, edges, times)) =
+    fun collect (old_id, SOME (position, fact, {symbolic, resolved, external}, timeout),
+                 (selected, facts, edges, times)) =
           let
-            val _ = Array.update (positions, old_id, i)
+            val _ = Array.update (positions, old_id, position)
             val resolved = map (fn (id, name, reason) => (Array.sub (positions, id), name, reason)) resolved
           in
-            (i + 1, source :: sources, (source, hash, deps) :: facts,
+            (position :: selected, fact :: facts,
              {symbolic = symbolic, resolved = resolved, external = external} :: edges, timeout :: times)
           end
       | collect (_, NONE, acc) = acc
-    val (count, sources, facts, edges, times) = Array.foldli collect (0, [], [], [], []) included
+    val (selected, facts, edges, times) = Array.foldli collect ([], [], [], []) included
     val analysis = HolbuildComponentProvider.restored_analysis_state preparation (rev facts)
-    val plan = Plan.restore {holdir = holdir, sources = rev sources, roots = [count - 1],
-      selected = List.tabulate (count, fn i => i), analysis = analysis, edges = rev edges}
+    val plan = Plan.restore {holdir = holdir, sources = index, roots = [Array.sub (positions, root)],
+      selected = rev selected, analysis = analysis, edges = rev edges}
   in
     (plan, Timeout.replace_timeouts Timeout.no_timeouts times)
   end

@@ -121,7 +121,9 @@ def plan(file):
     nodes = graph["nodes"]
     for node in nodes:
         assert set(node) == {"id", "stem", "input_key", "self_key", "deps_key",
-                             "run_contract", "target", "edges", "pipeline", "reuse", "sources", "extra_inputs"}
+                             "run_contract", "target", "edges", "pipeline", "reuse", "sources", "extra_inputs",
+                             "descriptor"}
+        assert node["descriptor"].splitlines()[0] == "holbuild-theory-descriptor-v1"
         assert set(node["reuse"]) == {"proof_timeout", "extra_outputs", "require_trace"}
         assert isinstance(node["pipeline"], bool) and isinstance(node["target"], bool)
         assert all(0 <= index < len(nodes) for index in node["edges"])
@@ -273,7 +275,7 @@ import sys
 temp, key = Path(sys.argv[1]), sys.argv[2]
 events = [json.loads(line) for line in (temp / "events").read_text().splitlines()]
 assert events[-2]["type"] == "verdict" and events[-2]["ok"], events
-assert events[-2]["hol_start_ms"] is not None and events[-2]["proof_exec_us"] is None, events
+assert events[-2]["hol_start_ms"] is not None and events[-2]["proof_exec_us"] >= 0, events
 assert any(event["type"] == "deps_loaded" for event in events), events
 outputs = events[-1]
 assert outputs["type"] == "outputs" and outputs["input_key"] == key, events
@@ -1635,7 +1637,6 @@ Theorem revised: T
 Proof
   simp[]
 QED
-val _ = Theory.export_theory ();
 """)
     target = "ExportGateTheory"
     export = plan_theory(target, marked)
@@ -1761,6 +1762,14 @@ val _ = export_theory ();
 """)
 registry = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
 
+registry_source = registry_script.read_text()
+registry_script.write_text(registry_source + 'val _ = raise Fail "trailing ML failure";\n')
+trailing = plan_theory("RegistryTheory", "--probes-may-follow")
+events = run("RegistryTheory", trailing["input_key"], "--probes-may-follow", expected=1)
+verdict, = [event for event in events if event["type"] == "verdict"]
+assert not verdict["ok"] and verdict["failure"] == "proof" and events[-1]["kind"] == "proof", events
+registry_script.write_text(registry_source)
+
 # A script that exits cleanly without its declared output fails for good.
 unwritten = run("RegistryTheory", registry["input_key"], expected=1)
 assert unwritten[-1]["type"] == "failed" and "did not produce declared extra output" in unwritten[-1]["detail"], unwritten
@@ -1785,7 +1794,7 @@ for override in ("cache = false", "always_reexecute = true"):
     config.write_text(original_config + f"\n[actions.ParentTheory]\n{override}\n")
     restricted_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
     restricted_parent = restricted_plan["nodes"][-1]
-    assert not restricted_parent["pipeline"], restricted_parent
+    assert not restricted_parent["pipeline"] and restricted_parent["descriptor"] is None, restricted_parent
     rejected = run("ParentTheory", restricted_parent["input_key"], expected=4)
     assert rejected[-1]["kind"] == "rejected" and override.split()[0] in rejected[-1]["detail"], rejected
 config.write_text(original_config)
@@ -1830,6 +1839,8 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     parent_manifest.unlink()
     code, events, details = streamed("ParentTheory", parent, react=miss)
     assert code == 0, (events, details)
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    assert verdict["proof_exec_us"] > 0 and verdict["required_steps_ms"] == verdict["proof_exec_us"] // 1000, events
     outline = next(event for event in events if event["type"] == "outline_ready")
     assert outline == {"type": "outline_ready", "outline_key": outline_key,
                        "manifest_sha256": hashlib.sha256(outline_path.read_bytes()).hexdigest()}, outline
@@ -1859,10 +1870,24 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     assert not (cache / "actions" / middle / "manifest").exists(), events
 
     parent_manifest.write_bytes(manifest)
-    code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
-                                    early=(early_outline,), react=finish_parent)
+    middle_log = prior_log.parent.parent / "MiddleTheory/build.log"
+
+    def finish_without_current_log(event, send):
+        if event["type"] == "deps_loaded":
+            middle_log.unlink(missing_ok=True)
+            middle_log.mkdir()
+        finish_parent(event, send)
+
+    try:
+        code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                        early=(early_outline,), react=finish_without_current_log)
+    finally:
+        if middle_log.is_dir():
+            for transient in middle_log.iterdir():
+                transient.unlink()
+            middle_log.rmdir()
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
-    assert event_types(events)[-2:] == ["verdict", "outputs"] and events[-2]["ok"], events
+    assert event_types(events)[-2:] == ["verdict", "outputs"] and events[-2]["proof_exec_us"] > 0, events
     published = (cache / "actions" / middle / "manifest").read_bytes()
     assert events[-1]["manifest_sha256"] == hashlib.sha256(published).hexdigest(), events
 
@@ -1882,6 +1907,11 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
                                     early=(final_parent,), react=miss)
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
     assert event_types(events)[-1] == "outputs", events
+
+code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory", "--force=theory",
+                                "--write-cone-index", str(temp / "forced-cones"), early=(final_parent,), react=miss)
+assert code == 0 and event_types(events).count("cone_index") == 1, (events, details)
+assert event_types(events)[-2:] == ["verdict", "outputs"], events
 
 ordered_script = Path("src/OrderedScript.sml")
 ordered_script.write_text("""open HolKernel Parse boolLib bossLib;
