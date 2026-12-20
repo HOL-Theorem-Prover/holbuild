@@ -1849,11 +1849,13 @@ async def test_worker_reports_source_unavailable(
     [
         ("0.15.78", "", False, False),
         ("0.15.79", "", True, False),
+        ("0.15.89", "", True, False),
         ("0.15.89", "false", True, False),
         ("0.15.89", "true", False, False),
         ("0.15.90", "true", True, False),
         ("0.15.89", "", False, True),
         ("0.15.89", "true", False, True),
+        ("0.15.90", "", True, True),
         ("0.15.90", "true", True, True),
     ],
 )
