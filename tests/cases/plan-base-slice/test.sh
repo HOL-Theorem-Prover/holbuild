@@ -297,6 +297,13 @@ def check_generated_input_alias(variant, directory):
         alias.symlink_to("../../src", target_is_directory=True)
         declared_output = alias / generated.name
         new_content = original_parent.replace("Theory Parent", "Theory AliasAdded")
+    elif variant == "unmatched_directory":
+        generated = files / "new" / "generated"
+        declared_output = generated
+        (directory / "unchanged.txt").write_text("matched input\n")
+        with manifest.open("a") as stream:
+            for theory in ("ParentTheory", "MiddleTheory"):
+                stream.write(f'\n[actions.{theory}]\nextra_deps = ["{directory}/*.txt"]\n')
     elif variant == "directory_alias":
         (files / "other").write_text("unchanged\n")
         alias.symlink_to(files.name, target_is_directory=True)
@@ -307,7 +314,7 @@ def check_generated_input_alias(variant, directory):
             parent_input = alias
         else:
             parent_input, declared_output = generated, alias
-    if variant not in ("directory_alias", "inventory_alias"):
+    if variant not in ("directory_alias", "inventory_alias", "unmatched_directory"):
         generated.write_text(old_content)
     seed.write_text(new_content)
     try:
@@ -328,6 +335,10 @@ outputs = {json.dumps([str(declared_output)])}
         ))
         result = subprocess.run(planner, capture_output=True, text=True, timeout=120)
         assert generated.read_text() == new_content, (variant, result.returncode, result.stderr)
+        if variant == "unmatched_directory":
+            assert result.returncode == 0, (variant, result.returncode, result.stderr)
+            assert json.loads(result.stdout) == plan()
+            return
         problem = "source inventory changed" if variant == "inventory_alias" else "plan read different versions of"
         assert result.returncode == 4 and not result.stdout and problem in result.stderr, (
             variant, result.returncode, result.stderr,
@@ -346,7 +357,7 @@ outputs = {json.dumps([str(declared_output)])}
         manifest.write_text(original_manifest)
 
 
-for variant in ("read_alias", "write_alias", "directory_alias", "source_alias", "inventory_alias"):
+for variant in ("read_alias", "write_alias", "directory_alias", "source_alias", "inventory_alias", "unmatched_directory"):
     with TemporaryDirectory(dir="data") as directory:
         check_generated_input_alias(variant, Path(os.path.relpath(directory)))
 check_del_input()

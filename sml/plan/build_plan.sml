@@ -1175,6 +1175,9 @@ fun keeps_inputs plan = not (HolbuildComponentProvider.runs_generators (analysis
 fun note_changed_input ({changed_input, ...} : t) path =
   if Option.isSome (!changed_input) then () else changed_input := SOME path
 
+fun sort_input_files files =
+  sort_pairs (fn ((left, _), (right, _)) => String.compare (left, right)) files
+
 fun input_expansion (plan as {input_expansions, ...} : t) expand package base decl =
   let val key = expansion_key package base decl
       val prior = Binarymap.peek(!input_expansions, key)
@@ -1183,7 +1186,9 @@ fun input_expansion (plan as {input_expansions, ...} : t) expand package base de
         SOME expansion => expansion
       | NONE =>
           let val expansion = expand ()
-          in Option.app (fn old => if old = expansion then () else note_changed_input plan decl) prior;
+          in Option.app (fn old =>
+               if sort_input_files (#files old) = sort_input_files (#files expansion) then ()
+               else note_changed_input plan decl) prior;
              input_expansions := Binarymap.insert(!input_expansions, key, expansion);
              expansion
           end
@@ -1458,9 +1463,6 @@ fun extra_input_lines plan node =
   in
     extra_input_lines_with (#files o planned_input_expansion plan node) (input_hash plan) decls
   end
-
-fun sort_input_files files =
-  sort_pairs (fn ((left, _), (right, _)) => String.compare (left, right)) files
 
 fun snapshot_input_files ({input_expansions, ...} : t) node (_, base, decl) =
   case Binarymap.peek (!input_expansions, expansion_key (#package (source_of node)) base decl) of
