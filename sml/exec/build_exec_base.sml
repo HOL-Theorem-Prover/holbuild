@@ -872,12 +872,15 @@ fun module_store tc =
 
 (* Older HOL installations lack some of what a child uses.  Compile [code]
    only after checking that [name] has the optional [values]. *)
-fun if_structure_has name values code =
+fun with_structure_values name values code fallback =
   "val _ = case #lookupStruct PolyML.globalNameSpace " ^ HolbuildToolchain.sml_string name ^ " of " ^
-  "NONE => () | SOME found => " ^
+  "NONE => " ^ fallback ^ " | SOME found => " ^
   "if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents found)) " ^
-  "[" ^ String.concatWith ", " (map HolbuildToolchain.sml_string values) ^ "] then " ^
-  "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " else ();"
+  HolbuildToolchain.sml_list values ^ " then " ^
+  "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " else " ^ fallback ^ ";"
+
+fun if_structure_has name values code =
+  with_structure_values name values code "()"
 
 (* The ids, in hex, of the modules HOL refused that the loader below
    couldn't release (unreleased_modules_line), which a deps heap saved
@@ -1168,8 +1171,11 @@ val script_error_file = ".hol/holbuild-script-error"
 val deps_loaded_marker = ".hol/holbuild-deps-loaded"
 val mark_deps_loaded = ref false
 
+fun edit_parent_writer path =
+  "HolbuildRuntime.write_lines " ^ HolbuildToolchain.sml_string path
+
 fun edit_parent_event path =
-  "HolbuildRuntime.write_lines " ^ HolbuildToolchain.sml_string path ^
+  edit_parent_writer path ^
   " (map (fn thy => thy ^ \" \" ^ Theory.hash thy) (Theory.parents \"-\"))"
 
 val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
@@ -1303,16 +1309,23 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
 fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only,
                            verdict_ready, edit_parents, scan} =
   let
+    val script_end = phase_mark_line "holscriptend"
+    val finish_declarations = if_structure_has "HolbuildProbePoints" ["finish_declarations"]
+      "val _ = HolbuildProbePoints.finish_declarations ();"
+    fun finish_edit path =
+      [if_structure_has "HolbuildProofRuntime" ["discard_edit_failure"]
+         "val _ = HolbuildProofRuntime.discard_edit_failure ();",
+       with_structure_values "HolbuildProbePoints" ["finish_edit_declarations"]
+         ("val _ = HolbuildProbePoints.finish_edit_declarations (" ^
+          edit_parent_writer path ^ ") (fn () => " ^ phase_mark_expression "holscriptend" ^ ");")
+         ("let val _ = " ^ edit_parent_event path ^ ";\n" ^ script_end ^ "\n" ^
+          finish_declarations ^ "\nin () end")]
     val barrier =
       case verdict_ready of
-          NONE => [phase_mark_line "holscriptend"]
+          NONE => [script_end]
         | SOME ready =>
-            Option.getOpt (Option.map (fn file => [if_structure_has "HolbuildProofRuntime" ["discard_edit_failure"]
-                                                   "val _ = HolbuildProofRuntime.discard_edit_failure ();",
-                                                 "val _ = " ^ edit_parent_event file ^ ";"]) edit_parents, []) @
-            [phase_mark_line "holscriptend",
-             if_structure_has "HolbuildProbePoints" ["finish_declarations"] "val _ = HolbuildProbePoints.finish_declarations ();",
-             if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
+            (case edit_parents of SOME file => finish_edit file | NONE => [script_end, finish_declarations]) @
+            [if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
                "val _ = (HolbuildProofRuntime.print_hol_phases true; TextIO.flushOut TextIO.stdErr);",
              "val _ = let val ready = " ^ HolbuildToolchain.sml_string ready ^
              " in TextIO.closeOut (TextIO.openOut ready); " ^
