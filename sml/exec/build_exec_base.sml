@@ -1183,21 +1183,23 @@ fun write_script_error_recorder stage_dir =
       in
         write_text file (String.concatWith "\n"
           ["val _ = let",
+           "  nonfix sink error_path log_path recorded clear_error log_offset previous text start first last",
            "  val sink = " ^ owner ^ ".ERR_outstream",
            "  val error_path = " ^ HolbuildToolchain.sml_string error_path,
            "  val log_path = " ^ HolbuildToolchain.sml_string (Path.concat (stage, script_build_log_file)),
            "  val recorded = ref false",
            "  fun clear_error () = if !recorded then",
            "    ((OS.FileSys.remove error_path; recorded := false) handle OS.SysErr _ => ()) else ()",
+           (* A project can replace fileSize with an arbitrary SML function. *)
            "  fun log_offset () = (TextIO.flushOut TextIO.stdOut; TextIO.flushOut TextIO.stdErr;",
            "    SOME (LargeInt.toString (OS.FileSys.fileSize log_path)))",
-           "    handle IO.Io _ => NONE | OS.SysErr _ => NONE",
+           "    handle e as Portable.Interrupt => PolyML.Exception.reraise e | _ => NONE",
            "  val previous = !sink",
            "in",
            "  sink := (fn text => let",
            "    val _ = clear_error ()",
            "    val start = log_offset ()",
-           "    val _ = previous text",
+           "    val () = previous (text : String.string)",
            "  in",
            "    case (start, log_offset ()) of",
            "        (SOME first, SOME last) =>",
@@ -1216,6 +1218,7 @@ fun write_script_error_recorder stage_dir =
     (* Project libraries can rebind the sink or the recorder's Basis operations. *)
     ["val HolbuildClearScriptError = ref (fn () => ());",
      "val _ = let",
+     "  nonfix install file input read installed run code",
      "  fun install file = let",
      "    val input = HOLFileSys.openIn file",
      "    val {read, ...} = HOLSource.streamToReader {quietOpen = true, print = fn _ => ()} file input",

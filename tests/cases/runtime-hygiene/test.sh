@@ -78,7 +78,7 @@ require_bad_definition() {
 require_bad_definition "$tmpdir/definition.jsonl"
 
 cat >> "$project/src/ShadowSize.sml" <<'SML'
-structure HolKernel = struct open HolKernel val ERR_outstream = 64 end;
+structure HolKernel = struct open HolKernel val ERR_outstream = ref (fn (_ : int) => ()) end;
 structure Feedback = OriginalFeedback;
 datatype shadow_fail = Fail of int;
 structure Option = struct open Option val app = 64 end;
@@ -86,6 +86,20 @@ type unit = int;
 structure TextIO = struct open TextIO val openString = 64 end;
 SML
 require_bad_definition "$tmpdir/definition-fallback.jsonl"
+
+cat >> "$project/src/ShadowSize.sml" <<'SML'
+infix run;
+exception ShadowFileSize;
+structure OS = struct
+  open OS
+  structure FileSys = struct open FileSys fun fileSize _ = raise ShadowFileSize end
+end;
+SML
+if (cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints BadDefinitionTheory) > "$tmpdir/offset-error.jsonl"; then
+  echo "expected BadDefinitionTheory build to fail" >&2
+  exit 1
+fi
+require_grep '^{"event":"error".*Don.t expect to find a <' "$tmpdir/offset-error.jsonl"
 
 cat >> "$project/src/ShadowSize.sml" <<'SML'
 structure OS = struct

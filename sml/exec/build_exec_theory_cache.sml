@@ -456,8 +456,9 @@ fun script_error_excerpt stage =
                 is_label "ctx" context andalso is_label "kind" kind andalso is_label "name" name andalso
                 named_time "n" count andalso named_time "total_us" total andalso named_time "self_us" self
             | _ => false
-        fun drop_blank [] = []
-          | drop_blank (line :: rest) = if blank line then drop_blank rest else line :: rest
+        fun from_header [] = []
+          | from_header (text as line :: rest) =
+              if String.isPrefix "Exception raised at " line then text else from_header rest
         fun excerpt () =
           if first < 0 orelse first >= ending orelse ending > total orelse total - ending > limit then NONE
           else
@@ -472,12 +473,9 @@ fun script_error_excerpt stage =
                   val bytes = read first (Position.min (ending - first, limit + 1))
                   val preview = HolbuildDiagnosticLimits.utf8_prefix bytes (Position.toInt limit)
                 in
-                  case drop_blank (lines preview) of
+                  case from_header (lines preview) of
                       [] => NONE
-                    | text as header :: _ =>
-                        if String.isPrefix "Exception raised at " header then
-                          SOME (String.concatWith "\n" (List.take (text, Int.min (12, List.length text))))
-                        else NONE
+                    | text => SOME (String.concatWith "\n" (List.take (text, Int.min (12, List.length text))))
                 end
             end
       in

@@ -244,13 +244,11 @@ fun raise_build_failures failures =
                     combined details
           val artifacts = {log = #log (#artifacts first), scan = NONE}
           val confirmed =
-            case List.mapPartial (#confirmed o #2) details of
+            case List.mapPartial (Option.map #kind o #confirmed o #2) details of
                 [] => NONE
-              | {kind, ...} :: _ =>
-                  let
-                    val unclassified = combined (List.filter (not o isSome o #confirmed o #2) details)
-                    val inferred = HolbuildStatus.failure_kind (HolbuildStatus.inferred_failure unclassified artifacts)
-                  in SOME {kind = if inferred = "unknown" then kind else inferred, source_file = NONE} end
+              | kinds =>
+                  let val unclassified = combined (List.filter (not o isSome o #confirmed o #2) details)
+                  in SOME {kind = HolbuildStatus.combined_failure_kind kinds unclassified artifacts, source_file = NONE} end
         in
           if not (isSome confirmed) andalso HolbuildStatus.debug_artifacts_empty artifacts then raise Base.Error msg
           else raise Base.BuildFailure {message = msg, artifacts = artifacts, confirmed = confirmed}

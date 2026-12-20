@@ -11,6 +11,7 @@ structure HolbuildStatus : sig
   val cache_trace: string -> unit
   val cache_trace_enabled: unit -> bool
   val clear_to_eol: string
+  val combined_failure_kind: string list -> string -> debug_artifacts -> string
   val command_failure: (string * failure -> unit) ref
   val command_outcome: (outcome -> unit) ref
   val count_project_work: unit -> unit
@@ -386,6 +387,18 @@ fun classify_failure ({scan, ...} : debug_artifacts) message =
     "child_failure"
   else Option.getOpt (remote_failure_kind message, "unknown")
 
+fun combined_failure_kind confirmed message artifacts =
+  let
+    val inferred = classify_failure artifacts (without_source_excerpts message)
+    val kinds = inferred :: confirmed
+    val precedence = ["tactic_timeout", "termination_failure", "parse_error",
+                      "type_error", "proof_failure", "child_failure"]
+  in
+    case List.find (fn kind => List.exists (fn candidate => candidate = kind) kinds) precedence of
+        SOME kind => kind
+      | NONE => Option.getOpt (List.find (fn kind => kind <> "unknown") kinds, "unknown")
+  end
+
 fun failure_kind ({confirmed = SOME {kind, ...}, ...} : failure) = kind
   | failure_kind {message, artifacts, ...} = classify_failure artifacts (without_source_excerpts message)
 
@@ -466,9 +479,9 @@ fun scan_summary_text NONE = ""
   | scan_summary_text (SOME ({reason, failures} : scan_summary)) =
       String.concat (map (fn row => scan_failure_marker ^ row ^ "\n") failures) ^ scan_stop_marker ^ reason ^ "\n"
 
-fun json_failure_fields source_override ({confirmed = SOME {kind, source_file}, ...} : failure) =
+fun json_failure_fields _ ({confirmed = SOME {kind, source_file}, ...} : failure) =
       [json_string_field "kind" kind] @
-      json_optional_string_field "source_file" (case source_file of SOME _ => source_file | NONE => source_override)
+      json_optional_string_field "source_file" source_file
   | json_failure_fields source_override {message, artifacts, ...} =
   let
     val message = without_source_excerpts message

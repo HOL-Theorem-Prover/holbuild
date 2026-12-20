@@ -84,7 +84,7 @@ val _ = print "Uncaught exception in earlier output";
 val _ =
   let val render = !Feedback.ERR_to_string
   in Feedback.ERR_to_string := fn error =>
-       let val header = render error ^
+       let val header = "while checking the definition:\n" ^ render error ^
              "\ntactic timed out in diagnostic text\ntheorem: unrelated (line 99)\nsource: unrelated.sml:99\n"
            (* Put the first byte of a multibyte character across the excerpt limit. *)
            val padding = String.implode (List.tabulate (65535 - String.size header, fn _ => #"x"))
