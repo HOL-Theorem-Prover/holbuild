@@ -57,6 +57,11 @@ case "$mode" in
   terminations-error)
     printf 'version 1\nok\nbegin-file 1\nparse-error bad-source\nterminations-error bad-source\nend-file 1\nend\n' > "$response"
     exit 0 ;;
+  proof-ir-error)
+    if grep -q ' proof-ir-plans ' "$request"; then
+      printf '%s\n' 'proof IR extraction failed for fresh: proof-step plan has an empty cases' >&2
+      exit 1
+    fi ;;
   failure) exit 2 ;;
   pressure)
     printf 'oom 8\noom_kill 5\n' > "$state/group/memory.events"
@@ -157,6 +162,13 @@ val _ = (D.analyse_edited_theory
   handle D.Error text => assert "combined analysis retains failure"
     (contains text "exit status 137" andalso contains text "helper stderr");
 val _ = count 3;
+
+val _ = reset "proof-ir-error";
+val {deps, headers} = D.analyse_edited_theory
+  {source_path = "FreshScript.sml", source_text = fresh_script,
+   source_hash = HolbuildHash.string_sha256 fresh_script};
+val _ = assert "dependency analysis still completes" (null (#loads deps) andalso null headers);
+val _ = count 2;
 
 (* The runner starts with no cgroup support, also covering non-Linux hosts. *)
 val _ = assert "absent cgroups supported" (contains (#pressure failed) "unavailable");

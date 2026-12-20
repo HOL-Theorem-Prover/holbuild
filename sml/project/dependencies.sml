@@ -602,6 +602,7 @@ fun analyse_inputs requests =
 local
   structure P = HolbuildAnalysisProtocol
   val format = "holbuild-theory-analysis-v1"
+  exception ProofAnalysisUnavailable
 
   fun identity source_hash = P.join [format, extractor_version, analyser_identity (), source_hash]
   fun entry_path key =
@@ -699,7 +700,7 @@ local
              P.join ["file", "1", path, "deps", "headers", "boundaries-recovering", "terminations-strict",
                      "proof-ir-plans", "declarations"], "end"]
         end
-      val outcome as {output, stderr, response, ...} =
+      val outcome as {output, stderr, response, status, ...} =
         run_analyser_prepared {analyser = analyser, prepare_request = prepare, capture_stderr = true}
       fun rebase text =
         let
@@ -712,9 +713,15 @@ local
             end
         in replace (Substring.full text) [] end
       val _ = HolbuildBoundedOutput.print (rebase output)
-      val text = case response of
-          NONE => raise Error (rebase (analyser_failure outcome))
-        | SOME text => (HolbuildBoundedOutput.text (TextIO.stdErr, rebase stderr); text)
+      val text = case (response, Unix.fromStatus status) of
+          (SOME text, _) => (HolbuildBoundedOutput.text (TextIO.stdErr, rebase stderr); text)
+        | (NONE, Unix.W_EXITSTATUS 0w1) =>
+            if List.exists (fn line => String.isPrefix "proof IR extraction failed for " line orelse
+                                      line = "AST report span is outside source text")
+                           (HolbuildKVCodec.lines stderr)
+            then raise ProofAnalysisUnavailable
+            else raise Error (rebase (analyser_failure outcome))
+        | (NONE, _) => raise Error (rebase (analyser_failure outcome))
       fun collect (row, (deps, spans)) =
         if List.exists (fn tag => String.isPrefix tag row)
              ["boundary ", "termination ", "begin-proof-ir ", "parse-error ",
@@ -755,7 +762,9 @@ fun analyse_edited_theory {source_path, source_hash, source_text} =
         SOME analysis => analysis
       | NONE =>
           case current_analyser_path () of
-              SOME analyser => analyse_full analyser source_path source_text key
+              SOME analyser =>
+                (analyse_full analyser source_path source_text key
+                 handle ProofAnalysisUnavailable => regular ())
             | NONE => regular ()
   end
 
