@@ -190,13 +190,13 @@ manifest_names() {
 # worker's builds plainly.
 link_hol_toolchain_cache "$tmpdir/local"
 (cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json useTheory) > "$tmpdir/plan.json"
-python3 - "$tmpdir/plan.json" "$dep" <<'PYTEST'
+python3 - "$tmpdir/plan.json" "$dep" "$HOLDIR" <<'PYTEST'
 import hashlib
 from machine_plan import load_plan
 from pathlib import Path
 import sys
 
-plan, dep = map(Path, sys.argv[1:])
+plan, dep, holdir = map(Path, sys.argv[1:])
 graph = load_plan(plan.read_text())
 nodes = {node["id"]: node for node in graph["nodes"]}
 records = {row["key"]: row for row in graph["records"]}
@@ -220,8 +220,14 @@ for entry, path in (
     actual = Path(entry["path"])
     assert actual == path.resolve(), entry
     assert entry["sha256"] == hashlib.sha256(actual.read_bytes()).hexdigest(), entry
-for theory in ("countcharsTheory", "sortingTheory"):
-    assert sources(theory) == [], sources(theory)
+for theory, script in (("countcharsTheory", "examples/countchars/countcharsScript.sml"),
+                       ("sortingTheory", "src/sort/sortingScript.sml")):
+    assert nodes[theory]["descriptor"] is not None, nodes[theory]
+    assert sources(theory)[0]["path"] == f"$HOLDIR/{script}", sources(theory)
+    for entry in sources(theory):
+        assert entry["path"].startswith("$HOLDIR/"), entry
+        source = holdir / entry["path"].removeprefix("$HOLDIR/")
+        assert entry["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest(), entry
 assert {file["path"] for file in sources("useTheory")} == {
     "src/top/useScript.sml", "src/b/aLib.sml",
 }
