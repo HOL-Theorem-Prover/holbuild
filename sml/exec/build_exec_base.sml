@@ -872,16 +872,15 @@ fun module_store tc =
 
 (* Older HOL installations lack some of what a child uses.  Compile [code]
    only after checking that [name] has the optional [values]. *)
-fun structure_has name values =
-  "(case #lookupStruct PolyML.globalNameSpace " ^ HolbuildToolchain.sml_string name ^ " of " ^
-  "NONE => false | SOME found => " ^
-  "List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents found)) " ^
-  HolbuildToolchain.sml_list values ^ ")"
-
-fun quietbind_expression code = "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code
+fun with_structure_values name values code fallback =
+  "val _ = case #lookupStruct PolyML.globalNameSpace " ^ HolbuildToolchain.sml_string name ^ " of " ^
+  "NONE => " ^ fallback ^ " | SOME found => " ^
+  "if List.all (Option.isSome o #lookupVal (PolyML.NameSpace.Structures.contents found)) " ^
+  HolbuildToolchain.sml_list values ^ " then " ^
+  "CompilerSpecific.quietbind " ^ HolbuildToolchain.sml_string code ^ " else " ^ fallback ^ ";"
 
 fun if_structure_has name values code =
-  "val _ = if " ^ structure_has name values ^ " then " ^ quietbind_expression code ^ " else ();"
+  with_structure_values name values code "()"
 
 (* The ids, in hex, of the modules HOL refused that the loader below
    couldn't release (unreleased_modules_line), which a deps heap saved
@@ -1247,12 +1246,11 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
     fun finish_edit path =
       [if_structure_has "HolbuildProofRuntime" ["discard_edit_failure"]
          "val _ = HolbuildProofRuntime.discard_edit_failure ();",
-       "val _ = if " ^ structure_has "HolbuildProbePoints" ["finish_edit_declarations"] ^
-       " then " ^ quietbind_expression
+       with_structure_values "HolbuildProbePoints" ["finish_edit_declarations"]
          ("val _ = HolbuildProbePoints.finish_edit_declarations (" ^
-          edit_parent_writer path ^ ") (fn () => " ^ phase_mark_expression "holscriptend" ^ ");") ^
-       "\nelse let val _ = " ^ edit_parent_event path ^ ";\n" ^ script_end ^ "\n" ^
-       finish_declarations ^ "\nin () end;"]
+          edit_parent_writer path ^ ") (fn () => " ^ phase_mark_expression "holscriptend" ^ ");")
+         ("let val _ = " ^ edit_parent_event path ^ ";\n" ^ script_end ^ "\n" ^
+          finish_declarations ^ "\nin () end")]
     val barrier =
       case verdict_ready of
           NONE => [script_end]
