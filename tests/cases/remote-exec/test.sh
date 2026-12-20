@@ -1933,15 +1933,20 @@ done
 force_a_key=$(action_field "$state/$(batch_ids force-seed).batch" rxf:ATheory 2)
 force_a_log=$project/.holbuild/logs/current/rxf/ATheory/build.log
 force_a_sha=$(seed_worker_log "$tmpdir/finished-ancestor.log" "the worker log for A")
-for outcome in done cancelled disconnected; do
+for case in "done done" "cancelled cancelled" "cancelled-requeue cancelled" "disconnected disconnected"; do
+  read -r scenario outcome <<< "$case"
+  if [[ $outcome == cancelled ]]; then
+    expected=1
+    missing_sha=
+  else
+    expected=75
+    missing_sha=$(printf '%064d' 0)
+  fi
   {
     record_action "$force_a_key" rxf:ATheory done null "$force_a_sha" '{"rebuilt":1}'
-    if [[ $outcome == cancelled ]]; then
+    if [[ $scenario == cancelled-requeue ]]; then
       record_action "$force_a_key" rxf:ATheory waiting null "$force_a_sha"
       record_action "$force_a_key" rxf:ATheory cancelled null "$force_a_sha"
-      missing_sha=
-    else
-      missing_sha=$(printf '%064d' 0)
     fi
     record_action "$key" rxf:BTheory done null "$missing_sha" '{"rebuilt":1}'
     if [[ $outcome != disconnected ]]; then
@@ -1950,19 +1955,18 @@ for outcome in done cancelled disconnected; do
   } > "$state/$batch.events"
   rm -f "$force_a_log"
   printf 'log from an earlier build\n' > "$local_log"
-  if [[ $outcome == cancelled ]]; then
-    expected=1
+  if [[ $scenario == cancelled-requeue ]]; then
     : > "$tmpdir/server/requests.log"
-  else
-    expected=75
   fi
-  run "finished-logs-$outcome" "$expected" build --remote-exec "$coordinator" --remote-only --attach "$batch" --force=theory BTheory
-  require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/finished-logs-$outcome.log"
+  run "finished-logs-$scenario" "$expected" build --remote-exec "$coordinator" --remote-only --attach "$batch" --force=theory BTheory
+  require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/finished-logs-$scenario.log"
   cmp "$tmpdir/finished-ancestor.log" "$force_a_log"
   require_no_file "$local_log"
-  if [[ $outcome == cancelled ]]; then
-    require_grep 'the worker log for A' "$tmpdir/finished-logs-$outcome.log"
+  if [[ $scenario == cancelled-requeue ]]; then
+    require_grep 'the worker log for A' "$tmpdir/finished-logs-$scenario.log"
     require_grep_count 1 "^GET /cas/$force_a_sha$" "$tmpdir/server/requests.log"
+  elif [[ $scenario == cancelled ]]; then
+    require_no_grep 'the worker log for A' "$tmpdir/finished-logs-$scenario.log"
   fi
 done
 for outcome in done disconnected; do
