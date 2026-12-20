@@ -366,6 +366,23 @@ reports, verdict, _, _ = scan(construction, "--probes-may-follow")
 assert report["theorem"] == "unbuilt" and verdict["scan_stop"] == "end_of_file", verdict
 assert report["timestamp_us"] <= int(printer_started.read_text()), report
 
+# Reject the first report's atomic write after the construction failure
+# has already opened its solver-point saver.
+source.write_text(header + """
+val _ =
+  let val path = "holbuild-failure-scan/0.tmp"
+  in OS.FileSys.mkDir path; TextIO.closeOut (TextIO.openOut (path ^ "/block")) end;
+""" + construction)
+failed_report = subprocess.run(
+    [binary, "--json", "build", "--force=theory", "--scan-failures", "5", "--probes-may-follow", "ATheory"],
+    text=True, capture_output=True, timeout=20,
+)
+assert failed_report.returncode == 1, failed_report
+failed_report_events = list(map(json.loads, failed_report.stdout.splitlines()))
+assert not any(event["event"] in ("proof_failure", "point_ready") for event in failed_report_events), failed_report_events
+[error] = [event for event in failed_report_events if event["event"] == "error"]
+assert "construction failed" in error["message"], error
+
 interrupted_construction = construction.replace("raise term_pp_types.UserPP_Failed", "raise Interrupt")
 reports, verdict, _, events = scan(interrupted_construction + third, "--probes-may-follow")
 [report] = reports

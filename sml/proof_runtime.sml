@@ -23,7 +23,8 @@ val scan_config = ref (NONE : string option)
 val scan_started = ref (NONE : Time.time option)
 val scan_limit = ref (NONE : LargeInt.int option)
 val scan_assumptions = ref ([] : string list)
-val pending_scan_point = ref (NONE : (bool -> unit) option)
+type failure_saver = {finish : bool -> unit, close_in_child : unit -> unit}
+val pending_scan_point = ref (NONE : failure_saver option)
 val scan_failure_at = ref (NONE : Time.time option)
 val scan_probe_interrupted = ref false
 type rendered_goals = {text: string, interrupted: bool}
@@ -41,7 +42,7 @@ fun scan_write file text =
 
 fun finish_scan_point reported =
   let val pending = !pending_scan_point
-  in pending_scan_point := NONE; Option.app (fn finish => finish reported) pending end
+  in pending_scan_point := NONE; Option.app (fn {finish, ...} => finish reported) pending end
 
 fun stop_scan why =
   (scan_write "stop" why; OS.Process.exit OS.Process.failure)
@@ -1599,6 +1600,7 @@ fun fork_failure_save preview_handles handles_path pause save =
         NONE =>
           ((let
               val _ = Posix.IO.close outfd
+              val _ = Option.app (fn {close_in_child, ...} => close_in_child ()) (!pending_scan_point)
               val persist = prepare ()
             in
               if Word8Vector.length (Posix.IO.readVec (infd, 1)) = 0 then ()
@@ -1613,6 +1615,8 @@ fun fork_failure_save preview_handles handles_path pause save =
             val readfd = Option.map (fn {infd, outfd} => (Posix.IO.close outfd; infd)) preview
             fun prepared () = Option.app (fn fd =>
               if Word8Vector.length (Posix.IO.readVec (fd, 1)) > 0 then scan_probe_interrupted := true else ()) readfd
+            fun close_in_child () =
+              (Option.app Posix.IO.close readfd; Posix.IO.close outfd)
             fun finish accepted =
               (Option.app Posix.IO.close readfd;
                if accepted then ignore (Posix.IO.writeVec (outfd, signal_byte)) else ();
@@ -1620,7 +1624,7 @@ fun fork_failure_save preview_handles handles_path pause save =
                case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
                    (_, Posix.Process.W_EXITED) => ()
                  | _ => raise Fail "could not save the failure state")
-          in (prepared, finish) end
+          in (prepared, {finish = finish, close_in_child = close_in_child}) end
   end
 
 fun fork_failure_point handles_path pause save =
@@ -1631,9 +1635,9 @@ fun save_edit_failure e {save, report_location} =
       NONE =>
         Option.app (fn run =>
           if isSome (!scan_config) andalso not (scanning ()) then
-            let val (prepared, finish) = fork_failure_point NONE false run
+            let val (prepared, saver) = fork_failure_point NONE false run
             in
-              pending_scan_point := SOME finish;
+              pending_scan_point := SOME saver;
               prepared () handle e => (finish_scan_point false; raise e)
             end
           else run ()) save
@@ -1650,7 +1654,9 @@ fun save_edit_failure e {save, report_location} =
               then save else report_location
             val (prepared, finish) =
               case capture of
-                  SOME run => fork_failure_point (SOME (path ^ ".handles")) true run
+                  SOME run =>
+                     let val (prepared, {finish, ...}) = fork_failure_point (SOME (path ^ ".handles")) true run
+                     in (prepared, finish) end
                 | NONE => (fn () => (), fn _ => ())
           in
             pending_edit_failure := SOME (path, prepared, finish);
@@ -1861,8 +1867,9 @@ fun probe_failed_step e note outer ({path, span, goals, application, reported, s
     fun report_location () = probe_point "failed" path span note NONE (length goals) goals
   in
     case scan_state of
-        SOME state => pending_scan_point := SOME (fn reported =>
-          if reported then probe_point "failed" path span note (SOME state) (#focus state) goals else ())
+        SOME state => pending_scan_point := SOME
+          {finish = fn reported => if reported then probe_point "failed" path span note (SOME state) (#focus state) goals else (),
+           close_in_child = fn () => ()}
       | NONE =>
           if HolbuildProbePoints.enabled ()
           then save_edit_failure e {save = SOME save, report_location = SOME report_location}
@@ -2118,6 +2125,7 @@ fun save_with_failure_diagnostic e probe diagnostic =
               (case e of TacticTimeout _ => true | TacticInterrupted _ => true | Interrupt => true | _ => false)
           | _ => false
       val _ = if streams then note_first_scan_failure () else ()
+      val _ = probe ()
       fun report () =
         ((if streams then scan_diagnostic e diagnostic else diagnostic ()); finish_scan_point true)
         handle e => (finish_scan_point false; raise e)
@@ -2126,11 +2134,11 @@ fun save_with_failure_diagnostic e probe diagnostic =
             SOME (kind, _, _, _, _, path, _, attrs, _, _) =>
               if failed_prefix_save_eligible kind path attrs then
                 let
-                  val (_, finish) = fork_failure_save false NONE false (fn () => save_failed_prefix_checkpoint e)
-                  val _ = (probe (); report ()) handle e => (finish false; raise e)
+                  val (_, {finish, ...}) = fork_failure_save false NONE false (fn () => save_failed_prefix_checkpoint e)
+                  val _ = report () handle e => (finish false; raise e)
                 in timed_hol_phase "holsave" (fn () => finish true) end
-              else (probe (); report ())
-          | NONE => (probe (); report ())
+              else report ()
+          | NONE => report ()
       fun save_prefix () = timed_hol_phase "holsave" (fn () =>
         (* A standalone prefix save shortens the loaded heap hierarchy. *)
         if follows andalso isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()) then
@@ -2138,14 +2146,13 @@ fun save_with_failure_diagnostic e probe diagnostic =
         else save_failed_prefix_checkpoint e)
     in
       if isSome (OS.Process.getEnv "HOLBUILD_EDIT_FAILURE") then
-        (probe ();
-         if HolbuildProbePoints.recording () andalso not (HolbuildProbePoints.enabled ())
+        (if HolbuildProbePoints.recording () andalso not (HolbuildProbePoints.enabled ())
          then save_edit_failure e {save = checked_prefix_save (), report_location = NONE} else ();
          report ())
       else
         case early_failure_path e of
-            NONE => if streams then report_before_prefix () else (probe (); save_prefix (); report ())
-          | SOME path => (probe (); report (); signal_failure_ready path e; save_prefix ())
+            NONE => if streams then report_before_prefix () else (save_prefix (); report ())
+          | SOME path => (report (); signal_failure_ready path e; save_prefix ())
     end
 
 fun emit_step_failure_diagnostic label goals here outer e =
