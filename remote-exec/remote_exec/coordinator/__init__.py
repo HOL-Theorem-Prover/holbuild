@@ -1078,7 +1078,7 @@ class Coordinator:
         with self.calls.waiting(
             host.id,
             kind,
-            accept_edits=accept_edits,
+            accept_edits=accept_edits and not host.memory_short,
             accept_goal_differences=accept_goal_differences,
         ) as waiter:
             while not await disconnected():

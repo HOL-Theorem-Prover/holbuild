@@ -877,7 +877,6 @@ class RestoredLease(BaseModel):
     expires_at: datetime
     host_workers: int | None
     tiers: list[str] | None
-    input_key: str
 
 
 class RecentRoomAttempt(BaseModel):
@@ -985,7 +984,7 @@ async def restore_check_hosts(conn: AsyncConnection, since: datetime) -> list[Ch
     return [CheckHostBase.model_validate(row) for row in (await conn.execute(recent_check_hosts(since))).mappings()]
 
 
-def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime, int, Sequence[str], str]]:
+def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime, int, Sequence[str]]]:
     return (
         sa.select(
             lease_token,
@@ -996,7 +995,6 @@ def live_room_leases() -> sa.Select[tuple[UUID, str, str, str, str, datetime, in
             lease_expiry,
             attempt_workers,
             attempt_tiers,
-            lease_key,
         )
         .select_from(leases.outerjoin(attempts, lease_token == attempt_token))
         .where(

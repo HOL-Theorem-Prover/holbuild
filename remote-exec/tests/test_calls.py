@@ -975,8 +975,15 @@ async def test_finishing_call_worker_can_claim_the_next_edit(
 @pytest.mark.parametrize("kind", ["ordinary", "check"])
 @pytest.mark.parametrize("goal_differences", [False, True])
 @pytest.mark.parametrize("submit_before_finish", [False, True])
+@pytest.mark.parametrize("registered", [False, True])
 async def test_restored_edit_worker_can_claim_the_next_edit(
-    http, cache, coordinator: Coordinator, kind: str, goal_differences: bool, submit_before_finish: bool
+    http,
+    cache,
+    coordinator: Coordinator,
+    kind: str,
+    goal_differences: bool,
+    submit_before_finish: bool,
+    registered: bool,
 ) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "seed", checkout=checkout)
@@ -986,6 +993,14 @@ async def test_restored_edit_worker_can_claim_the_next_edit(
     lease = await call_claim(http, kind=kind, tier=tier, worker=worker, accept_edits=True, accept_goal_differences=True)
     assert lease.status_code == 200 and lease.json()["call_id"] == call_id
     token = lease.json()["attempt_token"]
+    if registered:
+        registration = {"input_key": input_key("edited"), "spec_sha256": spec("edited")}
+        response = await http.post(
+            f"{attempt_path(call_id, token)}/frames/0",
+            json={"kind": "edit-build", "content": b64encode(json.dumps(registration).encode()).decode()},
+            headers=WORKER,
+        )
+        assert response.is_success, response.text
     restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
     await restarted.record_startup()
     app = create_app(restarted, restarted.settings)
@@ -1007,6 +1022,77 @@ async def test_restored_edit_worker_can_claim_the_next_edit(
             assert receipt.status_code == 409, receipt.text
         next_lease = await call_claim(after, kind=kind, worker=worker, accept_edits=True, accept_goal_differences=True)
         assert next_lease.status_code == 200 and next_lease.json()["call_id"] == next_id
+
+
+@pytest.mark.parametrize("kind", ["ordinary", "check"])
+@pytest.mark.parametrize("evidence", ["report", "finished"])
+async def test_edit_target_with_unknown_capability_after_restart(
+    http,
+    cache,
+    coordinator: Coordinator,
+    kind: str,
+    evidence: str,
+) -> None:
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "seed", checkout=checkout)
+    worker = "source-worker" if kind == "ordinary" else "check-worker"
+    if evidence == "finished":
+        call_id = await start_call(http, edit_request(point, checkout))
+        lease = await call_claim(http, kind=kind, worker=worker, accept_edits=True)
+        assert lease.status_code == 200, lease.text
+        assert (await finish(http, call_id, lease.json()["attempt_token"], "failed")).is_success
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    await restarted.record_startup()
+    async with httpx.AsyncClient(
+        transport=Settled(create_app(restarted, restarted.settings), restarted),
+        base_url="http://coordinator.test",
+    ) as after:
+        assert (await call_claim(after, worker="legacy-sibling")).status_code == 204
+        if evidence == "report":
+            assert (
+                await after.post(
+                    "/v1/work/report",
+                    json={
+                        "tier": "standard",
+                        "worker": worker,
+                        "kind": kind,
+                        "host": asdict(make_host_report("saver")),
+                        "idle": True,
+                        "host_workers": 32 if kind == "check" else None,
+                    },
+                    headers=WORKER,
+                )
+            ).status_code == 204
+        next_id = await start_call(after, edit_request(point, checkout))
+        receipt = await after.get(f"/v1/calls/{next_id}/receipt", headers=CLIENT)
+        assert receipt.status_code == 409, receipt.text
+        next_lease = await call_claim(after, kind=kind, worker=worker, accept_edits=True)
+        assert next_lease.status_code == 200 and next_lease.json()["call_id"] == next_id
+
+
+@pytest.mark.parametrize("kind", ["ordinary", "check"])
+async def test_edit_restart_known_disk_quarantine_without_sightings(
+    http, cache, coordinator: Coordinator, kind: str
+) -> None:
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "seed", checkout=checkout)
+    call_id = await start_call(http, edit_request(point, checkout))
+    lease = await call_claim(http, kind=kind, accept_edits=True)
+    assert lease.status_code == 200, lease.text
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    await restarted.record_startup()
+    async with httpx.AsyncClient(
+        transport=Settled(create_app(restarted, restarted.settings), restarted),
+        base_url="http://coordinator.test",
+    ) as after:
+        path = attempt_path(call_id, lease.json()["attempt_token"])
+        response = await after.post(
+            f"{path}/heartbeat", json={"host": asdict(make_host_report("saver", disk_free=1))}, headers=WORKER
+        )
+        assert response.status_code == 200, response.text
+        next_id = await start_call(after, edit_request(point, checkout))
+        receipt = await after.get(f"/v1/calls/{next_id}/receipt", headers=CLIENT)
+        assert receipt.status_code == 200 and receipt.json()["detail"] == "target_quarantined", receipt.text
 
 
 async def test_edit_down_target_refuses_with_only_local_listener(http, cache, coordinator: Coordinator) -> None:
@@ -1226,13 +1312,13 @@ async def test_edit_target_claim_rechecks_shared_disk_after_row_lock(
     assert receipt.status_code == 200 and receipt.json()["detail"] == "target_quarantined"
 
 
-@pytest.mark.parametrize("short_check", [False, True])
+@pytest.mark.parametrize("short_check", ["none", "budget", "waiter"])
 async def test_edit_ready_wakes_one_compatible_worker_on_target_across_replicas(
     http,
     replica,
     cache,
     coordinator: Coordinator,
-    short_check: bool,
+    short_check: str,
 ) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "seed", checkout=checkout)
@@ -1250,13 +1336,16 @@ async def test_edit_ready_wakes_one_compatible_worker_on_target_across_replicas(
         sa.event.listen(coordinator.engine.sync_engine, "before_cursor_execute", count_scans)
         try:
             await notify_backend(coordinator, previous=replica_listener)
-            for worker, host, kind, capable in (
+            workers = (
                 ("target-check", "saver", "check", True),
                 ("target-ordinary", "saver", "ordinary", True),
                 ("target-legacy", "saver", "ordinary", False),
                 ("foreign-check", "elsewhere", "check", True),
                 ("foreign-ordinary", "elsewhere", "ordinary", True),
-            ):
+            )
+            if short_check == "waiter":
+                workers = (("short-check", "saver", "check", True), *workers)
+            for worker, host, kind, capable in workers:
                 claims.append(
                     tasks.create_task(
                         http.post(
@@ -1264,7 +1353,7 @@ async def test_edit_ready_wakes_one_compatible_worker_on_target_across_replicas(
                             json={
                                 "tier": "standard",
                                 "worker": worker,
-                                "host": asdict(make_host_report(host)),
+                                "host": asdict(make_host_report(host, memory_short=worker == "short-check")),
                                 "kind": kind,
                                 "host_workers": 32 if kind == "check" else None,
                                 "wait_s": 20,
@@ -1275,13 +1364,15 @@ async def test_edit_ready_wakes_one_compatible_worker_on_target_across_replicas(
                         )
                     )
                 )
+                if worker == "short-check":
+                    await wait_until(lambda: len(coordinator.claim_waiters) == 1, timeout=3)
             await wait_until(lambda: len(coordinator.claim_waiters) == len(claims), timeout=3)
-            if short_check:
+            if short_check == "budget":
                 assert (await call_claim(http, kind="check", memory_short=True, accept_edits=True)).status_code == 204
                 await wait_until(lambda: len(coordinator.claim_waiters) == len(claims), timeout=3)
             scans = 0
             call_id = await start_call(replica, edit_request(point, checkout))
-            winner = 1 if short_check else 0
+            winner = 0 if short_check == "none" else 1
             response = await asyncio.wait_for(claims[winner], timeout=2)
             assert response.status_code == 200, response.text
             assert response.json()["call_id"] == call_id and not response.json()["off_host"]

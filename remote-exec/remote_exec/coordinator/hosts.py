@@ -11,7 +11,7 @@ from remote_exec.formats import DISK_FLOOR, POST_RESULT_SECONDS, PROCESS_STOP_GR
 from remote_exec.memory_shadow import MEMORY_FLOOR, MEMORY_WINDOW
 
 from .models import INFRA_FAILURES, MAX_LEASE_HOSTS, RAN_FAILURES, CheckWorkerStatus, HostReport, Quarantine
-from .records import EDIT_CALL_ACTION, CheckHostBase, RecentRoomAttempt, RestoredLease, Room
+from .records import CheckHostBase, RecentRoomAttempt, RestoredLease, Room
 from .spans import TURNAROUND_SECONDS, FleetSpans
 
 HOST_REPORT_SECONDS = 120
@@ -34,8 +34,15 @@ class WorkerSighting:
     tiers: tuple[str, ...]
     kind: WorkerKind = "ordinary"
     draining: bool = False
-    accepts_edits: bool = False
+    accepts_edits: bool | None = None
     accepts_goal_differences: bool | None = None
+
+    def may_accept_edit(self, *, goal_differences: bool) -> bool:
+        return (
+            (not self.tiers or "standard" in self.tiers)
+            and self.accepts_edits is not False
+            and (not goal_differences or self.accepts_goal_differences is not False)
+        )
 
 
 
@@ -207,8 +214,8 @@ class HostTracker:
         workers = sightings.setdefault(host_id, {})
         previous = workers.get(worker)
         first_seen = at if previous is None else previous.first_seen
-        if accepts_edits is None:
-            accepts_edits = previous is not None and previous.accepts_edits
+        if accepts_edits is None and previous is not None:
+            accepts_edits = previous.accepts_edits
         if accepts_goal_differences is None and previous is not None:
             accepts_goal_differences = previous.accepts_goal_differences
         workers[worker] = WorkerSighting(
@@ -269,14 +276,21 @@ class HostTracker:
         )
         for lease in self.restored_leases.values_for(host):
             if (
-                lease.input_key == EDIT_CALL_ACTION
-                and (lease.kind or "ordinary") == kind
+                (lease.kind or "ordinary") == kind
                 and lease.expires_at > now
                 and (lease.worker not in sightings or not sightings[lease.worker].tiers)
             ):
                 yield WorkerSighting(
-                    now, now, tuple(lease.tiers or ["standard"]), kind,
-                    draining=self.draining(host, lease.worker), accepts_edits=True,
+                    now, now, tuple(lease.tiers or ()), kind, draining=self.draining(host, lease.worker),
+                )
+        for action in self.finishing.values_for(host):
+            if (
+                action.kind == kind and not action.revoked
+                and action.expires_at - RESULT_ROOM_TTL + timedelta(seconds=TURNAROUND_SECONDS) > now
+                and action.worker not in sightings
+            ):
+                yield WorkerSighting(
+                    now, now, (), kind, draining=self.draining(host, action.worker),
                 )
 
     def probe_due(self, host_id: str, now: datetime, *, kind: WorkerKind) -> bool:

@@ -60,6 +60,8 @@ class CallPlacement:
             return "no_target_host"
         kinds: tuple[WorkerKind, ...] = ("ordinary", "check")
         if not any(self.hosts.has_sightings(target, kind) for kind in kinds):
+            if self.hosts.quarantine(target, self.clock) == "disk":
+                return "target_quarantined"
             # Another coordinator may have the target's worker observations.
             return None
         now = self.clock()
@@ -68,11 +70,7 @@ class CallPlacement:
             workers = list(self.hosts.live_workers(target, kind, now))
             live |= bool(workers)
             matching = [
-                worker
-                for worker in workers
-                if "standard" in worker.tiers
-                and worker.accepts_edits
-                and (not control.goal_differences or worker.accepts_goal_differences is not False)
+                worker for worker in workers if worker.may_accept_edit(goal_differences=control.goal_differences)
             ]
             compatible |= bool(matching)
             if not any(not worker.draining for worker in matching):
