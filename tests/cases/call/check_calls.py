@@ -401,6 +401,34 @@ assert restored_scan["outcome"] == "restored from cache", restored_scan
 with call(before_cached, "scan") as child:
     check(child, "stale")
 
+descriptor_path = root / "scan-descriptor"
+descriptor_plan = json.loads(subprocess.check_output(
+    [binary, "--source-dir", project, "plan", "--json", "ScanTheory"], cwd=root, timeout=60,
+))
+descriptor_path.write_text(next(node["descriptor"] for node in descriptor_plan["nodes"] if node["id"] == "ScanTheory"))
+descriptor_holdir = subprocess.check_output([binary, "buildhol"], cwd=project, text=True, timeout=60).splitlines()[-1]
+descriptor_command = [binary, "--holdir", descriptor_holdir, "run-theory", "--descriptor", descriptor_path,
+                      "--session-checkpoints", root / "descriptor-checkpoints", "--event-fd", "1"]
+descriptor_seed = subprocess.run(
+    [*descriptor_command[:1], "--source-dir", project, *descriptor_command[1:],
+     "--write-cone-index", root / "scan-cones", "--force=theory"],
+    cwd=root, text=True, capture_output=True, timeout=60,
+)
+assert descriptor_seed.returncode == 0, descriptor_seed
+[scan_cone] = [event["path"] for event in map(json.loads, descriptor_seed.stdout.splitlines())
+               if event["type"] == "cone_index"]
+scan_source.write_text(scan_script.lstrip())
+before_descriptor = second_point(finished_scan(output_dir=root))
+scan_source.write_text(passing_source)
+descriptor_verdict = subprocess.run(
+    [*descriptor_command, "--cone-index", scan_cone], cwd=root, text=True, capture_output=True, timeout=60,
+)
+assert descriptor_verdict.returncode == 0, descriptor_verdict
+[verdict] = [event for event in map(json.loads, descriptor_verdict.stdout.splitlines()) if event["type"] == "verdict"]
+assert verdict["ok"] and verdict["resume_kind"] in {"context", "deps"}, verdict
+with call(before_descriptor, "scan") as child:
+    check(child, "stale")
+
 terminal_script = scan_script.replace(second_tactic, 'TRY (fn goal => (while true do (); ALL_TAC goal))')
 scan_source.write_text(terminal_script.lstrip())
 terminal = finished_scan("--tactic-timeout", "0.5")

@@ -2118,7 +2118,6 @@ fun save_with_failure_diagnostic e probe diagnostic =
               (case e of TacticTimeout _ => true | TacticInterrupted _ => true | Interrupt => true | _ => false)
           | _ => false
       val _ = if streams then note_first_scan_failure () else ()
-      val _ = probe ()
       fun report () =
         ((if streams then scan_diagnostic e diagnostic else diagnostic ()); finish_scan_point true)
         handle e => (finish_scan_point false; raise e)
@@ -2128,10 +2127,10 @@ fun save_with_failure_diagnostic e probe diagnostic =
               if failed_prefix_save_eligible kind path attrs then
                 let
                   val (_, finish) = fork_failure_save false NONE false (fn () => save_failed_prefix_checkpoint e)
-                  val _ = report () handle e => (finish false; raise e)
+                  val _ = (probe (); report ()) handle e => (finish false; raise e)
                 in timed_hol_phase "holsave" (fn () => finish true) end
-              else report ()
-          | NONE => report ()
+              else (probe (); report ())
+          | NONE => (probe (); report ())
       fun save_prefix () = timed_hol_phase "holsave" (fn () =>
         (* A standalone prefix save shortens the loaded heap hierarchy. *)
         if follows andalso isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()) then
@@ -2139,13 +2138,14 @@ fun save_with_failure_diagnostic e probe diagnostic =
         else save_failed_prefix_checkpoint e)
     in
       if isSome (OS.Process.getEnv "HOLBUILD_EDIT_FAILURE") then
-        (if HolbuildProbePoints.recording () andalso not (HolbuildProbePoints.enabled ())
+        (probe ();
+         if HolbuildProbePoints.recording () andalso not (HolbuildProbePoints.enabled ())
          then save_edit_failure e {save = checked_prefix_save (), report_location = NONE} else ();
          report ())
       else
         case early_failure_path e of
-            NONE => if streams then report_before_prefix () else (save_prefix (); report ())
-          | SOME path => (report (); signal_failure_ready path e; save_prefix ())
+            NONE => if streams then report_before_prefix () else (probe (); save_prefix (); report ())
+          | SOME path => (probe (); report (); signal_failure_ready path e; save_prefix ())
     end
 
 fun emit_step_failure_diagnostic label goals here outer e =

@@ -540,7 +540,7 @@ local
                (fn () => missing_state "saved state could not be resumed") observe observer
                (SOME {edit = true, report_parents = true, time_steps = true,
                       report = proved, scan_report = NONE, point_ready = NONE, validate = SOME (validate parents)}) NONE NONE false policy
-               tc root root checkpoint_root context resume action {original_source = source, script_source = source} checkpoints)
+               tc root (Descriptor.checkout descriptor) checkpoint_root context resume action {original_source = source, script_source = source} checkpoints)
           fun from_deps () =
             case Session.with_restored_preload check (Session.preload tc cache checkpoint_root action session_key)
                    context checkpoint_root action {update_store = saves, rejected = fn () => ()}
@@ -612,7 +612,7 @@ local
                  val _ = if !verdict = AwaitingVerdict andalso (code = 1 orelse code = 2)
                          then recorded_verdict
                            (fn () => Actions.record_scan_verdict
-                             (Actions.scan_family root {package = package, relative_path = relative_path}) locked_started)
+                             (Actions.scan_family (Descriptor.checkout descriptor) {package = package, relative_path = relative_path}) locked_started)
                            (SOME failure) detail NONE else ()
                in failed emit (kind failure) detail [] (!Diagnostics.memory_cause); code end)
       val lock = metadata_path ^ ".run.lock"
