@@ -140,8 +140,9 @@ no recorded host or the coordinator knows that the host cannot take the
 request, submission returns the call ID with an immediately terminal
 `unavailable` result. Admission checks the fresh memory report for each worker
 kind, including the worker's 6,144 MiB memory floor. When another coordinator
-is listening, stale local worker sightings allow the same 500 ms claim window
-as an unknown host. An unclaimed edit expires after that window. A worker's
+is listening, local unavailability observations allow the same 500 ms claim
+window as an unknown host because the other replica may have an eligible
+worker. An unclaimed edit expires after that window. A worker's
 memory refusal also ends the edit with `unavailable`. Clients can use the
 ordinary build path in these cases.
 

@@ -748,24 +748,7 @@ def edit_request(point: Point, checkout: str) -> str:
     )
 
 
-@pytest.mark.parametrize(
-    "reason",
-    [
-        "no_target_host",
-        "target_down",
-        "target_draining",
-        "target_quarantined",
-        "target_short",
-        "no_edit_worker",
-    ],
-)
-async def test_unavailable_edit_target_refuses_at_submission(
-    http, cache, coordinator: Coordinator, reason: str
-) -> None:
-    checkout = spec("checkout")
-    point = await save_point(
-        http, cache, "seed", host=None if reason == "no_target_host" else "saver", checkout=checkout
-    )
+async def report_unavailable_edit_target(http: httpx.AsyncClient, coordinator: Coordinator, reason: str) -> None:
     if reason == "target_down":
         now = coordinator.clock() + timedelta(seconds=60)
         coordinator.clock = lambda: now
@@ -792,6 +775,20 @@ async def test_unavailable_edit_target_refuses_at_submission(
                 accept_edits=reason == "target_short",
             )
         ).status_code == 204
+
+
+_LOCAL_EDIT_REFUSALS = ["target_down", "target_draining", "target_quarantined", "target_short", "no_edit_worker"]
+
+
+@pytest.mark.parametrize("reason", ["no_target_host", *_LOCAL_EDIT_REFUSALS])
+async def test_unavailable_edit_target_refuses_at_submission(
+    http, cache, coordinator: Coordinator, reason: str
+) -> None:
+    checkout = spec("checkout")
+    point = await save_point(
+        http, cache, "seed", host=None if reason == "no_target_host" else "saver", checkout=checkout
+    )
+    await report_unavailable_edit_target(http, coordinator, reason)
     call_id = await start_call(http, edit_request(point, checkout))
     receipt = await http.get(f"/v1/calls/{call_id}/receipt", headers=CLIENT)
     assert receipt.status_code == 200, receipt.text
@@ -845,16 +842,29 @@ async def test_edit_target_below_worker_memory_floor_refuses_at_submission(http,
     assert receipt.json()["attempts"] == []
 
 
-async def test_edit_with_stale_local_sighting_can_claim_on_another_replica(
-    http, replica, cache, coordinator: Coordinator
+@pytest.mark.parametrize("reason", _LOCAL_EDIT_REFUSALS)
+async def test_edit_with_unavailable_local_sighting_can_claim_on_another_replica(
+    http, replica, cache, coordinator: Coordinator, reason: str
 ) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "seed", checkout=checkout)
-    now = coordinator.clock() + timedelta(seconds=60)
-    coordinator.clock = lambda: now
+    await report_unavailable_edit_target(http, coordinator, reason)
     await notify_backend(coordinator)
     assert (await call_claim(replica, accept_edits=True)).status_code == 204
     call_id = await start_call(http, edit_request(point, checkout))
+    lease = await call_claim(replica, accept_edits=True)
+    assert lease.status_code == 200 and lease.json()["call_id"] == call_id
+
+
+async def test_edit_short_local_claim_leaves_call_available_on_another_replica(
+    http, replica, cache, coordinator
+) -> None:
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "seed", checkout=checkout)
+    await notify_backend(coordinator)
+    assert (await call_claim(replica, accept_edits=True)).status_code == 204
+    call_id = await start_call(http, edit_request(point, checkout))
+    assert (await call_claim(http, worker="source-worker", accept_edits=True, memory_short=True)).status_code == 204
     lease = await call_claim(replica, accept_edits=True)
     assert lease.status_code == 200 and lease.json()["call_id"] == call_id
 

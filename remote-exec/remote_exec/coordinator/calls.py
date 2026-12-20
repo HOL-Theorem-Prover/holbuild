@@ -357,9 +357,7 @@ class CallCoordinator:
             await conn.execute(
                 q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control.model_dump_json(), carrier, theory))
             )
-            refusal = self._placement.edit_unavailable(control) if edit else None
-            if refusal == "target_down" and await self._notifications.has_other_listener(conn):
-                refusal = None
+            refusal = await self._edit_refusal(conn, control) if edit else None
             if refusal is not None:
                 call = await self._locked(conn, call_id)
                 await self._refuse_edit(conn, call, refusal)
@@ -650,13 +648,19 @@ class CallCoordinator:
         await self._refuse_edit(conn, call, "target_claim_timeout")
         return True
 
+    async def _edit_refusal(self, conn: AsyncConnection, control: CallControl) -> str | None:
+        reason = self._placement.edit_unavailable(control)
+        if reason is not None and control.target is not None and await self._notifications.has_other_listener(conn):
+            return None
+        return reason
+
     async def _offered(self, conn: AsyncConnection, call: _Call, report: HostReport, kind: WorkerKind) -> bool:
         if call.control.edit:
             if call.control.target != report.id or await self._edit_expired(conn, call):
                 return False
             if self._placement.has_memory(report, kind, edit=True):
                 return True
-            if (reason := self._placement.edit_unavailable(call.control)) is not None:
+            if (reason := await self._edit_refusal(conn, call.control)) is not None:
                 await self._refuse_edit(conn, call, reason)
             return False
         if not self._placement.has_memory(report, kind):
