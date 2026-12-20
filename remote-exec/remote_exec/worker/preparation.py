@@ -44,6 +44,7 @@ __all__ = ["PreparationQueue", "PreparationSource"]
 
 _REPORT_TTL_US = 120_000_000
 _REPORT_INTERVAL_S = 30
+_CLOSE_REPORT_RETRY_S = 5
 _STAGING_PREFIX = "holbuild-prepare-"
 
 
@@ -529,7 +530,16 @@ class PreparationQueue:
     def _finish_reports(self) -> None:
         self._flush_deferred(retry=True)
         try:
-            self._flush()
+            if self._flush():
+                return
+            deadline = time.monotonic() + _CLOSE_REPORT_RETRY_S
+            while any(not path.name.startswith(".") for path in self.updates.iterdir()):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(0.05, remaining))
+                if self._flush():
+                    return
         except OSError as error:
             print(f"could not update edit preparation reports: {error}", file=sys.stderr)
 
@@ -551,10 +561,10 @@ class PreparationQueue:
                 if not retry:
                     return
 
-    def _flush(self) -> None:
+    def _flush(self) -> bool:
         lock = _try_lock(self._flush_lock)
         if lock is None:
-            return
+            return False
         with lock:
             for path in self.updates.iterdir():
                 if path.name.startswith("."):
@@ -570,7 +580,8 @@ class PreparationQueue:
                     continue
                 except COORDINATOR_ERRORS as error:
                     print(f"could not report edit preparation: {error}", file=sys.stderr)
-                    return
+                    return False
+        return True
 
     def _stop_reason(self, active: _Running, cooperate: Path) -> str | None:
         if active.job.expired():

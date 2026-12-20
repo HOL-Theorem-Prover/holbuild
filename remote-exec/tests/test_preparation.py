@@ -85,6 +85,48 @@ def test_a_drain_stops_running_and_never_started_work(preparation_host: Preparat
     assert h.lease_free()
 
 
+def test_close_retries_disk_reports_after_lock_contention_and_timeout(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    loop = h.queue("draining")
+    active = h.edit()
+    h.enqueue(loop, active)
+    waiting = h.edit()
+    assert waiting.trace is not None
+    waiting = replace(waiting, trace=replace(waiting.trace, file="checkout:waiting"))
+    report = loop.coordinator.report_preparation
+    timed_out = False
+
+    def report_on_drain(call: str, token: str, body: str) -> None:
+        nonlocal timed_out
+        if json.loads(body)["preparation"]["state"] == "stopped" and not timed_out:
+            timed_out = True
+            raise TimeoutError("preparation report timed out")
+        report(call, token, body)
+
+    monkeypatch.setattr(loop.coordinator, "report_preparation", report_on_drain)
+    with (loop.directory.parent / "edit-preparation-report.lock").open("a") as sibling:
+        fcntl.flock(sibling, fcntl.LOCK_EX)
+        loop.start(h.releases)
+        wait_for_file(h.started)
+        h.enqueue(loop, waiting)
+        monkeypatch.setattr(
+            "remote_exec.worker.preparation.time",
+            Mock(wraps=time, sleep=lambda _: fcntl.flock(sibling, fcntl.LOCK_UN)),
+        )
+        loop.coordinator.drain.stop.set()
+        loop.close()
+
+    assert timed_out
+    terminal = h.terminal(active)
+    assert terminal["reason"] == "drain" and terminal["worker_seconds"] > 0
+    assert terminal["retained"] == [{"file": SOURCE, "state": SAVED, "host": "home", "bytes": 4096}]
+    assert h.terminal(waiting)["reason"] == "drain"
+    assert h.lease_free()
+
+
 @pytest.mark.parametrize("running", [False, True])
 def test_an_older_edit_retried_late_does_not_supersede_a_newer_edit(
     preparation_host: PreparationHost,
