@@ -547,24 +547,29 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
               val {reserved, starting, preparing} = reserved_bytes open_file dir
               val spare = budget - reserved
               fun limit room NONE = room | limit room (SOME bound) = Int.min (room, bound)
-              fun grant cgroup live =
-                let
-                  val lease = create_lease dir "lease-" charge
-                  val snapshot = if recording then SOME (Time.now (), Int.max (0, limit (limit spare cgroup) live)) else NONE
+              fun admitted lease cgroup live =
+                let val snapshot = if recording then SOME (Time.now (), Int.max (0, limit (limit spare cgroup) live)) else NONE
                 in Admitted (lease, snapshot) end
+              fun grant cgroup live = admitted (create_lease dir "lease-" charge) cgroup live
             in
               case mode of
                   Preparation next_mb =>
                     let
-                      val needed = charge + next_mb * mib
-                      fun fits (Fits _) = true | fits (Short _) = false
+                      val next = next_mb * mib
+                      val needed = charge + next
                       val waiting = List.exists (fn name => #charge (lease_charge open_file dir name) > 0)
                                         (names_with_prefix dir waiter_prefix)
                     in
-                      if spare < needed orelse waiting orelse preparing orelse
-                         not (fits (cgroup_pressure dir charge (starting + next_mb * mib))) orelse
-                         not (fits (live_pressure budget needed starting)) then Busy
-                      else Admitted (create_lease dir preparation_prefix charge, NONE)
+                      if spare < needed orelse waiting orelse preparing then Busy
+                      else
+                        case cgroup_pressure dir charge (starting + next) of
+                            Short _ => Busy
+                          | Fits room =>
+                              case live_pressure budget needed starting of
+                                  Short _ => Busy
+                                | Fits live =>
+                                    admitted (create_lease dir preparation_prefix charge)
+                                      (Option.map (fn bytes => bytes + next) room) live
                     end
                 | _ =>
                     let

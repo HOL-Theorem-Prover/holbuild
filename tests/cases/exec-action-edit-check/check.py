@@ -288,6 +288,7 @@ def replay_preparation(offer, cache, work_root=ROOT):
              "exec-call", offer["spec"], offer["attempt"], "--prepare-edit", "64"],
             cwd=work, env={**os.environ, "HOLBUILD_CACHE": str(ROOT / cache),
                            "HOLBUILD_TOOL_CACHE_DIR": "inherited-tools", "HOLBUILD_SCRATCH_INPUT": "inherited-scratch",
+                           "HOLBUILD_REMOTE_PREPARATION_TRACE": "prepare",
                            "TMPDIR": str(WORKER_TMP)}, capture_output=True, text=True, timeout=30,
         )
         def diagnostics():
@@ -297,6 +298,10 @@ def replay_preparation(offer, cache, work_root=ROOT):
             }
 
         assert result.returncode == 0, diagnostics()
+        prefix = "holbuild-preparation-v1 "
+        trace = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
+        assert any(row["event"] == "reservation-grant" and row["lease"].startswith("lease-preparation")
+                   for row in trace), trace
         evidence = (work / "preparation-results").read_text().splitlines()
         assert evidence[-1] == "finished", (evidence, diagnostics())
         index, = (ROOT / cache / "checkpoint-store" / "checked-index.lease").glob("*/current")
@@ -314,12 +319,14 @@ val (prepared_tools, prepared_scratch, preparation_data) = let
   val input = TextIO.openIn "BScript.sml"
   val full = TextIO.inputAll input
   val _ = TextIO.closeIn input
+  val scratch = valOf (OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT")
+  val mode = Posix.FileSys.S.toWord (Posix.FileSys.ST.mode (Posix.FileSys.stat scratch))
 in
   if String.isSubstring ("check " ^ "original source") full
   then OS.Process.sleep (Time.fromMilliseconds 160)
   else raise Fail "incomplete source";
-  (valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR"), valOf (OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT"),
-   Word8Array.array (128 * 1024 * 1024, 0w42))
+  if SysWord.andb (mode, 0wx1ff) = 0wx124 then () else raise Fail "writable scratch input";
+  (valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR"), scratch, Word8Array.array (128 * 1024 * 1024, 0w42))
 end;
 
 val _ =

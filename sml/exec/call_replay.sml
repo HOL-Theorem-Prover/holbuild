@@ -77,7 +77,7 @@ fun with_checked_anchors check store family contexts run =
   in first contexts end
 
 fun stage_source check remote tc {spec = text, file, deps, parents} dir root resident
-      {scratch_path, tool_path, load_base} =
+      {scratch_path, scratch_ready, tool_path, load_base} =
   let
     val checkpoints = Path.concat (dir, "checkpoints")
     val spec = Inputs.parse_action_spec
@@ -115,7 +115,7 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir root res
     val _ = Actions.prepare_theory_stage false true true tc root action
     fun scratch_file sha =
       let val path = scratch_path sha
-      in Base.ensure_parent path; Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; path end
+      in Base.ensure_parent path; Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; scratch_ready path; path end
     val scratch = map scratch_file (#scratch_inputs spec)
     val tools = Option.map (fn name =>
       let
@@ -152,7 +152,8 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
     val {checkpoints, cutoff, action, policy, source, analysis, stage, environment, ...} =
       stage_source check remote tc {spec = text, file = file, deps = SOME deps, parents = parents}
         dir root (HolbuildActionResident.empty ())
-        {scratch_path = fn sha => Path.concat (dir, "scratch/" ^ sha), tool_path = fn _ => Path.concat (dir, "tools"),
+        {scratch_path = fn sha => Path.concat (dir, "scratch/" ^ sha), scratch_ready = ignore,
+         tool_path = fn _ => Path.concat (dir, "tools"),
          load_base = Worker.base_loaded_modules}
     val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val _ = List.app (fn place =>
@@ -285,12 +286,14 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
            foreground root under its lock, and leave resident records only
            once the new tree is ready. *)
         val resident = HolbuildActionResident.fresh (Path.concat (cache, "action-resident"))
+        fun read_only path = Posix.FileSys.chmod (path,
+          Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.irgrp, Posix.FileSys.S.iroth])
         val _ = HolbuildActionResident.discard resident
         val _ = HolbuildRemoveTree.remove_untrusted_strict root
         val _ = Base.ensure_dir root
         val {checkpoints, spec, cutoff, action, policy, source, analysis, stage, environment, ...} =
           stage_source (fn () => ()) (SOME remote) tc {spec = text, file = file, deps = NONE, parents = []} dir root resident
-            {scratch_path = Cache.action_scratch_path root, tool_path = Cache.action_tool_path root,
+            {scratch_path = Cache.action_scratch_path root, scratch_ready = read_only, tool_path = Cache.action_tool_path root,
              load_base = Worker.base_loaded_modules_reserved (fn run => run lease)}
         val _ = Base.write_text (Path.concat (stage, Path.file (#source_file action))) source
         val _ = Base.write_text (Path.concat (root, ".holbuild/resident")) ""
@@ -426,9 +429,10 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
                  Option.map #deps_output_key cutoff <> SOME (#deps_output_key record) then End "stale"
               else
                 let
-                  val contexts = Checked.replay_contexts slot record
+                  val contexts = List.filter (Checked.context_modules_available store (#family record))
+                    (Checked.replay_contexts slot record
                     {action = action, source = source, first_changed = size source, deps_output_key = #deps_output_key record,
-                     heap_key = heap_key, declaration_ends = ends, requested_timeouts = timeouts}
+                     heap_key = heap_key, declaration_ends = ends, requested_timeouts = timeouts})
                   fun run (declaration : Checked.declaration) =
                     let
                       fun from_base () = run_one slot declaration [] NONE 0
