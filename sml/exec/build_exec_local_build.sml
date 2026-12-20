@@ -874,23 +874,25 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
           end
           handle _ => false
       in
-      if TheoryCache.checked_verdict input_key then HolbuildStatus.Built
-      else if not forced andalso not (Base.always_reexecute node) andalso
-         (Option.isSome (TheoryActions.up_to_date_metadata dat_hash_cache allow_timeout_discrepancy policy project plan
-                           input_key node) orelse
-          Option.isSome (early_cutoff_metadata ProofSetup.deps_output_key dat_hash_cache allow_timeout_discrepancy policy
-                           project plan toolchain_key node))
-      then (TheoryCache.note_checked_verdict input_key; HolbuildStatus.UpToDate)
-      else if cache_restore_allowed andalso cached_entry_fits () then HolbuildStatus.Restored
-      else if #restore_only options then
-        (Mutex.lock restore_misses_mutex;
-         restore_misses := (input_key, false) :: !restore_misses;
-         Mutex.unlock restore_misses_mutex;
-         HolbuildHolSharedCache.local_build_needed := true;
-         raise Base.Error (not_in_remote_cache (Base.logical_name node)))
-      else
-        (build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node;
-         HolbuildStatus.Built)
+        case TheoryCache.checked_verdict input_key of
+            SOME outcome => outcome
+          | NONE =>
+              if not forced andalso not (Base.always_reexecute node) andalso
+                 (Option.isSome (TheoryActions.up_to_date_metadata dat_hash_cache allow_timeout_discrepancy policy project plan
+                                   input_key node) orelse
+                  Option.isSome (early_cutoff_metadata ProofSetup.deps_output_key dat_hash_cache allow_timeout_discrepancy policy
+                                   project plan toolchain_key node))
+              then (TheoryCache.note_checked_verdict input_key HolbuildStatus.UpToDate; HolbuildStatus.UpToDate)
+              else if cache_restore_allowed andalso cached_entry_fits () then HolbuildStatus.Restored
+              else if #restore_only options then
+                (Mutex.lock restore_misses_mutex;
+                 restore_misses := (input_key, false) :: !restore_misses;
+                 Mutex.unlock restore_misses_mutex;
+                 HolbuildHolSharedCache.local_build_needed := true;
+                 raise Base.Error (not_in_remote_cache (Base.logical_name node)))
+              else
+                (build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node;
+                 HolbuildStatus.Built)
       end
   in
     if ProofSetup.checks_only policy then (Base.remove_tree stage; check_only_verdict ())

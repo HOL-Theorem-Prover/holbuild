@@ -3381,6 +3381,7 @@ write_simple_project "$project" rxcheck
 write_theories check-only
 run check-only 0 build --remote-exec "$coordinator" --remote-only --check-only BTheory
 require_grep "holbuild: remote rxcheck:BTheory: done" "$tmpdir/check-only.log"
+require_grep '^BTheory built' "$tmpdir/check-only.log"
 batch=$(sed -n 's/.*holbuild: remote batch \(b[0-9]*\).*/\1/p' "$tmpdir/check-only.log")
 key_b=$(action_field "$state/$batch.batch" rxcheck:BTheory 3)
 [[ -n $key_b ]] || { cat "$state/$batch.batch" >&2; exit 1; }
@@ -3402,8 +3403,10 @@ run check-only-publish 0 build --remote-exec "$coordinator" --remote-only BTheor
 rm -f "$project/.holbuild/obj/src"/BTheory.*
 find "$project/.holbuild" -name 'BScript.sml.key' -delete
 rm -rf "${HOLBUILD_CACHE:?}/actions/$input_b"
-run check-only-cached 0 build --remote-exec "$coordinator" --remote-only --check-only BTheory
+run check-only-cached 0 --json build --remote-exec "$coordinator" --remote-only --check-only BTheory
 require_grep "holbuild: remote rxcheck:BTheory: cached" "$tmpdir/check-only-cached.log"
+require_grep '"event":"node_finished".*"target":"BTheory".*"outcome":"restored from cache"' "$tmpdir/check-only-cached.log"
+require_grep '"event":"build_finished".*"built":0,"from_cache":1,' "$tmpdir/check-only-cached.log"
 [[ ! -e "$HOLBUILD_CACHE/actions/$input_b" ]] || { echo "the check fetched BTheory's entry" >&2; exit 1; }
 [[ ! -e "$project/.holbuild/obj/src/BTheory.dat" ]] || { echo "the client installed BTheory" >&2; exit 1; }
 

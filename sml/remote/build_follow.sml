@@ -32,10 +32,10 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
       in
         seen := Redblackmap.insert (!seen, key, (state, seen_log));
         (case state of
-             "done" => (on_done key;
+             "done" => (on_done (key, HolbuildStatus.Built);
                         if Option.isSome log orelse rebuilt = SOME 1 then remember log
                         else remember_previous ())
-           | "cached" => (on_done key; remember_previous ())
+           | "cached" => (on_done (key, HolbuildStatus.Restored); remember_previous ())
            | "failed" => (note_failure (); logs := #1 (Redblackmap.remove (!logs, key)) handle Redblackmap.NotFound => ())
            | _ => remember_previous ());
         Option.app (fn text =>
@@ -50,11 +50,11 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
     {result = result, logs = Redblackmap.listItems (!logs), names = !names, seen = !seen, misfit = !misfit}
   end
 
-fun note_done build_options node_with_input_key add key =
+fun note_done build_options node_with_input_key add (key, outcome) =
   if (case node_with_input_key key of
           SOME node => HolbuildBuildExecTheoryActions.check_only_node build_options node
         | NONE => false)
-  then TheoryCache.note_checked_verdict key
+  then TheoryCache.note_checked_verdict key outcome
   else (TheoryCache.expect_remote_entry key; add key)
 
 fun is_proof_failure kind = kind = "proof" orelse kind = "tactic-timeout"

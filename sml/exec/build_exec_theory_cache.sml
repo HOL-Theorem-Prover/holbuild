@@ -821,14 +821,18 @@ val expected_remote_keys = HolbuildSyncSet.create_with_mutex expected_remote_mut
 val expect_remote_entry = HolbuildSyncSet.add expected_remote_keys
 val remote_entry_expected = HolbuildSyncSet.member expected_remote_keys
 
-(* The input keys of the check-only theories this process found to pass:
-   those a remote batch it follows reported done, which left no entry to
-   restore, and those a check passed here without building, which wrote
-   nothing for a later export to find. *)
-val checked_verdict_keys = HolbuildSyncSet.create_with_mutex expected_remote_mutex
-val note_checked_verdict = HolbuildSyncSet.add checked_verdict_keys
-val checked_verdict = HolbuildSyncSet.member checked_verdict_keys
-fun forget_checked_verdicts () = HolbuildSyncSet.clear checked_verdict_keys
+(* Check-only passes leave no outputs for a later restore or export to find. *)
+local
+  val verdicts = ref (Binarymap.mkDict String.compare)
+  fun with_verdicts f =
+    (Mutex.lock expected_remote_mutex;
+     (f () handle e => (Mutex.unlock expected_remote_mutex; raise e)) before Mutex.unlock expected_remote_mutex)
+in
+  fun note_checked_verdict key (outcome : HolbuildStatus.outcome) =
+    with_verdicts (fn () => verdicts := Binarymap.insert (!verdicts, key, outcome))
+  fun checked_verdict key = with_verdicts (fn () => Binarymap.peek (!verdicts, key))
+  fun forget_checked_verdicts () = with_verdicts (fn () => verdicts := Binarymap.mkDict String.compare)
+end
 
 (* The keys of the theories build workers are restoring or building.  A
    prefetch asks before it puts an entry into the local cache, under the

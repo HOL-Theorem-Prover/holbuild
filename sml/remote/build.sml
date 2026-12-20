@@ -94,7 +94,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
         val {result, logs, names, seen, misfit} =
           (HolbuildRemoteExec.while_followed url batch_id (fn () =>
              HolbuildRemoteBuildFollow.collect url batch_id
-               {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore})
+               {on_done = fn completion => done := completion :: !done, note_failure = ignore, on_failure = ignore})
            before ignore (#wait recording ()))
           handle e => (#stop recording (); #stop spans (); drop_ahead (#stop planning); raise e)
         val collected = {result = result, logs = logs, names = names, seen = seen, misfit = misfit, done = !done}
@@ -462,7 +462,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                      (* A passed batch's outputs download while its logs restore. *)
                      List.app (HolbuildRemoteBuildFollow.note_done build_options node_with_input_key
                                  (case result of (HolbuildRemoteExec.Done, _) => #add fast_downloads | _ => ignore))
-                       (Base.unique_strings done);
+                       (Base.unique_by #1 done);
                      (result, logs, names, seen, misfit,
                       Option.map (fn {settled, ...} => HolbuildToolchain.time_phase "remote_exec.settled" settled) fast_settled,
                       {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))

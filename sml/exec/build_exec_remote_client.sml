@@ -1047,7 +1047,7 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
     fun check_only (node, _) = TheoryActions.check_only_node options node
     fun local_blobs (node, action) =
       if not local_resumable orelse must_run (node, action) then NONE
-      else if check_only (node, action) andalso TheoryCache.checked_verdict (#input_key action) then SOME []
+      else if check_only (node, action) andalso Option.isSome (TheoryCache.checked_verdict (#input_key action)) then SOME []
       else if
         (case Storage.current_metadata (TheoryCache.metadata_path project node) of
              SOME text =>
