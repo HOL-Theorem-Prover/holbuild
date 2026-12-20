@@ -1249,8 +1249,8 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
          "val _ = HolbuildProofRuntime.discard_edit_failure ();",
        "val _ = if " ^ structure_has "HolbuildProbePoints" ["finish_edit_declarations"] ^
        " then " ^ quietbind_expression
-         ("val _ = HolbuildProbePoints.finish_edit_declarations (fn rows => (" ^
-          edit_parent_writer path ^ " rows; " ^ phase_mark_expression "holscriptend" ^ "));") ^
+         ("val _ = HolbuildProbePoints.finish_edit_declarations (" ^
+          edit_parent_writer path ^ ") (fn () => " ^ phase_mark_expression "holscriptend" ^ ");") ^
        "\nelse let val _ = " ^ edit_parent_event path ^ ";\n" ^ script_end ^ "\n" ^
        finish_declarations ^ "\nin () end;"]
     val barrier =

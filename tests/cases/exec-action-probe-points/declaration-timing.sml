@@ -51,7 +51,7 @@ val expected_parents = map (fn name => name ^ " " ^ Theory.hash name) (Theory.pa
 val before_finish = !parent_reads;
 fun report_parents rows =
   if rows = expected_parents then () else raise Fail "incorrect verdict parents";
-val _ = HolbuildProbePoints.finish_edit_declarations report_parents;
+val _ = HolbuildProbePoints.finish_edit_declarations report_parents (fn () => ());
 val _ = HolbuildProbePoints.finish_declarations ();
 val _ =
   if !parent_reads = before_finish + 1 andalso
@@ -68,7 +68,7 @@ val _ = List.app (fn start => (HolbuildProbePoints.begin_declaration start (star
 val incomplete = evidence ();
 val reported = ref false;
 val _ = HolbuildProbePoints.finish_edit_declarations
-  (fn rows => (report_parents rows; reported := true));
+  (fn rows => (report_parents rows; reported := true)) (fn () => ());
 val _ =
   if size incomplete <= 256 andalso not (String.isSuffix "complete\n" incomplete) andalso
      evidence () = incomplete andalso !reported then ()

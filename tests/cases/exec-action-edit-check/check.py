@@ -624,7 +624,8 @@ assert lost_spec.action == lost["action"]
 build(lost_spec, "ordinary")
 assert lost_entry.is_file()
 
-after = PASSED + b"\nval _ = ();\n"
+# The exporter runs in the script's namespace, where rows is a constructor.
+after = PASSED + b"\ndatatype layout = rows | columns;\n"
 result = edit(after, Seed(passed["action"], b.spec), previous=PASSED)
 assert result["verdict"] == "passed", result
 READS.unlink(missing_ok=True)
