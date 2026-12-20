@@ -4101,7 +4101,7 @@ class Coordinator:
         kept = await conn.execute(
             sql.KEEP_REVOKED_LOG,
             {
-                "log": result.log_sha256,
+                "log": result.execution_log_sha256,
                 "timings": json.dumps(result.timings) if result.timings is not None else None,
                 "deps_heap": result.deps_heap,
                 "heap_key": result.heap_key,
@@ -4524,7 +4524,12 @@ class Coordinator:
         # held the worker's request through up to a dozen batch locks, which the copies' releases also take.
         for peer in peers:
             self.peers_done.setdefault(peer.batch_id, {})[action.input_key] = PeerResult(
-                result.log_sha256, result.proof_attempt, result.heap_key, peer.ahead_batch, result.outputs, receipt
+                result.execution_log_sha256,
+                result.proof_attempt,
+                result.heap_key,
+                peer.ahead_batch,
+                result.outputs,
+                receipt,
             )
             self.request_release(peer.batch_id)
 

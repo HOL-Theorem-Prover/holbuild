@@ -1172,24 +1172,29 @@ async def test_the_copies_of_a_build_are_done_by_a_release_and_no_claim_takes_on
     assert coordinator.peers_done == {}
 
 
-async def test_one_release_finishes_the_copies_of_several_builds_in_a_batch_each_with_its_own_log(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("second_status", ["built", "cached"])
+async def test_one_release_finishes_peer_builds_with_only_execution_logs(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch,
+    second_status: str,
 ) -> None:
     await submit(http, ["a"])
     first = await claim_named(http, "a")
-    await submit(http, ["b"])
+    second_batch = await submit(http, ["b"])
     second = await claim_named(http, "b")
     copy = await submit(http, ["a", "b", "c"], [("c", "a"), ("c", "b")])
     monkeypatch.setattr(coordinator, "request_release", lambda batch_id=None: None)
 
     cache.keys |= {ac_key("a"), ac_key("b")}
     assert (await complete(http, first, result("a", "built"))).status_code == 200
-    assert (await complete(http, second, result("b", "built").replace("a" * 64, "b" * 64))).status_code == 200
+    rebuilt = int(second_status == "built")
+    second_result = result("b", second_status, phase_ms=f"rebuilt:{rebuilt}", log=f"{'b' * 64} 12")
+    assert (await complete(http, second, second_result)).status_code == 200
     assert await states(http, copy) == {"a": "ready", "b": "ready", "c": "waiting"}
     await coordinator.release(UUID(copy))
     assert await states(http, copy) == {"a": "done", "b": "done", "c": "ready"}
     logs = {a["theory"]: a["log_sha256"] for a in (await batch(http, copy))["actions"]}
-    assert (logs["pkg:a"], logs["pkg:b"]) == ("a" * 64, "b" * 64)
+    assert (logs["pkg:a"], logs["pkg:b"]) == ("a" * 64, "b" * 64 if rebuilt else None)
+    assert (await batch(http, second_batch))["actions"][0]["log_sha256"] == "b" * 64
 
 
 async def test_a_copy_with_another_spec_is_claimed_while_the_build_runs_and_not_done_by_it(
@@ -3808,6 +3813,31 @@ async def test_a_batch_failed_for_resubmission_leaves_out_what_a_failed_action_f
     assert status["state"] == "failed"
     # b failed, so the y it found missing before isn't named.
     assert status["failure"] == f"resubmit: pkg:a is still missing theory {input_key('z')} after 3 attempts"
+
+
+async def test_resubmission_keeps_execution_logs_and_excludes_late_cache_hit_logs(
+    http: httpx.AsyncClient, cache: FakeCache,
+) -> None:
+    batch_id = await submit(http, ["a", "b", "c"])
+    held: dict[str, str] = {}
+    token = await take_claim(http, held, "b")
+    assert (await complete(http, token, result("b", "failed", "publish"))).status_code == 200
+    cached = await take_claim(http, held, "b")
+    interrupted = await take_claim(http, held, "c")
+    missing = result("a", "failed", "input-missing", missing=f"theory {input_key('outside')}")
+    for _ in range(3):
+        token = await take_claim(http, held, "a")
+        assert (await complete(http, token, missing)).status_code == 200
+    assert (await batch(http, batch_id))["failure"].startswith("resubmit:")
+    assert await states(http, batch_id) == {"a": "failed", "b": "cancelled", "c": "cancelled"}
+
+    cache.keys.add(ac_key("b"))
+    journal = result("b", "cached", phase_ms="rebuilt:0", log=f"{'b' * 64} 12")
+    stopped = result("c", "failed", "unavailable", phase_ms="rebuilt:0", log=f"{'c' * 64} 12")
+    assert (await complete(http, cached, journal)).status_code == 200
+    assert (await complete(http, interrupted, stopped)).status_code == 200
+    logs = {a["theory"]: a["log_sha256"] for a in (await batch(http, batch_id))["actions"]}
+    assert (logs["pkg:b"], logs["pkg:c"]) == ("a" * 64, "c" * 64)
 
 
 async def test_a_batch_failed_for_resubmission_names_what_the_last_attempt_found_missing(
