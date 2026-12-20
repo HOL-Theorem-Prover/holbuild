@@ -18,6 +18,7 @@ datatype attempt = Ok of string | Refused of {reason : string, http_status : int
 (* A final action failure and its worker log, when one was uploaded.  THEORY
    is the action's `package:theory`, as the coordinator names it. *)
 type action_failure = {input_key : string, theory : string, kind : string, log_sha256 : string option}
+val cache_evicted = "cache-evicted"
 
 datatype outcome = Done
                  | Failed of string * action_failure list
@@ -419,7 +420,7 @@ fun keep_inline_log sha hex =
 
 type action_change =
   {key : string, theory : string, state : string, failure : string option, log : string option,
-   detail : string option, rebuilt : LargeInt.int option, previous_execution_log : string option}
+   detail : string option, rebuilt : LargeInt.int option, previous_execution_log : string option option}
 
 fun action_log_metadata done line =
   let
@@ -435,7 +436,9 @@ fun action_log_metadata done line =
         (case field "rebuilt" (field "timings" event) of JSON.INT value => SOME value | _ => NONE)
       else NONE
     val previous =
-      case field "previous_execution_log_sha256" event of JSON.STRING sha => SOME sha | _ => NONE
+      case field "previous_execution_log_sha256" event of
+          JSON.STRING sha => SOME (SOME sha)
+        | _ => (case field "previous_execution_log_missing" event of JSON.BOOL true => SOME NONE | _ => NONE)
   in (rebuilt, previous) end
 
 (* Follows a batch's event stream until the batch finishes, printing state
@@ -490,7 +493,7 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
     fun failed_actions include_deadline =
       ordered_actions (fn (key, (state, kind, log)) =>
         if state = "failed" orelse (include_deadline andalso state = "cancelled" andalso kind = SOME "deadline") then
-          SOME {input_key = key, theory = name key, kind = Option.getOpt (kind, "internal"), log_sha256 = log}
+          SOME {input_key = key, theory = name key, kind = Option.getOpt (kind, cache_evicted), log_sha256 = log}
         else NONE)
     (* An action stopped by a cancel, or by the batch deadline before a cancel
        ended the batch, with the log its worker uploaded as it stopped it:
@@ -525,6 +528,7 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
               val done = raw_state = SOME "done"
               val (rebuilt, previous_execution_log) =
                 if done orelse Option.isSome (HolbuildStatus.find_substring "\"previous_execution_log_sha256\"" line)
+                        orelse Option.isSome (HolbuildStatus.find_substring "\"previous_execution_log_missing\"" line)
                 then action_log_metadata done line else (NONE, NONE)
               val reported_state = if rebuilt = SOME 0 then SOME "cached" else raw_state
               val state = Option.getOpt (reported_state, "")

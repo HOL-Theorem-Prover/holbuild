@@ -9,7 +9,72 @@ import sys
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
+
+JsonValue = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
+
+
+class LogAvailability(Enum):
+    UNKNOWN = auto()
+    MISSING = auto()
+
+
+def optional_text(value: JsonValue, field: str) -> str | None:
+    if value is None or isinstance(value, str):
+        return value
+    raise ValueError(f"{field}: expected a string or null, got {value!r}")
+
+
+@dataclass(frozen=True)
+class SavedAction:
+    theory: str
+    input_key: str
+    state: str | None
+    last_failure: str | None
+    rebuilt: int | None
+    log_sha256: str | None
+    previous_execution_log: str | LogAvailability
+
+    @classmethod
+    def from_snapshot(
+        cls, *, theory: JsonValue, input_key: JsonValue, state: JsonValue = None,
+        last_failure: JsonValue = None, timings: JsonValue = None, log_sha256: JsonValue = None,
+        previous_execution_log_sha256: JsonValue = None, previous_execution_log_missing: JsonValue = False,
+        **_extra: JsonValue,
+    ) -> "SavedAction":
+        if not isinstance(theory, str) or not isinstance(input_key, str):
+            raise ValueError("saved action requires string theory and input_key fields")
+        match timings:
+            case {"rebuilt": value} if type(value) is int:
+                rebuilt = value
+            case {"rebuilt": value}:
+                raise ValueError(f"rebuilt: expected an integer, got {value!r}")
+            case None | {}:
+                rebuilt = None
+            case _:
+                raise ValueError(f"timings: expected an object or null, got {timings!r}")
+        previous = optional_text(previous_execution_log_sha256, "previous_execution_log_sha256")
+        history: str | LogAvailability
+        match previous_execution_log_missing:
+            case True if previous is None:
+                history = LogAvailability.MISSING
+            case False:
+                history = previous if previous is not None else LogAvailability.UNKNOWN
+            case _:
+                raise ValueError("invalid previous_execution_log_missing for saved action")
+        return cls(theory, input_key, optional_text(state, "state"), optional_text(last_failure, "last_failure"),
+                   rebuilt, optional_text(log_sha256, "log_sha256"), history)
+
+    def execution_log(self) -> str | LogAvailability:
+        if self.state == "done" and self.rebuilt == 0:
+            return self.previous_execution_log
+        if self.log_sha256 is not None:
+            return self.log_sha256
+        if (self.state == "failed" and self.last_failure is None
+                and self.previous_execution_log is not LogAvailability.UNKNOWN):
+            return self.previous_execution_log
+        return LogAvailability.MISSING if self.rebuilt == 1 else LogAvailability.UNKNOWN
 
 
 @dataclass(frozen=True)
@@ -49,27 +114,26 @@ def read_log(name: str, path: Path) -> Execution:
         return parse_log(name, log)
 
 
+def saved_actions(path: Path) -> list[SavedAction]:
+    match json.loads(path.read_text()):
+        case {"state": str(state), "actions": list(actions)}:
+            if state not in ("done", "failed", "cancelled"):
+                raise ValueError(f"{path}: batch has not finished ({state})")
+            return [SavedAction.from_snapshot(**action) for action in actions]
+        case _:
+            raise ValueError(f"{path}: invalid saved batch")
+
+
 def read_batches(paths: list[Path], cache_url: str, curl_config: Path | None) -> list[Execution]:
     logs: dict[tuple[str, str], str | None] = {}
     for path in paths:
-        batch = json.loads(path.read_text())
-        if batch["state"] not in ("done", "failed", "cancelled"):
-            raise ValueError(f"{path}: batch has not finished ({batch['state']})")
-        for action in batch["actions"]:
-            key = (action["theory"], action["input_key"])
-            field = "log_sha256"
-            executed = False
-            match action:
-                case {"state": "done", "timings": {"rebuilt": 0}}:
-                    field = "previous_execution_log_sha256"
-                case {"timings": {"rebuilt": 1}}:
-                    executed = True
-            try:
-                sha = action[field]
-            except KeyError:
-                sha = None
-            if sha is not None or executed or key not in logs:
-                logs[key] = sha
+        for action in saved_actions(path):
+            key = (action.theory, action.input_key)
+            log = action.execution_log()
+            if log is LogAvailability.UNKNOWN:
+                logs.setdefault(key, None)
+            else:
+                logs[key] = None if log is LogAvailability.MISSING else log
     return fetch_batch_logs(logs, cache_url, curl_config)
 
 
@@ -131,7 +195,7 @@ def main() -> None:
         if args.batch:
             executions += read_batches(args.batch, args.cache_url, args.curl_config)
         report(executions)
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, TypeError) as error:
         parser.exit(1, f"{error}\n")
 
 

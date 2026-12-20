@@ -201,10 +201,12 @@ batch_ids() {
 
 record_action() {
   local key=$1 theory=$2 status=$3 failure=$4 sha=$5 timings=${6:-null} previous=${7:-} worker=${8:-stub}
+  local previous_missing=false
+  if [[ $previous == missing ]]; then previous=; previous_missing=true; fi
   if [[ -n $sha ]]; then sha=\"$sha\"; else sha=null; fi
   if [[ -n $previous ]]; then previous=\"$previous\"; else previous=null; fi
-  printf '{"type": "action", "input_key": "%s", "theory": "%s", "state": "%s", "worker": "%s", "tier": "standard", "attempts": 1, "last_failure": %s, "log_sha256": %s, "timings": %s, "previous_execution_log_sha256": %s}\n' \
-    "$key" "$theory" "$status" "$worker" "$failure" "$sha" "$timings" "$previous"
+  printf '{"type": "action", "input_key": "%s", "theory": "%s", "state": "%s", "worker": "%s", "tier": "standard", "attempts": 1, "last_failure": %s, "log_sha256": %s, "timings": %s, "previous_execution_log_sha256": %s, "previous_execution_log_missing": %s}\n' \
+    "$key" "$theory" "$status" "$worker" "$failure" "$sha" "$timings" "$previous" "$previous_missing"
 }
 
 require_grep_count() {
@@ -1896,7 +1898,7 @@ require_no_grep 'remote execution verdict: PASS' "$tmpdir/force-human.log"
 # the follower missed the intermediate states.
 first_sha=$(seed_worker_log "$tmpdir/resubmitted-first.log" "the first batch's worker log for B")
 cone_sha=$(seed_worker_log "$tmpdir/resubmitted-cutoff.log" $'holbuild: cone journal\twrite\tcone-test')
-for completion in hashless replaced cached legacy-peer attached-cache; do
+for completion in hashless replaced cached legacy-peer attached-cache missed-hashless; do
   {
     if [[ $completion != hashless && $completion != attached-cache ]]; then
       record_action "$key" rxf:BTheory done null "$first_sha" '{"rebuilt":1}'
@@ -1906,6 +1908,9 @@ for completion in hashless replaced cached legacy-peer attached-cache; do
         record_action "$key" rxf:BTheory waiting null "$first_sha"
         record_action "$key" rxf:BTheory running null "$first_sha"
         record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' "" rebuilt ;;
+      missed-hashless)
+        record_action "$key" rxf:BTheory waiting null "" '{"rebuilt":1}' missing
+        record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' missing ;;
       legacy-peer) record_action "$key" rxf:BTheory done null "" ;;
       attached-cache) record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' "$first_sha" previous_execution_log_sha256 ;;
       replaced) record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}' "$first_sha" ;;
@@ -1931,6 +1936,9 @@ for completion in hashless replaced cached legacy-peer attached-cache; do
     cached)
       require_grep 'remote rxf:BTheory: cached' "$tmpdir/execution-log-cached.log"
       cmp "$tmpdir/resubmitted-first.log" "$local_log" ;;
+    missed-hashless)
+      require_grep 'remote rxf:BTheory: cached' "$tmpdir/execution-log-$completion.log"
+      require_no_file "$local_log" ;;
     attached-cache)
       require_grep 'automatic project gc:' "$tmpdir/execution-log-attached-cache.log"
       require_no_file "$expired_log"
@@ -2030,11 +2038,15 @@ rm "$state/$batch.events"
 # reported the action, marks it. Preserve the first log unless another
 # execution replaces it, including when that execution has no hash.
 stopped_b_sha=$(seed_worker_log "$tmpdir/stopped-target.log" "the partial log from B's stopped retry")
-for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "refused done refused" "export-error done export-error" "prepare-error done prepare-error"; do
+for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "refused done refused" "evicted failed refused" "export-error done export-error" "prepare-error done prepare-error"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   {
-    record_action "$key" rxf:BTheory "$first" null "$first_sha"
+    if [[ $name == evicted ]]; then
+      record_action "$key" rxf:BTheory failed null "$first_sha" '{"rebuilt":1}' "$first_sha"
+    else
+      record_action "$key" rxf:BTheory "$first" null "$first_sha"
+    fi
     if [[ $name == revoked-retry ]]; then
       record_action "$key" rxf:BTheory waiting null "$first_sha"
     fi
@@ -2117,6 +2129,29 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
   fi
   if [[ $expected == 0 ]]; then remote_json "resubmitted-$name" "${marked:-}" ${marked:+"$local_log"}; fi
 done
+
+# A replacement batch's evicted cache hit cannot invalidate a log carried
+# from the first batch. Refuse the next replacement before it can run HOL.
+n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+first_batch=b$((n + 1))
+replacement=b$((n + 2))
+{
+  record_action "$key" rxf:BTheory done null "$first_sha" '{"rebuilt":1}'
+  printf '{"type":"batch","state":"failed","failure":"resubmit: an action is still missing blob %s after 3 attempts"}\n' "$first_sha"
+} > "$state/$first_batch.events"
+{
+  record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}'
+  record_action "$key" rxf:BTheory failed null "" '{"rebuilt":0}'
+  printf '{"type":"batch","state":"failed","failure":"resubmit: rxf:BTheory (theory %s) is not in the cache after it built"}\n' "$key"
+} > "$state/$replacement.events"
+printf 'if [[ -f %q ]]; then touch %q; rm %q; fi\n' \
+  "$state/$replacement.batch" "$state/refuse" "$state/on-submit" > "$state/on-submit"
+rm -f "$local_log"
+run resubmitted-evicted-cache 75 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
+rm "$state/$first_batch.events" "$state/$replacement.events" "$state/refuse"
+require_grep_count 2 'resubmitting' "$tmpdir/resubmitted-evicted-cache.log"
+require_grep 'batch refused by the stub' "$tmpdir/resubmitted-evicted-cache.log"
+cmp "$tmpdir/resubmitted-first.log" "$local_log"
 
 for flag in --force=project --force=full --force --force-project --force-full; do
   : > "$state/results"

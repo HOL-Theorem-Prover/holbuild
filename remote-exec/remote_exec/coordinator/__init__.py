@@ -5956,7 +5956,8 @@ class Coordinator:
 
     async def _fail_evicted_parent(self, conn: AsyncConnection, batch_id: UUID, input_key: str, failure: str) -> None:
         """Fail a batch whose evicted parent used all its attempts."""
-        await self._set_state(conn, batch_id, input_key, "failed")
+        await conn.execute(sql.FAIL_EVICTED_PARENT, {"of_batch": batch_id, "parent_key": input_key})
+        self._queue_effects.get().terminal.add((batch_id, input_key))
         await records.queue_changes(conn, batch_id, "cache_lost", [records.QueueChange(input_key, "failed")])
         await self._end_batch(conn, batch_id, "failed", failure)
 

@@ -24,7 +24,7 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
         fun remember hash =
           (names := Redblackmap.insert (!names, key, theory);
            logs := Redblackmap.insert (!logs, key, hash))
-        fun remember_previous () = Option.app (remember o SOME) previous_execution_log
+        fun remember_previous () = Option.app remember previous_execution_log
         (* Compare late results to the last hash seen before cancellation. *)
         val seen_log =
           if state = "cancelled" then Option.mapPartial #2 (Redblackmap.peek (!seen, key))
@@ -37,7 +37,10 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
                         if Option.isSome log orelse rebuilt = SOME 1 then remember log
                         else remember_previous ())
            | "cached" => (on_done (key, HolbuildStatus.Restored); remember_previous ())
-           | "failed" => (note_failure (); logs := #1 (Redblackmap.remove (!logs, key)) handle Redblackmap.NotFound => ())
+           | "failed" => (note_failure ();
+                          if Option.isSome failure then
+                            (logs := #1 (Redblackmap.remove (!logs, key)) handle Redblackmap.NotFound => ())
+                          else remember_previous ())
            | _ => remember_previous ());
         Option.app (fn text =>
           if Option.isSome (HolbuildStatus.find_substring "does not match its parents" text)
@@ -67,7 +70,9 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
     fun diagnose_proof node spans kind sha =
       HolbuildBuildExecRemoteClient.remote_proof_failure build_options tc project plan keys toolchain_key node
         spans {kind = kind, log_sha256 = sha}
-    fun worker_failure name kind = name ^ " failed on a remote worker: " ^ kind
+    fun worker_failure name kind =
+      if kind = HolbuildRemoteExec.cache_evicted then name ^ " is no longer in the remote cache after it built"
+      else name ^ " failed on a remote worker: " ^ kind
     val missing_log = "could not fetch the failed theory's build log"
     fun warn_log detail = Base.warn ("remote execution: " ^ missing_log ^ detail)
     fun proof_failed reason failures separate spans early restore_finished_logs later =

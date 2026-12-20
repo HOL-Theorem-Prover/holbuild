@@ -54,9 +54,10 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     fun collect_logs batch_logs seen (failures : HolbuildRemoteExec.action_failure list) =
       let
         val _ = note_runs batch_logs seen
-        (* A deadline stops an attempt without superseding a completed execution. *)
+        (* Deadline and cache eviction end the action without superseding its last execution. *)
         fun superseded (key, _) =
-          List.exists (fn {input_key, kind, ...} => input_key = key andalso kind <> "deadline") failures
+          List.exists (fn {input_key, kind, ...} => input_key = key andalso kind <> "deadline"
+            andalso kind <> HolbuildRemoteExec.cache_evicted) failures
         val earlier = List.filter (not o superseded) (carried_logs ())
       in
         (* An empty entry records a newer execution without a hash. *)

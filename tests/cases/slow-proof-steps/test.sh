@@ -109,7 +109,9 @@ require_grep '^timings unavailable: before@before' "$tmpdir/retry-coverage.log"
 cat > "$tmpdir/batch-failed.json" <<'JSON'
 {"state":"failed","actions":[
   {"theory":"new-failure","input_key":"new-failure","state":"failed","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444"},
-  {"theory":"after","input_key":"after","state":"failed","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_sha256":"2222222222222222222222222222222222222222222222222222222222222222"}
+  {"theory":"after","input_key":"after","state":"failed","last_failure":"tactic-timeout","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+  {"theory":"before","input_key":"before","state":"done","timings":{"rebuilt":0},"log_sha256":null,"previous_execution_log_missing":true},
+  {"theory":"evicted","input_key":"evicted","state":"failed","last_failure":null,"timings":{"rebuilt":0},"log_sha256":null,"previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}
 ]}
 JSON
 PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
@@ -118,3 +120,5 @@ PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
 require_grep $'^new-failure@new-failure\tslow_failure\t0\tstep\tfailed\t' "$tmpdir/failed.tsv"
 require_grep $'^after@after\tslow_failure\t0\tstep\tfailed\t' "$tmpdir/failed.tsv"
 require_no_grep $'^after@after\tslow_success\t' "$tmpdir/failed.tsv"
+require_no_grep '^before@before' "$tmpdir/failed.tsv"
+require_grep $'^evicted@evicted\tslow_success\t' "$tmpdir/failed.tsv"

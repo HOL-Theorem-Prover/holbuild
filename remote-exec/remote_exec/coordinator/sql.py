@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -52,32 +53,38 @@ RETURNING c.input_key, c.state, (
 ) AS old_state
 """)
 
-# A done cache hit can leave a journal hash. Only execution logs belong to the requeued attempt's history.
 _empty_display = sa.cast(sa.literal("{}", type_=r.string), postgresql.JSONB())
-_cached_attempt = sa.func.jsonb_extract_path_text(r.actions.c.timings, "rebuilt") == "0"
-_requeued_display = sa.func.coalesce(r.action_display_timings, _empty_display).op("-")(
-    sa.cast("proof_attempt", r.string)
-)
-REQUEUE_PARENT = (
-    r.actions.update()
-    .where(
-        r.action_batch == sa.bindparam("of_batch", type_=r.uuid),
-        r.action_key == sa.bindparam("parent_key", type_=r.string),
-        r.action_state == "done",
-    )
-    .values(
-        state="waiting",
-        ready_at=None,
-        display_timings=sa.case(
-            (
-                sa.and_(_cached_attempt.is_not(True), r.action_log.is_not(None)),
-                _requeued_display.op("||")(sa.func.jsonb_build_object("previous_execution_log_sha256", r.action_log)),
+
+
+def _evict_completed_parent(state: Literal["waiting", "failed"]) -> sa.Update:
+    # JSON null records an executed result with no log. Cache hits carry this history without adding their journal.
+    rebuilt = sa.func.jsonb_extract_path_text(r.actions.c.timings, "rebuilt")
+    cached = rebuilt == "0"
+    display = sa.func.coalesce(r.action_display_timings, _empty_display).op("-")(sa.cast("proof_attempt", r.string))
+    return (
+        r.actions.update()
+        .where(
+            r.action_batch == sa.bindparam("of_batch", type_=r.uuid),
+            r.action_key == sa.bindparam("parent_key", type_=r.string),
+            r.action_state == "done",
+        )
+        .values(
+            state=state,
+            ready_at=None if state == "waiting" else r.action_ready,
+            display_timings=sa.case(
+                (
+                    sa.or_(rebuilt == "1", sa.and_(cached.is_not(True), r.action_log.is_not(None))),
+                    display.op("||")(sa.func.jsonb_build_object("previous_execution_log_sha256", r.action_log)),
+                ),
+                else_=display,
             ),
-            else_=_requeued_display,
-        ),
-        log_sha256=sa.case((_cached_attempt, sa.null()), else_=r.action_log),
+            log_sha256=sa.case((cached, sa.null()), else_=r.action_log),
+        )
     )
-)
+
+
+REQUEUE_PARENT = _evict_completed_parent("waiting")
+FAIL_EVICTED_PARENT = _evict_completed_parent("failed")
 
 
 # The waiting actions whose parents are all done, with each parent's input and action-cache keys, of every batch
@@ -104,6 +111,8 @@ _toolchain_exact_sql = _toolchain_exact.compile(dialect=postgresql.dialect(), co
 ACTION_COLUMNS = f"""input_key, spec_sha256, theory, state, tier, attempts, interruptions, last_failure,
        log_sha256, failure_detail,
        display_timings ->> 'previous_execution_log_sha256' AS previous_execution_log_sha256,
+       coalesce(display_timings -> 'previous_execution_log_sha256' = 'null'::jsonb, false)
+           AS previous_execution_log_missing,
        last_claimed_at, finished_at, worker, CAST(timings AS text) AS timings, encode(display_log, 'hex') AS log_inline,
        display_timings ->> 'proof_attempt' AS proof_attempt,
        display_timings ->> 'proof_lease' AS proof_lease,
