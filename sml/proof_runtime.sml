@@ -32,53 +32,148 @@ val scan_reporting = ref (NONE : ({tactic: string, span: (int * int) option} -> 
 fun scanning () = isSome (!scan_started)
 
 local
-  val current = ref (NONE : {key: string, required: string list option, completed: bool} option)
-  val groups = ref (Redblackmap.mkDict String.compare : (string, bool) Redblackmap.dict)
+  type proof = {key: string, owner: string, resume: bool, start: int,
+                group: (string * string list) option}
+  type completed = {suspensions: (string * Term.term) list, dummy: bool}
+  type opening = {hypothesis: Term.term, digest: string, resumes: string list,
+                  dummy: bool, before_scan: bool}
+  val current = ref (NONE : (proof * completed option) option)
+  val openings = ref (Redblackmap.mkDict String.compare : (string, opening) Redblackmap.dict)
+  val groups = ref (Redblackmap.mkDict String.compare : (string, bool option) Redblackmap.dict)
 
   fun record_path ({record_dir, ...} : scan_config) key =
     OS.Path.concat (record_dir, key)
 
-  fun record_io f = f () handle IO.Io _ => () | OS.SysErr _ => ()
+  fun read_record config key =
+    let val input = TextIO.openIn (record_path config key)
+    in
+      SOME (TextIO.inputAll input before TextIO.closeIn input)
+      handle e => (TextIO.closeIn input; raise e)
+    end
+    handle IO.Io _ => NONE | OS.SysErr _ => NONE
+
+  fun write_record config key text =
+    let
+      val path = record_path config key
+      val pid = SysWord.toString (Posix.Process.pidToWord (Posix.ProcEnv.getpid ()))
+      val tmp = path ^ "." ^ pid ^ ".tmp"
+      val output = TextIO.openOut tmp
+    in
+      (TextIO.output (output, text); TextIO.closeOut output; OS.FileSys.rename {old = tmp, new = path})
+      handle e => (TextIO.closeOut output handle IO.Io _ => ();
+                   HolbuildCheckpointSaveRuntime.remove_file tmp; raise e)
+    end
+    handle IO.Io _ => () | OS.SysErr _ => ()
+
+  fun live_opening owner =
+    Option.mapPartial
+      (Option.filter (fn {hypothesis, ...} =>
+        !boolLib.slab_owner_lookup hypothesis = SOME (Theory.current_theory (), owner)))
+      (Redblackmap.peek (!openings, owner))
+
+  fun resume_mark digest re_suspends =
+    (if re_suspends then "resuspends\n" else "resume\n") ^ digest
+
+  (* SOME true: all members are recorded and no Resume adds a new goal. *)
+  fun checked_group config (digest, resumes) =
+    case Redblackmap.peek (!groups, digest) of
+        SOME checked => checked
+      | NONE =>
+          let
+            fun check [] plain = SOME plain
+              | check (key :: rest) plain =
+                  case read_record config key of
+                      NONE => NONE
+                    | SOME mark =>
+                        if mark = resume_mark digest false then check rest plain
+                        else if mark = resume_mark digest true then check rest false
+                        else NONE
+            val checked = check resumes true
+          in groups := Redblackmap.insert (!groups, digest, checked); checked end
+
+  fun assume goal = Thm.mk_oracle_thm "holbuild_diagnostic_admit" goal
+
+  (* As in deferred groups, a distinct closed goal keeps two groups
+     with the same label from sharing a suspension hypothesis. *)
+  fun assume_suspension start labels (asms, conclusion) =
+    let
+      val suspendlabel = Term.prim_mk_const {Thy = "marker", Name = "suspendlabel"}
+      val (label_type, _) = Type.dom_rng (Term.type_of suspendlabel)
+      fun digit #"0" = boolSyntax.T
+        | digit _ = boolSyntax.mk_neg boolSyntax.F
+      val body = boolSyntax.list_mk_conj (map digit (String.explode (Int.fmt StringCvt.BIN start)))
+      fun hypothesis label =
+        Term.mk_comb (Term.mk_comb (suspendlabel, Term.mk_var ("0 " ^ label, label_type)), body)
+    in assume (map hypothesis labels @ asms, conclusion) end
 in
-  fun reset_scan_proofs () = (current := NONE; groups := Redblackmap.mkDict String.compare)
+  fun reset_scan_proofs () =
+    (current := NONE; openings := Redblackmap.mkDict String.compare;
+     groups := Redblackmap.mkDict String.compare)
 
-  fun begin_scan_proof key required =
-    current := SOME {key = key, required = required, completed = false}
+  fun begin_scan_proof proof = current := SOME (proof, NONE)
 
-  fun complete_scan_proof () =
+  fun complete_scan_proof dummy th =
     case !current of
-        SOME {key, required, ...} => current := SOME {key = key, required = required, completed = true}
+        SOME (proof, _) =>
+          let val suspensions = List.mapPartial
+                (fn h => Option.map (fn (label, _) => (label, h)) (boolLib.dest_suspended h)) (Thm.hyp th)
+          in current := SOME (proof, SOME {suspensions = suspensions, dummy = dummy}) end
       | NONE => ()
 
   fun finish_scan_proof () =
     (case (!scan_config, !current) of
-         (SOME config, SOME {key, completed = true, ...}) =>
-           record_io (fn () => TextIO.closeOut (TextIO.openOut (record_path config key)))
+         (SOME config, SOME ({key, owner, resume, group, ...}, SOME {suspensions, dummy})) =>
+           if resume then
+             write_record config key
+               (case live_opening owner of
+                    SOME {digest, ...} => resume_mark digest (not (null suspensions))
+                  | NONE => "unbound")
+           else
+             (if dummy then ()
+              else write_record config key
+                (String.concatWith "\n" ("theorem" :: map (String.toString o #1) suspensions));
+              case (suspensions, group) of
+                  ((_, hypothesis) :: _, SOME (digest, resumes)) =>
+                    openings := Redblackmap.insert (!openings, owner,
+                      {hypothesis = hypothesis, digest = digest, resumes = resumes,
+                       dummy = dummy, before_scan = not (scanning ())})
+                | _ => ())
        | _ => ();
      current := NONE)
 
   fun forget_scan_proof () =
     (case (!scan_config, !current) of
-         (SOME config, SOME {key, ...}) =>
-           record_io (fn () => OS.FileSys.remove (record_path config key))
+         (SOME config, SOME ({key, ...}, _)) =>
+           HolbuildCheckpointSaveRuntime.remove_file (record_path config key)
        | _ => ();
      current := NONE)
 
-  fun skip_scan_proof () =
-    scanning () andalso
-    (case (!scan_config, !current) of
-         (SOME config, SOME {required = SOME (keys as first :: rest), ...}) =>
-           let
-             val exists = HolbuildCheckpointSaveRuntime.file_exists o record_path config
-           in
-             if null rest then exists first
-             else case Redblackmap.peek (!groups, first) of
-                      SOME skip => skip
-                    | NONE =>
-                        let val skip = List.all exists keys
-                        in groups := Redblackmap.insert (!groups, first, skip); skip end
-           end
-       | _ => false)
+  fun skip_scan_proof goal =
+    if not (scanning ()) then NONE
+    else
+      case (!scan_config, !current) of
+          (SOME config, SOME ({key, owner, resume, start, group}, _)) =>
+            if resume then
+              (case live_opening owner of
+                   SOME {digest, resumes, dummy, before_scan, ...} =>
+                     if List.exists (fn member => member = key) resumes andalso
+                        (dummy orelse (before_scan andalso checked_group config (digest, resumes) = SOME true))
+                     then SOME (assume goal) else NONE
+                 | NONE => NONE)
+            else
+              (case Option.map (String.fields (fn c => c = #"\n")) (read_record config key) of
+                   SOME ["theorem"] => SOME (assume goal)
+                 | SOME ("theorem" :: encoded) =>
+                     Option.mapPartial (fn members =>
+                       let val labels = List.mapPartial String.fromString encoded
+                       in
+                         if length labels = length encoded andalso Option.isSome (checked_group config members) then
+                           let val th = assume_suspension start labels goal
+                           in complete_scan_proof true th; SOME th end
+                         else NONE
+                       end) group
+                 | _ => NONE)
+        | _ => NONE
 end
 
 fun scan_write file text =
@@ -3615,7 +3710,7 @@ fun finish_saved_prefix metadata kind name start tactic_text failed_prefix_path 
        val th = resume_failed_prefix kind name start (metadata ()) tactic_text failed_prefix_path failed_prefix_ok
      in
        if kind = "termination" then complete_termination {interactive = false} th before (termination_completion_ref := NONE)
-       else (if isSome (!scan_config) then complete_scan_proof () else (); th)
+       else (if isSome (!scan_config) then complete_scan_proof false th else (); th)
      end))
 
 fun finish_failed_prefix kind name start tactic_text failed_prefix_path failed_prefix_ok =
@@ -3649,10 +3744,9 @@ fun prove_outer_theorem ctxt (g, tac) (_, name, tactic_text, _, _, _, _, _, _, _
       if tactic_text = "" then atomic_prove name g tac else proof_ir_prove name g tac tactic_text
     fun prove_in_scan () =
       (scan_report := NONE;
-       if skip_scan_proof () then
-         (TextIO.print ("holbuild scan skipped proof: " ^ name ^ "\n");
-          Thm.mk_oracle_thm "holbuild_diagnostic_admit" g)
-       else prove () before complete_scan_proof ())
+       case skip_scan_proof g of
+           SOME th => (TextIO.print ("holbuild scan skipped proof: " ^ name ^ "\n"); th)
+         | NONE => let val th = prove () in complete_scan_proof false th; th end)
     val th =
       with_proof_ir_execution ctxt (fn () =>
         with_theorem_trace name (fn () =>

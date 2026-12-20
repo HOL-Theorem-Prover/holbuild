@@ -30,9 +30,11 @@ local
      checkpoint_key: string,
      context_ok: string,
      context_path: string, definition_start: int, deps_key: string, name: string, prefix_hash: string, safe_name: string}
+  type scan_entry =
+   {key: string, owner: string, group: (string * string list) option}
   type scan =
    {seconds: real, directory: string,
-    entry: checkpoint -> (string * string list option) option}
+    entry: checkpoint -> scan_entry option}
   type declaration_scan = {line_pragmas: {col: int option, line: int, offset: int} list, spans: (int * int) list}
   type termination =
    {boundary: int,
@@ -385,11 +387,15 @@ datatype deferral =
 fun start_scan_proof scan checkpoint =
   case Option.mapPartial (fn ({entry, ...} : scan) => entry checkpoint) scan of
       NONE => ("", "")
-    | SOME (key, required) =>
-        ("val _ = HolbuildProofRuntime.begin_scan_proof " ^
-         HolbuildToolchain.sml_string key ^ " " ^
-         (case required of NONE => "NONE"
-             | SOME keys => "(SOME " ^ HolbuildToolchain.sml_list keys ^ ")") ^ ";\n",
+    | SOME {key, owner, group} =>
+        ("val _ = HolbuildProofRuntime.begin_scan_proof {key = " ^
+         HolbuildToolchain.sml_string key ^ ", owner = " ^
+         HolbuildToolchain.sml_string owner ^ ", resume = " ^
+         Bool.toString (#kind checkpoint = "resume") ^ ", start = " ^
+         Int.toString (#theorem_start checkpoint) ^ ", group = " ^
+         (case group of NONE => "NONE"
+             | SOME (digest, keys) => "SOME (" ^ HolbuildToolchain.sml_string digest ^
+                                       ", " ^ HolbuildToolchain.sml_list keys ^ ")") ^ "};\n",
          "val _ = HolbuildProofRuntime.finish_scan_proof ();\n")
 
 (* DEFER: how a pipelined build runs a theorem's proof.  A deferred proof

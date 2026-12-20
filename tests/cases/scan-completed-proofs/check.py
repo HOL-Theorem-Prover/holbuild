@@ -133,18 +133,48 @@ assert "ran later" not in output and not marks()
 assert with_record == without_record, (with_record, without_record)
 
 same_name = repeated.replace("Triviality aux:", "Triviality grouped:")
-run(first + same_name + group, scan=True)
-changed_resume = same_name + group.replace('print "ran group resume', 'print "ran group resume again')
+before, between = same_name.strip().split("\n\n")
+interleaved = before + "\n" + group.replace("Resume grouped", between + "\nResume grouped", 1)
+run(first + interleaved, scan=True)
+changed_resume = interleaved.replace('print "ran group resume', 'print "ran group resume again')
 output, _ = run(first_fails + changed_resume, scan=True, fails=("first",))
 assert "ran first aux" not in output and "ran second aux" not in output, output
 assert "ran group theorem" in output and "ran group resume again" in output, output
 saved = marks()
 output, _ = run(first_fails + changed_resume, scan=True, fails=("first",))
 assert "ran group theorem" not in output and "ran group resume again" not in output, output
-assert output.count("holbuild scan skipped proof: grouped") == 3 and marks() == saved, output
+assert output.splitlines().count("holbuild scan skipped proof: grouped") == 3, output
+assert "holbuild scan skipped proof: grouped[tail]" in output and marks() == saved, output
 output, _ = run(first + changed_resume, scan=False)
 assert "ran group theorem" in output and "ran group resume again" in output, output
 assert marks() == saved
+
+opener, resume = group.split("Resume grouped", 1)
+resume = "Resume grouped" + resume
+run(opener + first + resume, scan=True)
+changed_opener = opener.replace('print "ran group theorem', 'print "ran edited group theorem')
+output, _ = run(changed_opener + first_fails + resume, scan=True, fails=("first",))
+assert "ran group resume" in output, output
+
+outer = """Resume grouped[tail]:
+  suspend "inner"
+QED
+"""
+inner = r"""Resume grouped[inner]:
+  (fn goal => (print "ran inner resume\n"; ALL_TAC goal)) >> ACCEPT_TAC TRUTH
+QED
+Finalise grouped
+"""
+run(opener + outer + first + inner, scan=True)
+changed_outer = outer.replace('  suspend "inner"', '  ALL_TAC >> suspend "inner"')
+output, _ = run(opener + changed_outer + first_fails + inner, scan=True, fails=("first",))
+assert "ran inner resume" in output, output
+
+local_group = group.replace("Theorem grouped:", "Triviality grouped:")
+run(first + local_group, scan=True)
+output, _ = run(first_fails + local_group, scan=True, fails=("first",))
+assert "ran group theorem" not in output and "ran group resume" not in output, output
+assert "holbuild scan skipped proof: grouped[tail]" in output, output
 
 run(first + repeated, scan=True)
 output, _ = run(first_fails + repeated, scan=True, fails=("first",))
