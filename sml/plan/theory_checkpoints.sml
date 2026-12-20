@@ -263,10 +263,10 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
      ", trace_all = " ^ (if trace_all then "true" else "false") ^
      ", plan_only_marker = NONE : string option};"] @
   (case (scan_failures, timeout_marker) of
-       (SOME seconds, SOME path) =>
+       (SOME _, SOME path) =>
          ["val _ = HolbuildProofRuntime.install_scan " ^
           HolbuildToolchain.sml_string (OS.Path.concat (OS.Path.dir path, "holbuild-failure-scan")) ^
-          " " ^ Real.toString seconds ^ ";"]
+          ";"]
      | _ => [])
 
 (* A process resuming from a heap that holds the save runtime starts its

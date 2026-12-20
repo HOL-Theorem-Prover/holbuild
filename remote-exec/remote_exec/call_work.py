@@ -33,6 +33,7 @@ type FrameKind = Literal[
     "refused",
     "edit-result",
     "edit-failure",
+    "edit-point-ready",
     "edit-build",
     "edit-publication",
     "edit-probes-ready",

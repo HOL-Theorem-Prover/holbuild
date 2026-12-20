@@ -338,7 +338,7 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
             return await call_claim(http, "burst", tier="high", rank=1, accept_edits=accept_edits)
         return await call_claim(http, accept_edits=accept_edits)
 
-    async def fail_edit(name: str, action: str, attempt: str) -> tuple[Point, str, JsonValue]:
+    async def fail_edit(name: str, action: str, attempt: str) -> tuple[Point, str, JsonValue, JsonValue]:
         source = name.encode()
         digest = sha256(source).hexdigest()
         seconds = "1_0" if burst else "10 "
@@ -377,11 +377,13 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
             "execution_rows": "",
             "statistics": {"phases_ms": {}, "executions": 0},
         }
+        ready: JsonValue = {"failure_index": 0, "handle": handle}
         await post(1, "edit-failure", {"theorem": name, "assumed": []})
-        await post(2, "edit-result", verdict)
-        return point, descriptor, verdict
+        await post(2, "edit-point-ready", ready)
+        await post(3, "edit-result", verdict)
+        return point, descriptor, verdict, ready
 
-    point, descriptor, verdict = await fail_edit("failed", input_key(seed.name), seed.attempt)
+    point, descriptor, verdict, point_ready = await fail_edit("failed", input_key(seed.name), seed.attempt)
 
     for caller in (None, spec("other checkout")):
         request = point.request(str(uuid4()))
@@ -410,9 +412,9 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
 
     if publication == "ready":
         response = await http.post(
-            f"{path}/frames/3", headers=WORKER, json={"kind": "edit-probes-ready", "content": ""}
+            f"{path}/frames/4", headers=WORKER, json={"kind": "edit-probes-ready", "content": ""}
         )
-        assert response.status_code == 200 and response.json()["cursor"] == 2
+        assert response.status_code == 200 and response.json()["cursor"] == 3
     else:
         (await finish(http, point.batch, point.attempt)).raise_for_status()
 
@@ -438,9 +440,11 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     (await finish(http, probe, lease["attempt_token"])).raise_for_status()
 
     (await finish(http, point.batch, point.attempt)).raise_for_status()
-    failure, frame, tail = await follow(http, point.batch)
+    failure, ready, frame, tail = await follow(http, point.batch)
     assert failure["frame"]["kind"] == "edit-failure"
     assert json.loads(b64decode(failure["frame"]["content"])) == {"theorem": point.name, "assumed": []}
+    assert ready["frame"]["kind"] == "edit-point-ready"
+    assert json.loads(b64decode(ready["frame"]["content"])) == point_ready
     assert frame["frame"]["kind"] == "edit-result"
     assert json.loads(b64decode(frame["frame"]["content"])) == verdict
     receipt = (await http.get(f"/v1/calls/{point.batch}/receipt", headers=CLIENT)).json()
@@ -452,7 +456,7 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     )
     assert (await collect(http, point.batch, tail["cursor"])).json()["collected"]
 
-    newer, _, _ = await fail_edit("newer", input_key(point.name), point.attempt)
+    newer, _, _, _ = await fail_edit("newer", input_key(point.name), point.attempt)
     response = await http.post(
         "/v1/calls",
         content=point.request(str(uuid4())) + f"checkout={checkout}\n",

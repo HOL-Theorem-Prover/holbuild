@@ -2183,7 +2183,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               in chosen_parents := SOME (parents, await_check, stop) end
             fun stop_parent_checks () =
               (Option.app (fn (_, _, stop) => stop ()) (!chosen_parents); chosen_parents := NONE)
-            fun report_edit (event as {log, parents, failure, scan, ...} : Actions.verdict_event) =
+            fun report_edit record_verdict (event as {log, parents, failure, scan, ...} : Actions.verdict_event) =
               let
                 val _ = edit_verdict := SOME (event, Time.now ())
                 val _ = check_cancelled ()
@@ -2220,6 +2220,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 val _ = phase "editcone" cone_at_verdict
                 val _ = check_cancelled ()
               in
+                record_verdict ();
                 edit_result (if isSome failure then "failed" else "passed") NONE detail
               end
             fun execute resume =
@@ -2227,9 +2228,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (Option.map (fn {emit, ...} =>
                   {edit = true, report_parents = true, time_steps = false, report = report_edit, validate = NONE,
-                   scan_report = SOME (emit "edit-failure" o Json.json_fields)}) edit)
+                   scan_report = SOME (emit "edit-failure" o Json.json_fields),
+                   point_ready =
+                     if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
+                     then SOME (emit "edit-point-ready" o Json.json_fields) else NONE}) edit)
                 early_failure (if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE) true policy tc
-                root checkpoint_root base_context resume action
+                root (getOpt (checkout, root)) checkpoint_root base_context resume action
                 {original_source = original_source, script_source = source_text} checkpoints
             fun edit_run (request : Edit.request) =
               let
@@ -2241,14 +2245,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                   in
                     case picked of
                         NONE => replay ()
-                      | SOME ({resume, modules, parents, reference} : Shared.Checked.edit_state) =>
+                      | SOME ({resume, modules, parents, id} : Shared.Checked.edit_state) =>
                           let
                             val started = Time.now ()
                             fun record_modules () = phases :=
                               ("editmodules", Time.toMilliseconds (Time.- (Time.now (), started))) :: !phases
                           in
                             HolbuildSavedPoint.with_modules check_cancelled NONE (Actions.resume_chain resume) modules
-                              (fn () => (record_modules (); used_edit_state := SOME reference; start_parent_checks parents; execute (SOME resume)))
+                              (fn () => (record_modules (); used_edit_state := SOME id; start_parent_checks parents; execute (SOME resume)))
                             handle HolbuildSavedPoint.Unavailable _ => (record_modules (); replay ())
                           end
                   end

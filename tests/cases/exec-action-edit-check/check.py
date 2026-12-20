@@ -66,7 +66,7 @@ def build(seed, cache="worker", expected=0, options=()):
 
 
 def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
-                     on_registered, on_failure, on_prepare):
+                     on_registered, on_failure, on_point, on_prepare):
     with listener.accept()[0] as connection, connection.makefile("rb") as frames:
         connection.settimeout(30)
 
@@ -82,9 +82,13 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
             registered = json.loads(payload)
             on_registered()
             tag, payload = next_frame(b"S" if refuse_build else b"A")
-        while tag == b"edit-failure":
-            assert on_failure is not None, payload
-            on_failure(json.loads(payload))
+        while tag in (b"edit-failure", b"edit-point-ready"):
+            if tag == b"edit-failure":
+                assert on_failure is not None, payload
+                on_failure(json.loads(payload))
+            else:
+                assert on_point is not None, "worker did not advertise edit-point-ready"
+                on_point(json.loads(payload))
             tag, payload = next_frame()
         if worker_failure:
             assert tag == b"status" and payload == b"failed", (tag, payload)
@@ -99,6 +103,9 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
             return result, None, registered
 
         tag, payload = next_frame()
+        if tag == b"edit-probes-ready":
+            assert result["verdict"] == "failed" and result["handles"]
+            tag, payload = next_frame()
         if tag == b"prepare-edit":
             assert on_prepare is not None, payload
             on_prepare(json.loads(payload))
@@ -108,9 +115,6 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
             assert tag == b"edit-publication", (tag, payload)
             publication = json.loads(payload)
             tag, payload = next_frame()
-        if tag == b"edit-probes-ready":
-            assert result["verdict"] == "failed" and result["handles"]
-            tag, payload = next_frame()
         assert tag == b"status" and payload == b"completed", (tag, payload)
         connection.sendall(b"A")
         return result, publication, registered
@@ -119,7 +123,7 @@ def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure,
 def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: None, record=None,
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
          check_failed_point_timing=False, goal_differences=False, on_registered=lambda: None, request_extra=b"", on_failure=None,
-         on_prepare=None, prepare=True):
+         on_point=None, on_prepare=None, prepare=True):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -140,6 +144,10 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                "HOLBUILD_COMMAND_RECORD": str(work / "command.json"), "TMPDIR": str(WORKER_TMP)}
         if on_prepare is not None:
             env["HOLBUILD_REMOTE_EDIT_PREPARATION"] = "1"
+        if on_point is not None:
+            env["HOLBUILD_EDIT_POINT_READY"] = "1"
+        else:
+            env.pop("HOLBUILD_EDIT_POINT_READY", None)
         if check_failed_point_timing or refuse_build:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
             env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
@@ -150,7 +158,8 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         ) as process:
             try:
                 result, publication, registered = read_edit_frames(
-                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered, on_failure, on_prepare,
+                    listener, process, on_verdict, lose_worker, worker_failure, refuse_build, on_registered, on_failure,
+                    on_point, on_prepare,
                 )
                 if lose_worker:
                     return result
@@ -980,11 +989,24 @@ for path in (scan_objects / "CTheory.ui", scan_objects / ".hol/objs/CTheory.ui")
     path.unlink(missing_ok=True)
 scan_source = ORIGINAL.replace(b"original failure", b"first scanned failure").replace(
     b"if false then load", b"if true then load",
-)
+).replace(b"Theorem edited:", b"val first_checked = ref false;\n\nTheorem edited:")
 scan_reports = []
+scan_points = []
+
+
+def scan_point(frame):
+    assert frame["failure_index"] == len(scan_points) < len(scan_reports), frame
+    tags = dict(field.split("=", 1) for field in frame["handle"].split("\t")[1:])
+    assert tags["state"] == "saved" and tags["decl"] == scan_reports[frame["failure_index"]]["theorem"], tags
+    generation = ROOT / "scan" / "checkpoint-store" / tags["family"] / f"{tags['point']}.{tags['gen']}.gen"
+    assert generation.is_file(), generation
+    scan_points.append(tags["kind"])
+
+
 scan = edit(
     scan_source + additional, b, "scan", goal_differences=True,
     request_extra=b"scan_failures=5\n", on_failure=scan_reports.append,
+    on_point=scan_point,
 )
 assert scan["verdict"] == "failed" and scan["scan_stop"] == "end_of_file", scan
 assert [(row["theorem"], row["assumed"]) for row in scan_reports] == [
@@ -994,6 +1016,17 @@ assert scan["additional_failures"] == scan_reports[1:], scan
 assert "holbuild goal 2 of 2:" in scan_reports[-1]["goal_log"], scan_reports[-1]
 assert "holbuild goal 1 of 2:" not in scan_reports[-1]["goal_log"], scan_reports[-1]
 assert scan["handles"]
+assert scan_points == ["failed", "scan-failed", "scan-failed"], scan_points
+
+ordinary_source = (scan_source + additional).replace(
+    b'FAIL_TAC "first scanned failure"', b"(fn goal => (first_checked := true; simp[] goal))",
+).replace(
+    b'MP_TAC edited >> FAIL_TAC "second failure"',
+    b'(fn goal => if !first_checked then FAIL_TAC "ordinary second failure" goal '
+    b'else FAIL_TAC "reused diagnostic assumption" goal)',
+)
+ordinary_edit = edit(ordinary_source, b, "scan", previous=scan_source + additional)
+assert ordinary_edit["verdict"] == "failed" and "ordinary second failure" in ordinary_edit["detail"], ordinary_edit
 
 diagnostic = f'\nval _ = print "Cannot find file {scan_objects}/CTheory.ui\\n";\n'.encode()
 after_failure_reports = []
