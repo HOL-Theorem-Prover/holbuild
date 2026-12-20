@@ -406,12 +406,8 @@ fun under_lock path f =
 fun remove_record_if_unchanged path text =
   if ((Base.read_text path = text) handle _ => false) then Base.remove_file path else ()
 
-fun local_record_key index_key NONE = index_key
-  | local_record_key index_key (SOME checkout) =
-      HolbuildHash.string_sha256 (index_key ^ "\ncheckout=" ^ checkout ^ "\n")
-
 fun prefix_hint_path store checkout action =
-  Path.concat (Path.concat (store, ".preloads"), local_record_key (shared_index_key "" action) checkout)
+  Path.concat (Path.concat (store, ".preloads"), CheckpointStorage.local_record_key (shared_index_key "" action) checkout)
 
 fun prefix_record_fields {theory, deps, root, heap} =
   [("theory", theory), ("deps", deps), ("root", root), ("heap", heap), ("kind", "failed_prefix")]
@@ -522,12 +518,11 @@ struct
                  deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
                  prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list}
 
-  fun with_slot cache checkout {package, relative_path} f =
+  fun with_slot cache checkout source f =
     let
       val store = CheckpointStorage.share_store cache
       val indexes = CheckpointStorage.checked_index_store store
-      val identity = local_record_key
-        (HolbuildHash.string_sha256 (KV.render ["package=" ^ package, "path=" ^ relative_path])) checkout
+      val identity = CheckpointStorage.checked_index_identity checkout source
       val family = CheckpointStorage.checked_index_prefix ^ identity
       val path = Path.concat (Path.concat (indexes, family), "current")
     in
@@ -1226,7 +1221,7 @@ fun shared_context heap_only checkout cache checkpoint_root tc root policy (acti
     val index_key = shared_index_key heap_key action
   in
     {store = CheckpointStorage.share_store cache, checkpoint_root = checkpoint_root,
-     heap_key = heap_key, index_key = index_key, record_key = local_record_key index_key checkout,
+     heap_key = heap_key, index_key = index_key, record_key = CheckpointStorage.local_record_key index_key checkout,
      standalone_key = shared_standalone_key heap_key action,
      prefix_hint = prefix_hint_path (CheckpointStorage.share_store cache) checkout action,
      base_state = FS.fullPath (HolbuildToolchain.base_state tc),

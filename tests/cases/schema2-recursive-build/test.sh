@@ -32,7 +32,7 @@ cleanup() {
   cleanup_temp_dir "$tmpdir" "$1"
 }
 trap 'cleanup "$?"' EXIT
-use_case_cache "$tmpdir/cache"
+export HOLBUILD_CACHE=$tmpdir/cache
 
 fail() { echo "$*" >&2; exit 1; }
 record_regression_failure() { regression_failures+=("$*"); echo "$*" >&2; }

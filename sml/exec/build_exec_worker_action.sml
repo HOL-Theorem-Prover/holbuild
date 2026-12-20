@@ -767,6 +767,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep blob file " ^ file ^ ": " ^ msg)
         | _ => ()
     val hydrate_source = Option.map (fn ({file, source, ...} : Edit.request) => (file, source)) edit_request
+    val trace_edit = isSome edit andalso isSome (OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_TRACE")
+    fun trace_edit_result () = trace_edit andalso isSome (!edit_verdict)
+    fun time_edit event f =
+      if trace_edit_result () then Json.edit_check_timed event f else f ()
     fun keep_edit_source ({file = hash, source, ...} : Edit.request) =
       let
         val file = HolbuildTempPath.temporary "edit-source"
@@ -896,7 +900,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
     val used_edit_state = ref (NONE : string option)
 
     fun edit_result verdict decline detail =
-      Option.app (fn ({request, admit_ms, emit} : Edit.observer) =>
+      Option.app (fn ({request, admit_ms, emit, ...} : Edit.observer) =>
         if !edit_answered then () else
           let
             val rows = getOpt (Option.map (#executions o #1) (!edit_verdict), "")
@@ -945,7 +949,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 Json.json_optional_string_field "action" (if !input_key = "" then NONE else SOME (!input_key))) ^ "}"
 
           in
-            emit "edit-result" body;
+            time_edit "verdict" (fn () => emit "edit-result" body);
             edit_answered := true;
             if verdict = "passed" then edit_passed_at := SOME (Time.now ()) else ()
           end) edit
@@ -1076,7 +1080,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             emit "edit-build" ("{" ^ String.concatWith ","
               [Json.json_string_field "input_key" (#input_key spec), Json.json_string_field "spec_sha256" hash] ^ "}");
             store_edit_spec := (fn () => with_spec (require o HolbuildCache.publish_blob cache));
-            publish_edit_spec := publish
+            publish_edit_spec := (fn () => time_edit "edit_spec_remote" publish)
           end) edit
         (* Names the build log, so only once the names are known safe. *)
         val _ = target := (#package spec, #logical spec)
@@ -1276,7 +1280,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                              {token = SOME token, on_lease = fn await => await_lease := await,
                               child_time = child_time, tools = Option.map tool_path (#tool_cache spec),
                               scratch = map scratch_path (#scratch_inputs spec), ready = Option.map Cache.PrefixFailure ready, missing_loads = true, monitor = NONE}
-                             observation tc Cache.theory_child_oom_score stage stage prepare "holbuild-build.log"
+                             observation tc Cache.theory_child_oom_score stage stage prepare Base.script_build_log_file
                              (SOME (Checkpoints.current_build_log (Checkpoints.current_log_dir root (#package spec) (#logical spec))))
                              "hol run failed while building theory script"))
                       fun stop () =
@@ -2090,36 +2094,48 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         end
                 fun finish false = ()
                   | finish true =
-                      (Shared.Checked.with_slot cache checkout identity publish
+                      (time_edit "checked_index" (fn () => Shared.Checked.with_slot cache checkout identity publish)
                        handle e => Base.warn ("could not retain checked states: " ^ General.exnMessage e))
-                val _ = Checkpoints.lease_store_family store family
-                val _ = Option.app (Checkpoints.lease_store_family store) previous
-                  handle e => (Checkpoints.release_store_family store family; raise e)
+                fun publish_points () = time_edit "probe_state_remote" (fn () =>
+                  HolbuildRemoteCallState.publish trace_edit remote tc
+                    {store = store, family = family, handles = handles, stop = check_cancelled})
+                fun report_ready emit offered =
+                  if null offered then ()
+                  else if offered <> handles then Base.warn "the saved edit probe points differ from the verdict"
+                  else
+                    ((time_edit "edit_spec_local" (!store_edit_spec);
+                      time_edit "probes_ready" (fn () => emit "edit-probes-ready" ""))
+                     handle Thread.Interrupt => raise Thread.Interrupt
+                          | e => (check_cancelled ();
+                                  Base.warn ("could not ready edit probe points: " ^ General.exnMessage e)))
+                fun publish_spec offered =
+                  if null offered then ()
+                  else
+                    ((!publish_edit_spec) ()
+                     handle Thread.Interrupt => raise Thread.Interrupt
+                          | e => (check_cancelled ();
+                                  Base.warn ("could not publish the edited action spec: " ^ General.exnMessage e)))
+                fun retain_build () =
+                  let
+                    val _ = Checkpoints.lease_store_family store family
+                    val _ = Option.app (Checkpoints.lease_store_family store) previous
+                      handle e => (Checkpoints.release_store_family store family; raise e)
+                    val _ = publish_points () handle e => (release (); raise e)
+                  in
+                    pending_checked := (fn accepted =>
+                      (finish accepted handle e => (release (); raise e)) before release ())
+                  end
               in
-                (let
-                   val points = {store = store, family = family, handles = handles, stop = check_cancelled}
-                   fun report_ready emit offered =
-                     if null offered then ()
-                     else if offered <> handles then Base.warn "the saved edit probe points differ from the verdict"
-                     else
-                       (((!store_edit_spec) (); emit "edit-probes-ready" "")
-                        handle Thread.Interrupt => raise Thread.Interrupt
-                             | e => (check_cancelled ();
-                                     Base.warn ("could not ready edit probe points: " ^ General.exnMessage e)))
-                   fun publish_spec () =
-                     ((!publish_edit_spec) ()
-                      handle Inputs.ActionFailed (_, msg) => Base.warn msg
-                           | HolbuildRemoteCache.Unavailable msg => Base.warn msg)
-                 in
-                   (case (edit, !edit_verdict) of
-                        (SOME {emit, ...}, SOME (({failure = SOME _, handles = offered, ...}, _))) =>
-                          (report_ready emit offered; if null offered then () else publish_spec ())
-                      | _ => ());
-                   HolbuildRemoteCallState.publish remote tc points
-                 end handle e => (release (); raise e));
-                pending_checked := (fn accepted =>
-                  (finish accepted before release ())
-                  handle e => (release (); raise e))
+                case (edit, !edit_verdict) of
+                    (NONE, _) => retain_build ()
+                  | (SOME {emit, ...}, SOME (({failure, handles = offered, ...}, _))) =>
+                      if not (!edit_answered) orelse !cancelled then ()
+                      else pending_checked := HolbuildEditCheckPublication.stage
+                        {store = store, family = family, previous = previous,
+                         ready = fn () => if isSome failure then report_ready emit offered else (),
+                         write = fn () => finish true,
+                         publish = fn () => (if isSome failure then publish_spec offered else (); publish_points ())}
+                  | _ => ()
               end)
             fun reset_checked () =
               (finish_checked false; active_child := NONE; preload_timing := NONE;
@@ -2232,7 +2248,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                      then SOME (emit "edit-point-ready" o Json.json_fields) else NONE}) edit)
                 early_failure (if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE) true policy tc
                 root (getOpt (checkout, root)) checkpoint_root base_context resume action
-                {original_source = original_source, script_source = source_text} checkpoints
+                {original_source = original_source, script_source = source_text, completion_checkout = checkout} checkpoints
             fun edit_run (request : Edit.request) =
               let
                 fun replay () = execute (SOME Actions.ReplayEdit)
@@ -2291,6 +2307,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                  raise e)
           in
             finish_deps_heap_phases ();
+            (* The resumed run has released its module-store pin. *)
+            (if isSome edit then finish_checked (not (!cancelled)) else ());
             tools_first := (fn () => if !cancelled orelse ProofSetup.checks_only policy then ()
                                     else publish_tools (!HolbuildActionSandbox.child_completed));
             claim_heap := claim_heap_upload;
@@ -2305,7 +2323,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             metadata
           end
           handle Base.Error msg => child_failure NONE msg
-               | Base.ErrorWithDebugArtifacts (msg, {scan, ...}) => child_failure scan msg)
+               | Base.BuildFailure {message, artifacts, ...} => child_failure (#scan artifacts) message)
           handle e => build_failure e
         val _ = peak := Diagnostics.peak_rss_mb stage
         val cutoff =
@@ -2914,7 +2932,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         val _ = Actions.pending_checkpoint_published := false
         (* Tests pause pending uploads separately from other deferred work. *)
         val _ = Actions.test_pause (if Option.isSome pending then "HOLBUILD_TEST_PUBLISH_PAUSE" else "HOLBUILD_TEST_DEFERRED_PAUSE")
-        val _ = publish_deferred ()
+        val _ = time_edit "deferred_publish" publish_deferred
         val _ = Shared.release_heap_claim remote
         val _ = !drop_staged_heap ()
         val _ =
@@ -2927,11 +2945,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                  end
                  handle e => Base.warn ("could not report the upload's end: " ^ General.exnMessage e))
             | _ => ()
-        val _ = publish_tools_now ()
+        val _ = time_edit "deferred_tools" publish_tools_now
         val _ = Actions.drop_heap_snapshot () handle _ => ()
-        val writer = if !cancelled then NONE else Option.mapPartial stage_writer (!write_modules)
+        val writer = time_edit "writer_stage" (fn () =>
+          if !cancelled then NONE else Option.mapPartial stage_writer (!write_modules))
       in
-        empty_root ();
+        time_edit "empty_root" empty_root;
         (t0, writer)
       end
     fun run_locked () =
@@ -2951,10 +2970,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                val _ = if not (!edit_answered) andalso not (!cancelled) then
                          Option.app decline_input normal_failure
                        else ()
-               val _ = finish_checked (!edit_answered andalso not (!cancelled) andalso
-                 (isSome (!edit_passed_at) orelse
-                  (case normal_failure of NONE => true | SOME (kind, _) => final_failure kind)))
-               val _ = if !cancelled then () else edit_publication normal_failure
+               val _ = finish_checked (!edit_answered andalso not (!cancelled))
+               val _ = if !cancelled then () else time_edit "edit_publication" (fn () => edit_publication normal_failure)
              in (normal_failure, NONE) end
            else report_outcome status normal_failure)
           handle e => (finish_checked false; Shared.release_heap_claim remote; raise e)
@@ -2963,7 +2980,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
         (failure, t0, writer)
       end
     val (failure, t0, writer) = HolbuildCacheMaintenance.with_action_root_lock cache run_locked
-    val _ = close_record_locks ()
+    val _ = time_edit "action_unlocked" close_record_locks
+    val _ = if !edit_answered andalso not (!cancelled) then Option.app (fn {complete, ...} => complete ()) edit else ()
+    val tail_start = if trace_edit_result () then Time.toMicroseconds (Time.now ()) else 0
     (* "busy" means an earlier action still holds the post-result lock.
        "cancelled" means the worker stopped this action. "unscheduled" means no
        writer was staged: outputs were unvalidated, HOL lacked support,
@@ -3015,6 +3034,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
               {cache = cache, remote = remote, hints = hints, deadline = Time.+ (finished, Modules.module_writer_budget),
                cancelled = fn () => !cancelled, attempt = attempt_id}
         | _ => ()
+    val _ = if trace_edit_result () then Json.edit_check_timing "post_result_tail" tail_start else ()
   in
     case failure of
         NONE => 0

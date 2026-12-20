@@ -47,7 +47,7 @@ expose = ["cache_discovery_token"]
 
 [[interfaces]]
 from = ["remote_exec.cache"]
-expose = ["blob_key", "cache_nodes", "node_identity", "preferred_identities", "ranked_nodes"]
+expose = ["cache_nodes", "node_identity", "preferred_identities", "ranked_nodes"]
 
 [[interfaces]]
 from = ["remote_exec.formats"]

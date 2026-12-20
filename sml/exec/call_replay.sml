@@ -65,8 +65,8 @@ fun with_checked_anchors check store family contexts run =
         val launched = ref false
         fun unavailable error = if !launched then raise error else NONE
       in
-        SOME (HolbuildSavedPoint.with_modules check NONE (rev restored) (Checked.state_modules state)
-          (fn () => (launched := true; run state restored deps_heap)))
+        SOME (HolbuildSavedPoint.with_pinned_modules check NONE (rev restored) (Checked.state_modules state)
+          (fn pinned_stores => (launched := true; run pinned_stores state restored deps_heap)))
         handle RestoreFailed => NONE
              | e as HolbuildSavedPoint.Unavailable _ => unavailable e
              | e as HolbuildFileLock.Error _ => unavailable e
@@ -198,12 +198,12 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
     val start = Path.concat (stage, Base.script_start_file)
     val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
     val generated = Path.concat (stage, Base.generated_script_file)
-    fun run boundary chain deps_heap =
+    fun run pinned_stores boundary chain deps_heap =
       let
         val _ = check ()
         val _ = Base.write_plain_preload (map (Base.theory_load_line root) (#loads action)) preload
         val _ = Base.write_text generated
-          (Setup.instrumented_source NONE policy true (SOME timeout) (#source_name action)
+          (Setup.instrumented_source NONE policy NONE true (SOME timeout) (#source_name action)
              source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations)
         val restore =
           if null chain then "val _ = use " ^ TC.sml_string preload ^ ";\n"
@@ -225,7 +225,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
               val publish_chain = Actions.checkpoint_publisher store family (TC.base_state tc)
               val ancestry = {restored = rev chain, deps_heap = deps_heap}
               val _ = List.app (Actions.publish_probe_handle store family publish_chain ancestry points) lines
-              val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc
+              val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc pinned_stores
                 {store = store, family = family, handles = lines, stop = check} attempt) remote
             in lines end
       in launch {directory = stage, state = TC.base_state tc, chain = chain,
@@ -236,7 +236,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         val present = OS.FileSys.isDir resident_root handle OS.SysErr _ => false
       in
         case if present then cutoff else NONE of
-            NONE => run 0 [] NONE
+            NONE => run [] 0 [] NONE
           | SOME cone =>
               let
                 val heap_key = Shared.shared_heap_key tc resident_root action
@@ -246,19 +246,21 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                 fun retained slot (record : Checked.record) =
                   if #source_hash record <> file then NONE
                   else with_checked_anchors check store (#family record) (Checked.replay_contexts slot record identity)
-                    (fn state => fn restored => fn deps_heap =>
-                      TC.time_phase "call-replay-context" (fn () => run (#boundary state) (rev restored) deps_heap))
+                    (fn pinned_stores => fn state => fn restored => fn deps_heap =>
+                      TC.time_phase "call-replay-context" (fn () => run pinned_stores (#boundary state) (rev restored) deps_heap))
                 fun from_deps () =
                   let
                     val base = Cache.toolchain_base_context tc
                     val path = Storage.deps_loaded_path (Actions.action_checkpoint_base checkpoints action) deps
                     val location = Local.host_heap_location store (Shared.checked_preload_family heap_key)
+                    val module_store = Base.module_store tc
+                    val run_from_deps = run [module_store] 0
                   in
-                    HolbuildCache.with_module_store_pin (Base.module_store tc) check (fn () =>
+                    HolbuildCache.with_module_store_pin module_store check (fn () =>
                       case Local.restore_local_heap ignore location base checkpoints action of
-                          SOME _ => (TC.time_phase "call-replay-deps" (fn () => run 0 (rev (Actions.saved_chain [] path)) (SOME path))
-                                     handle RestoreFailed => run 0 [] NONE)
-                        | NONE => run 0 [] NONE)
+                          SOME _ => (TC.time_phase "call-replay-deps" (fn () => run_from_deps (rev (Actions.saved_chain [] path)) (SOME path))
+                                     handle RestoreFailed => run_from_deps [] NONE)
+                        | NONE => run_from_deps [] NONE)
                   end
               in
                 if placeholders then from_deps ()
@@ -351,7 +353,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
             val _ = Base.remove_file timing
             val _ = Base.remove_file restored_ok
             val _ = Base.write_text generated
-              (Setup.instrumented_source NONE policy false (SOME timeout) (#source_name action)
+                  (Setup.instrumented_source NONE policy NONE false (SOME timeout) (#source_name action)
                 (String.substring (source, 0, boundary)) before_byte
                 (List.filter (fn cp => #boundary cp <= boundary) theorem_checkpoints) []
                 (List.filter (fn t => #boundary t <= boundary) termination_diagnostics)
@@ -451,7 +453,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
                       val anchors = List.filter (fn state => #boundary state <= #start declaration) contexts
                     in
                       case with_checked_anchors (fn () => ()) store (#family record) anchors
-                        (fn state => fn restored => fn deps_heap =>
+                        (fn _ => fn state => fn restored => fn deps_heap =>
                           run_one slot declaration restored deps_heap (#boundary state)) of
                           SOME result => result
                         | NONE => from_deps ()

@@ -101,8 +101,9 @@ fun memo_by cache arg f () =
   end
 
 fun resolve_poly_executable poly =
-  let val path = trim (command_output ("command -v " ^ quote poly))
-  in FS.fullPath path end
+  case HolbuildToolchainProbeCache.resolve_executable poly of
+      SOME path => path
+    | NONE => FS.fullPath (trim (command_output ("command -v " ^ quote poly)))
 
 val poly_executable_path = memo_by (ref NONE) poly_command resolve_poly_executable
 
@@ -113,18 +114,24 @@ local
 val track_poly = ref false
 val version_probe = memo_by (ref NONE) poly_command (fn poly =>
   let
+    val executable = HolbuildToolchainProbeCache.resolve_executable poly
     val observed = if !track_poly then
         let val path = poly_executable_path ()
         in Option.map (fn stamp => (path, stamp)) (HolbuildStatCache.regular_ident path) end
       else NONE
-    val run = HolbuildSpawn.run {program = poly, args = ["-v"], stderr = HolbuildSpawn.Merge}
+    fun probe () =
+      let val run = HolbuildSpawn.run {program = poly, args = ["-v"], stderr = HolbuildSpawn.Merge}
+      in checked_poly_version poly (HolbuildSpawn.succeeded run) (#output run) end
+    val version =
+      case executable of
+          SOME path => HolbuildToolchainProbeCache.poly_version path probe
+        | NONE => probe ()
     val selection = Option.mapPartial (fn (path, stamp) =>
       if resolve_poly_executable poly = path andalso HolbuildStatCache.regular_ident path = SOME stamp
       then SOME (path, stamp) else NONE) observed
       handle Error _ => NONE | OS.SysErr _ => NONE
   in
-    {version = checked_poly_version poly (HolbuildSpawn.succeeded run) (#output run),
-     selection = selection}
+    {version = version, selection = selection}
   end)
 in
 fun track_poly_selection () = track_poly := true
@@ -498,6 +505,17 @@ val write_file = HolbuildFileUtil.write_text
 val held_usage_leases = ref ([] : (string * HolbuildFileLock.t) list)
 
 fun holds_usage_lease k = List.exists (fn (held, _) => held = k) (!held_usage_leases)
+
+fun exact_key_cache_path holdir variant =
+  let
+    val k = Path.file (Path.dir holdir)
+  in
+    if holds_usage_lease k andalso path_exists (ok_for_key k) andalso
+       FS.fullPath holdir = FS.fullPath (holdir_for_key k) then
+      SOME (Path.concat (analysers_dir_for_key k, ".exact-key/" ^ variant))
+    else NONE
+  end
+  handle OS.SysErr _ => NONE
 
 fun hold_usage_lease_using acquire k =
   if holds_usage_lease k then ()
