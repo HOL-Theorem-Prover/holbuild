@@ -421,7 +421,7 @@ type action_change =
   {key : string, theory : string, state : string, failure : string option, log : string option,
    detail : string option, rebuilt : LargeInt.int option, previous_execution_log : string option}
 
-fun action_rebuilt line =
+fun action_log_metadata done line =
   let
     val input = JSONParser.openString line
     val event = (JSONParser.parse input handle Fail _ => JSON.NULL) before JSONParser.close input
@@ -430,11 +430,13 @@ fun action_rebuilt line =
                SOME (_, value) => value
              | NONE => JSON.NULL)
       | field _ _ = JSON.NULL
-  in
-    case field "rebuilt" (field "timings" event) of
-        JSON.INT rebuilt => SOME rebuilt
-      | _ => NONE
-  end
+    val rebuilt =
+      if done then
+        (case field "rebuilt" (field "timings" event) of JSON.INT value => SOME value | _ => NONE)
+      else NONE
+    val previous =
+      case field "previous_execution_log_sha256" event of JSON.STRING sha => SOME sha | _ => NONE
+  in (rebuilt, previous) end
 
 (* Follows a batch's event stream until the batch finishes, printing state
    changes and new memory retries, and passing changed actions to on_change.
@@ -520,12 +522,14 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
               val _ = Option.app (fn heap => with_heap_keys (fn () => heap_keys := Binarymap.insert (!heap_keys, key, heap)))
                         (json_string_field "heap_key" line)
               val raw_state = json_string_field "state" line
-              val rebuilt = if raw_state = SOME "done" then action_rebuilt line else NONE
+              val done = raw_state = SOME "done"
+              val (rebuilt, previous_execution_log) =
+                if done orelse Option.isSome (HolbuildStatus.find_substring "\"previous_execution_log_sha256\"" line)
+                then action_log_metadata done line else (NONE, NONE)
               val reported_state = if rebuilt = SOME 0 then SOME "cached" else raw_state
               val state = Option.getOpt (reported_state, "")
               val failure = json_string_field "last_failure" line
               val log = json_string_field "log_sha256" line
-              val previous_execution_log = json_string_field "previous_execution_log_sha256" line
               val previous = Binarymap.peek (!states, key)
               val state_changed = Option.map (fn (_, (s, _, _), _) => s) previous <> SOME state
               val status = (state, failure, log)

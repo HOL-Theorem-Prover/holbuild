@@ -2,14 +2,14 @@
 """List half-budget proof steps from execution logs, preserving missing coverage."""
 
 import argparse
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -50,8 +50,6 @@ def read_log(name: str, path: Path) -> Execution:
 
 
 def read_batches(paths: list[Path], cache_url: str, curl_config: Path | None) -> list[Execution]:
-    # A later execution supersedes the same key's earlier log; a cache hit
-    # without a log must not hide an original execution we were also given.
     logs: dict[tuple[str, str], str | None] = {}
     for path in paths:
         batch = json.loads(path.read_text())
@@ -59,9 +57,25 @@ def read_batches(paths: list[Path], cache_url: str, curl_config: Path | None) ->
             raise ValueError(f"{path}: batch has not finished ({batch['state']})")
         for action in batch["actions"]:
             key = (action["theory"], action["input_key"])
-            sha = action.get("log_sha256")
-            if sha is not None or key not in logs:
+            field = "log_sha256"
+            executed = False
+            match action:
+                case {"timings": {"rebuilt": 0}}:
+                    field = "previous_execution_log_sha256"
+                case {"timings": {"rebuilt": 1}}:
+                    executed = True
+            try:
+                sha = action[field]
+            except KeyError:
+                sha = None
+            if sha is not None or executed or key not in logs:
                 logs[key] = sha
+    return fetch_batch_logs(logs, cache_url, curl_config)
+
+
+def fetch_batch_logs(
+    logs: dict[tuple[str, str], str | None], cache_url: str, curl_config: Path | None,
+) -> list[Execution]:
     results = []
     with tempfile.TemporaryDirectory(prefix="holbuild-step-logs-") as tmp:
         log_path = Path(tmp) / "build.log"
@@ -75,7 +89,7 @@ def read_batches(paths: list[Path], cache_url: str, curl_config: Path | None) ->
             if curl_config is not None:
                 command += ["--config", str(curl_config)]
             command += ["--output", str(log_path), cache_url.rstrip("/") + "/cas/" + sha]
-            fetched = subprocess.run(command, capture_output=True, text=True)
+            fetched = subprocess.run(command, check=False, capture_output=True, text=True)
             if fetched.returncode:
                 results.append(Execution(f"{name}@{key}", False, [],
                                          f"curl exited {fetched.returncode}: {fetched.stderr.strip()}"))

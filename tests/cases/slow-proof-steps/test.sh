@@ -61,6 +61,10 @@ if [[ $url == */cas/000* ]]; then
   echo 'curl: (22) The requested URL returned error: 404' >&2
   exit 22
 fi
+if [[ $url == */cas/333* ]]; then
+  printf 'holbuild: cone journal\n' > "$out"
+  exit 0
+fi
 cp "$HOLBUILD_TEST_STEP_LOG" "$out"
 SH
 chmod +x "$tmpdir/bin/curl"
@@ -81,3 +85,18 @@ require_grep '^after@after' "$tmpdir/fetched.tsv"
 require_grep 'timings unavailable: missing@missing (curl exited 22:' "$tmpdir/fetched-coverage.log"
 require_grep 'timings unavailable: cached@cached' "$tmpdir/fetched-coverage.log"
 require_grep '2/4 logs instrumented' "$tmpdir/fetched-coverage.log"
+
+cat > "$tmpdir/batch-retry.json" <<'JSON'
+{"state":"done","actions":[
+  {"theory":"before","input_key":"before","state":"done","timings":{"rebuilt":1},"log_sha256":null},
+  {"theory":"after","input_key":"after","state":"done","timings":{"rebuilt":0},"log_sha256":"3333333333333333333333333333333333333333333333333333333333333333"},
+  {"theory":"reattached","input_key":"reattached","state":"done","timings":{"rebuilt":0},"log_sha256":"3333333333333333333333333333333333333333333333333333333333333333","previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}
+]}
+JSON
+PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
+  --batch "$tmpdir/batch-fetch.json" --batch "$tmpdir/batch-retry.json" --cache-url https://unused.example.org \
+  > "$tmpdir/retry.tsv" 2> "$tmpdir/retry-coverage.log"
+require_no_grep '^before@before' "$tmpdir/retry.tsv"
+require_grep '^after@after' "$tmpdir/retry.tsv"
+require_grep '^reattached@reattached' "$tmpdir/retry.tsv"
+require_grep '^timings unavailable: before@before' "$tmpdir/retry-coverage.log"

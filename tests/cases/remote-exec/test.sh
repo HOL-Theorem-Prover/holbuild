@@ -1907,7 +1907,7 @@ for completion in hashless replaced cached legacy-peer attached-cache; do
         record_action "$key" rxf:BTheory running null "$first_sha"
         record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' "" rebuilt ;;
       legacy-peer) record_action "$key" rxf:BTheory done null "" ;;
-      attached-cache) record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' "$first_sha" ;;
+      attached-cache) record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' "$first_sha" previous_execution_log_sha256 ;;
       replaced) record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}' "$first_sha" ;;
       *) record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}' ;;
     esac
@@ -2029,13 +2029,16 @@ rm "$state/$batch.events"
 # resubmission: only a done with its own log, from the latest batch that
 # reported the action, marks it. Preserve the first log unless another
 # execution replaces it, including when that execution has no hash.
-stopped_b_sha=$(seed_worker_log "$tmpdir/stopped-target.log" "the partial log from B's deadline-stopped retry")
-for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "hashless done hashless" "deadline done deadline" "refused done refused" "export-error done export-error" "prepare-error done prepare-error"; do
+stopped_b_sha=$(seed_worker_log "$tmpdir/stopped-target.log" "the partial log from B's stopped retry")
+for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "refused done refused" "export-error done export-error" "prepare-error done prepare-error"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   {
     record_action "$key" rxf:BTheory "$first" null "$first_sha"
-    if [[ $name == cancelled-requeue ]]; then
+    if [[ $name == revoked-retry ]]; then
+      record_action "$key" rxf:BTheory waiting null "$first_sha"
+    fi
+    if [[ $name == cancelled-requeue || $name == revoked-retry ]]; then
       record_action "$key" rxf:BTheory cancelled null ""
     fi
     printf '{"type": "batch", "state": "failed", "failure": "resubmit: an action is still missing theory %s after 3 attempts"}\n' "$key"
@@ -2053,6 +2056,15 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
     fi
   } > "$state/b$((n + 2)).events"
+  if [[ $name == revoked-retry ]]; then
+    # The old batch's replay changes once the replacement batch is accepted.
+    {
+      record_action "$key" rxf:BTheory cancelled null "$stopped_b_sha" null "$first_sha"
+      tail -n 1 "$state/b$((n + 1)).events"
+    } > "$state/revoked-retry.events"
+    printf 'if [[ -f %q ]]; then mv %q %q; rm %q; fi\n' \
+      "$state/b$((n + 2)).batch" "$state/revoked-retry.events" "$state/b$((n + 1)).events" "$state/on-submit" > "$state/on-submit"
+  fi
   expected=0
   case $second in
     hashless|deadline) expected=75 ;;
@@ -2082,7 +2094,7 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       continue
       ;;
     deadline)
-      require_grep "the partial log from B's deadline-stopped retry" "$tmpdir/resubmitted-$name.log"
+      require_grep "the partial log from B's stopped retry" "$tmpdir/resubmitted-$name.log"
       cmp "$tmpdir/stopped-target.log" "$project/.holbuild/logs/remote/$stopped_b_sha.log"
       ;;
     refused)
@@ -2180,6 +2192,18 @@ for flag in --force=theory --trace-steps; do
   require_grep 'remote batch did not execute the required theory rxf:BTheory' "$tmpdir/attach-missing.log"
   require_no_grep 'holbuild proof-ir trace:' "$tmpdir/attach-missing.log"
 done
+
+# A cached retry can carry a complete log from a run with tracing off.
+{
+  record_action "$force_a_key" rxf:ATheory done null "$cone_sha" '{"rebuilt":0}' "$force_a_sha"
+  printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
+} > "$state/$parent_batch.events"
+printf 'stale proof trace\n' > "${force_a_log%/*}/proof-trace.log"
+run trace-attached-cache 0 build --remote-exec "$coordinator" --remote-only --attach "$parent_batch" --trace-steps ATheory
+cmp "$tmpdir/finished-ancestor.log" "$force_a_log"
+require_no_file "${force_a_log%/*}/proof-trace.log"
+require_no_grep 'proof step trace log:' "$tmpdir/trace-attached-cache.log"
+rm "$state/$parent_batch.events"
 
 # Requeued actions replace the previous execution's now-evicted log.
 touch "$state/requeue-log"

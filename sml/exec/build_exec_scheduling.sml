@@ -1990,12 +1990,15 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
     fun report (node, traced, path, _) =
       if not traced then ()
       else
-        let val trace = proof_trace_log_path project node
-        in
-          ignore (TheoryCache.preserve_log path trace);
-          Option.app HolbuildStatus.message_stdout (HolbuildTheoryDiagnostics.summarize_trace_steps path);
-          HolbuildStatus.message_stdout ("proof step trace log: " ^ trace ^ "\n")
-        end
+        case HolbuildTheoryDiagnostics.summarize_trace_steps path of
+            NONE => ()
+          | SOME summary =>
+              let val trace = proof_trace_log_path project node
+              in
+                ignore (TheoryCache.preserve_log path trace);
+                HolbuildStatus.message_stdout summary;
+                HolbuildStatus.message_stdout ("proof step trace log: " ^ trace ^ "\n")
+              end
   in
     List.app note_run restored;
     List.app report restored
