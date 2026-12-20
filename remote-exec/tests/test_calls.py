@@ -1891,6 +1891,7 @@ def set_up_edit_tail(monkeypatch: pytest.MonkeyPatch, tail: Path, claim: CallCla
         ("0.15.90", "", True, False, "passed"),
         ("0.15.90", "", True, False, "failed_ready"),
         ("0.15.90", "", True, False, "failed_pending"),
+        ("0.15.90", "", True, False, "lock_unavailable"),
         ("0.15.90", "", True, False, "no_reaper_thread"),
         ("0.15.89", "", True, False, "older"),
     ],
@@ -1994,11 +1995,15 @@ with socket.socket(socket.AF_UNIX) as bridge:
         elif handoff == "failed_ready":
             emit("edit-probes-ready", b"")
         action_lock.close()
+        if handoff == "lock_unavailable":
+            lock_path = Path(action_lock.name)
+            lock_path.unlink()
+            lock_path.mkdir()
         Path(tail).write_text(os.getcwd())
     emit("status", b"completed")
     if tail:
         stop = Path(tail).with_name("stop-tail")
-        deadline = monotonic() + (4 if handoff in {"failed_pending", "older"} else 20)
+        deadline = monotonic() + (4 if handoff in {"failed_pending", "lock_unavailable", "older"} else 20)
         while not stop.exists() and monotonic() < deadline:
             sleep(0.01)
         assert Path("request").is_file()
@@ -2028,7 +2033,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
         rows = await follow(http, call_id)
         if reaper is not None:
             await check_edit_tail(reaper, tail, stop_tail, ready=handoff in {"passed", "failed_ready"})
-            if handoff in {"passed", "no_reaper_thread", "older"}:
+            if handoff in {"passed", "lock_unavailable", "no_reaper_thread", "older"}:
                 frame, publication, terminal = rows
                 assert publication["frame"]["kind"] == "edit-publication"
                 rows = [frame, terminal]

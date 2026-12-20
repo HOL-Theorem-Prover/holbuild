@@ -223,7 +223,7 @@ def released(lock: str) -> bool:
     """The next action needs this lock. Releases before 0.14.94 hold it until exit."""
     try:
         fd = os.open(lock, os.O_RDWR)
-    except FileNotFoundError:
+    except OSError:
         return False
     try:
         fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
