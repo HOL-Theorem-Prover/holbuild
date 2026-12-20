@@ -1729,7 +1729,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               HolbuildTheoryDiagnostics.has_child_parse_error source_file msg orelse
               (HolbuildStatus.json_mode () andalso
                not (isSome (TheoryCache.hol_exit_line TheoryCache.hol_signal_marker msg)) andalso
-               HolbuildTheoryDiagnostics.has_child_hol_exception msg)
+               HolbuildTheoryDiagnostics.has_child_hol_exception build_log)
       then checkpoint_failure_error msg
       else Base.Error msg
     fun check_extra_outputs () =

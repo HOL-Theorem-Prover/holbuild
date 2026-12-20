@@ -942,16 +942,12 @@ fun plan_position_summary path =
              (plan_position_from_text (read_log path))
   handle _ => NONE
 
-val hol_exception_line = String.isPrefix "Exception raised at "
-
-fun has_child_hol_exception text = List.exists hol_exception_line (source_lines text)
-
 fun child_failure_line line =
   String.isPrefix "Couldn't load HOL base-state" line orelse
   String.isPrefix "HOL message:" line orelse
   String.isPrefix "error in " line orelse
   String.isPrefix "Uncaught exception" line orelse
-  hol_exception_line line
+  Option.isSome (find_substring "Exception raised" line)
 
 fun take_n n lines acc =
   if n <= 0 then rev acc
@@ -993,6 +989,12 @@ fun child_failure_excerpt lines =
       | SOME (line, preceding) => SOME (line :: "preceding HOL output:" :: preceding, NONE)
       | NONE => Option.map (fn rest => (raw_excerpt (take_n 12 rest []), statement_location)) failure
   end
+
+fun has_child_hol_exception path =
+  (case child_failure_excerpt (log_lines path) of
+       SOME (line :: _, _) => String.isPrefix "Exception raised at " line
+     | _ => false)
+  handle IO.Io _ => false | OS.SysErr _ => false
 
 fun statement_error_source source_path source_text boundaries {source_name, statement_source_matches}
                            excerpt statement_location =

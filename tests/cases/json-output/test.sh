@@ -80,6 +80,13 @@ cat > "$project/src/BadDefinitionScript.sml" <<'SML'
 Theory BadDefinition
 Ancestors arithmetic
 
+val _ =
+  let val render = !Feedback.ERR_to_string
+  in
+    Feedback.ERR_to_string := fn error =>
+      render error ^ String.concat (List.tabulate (100, fn _ => "continued diagnostic\n"))
+  end;
+
 Definition malformed_def:
   malformed (n:num) = < n
 End
