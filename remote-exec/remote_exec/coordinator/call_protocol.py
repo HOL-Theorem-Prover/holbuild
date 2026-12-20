@@ -27,10 +27,14 @@ __all__ = [
     "Collected",
     "Cursor",
     "CursorAck",
+    "Digest",
     "EditRequest",
     "EditBuild",
     "EditCallReceipt",
     "CallReceiptAttempt",
+    "EditClaimCommitTiming",
+    "EditClaimTiming",
+    "EditPointReady",
     "EditPublication",
     "EditResult",
     "EditStatistics",
@@ -75,10 +79,19 @@ class _Handle(_Identity):
     point: Digest
     gen: Digest | Literal[""] = ""
     state: Literal["saved", "none"]
+    kind: str = ""
+
+    @property
+    def scan_point(self) -> bool:
+        return self.kind == "scan-failed"
+
+    @property
+    def reference(self) -> str | None:
+        return f"{self.point}.{self.gen}" if self.state == "saved" else None
 
     @model_validator(mode="after")
     def saved_has_generation(self) -> "_Handle":
-        if self.state == "saved" and not self.gen:
+        if (self.state == "saved" and not self.gen) or (self.scan_point and self.state != "saved"):
             raise ValueError("saved point has no generation")
         return self
 
@@ -93,6 +106,13 @@ class _Handle(_Identity):
         return cls.model_validate(fields_by_name)
 
     def matches(self, source: str, deps: str) -> bool:
+        if self.scan_point:
+            prefix = "probe-scan-"
+            return (
+                super().matches(source, deps)
+                and self.family.startswith(prefix)
+                and SHA256.fullmatch(self.family[len(prefix) :]) is not None
+            )
         family = f"holbuild-probe-points-v1\ndeps={deps}\nfile={source}\nruntime={self.runtime}\n"
         return super().matches(source, deps) and self.family == "probe-" + sha256(family.encode()).hexdigest()
 
@@ -208,6 +228,16 @@ class CallRequest(BaseModel):
     def attempt(self) -> UUID:
         return self.identity.attempt
 
+    @property
+    def scan_point(self) -> bool:
+        return isinstance(self.identity, _Handle) and self.identity.scan_point
+
+    @property
+    def saved(self) -> _Handle | None:
+        if isinstance(self.identity, _Handle) and self.identity.state == "saved":
+            return self.identity
+        return None
+
     def validate_identity(self) -> None:
         if not self.identity.matches(self.source, self.deps):
             raise CallError("stale_handle", 409)
@@ -244,6 +274,7 @@ class _EditFields(BaseModel, extra="forbid"):
     file: Digest
     source: str
     prepare: Literal["true", "false"]
+    goal_differences: Literal["true", "false"] = "false"
     scan_failures: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
 
 
@@ -334,6 +365,15 @@ class EditResult(BaseModel):
             self._point = handle
 
 
+class EditPointReady(BaseModel):
+    failure_index: Annotated[int, Field(ge=0)]
+    handle: str
+    local_spec: bool = False
+
+    def point(self) -> _Handle:
+        return _Handle.parse(self.handle)
+
+
 class EditBuild(BaseModel):
     input_key: Digest
     spec_sha256: Digest
@@ -408,8 +448,30 @@ class CallTail(CursorAck):
     publication: EditPublication | None = None
     ready_at: datetime | None = None
     saver_hold_end_at: datetime | None = None
+    saver_released_at: datetime | None = None
     phase_ms: CallPhaseMilliseconds | None = None
     detail: str | None = None
+
+
+type _Microseconds = Annotated[int, Field(ge=0)]
+
+
+class EditClaimCommitTiming(BaseModel):
+    control_write_us: _Microseconds
+    claim_response_us: _Microseconds
+    commit_us: _Microseconds
+    total_us: _Microseconds
+
+
+class EditClaimTiming(BaseModel):
+    scan_checkout_us: _Microseconds
+    scan_us: _Microseconds
+    non_winning_us: _Microseconds
+    turn_wait_us: _Microseconds
+    grant_checkout_us: _Microseconds
+    begin_and_lock_us: _Microseconds
+    grant_us: _Microseconds
+    commit: EditClaimCommitTiming | None = Field(default=None, exclude_if=partial(is_, None))
 
 
 class CallReceiptAttempt(BaseModel):
@@ -417,6 +479,7 @@ class CallReceiptAttempt(BaseModel):
     host: str | None
     outcome: str
     leased_seconds: float
+    claim_timing: EditClaimTiming | None = Field(default=None, exclude_if=partial(is_, None))
 
 
 class EditCallReceipt(BaseModel):
@@ -430,6 +493,10 @@ class EditCallReceipt(BaseModel):
     answering_host: str | None
     outputs: TheoryOutputs | None
     attempts: list[CallReceiptAttempt]
+    ready_at: datetime
+    saver_hold_end_at: datetime | None = None
+    saver_released_at: datetime | None = None
+    detail: str | None = None
 
 
 class Collected(CursorAck):

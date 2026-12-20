@@ -1,14 +1,17 @@
 local
   type boundary =
    {boundary: int,
+     binds_smlname: bool,
      in_local: bool,
      kind: string,
      name: string,
      prefix_hash: string,
      proof_attrs: (string * string list) list,
+     proof_body: int * int,
      safe_name: string, tactic_end: int, tactic_start: int, tactic_text: string, theorem_start: int, theorem_stop: int}
   type checkpoint =
    {boundary: int,
+     binds_smlname: bool,
      checkpoint_key: string,
      context_ok: string,
      context_path: string,
@@ -20,6 +23,7 @@ local
      name: string,
      prefix_hash: string,
      proof_attrs: (string * string list) list,
+     proof_body: int * int,
      proof_ir_factories: string option,
      proof_ir_plan: string option,
      safe_name: string,
@@ -30,6 +34,10 @@ local
      checkpoint_key: string,
      context_ok: string,
      context_path: string, definition_start: int, deps_key: string, name: string, prefix_hash: string, safe_name: string}
+  type scan =
+   {directory: string,
+    entry: checkpoint -> {key: string, owner: string} option,
+    groups: (int * {key: string, digest: string, resumes: string list}) list}
   type declaration_scan = {line_pragmas: {col: int option, line: int, offset: int} list, spans: (int * int) list}
   type termination =
    {boundary: int,
@@ -38,6 +46,7 @@ local
      in_local: bool,
      induction: string,
      name: string,
+     proof_body: int * int,
      proof_ir_plan: (string * string) option,
      quote_end: int,
      quote_start: int,
@@ -48,6 +57,7 @@ structure HolbuildTheoryCheckpoints : sig
   type checkpoint = checkpoint
   type declaration_checkpoint = declaration_checkpoint
   type declaration_scan = declaration_scan
+  type scan = scan
   datatype deferral =
     Defer
   | DeferGroup of {labels: string list, resumes: int}
@@ -68,21 +78,22 @@ structure HolbuildTheoryCheckpoints : sig
      probe_points: bool,
      runtime_installed: bool,
      save_checkpoints: bool,
-     scan_failures: real option,
+     scan_failures: scan option,
      share_failed_prefix: bool,
      source: string,
      source_name: string,
      start_offset: int,
      tactic_timeout: real option,
-     termination_repl: string option, terminations: termination list, timeout_marker: string option, trace_all: bool} -> string
+     termination_repl: string option, terminations: termination list, timeout_marker: string option, goal_differences: bool, trace_all: bool} -> string
   val runtime_reinstall_prelude:
    {checkpoint_enabled: bool,
      checkpoint_seconds: real,
      context_checkpoints: bool,
      heavy_tactic_timeout: real option,
      share_failed_prefix: bool,
-     scan_failures: real option,
-     tactic_timeout: real option, termination_repl: string option, timeout_marker: string option, trace_all: bool} -> string
+     scan_failures: scan option,
+     tactic_timeout: real option, termination_repl: string option, timeout_marker: string option, goal_differences: bool, trace_all: bool} -> string
+  val start_scan_proof: scan option -> checkpoint -> string * string
   val save_context_line: bool -> {context_ok: string, context_path: string, label: string} -> string
   val skip_comment: string -> int -> int
   val skip_comment_bounded: string -> int -> int -> int
@@ -96,6 +107,7 @@ type boundary = boundary
 type checkpoint = checkpoint
 type declaration_checkpoint = declaration_checkpoint
 type declaration_scan = declaration_scan
+type scan = scan
 type termination = termination
 
 exception Error of string
@@ -248,7 +260,7 @@ fun declaration_timing_prelude timeout_marker =
      "val _ = HolbuildProbePoints.load (Option.map OS.Path.dir (" ^ option_string_sml timeout_marker ^ "));",
      "val _ = OS.Process.atExit HolbuildProbePoints.finish_declarations;"]
 
-fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, trace_all} =
+fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all} =
   ["val _ = HolbuildProofRuntime.install {checkpoint_enabled = " ^
      (if checkpoint_enabled then "true" else "false") ^
      ", context_checkpoints = " ^ (if context_checkpoints then "true" else "false") ^
@@ -259,13 +271,22 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
      ", timeout_marker = " ^ option_string_sml timeout_marker ^
      ", termination_repl = " ^ option_string_sml termination_repl ^
      ", plan_theorem = NONE : string option" ^
+     ", goal_differences = " ^ Bool.toString goal_differences ^
      ", trace_all = " ^ (if trace_all then "true" else "false") ^
      ", plan_only_marker = NONE : string option};"] @
   (case (scan_failures, timeout_marker) of
-       (SOME seconds, SOME path) =>
-         ["val _ = HolbuildProofRuntime.install_scan " ^
-          HolbuildToolchain.sml_string (OS.Path.concat (OS.Path.dir path, "holbuild-failure-scan")) ^
-          " " ^ Real.toString seconds ^ ";"]
+       (SOME ({directory, groups, ...} : scan), SOME path) =>
+         let
+           fun group (start, {key, digest, resumes}) =
+             "(" ^ Int.toString start ^ ", {key = " ^ HolbuildToolchain.sml_string key ^
+             ", digest = " ^ HolbuildToolchain.sml_string digest ^
+             ", resumes = " ^ HolbuildToolchain.sml_list resumes ^ "})"
+         in
+           ["val _ = HolbuildProofRuntime.install_scan " ^
+            HolbuildToolchain.sml_string (OS.Path.concat (OS.Path.dir path, "holbuild-failure-scan")) ^
+            " " ^ HolbuildToolchain.sml_string directory ^
+            " [" ^ String.concatWith ", " (map group groups) ^ "];"]
+         end
      | _ => [])
 
 (* A process resuming from a heap that holds the save runtime starts its
@@ -376,12 +397,23 @@ datatype deferral =
 | DeferGroup of {labels : string list, resumes : int}
 | DeferResume of {theorem : string, label : string}
 
+fun start_scan_proof scan checkpoint =
+  case Option.mapPartial (fn ({entry, ...} : scan) => entry checkpoint) scan of
+      NONE => ("", "")
+    | SOME {key, owner} =>
+        ("val _ = HolbuildProofRuntime.begin_scan_proof {key = " ^
+         HolbuildToolchain.sml_string key ^ ", owner = " ^
+         HolbuildToolchain.sml_string owner ^ ", resume = " ^
+         Bool.toString (#kind checkpoint = "resume") ^ ", start = " ^
+         Int.toString (#theorem_start checkpoint) ^ "};\n",
+         "val _ = HolbuildProofRuntime.finish_scan_proof ();\n")
+
 (* DEFER: how a pipelined build runs a theorem's proof.  A deferred proof
    keeps its precompiled steps (its factories), so no step is compiled
    after the script has run, where later bindings would shadow the
    theorem's; a theorem without them is not deferred, nor is a group with
    a block without them (build_exec's checkpoint_deferral). *)
-fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas}, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, trace_all, runtime_installed, defer} :
+fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas}, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all, runtime_installed, defer} :
                 {source : string, source_name : string, start_offset : int, checkpoints : checkpoint list,
                  declaration_checkpoints : declaration_checkpoint list,
                  terminations : termination list, declarations : declaration_scan, probe_points : bool, save_checkpoints : bool,
@@ -389,7 +421,8 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  checkpoint_seconds : real,
                  tactic_timeout : real option, heavy_tactic_timeout : real option,
                  timeout_marker : string option,
-                 termination_repl : string option, scan_failures : real option,
+                 termination_repl : string option, scan_failures : scan option,
+                 goal_differences : bool,
                  trace_all : bool,
                  runtime_installed : bool,
                  defer : checkpoint -> deferral}) =
@@ -444,7 +477,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
        timeout_marker = timeout_marker,
        termination_repl = termination_repl,
        scan_failures = scan_failures,
-       trace_all = trace_all}
+       goal_differences = goal_differences, trace_all = trace_all}
     val proof_runtime =
       probe_points orelse not (null active_checkpoints andalso null active_terminations) orelse
       (not (null spans) andalso not (null active_declaration_checkpoints))
@@ -535,11 +568,12 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                     val factories =
                       if in_local orelse not (null (#proof_attrs checkpoint))
                       then #proof_ir_factories checkpoint else NONE
+                    val (begin_record, finish_record) = start_scan_proof scan_failures checkpoint
                   in
-                    emit (begin_theorem_line checkpoint)
+                    emit (begin_record ^ begin_theorem_line checkpoint)
                          "HolbuildProofRuntime.proof_ir_tactic (fn () => ("
                          ("))" ^ factories_arg factories)
-                         "val _ = HolbuildProofRuntime.finish_theorem_declaration();\n"
+                         (finish_record ^ "val _ = HolbuildProofRuntime.finish_theorem_declaration();\n")
                   end
               in
                 case (defer checkpoint, #proof_ir_factories checkpoint) of

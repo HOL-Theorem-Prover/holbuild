@@ -73,7 +73,7 @@ type action_spec =
    proof_steps : bool, tactic_timeout : real option,
    heavy_tactic_timeout : real option option,
    theorem_checkpoints : bool, checkpoint_target : bool, skip_checkpoints : bool, promote_preload : bool,
-   check_only : bool, no_checkpoint_saves : bool, probe_points : bool,
+   check_only : bool, no_checkpoint_saves : bool, probe_points : bool, goal_differences : bool,
    checkpoint_seconds : real, force : bool, trace_steps : bool,
    pipeline : bool, tool_cache : string option, scratch_inputs : string list, source_load_timing : bool,
    install_dependencies_first : bool, action_text : string}
@@ -251,6 +251,7 @@ fun parse_action_spec bundle text : action_spec =
      check_only = optional_bool "check-only" false,
      no_checkpoint_saves = optional_bool "no-checkpoint-saves" false,
      probe_points = optional_bool "probes-may-follow" false,
+     goal_differences = optional_bool "goal-differences" false,
      checkpoint_seconds =
        (case find_option "checkpoint-seconds" of
             SOME v =>
@@ -324,6 +325,7 @@ fun verify_action_spec_for fleet (spec : action_spec) =
     check (#runtime spec = ProofSetup.runtime_identity ()) "spec is for different holbuild runtime sources";
     check (#kernel (#toolchain spec) = "stdknl") "spec is for a tracing kernel";
     check (not (#trace_steps spec) orelse #proof_steps spec) "trace-steps requires proof-steps";
+    check (not (#goal_differences spec) orelse #proof_steps spec) "goal-differences requires proof-steps";
     check (not (#probe_points spec) orelse (#proof_steps spec andalso not (#no_checkpoint_saves spec)))
       "probes-may-follow requires proof-steps and checkpoint saves";
     check (sha256_text (#deps_key spec)) "deps-key is not a SHA-256";
@@ -471,7 +473,8 @@ fun spec_policy (spec : action_spec) =
                     trknl = false,
                     promote_preload = #promote_preload spec,
                     check_only = #check_only spec,
-                    probe_points = #probe_points spec}
+                    probe_points = #probe_points spec,
+                    goal_differences = #goal_differences spec}
   end
 
 fun spec_action_here (spec : action_spec) source_file : Base.theory_action =
@@ -864,8 +867,11 @@ fun remove_resident root (entry as (_, kind)) =
    cutoff and the parent checks; or, when one's .dat hash isn't known
    without its .dat, all are installed and NONE returned, as it is without
    LIGHT. *)
-fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch files (spec : spec_deps) direct mode =
+fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scratch files (spec : spec_deps) direct mode =
   let
+    val count_step = hydrate_step
+    fun trace_step name f = if trace then HolbuildStatus.edit_check_timed name f else f ()
+    fun hydrate_step name f = trace_step name (fn () => count_step name f)
     val light = case mode of Light => true | LightKnown _ => true | _ => false
     val cache = Cache.cache_root ()
     fun library {path, sha256, ...} = {hash = sha256, dst = Base.in_root root path}
@@ -1145,9 +1151,15 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
            else (SOME {records = fn () => records, hints = fn () => !hints} : light_hydration option, !hints))
         else
           let val walked = ref false
+              val first_walk = ref trace
+              fun read_records () =
+                Stats.phase cache_stats Stats.Walk (fn () => restorable_all record stale)
               fun walk () =
                 (if !walked then () else
-                   (Stats.phase cache_stats Stats.Walk (fn () => restorable_all record stale); walked := true);
+                   (if !first_walk then
+                      (first_walk := false; HolbuildStatus.edit_check_timed "hydrecordwalk" read_records)
+                    else read_records ();
+                    walked := true);
                  records)
           in (SOME {records = walk, hints = fn () => !hints}, !hints) end
       end
@@ -1173,8 +1185,8 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
       end
     fun write_files () =
       hydrate_step "hydfiles" (fn () =>
-        (Scheduling.transfer_all fetch_file files;
-         List.app write_lib (#libs spec)))
+        (trace_step "hydblobs" (fn () => Scheduling.transfer_all fetch_file files);
+         trace_step "hydlibmanifests" (fn () => List.app write_lib (#libs spec))))
     (* Every path an item writes: two items sharing one would let a kept
        item stand for files another replaced or removed. *)
     fun claim (path, seen) =
@@ -1290,10 +1302,10 @@ fun hydrate_spec_deps_from cache_stats fetch_blob remote root resident scratch f
     end
   end
 
-fun hydrate_spec_deps stats remote = hydrate_spec_deps_from stats (fetch_spec_blob remote) (SOME remote)
+fun hydrate_spec_deps stats remote = hydrate_spec_deps_from false stats (fetch_spec_blob remote) (SOME remote)
 
 fun hydrate_local_run fetch_blob root resident files spec =
-  ignore (hydrate_spec_deps_from NONE fetch_blob NONE root resident [] files spec (fn () => fn _ => false) Full)
+  ignore (hydrate_spec_deps_from false NONE fetch_blob NONE root resident [] files spec (fn () => fn _ => false) Full)
 
 (* The stems of the project objects the build loads: the ones its preload
    names and, through the libraries among them (a library with a signature
@@ -1329,11 +1341,12 @@ fun hydrate_action_root_with stats (remote, edited_source) root resident (spec :
     fun fetch (request as {hash, dst}) =
       case edited_source of
           SOME (sha, text) =>
-            if hash = sha andalso request = source then Base.write_text dst text
+            if hash = sha andalso request = source
+            then HolbuildStatus.edit_check_timed "hydsource" (fn () => Base.write_text dst text)
             else fetch_spec_blob_from remote request
         | NONE => fetch_spec_blob_from remote request
   in
-    hydrate_spec_deps_from stats fetch remote root resident [own_scratch spec]
+    hydrate_spec_deps_from (isSome edited_source) stats fetch remote root resident [own_scratch spec]
       (source :: map file (#inputs spec)) deps
       (fn () => spec_direct_dep spec) mode
   end

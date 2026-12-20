@@ -1,6 +1,5 @@
 import json
 import socket
-import subprocess
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import suppress
@@ -10,7 +9,6 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from remote_exec.cache import blob_key
 from remote_exec.worker.client import Claim
 
 SPEC = "5" * 64
@@ -21,7 +19,6 @@ RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=
 class Server:
     url: str = ""
     specs: dict[str, str] = field(default_factory=dict)  # under /cas/
-    zstd_specs: dict[str, str] = field(default_factory=dict)  # as 0.15.0 and later write them, compressed under /ac/
     start_memory: list[str] = field(default_factory=list)
     completed: list[str] = field(default_factory=list)  # without the memory lines, which go in ``memory``
     completion_draining: list[str | None] = field(default_factory=list)
@@ -95,15 +92,6 @@ def server() -> Iterator[Server]:
                 self.end_headers()
                 self.wfile.write(b"holbuild-action-spec-v1\n")
                 self.close_connection = True
-                return
-            compressed = {f"/ac/{blob_key(digest)}": spec for digest, spec in state.zstd_specs.items()}
-            if self.path in compressed:
-                body = subprocess.run(["zstd", "-qc"], input=compressed[self.path].encode(), capture_output=True,
-                                      check=True).stdout
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
                 return
             state.spec_reads += self.path.startswith("/cas/")
             spec = state.specs.get(self.path.removeprefix("/cas/"))

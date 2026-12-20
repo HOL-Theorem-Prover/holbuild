@@ -1,7 +1,7 @@
 structure HolbuildRemoteCallState : sig
   val publish_for_attempt : HolbuildRemoteCache.t -> HolbuildToolchain.t ->
-    {store : string, family : string, handles : string list, stop : unit -> unit} -> string -> unit
-  val publish : HolbuildRemoteCache.t -> HolbuildToolchain.t ->
+    string list -> {store : string, family : string, handles : string list, stop : unit -> unit} -> string -> unit
+  val publish : bool -> HolbuildRemoteCache.t -> HolbuildToolchain.t ->
     {store : string, family : string, handles : string list, stop : unit -> unit} -> unit
   val restore : HolbuildRemoteCache.t ->
     {store : string, family : string, reference : string, attempt : string, stop : unit -> unit} -> bool
@@ -12,6 +12,10 @@ struct
 
 structure Actions = HolbuildBuildExecTheoryActions
 structure Modules = HolbuildBuildExecWorkerModules
+structure Verify = HolbuildModuleVerification
+structure ProofSetup = HolbuildBuildExecProofSetup
+structure Scheduling = HolbuildBuildExecScheduling
+structure Path = OS.Path
 structure Base = HolbuildBuildExecBase
 structure Cache = HolbuildRemoteCache
 structure Backend = HolbuildCacheBackend
@@ -24,23 +28,65 @@ val header = "holbuild-shared-probe-generation-v1"
 fun key attempt family reference =
   HolbuildHash.string_sha256 (KV.render [header, attempt, family, reference])
 
-fun publish_using on_error remote tc {store, family, handles, stop} attempt =
+type module_source = {id : string, path : string, digest : string}
+
+fun module_index (modules : Actions.module_reference list) =
   let
+    fun compare ((a, b), (c, d)) =
+      case String.compare (a, c) of EQUAL => String.compare (b, d) | order => order
+    fun insert ({id, digest, file}, entries) = Redblackmap.insert (entries, (id, file), digest)
+  in List.foldr insert (Redblackmap.mkDict compare) modules end
+
+fun module_digest index id path =
+  Redblackmap.peek (index, (Actions.module_id_hex id, Path.file path))
+
+fun hash_module stop path =
+  HolbuildFileUtil.checked_regular_sha256 stop {source = path, copy_to = NONE}
+
+fun module_inspector stop store =
+  Verify.inspect_with_stamp {store = store, read_id = Verify.read_id, read_sha256 = hash_module stop}
+
+fun verified_size stop inspect ({id, path, digest} : module_source) =
+  let
+    fun matches {id = actual, sha256} = actual = SOME id andalso sha256 = digest
+    fun direct () =
+      case Verify.read_uncached (hash_module stop) path of
+          SOME value => if matches value then SOME (Position.toString (OS.FileSys.fileSize path)) else NONE
+        | NONE => NONE
+  in
+    stop ();
+    case inspect (Path.file path) of
+        SOME (stamp : HolbuildStatCache.ident, value) =>
+          if matches value then SOME (Int.toString (#size stamp)) else direct ()
+      | NONE => direct ()
+  end handle IO.Io _ => NONE | OS.SysErr _ => NONE
+
+fun publish_using traced on_error remote tc pinned_stores {store, family, handles, stop} attempt =
+  let
+    fun phase event f =
+      if not traced then f ()
+      else
+        let
+          val start = Time.toMicroseconds (Time.now ())
+          fun record () = HolbuildStatus.edit_check_timing event start
+        in (f () before record ()) handle e => (record (); raise e) end
     val published = ref (Redblackset.empty String.compare)
     fun seen hash = Redblackset.member (!published, hash)
     fun remember hash = published := Redblackset.add (!published, hash)
     fun remember_size hash path =
       Cache.remember_blob remote {sha256 = hash, size = Position.toString (OS.FileSys.fileSize path)}
+    fun upload (path, hash) =
+      case Cache.put_blob remote {hash = hash, src = path} of
+          Backend.Published => ()
+        | Backend.AlreadyPresent => ()
+        | _ => raise Base.Error "could not publish a saved proof point blob"
     fun put (path, hash) =
       if seen hash then ()
       else
         (stop ();
          (if Cache.revalidating (fn () => Cache.blob_confirmed remote hash) then
             remember_size hash path
-          else case Cache.put_blob remote {hash = hash, src = path} of
-                   Backend.Published => ()
-                 | Backend.AlreadyPresent => ()
-                 | _ => raise Base.Error "could not publish a saved proof point blob");
+          else upload (path, hash));
          remember hash)
     fun fetch_module_metadata hash =
       let
@@ -54,16 +100,66 @@ fun publish_using on_error remote tc {store, family, handles, stop} attempt =
       in
         (read () before cleanup ()) handle e => (cleanup (); raise e)
       end
-    fun reuse_module (_, hash) =
-      if seen hash then ()
-      else
-        (stop ();
-         if Cache.revalidating (fn () =>
-              case Cache.lookup_blob remote hash of
-                  SOME _ => Cache.blob_confirmed remote hash
-                | NONE => fetch_module_metadata hash)
-         then remember hash
-         else raise Base.Error "a saved proof point module is absent or changed")
+    fun present hash =
+      let
+        val _ = stop ()
+        val result = Cache.blob_probe remote hash
+        val _ = stop ()
+      in result = Cache.BlobPresent end
+    fun reuse_module ({digest, ...} : module_source) =
+      (stop ();
+       if (case Cache.lookup_blob remote digest of
+               SOME _ => present digest
+             | NONE => Cache.revalidating (fn () => fetch_module_metadata digest))
+       then ()
+       else raise Base.Error "a saved proof point module is absent or changed")
+    fun publish_modules module_store sources =
+      let
+        fun with_pin f =
+          if List.exists (fn held => held = module_store) pinned_stores then f ()
+          else LocalCache.with_module_store_pin module_store stop f
+        fun verify [] = []
+          | verify candidates = with_pin (fn () =>
+              let val inspect = module_inspector stop module_store
+              in map (fn source => (source, verified_size stop inspect source)) candidates end)
+        val verified = phase "probe_state_verify" (fn () => verify (List.filter (not o seen o #digest) sources))
+        val (local_files, other_files) = List.partition (isSome o #2) verified
+        (* Prefer a verified source when several paths name the same digest. *)
+        fun unique ((source as {digest, ...}, size), (digests, work)) =
+          if Redblackset.member (digests, digest) then (digests, work)
+          else (Redblackset.add (digests, digest), (source, size, ref false) :: work)
+        val (_, jobs) = List.foldl unique (Redblackset.empty String.compare, []) (local_files @ other_files)
+        val jobs = rev jobs
+        fun probe ({digest, ...}, size, done) =
+          if (isSome size orelse isSome (Cache.lookup_blob remote digest)) andalso present digest then
+            (Option.app (fn n => Cache.remember_blob remote {sha256 = digest, size = n}) size;
+             done := true)
+          else ()
+        fun transfer [] = ()
+          | transfer candidates = with_pin (fn () =>
+              let
+                val inspect = module_inspector stop module_store
+                fun send (source as {path, digest, ...}, _, done) =
+                  if isSome (verified_size stop inspect source) then
+                    (upload (path, digest); stop (); done := true)
+                  else ()
+              in Scheduling.transfer_all send candidates end)
+        fun publish () =
+          let
+            val _ = phase "probe_state_head" (fn () =>
+              ProofSetup.parallel_all Scheduling.remote_probe_width probe jobs)
+            val missing = List.filter (fn (_, _, done) => not (!done)) jobs
+            val uploads = List.filter (isSome o #2) missing
+            val _ = phase "probe_state_put" (fn () => transfer uploads)
+            fun reuse (source, _, done) = (reuse_module source; done := true)
+          in
+            phase "probe_state_fetch" (fn () =>
+              Scheduling.transfer_all reuse (List.filter (fn (_, _, done) => not (!done)) missing))
+          end
+        fun record () = List.app (fn ({digest, ...}, _, done) => if !done then remember digest else ()) jobs
+      in
+        (publish () handle e => (record (); raise e)) before record ()
+      end
     fun point attempt line =
       let val fields = String.fields (fn c => c = #"\t") line in
         if KV.find "state" fields <> SOME "saved" then ()
@@ -71,33 +167,25 @@ fun publish_using on_error remote tc {store, family, handles, stop} attempt =
           let
             val reference = Actions.probe_generation_reference fields
             val generation = Actions.probe_generation_path store family reference
-            val {states, modules, ...} = Actions.probe_generation store family reference
+            val {states, modules, ...} = phase "probe_state_generation_read" (fn () =>
+              Actions.probe_generation store family reference)
             val chain = map (Actions.store_path store family) states
             val module_store = Base.module_store tc
-            fun module_source (id, path) =
-              if OS.Path.dir path = module_store andalso Actions.heap_module_name (OS.Path.file path) then
-                case List.find (fn row => #id row = Actions.module_id_hex id andalso
-                                          #file row = OS.Path.file path) modules of
-                    SOME {digest, ...} => (path, digest)
-                  | NONE => raise Base.Error "missing saved proof point module record"
-              else raise Base.Error "a saved proof point references a module outside its toolchain store"
-            val local_file = Actions.store_module_file module_store o #1
-            fun upload_module (source as (path, digest)) =
-              seen digest orelse
-              (local_file source andalso
-               HolbuildFileUtil.checked_regular_sha256 stop {source = path, copy_to = NONE} = digest andalso
-               (put source; true))
-            val _ = ListPair.appEq put (chain, states)
-            val (local_modules, absent) =
-              List.partition local_file (map module_source (Actions.chain_module_ids chain))
-            val changed =
-              case local_modules of
-                  [] => []
-                | _ => LocalCache.with_module_store_pin module_store stop
-                         (fn () => List.filter (not o upload_module) local_modules)
-            val _ = List.app reuse_module (absent @ changed)
-            val digest = HolbuildHash.file_sha256 generation
-            val _ = put (generation, digest)
+            val sources = phase "probe_state_lookup" (fn () =>
+              let
+                val index = module_index modules
+                fun module_source (id, path) =
+                  if Path.dir path = module_store andalso Actions.heap_module_name (Path.file path) then
+                    case module_digest index id path of
+                        SOME digest => {id = id, path = path, digest = digest}
+                      | NONE => raise Base.Error "missing saved proof point module record"
+                  else raise Base.Error "a saved proof point references a module outside its toolchain store"
+              in map module_source (Actions.chain_module_ids chain) end)
+            val _ = phase "probe_state_chain" (fn () => ListPair.appEq put (chain, states))
+            val _ = publish_modules module_store sources
+            val digest = phase "probe_state_generation_blob" (fn () =>
+              let val digest = HolbuildHash.file_sha256 generation
+              in put (generation, digest); digest end)
             val heap_role =
               case Actions.probe_deps_heap generation states of
                   SOME sha => [("deps-heap", sha, "")]
@@ -107,7 +195,8 @@ fun publish_using on_error remote tc {store, family, handles, stop} attempt =
                 map (fn sha => ("state", sha, "")) states @ heap_role @
                 map (fn row => ("module", #digest row, #file row)) modules)
           in
-            case Cache.publish_action remote {key = key attempt family reference, text = entry} of
+            case phase "probe_state_manifest" (fn () =>
+              Cache.publish_action remote {key = key attempt family reference, text = entry}) of
                 Backend.Published => ()
               | Backend.AlreadyPresent => ()
               | _ => raise Base.Error "could not publish a saved proof point generation"
@@ -115,14 +204,14 @@ fun publish_using on_error remote tc {store, family, handles, stop} attempt =
       end
   in List.app (fn line => point attempt line handle e => on_error e) handles end
 
-fun publish_for_attempt remote tc request attempt =
-  publish_using (fn e => raise e) remote tc request attempt
+fun publish_for_attempt remote tc pinned_stores request attempt =
+  publish_using false (fn e => raise e) remote tc pinned_stores request attempt
 
-fun publish remote tc request =
+fun publish traced remote tc request =
   let
     fun warn Thread.Interrupt = raise Thread.Interrupt
       | warn e = (#stop request (); Base.warn ("could not publish a saved proof point: " ^ General.exnMessage e))
-  in Option.app (publish_using warn remote tc request) (OS.Process.getEnv "HOLBUILD_PROBE_LEASE") end
+  in Option.app (publish_using traced warn remote tc [] request) (OS.Process.getEnv "HOLBUILD_PROBE_LEASE") end
 
 exception Missing
 
@@ -173,16 +262,23 @@ fun restore remote {store, family, reference, attempt, stop} =
 
 fun restore_modules remote stop loaded modules =
   let
-    fun matches id path digest =
-      Actions.module_file_id path = SOME id andalso
-      HolbuildFileUtil.checked_regular_sha256 stop {source = path, copy_to = NONE} = digest
-      handle IO.Io _ => false | OS.SysErr _ => false
+    val index = module_index modules
+    val inspectors = ref (Redblackmap.mkDict String.compare)
+    fun match_file store path id digest =
+      let
+        val inspect =
+          case Redblackmap.peek (!inspectors, store) of
+              SOME found => found
+            | NONE =>
+                let val fresh = module_inspector stop store
+                in inspectors := Redblackmap.insert (!inspectors, store, fresh); fresh end
+      in isSome (verified_size stop inspect {id = id, path = path, digest = digest}) end
     fun install_file store path id digest =
       let
         val tmp = Actions.store_temp path
         fun replace () =
           (stop ();
-           if matches id path digest then ()
+           if match_file store path id digest then ()
            else case LocalCache.try_with_module_store_mutation store
                        (fn () => OS.FileSys.rename {old = tmp, new = path}) of
                     SOME () => ()
@@ -202,23 +298,23 @@ fun restore_modules remote stop loaded modules =
             {busy = fn () => false,
              held = fn lock =>
                if HolbuildFileLock.at_path lock then
-                 (if matches id path digest then () else install_file store path id digest; true)
+                 (if match_file store path id digest then () else install_file store path id digest; true)
                else false}
        then ()
        else (OS.Process.sleep (Time.fromMilliseconds 50); restore_file store path id digest))
     fun install (id, path) =
-      case List.find (fn row => #id row = Actions.module_id_hex id andalso
-                                #file row = OS.Path.file path) modules of
+      case module_digest index id path of
           NONE => raise Missing
-        | SOME {digest, ...} =>
-            if matches id path digest then ()
-            else
-              let
-                val _ = Base.ensure_parent path
-                val dir = OS.FileSys.fullPath (OS.Path.dir path)
-                val _ = if OS.Path.dir dir = OS.FileSys.fullPath (Base.module_stores ()) then ()
-                        else raise Missing
-              in restore_file dir path id digest end
+        | SOME digest =>
+            let
+              val _ = Base.ensure_parent path
+              val store = OS.FileSys.fullPath (Path.dir path)
+              val _ = if Path.dir store = OS.FileSys.fullPath (Base.module_stores ()) andalso
+                         Actions.heap_module_name (Path.file path)
+                      then () else raise Missing
+            in
+              if match_file store path id digest then () else restore_file store path id digest
+            end
   in (List.app install loaded; true) handle Missing => false end
 
 end

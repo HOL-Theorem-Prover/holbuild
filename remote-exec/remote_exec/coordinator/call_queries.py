@@ -4,6 +4,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
 
 from . import records as r
+from .locality import EDIT_LOCALITY_PREFIX
 
 __all__ = [
     "ACTION",
@@ -37,6 +38,7 @@ __all__ = [
     "METRICS",
     "NOTIFY",
     "NOTIFY_READY",
+    "OTHER_LISTENER",
     "ORPHANED_LEASES",
     "OVERDUE_PENDING",
     "PAGE",
@@ -86,7 +88,7 @@ _source_batch = r.batches.alias("probe_source_batch")
 _source_carrier = r.actions.alias("probe_source_carrier")
 _source_control = r.alias_column(_source_carrier, r.action_display_timings)
 _probe_wait = sa.case(
-    (_probe_source.is_(None), False),
+    (_probe_source.is_(None) | (sa.func.jsonb_extract_path_text(_control, "point_ready") == "true"), False),
     else_=sa.select(1)
     .select_from(
         _source_batch.join(
@@ -134,14 +136,18 @@ _open = _probe_source.is_(None) & (
     _target.is_(None) | _refused | _released | (r.action_ready <= sa.bindparam("hold_cutoff", type_=r.ts))
 )
 _active = (r.batch_state == sa.literal("running", literal_execute=True)) & (r.batch_mark == ACTIVE)
+# Each active call batch has at most one proof carrier.
 COUNT_OPEN = (
     sa.select(sa.func.count())
-    .select_from(_call)
+    .select_from(r.batches)
     .where(
         _active,
-        _runnable,
-        _open,
-        r.action_key == sa.bindparam("carrier", type_=r.string),
+        sa.select(sa.literal(True))
+        .select_from(r.actions)
+        .where(r.action_batch == r.batch_id, r.action_key == ACTION, _runnable, _open)
+        .correlate(r.batches)
+        .scalar_subquery()
+        .is_(True),
     )
 )
 PRODUCER_WAITERS = sa.select(r.batch_id).select_from(_call).where(_active, _pending, _blocked)
@@ -153,8 +159,11 @@ CALLS_READY = (
         _active,
         _runnable,
         _probe_source.is_(None) | _home,
+        (r.action_key == ACTION) | _home,
         sa.bindparam("accept_edits", type_=sa.Boolean()) | (r.action_key == ACTION),
-        ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ~_refused),
+        sa.bindparam("accept_goal_differences", type_=sa.Boolean())
+        | sa.func.jsonb_extract_path_text(_control, "goal_differences").is_distinct_from("true"),
+        ~sa.bindparam("checks_only", type_=r.boolean) | (_home & ((r.action_key != ACTION) | ~_refused)),
         sa.tuple_(*_ready_key)
         > sa.tuple_(
             sa.bindparam("rank", type_=r.integer),
@@ -182,7 +191,8 @@ OVERDUE_PENDING = (
     .where(
         _active,
         _pending,
-        (r.batch_created < sa.func.now() - sa.bindparam("age", type_=sa.Interval()))
+        ((r.action_key != ACTION) & (r.action_ready <= sa.func.now() - sa.bindparam("edit_age", type_=sa.Interval())))
+        | ((r.action_key == ACTION) & (r.batch_created < sa.func.now() - sa.bindparam("age", type_=sa.Interval())))
         | (
             _probe_source.is_not(None)
             & (r.batch_created < sa.func.now() - sa.bindparam("probe_age", type_=sa.Interval()))
@@ -218,7 +228,10 @@ _build_anchor = (
         r.attempt_class == "build",
     )
 )
-FIND_ANCHOR = _build_anchor.where(_source_record == _source)
+_scan = sa.bindparam("scan", type_=r.boolean)
+_checkout = sa.bindparam("checkout", type_=r.string)
+_reference = sa.bindparam("point", type_=r.string) + "." + sa.bindparam("generation", type_=r.string)
+FIND_ANCHOR = _build_anchor.where(~_scan, _source_record == _source)
 _edit_theory = r.action_theory == sa.bindparam("theory", type_=r.string)
 FIND_EDIT_SEED = _build_anchor.where(
     _edit_theory, sa.func.jsonb_extract_path_text(_source_record, "file", type_=r.string).is_not(None)
@@ -227,7 +240,8 @@ _EDIT_RESULT = _control["edit_receipt"]
 _edited_file = sa.func.jsonb_extract_path_text(_EDIT_RESULT, "file", type_=r.string)
 _edit_seed = _control["edit_seed"]
 _edit_publication = _control["publication"]
-_failed_edit = sa.func.jsonb_extract_path_text(_EDIT_RESULT, "verdict") == "failed"
+_edit_verdict = sa.func.jsonb_extract_path_text(_EDIT_RESULT, "verdict")
+_failed_edit = _edit_verdict == "failed"
 _edit_spec = sa.func.jsonb_extract_path_text(_control["edit_build"], "spec_sha256", type_=r.string)
 _edit_checkout = sa.func.jsonb_extract_path_text(_edit_seed, "checkout", type_=r.string)
 _new_attempt = r.attempts.alias("newer_edit")
@@ -258,6 +272,92 @@ _superseded_edit = (
     .correlate(r.attempts, r.batches)
     .exists()
 )
+_superseded_build = (
+    sa.select(1)
+    .select_from(_new_attempt.join(_new_batch, _new_id == r.alias_column(_new_attempt, r.attempt_batch)))
+    .where(
+        r.alias_column(_new_attempt, r.attempt_locality)
+        == sa.func.substr(r.attempt_locality, len(EDIT_LOCALITY_PREFIX) + 1),
+        r.alias_column(_new_attempt, r.attempt_class) == "build",
+        _new_leased >= r.batch_created,
+        sa.tuple_(_new_created, _new_leased) > sa.tuple_(r.batch_created, r.attempt_leased),
+    )
+    .correlate(r.attempts, r.batches)
+    .exists()
+)
+_peer_action = r.actions.alias("completed_peer_action")
+_peer_batch = r.batches.alias("completed_peer_batch")
+_peer_created = r.alias_column(_peer_batch, r.batch_created)
+_peer_matches = (
+    sa.select(sa.true())
+    .select_from(
+        _peer_batch.join(
+            _peer_action,
+            r.alias_column(_peer_action, r.action_batch) == r.alias_column(_peer_batch, r.batch_id),
+        )
+    )
+    .where(
+        r.alias_column(_peer_batch, r.batch_id) == r.event_batch,
+        r.alias_column(_peer_action, r.action_key) == r.action_events.c.action_key,
+        _peer_created >= r.batch_created,
+        sa.tuple_(_peer_created, r.event_at) > sa.tuple_(r.batch_created, r.attempt_leased),
+        r.alias_column(_peer_batch, r.batch_checkout) == _checkout,
+        r.alias_column(_peer_action, r.action_class) == "build",
+        r.alias_column(_peer_action, r.action_theory) == r.action_theory,
+    )
+    .correlate(r.action_events, r.actions, r.attempts, r.batches)
+    .scalar_subquery()
+)
+# Read the recent peer events by time before looking up their batch and action by primary key.
+_superseded_by_peer = (
+    sa.select(1)
+    .select_from(r.action_events)
+    .where(
+        r.event_kind == sa.literal("finished_by_peer", r.string, literal_execute=True),
+        r.event_at >= r.batch_created,
+        _peer_matches,
+    )
+    .correlate(r.actions, r.attempts, r.batches)
+    .exists()
+)
+_edit_scan = _control["edit_scan"]
+_point_ready = sa.func.coalesce(sa.func.jsonb_exists(_edit_scan["ready"], _reference), False)
+_edit_action = sa.bindparam("action", type_=r.string)
+_file = sa.func.jsonb_extract_path_text(_source, "file")
+_deps = sa.func.jsonb_extract_path_text(_source, "deps")
+_scan_anchor = sa.and_(
+    _edit_checkout == _checkout,
+    sa.func.jsonb_extract_path_text(_edit_scan, "file") == _file,
+    sa.func.jsonb_extract_path_text(_edit_scan, "deps") == _deps,
+    sa.func.jsonb_extract_path_text(_control["edit_build"], "input_key") == _edit_action,
+    _failed_edit
+    | (
+        _edit_verdict.is_(None)
+        & (r.batch_state == "running")
+        & ~_pending
+        & (sa.func.jsonb_extract_path_text(_control, "cancel_requested").is_distinct_from("true"))
+    ),
+    ~_superseded_edit,
+    sa.case((_scan, ~_superseded_build & ~_superseded_by_peer), else_=True),
+)
+_verdict_anchor = sa.and_(
+    ~_scan,
+    _edited_file == _file,
+    sa.or_(
+        sa.and_(
+            sa.func.jsonb_extract_path_text(_edit_publication, "status") == "ready",
+            sa.func.jsonb_extract_path_text(_edit_publication, "action") == _edit_action,
+            sa.func.jsonb_extract_path_text(_edit_publication, "proof_deps") == _deps,
+        ),
+        sa.and_(
+            _failed_edit,
+            sa.func.jsonb_extract_path_text(_EDIT_RESULT, "action") == _edit_action,
+            sa.func.jsonb_extract_path_text(_EDIT_RESULT, "proof_deps") == _deps,
+            _edit_checkout == _checkout,
+            ~_superseded_edit,
+        ),
+    ),
+)
 FIND_EDIT_ANCHOR = (
     sa.select(
         r.attempt_host.label("host"),
@@ -265,8 +365,10 @@ FIND_EDIT_ANCHOR = (
         sa.cast(sa.func.jsonb_extract_path_text(_edit_seed, "max_heap_mb"), sa.Integer()).label("max_heap_mb"),
         _edit_checkout.label("checkout"),
         _edited_file.label("previous_source"),
-        sa.case((_failed_edit, r.batch_id)).label("probe_source"),
+        sa.case((_point_ready | _failed_edit, r.batch_id)).label("probe_source"),
+        _point_ready.label("point_ready"),
         sa.case(
+            (_point_ready, "ready"),
             (~_failed_edit, None),
             (sa.func.jsonb_extract_path_text(_control, "probes_ready") == "true", "ready"),
             (r.batch_state == "running", "pending"),
@@ -280,23 +382,7 @@ FIND_EDIT_ANCHOR = (
         r.action_key == r.EDIT_CALL_ACTION,
         _latest == _token,
         _edit_spec.is_not(None),
-        _edited_file == sa.func.jsonb_extract_path_text(_source, "file"),
-        sa.or_(
-            sa.and_(
-                sa.func.jsonb_extract_path_text(_edit_publication, "status") == "ready",
-                sa.func.jsonb_extract_path_text(_edit_publication, "action") == sa.bindparam("action", type_=r.string),
-                sa.func.jsonb_extract_path_text(_edit_publication, "proof_deps")
-                == sa.func.jsonb_extract_path_text(_source, "deps"),
-            ),
-            sa.and_(
-                _failed_edit,
-                sa.func.jsonb_extract_path_text(_EDIT_RESULT, "action") == sa.bindparam("action", type_=r.string),
-                sa.func.jsonb_extract_path_text(_EDIT_RESULT, "proof_deps")
-                == sa.func.jsonb_extract_path_text(_source, "deps"),
-                _edit_checkout == sa.bindparam("checkout", type_=r.string),
-                ~_superseded_edit,
-            ),
-        ),
+        sa.case((_point_ready, _scan_anchor), else_=_verdict_anchor),
     )
 )
 FIND_EDIT_PREDECESSOR = (
@@ -391,11 +477,12 @@ LAST_CLAIM = (
     .values(
         last_claimed_at=sa.func.clock_timestamp(),
     )
+    .returning(r.action_last_claimed)
 )
 PROOF_CLAIM = LAST_CLAIM.values(
     attempts=r.action_attempts + 1,
     worker=sa.bindparam("worker", type_=r.string),
-).returning(r.action_last_claimed)
+)
 _held = (r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
 LEASE_CURRENT = sa.select(r.lease_token).where(*_held).with_for_update()
 LEASE_END = r.leases.delete().where(*_held).returning(r.lease_token)
@@ -458,8 +545,27 @@ PINS = (
     )
 )
 NOTIFY = sa.select(sa.func.pg_notify(sa.literal(CHANNEL), sa.cast(_id, r.string)))
-NOTIFY_READY = sa.select(sa.func.pg_notify(sa.literal(READY_CHANNEL), sa.literal("")))
-LISTENER_READY = sa.select(sa.func.set_config("application_name", "holbuild-call-listener", False))
+NOTIFY_READY = sa.select(
+    sa.func.pg_notify(sa.literal(READY_CHANNEL), sa.bindparam("payload", value="", type_=r.string))
+)
+_listener_name = "holbuild-call-listener"
+LISTENER_READY = sa.select(sa.func.set_config("application_name", _listener_name, False))
+_activity = sa.table(
+    "pg_stat_activity",
+    sa.column("pid", r.integer),
+    sa.column("datname", r.string),
+    sa.column("application_name", r.string),
+    schema="pg_catalog",
+)
+OTHER_LISTENER = sa.select(
+    sa.select(_activity.c.pid)
+    .where(
+        _activity.c.datname == sa.func.current_database(),
+        _activity.c.application_name == _listener_name,
+        _activity.c.pid != sa.bindparam("listener_pid", type_=r.integer),
+    )
+    .exists()
+)
 METRICS = (
     sa.select(
         _outcome.label("outcome"),

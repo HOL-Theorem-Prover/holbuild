@@ -173,6 +173,9 @@ val scratch_input_paths : string list ref = ref []
 val tool_cache_env = "HOLBUILD_TOOL_CACHE_DIR"
 val scratch_input_env = "HOLBUILD_SCRATCH_INPUT"
 
+fun action_tool_path root name = OS.FileSys.fullPath root ^ "/.holbuild/tool-cache/" ^ name
+fun action_scratch_path root sha = OS.FileSys.fullPath root ^ "/.holbuild/scratch/" ^ sha
+
 fun theory_input_env {tools, scratch} =
   let
     fun unset name = if isSome (OS.Process.getEnv name) then ["-u", name] else []
@@ -264,7 +267,10 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
           failure_env
       in
         (if null tool_env then [] else "env" :: tool_env) @
-        HolbuildToolchain.theory_run_argv tc @ ["--noconfig"] @
+        HolbuildToolchain.theory_run_argv tc @
+        (if String.isSuffix "-prefix" load_context
+         then ["--minheap=" ^ Int.toString (Int.min (32, getOpt (#maxheap tc, 32)))]
+         else []) @ ["--noconfig"] @
         ["--holstate", hol_context_path context] @ map (hol_run_file_arg workdir) files
       end
     val status =
@@ -415,7 +421,85 @@ fun captured_output_path (RetainedLog path) = path
 fun captured_output_retained (RetainedLog _) = true
   | captured_output_retained (EphemeralSpool _) = false
 
-fun stage_build_output stage = Path.concat(stage, "holbuild-build.log")
+fun stage_build_output stage = Path.concat(stage, Base.script_build_log_file)
+
+(* Validate the range recorded by the script's error sink. Read a bounded
+   excerpt and only the suffix after the diagnostic, never the whole log. *)
+fun script_error_excerpt stage =
+  let
+    val receipt = Path.concat (stage, Base.script_error_file)
+    fun read_range first ending =
+      let
+        val (fd, info) = HolbuildFileUtil.open_regular_fd (stage_build_output stage)
+        val total = Posix.FileSys.ST.size info
+        val limit = Position.fromInt 65536
+        fun read start count =
+          (ignore (Posix.IO.lseek (fd, start, Posix.IO.SEEK_SET));
+           Byte.bytesToString (Posix.IO.readVec (fd, Position.toInt count)))
+        val lines = String.fields (fn c => c = #"\n")
+        val blank = CharVector.all Char.isSpace
+        fun natural value = value <> "" andalso CharVector.all Char.isDigit value
+        fun timing_field field =
+          case KV.pair field of SOME (name, value) => name <> "" andalso natural value | NONE => false
+        fun named_time key field = Option.getOpt (Option.map natural (KV.value key field), false)
+        fun phase_footer fields =
+          case (fields, rev fields) of
+              (load_end :: _, ending :: part_end :: _ :: _) =>
+                named_time "holloadend" load_end andalso
+                named_time "holexitmark" ending andalso named_time "holpartend" part_end andalso
+                List.all timing_field fields
+            | _ => false
+        fun source_totals fields =
+          ListPair.allEq (fn (key, field) => named_time key field)
+            (["srclib", "srclibn", "srcrt", "srcrtn", "srcthy", "srcthyn"], fields)
+        fun is_label key field =
+          Option.getOpt (Option.map (fn value => value <> "") (KV.value key field), false)
+        (* These are the timing reports written by the child's exit hooks. *)
+        fun exit_report line =
+          case String.tokens Char.isSpace line of
+              "holbuild" :: "hol-phases" :: fields => phase_footer fields orelse source_totals fields
+            | ["holbuild", "source-load", context, kind, name, count, total, self] =>
+                is_label "ctx" context andalso is_label "kind" kind andalso is_label "name" name andalso
+                named_time "n" count andalso named_time "total_us" total andalso named_time "self_us" self
+            | _ => false
+        fun from_header [] = []
+          | from_header (text as line :: rest) =
+              if String.isPrefix "Exception raised at " line then text else from_header rest
+        fun excerpt () =
+          if first < 0 orelse first >= ending orelse ending > total orelse total - ending > limit then NONE
+          else
+            let val suffix = read ending (total - ending)
+            in
+              if size suffix <> Position.toInt (total - ending) orelse
+                 not (List.all (fn line => blank line orelse exit_report line) (lines suffix))
+              then NONE
+              else
+                let
+                  (* Read one extra byte to locate the UTF-8 clipping boundary. *)
+                  val bytes = read first (Position.min (ending - first, limit + 1))
+                  val preview = HolbuildDiagnosticLimits.utf8_prefix bytes (Position.toInt limit)
+                in
+                  case from_header (lines preview) of
+                      [] => NONE
+                    | text => SOME (String.concatWith "\n" (List.take (text, Int.min (12, List.length text))))
+                end
+            end
+      in
+        (excerpt () handle e => (Posix.IO.close fd; raise e)) before Posix.IO.close fd
+      end
+    val (input, _) = HolbuildFileUtil.open_regular receipt
+    val offset_text = HolbuildFileUtil.with_input_stream input (fn input => TextIO.inputN (input, 128))
+  in
+    if size offset_text = 128 then NONE
+    else
+      case String.tokens Char.isSpace offset_text of
+          [first, ending] =>
+            (case (Position.fromString first, Position.fromString ending) of
+                 (SOME start, SOME stop) => read_range start stop
+               | _ => NONE)
+        | _ => NONE
+  end
+  handle IO.Io _ => NONE | OS.SysErr _ => NONE | Overflow => NONE
 
 fun available_output path = if Storage.file_exists path then SOME path else NONE
 
@@ -472,7 +556,7 @@ fun error_with_captured_output message output =
   let val artifacts = captured_output_debug_artifacts output
   in
     if HolbuildStatus.debug_artifacts_empty artifacts then Base.Error message
-    else Base.ErrorWithDebugArtifacts (message, artifacts)
+    else Base.BuildFailure (HolbuildStatus.inferred_failure message artifacts)
   end
 
 fun cache_root () = HolbuildCache.cache_root ()
@@ -1205,11 +1289,14 @@ fun theory_load_manifests plan node generated_metadata =
      (theory_uo, generated_theory_loads (plan_load_stem plan) generated_metadata @ [sml_path])]
   end
 
+fun theory_script_loads plan node object =
+  Base.ordered_loads plan node object (HolbuildBuildPlan.direct_project_deps plan node)
+
 fun write_local_theory_manifests plan node generated_metadata =
   let
     val {script_uo, ...} = Base.theory_outputs node
     val script_loads =
-      map Base.load_name (Base.ordered_loads plan node Base.load_stem (HolbuildBuildPlan.direct_project_deps plan node))
+      map Base.load_name (theory_script_loads plan node Base.load_stem)
   in
     List.app (fn (path, lines) => Base.write_object_manifest path lines)
       (theory_load_manifests plan node generated_metadata);
@@ -1334,16 +1421,28 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
     val copy_blob = install_blob (HolbuildCache.fetch_blob root)
     val extra_output_paths = Base.source_extra_output_paths plan node
     val _ = Base.claim_extra_outputs project plan node extra_output_paths
-    fun install_extra (declaration, hash) =
-      let val destination = HolbuildBuildPlan.extra_output_path node declaration
+    fun materialize_extras () =
+      let
+        val extras = #extra_hashes (#blobs entry)
+        fun install staged () =
+          List.app (fn (path, hash, source) =>
+            if Base.existing_extra_output_hash path = SOME hash then ()
+            else Base.rename_replace {old = source, new = path}) staged
+        fun record staged = Base.materialize_extra_outputs project node extra_output_paths (install staged)
       in
-        if Base.existing_extra_output_hash destination <> SOME hash then
-          copy_blob hash destination
-        else if HolbuildCache.verify_blob root hash then ()
-        else raise Base.Error ("cache blob missing or corrupt: " ^ hash)
+        if null extras then record []
+        else
+          let
+            val staged = map (fn (name, hash) =>
+              let val path = HolbuildBuildPlan.extra_output_path node name
+              in (path, hash, Base.temp_near (Path.concat (Path.dir path, "extra-output"))) end) extras
+            fun clean () = List.app (Base.remove_file o #3) staged
+            fun restore () =
+              (List.app (fn (_, hash, source) => copy_blob hash source) staged; record staged)
+          in (restore () before clean ()) handle e => (clean (); raise e) end
       end
     fun write_manifests metadata =
-      (Base.record_materialized_extra_outputs project node extra_output_paths;
+      (materialize_extras ();
        write_local_theory_manifests plan node metadata)
     val {proof_timeout, ...} = (install_cache_entry
            {theory_blob = install_blob (HolbuildCache.restore_blob root),
@@ -1352,7 +1451,7 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
             refresh = fn () => HolbuildCache.touch_action root input_key}
            input_key subject entry
            {outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
-            install_extra = install_extra,
+            install_extra = fn _ => (),
             write_manifests = write_manifests}
       handle e as NonportableTheorySml _ => raise e
            | e => (remove_failed_cache_outputs keep_checkpoints project node; raise e))

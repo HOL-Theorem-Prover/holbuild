@@ -141,11 +141,25 @@ fail instead of building locally.
 .RE
 .TP
 .B plan \-\-json \fR[\fIRUN OPTIONS\fR] [\fITARGET ...\fR]
-Write one JSON line to standard output with the selected theories' sources,
-input keys and direct theory dependencies. Each edge is an index into the
-node array. Each node's \fBtarget\fR boolean marks a requested or default
-target after expansion. The plan gives source and input paths relative to
-the checkout when they are inside it, and absolute paths for external inputs.
+Write one JSON line to standard output. Plan API version 2 gives each selected
+theory and SML library a record in
+.BR records .
+Each record contains its own source digest, extracted facts, declared inputs,
+action recipe, keys and ordered project edges. The
+.B nodes
+array describes scheduled theories. Each scheduling edge is an index into
+that array. A node references its source record and its ordered library
+records by key. Use those records' source and extra input paths to stage the
+theory. Paths within the source root are relative to it. External paths are
+absolute. Sources supplied by the HOL toolchain have
+.B facts
+set to JSON null.
+The shared
+.B load_index
+contains the module and output-owner tables referenced by descriptors.
+Each node's
+.B target
+boolean marks a requested or default target after expansion.
 Diagnostics go to standard error.
 An invalid request, such as an unknown target or malformed project file,
 gives exit status 4.
@@ -178,7 +192,7 @@ also write an opaque handoff for the selected theories.
 Each
 .B run\-theory
 request restores its theory and dependencies.
-The JSON output keeps the same fields.
+The handoff does not affect the JSON plan.
 Projects with manifest generators require ordinary planning.
 The integer
 .B theory_handoff
@@ -186,6 +200,87 @@ in
 .B holbuild \-\-version \-\-json
 advertises the handoff format version (1).
 Both commands must use the same holbuild release.
+With
+.BI \-\-base\-slice " FILE"
+read a JSON slice of a plan with the same options and selectors. Supply
+.BR api_version ,
+.BR minimum_version ,
+.BR request ,
+.BR pipeline_switch ,
+.BR slice_compatible ,
+.B config_environment
+and
+.B toolchain
+from the base plan. A plan whose machine fields contain non-UTF-8 bytes has
+.B slice_compatible
+set to false. Slice planning returns a typed fallback for such a plan.
+Supply the complete snapshot diff as
+.B changes
+entries with
+.B path
+and
+.B kind
+fields. Use the plan's canonical paths, relative to the source root for local
+files and absolute for external files. Include external changes in the diff.
+Change kinds are
+.BR modified ,
+.BR added ,
+and
+.BR deleted .
+Include in base plan order the dirty
+.B records
+and their reverse-edge descendants from the base record graph. Include the
+corresponding theory
+.B nodes
+and matching
+.BR guards .
+Also include the changed
+.B entry_sources
+facts from outside the selected record graph. These sources can affect
+timeout policies even when the requested theories have unchanged keys.
+.PP
+Supply unchanged direct parents in
+.B boundary
+as
+.B key
+and
+.B input_key
+entries. When an affected theory has changed ancestry, also include the
+remaining unchanged ancestor entries, with their ordered
+.BR edges .
+Include each referenced unchanged library once in
+.B libraries
+with its
+.B key
+and
+.BR self_input_key .
+.PP
+The files supplied to the planner need only include the modified sources.
+Run from the snapshot root or set it with
+.BR \-\-source\-dir .
+The sparse planner takes no project lock. Keep the snapshot stable while it
+runs.
+The output has type
+.B delta
+and contains replacement
+.BR records ,
+.B nodes
+and
+.BR entry_sources ,
+or type
+.B fallback
+with a machine-readable
+.B reason
+and optional
+.BR path .
+On fallback, plan again from the full snapshot. Changes to dependency facts,
+source inventory, toolchain, manifests, generator files, declared extra
+inputs, external files, symlinked source members, the pipelining switch and
+environment bindings used by dependency overrides require a full plan.
+.B \-\-base\-slice
+and
+.B \-\-plan\-out
+cannot be combined.
 The plan uses the HOL toolchain that the cache selects for the project pin,
 the requested kernel and the Poly/ML in use, and holds its usage lease.
 It never builds that toolchain: a missing or incomplete one gives exit status 3.
@@ -195,7 +290,7 @@ must name that toolchain's directory.
 Run options are
 .BR \-\-trknl ", " \-\-tactic\-timeout " \fISECONDS\fR|none, "
 .BR \-\-skip\-proof\-steps ", " \-\-check\-only ", " \-\-skip\-checkpoints ", "
-.BR \-\-no\-checkpoint\-saves ", and " \-\-probes\-may\-follow .
+.BR \-\-no\-checkpoint\-saves ", " \-\-probes\-may\-follow ", and " \-\-goal\-differences .
 .TP
 .B run\-theory \-\-target \fITHEORY\fR \-\-input\-key \fISHA256\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
 Run one theory locally. The supplied input key must match the plan and the
@@ -229,6 +324,31 @@ The command runs offline, as with
 a dependency found only in a remote cache is missing, which gives exit status 3.
 SIGTERM or SIGINT stops the run and its HOL child with exit status 3.
 A run stopped before it publishes leaves no final cache entry.
+.TP
+.BI \-\-descriptor " FILE"
+Read the opaque theory descriptor emitted by
+.BR "plan \-\-json" .
+It supplies the theory and input key. For a full run, supply the same
+build flags as the plan.
+.TP
+.BI \-\-write\-cone\-index " DIR"
+Index the verified dependency outputs during a full run. The
+.B cone_index
+event names the published index.
+.TP
+.BI \-\-cone\-index " PATH"
+Use the index with
+.B \-\-descriptor
+and
+.B \-\-holdir
+to resume with only the script and its declared inputs.
+.B incremental_fallback
+and exit status 3 ask the caller to retry with the full dependencies.
+.TP
+.BI \-\-first\-changed\-byte " N"
+Limit saved-state selection and report required proof time from accepted
+execution intervals ending after this byte. With no offset, all accepted
+intervals count.
 .TP
 .BI \-\-control\-fd " M"
 Read JSON lines on a separate readable descriptor. Each line has a
@@ -1267,6 +1387,17 @@ It applies only where steps are timed at all.
 Also accepted as
 .BR \-\-heavy\-tactic\-timeout=\fISECONDS .
 .TP
+.B \-\-goal\-differences
+Show a failed step's later goals against its full first goal.
+Each later goal gives its original number, any shared leading assumptions,
+the remaining assumptions, and the conclusion. The printer shows the full goal
+when that is shorter. Later goals share a separate 4096-byte budget.
+The log marks omissions.
+Enables proof steps under
+.B \-\-trknl
+and conflicts with
+.BR \-\-skip\-proof\-steps .
+.TP
 .BI \-\-scan\-failures " SECONDS"
 For local builds and
 .BR run\-theory ,
@@ -1603,7 +1734,7 @@ Number of threads for checking a theory's proofs (default: up to 4 of the
 build's jobs).
 .TP
 .BR HOLBUILD_FAILED_GOALS_LIMIT ", " HOLBUILD_GOAL_STATE_LIMIT
-Byte limits for the all-input-goals section of
+Byte limits for the default-format all-input-goals section of
 .I instrumented\-failure.log
 and for the top-goal preview in diagnostics.
 Both default to 4096; a nonnegative integer sets the limit, and
@@ -1612,7 +1743,9 @@ or
 .B unlimited
 removes the configured limit.
 Goal rendering has a shared five-second budget and hard limits of 1 MiB for
-the logged top goal and 4 MiB for the all-input-goals section.
+the logged top goal and 4 MiB for the default-format all-input-goals section.
+.B \-\-goal\-differences
+uses a separate fixed 4096-byte section for later goals.
 .TP
 .B HOLBUILD_CACHE_TRACE
 .B 1

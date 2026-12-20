@@ -23,7 +23,7 @@ fun prepare_ahead_child tc root loads {stage, dir, share} =
         SOME ((let val {load_context, base_context, log} = context ()
                in
                  TheoryCache.run_hol_files_to_log observation tc load_context TheoryCache.ahead_child_oom_score stage stage base_context
-                   files "holbuild-build.log" (SOME log) "hol run failed while building theory script";
+                   files Base.script_build_log_file (SOME log) "hol run failed while building theory script";
                  NONE
                end)
               handle e => SOME e)
@@ -190,8 +190,9 @@ fun build_speculative {check, observe_child, current_log_dir} options tc project
         val generated_metadata =
           LocalBuild.with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
-                LocalBuild.run_theory_action_checkpoints check (fn () => ()) observe_child NONE NONE NONE (SOME log_dir) false policy tc root checkpoint_root base_context NONE
-                  action {original_source = source_text, script_source = deferred}
+                LocalBuild.run_theory_action_checkpoints check (fn () => ()) observe_child NONE NONE NONE
+                  (SOME {log_dir = log_dir, time_steps = isSome current_log_dir}) false policy tc root (#root project) checkpoint_root base_context NONE
+                  action {original_source = source_text, script_source = deferred, completion_checkout = NONE}
                   (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
         val _ =
           if Checkpoints.path_exists (Base.stage_finalized_marker stage) then ()
@@ -207,27 +208,25 @@ fun build_speculative {check, observe_child, current_log_dir} options tc project
     handle e => (Base.remove_tree (Checkpoints.stage_root_at root key); raise e)
   end
 
-fun build_error_message e =
+fun build_failure e =
   case e of
-      Base.Error msg => msg
-    | Base.ErrorWithDebugArtifacts (msg, _) => msg
-    | _ => General.exnMessage e
+      Base.BuildFailure failure => failure
+    | Base.Error msg => HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts
+    | _ => HolbuildStatus.inferred_failure (General.exnMessage e) HolbuildStatus.no_debug_artifacts
 
-fun build_error_debug_artifacts e =
-  case e of
-      Base.ErrorWithDebugArtifacts (_, artifacts) => artifacts
-    | _ => HolbuildStatus.no_debug_artifacts
+fun build_error_message e = #message (build_failure e)
+fun build_error_debug_artifacts e = #artifacts (build_failure e)
 
 fun report_build_failure status node e =
-  HolbuildStatus.fail_with_debug_artifacts status (Base.status_identity node)
-    (build_error_message e) (build_error_debug_artifacts e)
+  HolbuildStatus.fail status (Base.status_identity node) (build_failure e)
 
 (* After printing the full diagnostic, propagate a brief error to avoid printing it twice. *)
 fun reported_failure e =
   if HolbuildStatus.failure_printed () then
     case e of
         Base.Error msg => Base.Error (HolbuildStatus.failure_brief msg)
-      | Base.ErrorWithDebugArtifacts (msg, artifacts) => Base.ErrorWithDebugArtifacts (HolbuildStatus.failure_brief msg, artifacts)
+      | Base.BuildFailure {message, artifacts, confirmed} =>
+          Base.BuildFailure {message = HolbuildStatus.failure_brief message, artifacts = artifacts, confirmed = confirmed}
       | _ => e
   else e
 
@@ -235,14 +234,24 @@ fun raise_build_failures failures =
   case failures of
       [] => ()
     | [(_, e)] => raise e
-    | (_, first) :: _ =>
+    | (first_name, first_error) :: rest =>
         let
+          val first = build_failure first_error
+          val details = (first_name, first) :: map (fn (name, e) => (name, build_failure e)) rest
+          fun combined failures = String.concatWith "\n\n" (map (fn (name, failure : HolbuildStatus.failure) =>
+            name ^ ": " ^ #message failure) failures)
           val msg = Int.toString (length failures) ^ " build failures:\n\n" ^
-                    String.concatWith "\n\n" (map (fn (name, e) => name ^ ": " ^ build_error_message e) failures)
-          val artifacts = {log = #log (build_error_debug_artifacts first), scan = NONE}
+                    combined details
+          val artifacts = {log = #log (#artifacts first), scan = NONE}
+          val confirmed =
+            case List.mapPartial (Option.map #kind o #confirmed o #2) details of
+                [] => NONE
+              | kinds =>
+                  let val unclassified = combined (List.filter (not o isSome o #confirmed o #2) details)
+                  in SOME {kind = HolbuildStatus.combined_failure_kind kinds unclassified artifacts, source_file = NONE} end
         in
-          if HolbuildStatus.debug_artifacts_empty artifacts then raise Base.Error msg
-          else raise Base.ErrorWithDebugArtifacts (msg, artifacts)
+          if not (isSome confirmed) andalso HolbuildStatus.debug_artifacts_empty artifacts then raise Base.Error msg
+          else raise Base.BuildFailure {message = msg, artifacts = artifacts, confirmed = confirmed}
         end
 
 fun build_serial prepare_probe is_settled is_failed dat_hash_cache status (options : ProofSetup.build_options)
@@ -1656,7 +1665,7 @@ fun build options tc project plan toolchain_key jobs =
 fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_targets, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps,
                            proof_scope, node_tactic_timeouts, heavy_tactic_timeout, repl_on_failure,
                            emit_output_hashes, allow_cache_timeout_discrepancy, trknl, fail_fast, all_checkpoints, promote_preload,
-                           check_only_targets, probes_may_follow, ...} : ProofSetup.build_options)
+                           check_only_targets, probes_may_follow, goal_differences, ...} : ProofSetup.build_options)
     : ProofSetup.build_options =
   {use_cache = use_cache, force = ProofSetup.ForceNone, force_targets = force_targets,
    checkpoint_targets = checkpoint_targets, check_only_targets = check_only_targets, skip_checkpoints = skip_checkpoints,
@@ -1668,7 +1677,7 @@ fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_t
    allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy, trknl = trknl,
    restore_only = restore_only, fail_fast = if restore_only then false else fail_fast,
    all_checkpoints = all_checkpoints, promote_preload = promote_preload,
-   probes_may_follow = probes_may_follow}
+   probes_may_follow = probes_may_follow, goal_differences = goal_differences}
 
 (* Settle only after all dependencies have their final outputs; publish reused entries at the next export. *)
 fun settle_deferred (settled : settled option) (options : ProofSetup.build_options) tc project plan keys toolchain_key deferred =
@@ -1701,7 +1710,7 @@ fun settle_deferred (settled : settled option) (options : ProofSetup.build_optio
            passed := Binarymap.insert (!passed, key, HolbuildBuildPlan.input_key_for keys node);
            Binaryset.member (deferred, key))
           handle Base.Error _ => (unsettled := Binaryset.add (!unsettled, key); false)
-               | Base.ErrorWithDebugArtifacts _ => (unsettled := Binaryset.add (!unsettled, key); false)
+               | Base.BuildFailure _ => (unsettled := Binaryset.add (!unsettled, key); false)
       end
     fun forget_unchecked_digests () =
       List.app (fn node => if is_checked node then () else HolbuildBuildPlan.forget_output_digest plan node)

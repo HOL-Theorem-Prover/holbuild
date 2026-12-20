@@ -326,9 +326,10 @@ pass `--trknl` to each child HOL process.
 root-package theories as `--skip-checkpoints --skip-proof-steps` would, as
 dependency packages are by default. Kernel inference checking and the `.tr.gz`
 outputs are unaffected. An explicit debugging flag turns back on what it needs:
-`--trace-steps`, `--tactic-timeout`, and `--proof-scope=all` enable proof steps, and
-`--repl-on-failure` enables proof steps and checkpoints. Explicit
-`--skip-proof-steps` or `--skip-checkpoints` still conflicts with those flags.
+`--trace-steps`, `--tactic-timeout`, `--proof-scope=all`, and `--goal-differences`
+enable proof steps, and `--repl-on-failure` enables proof steps and
+checkpoints. Explicit `--skip-proof-steps` conflicts with those flags.
+`--skip-checkpoints` conflicts with `--repl-on-failure`.
 
 ## Common commands
 
@@ -494,7 +495,8 @@ An explicit SML or signature target must be a dependency of a planned theory.
 `plan --json`. The matching HOL toolchain must already be ready in the cache.
 If supplied, `--holdir` must point to that toolchain.
 It sends newline-delimited JSON to `--event-fd`. In an
-ordinary run, a passing `verdict` arrives before HOL exports the theory.
+ordinary run, a passing `verdict` arrives after all script declarations finish
+and before automatic export.
 A pipelined run can stage an outline first. It sends the verdict after
 verifying the final parents and before installing the theory. Wait for
 `outputs` before using the theory. A subsequent `failed` event means the
@@ -503,10 +505,34 @@ The verdict's `hol_start_ms` measures the HOL load phase. Its
 `hol_started_at_ms` gives the HOL child's start time in Unix milliseconds
 when a child ran.
 
+`plan --json` includes each portable theory's opaque `descriptor` string.
+Write that string to a file and pass `--descriptor FILE` to use the plan's
+target and input key. Supply the same build flags as the plan for a full
+run. A full run can also take
+`--write-cone-index DIR` to index the verified dependency outputs and emit
+a `cone_index` event with the completed index's path. Keep that index on
+the worker that holds the saved states, alongside the shared load index
+used to resolve generated ML dependencies.
+
+A run with `--descriptor FILE --cone-index PATH --holdir PATH` can use a
+disposable artifact root holding just the script and its declared inputs.
+It requires a cone verified under the planned dependency timeouts and
+checks the normalized parent digests in the index and the toolchain
+before a verdict. An `incremental_fallback` event with exit status 3 asks
+the caller to rerun with the full dependency installation. After a
+passing verdict, it exports and materializes the theory in the artifact
+root and publishes its cache entry. An export or parent mismatch at this
+stage is a publication failure.
+
+Pass `--first-changed-byte N` to bound saved-state selection and compute
+`required_steps_ms` from accepted execution intervals ending after that
+byte. Without an offset, all accepted intervals count.
+
 Use `--session-checkpoints DIR` to retain checked states when a theory runs,
-using the same session directory on subsequent edits. With `--probes-may-follow` omitted, an eligible
-proof failure can send its verdict before saving the continuation. Wait for
-the terminal `failed` event before starting the next edit in that session.
+using the same session directory on subsequent edits. An eligible proof
+failure can send its verdict before saving the continuation, including when
+`--probes-may-follow` requests probe handles. Wait for the terminal `failed`
+event before starting the next edit in that session.
 Use `--probes-may-follow` to also retain proof points and receive their
 handles in the verdict. On a later edit, pass the SHA-256 of the previously
 checked script bytes to `--edit-base-sha`. If the matching state is
@@ -627,6 +653,20 @@ redirects. The fleet fetches call inputs from the remote cache.
 Local and fleet calls can replay to a proof visit, a declaration boundary or the
 end of a checked revision. An unsaved handle replays its location. Replay returns
 any new state generations it saves, which later calls can open directly.
+
+On a local build with both `--probes-may-follow` and `--scan-failures`, use
+`--json` to receive a `point_ready` event once each callable failure
+state is installed. The event contains the complete `handle` and the
+zero-based `failure_index` for the theory's `proof_failure` events.
+A local call can use the handle as soon as the event arrives.
+
+Later failures have `kind=scan-failed` handles. Their states live on the
+host that ran the scan and are usable only by `holbuild call`. A newer
+verdict in the same checkout and theory makes them stale. A lost state
+returns `unavailable`. Neither case starts a replay.
+`HolbuildCall.scan_provenance ()` gives the solver the assumed and skipped
+declarations from the state record. Each result from a scan point carries
+that provenance alongside the solver's text.
 
 For a local location request, use an entry under `local_actions[].action` in the
 marked build's command record. Set `action` to `input_key`, `attempt` to
@@ -1453,8 +1493,14 @@ holbuild build --skip-checkpoints MyTheory
 - `--scan-failures SECONDS` lets local `build` and `run-theory` report more failures
   after an ordinary theorem proof fails. The budget starts at the first
   failure and includes its normal diagnostic and checkpoint save. Later
-  failures list which failed theorems they assumed. A scan still fails the
-  build and exports no theory or reusable scan state. JSON builds emit
+  failures list which failed theorems they assumed. After the first failure,
+  the scan may assume proofs that completed in an earlier opted-in run with
+  the same dependencies, earlier declarations and proof text. This local
+  record ignores edits to earlier proof bodies. A suspend/Resume group needs
+  a record for every proof in the group. Ordinary runs ignore the record, and
+  a scan still fails the build and exports no theory. A marked scan can save
+  [states for calls](#calls-at-proof-points) with the skipped declarations
+  recorded as provenance. JSON builds emit
   `proof_failure` events as failures are found. The final failure includes
   `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
   to scan when a pipelined attempt fails. The fleet batch protocol does
@@ -1483,7 +1529,14 @@ holbuild build --skip-checkpoints MyTheory
   replay so their trace covers every proof step.
 - `--repl-on-failure` starts a HOL REPL from the newest useful checkpoint after a
   theory failure. It serialises the build and is not supported with `--json`.
-- `HOLBUILD_FAILED_GOALS_LIMIT` sets the byte limit for the all-input-goals
+- `build --goal-differences` and `run-theory --goal-differences` keep the first
+  failed input goal in full and give the later goals a separate 4096-byte
+  section. Each later goal keeps its original number and shows its shared
+  leading assumptions, remaining assumptions, and conclusion. A goal is
+  shown in full when it has no shared prefix or when that is shorter.
+  The log marks omissions due to the byte limit or printer deadline.
+  This option requires proof steps and conflicts with `--skip-proof-steps`.
+- `HOLBUILD_FAILED_GOALS_LIMIT` sets the byte limit for the default all-input-goals
   section of `instrumented-failure.log`; `HOLBUILD_GOAL_STATE_LIMIT` separately
   sets the top-goal preview limit in text and JSON diagnostics. Both default to
   `4096`. Set either environment variable to a nonnegative decimal integer to

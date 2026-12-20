@@ -64,7 +64,7 @@ def test_claim_asks_the_coordinator_to_wait(server: Server) -> None:
     assert Coordinator(server.url, "w").claim(["standard", "high"], "w", 20, phases).timed_out
     assert server.claims == [{
         "tier": "standard", "also_claim": ["high"], "worker": "w", "wait_s": 20, "phases": report, "host": None, "kind": "ordinary", "host_workers": None,
-        "accept_calls": False, "accept_edits": False,
+        "accept_calls": False, "accept_edits": False, "accept_goal_differences": False,
     }]
 
 
@@ -75,7 +75,8 @@ def test_check_worker_claim_and_drain_have_typed_metadata(telemetry: tuple[HostT
     assert worker.claim(["high", "standard"], "checker", 0, Phases()).timed_out
     claim = server.claims[0]
     assert claim["kind"] == "check" and claim["host_workers"] == 32
-    assert claim["accept_calls"] and claim["accept_edits"] and claim["host"]["id"] == reporter.id
+    assert claim["accept_calls"] and claim["accept_edits"] and claim["accept_goal_differences"]
+    assert claim["host"]["id"] == reporter.id
     assert claim["host"]["memory_short"] is False
     worker.drain.stop.set()
     worker.complete("t", RECORD, 4)

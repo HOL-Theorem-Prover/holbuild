@@ -1,6 +1,6 @@
 # Proof calls over HTTP
 
-A call runs a solver at a point of a checked proof. The coordinator grants a
+A call runs a solver at a point in a proof. The coordinator grants a
 worker a lease and stores the worker's results as they arrive. A client can
 follow the call before the worker finishes and can reconnect to any coordinator
 that serves the same database.
@@ -82,6 +82,12 @@ time spent replaying in microseconds, `saved` carries a new point handle
 and `refused` names an earlier declaration whose proof failed.
 Cursors increase in database commit order across all attempts of the call.
 
+For a scan point, each `candidate` or `checked` frame contains a JSON
+object with `text` and `provenance`. The provenance has `scan: true`,
+`assumed` and `skipped` declaration-name arrays. It comes from the saved
+point record. The solver can read the same declaration lists through
+`HolbuildCall.scan_provenance ()`, which returns `NONE` at ordinary points.
+
 The terminal line has `type: "tail"`, `cursor`, `state`, `outcome`,
 `off_host` and `collected`. The state is `done`, `failed` or `cancelled`.
 A successful call that used no replay has a null outcome when its saver host is unknown.
@@ -120,8 +126,9 @@ posted after collection receives HTTP 410 with `detail: "call_collected"`.
 
 Uncollected results expire with their ordinary batch under
 `REMOTE_EXEC_RETENTION_HOURS`. The default is 168 hours.
-The periodic sweep fails a pending call once it reaches the global batch
-deadline. A granted attempt follows its lease and the request's wall limit.
+The periodic sweep fails a pending proof call once it reaches the global batch
+deadline, and an unclaimed edit once its claim window expires. A granted attempt
+follows its lease and the request's wall limit.
 Exceeding the wall limit ends the call as failed. An explicit cancellation
 ends it as cancelled. Both drain results already emitted by the child.
 
@@ -133,6 +140,19 @@ by submission. HTTP 404 indicates an unknown or non-edit call. HTTP 409
 with `detail: "receipt_not_terminal"` means the call or its attempt evidence
 has not finished.
 
+Edit requests use the saved seed attempt's recorded host. The optional
+request host is advisory. Only compatible workers on that host may claim
+the edit, using either ordinary or check-worker capacity. If the seed has
+no recorded host or the coordinator knows that the host cannot take the
+request, submission returns the call ID with an immediately terminal
+`unavailable` result. Admission checks the fresh memory report for each worker
+kind, including the worker's 6,144 MiB memory floor. When another coordinator
+is listening, local unavailability observations allow the same 500 ms claim
+window as an unknown host because the other replica may have an eligible
+worker. An unclaimed edit expires after that window. A worker's
+memory refusal also ends the edit with `unavailable`. Clients can use the
+ordinary build path in these cases.
+
 The receipt contains `call_id`, `state` and `outcome` (as in the follow tail),
 the accepted edit `verdict`, the registered `input_key` and `spec_sha256`,
 the saved-state `target_host` and the `answering_host` of the accepted
@@ -141,15 +161,42 @@ identities. An absent verdict, registration, host or stored theory is null.
 The `attempts` array lists every lease in grant order, with `attempt_token`,
 `host`, `outcome` and `leased_seconds` measured from the grant to its recorded
 expiry or end. Receipts remain available after collection until batch retention
-expires.
+expires. The receipt also includes `ready_at`, `saver_hold_end_at`,
+`saver_released_at` and optional `detail`. An admission refusal records
+the reason and ends the hold without leasing work.
+
+New edit leases include `claim_timing` in microseconds. `scan_checkout_us`
+and `scan_us` sum connection checkout and candidate scans through connection
+return across pages. `non_winning_us` covers other candidates tried in the same
+claim. For the winning candidate, `turn_wait_us` is the coordinator's
+transaction admission wait. `grant_checkout_us` covers connection checkout
+and entering the local transaction context. `begin_and_lock_us` covers
+starting the PostgreSQL transaction and acquiring the batch row lock.
+`grant_us` runs from locking the row through writing the lease and attempt.
+
+The optional `commit` fields measure the time from writing the lease through
+saving the call control (`control_write_us`), building the claim response
+before commit (`claim_response_us`), the commit round trip (`commit_us`),
+and the whole claim loop through commit (`total_us`). These fields are saved on a
+subsequent control write by the coordinator that granted the lease. They
+may be absent if it restarts, the timing is evicted, or subsequent writes
+go to another replica. These measurements add no database round trips.
+Older coordinators may omit the timing fields during a rolling upgrade.
 
 ## Edit-check publication
 
 An edit check streams an `edit-result` frame with its verdict. A
 `failed` verdict supplies `handles`, the ordinary marked probe-point lines,
 and `goal_log`, the ordinary goal report including its header and all rendered
-goals. An empty list or string denotes absent handles or goal output. Older
-workers omit these fields. The verdict anchors calls to its revision and
+goals. An edit request with `goal_differences=true` shows later goals as
+differences from the first, as with `build --goal-differences`. The field
+defaults to `false`. Goal differences require a seed from holbuild 0.15.90
+or later. An older seed returns `unavailable` for a goal-differences edit
+without a failure scan. A requested scan reports its own driver version
+error.
+Follow the [coordinator rollout and rollback order](README.md#rolling-out-edit-check-goal-differences) before sending this field.
+An empty list or string denotes absent handles or goal output. Older drivers
+omit these fields. The verdict anchors calls to its revision and
 checkout as soon as the frame arrives. The coordinator holds those calls
 until the edited spec and probe points are installed in the edit host's
 cache, then offers them there while the worker publishes the remote copies.
@@ -164,10 +211,29 @@ streams an `edit-failure` JSON frame for each failed proof it finds during
 the scan, starting with the original failure. Later frames name the earlier
 failed theorems that were assumed and carry elapsed time in microseconds
 from the first failure. The final `edit-result` remains the verdict and
-includes `additional_failures` and `scan_stop`. On failure the usual first
-probe point is kept when eligible. Failed edits with this option skip shared
-checkpoint and tool publication, including when the first failure ends
-the check.
+includes `additional_failures` and `scan_stop`. When the worker supports
+`edit-point-ready` and probe capture is enabled, it sends a ready frame before
+`edit-result` for each callable failure state it finishes installing. Its `handle`
+matches the proof failure at `failure_index`, counted from zero in this
+attempt. The first failure keeps its ordinary handle and state. Later
+saves use the remaining scan budget. A save cut off by the deadline
+produces no ready frame. Scan states are never published to a remote cache.
+Failed edits with this option skip shared checkpoint and tool publication.
+
+A ready frame with `local_spec: true` confirms that the worker also installed
+the edited action spec. The coordinator records that handle's point and
+generation before streaming the frame. A call with the same checkout,
+source and dependencies can run on the saving host as soon as the frame
+arrives, while the scan continues.
+
+Later failures have `kind=scan-failed` handles and require a saved
+generation. A call against an unregistered generation or another checkout
+returns `stale_handle`. A newer edit verdict, build attempt or peer-completed
+build for the same checkout and theory also makes the point stale. If the host
+loses the saved state, the call returns `unavailable`. These calls use only the
+saved state.
+Their solver input and results include the scan's assumed and skipped
+declarations.
 
 After a `passed` verdict, the same HOL run finishes the ordinary build and the
 worker streams an `edit-publication` frame. Its JSON content has an
@@ -201,6 +267,9 @@ completion endpoints refuse it, and ordinary build hints have no effect.
 
 - Capable workers set `accept_calls: true` on `POST /v1/work/claim` to wait
   for either a build or a proof call and receive at most one lease.
+- Only workers that set `accept_goal_differences: true` alongside
+  `accept_edits: true` on either claim endpoint can claim an edit that sets
+  `goal_differences=true`.
 - `POST /v1/call-work/claim` takes a worker report in the same shape as the
   build claim. Check host memory before asking and report a refusal with
   `host.memory_short: true`. The reply is HTTP 204 when no call can be
@@ -221,15 +290,19 @@ completion endpoints refuse it, and ordinary build hints have no effect.
   and optional booleans `replayed` and `saved`. A proof call worker can also
   send its `phase_ms` summary. For `failed`, it may send a `detail` string
   of at most 8192 characters. A save must come from a
-  replay. Send finish after draining the child. The newest attempt may set the
+  replay. Send finish after draining the child. A completed edit can finish
+  earlier when the driver supports handoff, the action root is unlocked, and
+  the verdict and required publication or probe readiness frames are committed.
+  The worker reaps optional driver cleanup separately. The newest attempt may set the
   call's status while it holds a lease. A finish without that lease returns
   the current tail. `unavailable` reports that the named generation cannot be
   opened, its source spec has expired, or the source build used a release
-  without a call driver. `memory_refused` returns the call for another worker.
+  without a call driver. `memory_refused` returns a proof call for another worker
+  and ends an edit with `unavailable`.
 - `POST /v1/call-work/pins` takes `{"call_ids":[...]}` and returns
   `{"release":[...]}` for the collected or expired calls in the list.
 
-The host that ran the source attempt has first access through repeat-check
+For a proof call, the host that ran the source attempt has first access through repeat-check
 routing. A refusal, lack of room for the repeat, or expiry of the placement hold
 opens the call to ordinary workers elsewhere. A call counts against the same
 host room as a check. A check worker's memory sample applies to its own call

@@ -129,7 +129,7 @@ fun hol_session_text command intro =
 val theory_run_options =
     "Run options: --holdir PATH, --trknl, --tactic-timeout SECONDS|none,\n\
     \  --skip-proof-steps, --check-only, --skip-checkpoints,\n\
-    \  --no-checkpoint-saves, --probes-may-follow\n\
+    \  --no-checkpoint-saves, --probes-may-follow, --goal-differences\n\
     \"
 
 fun command_text "build" =
@@ -171,6 +171,8 @@ fun command_text "build" =
     \      0 leaves them untimed.\n\
     \  --trace-steps\n\
     \  --repl-on-failure\n\
+    \  --goal-differences\n\
+    \      Show a failed step's later goals as differences from its first goal.\n\
     \  --probes-may-follow\n\
     \      Print a handle for each failing step and each hole (an unqualified\n\
     \      cheat) and save a state at those that are a step of the proof, in the\n\
@@ -242,20 +244,21 @@ fun command_text "build" =
   | command_text "run" = hol_session_text "run" "Run HOL"
   | command_text "plan" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [--plan-out FILE] [TARGET ...]\n\
-    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [--plan-out FILE]\n\
+    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [--plan-out FILE | --base-slice FILE] [TARGET ...]\n\
+    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [--plan-out FILE | --base-slice FILE]\n\
     \    [--context C]... [--load L]... [--stage T]...\n\
     \Print a single JSON line with the HOL toolchain's theories and the project\n\
     \theory inputs, keys and direct dependencies. With --context, --load or\n\
     \--stage, plan only the project dependencies of those inputs. For toolchain\n\
     \contexts use hol:NAME or hol:*. --stage requires the single context hol:bool.\n\
     \--plan-out FILE writes an opaque handoff for the selected theories.\n\
+    \--base-slice FILE reads a prior plan slice and reports a delta or typed fallback.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-theory" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] run-theory --target THEORY\n\
-    \    --input-key SHA256 --event-fd N [--control-fd M] [--plan FILE] [RUN OPTIONS]\n\
+    \    --input-key SHA256 --event-fd N [--control-fd M] [--plan FILE] [--write-cone-index DIR] [RUN OPTIONS]\n\
     \Run one planned theory against the local cache. Events use the named\n\
     \descriptor (1 for stdout). The control descriptor receives JSON lines.\n\
     \The matching HOL toolchain must be ready in the cache. If supplied,\n\
@@ -266,6 +269,8 @@ fun command_text "build" =
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
     \  --scratch-input FILE (repeatable), --edit-base-sha SHA256, --scan-failures SECONDS.\n\
     \--scan-failures cannot be combined with --tool-cache-dir.\n\
+    \Use --descriptor FILE --cone-index DIR --holdir PATH for a saved run.\n\
+    \Use --first-changed-byte N to count only proof steps reaching past the edit.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
     \Use --probe-point HANDLE --probe-script FILE to run a script at a saved point.\n\
     \" ^ theory_run_options ^

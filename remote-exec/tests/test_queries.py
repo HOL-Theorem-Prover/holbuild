@@ -56,6 +56,8 @@ CALL_TOKEN, ANCHOR_TOKEN, ORPHANED_TOKEN = (UUID(int=105 + i) for i in range(3))
 READY_EDIT, RETAINED_EDIT, EDIT_TOKEN = (UUID(int=108 + i) for i in range(3))
 EDITED_ACTION = "e" * 64
 REQUEST_SHA = "a" * 64
+SCAN_POINT = "c" * 64
+SCAN_GENERATION = "d" * 64
 CALL_CONTROL = '{"pending":true,"target":"saver","outcome":"on_host","off_host":false,"refused":false,"released":false}'
 CALL_SOURCE = '{"file":"' + "a" * 64 + '","deps":"' + "b" * 64 + '"}'
 PEER_PROOF_RECEIPT = f'{{"lease":"{ANCHOR_TOKEN}","source":{CALL_SOURCE},"toolchain_exact":"{REQUEST_SHA}"}}'
@@ -234,6 +236,17 @@ async def seed_edit_history(connection: sa.ext.asyncio.AsyncConnection) -> None:
         ),
         {"batch": history, "action": r.EDIT_CALL_ACTION, "spec": REQUEST_SHA, "locality": locality},
     )
+    await connection.execute(
+        r.action_events.insert().from_select(
+            ["batch_id", "action_key", "at", "kind", "left_state"],
+            sa.select(
+                r.action_batch, r.action_key, r.batch_created, sa.literal("finished_by_peer"), sa.literal("done"),
+            )
+            .select_from(r.actions.join(r.batches, r.action_batch == r.batch_id))
+            .where(r.batch_state == "done", r.action_class == "build")
+            .limit(4096),
+        )
+    )
 
 
 async def seed(engine: AsyncEngine) -> Fleet:
@@ -392,7 +405,8 @@ async def seed_edit_calls(connection: sa.ext.asyncio.AsyncConnection, reading: r
                 "edit_receipt": {
                     "file": REQUEST_SHA, "action": EDITED_ACTION, "verdict": "failed", "proof_deps": "b" * 64,
                 },
-                "edit_build": {"spec_sha256": REQUEST_SHA},
+                "edit_build": {"spec_sha256": REQUEST_SHA, "input_key": EDITED_ACTION},
+                "edit_scan": {"file": REQUEST_SHA, "deps": "b" * 64, "ready": [f"{SCAN_POINT}.{SCAN_GENERATION}"]},
             })
         await connection.execute(calls.CREATE_CARRIER, {
             "call_id": call_id, "request_sha": REQUEST_SHA, "control": json.dumps(control),
@@ -558,8 +572,8 @@ def count_params(fleet: Fleet, outlined: list[UUID], *, held: bool = False) -> d
 AHEAD_CANDIDATE_ROW_BUDGET = 66_000
 
 STATEMENTS = [
-    Statement(sql.REFRESH_KEYS, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")[:50]}, 15_000),
-    Statement(sql.REFRESH_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
+    Statement(sql.REFRESH_KEYS, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("waiting")[:50]}, 5_200),
+    Statement(sql.REFRESH_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 3_700),
     Statement(sql.RELEASABLE_ALL, lambda f: {}, 13_000),
     Statement(sql.RELEASABLE_BATCH, lambda f: {"batch_id": f.fresh}, 13_000),
     Statement(sql.CHANGED_ACTIONS, lambda f: {"batch_id": f.fresh, "since": str(f.since)}, 100),
@@ -621,12 +635,13 @@ STATEMENTS = [
     ),
     Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined()}, 1_100),
     Statement(sql.COUNT_WAITING_AHEAD, lambda f: {"batch_id": f.fresh, "outlined": f.outlined_plain()}, 1_300),
-    Statement(sql.REFRESH_AHEAD_CHILDREN, lambda f: {"batch_id": f.fresh, "key": f.parent_of_ahead()}, 1_100),
+    Statement(sql.DECREMENT_CHILDREN, lambda f: {"batch_id": f.fresh, "key": f.arrival.keys("running")[0]}, 120),
+    Statement(sql.DECREMENT_AHEAD_CHILDREN, lambda f: {"batch_id": f.fresh, "key": f.parent_of_ahead()}, 150),
     Statement(sql.REVOKE_AHEAD, lambda f: {"batch_id": f.fresh, "keys": [f.parent_of_ahead()]}, 480),
     Statement(
         sql.PEERS,
         lambda f: {"batch_id": f.fresh, "input_key": f.steady_arrival.keys("waiting")[0], "spec_sha256": "s"},
-        13_000,
+        80,
     ),
     Statement(
         sql.REVOKED_PEERS,
@@ -676,7 +691,7 @@ STATEMENTS = [
     # finds rows in: 1,020 rows handled when it doesn't, 1,412 when it does.
     Statement(sql.READY_BUILD, lambda f: {"tiers": ["standard"]}, 2_900),
     # leases
-    Statement("SELECT ahead_cap, max_heap_mb FROM batches", lambda f: {"id": f.fresh}, 100),
+    Statement(sql.LOCK_AHEAD_BATCH, lambda f: {"id": f.fresh}, 100),
     Statement(
         sql.FINISH_PEERS,
         lambda f: {"logs": ["log"], "proof_attempts": [None], "heap_keys": [None], "outputs": [None],
@@ -808,18 +823,18 @@ STATEMENTS = [
     ),
     Statement(sql.CANCEL_UNFINISHED, lambda f: {"id": f.fresh}, 10_000),
     Statement(sql.REVOKE_BATCH_LEASES, lambda f: {"id": f.fresh}, 5_000),
-    Statement(sql.REFRESH_REQUEUED_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 14_000),
+    Statement(sql.REFRESH_REQUEUED_CHILDREN, lambda f: {"batch_id": f.fresh, "keys": f.arrival.keys("running")[:1]}, 3_800),
     # Calls share the batches and leases above. Only the protocol reads these results and request bytes.
     Statement(calls.APPEND_FRAME,
               lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN, "seq": 1, "cursor": 2, "content": b"proof"}, 12),
     Statement(calls.ATTEMPT_EXISTS, lambda f: {"call_id": LEASED_CALL, "token": CALL_TOKEN}, 8),
     Statement(calls.BATCH_END, lambda f: {"call_id": READY_CALL, "state": "done", "failure": None}, 8),
     Statement(calls.CALLS_READY,
-              lambda f: {"host": "saver", "checks_only": False, "accept_edits": True, "rank": 0,
+              lambda f: {"host": "saver", "checks_only": False, "accept_edits": True, "accept_goal_differences": False, "rank": 0,
                          "ready_at": datetime.min.replace(tzinfo=UTC), "call_id": UUID(int=0)}, 24),
     Statement(calls.CARRIER_END, lambda f: {"call_id": READY_CALL, "state": "done"}, 8),
     Statement(calls.COLLECT_FRAMES, lambda f: {"call_id": RETAINED_CALL}, 8),
-    Statement(calls.COUNT_OPEN, lambda f: {"hold_cutoff": datetime.now(UTC), "carrier": r.EDIT_CALL_ACTION}, 24),
+    Statement(calls.COUNT_OPEN, lambda f: {"hold_cutoff": datetime.now(UTC)}, 24),
     Statement(calls.CREATE_CARRIER,
               lambda f: {"call_id": NEW_CALL, "request_sha": REQUEST_SHA, "control": CALL_CONTROL,
                          "carrier": calls.ACTION, "theory": "call"}, 8),
@@ -831,9 +846,11 @@ STATEMENTS = [
     Statement(calls.EDIT_METRICS, lambda f: {}, 2 * (FINISHED_BATCHES + 30)),
     Statement(calls.END_EDIT_BUILD,
               lambda f: {"call_id": LEASED_CALL, "build_key": EDITED_ACTION, "end_state": "done"}, 8),
-    Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE}, 12),
+    Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE,
+                                          "scan": False, "checkout": None, "generation": None}, 12),
     Statement(calls.FIND_EDIT_ANCHOR,
-              lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "source": CALL_SOURCE, "checkout": REQUEST_SHA}, 16),
+              lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "source": CALL_SOURCE, "checkout": REQUEST_SHA,
+                         "scan": False, "point": None, "generation": None}, 16),
     Statement(calls.FIND_EDIT_SEED, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "theory": "pkg:t0"}, 12),
     Statement(calls.FIND_EDIT_PREDECESSOR,
               lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "theory": "pkg:t0"}, 12),
@@ -848,8 +865,9 @@ STATEMENTS = [
     Statement(calls.METRICS, lambda f: {}, 2 * (FINISHED_BATCHES + 30)),
     Statement(calls.NOTIFY, lambda f: {"call_id": READY_CALL}, 8),
     Statement(calls.NOTIFY_READY, lambda f: {}, 8),
+    Statement(calls.OTHER_LISTENER, lambda f: {"listener_pid": 0}, 128),
     Statement(calls.ORPHANED_LEASES, lambda f: {}, 24),
-    Statement(calls.OVERDUE_PENDING, lambda f: {"age": timedelta(hours=12), "probe_age": timedelta(minutes=1)}, 24),
+    Statement(calls.OVERDUE_PENDING, lambda f: {"age": timedelta(hours=12), "probe_age": timedelta(minutes=1), "edit_age": timedelta(milliseconds=500)}, 24),
     Statement(calls.REGISTER_EDIT_LEASE, lambda f: {"token": CALL_TOKEN, "build_key": EDITED_ACTION}, 8),
     Statement(calls.PAGE, lambda f: {"call_id": LEASED_CALL, "cursor": 0}, 20),
     Statement(calls.PINS, lambda f: {"call_ids": [READY_CALL, f.old]}, 12),
@@ -885,6 +903,7 @@ async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool
         if statement.statement is calls.FIND_EDIT_ANCHOR:
             await seed_edit_history(connection)
             await connection.execute(sa.text("ANALYZE attempts"))
+            await connection.execute(sa.text("ANALYZE action_events"))
         await connection.execute(sa.text("SET LOCAL statement_timeout = '10s'"))
         if nested_loops:
             await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))
@@ -1067,6 +1086,51 @@ async def check_ready_claim_plan(
     return claimed.ready_s
 
 
+@pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
+async def test_completion_queries_probe_fresh_batches_by_key(coordinator: Coordinator, nested_loops: bool) -> None:
+    parents = dag()
+    for child_parents in parents[-512:]:
+        if 0 not in child_parents:
+            child_parents.append(0)
+    arrival = Arrival.of(parents, done=0, running=1, gen1=0, gen2=0, release=False)
+    # The unfinished probe should reach the end of the key range through the partial index.
+    last = max(range(ACTIONS), key=key)
+    peer_states = ["done"] * ACTIONS
+    peer_states[last] = "waiting"
+    follower = Arrival(peer_states, ["no"] * ACTIONS, [0] * ACTIONS)
+    source, peer, other = uuid4(), uuid4(), uuid4()
+    async with single_action_statistics(coordinator):
+        async with coordinator.engine.begin() as conn:
+            await insert(conn, source, parents, arrival)
+            await insert(conn, peer, [[]] * ACTIONS, follower)
+            await insert(conn, other, [[]] * ACTIONS, follower, "other")
+            await conn.exec_driver_sql("SET LOCAL statement_timeout = '10s'")
+            if nested_loops:
+                await conn.exec_driver_sql("SET LOCAL enable_hashjoin = off")
+                await conn.exec_driver_sql("SET LOCAL enable_mergejoin = off")
+            await conn.execute(sa.update(r.actions).where(
+                r.action_batch == source, r.action_key == key(0),
+            ).values(state="done"))
+            refresh = await explain(conn, sql.DECREMENT_CHILDREN, {"batch_id": source, "key": key(0)}, buffers=True)
+            assert refresh.plan.rows_handled() < 1_600, refresh
+            assert refresh.plan.hit_blocks + refresh.plan.read_blocks < 16_000, refresh
+            deps = await conn.execute(sa.select(r.action_key, r.action_remaining).where(
+                r.action_batch == source, r.action_state == "waiting",
+            ))
+            assert dict(deps.tuples().all()) == {
+                key(i): len(ps) - int(0 in ps) for i, ps in enumerate(parents) if arrival.state[i] == "waiting"
+            }
+            unfinished = await explain(conn, sql.FIRST_UNFINISHED, {"id": peer}, buffers=True)
+            assert unfinished.plan.rows_handled() <= 2, unfinished
+            assert unfinished.plan.hit_blocks + unfinished.plan.read_blocks < 30, unfinished
+            assert await conn.scalar(sql.FIRST_UNFINISHED, {"id": peer}) == key(last)
+            params = {"batch_id": source, "input_key": key(last), "spec_sha256": "s"}
+            peers = await explain(conn, sql.PEERS, params, buffers=True)
+            assert peers.plan.rows_handled() < 60, peers
+            assert peers.plan.hit_blocks + peers.plan.read_blocks < 100, peers
+            assert (await conn.execute(sql.PEERS, params)).scalars().all() == [peer]
+
+
 @pytest.fixture
 def revocation_planner(remote_exec_engine: AsyncEngine, nested_loops: bool) -> Iterator[None]:
     if not nested_loops:
@@ -1149,6 +1213,20 @@ def test_every_statement_has_a_budget() -> None:
 async def test_each_statement_handles_few_rows_of_a_busy_fleet(
     fleet: Fleet, statement: Statement, nested_loops: bool
 ) -> None:
+    rows = await rows_handled(fleet, statement, nested_loops=nested_loops)
+    assert 0 < rows <= statement.budget, f"{statement.name}: {rows} rows handled, budget {statement.budget}"
+
+
+@pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
+async def test_ready_edit_scan_anchor_handles_few_rows_of_a_busy_fleet(fleet: Fleet, nested_loops: bool) -> None:
+    statement = Statement(
+        calls.FIND_EDIT_ANCHOR,
+        lambda f: {
+            "token": EDIT_TOKEN, "action": EDITED_ACTION, "source": CALL_SOURCE, "checkout": REQUEST_SHA,
+            "scan": True, "point": SCAN_POINT, "generation": SCAN_GENERATION,
+        },
+        16,
+    )
     rows = await rows_handled(fleet, statement, nested_loops=nested_loops)
     assert 0 < rows <= statement.budget, f"{statement.name}: {rows} rows handled, budget {statement.budget}"
 

@@ -24,15 +24,30 @@ from worker_host import GIB, Host
 from worker_server import SPEC, Server
 
 
-def test_the_reaper_stops_its_exec_action_at_the_deadline() -> None:
+@pytest.mark.parametrize("timer_starts", [True, False])
+def test_the_reaper_stops_and_cleans_up_its_exec_action(
+    monkeypatch: pytest.MonkeyPatch, timer_starts: bool,
+) -> None:
+    def refuse(self: threading.Timer) -> None:
+        raise RuntimeError("can't start new thread")
+
+    if not timer_starts:
+        monkeypatch.setattr(threading.Timer, "start", refuse)
     reaper = Reaper(Drain(), "/nonexistent/action.lock")
     process = subprocess.Popen(["sh", "-c", "trap '' TERM; exec sleep 60"], start_new_session=True)
+    memory = ActionMemory(process, 16096, "pkg:A")
+    cleaned = threading.Event()
     stop_at = time.monotonic() + 0.5
-    reaper.hand(process, stop_at, "pkg:A", ActionMemory(process, 16096, "pkg:A"))
     try:
+        reaper.hand(process, stop_at, "pkg:A", memory, cleanup=cleaned.set)
         assert process.wait(timeout=2) == -signal.SIGKILL
+        assert cleaned.wait(timeout=2)
+        assert memory.done.is_set()
     finally:
+        process.kill()
+        process.wait()
         reaper.stop()
+        memory.stop()
 
 
 def test_a_result_wake_whose_thread_cannot_start_closes_what_it_opened(

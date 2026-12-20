@@ -15,8 +15,10 @@ if [[ -r /proc/self/stat ]]; then
   mkdir "$tmpdir/bin"
   session_tool=setsid
   command -v setsid >/dev/null || session_tool=perl
-  for tool in sh sleep "$session_tool"; do
-    ln -s "$(command -v "$tool")" "$tmpdir/bin/$tool"
+  lease_tool=flock
+  command -v flock >/dev/null || lease_tool=perl
+  for tool in sh sleep "$session_tool" "$lease_tool"; do
+    ln -sf "$(command -v "$tool")" "$tmpdir/bin/$tool"
   done
   export HOLBUILD_PROCESS_TEST_PS_CALLS="$tmpdir/ps-calls"
   cat > "$tmpdir/bin/ps" <<'SH'

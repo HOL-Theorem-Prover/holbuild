@@ -101,8 +101,9 @@ fun memo_by cache arg f () =
   end
 
 fun resolve_poly_executable poly =
-  let val path = trim (command_output ("command -v " ^ quote poly))
-  in FS.fullPath path end
+  case HolbuildToolchainProbeCache.resolve_executable poly of
+      SOME path => path
+    | NONE => FS.fullPath (trim (command_output ("command -v " ^ quote poly)))
 
 val poly_executable_path = memo_by (ref NONE) poly_command resolve_poly_executable
 
@@ -113,18 +114,24 @@ local
 val track_poly = ref false
 val version_probe = memo_by (ref NONE) poly_command (fn poly =>
   let
+    val executable = HolbuildToolchainProbeCache.resolve_executable poly
     val observed = if !track_poly then
         let val path = poly_executable_path ()
         in Option.map (fn stamp => (path, stamp)) (HolbuildStatCache.regular_ident path) end
       else NONE
-    val run = HolbuildSpawn.run {program = poly, args = ["-v"], stderr = HolbuildSpawn.Merge}
+    fun probe () =
+      let val run = HolbuildSpawn.run {program = poly, args = ["-v"], stderr = HolbuildSpawn.Merge}
+      in checked_poly_version poly (HolbuildSpawn.succeeded run) (#output run) end
+    val version =
+      case executable of
+          SOME path => HolbuildToolchainProbeCache.poly_version path probe
+        | NONE => probe ()
     val selection = Option.mapPartial (fn (path, stamp) =>
       if resolve_poly_executable poly = path andalso HolbuildStatCache.regular_ident path = SOME stamp
       then SOME (path, stamp) else NONE) observed
       handle Error _ => NONE | OS.SysErr _ => NONE
   in
-    {version = checked_poly_version poly (HolbuildSpawn.succeeded run) (#output run),
-     selection = selection}
+    {version = version, selection = selection}
   end)
 in
 fun track_poly_selection () = track_poly := true
@@ -498,6 +505,17 @@ val write_file = HolbuildFileUtil.write_text
 val held_usage_leases = ref ([] : (string * HolbuildFileLock.t) list)
 
 fun holds_usage_lease k = List.exists (fn (held, _) => held = k) (!held_usage_leases)
+
+fun exact_key_cache_path holdir variant =
+  let
+    val k = Path.file (Path.dir holdir)
+  in
+    if holds_usage_lease k andalso path_exists (ok_for_key k) andalso
+       FS.fullPath holdir = FS.fullPath (holdir_for_key k) then
+      SOME (Path.concat (analysers_dir_for_key k, ".exact-key/" ^ variant))
+    else NONE
+  end
+  handle OS.SysErr _ => NONE
 
 fun hold_usage_lease_using acquire k =
   if holds_usage_lease k then ()
@@ -1117,10 +1135,18 @@ fun prepare_ready k =
       (ignore (build_analyser k); true)))
   end
 
+fun require_ready_key_using lease k unready =
+  let
+    val _ = lease k
+    val _ = if prepare_ready k then () else unready ()
+  in
+    touch_last_used k;
+    holdir_for_key k
+  end
+
 fun require_ready_using lease req =
   let
     val k = key req
-    val _ = lease k
     val holdir = holdir_for_key k
     fun unready () =
       let
@@ -1135,15 +1161,22 @@ fun require_ready_using lease req =
         die ("HOL toolchain is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
              "); " ^ repair ^ "seed this cache with holbuild buildhol" ^ kernel)
       end
-    val _ = if prepare_ready k then () else unready ()
-  in
-    touch_last_used k;
-    holdir
-  end
+  in require_ready_key_using lease k unready end
 
 fun require_ready_with_kernel req = require_ready_using hold_usage_lease req
 
 fun require_ready_checking check = require_ready_using (hold_usage_lease_checking check)
+
+fun require_ready_holdir check path =
+  let
+    val holdir = FS.fullPath path
+    val key = Path.file (Path.dir holdir)
+    fun unavailable () = die "HOL toolchain is not ready in this cache"
+    val _ = if size key = 64 andalso CharVector.all Char.isHexDigit key andalso
+               FS.fullPath (holdir_for_key key) = holdir then () else unavailable ()
+    val ready = require_ready_key_using (hold_usage_lease_checking check) key unavailable
+  in if FS.fullPath ready = holdir then holdir else unavailable () end
+  handle OS.SysErr _ => die "HOL toolchain is not ready in this cache"
 
 fun with_toolchain_lock k f =
   let val lock = acquire_lock k

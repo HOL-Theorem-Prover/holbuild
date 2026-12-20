@@ -23,16 +23,18 @@ val local_build_needed_status = ref 75
 val machine_run = ref false
 val planning = ref false
 
-fun exit_error code msg artifacts =
+fun exit_error code (failure as {message, ...} : HolbuildStatus.failure) =
   (HolbuildCommandSummary.exit_code := code;
-   if HolbuildStatus.json_mode () then HolbuildStatus.error_with_debug_artifacts msg artifacts
-   else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n");
+   if HolbuildStatus.json_mode () then HolbuildStatus.error failure
+   else HolbuildStatus.message_stderr ("holbuild: " ^ message ^ "\n");
    OS.Process.exit (RunCall.unsafeCast code))
 
-fun err_with_debug_artifacts msg artifacts =
+fun report_error failure =
   let val code = if !interrupted then !interrupted_status
                  else if !HolbuildHolSharedCache.local_build_needed then !local_build_needed_status else 1
-  in exit_error code msg artifacts end
+  in exit_error code failure end
+
+fun err_with_debug_artifacts msg artifacts = report_error (HolbuildStatus.inferred_failure msg artifacts)
 
 fun err msg = err_with_debug_artifacts msg HolbuildStatus.no_debug_artifacts
 
@@ -211,7 +213,8 @@ fun main raw_args =
    end)
   handle Thread.Interrupt => exit_interrupted (fn () => ())
        | HolbuildOffline.Error msg => err msg
-       | HolbuildCliCancelBatch.RequestFailed msg => exit_error 75 msg HolbuildStatus.no_debug_artifacts
+       | HolbuildCliCancelBatch.RequestFailed msg =>
+           exit_error 75 (HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts)
        | Error msg => if !machine_run then HolbuildCliRunTheory.reject msg else plan_error msg
        | HolbuildRemoteBuild.Error msg => err msg
        | HolbuildHelp.Error msg => err msg
@@ -234,7 +237,7 @@ fun main raw_args =
        | HolbuildPlanRecord.Error msg => err msg
        | HolbuildBuildPlan.UnknownTarget unknown => plan_error (HolbuildBuildPlan.unknown_target_message unknown)
        | HolbuildBuildExecBase.Error msg => err msg
-       | HolbuildBuildExecBase.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
+       | HolbuildBuildExecBase.BuildFailure failure => report_error failure
        | HolbuildHolSharedCache.Error msg => err msg
        | HolbuildProcessGroup.Error msg => err msg
        | HolbuildCache.Error msg => err msg

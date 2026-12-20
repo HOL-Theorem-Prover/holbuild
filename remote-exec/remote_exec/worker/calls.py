@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import json
 import os
 import re
 import select
@@ -13,16 +14,24 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FinishOutcome, FrameKind
+from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FinishOutcome, FrameKind, JsonValue
 
 from .call_pins import CallPins
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
-from .lifecycle import DrainStopped, stop_group
+from .lifecycle import DrainStopped, kill_group, stop_group
 from .preparation_trace import now_us
 from .protection import Protection
 from .releases import RELEASE, MissingSpec, Releases, Unreleased, exec_action_env
-from .runner import ANON_HEADROOM_MIB, DEFAULT_MAX_HEAP_MB, Lease, effective_max_heap
-from .telemetry import ActionMemory, CheckMemory, Phases
+from .runner import (
+    ANON_HEADROOM_MIB,
+    DEFAULT_MAX_HEAP_MB,
+    POST_RESULT_SECONDS,
+    Lease,
+    Reaper,
+    effective_max_heap,
+    released,
+)
+from .telemetry import ActionMemory, CheckMemory, PendingStart, Phases
 
 __all__ = ["run_call"]
 
@@ -31,7 +40,9 @@ _DRAIN_GRACE = 8.0
 _FRAME_TIMEOUT = 4.0
 _FIRST_CALL_DRIVER_RELEASE = (0, 15, 76)
 _FIRST_EDIT_DRIVER_RELEASE = (0, 15, 79)
+_FIRST_GOAL_DIFFERENCES_DRIVER_RELEASE = (0, 15, 90)
 _FIRST_SCAN_DRIVER_RELEASE = (0, 15, 90)
+_FIRST_EDIT_HANDOFF_DRIVER_RELEASE = (0, 15, 90)
 _CALL_PHASE = re.compile(rb"^phase\tname=(call-[a-z-]{1,59})\tstatus=(?:ok|fail)\tms=([0-9]{1,12})(?:\t|$)")
 
 
@@ -103,6 +114,26 @@ class _Attempt:
         self.saved = False
         self.phase_ms: dict[str, int] | None = None
         self.detail: str | None = None
+        self.edit_result_at: float | None = None
+        self.edit_ready = False
+
+    def driver_refusal(self, release: str) -> FinishOutcome | None:
+        if not RELEASE.fullmatch(release):
+            return None
+        version = tuple(map(int, release.split(".")))
+        edit = self.claim.previous_source is not None
+        if (
+            edit
+            and version < _FIRST_SCAN_DRIVER_RELEASE
+            and any(line.startswith("scan_failures=") for line in self.claim.request.splitlines())
+        ):
+            required = ".".join(map(str, _FIRST_SCAN_DRIVER_RELEASE))
+            self.detail = f"This failure scan requires holbuild {required} or later."
+            return "failed"
+        minimum = _FIRST_EDIT_DRIVER_RELEASE if edit else _FIRST_CALL_DRIVER_RELEASE
+        if self.claim.goal_differences:
+            minimum = _FIRST_GOAL_DIFFERENCES_DRIVER_RELEASE
+        return "unavailable" if version < minimum else None
 
     def heartbeat(self, draining: bool) -> bool:
         response = self.coordinator.heartbeat_call(self.claim, draining=draining)
@@ -146,6 +177,8 @@ class _Attempt:
         content: bytes,
         tick: Callable[[], bool],
     ) -> bool:
+        if kind == "edit-result":
+            self.edit_result_at = time.monotonic()
         delay_index = 0
         while tick():
             timeout = self._frame_timeout()
@@ -161,6 +194,7 @@ class _Attempt:
                 continue
             if not committed:
                 return False
+            self.record_edit_frame(kind, content)
             if self.family is not None:
                 try:
                     self.pins.pin(self.claim.call_id, self.family)
@@ -172,6 +206,19 @@ class _Attempt:
             self.seq += 1
             return True
         return False
+
+    def record_edit_frame(self, kind: FrameKind, content: bytes) -> None:
+        if kind == "edit-result":
+            # The coordinator has already validated this frame and committed it.
+            match cast(JsonValue, json.loads(content)):
+                case {"verdict": "failed", "handles": [_, *_]}:
+                    self.edit_ready = False
+                case {"verdict": "failed" | "declined"}:
+                    self.edit_ready = True
+                case _:
+                    self.edit_ready = False
+        elif kind in {"edit-publication", "edit-probes-ready"}:
+            self.edit_ready = True
 
     def terminal(self, status: bytes) -> FinishOutcome:
         match status.split(b" ", 1):
@@ -218,28 +265,36 @@ class _Attempt:
                 time.sleep(delay)
 
 
+def _admit(bridge: _Bridge, cooperate_dir: str | None, process: subprocess.Popen[bytes]) -> PendingStart | None:
+    if cooperate_dir is None:
+        bridge.answer()
+        return None
+    with CheckMemory(cooperate_dir).reserve() as pending:
+        if pending.refusal is not None:
+            bridge.answer(False)
+            return None
+        pending.track(process)
+        bridge.answer()
+        return pending
+
+
 def _serve(
     bridge: _Bridge,
     attempt: _Attempt,
     tick: Callable[[], bool],
     cooperate_dir: str | None,
     process: subprocess.Popen[bytes],
+    release_tail: Callable[[PendingStart | None], bool],
 ) -> FinishOutcome:
     status: FinishOutcome = "failed"
+    admission: PendingStart | None = None
     while (frame := bridge.frame()) is not None:
         match frame.tag:
             case "family":
                 attempt.family = frame.body.decode("ascii")
                 bridge.answer()
             case "admit":
-                if cooperate_dir is None:
-                    bridge.answer()
-                else:
-                    with CheckMemory(cooperate_dir).reserve() as pending:
-                        accepted = pending.refusal is None
-                        if accepted:
-                            pending.track(process)
-                        bridge.answer(accepted)
+                admission = _admit(bridge, cooperate_dir, process)
             case "edit-build" | "edit-probes-ready":
                 # A refused reservation lets the driver emit a typed decline.
                 bridge.answer(attempt.append(frame.tag, frame.body, tick))
@@ -252,6 +307,7 @@ def _serve(
                 | "edit-result"
                 | "edit-publication"
                 | "edit-failure"
+                | "edit-point-ready"
             ):
                 attempt.replayed |= frame.tag in {"replay-us", "saved", "refused"}
                 attempt.saved |= frame.tag == "saved"
@@ -262,6 +318,8 @@ def _serve(
             case "status":
                 status = attempt.terminal(frame.body)
                 bridge.answer()
+                if status == "done" and release_tail(admission):
+                    break
             case _:
                 raise ValueError("unknown proof call worker frame")
     return status
@@ -273,6 +331,7 @@ def _drive(
     lease: Lease,
     attempt: _Attempt,
     phases: Phases,
+    reaper: Reaper | None,
 ) -> FinishOutcome:
     def check_preparing() -> None:
         attempt.check_preparing(lease)
@@ -286,25 +345,17 @@ def _drive(
             local_cache=os.environ.get("HOLBUILD_CACHE") if attempt.claim.local_spec else None,
         )
         check_preparing()
-        minimum = _FIRST_CALL_DRIVER_RELEASE if previous_source is None else _FIRST_EDIT_DRIVER_RELEASE
-        if RELEASE.fullmatch(head.version):
-            version = tuple(map(int, head.version.split(".")))
-            if (
-                previous_source is not None
-                and version < _FIRST_SCAN_DRIVER_RELEASE
-                and any(line.startswith("scan_failures=") for line in attempt.claim.request.splitlines())
-            ):
-                required = ".".join(map(str, _FIRST_SCAN_DRIVER_RELEASE))
-                attempt.detail = f"This failure scan requires holbuild {required} or later."
-                return "failed"
-            if version < minimum:
-                return "unavailable"
+        refusal = attempt.driver_refusal(head.version)
+        if refusal is not None:
+            return refusal
         holbuild = releases.holbuild(head.version)
     if not lease.protected(phases):
         return "memory_refused"
     check_preparing()
-    with tempfile.TemporaryDirectory(prefix="holbuild-call-") as scratch, socket.socket(socket.AF_UNIX) as listener:
-        root = Path(scratch)
+    with contextlib.ExitStack() as scratch_owner, socket.socket(socket.AF_UNIX) as listener:
+        scratch = tempfile.TemporaryDirectory(prefix="holbuild-call-")
+        scratch_owner.callback(scratch.cleanup)
+        root = Path(scratch.name)
         (root / "request").write_text(attempt.claim.request)
         (root / "spec").write_bytes(head.text)
         if attempt.claim.checkout is not None:
@@ -329,8 +380,16 @@ def _drive(
         ]
         timing = root / "call-timing"
         env = _driver_env(head.version, releases, attempt.claim, timing)
-        with _driver(command, root, env, heap, attempt) as process:
-            outcome = _run_bridge(listener, process, lease, attempt, cooperate_dir)
+        supports_handoff = tuple(map(int, head.version.split("."))) >= _FIRST_EDIT_HANDOFF_DRIVER_RELEASE
+        with _driver(command, root, env, heap, attempt) as driver:
+
+            def release_tail(admission: PendingStart | None) -> bool:
+                finished = supports_handoff and driver.finish_tail(attempt, lease, reaper, admission, scratch.cleanup)
+                if driver.handed:
+                    scratch_owner.pop_all()
+                return finished
+
+            outcome = _run_bridge(listener, driver.process, lease, attempt, cooperate_dir, release_tail)
         if outcome == "done" and previous_source is None:
             attempt.phase_ms = _call_phases(timing)
         return outcome
@@ -348,6 +407,7 @@ def _driver_env(version: str, releases: Releases, claim: CallClaim, timing: Path
         token = str(claim.attempt_token)
         (root / "call-attempt").write_text(token)
         env["HOLBUILD_PROBE_LEASE"] = token
+        env["HOLBUILD_EDIT_POINT_READY"] = "1"
     for name in ("HOLBUILD_CACHE", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG"):
         if name in env:
             env[name] = os.path.abspath(env[name])
@@ -376,6 +436,7 @@ def _run_bridge(
     lease: Lease,
     attempt: _Attempt,
     cooperate_dir: str | None,
+    release_tail: Callable[[PendingStart | None], bool],
 ) -> FinishOutcome:
     def tick() -> bool:
         return attempt.tick(process, lease)
@@ -385,10 +446,55 @@ def _run_bridge(
     while tick():
         if poller.poll(_POLL_MS):
             with listener.accept()[0] as conn:
-                return _serve(_Bridge(conn, tick), attempt, tick, cooperate_dir, process)
+                return _serve(_Bridge(conn, tick), attempt, tick, cooperate_dir, process, release_tail)
         if process.poll() is not None:
             break
     return "failed"
+
+
+@dataclass
+class _Driver:
+    process: subprocess.Popen[bytes]
+    memory: ActionMemory
+    handed: bool = False
+
+    def finish_tail(
+        self,
+        attempt: _Attempt,
+        lease: Lease,
+        reaper: Reaper | None,
+        admission: PendingStart | None,
+        cleanup: Callable[[], None],
+    ) -> bool:
+        result_at = attempt.edit_result_at
+        if (
+            attempt.claim.previous_source is None
+            or reaper is None
+            or result_at is None
+            or not attempt.edit_ready
+            or self.process.poll() is not None
+            or not released(reaper.lock)
+        ):
+            return False
+        with self.memory.result_lock:
+            if self.memory.detail is not None:
+                return False
+        if admission is not None and not admission.try_release():
+            return False
+        if (
+            not attempt.tick(self.process, lease)
+            or attempt.stopping_at is not None
+            or attempt.coordinator.drain.stop.is_set()
+        ):
+            return False
+        try:
+            reaper.hand(self.process, result_at + POST_RESULT_SECONDS, "edit check", self.memory, cleanup=cleanup)
+        except RuntimeError as error:
+            print(f"edit check: could not hand off post-result work: {error}", file=sys.stderr, flush=True)
+            kill_group(self.process)
+            return True
+        self.handed = True
+        return True
 
 
 @contextlib.contextmanager
@@ -398,22 +504,25 @@ def _driver(
     env: dict[str, str],
     heap: int,
     attempt: _Attempt,
-) -> Generator[subprocess.Popen[bytes]]:
+) -> Generator[_Driver]:
     if attempt.claim.previous_source is not None:
         env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(now_us())
     process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
+    driver = None
     try:
-        memory = ActionMemory(process, heap + ANON_HEADROOM_MIB, "proof call")
+        driver = _Driver(process, ActionMemory(process, heap + ANON_HEADROOM_MIB, "proof call"))
         try:
-            yield process
+            yield driver
         finally:
-            memory.stop()
+            if not driver.handed:
+                driver.memory.stop()
     except BaseException:
-        with contextlib.suppress(ProcessLookupError):
-            process.terminate()
+        if driver is None or not driver.handed:
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
         raise
     finally:
-        if process.poll() is None:
+        if (driver is None or not driver.handed) and process.poll() is None:
             stopped = attempt.stopping_at
             remaining = _DRAIN_GRACE if stopped is None else stopped + _DRAIN_GRACE - time.monotonic()
             try:
@@ -431,6 +540,8 @@ def run_call(
     pins: CallPins,
     phases: Phases,
     started: float,
+    *,
+    reaper: Reaper | None = None,
 ) -> bool:
     attempt = _Attempt(coordinator, claim, pins)
     with Lease(
@@ -438,7 +549,7 @@ def run_call(
     ).held(phases) as lease:
         outcome: FinishOutcome
         try:
-            outcome = _drive(args, releases, lease, attempt, phases)
+            outcome = _drive(args, releases, lease, attempt, phases, reaper)
         except DrainStopped:
             outcome = "memory_refused"
         except _PreparationStopped as stopped:

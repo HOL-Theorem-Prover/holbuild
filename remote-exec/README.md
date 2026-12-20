@@ -1016,11 +1016,8 @@ After a restart, it can recover a recent charge until that worker next reports.
 runtime sources, and clients move to new releases on their own schedule, so a
 worker can't run one fixed holbuild. Before each action it reads the
 `holbuild-version` line of the action's spec and runs that release. The spec
-is in the remote cache zstd-compressed under
-`/ac/<sha256("holbuild-zstd-blob-v1\n" ^ spec_sha256 ^ "\n")>`, where holbuild
-0.15.0 and later store blobs, or, from older releases, at `/cas/<spec_sha256>`;
-the worker reads either, so upgrade workers to this one before any client
-moves to 0.15.0. It first checks
+is in the remote cache at `/cas/<spec_sha256>`, which supports zstd content
+encoding. The worker reads the uncompressed spec from that route. It first checks
 `/opt/holbuild-baked/v<version>/bin/holbuild` for an executable file; override
 the root with `--baked-releases DIR` or `REMOTE_EXEC_BAKED_RELEASES`. The
 image bakes one release there when built with
@@ -1369,7 +1366,8 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   `memory_short` is true when admission would hold back a child of the
   worker's `--max-heap` now; a worker that starts waiting for memory before
   claiming reports its host at once, and every 10 s while it waits. `disk_free` is null from workers too old
-  to report them; `quarantined` is `"disk"` or `"failures"` while the host is
+  to report them. Disk quarantine uses the most recent concrete reading from
+  either worker kind for two minutes. `quarantined` is `"disk"` or `"failures"` while the host is
   quarantined, else null. `workers` counts the host's workers that, in the
   last 2 minutes, claimed or reported to this coordinator process, or
   heartbeat a lease it handed out: after a restart, a worker busy with one
@@ -1561,6 +1559,35 @@ downgrade to `0022` using the migration image. The downgrade drops the table
 and any rows in it.
 
 [Proof calls over HTTP](CALLS.md) documents the versioned call protocol.
+
+### Rolling out edit-check goal differences
+
+Upgrade every coordinator replica to a version that accepts the
+`goal_differences` and `scan_failures` fields, then upgrade the edit workers
+before enabling either field on clients. Use a seed built by holbuild 0.15.90
+or later for the opt-ins. Clients using the default format can omit both
+fields throughout the rollout.
+
+Before rolling back any coordinator to a version without either field, stop
+clients from sending it. Let every unfinished edit carrying an unsupported
+field finish or [cancel it](CALLS.md#follow-cancel-and-collect) and wait for a
+terminal state. Older coordinators reject stored unsupported fields while
+selecting edit work,
+which can also prevent them from offering build leases.
+
+### Calling points during an edit scan
+
+With `scan_failures` and probe capture enabled, followers receive
+`edit-failure` and `edit-point-ready` frames while the edit runs.
+A ready frame with `local_spec: true` opens that exact saved point to
+calls from the edit's checkout. The coordinator offers those calls to the
+same host immediately. When the point is lost or superseded, its calls
+cannot replay from source. The final `edit-result` still carries the edit
+verdict. See [edit-check publication](CALLS.md#edit-check-publication).
+
+Upgrade the coordinators and edit workers before depending on early calls.
+Before rolling back either component, stop submitting scan edits and let
+active scans and their calls finish or cancel them.
 
 ## Local test fleet
 

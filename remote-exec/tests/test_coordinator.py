@@ -1835,11 +1835,13 @@ async def test_quarantined_hosts_workers_do_not_count_as_capacity(
     coordinator.report_host(make_host_report("warm", disk_free=1 << 30))
     assert (await coordinator.queue()).desired_burst_workers == 3
     coordinator.report_host(make_host_report("warm"))
+    assert (await coordinator.queue()).desired_burst_workers == 3
+    coordinator.report_host(make_host_report("warm", disk_free=100 << 30))
     coordinator.report_host(make_host_report("burst", disk_free=1 << 30))
     # The quarantined burst worker is replaced, on top of the demand.
     assert (await coordinator.queue()).desired_burst_workers == 2
     hosts = (await http.get("/v1/queue", headers=CLIENT)).json()["hosts"]
-    assert [(h["id"], h["quarantined"], h["disk_free"]) for h in hosts] == [("burst", "disk", 1 << 30), ("warm", None, None)]
+    assert [(h["id"], h["quarantined"], h["disk_free"]) for h in hosts] == [("burst", "disk", 1 << 30), ("warm", None, 100 << 30)]
 
 
 async def test_a_host_quarantined_mid_action_is_replaced_only_for_its_idle_workers(
@@ -2600,8 +2602,8 @@ async def test_a_disconnected_claim_after_the_ahead_batch_lock_leases_nothing(
     async def gone() -> bool:
         return disconnected
 
-    def before_execute(_: object, __: object, statement: str, *args: object) -> None:
-        if statement.startswith("SELECT ahead_cap, max_heap_mb") and "FOR NO KEY UPDATE" in statement:
+    def before_execute(_conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
+        if statement is sql.LOCK_AHEAD_BATCH:
             acquiring.set()
 
     def unexpected_lease(*args: Any, **kwargs: Any) -> None:
@@ -2612,7 +2614,7 @@ async def test_a_disconnected_claim_after_the_ahead_batch_lock_leases_nothing(
     async with asyncio.TaskGroup() as claims, contextlib.AsyncExitStack() as listener:
         async with coordinator.engine.begin() as blocker:
             await blocker.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": batch_id})
-            listener.enter_context(sql_listener(engine, "before_cursor_execute", before_execute))
+            listener.enter_context(sql_listener(engine, "before_execute", before_execute))
             waiting = claims.create_task(coordinator.claim(["standard"], "w", 30, gone, ahead=True))
             await asyncio.wait_for(acquiring.wait(), 5)
             assert not waiting.done()
