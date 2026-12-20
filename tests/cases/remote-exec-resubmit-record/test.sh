@@ -800,6 +800,12 @@ SML
 mkdir "$project/src/lib"
 echo 'structure CheckoutLib = struct end' > "$project/src/lib/CheckoutLib.sml"
 echo original > "$project/src/input.txt"
+python3 - "$project/src/input.txt" <<'PY'
+import os
+import sys
+
+os.utime(sys.argv[1], ns=(1500000000000000000, 1500000000000000499))
+PY
 mkdir -p "$tmpdir/script-target/sub"
 printf '(* not the checked script *)\n' > "$tmpdir/script-target/BScript.sml"
 ln -s "$tmpdir/script-target/sub" "$project/src/script-link"
@@ -825,18 +831,21 @@ build_environment = dict(os.environ)
 os.environ["PATH"] = ""
 assert shutil.which("holbuild") is None
 alternate = os.environ.get("MARKED_OPEN_INPUT")
+stat_only = os.environ.get("MARKED_STAT_INPUT") == "1"
 watched = Path(project).resolve() / "src/input.txt"
 real_open = os.open
 redirected = False
 
 def open_input(path: str, flags: int) -> int:
     global redirected
-    if alternate is not None and Path(path) == watched:
-        redirected = True
-        path = alternate
+    if Path(path) == watched:
+        assert not stat_only, "unchanged input should validate from its recorded stamp"
+        if alternate is not None:
+            redirected = True
+            path = alternate
     return real_open(path, flags)
 
-with patch("os.open", side_effect=open_input) if alternate else nullcontext():
+with patch("os.open", side_effect=open_input) if alternate or stat_only else nullcontext():
     record = validate_checkout(
         Path(project), cwd=Path(project),
         script=Path(os.environ.get("MARKED_SCRIPT", "src/BScript.sml")),
@@ -1009,7 +1018,7 @@ C
 write_marked first 'FAIL_TAC "marked first"'
 check marked-first 1 "${marked_options[@]}"
 resubmit marked-first declined "no re-submit record"
-python_marked accept
+MARKED_STAT_INPUT=1 python_marked accept
 MARKED_SCRIPT=src/script-link/../BScript.sml python_marked decline
 record_dir=$project/.holbuild/resubmit
 record=("$record_dir"/*)
@@ -1185,7 +1194,8 @@ from pathlib import Path
 
 record, ancestor = Path(sys.argv[1]), Path(sys.argv[2])
 st = ancestor.stat()
-stamp = "\x03".join(map(str, (f"{st.st_dev:X}", f"{st.st_ino:X}", st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
+times = tuple((ns + 500) // 1000 * 1000 for ns in (st.st_mtime_ns, st.st_ctime_ns))
+stamp = "\x03".join(map(str, (f"{st.st_dev:X}", f"{st.st_ino:X}", st.st_size, *times)))
 lines = os.fsdecode(record.read_bytes()).split("\n")
 for i, line in enumerate(lines):
     if line.startswith(f"f{ancestor}\x01"):

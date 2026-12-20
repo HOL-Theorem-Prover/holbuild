@@ -542,7 +542,8 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
              if waiting then (case mode of Blocking => HolbuildStatus.set_waiting_for_memory NONE | _ => ()) else ();
              SOME lease)
         | Busy =>
-            (case mode of Try => NONE | _ => (check_not_stopped (); retry waiting))
+            (case mode of Try => NONE
+             | _ => (check_not_stopped (); OS.Process.sleep coordinator_poll; loop waiting))
         | Wait why =>
             (case mode of Try => NONE
             | _ =>

@@ -130,6 +130,7 @@ class Claim:
 @dataclass(frozen=True)
 class ActionStatus:
     input_key: str
+    spec_sha256: str
     theory: str
     state: str
     tier: str
@@ -158,6 +159,17 @@ class MarkedActionStatus(ActionStatus):
     proof_attempt: str
     proof_lease: UUID | None = None
     proof_source: Json[ProofSource] | None = None
+    toolchain_exact: str | None = None
+
+
+@dataclass(frozen=True)
+class ProofSourceReceipt:
+    lease: UUID
+    source: ProofSource
+    toolchain_exact: str | None
+
+
+PEER_PROOF_RECEIPT = TypeAdapter(ProofSourceReceipt | None)
 
 
 @dataclass(frozen=True)
@@ -167,6 +179,7 @@ class PeerResult:
     heap_key: str | None
     ahead_batch: bool
     outputs: TheoryOutputs | None = None
+    proof_receipt: ProofSourceReceipt | None = None
 
 
 ACTION_STATUS = TypeAdapter(MarkedActionStatus | ActionStatus)

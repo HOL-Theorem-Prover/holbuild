@@ -8,6 +8,12 @@ structure Stats = HolbuildCacheRequestStats
 exception Error of string
 
 exception Unavailable of string
+exception RequestStopped
+
+fun requests_active NONE = true
+  | requests_active (SOME active) = active ()
+
+fun check_request_active active = if requests_active active then () else raise RequestStopped
 
 (* A worker can report success only once the remote cache holds its result. *)
 val fail_closed = ref false
@@ -89,7 +95,7 @@ fun first_token text =
 fun remove_file_before result path = (File.remove_file path; result)
 
 fun run program args =
-  HolbuildSpawn.run {program = program, args = args, stderr = HolbuildSpawn.Inherit}
+  HolbuildProcessGroup.run_output {program = program, args = args, stderr = HolbuildSpawn.Inherit}
 
 fun completed_line text =
   case List.find (String.isSubstring "Completed in") (String.fields (fn c => c = #"\n") text) of
@@ -105,8 +111,8 @@ fun completed_line text =
 fun zstd_compress_cli url src dst =
   if HolbuildStatus.cache_trace_enabled () then
     let
-      val result = HolbuildSpawn.run {program = "zstd", args = ["-1", "-vv", "-f", "-T1", "-o", dst, src],
-                                      stderr = HolbuildSpawn.Merge}
+      val result = HolbuildProcessGroup.run_output
+        {program = "zstd", args = ["-1", "-vv", "-f", "-T1", "-o", dst, src], stderr = HolbuildSpawn.Merge}
       val ok = HolbuildSpawn.succeeded result
     in
       HolbuildStatus.cache_trace
@@ -202,13 +208,18 @@ fun cli_put timeout headers {url, src} =
     else cli_response result
   end
 
-fun get_status_with_headers headers {url, dst, timeout} =
-  if HolbuildRemoteCacheConfig.uses_libcurl () then
-    observe_request url (fn () => HolbuildHttp.get_with_headers {url = url, dst = dst, headers = headers, timeout = timeout})
-  else
-    cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers) url
+fun request_check active = Option.map (fn _ => fn () => check_request_active active) active
 
-fun get_status request = get_status_with_headers [] request
+fun get_status_with_headers active headers {url, dst, timeout} =
+  if HolbuildRemoteCacheConfig.uses_libcurl () then
+    observe_request url (fn () =>
+      HolbuildHttp.get_with_headers (request_check active) {url = url, dst = dst, headers = headers, timeout = timeout})
+  else
+    cli_status timeout (["--compressed", "-o", dst] @ curl_headers headers @
+                        (if Option.isSome active then ["--retry", "0"] else [])) url
+
+fun get_status_using active request = get_status_with_headers active [] request
+val get_status = get_status_using NONE
 
 (* libcurl decodes on one thread. Decode separately to use several. *)
 val decode_threads = 4
@@ -396,7 +407,7 @@ fun reads_revalidate () = Option.getOpt (Thread.getLocal revalidating_tag, false
 fun revalidating f = with_thread_local revalidating_tag false true f
 
 fun action_get () =
-  if reads_revalidate () then get_status_with_headers ["Cache-Control: no-cache"] else get_status
+  if reads_revalidate () then get_status_with_headers NONE ["Cache-Control: no-cache"] else get_status
 
 fun head_status_with revalidate url =
   let val headers = if revalidate then ["Cache-Control: no-cache"] else []
@@ -467,7 +478,7 @@ fun remember_write_access endpoint access =
         SOME (Refused _) => ()
       | _ => write_accesses := Redblackmap.insert (!write_accesses, endpoint, access))
 
-fun put_status_within timeout observe headers {url, src} =
+fun put_status_within timeout active observe headers {url, src} =
   let val endpoint = put_endpoint url
   in
     case write_access endpoint of
@@ -476,7 +487,8 @@ fun put_status_within timeout observe headers {url, src} =
           let
             val result = traced "PUT" url src (fn () =>
               if HolbuildRemoteCacheConfig.uses_libcurl () then
-                observe_request url (fn () => HolbuildHttp.put {url = url, src = src, headers = headers, timeout = timeout})
+                observe_request url (fn () =>
+                  HolbuildHttp.put (request_check active) {url = url, src = src, headers = headers, timeout = timeout})
               else
                 cli_put timeout headers {url = url, src = src})
           in
@@ -558,12 +570,14 @@ fun probe_all probe urls =
    is not, so an unreachable cache still costs a build one attempt per
    request until the breaker trips.  exec-action (fail_closed) instead waits
    on such a cache on retrying_one_node's schedule, below. *)
-fun routed_status_using usable method probe urls path request =
+fun routed_status_using active usable method probe urls path request =
   let
     val read = method = "GET" orelse method = "HEAD"
     fun unanswered (HolbuildHttp.Failed _) = true
       | unanswered (HolbuildHttp.Response _) = false
-    fun ask node () = if read then traced method node path (fn () => request node) else request node
+    fun ask node () =
+      (check_request_active active;
+       if read then traced method node path (fn () => request node) else request node)
     fun ask_replica node () = Stats.replica (ask node)
     fun probed node result () =
       if method = "GET" andalso result = HolbuildHttp.Response 200 then ask_replica node () else result
@@ -612,7 +626,9 @@ fun routed_status_using usable method probe urls path request =
                 loop rest count misses silent passed missing failed (node, result)
               else if miss andalso not required andalso not passed then outcome missing failed (node, result)
               else if transient result orelse (read andalso result = HolbuildHttp.Response 404) then
-                loop (if miss andalso misses = 2 andalso not (null rest) then probe_rest rest else rest)
+                (* A guarded transfer occupies one request slot, including replica walks. *)
+                loop (if miss andalso misses = 2 andalso not (null rest) andalso not (isSome active)
+                      then probe_rest rest else rest)
                      (count + 1) misses (silent andalso unanswered result) passed missing failed (node, result)
               else (node, result)
             end
@@ -624,7 +640,7 @@ fun routed_status_using usable method probe urls path request =
       | [] => raise Empty
   end
 
-fun routed_status method urls path request = routed_status_using (fn _ => true) method request urls path request
+fun routed_status method urls path request = routed_status_using NONE (fn _ => true) method request urls path request
 
 fun send_result transport method url request =
   case begin_request () of
@@ -641,7 +657,8 @@ fun send_result transport method url request =
                           if generation = !transport_generation then probe_in_flight := false else ())
                         else ()
           val (answered_url, result) = request ()
-            handle e =>
+            handle RequestStopped => (finish NONE; raise Unavailable "cache request stopped")
+                 | e =>
               (finish (if probe then SOME (HolbuildHttp.Failed (General.exnMessage e)) else NONE);
                raise e)
         in
@@ -671,9 +688,9 @@ fun whole_seconds n = Time.fromSeconds (Int.toLarge n)
    unavailable answer, and a wait under way ends within a second. *)
 val retry_one_node = ref true
 
-fun wait_seconds n =
-  if n <= 0 orelse not (!retry_one_node) then ()
-  else (OS.Process.sleep (whole_seconds 1); wait_seconds (n - 1))
+fun wait_seconds active n =
+  if n <= 0 orelse not (active ()) then ()
+  else (OS.Process.sleep (whole_seconds 1); wait_seconds active (n - 1))
 
 (* Reserve a full stall timeout only when the HTTP client has no deadline of its own. *)
 val retry_deadline_tag : Time.time option Universal.tag = Universal.tag ()
@@ -682,7 +699,7 @@ fun retry_deadline () = Option.join (Thread.getLocal retry_deadline_tag)
 
 fun retrying_within deadline f = with_thread_local retry_deadline_tag NONE (SOME deadline) f
 
-fun retrying_one_node method urls attempt =
+fun retrying_one_node active method urls attempt =
   case urls of
       [_] =>
         if not (!fail_closed) then attempt ()
@@ -692,6 +709,7 @@ fun retrying_one_node method urls attempt =
             val window = Time.+ (Time.now (), whole_seconds (foldl op+ 0 delays))
             val own = retry_deadline ()
             val bounded = HolbuildHttp.deadline ()
+            fun can_retry () = !retry_one_node andalso requests_active active
             fun within_deadline start =
               case bounded of
                   SOME limit => Time.< (start, limit) andalso
@@ -708,7 +726,7 @@ fun retrying_one_node method urls attempt =
               in
                 case delays of
                     delay :: rest =>
-                      if transient result andalso !retry_one_node andalso fits delay then
+                      if transient result andalso can_retry () andalso fits delay then
                         (HolbuildBoundedOutput.text (TextIO.stdErr,
                            "holbuild: remote cache " ^ method ^ " " ^ redact_userinfo url ^ " " ^
                            (case result of
@@ -716,8 +734,8 @@ fun retrying_one_node method urls attempt =
                               | HolbuildHttp.Response code => "answered HTTP " ^ Int.toString code) ^
                            "; retrying in " ^ Int.toString delay ^ " s\n");
                          TextIO.flushOut TextIO.stdErr;
-                         wait_seconds delay;
-                         if !retry_one_node andalso not (HolbuildHttp.deadline_elapsed ())
+                         wait_seconds can_retry delay;
+                         if can_retry () andalso not (HolbuildHttp.deadline_elapsed ())
                          then loop (fn () => Stats.retry attempt) rest else (url, result))
                       else (url, result)
                   | [] => (url, result)
@@ -727,19 +745,19 @@ fun retrying_one_node method urls attempt =
           end
     | _ => attempt ()
 
-fun send_urls_using transport usable method urls path request =
+fun send_urls_using active transport usable method urls path request =
   let
     val probe = head_status_with (reads_revalidate ())
   in
     send_result transport method (hd urls) (fn () =>
-      retrying_one_node method urls (fn () => routed_status_using usable method probe urls path request))
+      retrying_one_node active method urls (fn () => routed_status_using active usable method probe urls path request))
   end
 
 fun send_urls method urls path request =
-  send_urls_using (fn result => result) (fn _ => true) method urls path request
+  send_urls_using NONE (fn result => result) (fn _ => true) method urls path request
 
-fun curl_get_urls_by get usable {urls, dst, timeout} =
-  (case send_urls_using (fn result => result) usable "GET" urls dst
+fun curl_get_urls_by active get usable {urls, dst, timeout} =
+  (case send_urls_using active (fn result => result) usable "GET" urls dst
           (fn url => get {url = url, dst = dst, timeout = timeout}) of
         NONE => HolbuildCacheBackend.Miss
       | SOME (url, HolbuildHttp.Failed message) =>
@@ -752,7 +770,7 @@ fun curl_get_urls_by get usable {urls, dst, timeout} =
        | e => (HolbuildCacheBackend.Corrupt (General.exnMessage e))
 
 fun curl_get_urls_using usable {urls, dst} =
-  curl_get_urls_by get_status usable {urls = urls, dst = dst, timeout = stall_timeout_seconds}
+  curl_get_urls_by NONE get_status usable {urls = urls, dst = dst, timeout = stall_timeout_seconds}
 
 fun curl_get_urls request = curl_get_urls_using (fn _ => true) request
 
@@ -773,9 +791,10 @@ fun with_write_urls [] _ = (NONE, HolbuildCacheBackend.Skipped)
 fun curl_put_urls_at headers {urls, src} =
   let
     val observed = ref NONE
-    fun put url = put_status (fn result => observed := SOME result) headers {url = url, src = src}
+    val active = Option.map (fn token => fn () => not (!token)) (HolbuildProcessGroup.current_cancellation_token ())
+    fun put url = put_status active (fn result => observed := SOME result) headers {url = url, src = src}
   in
-    case send_urls_using (fn _ => !observed) (fn _ => true) "PUT" urls src put of
+    case send_urls_using active (fn _ => !observed) (fn _ => true) "PUT" urls src put of
         NONE => (NONE, HolbuildCacheBackend.Skipped)
       | SOME (url, HolbuildHttp.Failed message) =>
           (SOME url, HolbuildCacheBackend.Conflict ("PUT " ^ redact_userinfo url ^ " failed: " ^ message))
@@ -964,7 +983,7 @@ fun fetch_action_using usable cache key =
     fun again () = !passed_over andalso not (reads_revalidate ())
     fun revalidated () = Stats.retry (fn () => revalidating (fn () => fetch_action_using usable cache key))
     val result =
-      curl_get_urls_by get usable_body {urls = action_urls cache key, dst = tmp, timeout = stall_timeout_seconds}
+      curl_get_urls_by NONE get usable_body {urls = action_urls cache key, dst = tmp, timeout = stall_timeout_seconds}
       before cleanup ()
       handle e => (cleanup (); raise e)
   in
@@ -1040,7 +1059,7 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
                   if not (should_replace (#manifest (metadata_manifest (File.read_text download)))) then ()
                   else if remaining = 0 then warning "entry still needs repair"
                   else
-                    (case put_status ignore [] {url = url, src = upload} of
+                    (case put_status NONE ignore [] {url = url, src = upload} of
                          HolbuildHttp.Response code =>
                            if successful_put_code code orelse remaining > 1 then loop (remaining - 1)
                            else warning ("HTTP " ^ Int.toString code ^ " during repair")
@@ -1101,7 +1120,7 @@ fun refresh_action_replicas cache key metadata taken =
         else
           let
             val tmp = temp_path "action-replica-put"
-            fun put url = put_status_within replica_stall_seconds ignore [] {url = url, src = tmp}
+            fun put url = put_status_within replica_stall_seconds NONE ignore [] {url = url, src = tmp}
             fun skipped detail url =
               HolbuildStatus.cache_trace ("cache replica refresh skipped: " ^ redact_userinfo url ^ ": " ^ detail)
             fun report (url, HolbuildHttp.Response code) =
@@ -1226,8 +1245,8 @@ fun blob_confirmed_by_get cache sha256 =
      | _ => false)
   handle Unavailable _ => false
 
-fun fetch_cas_blob get cache {hash, dst, timeout, size} =
-  (case curl_get_urls_by get (fn _ => true)
+fun fetch_cas_blob active get cache {hash, dst, timeout, size} =
+  (case curl_get_urls_by active get (fn _ => true)
                          {urls = cas_urls cache hash, dst = dst, timeout = timeout} of
        HolbuildCacheBackend.Hit =>
          if Option.isSome size andalso SOME (Position.toString (FS.fileSize dst)) <> size then
@@ -1241,20 +1260,25 @@ fun fetch_cas_blob get cache {hash, dst, timeout, size} =
   handle e as Unavailable _ => raise e
        | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
 
-fun fetch_blob cache {hash, dst} =
+fun fetch_blob_using active cache {hash, dst} =
   case lookup_blob cache hash of
       NONE => HolbuildCacheBackend.Miss
     | SOME {size, ...} =>
         let
           val large = large_blob size
-          val get = if large then get_status_parallel_decode else get_status
+          (* Guarded reads run inside the fill's bounded transfer pool. *)
+          val get = if large andalso not (Option.isSome active) then get_status_parallel_decode
+                    else get_status_using active
           val timeout = if large then large_blob_stall_timeout_seconds else stall_timeout_seconds
         in
-          fetch_cas_blob get cache {hash = hash, dst = dst, timeout = timeout, size = SOME size}
+          fetch_cas_blob active get cache {hash = hash, dst = dst, timeout = timeout, size = SOME size}
         end
 
+val fetch_blob = fetch_blob_using NONE
+fun fetch_blob_while active = fetch_blob_using (SOME active)
+
 fun fetch_unlisted_blob_within timeout cache {hash, dst} =
-  fetch_cas_blob get_status_parallel_decode cache {hash = hash, dst = dst, timeout = timeout, size = NONE}
+  fetch_cas_blob NONE get_status_parallel_decode cache {hash = hash, dst = dst, timeout = timeout, size = NONE}
 
 fun fetch_unlisted_blob cache (request as {hash, ...}) =
   fetch_unlisted_blob_within (blob_stall_timeout cache hash) cache request

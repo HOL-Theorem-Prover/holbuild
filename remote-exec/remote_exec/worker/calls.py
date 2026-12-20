@@ -13,11 +13,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind
+from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FinishOutcome, FrameKind
 
 from .call_pins import CallPins
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
 from .lifecycle import DrainStopped, stop_group
+from .preparation_trace import now_us
 from .protection import Protection
 from .releases import RELEASE, MissingSpec, Releases, Unreleased, exec_action_env
 from .runner import ANON_HEADROOM_MIB, DEFAULT_MAX_HEAP_MB, Lease, effective_max_heap
@@ -30,6 +31,7 @@ _DRAIN_GRACE = 8.0
 _FRAME_TIMEOUT = 4.0
 _FIRST_CALL_DRIVER_RELEASE = (0, 15, 76)
 _FIRST_EDIT_DRIVER_RELEASE = (0, 15, 79)
+_FIRST_SCAN_DRIVER_RELEASE = (0, 15, 90)
 _CALL_PHASE = re.compile(rb"^phase\tname=(call-[a-z-]{1,59})\tstatus=(?:ok|fail)\tms=([0-9]{1,12})(?:\t|$)")
 
 
@@ -100,6 +102,7 @@ class _Attempt:
         self.replayed = False
         self.saved = False
         self.phase_ms: dict[str, int] | None = None
+        self.detail: str | None = None
 
     def heartbeat(self, draining: bool) -> bool:
         response = self.coordinator.heartbeat_call(self.claim, draining=draining)
@@ -170,6 +173,24 @@ class _Attempt:
             return True
         return False
 
+    def terminal(self, status: bytes) -> FinishOutcome:
+        match status.split(b" ", 1):
+            case [b"completed"]:
+                return "done"
+            case [b"stale"]:
+                return "stale_handle"
+            case [b"unavailable", _]:
+                return "unavailable"
+            case [b"cancelled"] | [b"interrupted"]:
+                return "cancelled"
+            case [b"memory-refused"]:
+                return "memory_refused"
+            case [b"failed", detail]:
+                self.detail = detail[:CALL_DETAIL_LIMIT].decode(errors="replace").replace("\x00", "\ufffd") or None
+                return "failed"
+            case _:
+                return "failed"
+
     def finish(self, outcome: FinishOutcome) -> None:
         deadline = time.monotonic() + self.claim.lease_s
         drain = self.coordinator.drain
@@ -180,7 +201,13 @@ class _Attempt:
             timeout = max(0.1, min(_FRAME_TIMEOUT, left - time.monotonic()))
             try:
                 self.coordinator.finish_call(
-                    self.claim, outcome, timeout, replayed=self.replayed, saved=self.saved, phase_ms=self.phase_ms
+                    self.claim,
+                    outcome,
+                    timeout,
+                    replayed=self.replayed,
+                    saved=self.saved,
+                    phase_ms=self.phase_ms,
+                    detail=self.detail if outcome == "failed" else None,
                 )
                 return
             except COORDINATOR_ERRORS:
@@ -189,22 +216,6 @@ class _Attempt:
                     raise
                 delay_index = min(delay_index + 1, len(COMPLETE_RETRY_DELAYS) - 1)
                 time.sleep(delay)
-
-
-def _outcome(status: bytes) -> FinishOutcome:
-    match status.split(b" ", 1):
-        case [b"completed"]:
-            return "done"
-        case [b"stale"]:
-            return "stale_handle"
-        case [b"unavailable", _]:
-            return "unavailable"
-        case [b"cancelled"] | [b"interrupted"]:
-            return "cancelled"
-        case [b"memory-refused"]:
-            return "memory_refused"
-        case _:
-            return "failed"
 
 
 def _serve(
@@ -232,7 +243,16 @@ def _serve(
             case "edit-build" | "edit-probes-ready":
                 # A refused reservation lets the driver emit a typed decline.
                 bridge.answer(attempt.append(frame.tag, frame.body, tick))
-            case "candidate" | "checked" | "saved" | "replay-us" | "refused" | "edit-result" | "edit-publication":
+            case (
+                "candidate"
+                | "checked"
+                | "saved"
+                | "replay-us"
+                | "refused"
+                | "edit-result"
+                | "edit-publication"
+                | "edit-failure"
+            ):
                 attempt.replayed |= frame.tag in {"replay-us", "saved", "refused"}
                 attempt.saved |= frame.tag == "saved"
                 if not attempt.append(frame.tag, frame.body, tick):
@@ -240,7 +260,7 @@ def _serve(
                     return "failed"
                 bridge.answer()
             case "status":
-                status = _outcome(frame.body)
+                status = attempt.terminal(frame.body)
                 bridge.answer()
             case _:
                 raise ValueError("unknown proof call worker frame")
@@ -267,8 +287,18 @@ def _drive(
         )
         check_preparing()
         minimum = _FIRST_CALL_DRIVER_RELEASE if previous_source is None else _FIRST_EDIT_DRIVER_RELEASE
-        if RELEASE.fullmatch(head.version) and tuple(map(int, head.version.split("."))) < minimum:
-            return "unavailable"
+        if RELEASE.fullmatch(head.version):
+            version = tuple(map(int, head.version.split(".")))
+            if (
+                previous_source is not None
+                and version < _FIRST_SCAN_DRIVER_RELEASE
+                and any(line.startswith("scan_failures=") for line in attempt.claim.request.splitlines())
+            ):
+                required = ".".join(map(str, _FIRST_SCAN_DRIVER_RELEASE))
+                attempt.detail = f"This failure scan requires holbuild {required} or later."
+                return "failed"
+            if version < minimum:
+                return "unavailable"
         holbuild = releases.holbuild(head.version)
     if not lease.protected(phases):
         return "memory_refused"
@@ -369,6 +399,8 @@ def _driver(
     heap: int,
     attempt: _Attempt,
 ) -> Generator[subprocess.Popen[bytes]]:
+    if attempt.claim.previous_source is not None:
+        env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(now_us())
     process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
     try:
         memory = ActionMemory(process, heap + ANON_HEADROOM_MIB, "proof call")

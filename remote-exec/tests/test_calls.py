@@ -284,13 +284,16 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     async def fail_edit(name: str, action: str, attempt: str) -> tuple[Point, str, JsonValue]:
         source = name.encode()
         digest = sha256(source).hexdigest()
+        seconds = "1_0" if burst else "10 "
         call_id = await start_call(
             http,
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:seed\n"
             f"action={action}\nattempt={attempt}\n"
-            f"checkout={checkout}\nrecord={record}\nfile={digest}\nsource={source.hex()}\nprepare=false\n",
+            f"checkout={checkout}\nrecord={record}\nfile={digest}\nsource={source.hex()}\n"
+            f"prepare=false\nscan_failures={seconds}\n",
         )
         lease = (await claim_on_edit_host(accept_edits=True)).json()
+        assert "scan_failures=10.0\n" in lease["request"]
         point = Point(call_id, lease["attempt_token"], name, file=digest)
         descriptor = spec(name)
         path = attempt_path(call_id, point.attempt)
@@ -317,7 +320,8 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
             "execution_rows": "",
             "statistics": {"phases_ms": {}, "executions": 0},
         }
-        await post(1, "edit-result", verdict)
+        await post(1, "edit-failure", {"theorem": name, "assumed": []})
+        await post(2, "edit-result", verdict)
         return point, descriptor, verdict
 
     point, descriptor, verdict = await fail_edit("failed", input_key(seed.name), seed.attempt)
@@ -349,9 +353,9 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
 
     if publication == "ready":
         response = await http.post(
-            f"{path}/frames/2", headers=WORKER, json={"kind": "edit-probes-ready", "content": ""}
+            f"{path}/frames/3", headers=WORKER, json={"kind": "edit-probes-ready", "content": ""}
         )
-        assert response.status_code == 200 and response.json()["cursor"] == 1
+        assert response.status_code == 200 and response.json()["cursor"] == 2
     else:
         (await finish(http, point.batch, point.attempt)).raise_for_status()
 
@@ -377,7 +381,10 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     (await finish(http, probe, lease["attempt_token"])).raise_for_status()
 
     (await finish(http, point.batch, point.attempt)).raise_for_status()
-    frame, tail = await follow(http, point.batch)
+    failure, frame, tail = await follow(http, point.batch)
+    assert failure["frame"]["kind"] == "edit-failure"
+    assert json.loads(b64decode(failure["frame"]["content"])) == {"theorem": point.name, "assumed": []}
+    assert frame["frame"]["kind"] == "edit-result"
     assert json.loads(b64decode(frame["frame"]["content"])) == verdict
     receipt = (await http.get(f"/v1/calls/{point.batch}/receipt", headers=CLIENT)).json()
     assert (receipt["state"], receipt["verdict"], receipt["input_key"], receipt["spec_sha256"]) == (
@@ -492,11 +499,15 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
     assert incomplete.status_code == 409 and incomplete.json()["detail"] == "receipt_not_terminal"
 
 
-@pytest.mark.parametrize("settle", ["ready", "export_error", "lease_lost", "build_in_flight"])
+@pytest.mark.parametrize(
+    "settle", ["ready", "legacy_ready", "ready_expired", "export_error", "lease_lost", "build_in_flight"]
+)
 async def test_passing_edit_holds_only_its_ordinary_spec(
     http: httpx.AsyncClient, cache, coordinator: Coordinator, settle: str
 ) -> None:
     checkout = sha256(b"checkout").hexdigest()
+    published = settle in ("ready", "legacy_ready", "ready_expired")
+    runtime = None if settle == "legacy_ready" else spec("edit-runtime")
     record = sha256(b"record").hexdigest()
     seed = await save_point(http, cache, "seed", checkout=checkout)
     source = b"Theory edited\n"
@@ -565,14 +576,14 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
     same = await submit_text(http, text)
     assert await claim(http) is None
     assert (await batch(http, same))["actions"][0]["held_by"] == call_id
-    if settle == "ready":
+    if published:
         other = await submit_text(http, text.replace(descriptor, spec("dependency spec")))
         claim_other = await claim(http)
         assert claim_other is not None and claim_other["batch_id"] == other
         assert await claim(http) is None
 
     times = {"export": 5, "publish": 2}
-    if settle == "ready":
+    if published:
         times["passed_to_ready"] = 10
     outputs = {
         "dat_digest": "f" * 40,
@@ -582,7 +593,7 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
         "uo_sha256": "4" * 64,
         "extras": {"extra": "5" * 64},
     }
-    if settle == "ready":
+    if published:
         cache.keys.add(ac_key("edited"))
         assert (
             await post(
@@ -597,11 +608,15 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
                     "proof_attempt": "F" * 16,
                     "proof_deps": "b" * 64,
                     "heap_key": "c" * 64,
+                    **({"toolchain_exact": runtime} if runtime is not None else {}),
                 },
             )
         ).is_success
         assert (await batch(http, same))["actions"][0]["held_by"] == call_id
-        assert (await finish(http, call_id, attempt)).is_success
+        if settle == "ready_expired":
+            await expire(coordinator, attempt, previous_image=False)
+        else:
+            assert (await finish(http, call_id, attempt)).is_success
     elif settle == "export_error":
         assert (
             await post(
@@ -647,26 +662,31 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
     assert (receipt["state"], receipt["outcome"], receipt["verdict"]) == ("done", "on_host", "passed")
     assert (receipt["input_key"], receipt["spec_sha256"]) == (key, descriptor)
     assert receipt["target_host"] == receipt["answering_host"] == "saver"
-    assert receipt["outputs"] == (outputs if settle == "ready" else None)
+    assert receipt["outputs"] == (outputs if published else None)
     (attempt_receipt,) = receipt["attempts"]
     assert attempt_receipt["attempt_token"] == attempt
     assert attempt_receipt["host"] == "saver"
-    assert attempt_receipt["outcome"] == ("expired" if settle == "lease_lost" else "done")
+    assert attempt_receipt["outcome"] == ("expired" if settle in ("ready_expired", "lease_lost") else "done")
     assert attempt_receipt["leased_seconds"] >= 0
     assert (await collect(http, call_id, tail["cursor"])).json()["collected"]
     assert (await http.get(receipt_path, headers=CLIENT)).json() == receipt
-    if settle == "ready":
+    if published:
         assert publication["status"] == "ready"
         assert publication["outputs"] == outputs
         await coordinator.released()
         peer = (await batch(http, same))["actions"][0]
         assert (peer["state"], peer["attempts"], peer["outputs"]) == ("done", 0, outputs)
         assert peer["heap_key"] == "c" * 64
-        point = Point(call_id, attempt, "edited", file=file)
+        assert peer["toolchain_exact"] == runtime
+        assert peer["proof_lease"] == attempt
+        assert peer["proof_source"] == {"file": file, "deps": "b" * 64}
+        point = Point(call_id, peer["proof_lease"], "edited", file=peer["proof_source"]["file"])
         followup = await start_call(http, point.request(str(uuid4())))
         grant = await call_claim(http)
         assert grant.json()["call_id"] == followup
         assert grant.json()["source_spec_sha256"] == descriptor
+        assert (await finish(http, followup, grant.json()["attempt_token"])).is_success
+        assert (await follow(http, followup))[-1]["state"] == "done"
     else:
         assert publication["status"] == "not_stored"
         assert publication["error"] and "outputs" not in publication
@@ -1554,6 +1574,47 @@ async def test_call_demand_starts_and_keeps_burst_capacity_without_warm_workers(
     assert (await coordinator.queue()).counts.running_standard == 0
 
 
+@pytest.mark.parametrize("status", ["built", "cached"])
+async def test_marked_result_exposes_the_runtime_of_its_proof_source(
+    http, coordinator: Coordinator, status: str
+) -> None:
+    copy = await submit(http, ["point"])
+    retried = await claim(http)
+    assert retried is not None
+    batch_id = await submit(http, ["point"], priority=1)
+    retry = result("point", "failed", "internal", phase_ms="started:1,finished:10")
+    assert (await complete(http, retried["attempt_token"], retry)).is_success
+    [waiting] = (await batch(http, copy))["actions"]
+    assert waiting["state"] == "ready" and waiting["timings"]["started"] == 1
+    lease = await claim(http)
+    assert lease is not None and lease["batch_id"] == batch_id
+    assert await claim(http) is None
+    point = Point(batch_id, lease["attempt_token"])
+    runtime = spec("exact-toolchain")
+    record = result(
+        "point",
+        status,
+        toolchain_exact=runtime,
+        proof_attempt="4EE47A86620A764F",
+        proof_source=f"{point.file} {point.deps}",
+    )
+    if status == "cached":
+        record = record.split("log=")[0]
+    assert (await complete(http, point.attempt, record)).status_code == 200
+    await coordinator.released()
+    for completed in (batch_id, copy):
+        [action] = (await batch(http, completed))["actions"]
+        assert action["state"] == "done"
+        assert action["proof_attempt"] == "4EE47A86620A764F"
+        assert action["proof_lease"] == point.attempt
+        assert action["toolchain_exact"] == runtime
+        assert action["proof_source"] == {"file": point.file, "deps": point.deps}
+    assert action["timings"] is None
+    request = replace(point, attempt=action["proof_lease"]).request("exact-toolchain")
+    call_id = await start_call(http, request)
+    await take_call(http, call_id)
+
+
 async def test_a_revoked_source_result_preserves_the_identity_of_its_saved_point(http) -> None:
     batch = await submit(http, ["point"])
     host = asdict(make_host_report("saver"))
@@ -1604,6 +1665,9 @@ with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
         assert bridge.recv(1) == b"A"
 
     emit("family", family.encode())
+    if "invocation=wrapper-failure\\n" in request:
+        emit("status", b'failed HOL exited before the solver finished\\nwrapper: could not start "HOL"\\n' + b'x' * 10000)
+        sys.exit(1)
     if "invocation=lost-lease\\n" in request:
         def stopped(*_):
             emit("status", b"cancelled")
@@ -1689,6 +1753,46 @@ async def worker_claim(
     return claim
 
 
+async def test_worker_relays_failed_wrapper_detail_to_client(
+    http: httpx.AsyncClient,
+    replica: httpx.AsyncClient,
+    point: Point,
+    proof_call_driver: Releases,
+    server: Server,
+    tmp_path: Path,
+) -> None:
+    claim = await worker_claim(http, server, point.request("wrapper-failure"))
+    finish_path = f"{attempt_path(str(claim.call_id), str(claim.attempt_token))}/finish"
+    oversized = await http.post(finish_path, json={"outcome": "failed", "detail": "x" * 8193}, headers=WORKER)
+    assert oversized.status_code == 422
+    worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
+    pins = CallPins(tmp_path, worker)
+    try:
+        await asyncio.to_thread(
+            run_call,
+            worker,
+            argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=32, cache_min_free_gb=0),
+            proof_call_driver,
+            Protection(None, None),
+            claim,
+            pins,
+            Phases(),
+            time.monotonic(),
+        )
+        [tail] = await follow(http, str(claim.call_id))
+        assert tail["state"] == tail["outcome"] == "failed"
+        assert tail["cursor"] == 0
+        expected = 'HOL exited before the solver finished\nwrapper: could not start "HOL"\n' + "x" * 10000
+        assert tail["detail"] == expected[:8192]
+        assert (await follow(replica, str(claim.call_id)))[-1] == tail
+        path = f"/v1/calls/{claim.call_id}/follow"
+        assert (await http.get(path)).status_code == 401
+        assert (await http.get(path, headers=WORKER)).status_code == 401
+    finally:
+        await asyncio.to_thread(pins.close)
+        worker.close()
+
+
 @pytest.mark.parametrize("source_missing", [False, True], ids=["old-release", "missing-spec"])
 async def test_worker_reports_source_unavailable(
     http: httpx.AsyncClient,
@@ -1725,7 +1829,15 @@ async def test_worker_reports_source_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("version", "edit_driver"), [("0.15.78", False), ("0.15.79", True)], ids=["old-release", "supported-release"]
+    ("version", "edit_driver", "scan_requested"),
+    [
+        ("0.15.78", False, False),
+        ("0.15.79", True, False),
+        ("0.15.89", True, False),
+        ("0.15.89", False, True),
+        ("0.15.90", True, True),
+    ],
+    ids=["old-release", "supported-release", "ordinary-0.15.89", "scan-0.15.89", "scan-0.15.90"],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
     http: httpx.AsyncClient,
@@ -1737,6 +1849,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     monkeypatch: pytest.MonkeyPatch,
     version: str,
     edit_driver: bool,
+    scan_requested: bool,
 ) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "edit", checkout=checkout)
@@ -1748,7 +1861,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
             f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
             f"checkout={checkout}\nrecord={spec('record')}\nfile={digest}\n"
-            f"source={text.hex()}\nprepare=false\n"
+            f"source={text.hex()}\nprepare=false\n" + ("scan_failures=1\n" if scan_requested else "")
         ),
     )
     response = await call_claim(http, worker="edit-worker", accept_edits=True)
@@ -1756,7 +1869,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     claim = CallClaim.from_wire(response.json())
     assert str(claim.call_id) == call_id and claim.previous_source == point.file
     server.specs[claim.source_spec_sha256] = f"holbuild-version={version}\n"
-    if edit_driver:
+    if edit_driver or scan_requested:
         driver = Path(proof_call_driver.baked_root) / f"v{version}/bin/holbuild"
         driver.parent.mkdir(parents=True)
         driver.write_text("""#!/usr/bin/env python3
@@ -1817,7 +1930,11 @@ with socket.socket(socket.AF_UNIX) as bridge:
             assert tail["state"] == "done"
         else:
             (tail,) = rows
-            assert tail["outcome"] == "unavailable"
+            if scan_requested:
+                assert tail["outcome"] == "failed"
+                assert "failure scan" in tail["detail"] and "0.15.90" in tail["detail"]
+            else:
+                assert tail["outcome"] == "unavailable"
     finally:
         await asyncio.to_thread(pins.close)
         worker.close()

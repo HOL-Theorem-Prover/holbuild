@@ -31,6 +31,11 @@ printf 'MemTotal:        67108864 kB\nMemAvailable:    67108864 kB\n' > "$tmpdir
 export HOLBUILD_TEST_MEMINFO=$tmpdir/plenty
 # Likewise no cgroup limits, except where the test exercises them.
 export HOLBUILD_TEST_CGROUP=
+mkdir "$tmpdir/poll-lock"
+touch "$tmpdir/poll-lock/lock"
+(cd "$HOLBUILD_ROOT" && TEST_MEMORY_POLL_DIR="$tmpdir/poll-lock" \
+  "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/poll-lock.sml")
+
 events=$tmpdir/events.log
 : > "$events"
 

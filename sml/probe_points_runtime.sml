@@ -32,29 +32,31 @@ val saved_ref : saved option ref = ref NONE
 
 fun saved_point () = !saved_ref
 
-datatype replay_location = Visit of int * string * string * int * string | Before of int | End
+datatype address = ExactPath of string * string | SourceSpan of int * int
+datatype replay_location = Visit of int * address * int * string | Before of int | End
 type replay =
   {locations : replay_location list ref, placeholders : bool, serving_visit : bool ref,
-   solve : saved option -> unit, finish : unit -> unit,
-   refuse : string -> unit}
+   covered : string option ref, solve : saved option -> unit, finish : unit -> unit,
+   unavailable : unit -> unit, refuse : string -> unit}
 val replay : replay option ref = ref NONE
 
 fun replaying () = isSome (!replay)
 fun skips_proofs () = Option.getOpt (Option.map #placeholders (!replay), false)
 fun serving_visit () = Option.getOpt (Option.map (fn state => !(#serving_visit state)) (!replay), false)
 
-fun install_replay locations placeholders solve finish refuse =
+fun install_replay locations placeholders solve finish unavailable refuse =
   replay := SOME {locations = ref locations, placeholders = placeholders, serving_visit = ref false, solve = solve,
-                  finish = finish, refuse = refuse}
+                  covered = ref NONE, finish = finish, unavailable = unavailable, refuse = refuse}
 
 fun replay_at location state =
   case !replay of
       NONE => ()
-    | SOME {locations, solve, finish, ...} =>
+    | SOME {locations, covered, solve, finish, ...} =>
         (case !locations of
              next :: rest =>
                if next = location then
                  (locations := rest;
+                  covered := NONE;
                   solve state;
                   if null rest then finish () else ())
                else ()
@@ -62,6 +64,12 @@ fun replay_at location state =
 
 fun replay_proof_failed name =
   Option.app (fn {refuse, ...} => refuse name) (!replay)
+
+fun replay_finished_declaration start =
+  Option.app (fn {locations, unavailable, ...} =>
+    case !locations of
+        Visit (target, _, _, _) :: _ => if target = start then unavailable () else ()
+      | _ => ()) (!replay)
 
 fun replay_ended () = replay_at End NONE
 
@@ -357,7 +365,8 @@ fun finish_declaration finished =
           declaration := NONE;
           declaration_row (fn () => ["declaration", Int.toString start, Int.toString boundary,
                                      LargeInt.toString elapsed, Bool.toString finished]);
-          declaration_row (fn () => "parents" :: Int.toString start :: parents ())
+          declaration_row (fn () => "parents" :: Int.toString start :: parents ());
+          if finished then replay_finished_declaration start else ()
         end
 
 fun end_declaration () = finish_declaration true
@@ -459,25 +468,57 @@ fun record_point config (point : point) visit selected {save, continuation_ok, s
       | SOME points => points := (line, persist) :: !points
   end
 
+fun visit_at decl path span kind =
+  case !replay of
+      SOME {locations, covered, ...} =>
+        (case !locations of
+             (target as Visit (start, address, _, wanted)) :: _ =>
+               let
+                 fun matches (ExactPath (route, expected)) =
+                       path = route andalso (expected = "-" orelse expected = span_option span)
+                   | matches (SourceSpan (first, last)) =
+                       (case span of
+                            SOME (a, b) => a = first andalso b <= last andalso
+                              not (Option.getOpt (Option.map (fn prefix => String.isPrefix prefix path) (!covered), false))
+                          | NONE => false)
+               in if start = decl andalso wanted = kind andalso matches address
+                  then SOME target else NONE end
+           | _ => NONE)
+    | NONE => NONE
+
+fun wants_point decl path span kind = isSome (visit_at decl path span kind)
+
+fun replaying_span () =
+  case !replay of
+      SOME {locations, ...} => (case !locations of Visit (_, SourceSpan _, _, _) :: _ => true | _ => false)
+    | NONE => false
+
 fun record live_failure config (point : point) data =
   let
     val span = span_option (#span point)
-    val visit = next_visit (String.concatWith "\n"
-      [#decl point, Int.toString (#decl_start point), #path point, span,
-       if live_failure then "live failure" else #kind point])
+    val kind = if live_failure then "live failure" else #kind point
+    val decl = Int.toString (#decl_start point)
+    val visit = next_visit (String.concatWith "\n" [#decl point, decl, #path point, span, kind])
     val selected =
-      case !replay of
-          SOME {locations, serving_visit, ...} =>
-            (case !locations of
-                 (target as Visit (decl, path, expected_span, n, kind)) :: _ =>
-                   if decl = #decl_start point andalso path = #path point andalso n = visit andalso
-                      kind = #kind point andalso (kind <> "failed" orelse live_failure) andalso
-                      (expected_span = "-" orelse expected_span = span)
-                   then (serving_visit := true; SOME target) else NONE
-               | _ => NONE)
-        | NONE => NONE
+      if #kind point = "failed" andalso not live_failure then NONE
+      else
+        case (visit_at (#decl_start point) (#path point) (#span point) (#kind point), !replay) of
+            (SOME (target as Visit (_, address, n, _)), SOME {serving_visit, covered, ...}) =>
+              let
+                val seen =
+                  case address of
+                      ExactPath _ => visit
+                    | SourceSpan expected =>
+                        if #note point = "nested" then 0
+                        else
+                          ((* A compound step and its first child can start at the same byte. *)
+                           if kind = "step" then covered := SOME (#path point ^ "/") else ();
+                           next_visit (String.concatWith "\n" [decl, span_text expected, kind]))
+              in if seen = n then (serving_visit := true; SOME target) else NONE end
+          | _ => NONE
   in
-    if live_failure andalso not (isSome selected) then () else record_point config point visit selected data
+    if (live_failure orelse #kind point = "step") andalso not (isSome selected) then ()
+    else record_point config point visit selected data
   end
 
 fun end_run e =
@@ -493,13 +534,6 @@ fun end_run e =
    which prints it once the state is stored.  A proof's combinators swallow
    the failure of a step they run, so a point that cannot be recorded, and a
    state that cannot be saved, end the run. *)
-fun wants_point decl path kind =
-  case !replay of
-      SOME {locations, ...} =>
-        (case !locations of Visit (start, route, _, _, wanted) :: _ => decl = start andalso path = route andalso kind = wanted
-                          | _ => false)
-    | NONE => false
-
 fun report live_failure point state =
   case !config_ref of
       NONE => ()

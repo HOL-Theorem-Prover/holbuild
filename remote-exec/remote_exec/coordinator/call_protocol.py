@@ -3,13 +3,15 @@
 from base64 import b64decode
 from binascii import unhexlify
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
+from operator import is_
 from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, PrivateAttr, model_validator
 
-from remote_exec.call_work import EditDecline, FinishOutcome, FrameKind
+from remote_exec.call_work import CALL_DETAIL_LIMIT, EditDecline, FinishOutcome, FrameKind
 from remote_exec.formats import MAX_PG_INT, SHA256, RunOutput, TheoryOutputs
 
 __all__ = [
@@ -242,6 +244,7 @@ class _EditFields(BaseModel, extra="forbid"):
     file: Digest
     source: str
     prepare: Literal["true", "false"]
+    scan_failures: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
 
 
 class EditRequest(_EditFields):
@@ -271,7 +274,12 @@ class EditRequest(_EditFields):
         return []
 
     def worker_text(self) -> str:
-        return self.text
+        if self.scan_failures is None:
+            return self.text
+        return "\n".join(
+            f"scan_failures={self.scan_failures}" if line.startswith("scan_failures=") else line
+            for line in self.text.split("\n")
+        )
 
 
 class EditStatistics(BaseModel):
@@ -343,6 +351,7 @@ class TheoryReady(_Publication):
     proof_attempt: Annotated[str, Field(pattern=r"^[0-9A-F]{16}$")]
     proof_deps: Digest
     heap_key: Digest | None = None
+    toolchain_exact: Digest | None = Field(default=None, exclude_if=partial(is_, None))
 
 
 class TheoryNotStored(_Publication):
@@ -432,11 +441,14 @@ class CallFinish(BaseModel):
     replayed: bool = False
     saved: bool = False
     phase_ms: CallPhaseMilliseconds | None = None
+    detail: Annotated[str, Field(max_length=CALL_DETAIL_LIMIT, pattern=r"^[^\x00]*$")] | None = None
 
     @model_validator(mode="after")
-    def save_requires_replay(self) -> "CallFinish":
+    def validate_finish(self) -> "CallFinish":
         if self.saved and not self.replayed:
             raise ValueError("only a replay can save a state")
+        if self.detail is not None and self.outcome != "failed":
+            raise ValueError("only a failed call can carry a failure diagnostic")
         return self
 
 

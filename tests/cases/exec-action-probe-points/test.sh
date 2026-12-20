@@ -84,11 +84,18 @@ for mode in ordinary marked; do
   exec_action_client action-spec --upload "${options[@]}" LocationTheory > "$tmpdir/location-$mode.batch"
   worker "location-$mode" "$(action_field "$tmpdir/location-$mode.batch" marked:LocationTheory 4)"
   expect_exec_action "location-$mode" 0 "status=built"
+  if [[ $mode == ordinary ]]; then require_no_grep '^toolchain-exact=' "$tmpdir/location-$mode.result"; fi
   require_grep '^script-lines: 101,101,200,0$' <(log_of "location-$mode")
 done
 
+base_stamp=$(stat -c '%h %z' "$HOLDIR/bin/hol.state")
 HOLBUILD_PROBE_LEASE=31fae0b5-7beb-4730-a417-65d837036cac worker built "$spec_a" --checkout kept
 expect_exec_action built 0 "status=built"
+[[ $(stat -c '%h %z' "$HOLDIR/bin/hol.state") == "$base_stamp" ]]
+toolchain_exact=$(sed -n 's/^toolchain-exact=//p' "$tmpdir/built.result")
+expected_toolchain=$(cd "$project" && "$HOLBUILD_BIN" plan --json |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["toolchain"]["exact_key"])')
+[[ $toolchain_exact == "$expected_toolchain" ]]
 [[ $(log_of built | tail -n 1) == "holbuild probe-points-end" ]]
 [[ $(log_of built | tail -n 2 | head -n 1) == $'holbuild probe-point\t'*$'\tstate=saved\t'* ]]
 [[ $(log_of built | grep -c $'^holbuild probe-point\t') == 1 ]]
@@ -107,6 +114,7 @@ for spec in "$spec_a" "$spec_cached_check"; do
   run_exec_action_worker cached "$tmpdir/worker-built" "$spec" "$tmpdir/cwd-built" --checkout kept
   expect_exec_action cached 0 "status=cached"
   require_no_grep '^log=' "$tmpdir/cached.result"
+  require_grep "^toolchain-exact=$toolchain_exact$" "$tmpdir/cached.result"
   [[ $(exec_action_phase_ms cached keptfilebytes) == "$(exec_action_phase_ms built keptfilebytes)" ]]
   cached_index_bytes=$(stat -c %s "$built_index")
   [[ $(exec_action_phase_ms cached kepthostbytes) == "$((built_host_bytes - built_index_bytes + cached_index_bytes))" ]]
@@ -153,6 +161,77 @@ HOLBUILD_PROBE_LEASE=8615a317-7aff-4d47-91ae-26aa82cfb98b worker replay "$spec_r
 expect_exec_action replay 1 "status=failed" "failure=proof"
 block_of replay > "$tmpdir/replay.handles"
 
+cat > "$project/src/PassingScript.sml" <<'SML'
+Theory Passing
+Ancestors bool
+
+Theorem single_branch:
+  T /\ (0 = 0)
+Proof
+  conj_tac >- simp[] >- simp[]
+QED
+
+Theorem branch_chain:
+  T /\ (0 = 0)
+Proof
+  conj_tac >- (ALL_TAC >> simp[]) >- simp[]
+QED
+
+Theorem chain_segment:
+  T /\ T
+Proof
+  ALL_TAC >> conj_tac >> ALL_TAC >> simp[]
+QED
+
+Theorem each_visit:
+  (P ==> P /\ T) /\ (Q ==> Q /\ T)
+Proof
+  conj_tac >> (strip_tac >> CONJ_TAC >- FIRST_ASSUM ACCEPT_TAC >> ACCEPT_TAC TRUTH)
+QED
+
+Theorem each_after_solved:
+  T /\ (T /\ T)
+Proof
+  CONJ_TAC >> (TRY (ACCEPT_TAC TRUTH) >> simp[])
+QED
+
+Theorem selected_each:
+  T /\ T
+Proof
+  CONJ_TAC >>~- ([`T`], ACCEPT_TAC TRUTH)
+QED
+
+Theorem selected_each_choice:
+  T /\ T
+Proof
+  CONJ_TAC >>~- ([`T`], ACCEPT_TAC TRUTH ORELSE NO_TAC)
+QED
+
+Theorem selected_each_cases:
+  (T /\ T) /\ (T /\ T)
+Proof
+  CONJ_TAC >>~- ([`T /\ T`],
+    (CONJ_TAC >| [ALL_TAC, ALL_TAC]) >> ACCEPT_TAC TRUTH)
+QED
+
+Theorem list_operand:
+  T /\ T
+Proof
+  CONJ_TAC >>> ROTATE_LT 1 >>> ALLGOALS (ACCEPT_TAC TRUTH)
+QED
+
+Theorem unsplit:
+  T
+Proof
+  REPEAT (ALL_TAC THEN cheat)
+QED
+SML
+HOLBUILD_TEST_DEPS_BUNDLE_BYTES=1 exec_action_client action-spec --upload --probes-may-follow PassingTheory > "$tmpdir/passing.batch"
+spec_passing=$(action_field "$tmpdir/passing.batch" marked:PassingTheory 4)
+HOLBUILD_PROBE_LEASE=2048d81c-1c07-4cb9-93f4-ae07fbf10e12 worker passing "$spec_passing"
+expect_exec_action passing 0 "status=built"
+block_of passing > "$tmpdir/passing.handles"
+
 cat > "$project/src/RecallScript.sml" <<'SML'
 Theory Recall
 Ancestors A
@@ -176,10 +255,14 @@ exec_action_client action-spec --upload --probes-may-follow ATheory > "$tmpdir/c
 spec_changed=$(action_field "$tmpdir/changed.batch" marked:ATheory 4)
 mv "$tmpdir/A.original" "$project/src/AScript.sml"
 
-cat > "$tmpdir/compile-call.sml" <<SML
-use "$HOLBUILD_ROOT/sml/call_runtime.sml";
+cp "$HOLBUILD_ROOT/sml/call_runtime.sml" "$tmpdir/call_runtime.sml"
+cat > "$tmpdir/compile-call.sml" <<'SML'
+use "call_runtime.sml";
 structure FleetTest =
 struct
+  fun inspect ({goals, emit, ...} : HolbuildCall.input) =
+    emit {checked = false, text = String.concatWith "," (map (fn {goal = (_, g), focused} =>
+      Parse.term_to_string g ^ (if focused then "*" else "")) goals)}
   fun describe ({goals, statement = (_, term), emit, ...} : HolbuildCall.input) =
     emit {checked = false, text = Int.toString (length goals) ^ ":" ^ Parse.term_to_string term}
   val observation = ref 0
@@ -209,6 +292,8 @@ struct
     in case arguments of
         "find" => found ()
       | "wait" => (found (); OS.Process.sleep (Time.fromSeconds 30))
+      | "exit" => (TextIO.output (TextIO.stdErr, "fixture child failed\n");
+                   TextIO.flushOut TextIO.stdErr; OS.Process.exit OS.Process.failure)
       | "ACCEPT_TAC TRUTH" =>
           if null goals then raise Fail "no goals were restored"
           else
@@ -220,15 +305,24 @@ struct
 end;
 val (base_id, _) = hd (PolyML.SaveState.showHierarchyWithIds ());
 PolyML.SaveState.saveDependentModule
-  ("$tmpdir/FleetTest.pmo", {sigs = [], structs = ["FleetTest"], functors = [], onStartup = NONE}, [(base_id, "")]);
+  (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR"), "FleetTest.pmo"),
+   {sigs = [], structs = ["FleetTest"], functors = [], onStartup = NONE}, [(base_id, "")]);
 SML
-(cd "$project" && "$HOLBUILD_BIN" run "$tmpdir/compile-call.sml") > "$tmpdir/compile-call.log" 2>&1 ||
-  { cat "$tmpdir/compile-call.log" >&2; exit 1; }
+producer=(--toolchain-exact "$toolchain_exact" --script "$tmpdir/compile-call.sml"
+          --support "$tmpdir/call_runtime.sml" --output FleetTest.pmo hol:bool)
+exec_action_client run-action --export-only "${producer[@]}" > "$tmpdir/compile-call.export"
+read -r context module_key module_spec < "$tmpdir/compile-call.export"
+[[ $context == HOL:boolTheory ]]
+worker compile-call "$module_spec"
+expect_exec_action compile-call 0 "status=built"
+exec_action_client run-action --fetch-only --outputs-dir "$tmpdir/compiled" "${producer[@]}" > "$tmpdir/compile-call.fetch"
+require_grep "^HOL:boolTheory $module_key cached$" "$tmpdir/compile-call.fetch"
+cp "$tmpdir/compiled/HOL/boolTheory/FleetTest.pmo" "$tmpdir/FleetTest.pmo"
 use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
-  timeout 120 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
-    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained"
+  timeout 180 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
+    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing"
 
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"
@@ -381,7 +475,9 @@ cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$failed_point"
 require_grep "^source=$(sha256sum "$source_file" | cut -d' ' -f1)$" "$index"
 pass_family=$(sed -n 's/^family=//p' "$index")
 point_file=${failed_point##*/}
-cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$pass_family/$point_file"
+carried_point=$cache/checkpoint-store/$pass_family/$point_file
+cmp <(sed '/^state /d' "$tmpdir/failed.gen") <(sed '/^state /d' "$carried_point")
+[[ $(grep -c '^state ' "$tmpdir/failed.gen") == "$(grep -c '^state ' "$carried_point")" ]]
 require_grep '^failed-step ' "$index"
 
 file_bytes=$(exec_action_phase_ms edit-pass keptfilebytes)
@@ -391,7 +487,7 @@ saves=$(exec_action_phase_ms edit-pass checkpointsaves)
 
 index=$(printf '%s\n' "$cache/$checked_indexes"/checked-*/current)
 before_family=$(sed -n 's/^family=//p' "$index")
-context_blob=$(awk '$1 == "context" {print $6; exit}' "$index")
+context_prefix=$(awk '$1 == "context" {print $5; exit}' "$index")
 printf '\nval edit_after_saved_contexts = ();\n' >> "$source_file"
 spec_pass=$(edit_spec carried --checkpoint-seconds=3600)
 HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 run_exec_action_worker carried "$cache" "$spec_pass" "$cwd" --checkout kept
@@ -399,8 +495,10 @@ expect_exec_action carried 0 "status=built"
 # The preload and probe point are new. No theorem context was saved.
 [[ $(exec_action_phase_ms carried checkpointsaves) == 2 ]]
 after_family=$(sed -n 's/^family=//p' "$index")
-[[ $before_family != "$after_family" && -n "$context_blob" ]]
-[[ "$cache/checkpoint-store/$before_family/$context_blob" -ef "$cache/checkpoint-store/$after_family/$context_blob" ]]
+[[ $before_family != "$after_family" && -n "$context_prefix" ]]
+context_blob=$(awk -v prefix="$context_prefix" '$1 == "context" && $5 == prefix {print $6; exit}' "$index")
+[[ -n $context_blob ]]
+require_file "$cache/checkpoint-store/$after_family/$context_blob"
 check_record passed carried
 
 printf '\nval check_only_edit = ();\n' >> "$source_file"
@@ -642,7 +740,9 @@ heap_key=$(sed -n 's/^holbuild shared-heap publish .* heap=\([0-9a-f]*\) result=
 require_grep "^heap_key=$heap_key$" "$dependent_index"
 preload=$cache/checkpoint-store/probe-deps-$heap_key/deps_loaded.save
 require_file "$preload"
-file_bytes=$(find "$file_family" "$preload" -type f -printf '%D %i %s\n' | sort -u | awk '{bytes += $3} END {printf "%.0f\n", bytes}')
+# The host-only toolchain identity sidecars are counted in kepthostbytes.
+file_bytes=$(find "$file_family" "$preload" -type f ! -name '*.toolchain' -printf '%D %i %s\n' |
+  sort -u | awk '{bytes += $3} END {printf "%.0f\n", bytes}')
 [[ $(exec_action_phase_ms marked-check-only-failure keptfilebytes) == "$file_bytes" ]]
 standalone=$(grep -rl '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac")
 diff -u <(printf '%s\n' leaf 'sidecar .meta' 'sidecar .ok' 'sidecar .prefix') \

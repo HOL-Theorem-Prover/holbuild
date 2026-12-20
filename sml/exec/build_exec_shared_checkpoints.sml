@@ -446,11 +446,12 @@ structure Checked :
 sig
   type slot
   type inputs
+  type module_references
   datatype state_kind = Context of ProofSetup.proof_timeouts | FailedStep of ProofSetup.proof_timeouts |
                         FailedPoint of ProofSetup.proof_timeouts | Hole
   type state = {start : int, boundary : int, prefix : string, reference : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
-                files : (string * string) list, modules : TheoryActions.module_reference list}
+                files : (string * string) list, modules : module_references}
   type declaration = {start : int, boundary : int, prefix : string, elapsed_us : LargeInt.int,
                       finished : bool, kept : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
@@ -465,7 +466,8 @@ sig
      continuations : (int * string) list} -> state list
   val with_slot : string -> string option -> {package : string, relative_path : string} -> (slot -> 'a) -> 'a
   val inputs : string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
-  val dependency_facts : inputs -> HolbuildDependencies.t
+  val edit_dependencies : slot -> {input_key : string, source_hash : string} -> HolbuildDependencies.t option
+  val state_modules : state -> TheoryActions.module_reference list
   val assemble : inputs -> {source_hash : string, source_size : Position.int} ->
                  {input_key : string, action_text : string, spec : string}
   val with_record : slot -> (record -> 'a) -> 'a option
@@ -477,7 +479,7 @@ sig
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
      heap_key : string, declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts} -> state option
   type edit_state =
-    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, deps_heap : string option, parents : (string * string) list}
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list}
   val with_edit_resume : slot -> string ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string, heap_key : string,
      declaration_ends : int list, requested_timeouts : ProofSetup.proof_timeouts,
@@ -487,9 +489,9 @@ sig
   val accept_cached : slot -> {generation : string, deps_output_key : string, heap_key : string} ->
                       string -> WorkerInputs.action_spec -> bool
   val write : slot -> {generation : string, carry_previous : bool, attempt : string, inputs : inputs option,
-                       action : Base.theory_action, source : string, source_hash : string,
+                       action : Base.theory_action, base_state : string, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
-                       resumed_chain : string list, resume_before : int, prefix_complete : bool, declaration_ends : int list,
+                       resumed : TheoryActions.edit_resume option, resume_before : int, prefix_complete : bool, declaration_ends : int list,
                        theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list, evidence : evidence, points : state list,
                        deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option} -> unit
 end =
@@ -502,11 +504,12 @@ struct
   type slot = {store : string, path : string}
   type inputs = {action_parts : {head : string list, tail : string list}, spec_parts : Remote.spec_parts,
                  scratch_hashes : string list, deps : Deps.t}
+  datatype module_references = SavedModules of Substring.substring | NewModules of TheoryActions.module_reference list
   datatype state_kind = Context of ProofSetup.proof_timeouts | FailedStep of ProofSetup.proof_timeouts |
                         FailedPoint of ProofSetup.proof_timeouts | Hole
   type state = {start : int, boundary : int, prefix : string, reference : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
-                files : (string * string) list, modules : TheoryActions.module_reference list}
+                files : (string * string) list, modules : module_references}
   type declaration = {start : int, boundary : int, prefix : string, elapsed_us : LargeInt.int,
                       finished : bool, kept : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
@@ -552,8 +555,6 @@ struct
        scratch_hashes = #scratch_inputs spec, deps = deps}
     end
 
-  fun dependency_facts ({deps, ...} : inputs) = deps
-
   fun assemble ({action_parts, spec_parts, scratch_hashes, ...} : inputs) {source_hash, source_size} =
     let
       val action_text = Plan.action_text_of action_parts source_hash
@@ -566,7 +567,12 @@ struct
   fun row key fields = Protocol.join (key :: fields)
   fun rows key fields = map (fn field => row key [field]) fields
 
-  fun required lines key = valOf (KV.find key lines)
+  fun field lines key =
+    let val prefix = key ^ "="
+    in Option.map (Substring.string o Substring.triml (size prefix))
+         (List.find (Substring.isPrefix prefix) lines) end
+
+  fun required lines key = valOf (field lines key)
   fun number text = valOf (Int.fromString text)
 
   fun parse_parent row =
@@ -582,30 +588,51 @@ struct
   fun unpack _ "" = []
     | unpack parse text = map parse (Protocol.split text)
 
-  fun read ({path, ...} : slot) =
-    if not (CheckpointStorage.file_exists path) then NONE
-    else
+  fun decode field = Protocol.unescape (Substring.string field)
+
+  fun state_modules ({modules, ...} : state) =
+    case modules of
+        SavedModules text => unpack module_reference (decode text)
+      | NewModules refs => refs
+
+  fun index_lines ({path, ...} : slot) =
+    if CheckpointStorage.file_exists path then
+      SOME (Substring.tokens (fn c => c = #"\n") (Substring.full (Base.read_text path)))
+    else NONE
+
+  fun index_rows lines key =
+    let val prefix = key ^ " "
+    in List.mapPartial (fn line =>
+         if Substring.isPrefix prefix line then SOME (Substring.triml (size prefix) line) else NONE) lines end
+
+  fun row_fields row = Substring.fields (fn c => c = #" ") row
+  fun values lines key = map (decode o hd o row_fields) (index_rows lines key)
+
+  fun dependency_facts lines : Deps.t =
+    {loads = values lines "load", uses = values lines "use", extra_deps = values lines "extra-dep",
+     extra_outputs = values lines "extra-output", holdep_mentions = values lines "holdep-mention"}
+
+  fun read slot =
+    Option.map (fn lines =>
       let
-        val lines = KV.lines (Base.read_text path)
         val deps_key = required lines "deps_key"
         val deps_output_key = required lines "deps_output_key"
         fun state kind [start, boundary, prefix, reference, parents, files, modules] =
-          {start = number start, boundary = number boundary, prefix = prefix, reference = reference,
+          {start = number (decode start), boundary = number (decode boundary),
+           prefix = decode prefix, reference = decode reference,
            kind = kind, deps_key = deps_key, deps_output_key = deps_output_key,
-           parents = unpack parse_parent parents, files = unpack parse_parent files,
-           modules = unpack module_reference modules} : state
+           parents = unpack parse_parent (decode parents), files = unpack parse_parent (decode files),
+           modules = SavedModules modules} : state
           | state _ _ = raise Base.Error "invalid checked state"
         fun parse_timeout timeout = valOf (TheoryCache.parse_timeout_text timeout)
         fun timed_state kind (timeouts :: fields) =
-              (case String.fields (fn c => c = #":") timeouts of
+              (case String.fields (fn c => c = #":") (decode timeouts) of
                    [normal, heavy] => state (kind {normal = parse_timeout normal, heavy = parse_timeout heavy}) fields
                  | [normal] => state (kind {normal = parse_timeout normal, heavy = NONE}) fields
                  | _ => raise Base.Error "invalid checked state timeouts")
           | timed_state _ _ = raise Base.Error "invalid checked state"
-        fun kind key parse =
-          List.mapPartial (fn line =>
-            if String.isPrefix (key ^ " ") line then SOME (parse (tl (Protocol.split line))) else NONE) lines
-        fun values key = kind key hd
+        fun kind key parse = map (parse o row_fields) (index_rows lines key)
+        val values = values lines
         fun value key = hd (values key)
         val runtime = required lines "runtime"
         val inputs = Option.map (fn spec_deps =>
@@ -614,34 +641,40 @@ struct
                          toolchain_line = value "toolchain", target = values "target", body = values "spec-body",
                          options = values "spec-option", timing = values "spec-timing", files = []},
            scratch_hashes = values "scratch",
-           deps = {loads = values "load", uses = values "use", extra_deps = values "extra-dep",
-                   extra_outputs = values "extra-output", holdep_mentions = values "holdep-mention"}}) (KV.find "spec-deps" lines)
+           deps = dependency_facts lines}) (field lines "spec-deps")
         fun declaration [start, boundary, prefix, elapsed, finished, kept] =
               {start = number start, boundary = number boundary, prefix = prefix, elapsed_us = valOf (LargeInt.fromString elapsed),
                finished = finished = "true", kept = kept = "true"} : declaration
           | declaration _ = raise Base.Error "invalid checked declaration"
       in
-        SOME ({input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
+        {input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
               family = required lines "family", inputs = inputs, runtime = runtime, deps_key = deps_key, deps_output_key = deps_output_key,
-              heap_key = KV.find "heap_key" lines, preload_family = KV.find "preload_family" lines,
-              prefix_complete = KV.find "prefix_complete" lines = SOME "true",
-              declarations = kind "declaration" declaration,
+              heap_key = field lines "heap_key", preload_family = field lines "preload_family",
+              prefix_complete = field lines "prefix_complete" = SOME "true",
+              declarations = kind "declaration" (declaration o map decode),
               contexts = kind "context" (timed_state Context),
               points = kind "failed-step" (timed_state FailedStep) @ kind "failed-point" (timed_state FailedPoint) @
-                       kind "hole" (state Hole)} : record)
-      end
+                       kind "hole" (state Hole)} : record
+      end) (index_lines slot)
 
-  fun with_record_family ({store, path} : slot) (record as {family, ...} : record) f =
+  fun with_record_family ({store, path} : slot) family f =
     CheckpointStorage.with_store_family_lease store family (fn () =>
       let val dir = Path.concat (store, family)
       in
         if CheckpointStorage.path_exists dir
-        then (TheoryActions.touch_dir dir; TheoryActions.touch_dir (Path.dir path); SOME (f record))
+        then (TheoryActions.touch_dir dir; TheoryActions.touch_dir (Path.dir path); SOME (f ()))
         else NONE
       end)
 
   fun with_record slot f =
-    Option.mapPartial (fn record => with_record_family slot record f) (read slot)
+    Option.mapPartial (fn record => with_record_family slot (#family record) (fn () => f record)) (read slot)
+
+  fun edit_dependencies slot {input_key, source_hash} =
+    Option.mapPartial (fn lines =>
+      if field lines "input-key" = SOME input_key andalso field lines "source" = SOME source_hash andalso
+         isSome (field lines "spec-deps") then
+        with_record_family slot (required lines "family") (fn () => dependency_facts lines)
+      else NONE) (index_lines slot)
 
   fun with_record_paths store ({family, preload_family, contexts, points, ...} : record) f =
     let
@@ -658,8 +691,16 @@ struct
     end
 
   fun with_retained_paths (slot as {store, ...} : slot) f =
-    Option.map (fn record => CheckpointStorage.with_store_family_lease store (#family record)
-                              (fn () => with_record_paths store record f)) (read slot)
+    let
+      fun retain ({family, points, ...} : record) paths =
+        let
+          fun role point =
+            TheoryActions.probe_deps_path (TheoryActions.probe_generation_path store family (#reference point))
+        in f (map role points @ paths) end
+    in
+      Option.map (fn record => CheckpointStorage.with_store_family_lease store (#family record)
+                                (fn () => with_record_paths store record (retain record))) (read slot)
+    end
 
   fun prefix_key (action : Base.theory_action) =
     ProofSetup.script_prefix_key (#inputs_key action) (ProofSetup.nondefault_source_name action)
@@ -708,11 +749,15 @@ struct
           | FailedStep timeouts => timed "failed-step" timeouts
           | FailedPoint timeouts => timed "failed-point" timeouts
           | Hole => ("hole", [])
+      val modules =
+        case #modules state of
+            SavedModules text => Substring.string text
+          | NewModules refs => Protocol.escape (Protocol.join
+              (map (fn {id, digest, file} => Protocol.join [id, digest, file]) refs))
     in
       row kind (timeout @
         [Int.toString (#start state), Int.toString (#boundary state), #prefix state, #reference state,
-         bindings (#parents state), bindings (#files state),
-         Protocol.join (map (fn {id, digest, file} => Protocol.join [id, digest, file]) (#modules state))])
+         bindings (#parents state), bindings (#files state)]) ^ " " ^ modules
     end
 
   fun input_rows ({action_parts = {head, tail}, spec_parts, scratch_hashes, deps} : inputs) =
@@ -815,19 +860,19 @@ struct
                      else if isSome continuation_ok then FailedStep timeouts else FailedPoint timeouts
         in {start = start, boundary = start, prefix = "", reference = reference, kind = kind,
             deps_key = #deps_key action, deps_output_key = deps_output_key,
-            parents = parents, files = map (fn sha => ("state", sha)) states, modules = []} end
+            parents = parents, files = map (fn sha => ("state", sha)) states, modules = NewModules []} end
       fun point line =
         let val fields = String.fields (fn c => c = #"\t") line
         in
           if KV.find "state" fields = SOME "saved" then
-            SOME (saved (number (required fields "decl_start")) (TheoryActions.probe_generation_reference fields)
-                    (required fields "kind" = "hole"))
+            SOME (saved (number (valOf (KV.find "decl_start" fields))) (TheoryActions.probe_generation_reference fields)
+                    (valOf (KV.find "kind" fields) = "hole"))
           else NONE
         end
     in List.mapPartial point handles @ map (fn (start, reference) => saved start reference false) continuations end
 
   type edit_state =
-    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, deps_heap : string option, parents : (string * string) list}
+    {resume : TheoryActions.edit_resume, modules : TheoryActions.module_reference list, parents : (string * string) list}
 
   fun with_edit_resume (slot as {store, ...} : slot) base
         {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeouts, theorem_checkpoints,
@@ -837,6 +882,11 @@ struct
         let
           val family = #family prior
           fun path sha = TheoryActions.store_path store family sha
+          fun resume_context (state as {boundary, files, parents, ...} : state) =
+            let val {restored, deps_heap} = TheoryActions.checked_context_ancestry path files
+            in SOME ({resume = TheoryActions.CheckedContext {boundary = boundary, chain = restored, deps_heap = deps_heap},
+                      modules = state_modules state, parents = parents} : edit_state)
+            end handle Base.Error _ => NONE
           fun context_resume () =
             let
               val candidates = matching_contexts store prior
@@ -845,16 +895,7 @@ struct
               fun deepest (state : state, best : state option) =
                 if #boundary state > getOpt (Option.map #boundary best, 0) andalso parents_match (#parents state)
                 then SOME state else best
-              fun resume ({boundary, files, modules, parents, ...} : state) : edit_state =
-                let
-                  val chain = List.mapPartial
-                    (fn (name, sha) => if String.isSuffix ".ok" name then NONE else SOME (path sha)) files
-                  val deps_heap = Option.map (path o #2)
-                    (List.find (fn (name, _) => Path.file name = "deps_loaded.save") files)
-                in {resume = TheoryActions.CheckedContext {boundary = boundary, chain = chain},
-                    modules = modules, deps_heap = deps_heap, parents = parents}
-                end
-            in Option.map resume (List.foldl deepest NONE candidates) end
+            in List.foldl deepest NONE candidates end
           fun failed_resume ({start, reference, kind, parents, ...} : state, best) =
             case kind of
                 FailedStep _ =>
@@ -869,28 +910,38 @@ struct
                             if not (null chain) andalso List.all CheckpointStorage.file_exists chain andalso
                                parents_match parents andalso TheoryActions.failed_point_matches action theorem_checkpoints requested_timeouts
                                  {start = start, timeouts = timeouts, source_name_key = source_name_key, continuation_ok = ok}
-                            then (start, SOME {resume = TheoryActions.CheckedFailedPoint
-                              {start = start, chain = chain, timeouts = timeouts, source_name_key = source_name_key,
-                               continuation_ok = ok}, modules = modules, deps_heap = NONE, parents = parents})
+                            then
+                              let
+                                val generation = TheoryActions.probe_generation_path store family reference
+                                val deps_heap = TheoryActions.restored_probe_deps_heap generation path states
+                              in (start, SOME {resume = TheoryActions.CheckedFailedPoint
+                                {start = start, chain = chain, deps_heap = deps_heap, timeouts = timeouts,
+                                 source_name_key = source_name_key, continuation_ok = ok},
+                               modules = modules, parents = parents}) end
                             else best
                         | NONE => best
-                    end handle IO.Io _ => best | OS.SysErr _ => best | Base.Error _ => best)
+                    end handle CheckpointStorage.UnusableState _ => best
+                             | IO.Io _ => best | OS.SysErr _ => best | Base.Error _ => best)
               | _ => best
           fun select () =
             if #source_hash prior <> base orelse #deps_key prior <> #deps_key action orelse
                #deps_output_key prior <> deps_output_key orelse #heap_key prior <> SOME heap_key orelse
                #runtime prior <> ProofSetup.runtime_identity () then NONE
             else
-              let val context = context_resume ()
-                  val boundary = case Option.map #resume context of
-                      SOME (TheoryActions.CheckedContext {boundary, ...}) => boundary | _ => 0
-              in #2 (List.foldl failed_resume (boundary, context) (#points prior)) end
+              let
+                val context = context_resume ()
+                val boundary = getOpt (Option.map #boundary context, 0)
+              in
+                case #2 (List.foldl failed_resume (boundary, NONE) (#points prior)) of
+                    NONE => Option.mapPartial resume_context context
+                  | point => point
+              end
         in run (select ()) end
       val record =
         read slot handle IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
                        | Option.Option => NONE | Empty => NONE
     in
-      case Option.mapPartial (fn prior => with_record_family slot prior use) record of
+      case Option.mapPartial (fn prior => with_record_family slot (#family prior) (fn () => use prior)) record of
           SOME result => result
         | NONE => run NONE
     end
@@ -927,7 +978,7 @@ struct
              not (matches_request prior heap_key (#runtime spec)) then NONE
           else Option.mapPartial (fn previous => with_record_paths store prior (fn paths =>
             if List.all CheckpointStorage.file_exists paths then
-              (write_index path generation (SOME (inputs spec_text spec (dependency_facts previous))) prior;
+              (write_index path generation (SOME (inputs spec_text spec (#deps previous))) prior;
                SOME prior)
             else NONE)) (#inputs prior)))
     in
@@ -938,7 +989,7 @@ struct
     end
 
   fun write (slot as {store, path} : slot)
-            {generation, carry_previous, attempt, inputs, action : Base.theory_action, source, source_hash, context_paths, resumed_chain,
+            {generation, carry_previous, attempt, inputs, action : Base.theory_action, base_state, source, source_hash, context_paths, resumed,
              resume_before, prefix_complete, declaration_ends, theorem_checkpoints, evidence : evidence, points,
              deps_output_key, heap_key, timeouts, preload_family} =
     let
@@ -951,13 +1002,16 @@ struct
         #deps_key prior = #deps_key action andalso #deps_output_key prior = deps_output_key
       fun context ({start, boundary, prefix, state, files, modules} : TheoryActions.context_reference) =
         {start = start, boundary = boundary, prefix = prefix_key action prefix, reference = state,
-         deps_key = #deps_key action, deps_output_key = deps_output_key, files = files, modules = modules, kind = Context timeouts,
+         deps_key = #deps_key action, deps_output_key = deps_output_key, files = files,
+         modules = NewModules modules, kind = Context timeouts,
          parents = valOf (Binarymap.peek (context_parents, start))} : state
       fun publish previous =
         let
           val _ = Base.ensure_dir directory
+          val publish_chain = TheoryActions.checkpoint_publisher store family base_state
           val completed = List.filter (fn {start, ...} => isSome (Binarymap.peek (context_parents, start))) context_paths
-          val fresh = map context (TheoryActions.store_checked_contexts store family source resumed_chain completed)
+          val ancestry = TheoryActions.resume_ancestry resumed
+          val fresh = map context (TheoryActions.store_checked_contexts store family publish_chain source ancestry completed)
           val fresh_boundaries = Redblackset.addList (Redblackset.empty Int.compare, map #boundary fresh)
           fun carried (prior as {family = previous, ...} : record) =
             CheckpointStorage.with_store_family_lease store previous (fn () =>
@@ -971,10 +1025,39 @@ struct
                   if matches_prior (ProofSetup.runtime_identity ()) prior
                   then carry_failed_steps store previous (#points prior) action theorem_checkpoints timeouts points evidence
                   else []
-                val link = TheoryActions.link_store_blob store previous family
-                val _ = List.app (fn state => List.app (link o #2) (#files state)) (valid @ prior_points)
-                val _ = List.app (fn point => link (#reference point ^ ".gen")) prior_points
-              in (valid, prior_points) end)
+                fun transfer copy ({start, boundary, prefix, kind, deps_key, deps_output_key, parents, modules,
+                                    files, reference} : state) : state option =
+                  let val (reference, files) = copy (reference, files)
+                  in SOME {start = start, boundary = boundary, prefix = prefix, kind = kind, deps_key = deps_key,
+                           deps_output_key = deps_output_key, parents = parents, modules = modules,
+                           files = files, reference = reference} end
+                  handle CheckpointStorage.UnusableState _ => NONE
+                fun copy_context (_, files) =
+                  let
+                    val (sidecars, states) = List.partition (String.isSuffix ".ok" o #1) files
+                    val chain = map (TheoryActions.store_path store previous o #2) states
+                    val shas = map Path.file (publish_chain chain)
+                    val _ = List.app (TheoryActions.carry_checked_blob store previous family o #2) sidecars
+                  in (hd shas, ListPair.zipEq (map #1 states, shas) @ sidecars) end
+                fun copy_point (reference, _) =
+                  let val shas = TheoryActions.carry_probe_generation store previous family publish_chain reference
+                  in (reference, map (fn sha => ("state", sha)) shas) end
+                fun keep_current () =
+                  let
+                    val checked = ref (Redblackset.empty String.compare)
+                    fun check (name, sha) =
+                      if String.isSuffix ".ok" name orelse Redblackset.member (!checked, sha) then ()
+                      else
+                        (ignore (CheckpointStorage.state_parent (TheoryActions.store_path store family sha));
+                         checked := Redblackset.add (!checked, sha))
+                    fun readable (state : state) =
+                      (List.app check (#files state); true)
+                      handle CheckpointStorage.UnusableState _ => false
+                  in (List.filter readable valid, List.filter readable prior_points) end
+              in
+                if previous = family then keep_current ()
+                else (List.mapPartial (transfer copy_context) valid, List.mapPartial (transfer copy_point) prior_points)
+              end)
           val (carried_contexts, carried_points) = Option.getOpt (Option.map carried previous, ([], []))
           val contexts = fresh @ carried_contexts
           val points = points @ carried_points
@@ -1020,7 +1103,7 @@ struct
           (fn () => publish (if carry_previous then read slot else NONE)))
     in
       Option.app (trace_declarations generation) record
-    end
+    end handle CheckpointStorage.UnusableState msg => raise Base.Error msg
 end
 
 type shared_context =

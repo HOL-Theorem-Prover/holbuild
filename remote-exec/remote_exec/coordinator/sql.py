@@ -3,6 +3,7 @@ from uuid import UUID
 
 import sqlalchemy as sa
 from pydantic import TypeAdapter
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from . import records as r
@@ -68,12 +69,18 @@ RELEASABLE_ALL = sa.text(RELEASABLE.format(batch=""))
 RELEASABLE_BATCH = sa.text(RELEASABLE.format(batch=" AND a.batch_id = :batch_id"))
 
 
+_proof_lease = sa.func.jsonb_extract_path_text(r.action_display_timings, "proof_lease", type_=sa.Text())
+_toolchain_exact = sa.func.jsonb_extract_path_text(r.action_display_timings, _proof_lease + r.PROOF_TOOLCHAIN_SUFFIX)
+_toolchain_exact_sql = _toolchain_exact.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+
 # The actions of a batch written by transactions numbered :since or later; see Coordinator.changes.
-ACTION_COLUMNS = """input_key, theory, state, tier, attempts, interruptions, last_failure, log_sha256, failure_detail,
+ACTION_COLUMNS = f"""input_key, spec_sha256, theory, state, tier, attempts, interruptions, last_failure,
+       log_sha256, failure_detail,
        last_claimed_at, finished_at, worker, CAST(timings AS text) AS timings, encode(display_log, 'hex') AS log_inline,
        display_timings ->> 'proof_attempt' AS proof_attempt,
        display_timings ->> 'proof_lease' AS proof_lease,
        display_timings ->> (display_timings ->> 'proof_lease') AS proof_source,
+       {_toolchain_exact_sql} AS toolchain_exact,
        display_timings ->> 'deps_heap' AS deps_heap, display_timings ->> 'heap_key' AS heap_key,
        display_timings ->> 'outputs' AS outputs,
        CASE WHEN last_failure = 'memory' AND state IN ('waiting', 'ready', 'running')
@@ -669,18 +676,44 @@ MAKE_READY = (
     )
 )
 # Mark done the copies of :keys in batch :batch_id, each with its log of :logs, that no claim took; see
-# Coordinator._finish_peers.
-FINISH_PEERS = sa.text("""
-UPDATE actions SET state = 'done', log_sha256 = u.log, last_failure = NULL, failure_detail = NULL, display_log = NULL,
-    display_timings = (coalesce(display_timings, '{}'::jsonb) - 'proof_attempt' - 'deps_heap' - 'heap_key' - 'outputs')
-        || jsonb_strip_nulls(jsonb_build_object('proof_attempt', u.proof_attempt, 'heap_key', u.heap_key,
-                                               'outputs', CAST(u.outputs AS jsonb)))
-FROM unnest(CAST(:keys AS text[]), CAST(:logs AS text[]), CAST(:proof_attempts AS text[]), CAST(:heap_keys AS text[]),
-            CAST(:outputs AS text[]))
-    AS u(input_key, log, proof_attempt, heap_key, outputs)
-WHERE actions.batch_id = :batch_id AND actions.input_key = u.input_key AND actions.state IN ('waiting', 'ready')
-RETURNING actions.input_key
-""")
+# Coordinator._finish_peers. An earlier local attempt's timings do not describe this completion.
+_peer_fields = (
+    ("keys", "input_key"), ("logs", "log"), ("proof_attempts", "proof_attempt"),
+    ("heap_keys", "heap_key"), ("outputs", "outputs"), ("proof_receipts", "proof_receipt"),
+)
+_peer = sa.func.unnest(
+    *(sa.bindparam(param, type_=sa.ARRAY(r.string)) for param, _ in _peer_fields)
+).table_valued(*(column for _, column in _peer_fields)).render_derived().c
+_empty_display = sa.cast(sa.literal("{}", type_=r.string), postgresql.JSONB())
+_peer_receipt = sa.cast(_peer.proof_receipt, postgresql.JSONB())
+_peer_lease = sa.func.jsonb_extract_path_text(_peer_receipt, "lease", type_=r.string)
+_peer_source_display = sa.case(
+    (_peer_lease.is_not(None), r.proof_source_display(
+        _peer_lease,
+        sa.func.jsonb_extract_path(_peer_receipt, "source"),
+        sa.func.jsonb_extract_path_text(_peer_receipt, "toolchain_exact", type_=r.string),
+    )),
+    else_=_empty_display,
+)
+FINISH_PEERS = (
+    r.actions.update()
+    .where(
+        r.action_batch == sa.bindparam("of_batch", type_=r.uuid),
+        r.action_key == _peer.input_key,
+        r.action_state.in_(("waiting", "ready")),
+    )
+    .values(
+        state="done", log_sha256=_peer.log, last_failure=None, failure_detail=None, display_log=None, timings=sa.null(),
+        display_timings=sa.func.coalesce(r.action_display_timings, _empty_display)
+        .op("-")(postgresql.array(["proof_attempt", "proof_lease", "deps_heap", "heap_key", "outputs"], type_=r.string))
+        .op("||")(sa.func.jsonb_strip_nulls(sa.func.jsonb_build_object(
+            "proof_attempt", _peer.proof_attempt, "heap_key", _peer.heap_key,
+            "outputs", sa.cast(_peer.outputs, postgresql.JSONB()),
+        )))
+        .op("||")(_peer_source_display),
+    )
+    .returning(r.action_key)
+)
 
 COMPLETE_ACTION = sa.text("""
 UPDATE actions SET

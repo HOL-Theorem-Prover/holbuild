@@ -29,7 +29,7 @@ fun show_global () = print
   \  run-script --context T     Execute a HOL script locally\n\
   \  execution-plan T:[KIND:]NAME Inspect proof-step execution plan\n\
   \  check SELECTOR ...          Check for cheats, oracles, axioms and hypotheses\n\
-  \  call --request F --results F  Run a solver entry at a saved proof point\n\
+  \  call --request F --results F  Run a solver entry at a proof point\n\
   \  buildhol                    Build/reuse declared HOL and print its path\n\
   \  heap NAME                   Build a configured heap\n\
   \  executable NAME             Build a configured executable heap\n\
@@ -162,6 +162,10 @@ fun command_text "build" =
     \  --skip-proof-steps\n\
     \  --proof-scope root|all (default: root)\n\
     \  --tactic-timeout SECONDS\n\
+    \  --scan-failures SECONDS\n\
+    \      Continue a failed local proof check for diagnostics within SECONDS\n\
+    \      of its first failure. The build still fails and exports no theory.\n\
+    \      Cannot be combined with --tool-cache.\n\
     \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\
     \      The timeout of steps calling metis_tac, METIS_TAC or BV_DECIDE_TAC;\n\
     \      0 leaves them untimed.\n\
@@ -260,7 +264,8 @@ fun command_text "build" =
     \Repeat --late-parent THEORY to wait for dependencies on that descriptor.\n\
     \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
-    \  --scratch-input FILE (repeatable), --edit-base-sha SHA256.\n\
+    \  --scratch-input FILE (repeatable), --edit-base-sha SHA256, --scan-failures SECONDS.\n\
+    \--scan-failures cannot be combined with --tool-cache-dir.\n\
     \Use --descriptor FILE --cone-index DIR --holdir PATH for a saved run.\n\
     \Use --first-changed-byte N to count only proof steps reaching past the edit.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
@@ -299,7 +304,7 @@ fun command_text "build" =
     \the call ended. A local call needs the project that printed the handle.\n\
     \Use --remote-exec URL or --build-record FILE to call a fleet. The build record\n\
     \supplies the coordinator and header file from the marked build.\n\
-    \See README.md, \"Calls at a saved proof point\".\n\n\
+    \See README.md, \"Calls at proof points\".\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "check" =
     "Usage:\n\
@@ -465,7 +470,7 @@ fun command_text "build" =
     \      --outputs-dir D [--profile P] --script S [--support F]... [--load L]...\n\
     \      [--input SHA256|RUN_KEY:OUTPUT]... [--stage T]...\n\
     \      (--output N... | --streams) [--option timeout=SECONDS]\n\
-    \      [--closure] [--priority N] [OPTIONS] TARGET...\n\
+    \      [--toolchain-exact SHA256] [--closure] [--priority N] [OPTIONS] TARGET...\n\
     \  holbuild [GLOBAL OPTIONS] run-action --fetch-only --outputs-dir D --script S ...\n\
     \  holbuild [GLOBAL OPTIONS] run-action --export-only --script S ...\n\n\
     \Run script S in the context of each TARGET, locally or on the fleet.\n\
@@ -495,6 +500,7 @@ fun command_text "build" =
     \--closure       Also run in the context of each project TARGET's ancestry.\n\
     \--profile P     The coordinator's memory profile for the batch.\n\
     \--prefer-host HOST  Prefer a fleet worker on this host.\n\
+    \--toolchain-exact SHA256  Key the run for this exact HOL toolchain.\n\
     \--priority N    The coordinator's priority for the batch.\n\
     \--remote-only   Exit 75, not 1, when no --remote-exec is given.\n\
     \--fetch-only    Fetch cached outputs without running the script.\n\

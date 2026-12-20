@@ -66,7 +66,7 @@ struct
   fun run_contract_lines (Proof.CheckpointPolicy
         {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target, checkpoint_seconds,
          proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl,
-         promote_preload, check_only, probe_points}) =
+         promote_preload, check_only, probe_points, ...}) =
     let val bool = Proof.bool_text
     in
       ["holbuild-run-contract-v1", bool checkpoint, bool theorem_checkpoints,
@@ -197,7 +197,7 @@ struct
               Proof.CheckpointPolicy
                 {checkpoint = b checkpoint, theorem_checkpoints = b theorems,
                  checkpoint_saves = b saves, checkpoint_target = b target, checkpoint_seconds = time seconds,
-                 proof_steps = b steps, tactic_timeout = timeout normal, heavy_tactic_timeout = timeout heavy,
+                 proof_steps = b steps, tactic_timeout = timeout normal, heavy_tactic_timeout = timeout heavy, scan_failures = NONE,
                  trace_steps = b trace, repl_on_failure = b repl, trknl = b trknl,
                  promote_preload = b promote, check_only = b check_only, probe_points = b probes}
           | _ => bad "run contract"

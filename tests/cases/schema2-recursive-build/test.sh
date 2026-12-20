@@ -102,6 +102,15 @@ cat > "$hol/tools/smart-configure.sml" <<'SML'
 SML
 printf '#include sequences/upto-hol\nsrc/post\n' > "$hol/tools/build/build-sequence"
 ln -s build-sequence "$hol/tools/build/sequence-link"
+# Under 16 KiB of porcelain output, but over 128 KiB after shell quoting.
+quoted_status=$tmpdir/quoted-status
+printf -v apostrophes '%220s' ''
+apostrophes=${apostrophes// /\'}
+for i in {1..56}; do
+  printf -v path 'tools/build/%s%02d' "$apostrophes" "$i"
+  : > "$hol/$path"
+  printf ' M %s\n' "$path" >> "$quoted_status"
+done
 printf 'fake upto-hol sequence\n' > "$hol/tools/sequences/upto-hol"
 cat > "$hol/src/post/PostScript.sml" <<'SML'
 val _ = new_theory "Post";
@@ -644,27 +653,38 @@ cat > "$fakebin/git" <<'SH'
 set -eu
 if [ "$*" = "-C $RECHECK_HOLDIR status --porcelain --ignored=no" ]; then
   touch "$RECHECK_MARKER"
-  printf ' M tools/build/sequence-link\n'
-  exit 0
+  exec cat "$RECHECK_STATUS"
 fi
+case "$*" in
+  "-C $RECHECK_HOLDIR --literal-pathspecs "*" HEAD --")
+    touch "$RECHECK_MARKER.whole-diff"
+    ;;
+esac
 exec "$RECHECK_GIT" "$@"
 SH
 chmod +x "$fakebin/git"
 check_worktree_status() {
   (cd "$root" && env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_POLY="$fakebin/poly" \
     RECHECK_GIT="$(command -v git)" RECHECK_HOLDIR="$shared_hol" RECHECK_MARKER="$tmpdir/worktree-status" \
+    RECHECK_STATUS="$1" \
     PATH="$fakebin:$PATH" "$HOLBUILD_BIN" build --dry-run Foo)
 }
-check_worktree_status > "$tmpdir/worktree-status.log" 2>&1 ||
+printf ' M bin/build\n M tools/build/sequence-link\n' > "$tmpdir/plain-status"
+check_worktree_status "$tmpdir/plain-status" > "$tmpdir/worktree-status.log" 2>&1 ||
   { cat "$tmpdir/worktree-status.log" >&2; exit 1; }
 require_file "$tmpdir/worktree-status"
 
 ln -sfn other-sequence "$shared_hol/tools/build/sequence-link"
-if check_worktree_status > "$tmpdir/dirty-link.log" 2>&1; then
+if check_worktree_status "$tmpdir/plain-status" > "$tmpdir/dirty-link.log" 2>&1; then
   fail "changed HOL symlink unexpectedly accepted"
 fi
 require_grep 'dirty HOL toolchain cache entry' "$tmpdir/dirty-link.log"
 ln -sfn build-sequence "$shared_hol/tools/build/sequence-link"
+require_no_file "$tmpdir/worktree-status.whole-diff"
+
+check_worktree_status "$quoted_status" > "$tmpdir/quoted-status.log" 2>&1 ||
+  fail "clean HOL checkout with apostrophes in status paths unexpectedly rejected"
+require_file "$tmpdir/worktree-status.whole-diff"
 
 echo dirty >> "$shared_hol/bin/build"
 if (cd "$root" && env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_POLY="$fakebin/poly" "$HOLBUILD_BIN" build --dry-run Foo) > "$tmpdir/dirty.log" 2>&1; then

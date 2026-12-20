@@ -12,6 +12,8 @@ in
 fun clean_theory_node project plan node =
   (Base.clean_registered_extra_outputs project plan node;
    TheoryCache.remove_failed_cache_outputs false project node;
+   List.app Storage.remove_checkpoint_family
+     (Storage.tool_cache_checkpoint_families (Storage.checkpoint_base project node));
    Base.remove_file (TheoryCache.metadata_path project node);
    Base.remove_file (HolbuildBuildPlan.dependency_cache_path (HolbuildBuildPlan.source_of node)))
 
@@ -390,37 +392,18 @@ fun failed_prefix_metadata limit path =
         let
           val lines = KV.lines text
           fun value key = KV.find key lines
-          fun within_limit step_count prefix_end_text =
-            case limit of
-                NONE => true
-              | SOME max_end =>
-                  let
-                    fun end_fits text =
-                      case strict_nonnegative_int text of SOME offset => offset <= max_end | NONE => false
-                    (* A choice can return to an earlier source span on a later goal. *)
-                    fun leaves_fit seen [] = seen = step_count
-                      | leaves_fit seen (leaf :: rest) =
-                          seen < step_count andalso
-                          (case Substring.fields (fn c => c = #"\t") (Substring.full leaf) of
-                               count :: end_text :: _ :: _ =>
-                                 strict_nonnegative_int (Substring.string count) = SOME (seen + 1) andalso
-                                 end_fits (Substring.string end_text) andalso leaves_fit (seen + 1) rest
-                             | _ => false)
-                  in
-                    end_fits prefix_end_text andalso leaves_fit 0 (KV.values "leaf" lines)
-                  end
+          fun within_limit max_prefix_end =
+            case limit of NONE => true | SOME max_end => max_prefix_end <= max_end
         in
           case (value "proof_ir_failed_prefix_version", value "step_count", value "prefix_end",
-                value "path", value "focus", value "prefix_signature", value "history_count") of
-              (SOME version, SOME step_count_text, SOME prefix_end_text, SOME _, SOME _, prefix_signature, SOME _) =>
-                if version = "5" then
-                  Option.mapPartial
-                    (fn step_count =>
+                value "max_prefix_end", value "path", value "focus", value "prefix_signature", value "history_count") of
+              (SOME "6", SOME steps, SOME last, SOME maximum, SOME _, SOME _, prefix_signature, SOME _) =>
+                (case (strict_nonnegative_int steps, strict_nonnegative_int last, strict_nonnegative_int maximum) of
+                     (SOME step_count, SOME prefix_end, SOME max_prefix_end) =>
                        if (step_count = 0 orelse Option.isSome prefix_signature) andalso
-                          within_limit step_count prefix_end_text then SOME step_count
-                       else NONE)
-                    (strict_nonnegative_int step_count_text)
-                else NONE
+                          prefix_end <= max_prefix_end andalso within_limit max_prefix_end
+                       then SOME step_count else NONE
+                   | _ => NONE)
             | _ => NONE
         end
 
@@ -490,7 +473,7 @@ fun best_resumable_failed_prefix_checkpoint requested_timeout heavy_timeout limi
 
 datatype force_level = ForceNone | ForceTargets | ForceProject | ForceAll
 
-type build_options = {use_cache : bool, force : force_level, force_targets : string list, checkpoint_targets : string list, check_only_targets : string list, skip_checkpoints : bool, no_checkpoint_saves : bool, checkpoint_seconds : real, proof_steps : bool, proof_scope : HolbuildTacticTimeoutPolicy.proof_scope, node_tactic_timeouts : HolbuildTacticTimeoutPolicy.timeouts, heavy_tactic_timeout : real option option, trace_steps : bool, repl_on_failure : bool, emit_output_hashes : bool, allow_cache_timeout_discrepancy : bool, trknl : bool, restore_only : bool, fail_fast : bool, all_checkpoints : bool, promote_preload : bool, probes_may_follow : bool}
+type build_options = {use_cache : bool, force : force_level, force_targets : string list, checkpoint_targets : string list, check_only_targets : string list, skip_checkpoints : bool, no_checkpoint_saves : bool, checkpoint_seconds : real, proof_steps : bool, proof_scope : HolbuildTacticTimeoutPolicy.proof_scope, node_tactic_timeouts : HolbuildTacticTimeoutPolicy.timeouts, heavy_tactic_timeout : real option option, scan_failures : real option, trace_steps : bool, repl_on_failure : bool, emit_output_hashes : bool, allow_cache_timeout_discrepancy : bool, trknl : bool, restore_only : bool, fail_fast : bool, all_checkpoints : bool, promote_preload : bool, probes_may_follow : bool}
 
 (* checkpoint: the theory restores checkpoints and saves them at all.
    theorem_checkpoints: it also saves them per theorem and definition, and
@@ -508,12 +491,12 @@ type build_options = {use_cache : bool, force : force_level, force_targets : str
    --no-checkpoint-saves, which restores checkpoints as checkpoint says but
    saves, removes and publishes none. *)
 datatype checkpoint_policy =
-  CheckpointPolicy of {checkpoint : bool, theorem_checkpoints : bool, checkpoint_saves : bool, checkpoint_target : bool, checkpoint_seconds : real, proof_steps : bool, tactic_timeout : real option, heavy_tactic_timeout : real option, trace_steps : bool, repl_on_failure : bool, trknl : bool, promote_preload : bool, check_only : bool, probe_points : bool}
+  CheckpointPolicy of {checkpoint : bool, theorem_checkpoints : bool, checkpoint_saves : bool, checkpoint_target : bool, checkpoint_seconds : real, proof_steps : bool, tactic_timeout : real option, heavy_tactic_timeout : real option, scan_failures : real option, trace_steps : bool, repl_on_failure : bool, trknl : bool, promote_preload : bool, check_only : bool, probe_points : bool}
 
 val default_checkpoint_seconds = 2.0
 
 val no_checkpoint_policy =
-  CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = true, checkpoint_target = false, checkpoint_seconds = default_checkpoint_seconds, proof_steps = false, tactic_timeout = NONE, heavy_tactic_timeout = NONE, trace_steps = false, repl_on_failure = false, trknl = false, promote_preload = false, check_only = false, probe_points = false}
+  CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = true, checkpoint_target = false, checkpoint_seconds = default_checkpoint_seconds, proof_steps = false, tactic_timeout = NONE, heavy_tactic_timeout = NONE, scan_failures = NONE, trace_steps = false, repl_on_failure = false, trknl = false, promote_preload = false, check_only = false, probe_points = false}
 
 fun checkpoint_enabled (CheckpointPolicy {checkpoint, ...}) = checkpoint
 fun theorem_checkpoints_enabled (CheckpointPolicy {theorem_checkpoints, ...}) = theorem_checkpoints
@@ -533,6 +516,18 @@ fun proof_timeouts policy : proof_timeouts =
 fun proof_timeouts_satisfy (requested : proof_timeouts) (saved : proof_timeouts) =
   TheoryCache.timeout_satisfies (#normal requested) (#normal saved) andalso
   TheoryCache.timeout_satisfies (#heavy requested) (#heavy saved)
+fun scan_failures (CheckpointPolicy {scan_failures, ...}) = scan_failures
+fun with_scan_failures seconds
+    (CheckpointPolicy {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target,
+      checkpoint_seconds, proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps,
+      repl_on_failure, trknl, promote_preload, check_only, probe_points, ...}) =
+  CheckpointPolicy {checkpoint = checkpoint, theorem_checkpoints = theorem_checkpoints,
+    checkpoint_saves = checkpoint_saves, checkpoint_target = checkpoint_target,
+    checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps, tactic_timeout = tactic_timeout,
+    heavy_tactic_timeout = heavy_tactic_timeout, scan_failures = seconds, trace_steps = trace_steps,
+    repl_on_failure = repl_on_failure, trknl = trknl, promote_preload = promote_preload,
+    check_only = check_only, probe_points = probe_points}
+
 fun trace_steps (CheckpointPolicy {trace_steps, ...}) = trace_steps
 fun repl_on_failure (CheckpointPolicy {repl_on_failure, ...}) = repl_on_failure
 fun trknl_enabled (CheckpointPolicy {trknl, ...}) = trknl
@@ -545,11 +540,11 @@ fun checked_evidence_enabled policy =
 fun preparation_recheck () = OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_RECHECK" = SOME "1"
 fun timed_declarations policy = checked_evidence_enabled policy orelse preparation_recheck ()
 
-fun without_checkpoints (CheckpointPolicy {checkpoint_saves, checkpoint_target, checkpoint_seconds, proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, check_only, probe_points, ...}) =
+fun without_checkpoints (CheckpointPolicy {checkpoint_saves, checkpoint_target, checkpoint_seconds, proof_steps, tactic_timeout, heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure, trknl, promote_preload, check_only, probe_points, ...}) =
   CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = checkpoint_saves,
                     checkpoint_target = checkpoint_target, checkpoint_seconds = checkpoint_seconds,
                     proof_steps = proof_steps, tactic_timeout = tactic_timeout,
-                    heavy_tactic_timeout = heavy_tactic_timeout, trace_steps = trace_steps,
+                    heavy_tactic_timeout = heavy_tactic_timeout, scan_failures = scan_failures, trace_steps = trace_steps,
                     repl_on_failure = repl_on_failure, trknl = trknl,
                     promote_preload = promote_preload, check_only = check_only, probe_points = probe_points}
 
@@ -1283,6 +1278,7 @@ fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker s
        heavy_tactic_timeout = heavy_tactic_timeout policy,
        timeout_marker = timeout_marker,
        termination_repl = termination_repl_output policy timeout_marker,
+       scan_failures = if isSome defer_proofs then NONE else scan_failures policy,
        trace_all = trace_steps policy,
        runtime_installed = false,
        defer = case defer_proofs of
@@ -1320,6 +1316,7 @@ fun failed_prefix_resume_source prefix_source policy contexts timeout_marker sou
        heavy_tactic_timeout = heavy_tactic_timeout policy,
        timeout_marker = SOME timeout_marker,
        termination_repl = termination_repl_output policy (SOME timeout_marker),
+       scan_failures = scan_failures policy,
        trace_all = trace_steps policy}
     val prelude = HolbuildTheoryCheckpoints.runtime_reinstall_prelude runtime_config
     fun source_slice start stop = String.substring(source, start, stop - start)
@@ -1421,6 +1418,7 @@ fun failed_prefix_resume_source prefix_source policy contexts timeout_marker sou
          heavy_tactic_timeout = heavy_tactic_timeout policy,
          timeout_marker = SOME timeout_marker,
          termination_repl = NONE,
+         scan_failures = scan_failures policy,
          trace_all = trace_steps policy,
          (* The resumed theorem and the suffix share the prelude's runtime. *)
          runtime_installed = true,

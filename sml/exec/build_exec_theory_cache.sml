@@ -162,7 +162,6 @@ fun exit_detail status log =
 
 (* Specs carry the tool cache name. Children get its directory through HOLBUILD_TOOL_CACHE_DIR. *)
 val tool_cache_name : string option ref = ref NONE
-val tool_cache_dir : string option ref = ref NONE
 
 (* Specs carry scratch input content hashes for transport, but action keys
    omit them, so scratch contents must not affect build outputs.
@@ -215,7 +214,7 @@ exception PreloadUnavailable
 
 datatype failure_barrier = PrefixFailure of string | EditFailure of string
 
-fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, ready, missing_loads}
+fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, ready, missing_loads, monitor}
                                      (observation : child_observation ref)
                                      tc oom_score stage workdir prepare log_name current_log error_message =
   let
@@ -270,7 +269,7 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
       end
     val status =
       (case HolbuildToolchain.run_scored_in_dir_to_file_prepared token on_lease
-              on_start [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
+              on_start monitor [Base.statement_error_env ^ "=1"] (SOME oom_score) workdir argv log of
            SOME status => status
          | NONE => raise PreloadUnavailable)
       before record_admission ()
@@ -293,14 +292,14 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
         ([error_message] @ exit_detail status log @ [child_log_detail detail_log]))
   end
 
-fun run_hol_files_to_log_with_failure ready observation tc load_context oom_score stage workdir context files log_name current_log error_message =
+fun run_hol_files_to_log_with_failure ready monitor observation tc load_context oom_score stage workdir context files log_name current_log error_message =
   run_hol_files_to_log_prepared
     {token = NONE, on_lease = fn _ => (), child_time = fn (started, ended) => ended - started,
-     tools = !tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
-     missing_loads = !Base.report_missing_loads}
+     tools = !Base.tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
+     missing_loads = !Base.report_missing_loads, monitor = monitor}
     observation tc oom_score stage workdir (fn () => (load_context, context, files)) log_name current_log error_message
 
-val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE
+val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE NONE
 
 fun toolchain_base_context tc = HolState (HolbuildToolchain.base_state tc)
 
@@ -466,7 +465,7 @@ fun captured_output_debug_artifacts output =
     HolbuildStatus.no_debug_artifacts
   else
     case output of
-        SOME (RetainedLog path) => {log = SOME path}
+        SOME (RetainedLog path) => {log = SOME path, scan = NONE}
       | _ => HolbuildStatus.no_debug_artifacts
 
 fun error_with_captured_output message output =
@@ -845,12 +844,12 @@ local
 fun fetch_required_blob remote request =
   HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_blob remote request)
 
-fun copy_remote_manifest fits local_cache fetch_blob key manifest =
+fun copy_remote_manifest destination local_cache fetch_blob key manifest =
   (HolbuildFSCacheBackend.ensure_layout local_cache;
    note_remote_copy key;
    case #action (HolbuildCacheTransfer.copy_entry
                    {source = {get_action = fn _ => SOME manifest, fetch_blob = fetch_blob},
-                    destination = fs_cache_destination_if fits local_cache,
+                    destination = destination,
                     stage_dir = HolbuildFSCacheBackend.blobs_dir local_cache} key) of
        HolbuildCacheBackend.Skipped => false
      | _ => true)
@@ -862,7 +861,8 @@ fun copy_remote_cache_entry_with preferred fits usable root remote key =
     val local_cache = HolbuildFSCacheBackend.filesystem root
     val restorable = current_theory_manifest key usable
     fun lookup () = HolbuildRemoteCache.get_action_using restorable remote key
-    fun copy_manifest manifest = copy_remote_manifest fits local_cache (fetch_required_blob remote) key manifest
+    fun copy_manifest manifest =
+      copy_remote_manifest (fs_cache_destination_if fits local_cache) local_cache (fetch_required_blob remote) key manifest
     fun first () =
       case preferred of
           SOME manifest => if restorable manifest then preferred else lookup ()
@@ -884,19 +884,44 @@ fun copy_remote_cache_entry_with preferred fits usable root remote key =
     if remote_entry_expected key then HolbuildRemoteCache.required copy else copy ()
   end
 
-fun copy_hinted_cache_entry {active, downloaded} local_cache remote {key, text} =
+fun copy_hinted_cache_entry {active, downloaded, fetch_time, lock_time, publish_time} local_cache remote {key, text} =
   let
     fun fits () = active () andalso not (HolbuildFSCacheBackend.action_present local_cache key)
+    fun timed note f =
+      let val timer = Timer.startRealTimer ()
+          fun finish () = note (Timer.checkRealTimer timer)
+      in (f () before finish ()) handle e => (finish (); raise e) end
     fun fetch (request as {dst, ...}) =
       if not (active ()) then HolbuildCacheBackend.Miss
       else
-        case fetch_required_blob remote request of
+        case timed fetch_time (fn () =>
+          HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_blob_while active remote request)) of
             HolbuildCacheBackend.Hit =>
               (downloaded (OS.FileSys.fileSize dst); HolbuildCacheBackend.Hit)
           | result => result
+    fun put policy entry =
+      let
+        val timer = Timer.startRealTimer ()
+        val waited = ref NONE
+        fun locked_fits () = (waited := SOME (Timer.checkRealTimer timer); fits ())
+        fun finish () =
+          let val elapsed = Timer.checkRealTimer timer
+          in
+            case !waited of
+                NONE => lock_time elapsed
+              | SOME wait => (lock_time wait; publish_time (Time.- (elapsed, wait)))
+          end
+      in
+        (HolbuildFSCacheBackend.put_action_if locked_fits local_cache policy entry before finish ())
+        handle e => (finish (); raise e)
+      end
+    val destination : HolbuildCacheTransfer.destination =
+      {has_blob = HolbuildFSCacheBackend.verify_blob local_cache,
+       put_action = put,
+       publish_blob = fn request => timed publish_time (fn () => HolbuildFSCacheBackend.consume_verified_blob local_cache request)}
   in
     fits () andalso current_theory_manifest key (fn _ => true) text andalso
-    copy_remote_manifest fits local_cache fetch key text
+    copy_remote_manifest destination local_cache fetch key text
   end
 end
 

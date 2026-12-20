@@ -373,8 +373,9 @@ local scope, is not marked. Nor is a proof given to an ML call such as
 termination proofs are planned, so a hole or failure there reports no point.
 
 The states go into the host's checkpoint store, in one family per source file,
-deps heap and runtime: each is its own file and its whole parent chain,
-hard-linked and named by content. `POINT.GENERATION.gen` names the states and
+deps heap and runtime. States and their parent chains are named by content.
+The store copies installed HOL states and rewrites unstable parent paths in
+private copies. `POINT.GENERATION.gen` names the states and
 theory modules, records the parent theory hashes, source-name digest and proof
 timeout, and says whether a failed proof can continue from this state.
 Continuation requires the same source name, preceding script and theorem header
@@ -630,11 +631,10 @@ Common global options:
   theory value modules, which have a separate maximum of 16. Only used with a
   remote cache.
 
-### Calls at a saved proof point
+### Calls at proof points
 
 `holbuild call --request FILE --results FILE` runs a compiled solver in a
-fresh HOL process on the state named by a handle from
-`build --probes-may-follow`. Run it in the project that printed the handle
+fresh HOL process at a point from `build --probes-may-follow`. Run it in the project that printed the handle
 with its built HOL runtime in the local toolchain cache.
 The solver sees the saved goals and declaration statement. Each result
 appears in the results file as the solver emits it. The request and results
@@ -649,10 +649,17 @@ The file must be regular and contain only curl `header` options with literal
 values. The call sends these headers only to its coordinator and follows no
 redirects. The fleet fetches call inputs from the remote cache.
 
-The fleet can replay to a proof visit, a declaration boundary or the end of a
-checked source revision. It replays an unsaved handle's location and returns
-any new generations it saves. A later call can open a returned generation.
-See the [fleet call protocol](remote-exec/CALLS.md) for location requests.
+Local and fleet calls can replay to a proof visit, a declaration boundary or the
+end of a checked revision. An unsaved handle replays its location. Replay returns
+any new state generations it saves, which later calls can open directly.
+
+For a local location request, use an entry under `local_actions[].action` in the
+marked build's command record. Set `action` to `input_key`, `attempt` to
+`proof_lease`, and `checked-file` and `checked-deps` to the two `proof_source`
+digests. Use the same digests for `file` and `deps`. Keep the build's local
+cache available when calling. A build with `--no-cache` leaves no local replay
+entry, and a call that needs an evicted entry or input returns `unavailable`.
+The [call protocol](remote-exec/CALLS.md#submit) describes location syntax.
 
 The fleet acknowledges each solver frame after the coordinator commits it.
 The client writes those frames to the results file in cursor order and can
@@ -1465,6 +1472,17 @@ holbuild build --skip-checkpoints MyTheory
   `BV_DECIDE_TAC` (a bit-vector decision procedure that calls an external SAT
   solver), matched the same way, get twice the timeout (5 seconds at the 2.5
   second default).
+- `--scan-failures SECONDS` lets local `build` and `run-theory` report more failures
+  after an ordinary theorem proof fails. The budget starts at the first
+  failure and includes its normal diagnostic and checkpoint save. Later
+  failures list which failed theorems they assumed. A scan still fails the
+  build and exports no theory or reusable scan state. JSON builds emit
+  `proof_failure` events as failures are found. The final failure includes
+  `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
+  to scan when a pipelined attempt fails. The fleet batch protocol does
+  not carry this option, so `build --remote-exec` and `action-spec` reject it.
+  Local builds and sessions reject combinations with `--tool-cache` and
+  `--tool-cache-dir` to keep the scan from writing to a persistent tool cache.
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
   `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them
   untimed. It applies only where steps are timed at all.
@@ -2196,6 +2214,7 @@ the same specs, then removes its local copies. The run key is the SHA-256 of the
 ```text
 holbuild-run-v1
 toolchain=<semantic toolchain key>
+toolchain-exact=<SHA256>                 (only with --toolchain-exact)
 context=<package>:<logical>@<input_key>   (or context=HOL:<logical>)
 context-input-layout=package-v1          (only contexts declaring extra inputs)
 script=<sha256>
@@ -2210,7 +2229,8 @@ The toolchain key fixes HOL's own theories and libraries, so they carry no
 key of their own. Options such as the timeout stay out of the key: a longer
 timeout doesn't make a new run. The input-layout marker distinguishes runs
 with staged declared inputs from earlier runs that could not read those files.
-Input-free and HOL context run keys are unchanged. A run's result is stored, like a theory's,
+Input-free and HOL context run keys are unchanged when no exact digest is given.
+A run's result is stored, like a theory's,
 under `ac-key = sha256("holbuild-remote-ac-v1\n" ^ run_key ^ "\n")`.
 
 A run spec names no path on the exporting machine:
@@ -3151,7 +3171,7 @@ holbuild --remote-cache https://cache.example.org run-action \
   --remote-exec https://exec.example.org [--remote-only] --outputs-dir out \
   [--profile P] --script run.sml [--support F]... [--load L]... [--stage T]... \
   [--input SHA256|RUN_KEY:OUTPUT]... [--prefer-host HOST] \
-  (--output N... | --streams) [--option timeout=SECONDS] [--closure] \
+  [--toolchain-exact SHA256] (--output N... | --streams) [--option timeout=SECONDS] [--closure] \
   [--held FILE] [--priority N] TARGET...
 ```
 
@@ -3167,6 +3187,15 @@ The coordinator waits for named producers and joins concurrent submissions
 of the same output-producing run. Both waits happen before taking a worker
 slot. `--prefer-host` gives the named worker host a short head start to
 claim the run. Another host fetches its inputs by hash.
+
+For outputs tied to the installed HOL runtime, such as a Poly/ML
+dependent module, pass `--toolchain-exact SHA256` with the digest of
+the toolchain that will load the output. Use `toolchain.exact_key` from
+`holbuild plan --json` for a local toolchain or `toolchain_exact` from
+a fleet marked-build action receipt. The digest enters the run key in
+all modes, including `--export-only` and `--fetch-only`. A cache miss
+requires a worker with that exact toolchain. With a fleet receipt,
+`--prefer-host` can give the originating host a head start.
 
 Without a coordinator, `run-action` uses the same keys and script runner
 with the local cache. Concurrent local submissions sharing that cache

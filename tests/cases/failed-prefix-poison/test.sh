@@ -59,11 +59,9 @@ if [[ -z "$fp" || ! -e "$fp.ok" ]]; then
   exit 1
 fi
 
-# Deliberately poison the failed-prefix metadata: claim far more retained
-# proof-IR history than the checkpoint actually contains. A robust build
-# should discard/ignore a failed failed-prefix resume and retry from a safe
-# checkpoint/fresh preload.
-printf 'step_count=999\nprefix_end=0\n' > "$fp.meta"
+# Keep the header well formed but make it disagree with the saved heap.
+# The driver should select it, then the child should reject it before salvage.
+sed -i 's/^step_count=.*/step_count=999/' "$fp.meta"
 
 write_good_source
 retry_log=$tmpdir/retry.log
@@ -72,4 +70,6 @@ if ! (cd "$project" && "$HOLBUILD_BIN" build ATheory) > "$retry_log" 2>&1; then
   cat "$retry_log" >&2
   exit 1
 fi
+require_grep "from: failed-prefix checkpoint in poison" "$retry_log"
+require_grep "discarding failed-prefix checkpoint" "$retry_log"
 require_file "$project/.holbuild/obj/src/ATheory.dat"

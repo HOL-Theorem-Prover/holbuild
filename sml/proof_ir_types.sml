@@ -24,7 +24,7 @@ datatype dynamic_event =
 
 datatype step =
     StepTactic of {start_pos : int, end_pos : int, label : string, program : string}
-  | StepList of {start_pos : int, end_pos : int, label : string, program : string}
+  | StepList of {start_pos : int, end_pos : int, label : string, program : string, replay_span : (int * int) option}
   | StepEach of {start_pos : int, end_pos : int, body : step list}
   | StepSelect of {start_pos : int, end_pos : int, selector : selector, mode : select_mode, body : step list}
   | StepCases of {start_pos : int, end_pos : int, cases : step list list}

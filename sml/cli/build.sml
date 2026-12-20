@@ -95,7 +95,7 @@ fun run_once mode tc cli_jobs prepared
     ({dry_run, watch, force, use_cache, skip_checkpoints,
       no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
-      heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts,
+      heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure, retain_debug_artifacts,
       reachability, library_warnings, emit_output_hashes, allow_cache_timeout_discrepancy,
       promote_preload, check_only, probes_may_follow}, targets) =
   let
@@ -132,6 +132,13 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--repl-on-failure requires checkpoints; remove --skip-checkpoints"
       else if no_checkpoint_saves andalso repl_on_failure then
         raise Error "--repl-on-failure starts from the checkpoints a failure saves; remove --no-checkpoint-saves"
+      else if isSome scan_failures andalso (not proof_steps orelse repl_on_failure orelse trknl) then
+        raise Error "--scan-failures requires standard-kernel proof steps without --repl-on-failure"
+      else if isSome scan_failures andalso
+              (case mode of RemoteExec _ => true | ExportActionSpecs _ => true | _ => false) then
+        raise Error "--scan-failures requires a local build: the fleet batch protocol cannot carry failure scans"
+      else if isSome scan_failures andalso isSome (!HolbuildBuildExecBase.tool_cache_dir) then
+        raise Error "--scan-failures cannot be combined with --tool-cache: a scan cannot write to a persistent tool cache"
       else if not proof_steps andalso tactic_timeout_set then
         raise Error "--tactic-timeout requires proof steps; remove --skip-proof-steps"
       else if not proof_steps andalso Option.isSome heavy_tactic_timeout then
@@ -185,7 +192,7 @@ fun run_once mode tc cli_jobs prepared
        checkpoint_seconds = checkpoint_seconds,
        proof_steps = proof_steps,
        proof_scope = proof_scope,
-       heavy_tactic_timeout = heavy_tactic_timeout,
+       heavy_tactic_timeout = heavy_tactic_timeout, scan_failures = scan_failures,
 
        node_tactic_timeouts = node_tactic_timeouts,
        trace_steps = trace_steps,
@@ -501,29 +508,36 @@ fun run_once mode tc cli_jobs prepared
           (fn () => HolbuildBuildPlan.describe (HolbuildBuildExecTheoryActions.build_config_lines_for_node build_options project)
                       (HolbuildRemoteBuild.action_toolchain_key tc toolchain_key) plan)
       end
+    fun execute_local options plan toolchain_key keys =
+      let
+        val prepare = HolbuildBuildExecRemoteClient.prepare_local_replay HolbuildCommandSummary.observe_local_action
+          options tc project plan keys toolchain_key
+      in
+        time "build.execute" (fn () =>
+          HolbuildBuildExecScheduling.build_checked NONE [] options tc project plan keys toolchain_key jobs prepare)
+      end
+    fun execute options plan toolchain_key =
+      execute_local options plan toolchain_key (HolbuildBuildPlan.input_keys
+        (HolbuildBuildExecTheoryActions.build_config_lines_for_node options project)
+        (HolbuildRemoteBuild.action_toolchain_key tc toolchain_key) plan)
     fun build_theory_locally (build_options : HolbuildBuildExecProofSetup.build_options) toolchain_key logical =
       let
         val {index, components} = Project.prepare_source_index "build" resolution project
         val theory_plan = HolbuildBuildPlan.plan_targets components (#holdir tc) index [logical]
         val entry_plan = entry_plan index (HolbuildBuildPlan.plan_targets components (#holdir tc) index)
       in
-        time "build.execute"
-          (fn () => HolbuildBuildExecScheduling.build (build_options_for index entry_plan theory_plan targets (#checkpoint_targets build_options)
-                                               (#check_only_targets build_options))
-                      tc project theory_plan toolchain_key jobs)
+        execute (build_options_for index entry_plan theory_plan targets (#checkpoint_targets build_options)
+                   (#check_only_targets build_options)) theory_plan toolchain_key
       end
     fun execute_build () =
       let
-        fun execute (options, plan, toolchain_key) =
-          time "build.execute"
-            (fn () => HolbuildBuildExecScheduling.build options tc project plan toolchain_key jobs)
         val initial as ({plan, ...}, _, _) = plan_build_with false
         val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, actual_keys), _) =
-          plan_after_source_owners false execute initial
+          plan_after_source_owners false (fn (options, plan, key) => execute options plan key) initial
           handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
         val _ = HolbuildCommandSummary.observe_plan project actual
       in
-        let fun run () = execute (actual_options, actual, actual_key)
+        let fun run () = execute_local actual_options actual actual_key (actual_keys ())
         in
           (if not probes_may_follow then run ()
           else

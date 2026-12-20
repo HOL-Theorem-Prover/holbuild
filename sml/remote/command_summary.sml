@@ -31,6 +31,7 @@ val follows = ref ([] : string list)
 val submissions = ref ([] : string list)
 val client_phases = ref ([] : string list)
 val batches = ref (Binaryset.empty String.compare)
+val local_actions = ref ([] : string list)
 val actions = ref (Binarymap.mkDict String.compare : (string, string) Binarymap.dict)
 val counts = Array.array (4, 0)
 (* The failed theories, in the order they failed, at most max_failures:
@@ -244,11 +245,11 @@ fun record_failure label diagnosed detail = locked (fn () =>
     else ()
   end)
 
-fun observe_failure (label, message) =
+fun observe_failure (label, message, artifacts) =
   let val lines = String.fields (fn c => c = #"\n") message
   in
     record_failure label true
-      (J.json_string_field "kind" (J.failure_kind message) ::
+      (J.json_string_field "kind" (J.failure_kind artifacts message) ::
        J.json_optional_string_field "theorem" (J.theorem_from_lines lines) @
        J.json_optional_int_field "line" (Option.map #line (J.source_location_from_lines lines)) @
        [J.json_string_field "error" (J.failure_error message)])
@@ -270,6 +271,15 @@ fun without_inline_log line =
               | _ => line
           end
   end
+
+fun observe_local_action {action, attempt, theory, file, deps} = locked (fn () =>
+  local_actions := object
+    ["\"action\":" ^ object
+      [J.json_string_field "input_key" action,
+       J.json_string_field "proof_lease" attempt,
+       J.json_string_field "theory" theory,
+       "\"proof_source\":" ^ object [J.json_string_field "file" file, J.json_string_field "deps" deps]]]
+    :: !local_actions)
 
 fun observe_action (batch, line) =
   let
@@ -358,47 +368,6 @@ fun write_call_record path text =
     HolbuildFileUtil.write_text_atomic_using publish path text
   end
 
-local
-
-(* Diagnostic output can contain arbitrary bytes. Keep valid UTF-8 runs intact. *)
-fun replace_invalid_utf8 text =
-  let
-    val n = size text
-    fun byte i = Char.ord (String.sub (text, i))
-    fun in_range i lo hi =
-      i < n andalso (let val b = byte i in lo <= b andalso b <= hi end)
-    fun continuation i = in_range i 0x80 0xBF
-    fun width i =
-      let val lead = byte i
-      in
-        if lead < 0x80 then 1
-        else if lead < 0xC2 then 0
-        else if lead < 0xE0 then
-          if continuation (i + 1) then 2 else 0
-        else if lead < 0xF0 then
-          if in_range (i + 1) (if lead = 0xE0 then 0xA0 else 0x80)
-                               (if lead = 0xED then 0x9F else 0xBF)
-             andalso continuation (i + 2) then 3 else 0
-        else if lead <= 0xF4 then
-          if in_range (i + 1) (if lead = 0xF0 then 0x90 else 0x80)
-                               (if lead = 0xF4 then 0x8F else 0xBF)
-             andalso continuation (i + 2) andalso continuation (i + 3) then 4 else 0
-        else 0
-      end
-    fun scan start i parts =
-      if i = n then
-        if start = 0 then text
-        else String.concat (rev (String.extract (text, start, NONE) :: parts))
-      else
-        case width i of
-            0 => scan (i + 1) (i + 1) ("\239\191\189" :: String.substring (text, start, i - start) :: parts)
-          | len => scan start (i + len) parts
-  in
-    scan 0 0 []
-  end
-
-in
-
 fun finish () = best_effort (fn () =>
   case !destination of
       NONE => ()
@@ -420,6 +389,7 @@ fun finish () = best_effort (fn () =>
            "\"fleet_batches\":" ^ array (map (fn id => "\"" ^ J.json_escape id ^ "\"") (Binaryset.listItems (!batches))),
            J.json_bool_field "fleet_history_complete" (fleet_history_complete ()),
            "\"fleet_actions\":" ^ array (map #2 (Binarymap.listItems (!actions))),
+           "\"local_actions\":" ^ array (rev (!local_actions)),
            "\"failures\":" ^ array (map #3 (!failures))] @
           (case !first_failure of SOME t => [timestamp "first_failure_at_ms" t] | NONE => []) @
           [J.json_object_field "local_outcomes"
@@ -427,10 +397,8 @@ fun finish () = best_effort (fn () =>
                (["built", "restored_local", "restored_remote", "up_to_date"], [0, 1, 2, 3]))] @
           call_fields () @ !extra_fields ()) ^ "\n"
         in
-          write path (replace_invalid_utf8 summary)
+          write path (J.replace_invalid_utf8 summary)
         end)
-
-end
 
 fun initialize () =
   (started := Time.now ();

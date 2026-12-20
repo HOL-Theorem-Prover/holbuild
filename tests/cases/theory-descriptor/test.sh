@@ -318,11 +318,10 @@ source.write_text(branch_text)
 machine_key = plan("--tactic-timeout", "none")["input_key"]
 assert machine_verdict(expected=1)["failure"] == "proof"
 prefix_meta, = Path(".holbuild/checkpoints").rglob("branch_order_failed_prefix.save.meta")
-prefix_rows = prefix_meta.read_text().splitlines()
-leaf_ends = [int(line.split("\t", 2)[1]) for line in prefix_rows if line.startswith("leaf=")]
+prefix_bounds = dict(line.split("=", 1) for line in prefix_meta.read_text().splitlines())
 offset = branch_text.index("ACCEPT_TAC TRUTH")
 relative_offset = offset - branch_text.index("CONJ_TAC >> FIRST")
-assert leaf_ends[-1] <= relative_offset < max(leaf_ends), prefix_rows
+assert int(prefix_bounds["prefix_end"]) <= relative_offset < int(prefix_bounds["max_prefix_end"]), prefix_bounds
 assert machine_verdict(expected=1)["resume_kind"] == "failed_prefix"
 bounded = machine_verdict("--first-changed-byte", str(offset), expected=1)
 assert bounded["resume_kind"] != "failed_prefix", bounded
