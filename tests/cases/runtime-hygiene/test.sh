@@ -32,6 +32,7 @@ SML
 # The start file runs after project's libraries have loaded.
 cat > "$project/src/ShadowSize.sml" <<'SML'
 val size = 64;
+structure String = struct open String val size = 64 end;
 structure ShadowSize = struct end;
 SML
 cat > "$project/src/ShadowClientScript.sml" <<'SML'

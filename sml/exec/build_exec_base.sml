@@ -1197,21 +1197,33 @@ fun write_theory_script_start scan verdict_target edit_parents time_declarations
     val error_sink =
       if not record_script_error then []
       else
-        ["  val error_path = " ^ HolbuildToolchain.sml_string script_error_file,
-         "  val _ = OS.FileSys.remove error_path handle OS.SysErr _ => ();",
-         "  val recorded = ref false",
-         "  fun clear_error () = if !recorded then",
-         "    ((OS.FileSys.remove error_path; recorded := false) handle OS.SysErr _ => ()) else ()",
-         "  val previous = !Feedback.ERR_outstream",
-         "  val _ = Feedback.ERR_outstream := (fn text => (",
-         "    clear_error ();",
-         "    (TextIO.flushOut TextIO.stdOut handle IO.Io _ => () | OS.SysErr _ => ());",
-         "    previous text;",
-         "    ((TextIO.flushOut TextIO.stdErr;",
-         "      let val offset = Posix.IO.lseek (Posix.FileSys.stderr, 0, Posix.IO.SEEK_CUR)",
-         "      in recorded := true;",
-         "         HolbuildRuntime.write_text error_path (Position.toString offset ^ \" \" ^ Int.toString (String.size text))",
-         "      end) handle IO.Io _ => () | OS.SysErr _ => ())))"]
+        let
+          val error_path = Path.mkAbsolute
+            {path = Path.concat (Path.dir path, script_error_file), relativeTo = FS.getDir ()}
+        in
+          ["  val error_path = " ^ HolbuildToolchain.sml_string error_path,
+           "  val _ = OS.FileSys.remove error_path handle OS.SysErr _ => ();",
+           "  val recorded = ref false",
+           "  fun clear_error () = if !recorded then",
+           "    ((OS.FileSys.remove error_path; recorded := false) handle OS.SysErr _ => ()) else ()",
+           "  fun log_offset () = (TextIO.flushOut TextIO.stdErr;",
+           "    SOME (Posix.IO.lseek (Posix.FileSys.stderr, 0, Posix.IO.SEEK_CUR)))",
+           "    handle IO.Io _ => NONE | OS.SysErr _ => NONE",
+           "  val previous = !Feedback.ERR_outstream",
+           "  val _ = Feedback.ERR_outstream := (fn text => let",
+           "    val _ = clear_error ()",
+           "    val _ = TextIO.flushOut TextIO.stdOut handle IO.Io _ => () | OS.SysErr _ => ()",
+           "    val start = log_offset ()",
+           "    val _ = previous text",
+           "  in",
+           "    case (start, log_offset ()) of",
+           "        (SOME first, SOME last) =>",
+           "          ((recorded := true;",
+           "            HolbuildRuntime.write_text error_path (Position.toString first ^ \" \" ^ Position.toString last))",
+           "           handle IO.Io _ => () | OS.SysErr _ => ())",
+           "      | _ => ()",
+           "  end)"]
+        end
   in
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",

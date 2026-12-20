@@ -83,11 +83,16 @@ Ancestors arithmetic
 val _ = print "Uncaught exception in earlier output";
 val _ =
   let val render = !Feedback.ERR_to_string
-      val line = String.implode (List.tabulate (700, fn _ => #"x")) ^ "\n"
   in Feedback.ERR_to_string := fn error =>
-       render error ^ String.concat (List.tabulate (100, fn _ => line))
+       let val header = render error
+           (* Put the first byte of a multibyte character across the excerpt limit. *)
+           val padding = String.implode (List.tabulate (65535 - String.size header, fn _ => #"x"))
+       in header ^ padding ^ "\226\128\166\n" ^
+          String.concat (List.tabulate (100, fn _ => "continued diagnostic\n"))
+       end
   end;
 
+val _ = OS.FileSys.chDir ".hol";
 Definition malformed_def:
   malformed (n:num) = < n
 End
@@ -142,15 +147,20 @@ val _ =
    TextIO.flushOut TextIO.stdOut;
    OS.Process.exit OS.Process.failure);
 SML
+sed -e 's/^Theory SinkThenExit$/Theory PartialTimingExit/' \
+  -e 's/holbuild check failed, exiting/holbuild hol-phases srclib=7/' \
+  "$project/src/SinkThenExitScript.sml" > "$project/src/PartialTimingExitScript.sml"
 cat > "$project/src/SinkThenSilentExitScript.sml" <<'SML'
 Theory SinkThenSilentExit
 Ancestors bool
 
-val _ = Feedback.output_ERR (Feedback.exn_to_string (mk_HOL_ERR "Optional" "branch" "handled diagnostic"));
+val _ =
+  (Feedback.output_ERR (Feedback.exn_to_string (mk_HOL_ERR "Optional" "branch" "handled diagnostic"));
+   OS.FileSys.chDir ".hol");
 val _ = OS.Process.exit OS.Process.failure;
 SML
 
-for theory in BadDefinition Killed LaterException NativeException PlainExit SinkThenExit SinkThenSilentExit; do
+for theory in BadDefinition Killed LaterException NativeException PlainExit SinkThenExit PartialTimingExit SinkThenSilentExit; do
   if (cd "$project" && "$HOLBUILD_BIN" --json build "${theory}Theory") > "$tmpdir/$theory.jsonl"; then
     echo "expected ${theory}Theory build to fail" >&2
     exit 1
@@ -159,7 +169,8 @@ done
 
 python3 - "$tmpdir/BadDefinition.jsonl" "$tmpdir/Killed.jsonl" \
   "$tmpdir/LaterException.jsonl" "$tmpdir/NativeException.jsonl" \
-  "$tmpdir/PlainExit.jsonl" "$tmpdir/SinkThenExit.jsonl" "$tmpdir/SinkThenSilentExit.jsonl" <<'PY'
+  "$tmpdir/PlainExit.jsonl" "$tmpdir/SinkThenExit.jsonl" "$tmpdir/PartialTimingExit.jsonl" \
+  "$tmpdir/SinkThenSilentExit.jsonl" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -176,6 +187,7 @@ assert node['failure']['source_file'] == 'src/BadDefinitionScript.sml', node
 assert node['failure']['kind'] == error['failure']['kind'] == 'child_failure', (node, error)
 assert 'child failure:\nException raised at TotalDefn.xDefine:' in error['message'], error
 assert "Don't expect to find a <" in error['message'], error
+assert "\ufffd" not in error['message'], error
 
 node, error = failure_events(sys.argv[2])
 assert node['target'] == 'KilledTheory', node
@@ -194,12 +206,13 @@ assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, 
 assert 'Exception- Fail "terminal Basis exception" raised' in error['message'], error
 assert 'handled diagnostic' not in error['message'], error
 
-for path, reason in zip(sys.argv[5:7], ('leaving with a failure status', 'holbuild check failed, exiting')):
+exit_reasons = ('leaving with a failure status', 'holbuild check failed, exiting', 'holbuild hol-phases srclib=7')
+for path, reason in zip(sys.argv[5:8], exit_reasons):
     node, error = failure_events(path)
     assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
     assert reason in error['message'], error
 
-node, error = failure_events(sys.argv[7])
+node, error = failure_events(sys.argv[8])
 assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
 PY
 

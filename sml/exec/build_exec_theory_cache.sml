@@ -422,7 +422,7 @@ fun stage_build_output stage = Path.concat(stage, "holbuild-build.log")
 fun script_error_excerpt stage =
   let
     val receipt = Path.concat (stage, Base.script_error_file)
-    fun read_range ending length =
+    fun read_range first ending =
       let
         val (fd, info) = HolbuildFileUtil.open_regular_fd (stage_build_output stage)
         val total = Posix.FileSys.ST.size info
@@ -436,21 +436,29 @@ fun script_error_excerpt stage =
         fun timing_field field =
           case KV.pair field of SOME (name, value) => name <> "" andalso natural value | NONE => false
         fun named_time key field = Option.getOpt (Option.map natural (KV.value key field), false)
+        fun phase_footer fields =
+          case rev fields of
+              ending :: part_end :: _ =>
+                named_time "holexitmark" ending andalso named_time "holpartend" part_end andalso
+                List.all timing_field fields
+            | _ => false
+        fun source_totals fields =
+          ListPair.allEq (fn (key, field) => named_time key field)
+            (["srclib", "srclibn", "srcrt", "srcrtn", "srcthy", "srcthyn"], fields)
+        fun is_label key field =
+          Option.getOpt (Option.map (fn value => value <> "") (KV.value key field), false)
         (* These are the timing reports written by the child's exit hooks. *)
         fun exit_report line =
           case String.tokens Char.isSpace line of
-              "holbuild" :: "hol-phases" :: fields =>
-                List.all timing_field fields andalso
-                List.exists (fn field => named_time "holexitmark" field orelse named_time "srclib" field) fields
+              "holbuild" :: "hol-phases" :: fields => phase_footer fields orelse source_totals fields
             | ["holbuild", "source-load", context, kind, name, count, total, self] =>
-                String.isPrefix "ctx=" context andalso String.isPrefix "kind=" kind andalso
-                String.isPrefix "name=" name andalso named_time "n" count andalso
-                named_time "total_us" total andalso named_time "self_us" self
+                is_label "ctx" context andalso is_label "kind" kind andalso is_label "name" name andalso
+                named_time "n" count andalso named_time "total_us" total andalso named_time "self_us" self
             | _ => false
         fun drop_blank [] = []
           | drop_blank (line :: rest) = if blank line then drop_blank rest else line :: rest
         fun excerpt () =
-          if length <= 0 orelse length > ending orelse ending > total orelse total - ending > limit then NONE
+          if first < 0 orelse first >= ending orelse ending > total orelse total - ending > limit then NONE
           else
             let val suffix = read ending (total - ending)
             in
@@ -458,12 +466,18 @@ fun script_error_excerpt stage =
                  not (List.all (fn line => blank line orelse exit_report line) (lines suffix))
               then NONE
               else
-                case drop_blank (lines (read (ending - length) (Position.min (length, limit)))) of
-                    [] => NONE
-                  | text as header :: _ =>
-                      if String.isPrefix "Exception raised at " header then
-                        SOME (String.concatWith "\n" (List.take (text, Int.min (12, List.length text))))
-                      else NONE
+                let
+                  (* Read one extra byte to locate the UTF-8 clipping boundary. *)
+                  val bytes = read first (Position.min (ending - first, limit + 1))
+                  val preview = HolbuildDiagnosticLimits.utf8_prefix bytes (Position.toInt limit)
+                in
+                  case drop_blank (lines preview) of
+                      [] => NONE
+                    | text as header :: _ =>
+                        if String.isPrefix "Exception raised at " header then
+                          SOME (String.concatWith "\n" (List.take (text, Int.min (12, List.length text))))
+                        else NONE
+                end
             end
       in
         (excerpt () handle e => (Posix.IO.close fd; raise e)) before Posix.IO.close fd
@@ -474,9 +488,9 @@ fun script_error_excerpt stage =
     if size offset_text = 128 then NONE
     else
       case String.tokens Char.isSpace offset_text of
-          [ending, length] =>
-            (case (Position.fromString ending, Position.fromString length) of
-                 (SOME pos, SOME bytes) => read_range pos bytes
+          [first, ending] =>
+            (case (Position.fromString first, Position.fromString ending) of
+                 (SOME start, SOME stop) => read_range start stop
                | _ => NONE)
         | _ => NONE
   end
