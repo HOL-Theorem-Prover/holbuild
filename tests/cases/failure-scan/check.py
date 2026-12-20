@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from time import monotonic
 
+from machine_plan import load_plan
+
 binary, cache = sys.argv[1:]
 source = Path("src/AScript.sml")
 header = "Theory A\nAncestors bool\n"
@@ -133,7 +135,7 @@ for blocker, reason, args in stops:
     assert verdict["scan_stop"] == reason, verdict
     assert elapsed < 4, (reason, elapsed)
 
-plan = json.loads(subprocess.check_output([binary, "plan", "--json", "ATheory"]))
+plan = load_plan(subprocess.check_output([binary, "plan", "--json", "ATheory"]))
 key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ATheory")
 result = subprocess.run(
     [binary, "run-theory", "--target", "ATheory", "--input-key", key, "--event-fd", "1",
@@ -148,7 +150,7 @@ source.write_text(header + first + """
 val tools = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");
 val _ = TextIO.closeOut (TextIO.openOut (OS.Path.concat (tools, "from_scan")));
 """ + second)
-plan = json.loads(subprocess.check_output([binary, "plan", "--json", "ATheory"]))
+plan = load_plan(subprocess.check_output([binary, "plan", "--json", "ATheory"]))
 key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ATheory")
 for command, cache_flag, directory in (
     (["build", "ATheory"], ["--tool-cache", "persistent"], Path(cache, "tool-cache", "persistent")),
@@ -434,7 +436,7 @@ checked_flags = ["--check-only", "--probes-may-follow"]
 
 
 def checked_run(*args):
-    plan = json.loads(subprocess.check_output([binary, "plan", "--json", *checked_flags, checked_target]))
+    plan = load_plan(subprocess.check_output([binary, "plan", "--json", *checked_flags, checked_target]))
     key = next(node["input_key"] for node in plan["nodes"] if node["id"] == checked_target)
     command = [binary, "run-theory", "--target", checked_target, "--input-key", key, "--event-fd", "1"]
     result = subprocess.run([*command, *checked_flags, *args], text=True, capture_output=True, timeout=20)

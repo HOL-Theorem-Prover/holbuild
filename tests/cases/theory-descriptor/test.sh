@@ -5,6 +5,7 @@ HOLBUILD_BIN=$1
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 
 tmp=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
@@ -64,6 +65,7 @@ holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol)
 python3 - "$HOLBUILD_BIN" "$tmp" "$holdir" <<'PY'
 import hashlib
 import json
+from machine_plan import load_plan
 import os
 import shutil
 import subprocess
@@ -97,7 +99,7 @@ def digest(text):
 
 
 def plan_document(*flags):
-    return json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "TargetTheory"]))
+    return load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "TargetTheory"]))
 
 
 def plan(*flags, target="TargetTheory"):
@@ -555,7 +557,7 @@ assert takeover.read_bytes() == b"writer\n"
 def writer_takeover(flags):
     source.write_text(edited_text)
     writer_source.write_text(writer_text)
-    document = json.loads(subprocess.check_output([*base, "plan", "--json", "WriterTheory"]))
+    document = load_plan(subprocess.check_output([*base, "plan", "--json", "WriterTheory"]))
     writer = next(node for node in document["nodes"] if node["id"] == "WriterTheory")
     assert run_full(writer, *flags)[-1]["type"] == "outputs"
     assert takeover.read_bytes() == b"writer\n" and writer_metadata.is_file()
