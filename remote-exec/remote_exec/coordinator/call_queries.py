@@ -114,6 +114,7 @@ _call_columns = (
     r.batch_state.label("state"),
     r.batch_mark.label("mark"),
     r.action_ready.label("ready_at"),
+    r.batch_created.label("created_at"),
     r.action_spec.label("request_sha"),
     _control.label("control"),
 )

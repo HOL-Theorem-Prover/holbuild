@@ -11,7 +11,14 @@ from uuid import UUID
 
 from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, PrivateAttr, model_validator
 
-from remote_exec.call_work import CALL_DETAIL_LIMIT, EditDecline, FinishOutcome, FrameKind
+from remote_exec.call_work import (
+    CALL_DETAIL_LIMIT,
+    EditDecline,
+    FinishOutcome,
+    FrameKind,
+    PreparationReceipt,
+    PreparationUpdate,
+)
 from remote_exec.formats import MAX_PG_INT, SHA256, RunOutput, TheoryOutputs
 
 __all__ = [
@@ -295,6 +302,7 @@ class EditResult(BaseModel):
     record: Digest
     action: Digest | None = None
     prepare: bool
+    used_state: Digest | None = None
     detail: str
     execution_rows: str
     statistics: EditStatistics
@@ -431,6 +439,10 @@ class EditCallReceipt(BaseModel):
     answering_host: str | None
     outputs: TheoryOutputs | None
     attempts: list[CallReceiptAttempt]
+    preparation: PreparationReceipt
+    used_state: Digest | None = None
+    replay_seconds: float = 0.0
+    resumed_host: str | None = None
 
 
 class Collected(CursorAck):
@@ -442,6 +454,7 @@ class CallFinish(BaseModel):
     replayed: bool = False
     saved: bool = False
     phase_ms: CallPhaseMilliseconds | None = None
+    preparation: PreparationUpdate | None = None
     detail: Annotated[str, Field(max_length=CALL_DETAIL_LIMIT, pattern=r"^[^\x00]*$")] | None = None
 
     @model_validator(mode="after")

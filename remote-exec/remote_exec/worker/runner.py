@@ -954,26 +954,33 @@ def wait_for_memory(
     admitted: HostMemory | None = None
     called = 0.0
     try:
-        while drain is None or not drain.stop.is_set():
-            if check_memory is None:
-                sample = HostMemory.read(directory)
-                why = sample.shortfall(charge)
-            else:
-                sample = None
-                why = check_memory.shortfall()
-            if why is None:
-                admitted = sample
-                break
-            if waited_since is None:
-                waited_since = now_us()
-                print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
-            if while_waiting is not None and (not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS):
-                called = time.monotonic()
-                while_waiting()
-            if drain is None:
-                time.sleep(MEMORY_POLL_SECONDS)
-            elif drain.stop.wait(MEMORY_POLL_SECONDS):
-                break
+        with telemetry.ForegroundMemoryWait(directory) as foreground:
+            while drain is None or not drain.stop.is_set():
+                if check_memory is None:
+                    sample = HostMemory.read(directory)
+                    why = sample.shortfall(charge)
+                else:
+                    sample = None
+                    why = check_memory.shortfall()
+                if why is None:
+                    admitted = sample
+                    break
+                if waited_since is None:
+                    waited_since = now_us()
+                    print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
+                if sample is not None and foreground.request_yield(charge):
+                    if drain is None:
+                        time.sleep(telemetry.PREPARATION_POLL_SECONDS)
+                    else:
+                        drain.stop.wait(telemetry.PREPARATION_POLL_SECONDS)
+                    continue
+                if while_waiting is not None and (not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS):
+                    called = time.monotonic()
+                    while_waiting()
+                if drain is None:
+                    time.sleep(MEMORY_POLL_SECONDS)
+                elif drain.stop.wait(MEMORY_POLL_SECONDS):
+                    break
     finally:
         if trace is not None:
             if waited_since is not None:

@@ -25,6 +25,8 @@ CPU_SAMPLE_SECONDS = 1.0
 HOL_SAMPLE_SECONDS = 1.0
 MIB = 2**20
 GIB = 1024 * MIB
+PREPARATION_YIELD = "preparation-yield"
+PREPARATION_POLL_SECONDS = 0.005
 
 
 def reserve(total: int) -> int:
@@ -129,6 +131,42 @@ def _directory_lock(directory: Path) -> Iterator[None]:
     with (directory / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
+
+
+class ForegroundMemoryWait:
+    """Keep a waiting foreground slot visible to the preparation admission lock."""
+
+    def __init__(self, directory: str) -> None:
+        self.directory = Path(directory)
+        self._file: IO[str] | None = None
+        self._path: Path | None = None
+
+    def __enter__(self) -> "ForegroundMemoryWait":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._file is not None and self._path is not None:
+            self._path.unlink(missing_ok=True)
+            self._file.close()
+
+    def request_yield(self, charge: int) -> bool:
+        directory = self.directory
+        with _directory_lock(directory):
+            if HostMemory.read(None).with_leases(directory).shortfall(charge) is None:
+                return True
+            preparation = directory / "lease-preparation"
+            for _, _file in _locked_files(iter((preparation,))):
+                if self._file is None:
+                    fd, name = tempfile.mkstemp(prefix="preparation-wait-", dir=directory)
+                    self._path = Path(name)
+                    self._file = os.fdopen(fd, "w")
+                    os.fchmod(fd, 0o644)
+                    fcntl.flock(self._file, fcntl.LOCK_EX)
+                    self._file.write("1\n")
+                    self._file.flush()
+                (directory / PREPARATION_YIELD).touch()
+                return True
+        return False
 
 
 class CheckMemory:

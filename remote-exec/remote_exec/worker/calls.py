@@ -13,11 +13,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FinishOutcome, FrameKind
+from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FinishOutcome, FrameKind, PreparationUpdate
 
 from .call_pins import CallPins
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
 from .lifecycle import DrainStopped, stop_group
+from .preparation import PreparationQueue, PreparationSource
 from .preparation_trace import now_us
 from .protection import Protection
 from .releases import RELEASE, MissingSpec, Releases, Unreleased, exec_action_env
@@ -89,12 +90,19 @@ class _Bridge:
 
 
 class _Attempt:
-    def __init__(self, coordinator: Coordinator, claim: CallClaim, pins: CallPins) -> None:
+    def __init__(
+        self, coordinator: Coordinator, claim: CallClaim, pins: CallPins, preparations: PreparationQueue | None
+    ) -> None:
         self.coordinator = coordinator
         self.claim = claim
         self.pins = pins
         self.cancelled = False
-        self.deadline = None if claim.wall_s is None else time.monotonic() + claim.wall_s
+        received = now_us()
+        deadline_us = claim.edit_deadline_us(received)
+        wall = claim.wall_s if deadline_us is None else (deadline_us - received) / 1_000_000
+        self.deadline = None if wall is None else time.monotonic() + wall
+        self.preparations = preparations
+        self.preparation: PreparationUpdate | None = None
         self.stopping_at: float | None = None
         self.wall_expired = False
         self.family: str | None = None
@@ -210,6 +218,28 @@ class _Attempt:
             case _:
                 return "failed"
 
+    def prepare(self, body: bytes, heap: int) -> None:
+        if self.preparations is not None and not self.cancelled:
+            self.preparation = self.preparations.enqueue(self.claim, PreparationSource.parse(body), heap)
+
+    def forward(self, frame: _Frame, tick: Callable[[], bool]) -> bool:
+        match frame.tag:
+            case (
+                "candidate"
+                | "checked"
+                | "saved"
+                | "replay-us"
+                | "refused"
+                | "edit-result"
+                | "edit-publication"
+                | "edit-failure"
+            ):
+                self.replayed |= frame.tag in {"replay-us", "saved", "refused"}
+                self.saved |= frame.tag == "saved"
+                return self.append(frame.tag, frame.body, tick)
+            case _:
+                raise ValueError("unknown proof call worker frame")
+
     def finish(self, outcome: FinishOutcome) -> None:
         deadline = time.monotonic() + self.claim.lease_s
         drain = self.coordinator.drain
@@ -227,6 +257,7 @@ class _Attempt:
                     saved=self.saved,
                     phase_ms=self.phase_ms,
                     detail=self.detail if outcome == "failed" else None,
+                    preparation=self.preparation,
                 )
                 return
             except COORDINATOR_ERRORS:
@@ -237,12 +268,24 @@ class _Attempt:
                 time.sleep(delay)
 
 
+def _admit(bridge: _Bridge, cooperate_dir: str | None, process: subprocess.Popen[bytes]) -> None:
+    if cooperate_dir is None:
+        bridge.answer()
+        return
+    with CheckMemory(cooperate_dir).reserve() as pending:
+        accepted = pending.refusal is None
+        if accepted:
+            pending.track(process)
+        bridge.answer(accepted)
+
+
 def _serve(
     bridge: _Bridge,
     attempt: _Attempt,
     tick: Callable[[], bool],
     cooperate_dir: str | None,
     process: subprocess.Popen[bytes],
+    heap: int,
 ) -> FinishOutcome:
     status: FinishOutcome = "failed"
     while (frame := bridge.frame()) is not None:
@@ -251,38 +294,21 @@ def _serve(
                 attempt.family = frame.body.decode("ascii")
                 bridge.answer()
             case "admit":
-                if cooperate_dir is None:
-                    bridge.answer()
-                else:
-                    with CheckMemory(cooperate_dir).reserve() as pending:
-                        accepted = pending.refusal is None
-                        if accepted:
-                            pending.track(process)
-                        bridge.answer(accepted)
+                _admit(bridge, cooperate_dir, process)
             case "edit-build" | "edit-probes-ready":
                 # A refused reservation lets the driver emit a typed decline.
                 bridge.answer(attempt.append(frame.tag, frame.body, tick))
-            case (
-                "candidate"
-                | "checked"
-                | "saved"
-                | "replay-us"
-                | "refused"
-                | "edit-result"
-                | "edit-publication"
-                | "edit-failure"
-            ):
-                attempt.replayed |= frame.tag in {"replay-us", "saved", "refused"}
-                attempt.saved |= frame.tag == "saved"
-                if not attempt.append(frame.tag, frame.body, tick):
-                    bridge.answer(False)
-                    return "failed"
+            case "prepare-edit":
+                attempt.prepare(frame.body, heap)
                 bridge.answer()
             case "status":
                 status = attempt.terminal(frame.body)
                 bridge.answer()
             case _:
-                raise ValueError("unknown proof call worker frame")
+                if not attempt.forward(frame, tick):
+                    bridge.answer(False)
+                    return "failed"
+                bridge.answer()
     return status
 
 
@@ -338,8 +364,10 @@ def _drive(
         ]
         timing = root / "call-timing"
         env = _driver_env(head.version, releases, attempt.claim, timing)
+        if attempt.preparations is not None and attempt.claim.previous_source is not None:
+            env["HOLBUILD_REMOTE_EDIT_PREPARATION"] = "1"
         with _driver(command, root, env, heap, attempt) as process:
-            outcome = _run_bridge(listener, process, lease, attempt, cooperate_dir)
+            outcome = _run_bridge(listener, process, lease, attempt, cooperate_dir, heap)
         if outcome == "done" and previous_source is None:
             attempt.phase_ms = _call_phases(timing)
         return outcome
@@ -385,6 +413,7 @@ def _run_bridge(
     lease: Lease,
     attempt: _Attempt,
     cooperate_dir: str | None,
+    heap: int,
 ) -> FinishOutcome:
     def tick() -> bool:
         return attempt.tick(process, lease)
@@ -394,7 +423,7 @@ def _run_bridge(
     while tick():
         if poller.poll(_POLL_MS):
             with listener.accept()[0] as conn:
-                return _serve(_Bridge(conn, tick), attempt, tick, cooperate_dir, process)
+                return _serve(_Bridge(conn, tick), attempt, tick, cooperate_dir, process, heap)
         if process.poll() is not None:
             break
     return "failed"
@@ -440,8 +469,9 @@ def run_call(
     pins: CallPins,
     phases: Phases,
     started: float,
+    preparations: PreparationQueue | None = None,
 ) -> bool:
-    attempt = _Attempt(coordinator, claim, pins)
+    attempt = _Attempt(coordinator, claim, pins, preparations)
     with Lease(
         coordinator, str(claim.attempt_token), claim.lease_s, protection, claimed=started, renew=attempt.heartbeat
     ).held(phases) as lease:

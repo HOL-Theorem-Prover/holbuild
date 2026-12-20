@@ -1,0 +1,525 @@
+"""Host-local work authorized by an accepted edit call."""
+
+import contextlib
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Generator
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
+from typing import IO, cast
+
+from remote_exec.call_work import (
+    CallClaim,
+    JsonValue,
+    PreparationReceipt,
+    PreparationState,
+    PreparationUpdate,
+    PreparedState,
+)
+from remote_exec.formats import SHA256, FormatError
+
+from .client import COORDINATOR_ERRORS, Coordinator
+from .lifecycle import kill_group
+from .preparation_trace import now_us
+from .releases import Releases, Unreleased, exec_action_env
+from .telemetry import MIB, PREPARATION_POLL_SECONDS, PREPARATION_YIELD, child_charge
+
+__all__ = ["PreparationQueue", "PreparationSource"]
+
+_REPORT_TTL_US = 120_000_000
+_REPORT_INTERVAL_S = 30
+
+
+@dataclass(frozen=True)
+class PreparationSource:
+    file: str
+    attempt: str
+    spec: str
+
+    @classmethod
+    def parse(cls, frame: bytes) -> "PreparationSource":
+        match cast(JsonValue, json.loads(frame)):
+            case {"file": str(file), "attempt": str(attempt), "spec": str(spec)} if SHA256.fullmatch(
+                file
+            ) and SHA256.fullmatch(spec):
+                return cls(file, attempt, spec)
+            case _:
+                raise FormatError("invalid edit preparation source")
+
+
+@dataclass(frozen=True)
+class _Job:
+    key: str
+    call: str
+    token: str
+    file: str
+    attempt: str
+    spec: str
+    checkout: str | None
+    heap: int
+    worker: str
+    deadline_us: int | None
+
+    @classmethod
+    def read(cls, path: Path) -> "_Job":
+        match cast(JsonValue, json.loads(path.read_text())):
+            case {
+                "key": str(key),
+                "call": str(call),
+                "token": str(token),
+                "file": str(file),
+                "attempt": str(attempt),
+                "spec": str(spec),
+                "checkout": checkout,
+                "heap": int(heap),
+                "worker": str(worker),
+                "deadline_us": deadline,
+            } if (checkout is None or isinstance(checkout, str)) and (deadline is None or isinstance(deadline, int)):
+                return cls(key, call, token, file, attempt, spec, checkout, heap, worker, deadline)
+            case _:
+                raise FormatError("invalid queued edit preparation")
+
+    def expired(self) -> bool:
+        return self.deadline_us is not None and self.deadline_us <= now_us()
+
+
+def _write(path: Path, value: _Job | PreparationUpdate | str) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".write-", delete=False) as out:
+        scratch = Path(out.name)
+        try:
+            if isinstance(value, str):
+                out.write(value)
+            else:
+                json.dump(value, out, default=vars, separators=(",", ":"))
+            out.flush()
+            scratch.replace(path)
+        finally:
+            scratch.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _locked(path: Path) -> Generator[None]:
+    with path.open("a") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        yield
+
+
+def _try_lock(path: Path, *, existing: bool = False) -> IO[str] | None:
+    file = path.open("r" if existing else "a")
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        file.close()
+        return None
+    return file
+
+
+@dataclass
+class _Running:
+    job: _Job
+    lock: IO[str]
+    mutex: threading.Lock = field(default_factory=threading.Lock)
+    stopped: threading.Event = field(default_factory=threading.Event)
+    reason: str | None = None
+    process: subprocess.Popen[bytes] | None = None
+    thread: threading.Thread | None = None
+    stop_seconds: float = 0.0
+
+    def start(
+        self, command: list[str], root: Path, env: dict[str, str], output: IO[bytes]
+    ) -> subprocess.Popen[bytes] | None:
+        with self.mutex:
+            if self.stopped.is_set():
+                return None
+            self.process = subprocess.Popen(
+                command,
+                cwd=root,
+                env=env,
+                start_new_session=True,
+                pass_fds=(self.lock.fileno(),),
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=output,
+            )
+            return self.process
+
+    def stop(self, reason: str) -> None:
+        began = time.monotonic()
+        with self.mutex:
+            if self.reason is not None:
+                return
+            process = self.process
+            if process is not None and process.poll() is not None:
+                return
+            self.reason = reason
+            self.stopped.set()
+            if process is not None:
+                kill_group(process)
+                process.wait()
+            self.stop_seconds = time.monotonic() - began
+
+
+class PreparationQueue:
+    def __init__(
+        self,
+        cache: Path,
+        coordinator: Coordinator,
+        *,
+        worker: str,
+        cooperate_dir: str | None,
+        max_heap: int | None,
+    ) -> None:
+        self.cache = cache.resolve()
+        self.coordinator = coordinator
+        self.directory = self.cache / "action-locks" / "edit-preparation"
+        self.pending = self.directory / "pending"
+        self.latest = self.directory / "latest"
+        self.updates = self.directory / "updates"
+        for path in (self.pending, self.latest, self.updates):
+            path.mkdir(parents=True, exist_ok=True)
+        self._index_lock = self.directory / "index.lock"
+        self._active: _Running | None = None
+        self._reporter: threading.Thread | None = None
+        self._report_lock = threading.Lock()
+        self._report_wake = threading.Event()
+        self._closing = threading.Event()
+        self._worker = worker
+        self._cooperate = None if cooperate_dir is None else Path(cooperate_dir).resolve()
+        self._charge = child_charge(max_heap) // MIB
+
+    @staticmethod
+    def _key(claim: CallClaim) -> str | None:
+        file = None if claim.trace is None else claim.trace.file
+        return None if claim.previous_source is None or file is None else sha256(file.encode()).hexdigest()
+
+    def begin(self, claim: CallClaim) -> None:
+        if (key := self._key(claim)) is None:
+            return
+        latest = self.latest / key
+        with _locked(self._index_lock):
+            token = str(claim.attempt_token)
+            stamp = 0 if claim.trace is None else claim.trace.leased_us
+            if latest.exists() and int(latest.read_text().split()[0]) > stamp:
+                return
+            _write(latest, f"{stamp} {token}\n")
+            queued = self.pending / key
+            if queued.exists():
+                prior = _Job.read(queued)
+                self._record(prior, "stopped", reason="deadline" if prior.expired() else "newer_request")
+                queued.unlink()
+        self._report()
+
+    def enqueue(self, claim: CallClaim, source: PreparationSource, heap: int) -> PreparationUpdate | None:
+        if (key := self._key(claim)) is None:
+            return None
+        job = _Job(
+            key,
+            str(claim.call_id),
+            str(claim.attempt_token),
+            source.file,
+            source.attempt,
+            source.spec,
+            claim.checkout,
+            heap,
+            self._worker,
+            claim.edit_deadline_us(now_us()),
+        )
+        with _locked(self._index_lock):
+            reason = None
+            if self.coordinator.drain.stop.is_set():
+                reason = "drain"
+            elif job.expired():
+                reason = "deadline"
+            elif not self._current(job):
+                reason = "newer_request"
+            if reason is None:
+                _write(self.pending / key, job)
+                update = self._record(job, "queued")
+            else:
+                update = self._record(job, "stopped", reason=reason)
+        self._report()
+        return update
+
+    def start(self, releases: Releases) -> None:
+        if next(self.pending.iterdir(), None) is not None or next(self.updates.iterdir(), None) is not None:
+            self._report()
+        cooperate = self._cooperate
+        if cooperate is None or self._active is not None:
+            return
+        if next(self.pending.iterdir(), None) is None:
+            return
+        lock = _try_lock(self.directory / "running.lock")
+        if lock is None:
+            return
+        try:
+            with _locked(self._index_lock):
+                for path in self.pending.iterdir():
+                    if path.name.startswith("."):
+                        continue
+                    job = _Job.read(path)
+                    reason = self._queued_stop_reason(path, job)
+                    path.unlink()
+                    if reason is not None:
+                        self._record(job, "stopped", reason=reason)
+                    else:
+                        active = _Running(job, lock)
+                        thread = threading.Thread(target=self._run, args=(active, releases, cooperate), daemon=True)
+                        self._active = active
+                        active.thread = thread
+                        thread.start()
+                        return
+        finally:
+            if self._active is None:
+                lock.close()
+
+    def stop_for_claim(self, call: CallClaim | None) -> None:
+        active = self._active
+        if active is not None:
+            reason = "newer_request" if call is not None and self._key(call) == active.job.key else "foreground"
+            active.stop(reason)
+
+    def close(self) -> None:
+        reason = "drain" if self.coordinator.drain.stop.is_set() else "idle_exit"
+        active = self._active
+        if active is not None:
+            active.stop(reason)
+            if active.thread is not None:
+                active.thread.join()
+        with _locked(self._index_lock):
+            for path in self.pending.iterdir():
+                if path.name.startswith("."):
+                    continue
+                job = _Job.read(path)
+                if job.worker == self._worker:
+                    self._record(job, "stopped", reason="deadline" if job.expired() else reason)
+                    path.unlink()
+        self._closing.set()
+        self._report()
+        reporter = self._reporter
+        if reporter is not None:
+            reporter.join()
+
+    @staticmethod
+    def _queued_stop_reason(path: Path, job: _Job) -> str | None:
+        if job.expired():
+            return "deadline"
+        if now_us() - path.stat().st_mtime_ns // 1000 >= _REPORT_TTL_US:
+            return "worker_lost"
+        return None
+
+    def _notify_queued(self) -> None:
+        with _locked(self._index_lock):
+            for path in self.pending.iterdir():
+                if path.name.startswith("."):
+                    continue
+                job = _Job.read(path)
+                if reason := self._queued_stop_reason(path, job):
+                    path.unlink()
+                    self._record(job, "stopped", reason=reason)
+                else:
+                    self._record(job, "queued")
+                    path.touch()
+
+    def _current(self, job: _Job) -> bool:
+        with contextlib.suppress(FileNotFoundError):
+            return (self.latest / job.key).read_text().split()[-1] == job.token
+        return False
+
+    def _record(
+        self,
+        job: _Job,
+        state: PreparationState,
+        *,
+        reason: str | None = None,
+        seconds: float = 0.0,
+        retained: list[PreparedState] | None = None,
+    ) -> PreparationUpdate:
+        expires = now_us() + _REPORT_TTL_US if state in ("queued", "running") else None
+        receipt = PreparationReceipt(state, seconds, [] if retained is None else retained, reason)
+        update = PreparationUpdate(receipt, expires, job.deadline_us)
+        _write(self.updates / f"{job.call}.{job.token}", update)
+        return update
+
+    def _report(self) -> None:
+        with self._report_lock:
+            self._report_wake.set()
+            if self._reporter is None:
+                self._reporter = threading.Thread(target=self._report_loop, daemon=True)
+                self._reporter.start()
+
+    def _report_loop(self) -> None:
+        next_refresh = time.monotonic() + _REPORT_INTERVAL_S
+        while True:
+            self._report_wake.clear()
+            if time.monotonic() >= next_refresh:
+                self._notify_queued()
+                next_refresh = time.monotonic() + _REPORT_INTERVAL_S
+            self._flush()
+            with self._report_lock:
+                if not self._report_wake.is_set() and (
+                    self._closing.is_set()
+                    or (next(self.pending.iterdir(), None) is None and next(self.updates.iterdir(), None) is None)
+                ):
+                    self._reporter = None
+                    return
+            self._report_wake.wait(min(1.0, max(0.0, next_refresh - time.monotonic())))
+
+    def _flush(self) -> None:
+        lock = _try_lock(self.directory / "report.lock")
+        if lock is None:
+            return
+        with lock:
+            for path in self.updates.iterdir():
+                if path.name.startswith("."):
+                    continue
+                try:
+                    body = path.read_text()
+                    call, token = path.name.split(".")
+                    self.coordinator.report_preparation(call, token, body)
+                    with _locked(self._index_lock):
+                        if path.read_text() == body:
+                            path.unlink()
+                except FileNotFoundError:
+                    continue
+                except COORDINATOR_ERRORS as error:
+                    print(f"could not report edit preparation: {error}", file=sys.stderr)
+                    return
+
+    def _stop_reason(self, active: _Running, cooperate: Path) -> str | None:
+        if active.job.expired():
+            return "deadline"
+        if self.coordinator.drain.stop.is_set():
+            return "drain"
+        if not self._current(active.job):
+            return "newer_request"
+        if (cooperate / PREPARATION_YIELD).exists():
+            with _locked(cooperate / "lock"):
+                if (cooperate / PREPARATION_YIELD).exists():
+                    try:
+                        lease = _try_lock(cooperate / "lease-preparation", existing=True)
+                    except OSError:
+                        return None
+                    if lease is None:
+                        return "memory"
+                    lease.close()
+        return None
+
+    def _run(self, active: _Running, releases: Releases, cooperate: Path) -> None:
+        job = active.job
+        seconds = 0.0
+        retained: list[PreparedState] = []
+        status = "stale"
+        try:
+            with tempfile.TemporaryDirectory(prefix="holbuild-prepare-") as scratch:
+                root = Path(scratch)
+                head = releases.read_spec(job.spec, local_cache=str(self.cache), local_only=True)
+                driver = releases.holbuild(head.version, installed_only=True)
+                (root / "spec").write_bytes(head.text)
+                (root / "request").write_text(job.file)
+                if job.checkout is not None:
+                    (root / "checkout").write_text(job.checkout)
+                env = exec_action_env(version=head.version, discovery_config=releases.discovery_config)
+                env["HOLBUILD_CACHE"] = str(self.cache)
+                if "HOLBUILD_REMOTE_CACHE_CURL_CONFIG" in env:
+                    env["HOLBUILD_REMOTE_CACHE_CURL_CONFIG"] = os.path.abspath(env["HOLBUILD_REMOTE_CACHE_CURL_CONFIG"])
+                command = [
+                    driver,
+                    "--remote-cache",
+                    releases.remote_cache,
+                    "--max-heap",
+                    str(job.heap),
+                    "--cooperate-dir",
+                    str(cooperate),
+                    "exec-call",
+                    job.spec,
+                    job.attempt,
+                    "--prepare-edit",
+                    str(self._charge),
+                ]
+                began = time.monotonic()
+                if reason := self._stop_reason(active, cooperate):
+                    active.stop(reason)
+                with (root / "preparation.log").open("wb") as output:
+                    process = active.start(command, root, env, output)
+                    if process is not None:
+                        try:
+                            self._monitor(active, cooperate, process, began)
+                        finally:
+                            if process.poll() is None:
+                                active.stop("unavailable")
+                            seconds = time.monotonic() - began
+                status, retained = self._read_result(root, job)
+        except (OSError, ValueError, RuntimeError, Unreleased, subprocess.SubprocessError) as error:
+            status = "unavailable"
+            print(f"edit preparation {job.call} ended: {error}", file=sys.stderr)
+        finally:
+            reason = active.reason or status
+            state = "finished" if reason == "finished" else "stopped"
+            with _locked(self._index_lock):
+                self._record(
+                    job, state, reason=None if state == "finished" else reason, seconds=seconds, retained=retained
+                )
+            active.lock.close()
+            self._active = None
+            self._report()
+            print(
+                "holbuild-preparation-v1 "
+                + json.dumps(
+                    {
+                        "event": "preparation",
+                        "invocation": job.call,
+                        "host": None if self.coordinator.host is None else self.coordinator.host.id,
+                        "worker": self._worker,
+                        "state": state,
+                        "reason": reason,
+                        "worker_seconds": seconds,
+                        "stop_seconds": active.stop_seconds,
+                        "saves": len(retained),
+                        "bytes": sum(item.bytes for item in retained),
+                    }
+                ),
+                file=sys.stderr,
+            )
+
+    def _monitor(self, active: _Running, cooperate: Path, process: subprocess.Popen[bytes], began: float) -> None:
+        next_report = began
+        while process.poll() is None:
+            stopped_at = time.monotonic()
+            reason = self._stop_reason(active, cooperate)
+            if reason is not None:
+                active.stop(reason)
+                return
+            if stopped_at >= next_report:
+                with _locked(self._index_lock):
+                    self._record(active.job, "running", seconds=stopped_at - began)
+                self._report()
+                next_report = stopped_at + _REPORT_INTERVAL_S
+            deadline = active.job.deadline_us
+            delay = (
+                PREPARATION_POLL_SECONDS
+                if deadline is None
+                else min(PREPARATION_POLL_SECONDS, max(0.0, (deadline - now_us()) / 1_000_000))
+            )
+            active.stopped.wait(delay)
+
+    def _read_result(self, root: Path, job: _Job) -> tuple[str, list[PreparedState]]:
+        retained: list[PreparedState] = []
+        status = "failed"
+        host = self.coordinator.host
+        with contextlib.suppress(FileNotFoundError):
+            for line in (root / "preparation-results").read_text().splitlines():
+                match line.split():
+                    case ["retained", state, size] if SHA256.fullmatch(state) and size.isdecimal() and host is not None:
+                        retained.append(PreparedState(job.file, host.id, int(size), state))
+                    case [ending] if ending in ("finished", "unused", "memory", "stale"):
+                        status = ending
+                    case _:
+                        continue
+        return status, retained

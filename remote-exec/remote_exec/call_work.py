@@ -8,7 +8,19 @@ from uuid import UUID
 
 from .formats import SHA256, FormatError
 
-__all__ = ["CALL_DETAIL_LIMIT", "CallClaim", "ClaimTrace", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
+__all__ = [
+    "CALL_DETAIL_LIMIT",
+    "CallClaim",
+    "ClaimTrace",
+    "EditDecline",
+    "FinishOutcome",
+    "FrameKind",
+    "JsonValue",
+    "PreparationReceipt",
+    "PreparationState",
+    "PreparationUpdate",
+    "PreparedState",
+]
 
 CALL_DETAIL_LIMIT = 8192
 
@@ -26,6 +38,32 @@ type FrameKind = Literal[
     "edit-probes-ready",
 ]
 type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
+
+
+type PreparationState = Literal["none", "queued", "running", "finished", "stopped"]
+
+
+@dataclass(frozen=True)
+class PreparedState:
+    file: str
+    host: str
+    bytes: int
+    state: str
+
+
+@dataclass(frozen=True)
+class PreparationReceipt:
+    state: PreparationState
+    worker_seconds: float = 0.0
+    retained: list[PreparedState] = field(default_factory=list)
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class PreparationUpdate:
+    preparation: PreparationReceipt
+    expires_us: int | None = None
+    deadline_us: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -100,6 +138,12 @@ class CallClaim:
     local_spec: bool = False
     trace: ClaimTrace | None = None
     goal_differences: bool = field(default=False, kw_only=True)
+
+    def edit_deadline_us(self, received_us: int) -> int | None:
+        if self.previous_source is None or self.wall_s is None:
+            return None
+        submitted = self.trace.ready_us if self.trace is not None else None
+        return (received_us if submitted is None else submitted) + self.wall_s * 1_000_000
 
     @classmethod
     def from_wire(cls, body: JsonValue) -> "CallClaim":

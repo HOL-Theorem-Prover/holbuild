@@ -205,7 +205,8 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
             "prepare": True,
             "detail": "",
             "execution_rows": "",
-            "statistics": {"phases_ms": {"analyse": 2, "run": 13}, "executions": 1},
+            "statistics": {"phases_ms": {"analyse": 2, "replay": 7, "run": 13}, "executions": 1},
+            "used_state": "2" * 64,
         }
         body.update(changes)
         path = attempt_path(lease["call_id"], lease["attempt_token"])
@@ -225,6 +226,23 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert (await commit(active)).json() == receipt.json()
     call_id, attempt = active["call_id"], active["attempt_token"]
     assert (await finish(http, call_id, attempt)).json()["outcome"] == "on_host"
+    receipt_path = f"/v1/calls/{call_id}/receipt"
+    prepared = [{"file": digest, "host": "saver", "bytes": 4096, "state": "3" * 64}]
+    record_path = f"{attempt_path(call_id, attempt)}/preparation"
+    for state in ("queued", "running", "finished", "queued"):
+        retained = prepared if state == "finished" else []
+        update = {"preparation": {"state": state, "worker_seconds": 0.125, "retained": retained, "reason": None}}
+        assert (await http.post(record_path, json=update, headers=WORKER)).status_code == 204
+    receipt = (await http.get(receipt_path, headers=CLIENT)).json()
+    assert receipt["preparation"] == {
+        "state": "finished",
+        "worker_seconds": 0.125,
+        "retained": prepared,
+        "reason": None,
+    }
+    assert receipt["used_state"] == "2" * 64
+    assert receipt["answering_host"] == receipt["resumed_host"] == "saver"
+    assert receipt["replay_seconds"] == 0.007
     frames = await follow(http, call_id)
     assert frames[0]["frame"]["kind"] == "edit-result"
     assert (await collect(http, call_id, frames[-1]["cursor"])).json()["collected"]
@@ -255,7 +273,7 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert metrics["edit_on_host"] == 1
     assert metrics["edit_off_host"] == 1
     assert metrics["edit_executions"] == 3
-    assert metrics["edit_phases_ms"] == {"analyse": 6, "run": 39}
+    assert metrics["edit_phases_ms"] == {"analyse": 6, "replay": 21, "run": 39}
     assert metrics["edit_declined"] == {"stale_seed": 3, "wrong_checkout": 1, "cone_missing": 1}
 
     incomplete = await start_call(http, request(edited_action, attempt))

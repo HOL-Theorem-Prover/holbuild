@@ -1,10 +1,13 @@
 """Read a retained edit call receipt from a consistent database snapshot."""
 
-from datetime import datetime
+from dataclasses import replace
+from datetime import UTC, datetime
 from uuid import UUID
 
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncEngine
+
+from remote_exec.call_work import PreparationReceipt
 
 from . import call_queries as q
 from .call_protocol import CallError, CallReceiptAttempt, EditCallReceipt, TheoryReady
@@ -43,11 +46,14 @@ async def read_call_receipt(engine: AsyncEngine, call_id: UUID) -> EditCallRecei
             call = CallStatus.model_validate(row)
             if not call.control.edit:
                 raise CallError("unknown_call", 404)
-            if call.state == "running":
-                raise CallError("receipt_not_terminal", 409)
             rows = (await conn.execute(q.READ_CALL_ATTEMPTS, {"call_id": call_id})).mappings().all()
 
-    attempts = [_Attempt.model_validate(row).receipt() for row in rows]
+    return _receipt(call_id, call, [_Attempt.model_validate(row).receipt() for row in rows])
+
+
+def _receipt(call_id: UUID, call: CallStatus, attempts: list[CallReceiptAttempt]) -> EditCallReceipt:
+    if call.state == "running":
+        raise CallError("receipt_not_terminal", 409)
     edit = call.control.edit_receipt
     build = call.control.edit_build
     publication = call.control.publication
@@ -68,4 +74,24 @@ async def read_call_receipt(engine: AsyncEngine, call_id: UUID) -> EditCallRecei
         answering_host=answering_host,
         outputs=publication.outputs if isinstance(publication, TheoryReady) else None,
         attempts=attempts,
+        preparation=_preparation_receipt(call),
+        used_state=None if edit is None else edit.used_state,
+        replay_seconds=0.0 if edit is None else edit.statistics.phases_ms.get("replay", 0) / 1000,
+        resumed_host=None if edit is None or edit.used_state is None else answering_host,
     )
+
+
+def _preparation_receipt(call: CallStatus) -> PreparationReceipt:
+    update = call.control.preparation
+    if update is None:
+        edit = call.control.edit_receipt
+        return PreparationReceipt("none", reason="unused" if edit is not None and edit.prepare else "not_allowed")
+    preparation = update.preparation
+    if preparation.state not in ("queued", "running"):
+        return preparation
+    now = int(datetime.now(UTC).timestamp() * 1_000_000)
+    if update.deadline_us is not None and now >= update.deadline_us:
+        return replace(preparation, state="stopped", reason="deadline")
+    if update.expires_us is not None and now >= update.expires_us:
+        return replace(preparation, state="stopped", reason="worker_lost")
+    return preparation

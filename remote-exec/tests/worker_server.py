@@ -22,6 +22,7 @@ class Server:
     url: str = ""
     specs: dict[str, str] = field(default_factory=dict)  # under /cas/
     zstd_specs: dict[str, str] = field(default_factory=dict)  # as 0.15.0 and later write them, compressed under /ac/
+    preparations: list[tuple[str, dict]] = field(default_factory=list)
     start_memory: list[str] = field(default_factory=list)
     completed: list[str] = field(default_factory=list)  # without the memory lines, which go in ``memory``
     completion_draining: list[str | None] = field(default_factory=list)
@@ -131,6 +132,9 @@ def server() -> Iterator[Server]:
                 if claimed is None:
                     return self.reply(state.claim_status, headers={"Holbuild-Spilled": "1"} if state.spilled else None)
                 return self.reply(200, claimed if isinstance(claimed, str) else json.dumps(asdict(claimed)))
+            if self.path.endswith("/preparation"):
+                state.preparations.append((self.path.split("/")[3], json.loads(body)))
+                return self.reply(204)
             if self.path == "/v1/work/report":
                 state.reports.append(json.loads(body))
                 return self.reply(state.report_status)
