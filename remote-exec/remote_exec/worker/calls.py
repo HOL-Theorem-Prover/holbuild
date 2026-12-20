@@ -470,7 +470,6 @@ class _Driver:
             or reaper is None
             or result_at is None
             or not attempt.edit_ready
-            or attempt.coordinator.drain.stop.is_set()
             or self.process.poll() is not None
             or not released(reaper.lock)
         ):
@@ -479,9 +478,13 @@ class _Driver:
             if self.memory.detail is not None:
                 return False
         try:
-            if admission is not None:
-                admission.release()
-            if not attempt.tick(self.process, lease) or attempt.stopping_at is not None:
+            if admission is not None and not admission.try_release():
+                return False
+            if (
+                not attempt.tick(self.process, lease)
+                or attempt.stopping_at is not None
+                or attempt.coordinator.drain.stop.is_set()
+            ):
                 return False
             reaper.hand(self.process, result_at + POST_RESULT_SECONDS, "edit check", self.memory, cleanup=cleanup)
         except (OSError, RuntimeError) as error:

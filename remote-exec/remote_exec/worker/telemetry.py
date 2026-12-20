@@ -125,9 +125,10 @@ def _starting_bytes(charges: list[_HeldCharge]) -> int:
 
 
 @contextlib.contextmanager
-def _directory_lock(directory: Path) -> Iterator[None]:
+def _directory_lock(directory: Path, *, blocking: bool = True) -> Iterator[None]:
     with (directory / "lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        fcntl.flock(lock, flags)
         yield
 
 
@@ -202,10 +203,14 @@ class PendingStart:
             self.file.close()
             self.file = None
 
-    def release(self) -> None:
-        if self.path is not None:
-            with _directory_lock(self.path.parent):
-                self.close()
+    def try_release(self) -> bool:
+        if self.file is not None and self.path is not None:
+            try:
+                with _directory_lock(self.path.parent, blocking=False):
+                    self.close()
+            except BlockingIOError:
+                return False
+        return True
 
     def track(self, process: subprocess.Popen[bytes]) -> None:
         assert self.file is not None

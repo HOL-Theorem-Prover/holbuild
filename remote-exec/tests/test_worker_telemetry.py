@@ -312,6 +312,23 @@ def test_worker_ignores_a_stale_pending_start_file(tmp_path, monkeypatch) -> Non
         pending.close()
 
 
+def test_releasing_a_pending_start_does_not_wait_for_other_admissions(host: Host) -> None:
+    tracker = telemetry_module.CheckMemory(str(host.dir))
+    with tracker.reserve() as pending:
+        path = pending.path
+        assert path is not None and path.is_file()
+        assert not pending.try_release()
+        assert path.is_file()
+    try:
+        assert pending.try_release()
+        assert not path.exists()
+        with (host.dir / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            assert pending.try_release()
+    finally:
+        pending.close()
+
+
 @pytest.mark.parametrize("lease_appears", [True, False])
 def test_pending_start_hands_off_to_the_child_session(host: Host, lease_appears: bool) -> None:
     tracker = telemetry_module.CheckMemory(str(host.dir))
