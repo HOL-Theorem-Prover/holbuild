@@ -488,7 +488,8 @@ sig
     (edit_state option -> 'a) -> 'a
   val retain_prepared : slot -> {attempt : string, action : Base.theory_action, source : string,
       base : string, restored : string list, deps_heap : string option, declaration : declaration,
-      path : string, parents : (string * string) list, timeouts : ProofSetup.proof_timeouts}
+      path : string, parents : (string * string) list, timeouts : ProofSetup.proof_timeouts,
+      staging : string, report : string -> unit}
       -> state option
   val accept_cached : slot -> {generation : string, deps_output_key : string, heap_key : string} ->
                       string -> WorkerInputs.action_spec -> bool
@@ -787,7 +788,7 @@ struct
     rows "load" (#loads deps) @ rows "use" (#uses deps) @ rows "extra-dep" (#extra_deps deps) @
     rows "extra-output" (#extra_outputs deps) @ rows "holdep-mention" (#holdep_mentions deps)
 
-  fun write_index path generation inputs
+  fun write_index_with write path generation inputs
       ({input_key, attempt, source_hash, family, runtime, deps_key, deps_output_key, heap_key, preload_family,
         contexts, points, declarations, prefix_complete, ...} : record) =
     let
@@ -804,7 +805,9 @@ struct
           (case heap_key of SOME heap => ["heap_key=" ^ heap] | NONE => []) @
           (case preload_family of SOME heap => ["preload_family=" ^ heap] | NONE => []) @
           ["runtime=" ^ runtime] @ getOpt (Option.map input_rows inputs, []) @ map state_row contexts @ map state_row points @ map declaration_row declarations)
-    in HolbuildFileUtil.write_text_atomic path index end
+    in write path index end
+
+  val write_index = write_index_with HolbuildFileUtil.write_text_atomic
 
   type evidence =
     {declarations : HolbuildStatus.declaration_timing list,
@@ -984,7 +987,7 @@ struct
     end
 
   fun retain_prepared (slot as {store, path = index} : slot)
-        {attempt, action, source, base, restored, deps_heap, declaration, path, parents, timeouts} =
+        {attempt, action, source, base, restored, deps_heap, declaration, path, parents, timeouts, staging, report} =
     let
       val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = Path.concat (Path.dir index, ".write.lock")}
       fun retain (record as {family, contexts, declarations, ...} : record) =
@@ -1015,7 +1018,15 @@ struct
                    preload_family = #preload_family record, prefix_complete = #prefix_complete record,
                    declarations = map kept declarations, contexts = retained :: contexts, points = #points record}
                 val generation = valOf (CheckpointStorage.checked_generation false (Path.dir index))
-              in write_index index generation (#inputs record) merged; retained end
+                val number = Int.toString boundary
+                val pending = Path.concat (staging, "retain-" ^ number)
+                val bytes = Position.toString (OS.FileSys.fileSize path)
+                (* The worker counts this report only after the rename
+                   consumes the staged index, even if the driver is killed. *)
+                val _ = write_index_with HolbuildFileUtil.write_text pending generation (#inputs record) merged
+                val _ = report ("retained " ^ state ^ " " ^ bytes ^ " " ^ number)
+                val _ = OS.FileSys.rename {old = pending, new = index}
+              in retained end
           in Option.map (commit o #1) (List.getItem saved) end
       fun update () = Option.mapPartial retain (read slot)
     in

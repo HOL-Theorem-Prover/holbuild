@@ -260,9 +260,18 @@ fun with_inherited NONE launch = launch ()
         (launch () before restore ()) handle e => (restore (); raise e)
       end
 
+val parent_group_lease : Posix.IO.file_desc option Universal.tag = Universal.tag ()
+
+fun with_parent_group lease run =
+  let
+    val previous = Option.join (Thread.getLocal parent_group_lease)
+    fun restore () = Thread.setLocal (parent_group_lease, previous)
+    val _ = Thread.setLocal (parent_group_lease, lease)
+  in (run () before restore ()) handle e => (restore (); raise e) end
+
 (* Runs SCRIPT and returns CONSUME (process, reap), where reap () reaps the
    child; consumers reap only through it. *)
-fun run_shell_process_checked token mutation_lease inherit script consume =
+fun run_shell_group_checked token mutation_lease inherit script consume =
   let
     val {id, process, reaped} =
       register_child_group_checked token
@@ -278,6 +287,25 @@ fun run_shell_process_checked token mutation_lease inherit script consume =
   in
     (consume (process, reap) before cleanup ()) handle e => (abort (); raise e)
   end
+
+fun run_shell_process_checked token mutation_lease inherit script consume =
+  case (Option.join (Thread.getLocal parent_group_lease), mutation_lease) of
+      (SOME lease, NONE) =>
+        let
+          val _ = Option.app require_uncancelled token
+          val process = HolbuildSpawn.with_launch_lock (fn () =>
+            with_inherited inherit (fn () =>
+              with_inherited (SOME lease) (fn () => Unix.execute ("/bin/sh", ["-c", script]))))
+          val reaped = ref false
+          fun reap () = (Unix.reap process before reaped := true)
+            handle e => (reaped := true; raise e)
+        in
+          consume (process, reap)
+          handle e =>
+            (if !reaped then () else (kill_child Posix.Signal.kill process; ignore (reap ()));
+             raise e)
+        end
+    | _ => run_shell_group_checked token mutation_lease inherit script consume
 
 fun run_shell_process mutation_lease inherit script consume =
   run_shell_process_checked NONE mutation_lease inherit script consume

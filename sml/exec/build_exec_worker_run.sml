@@ -36,7 +36,7 @@ fun unkeyed_dep_line line =
    child starts, and kept in the cache under TC's toolchain key, which
    hashes bin/hol and hol.state.  Empty, so that every preload is kept,
    when the run fails. *)
-fun base_loaded_modules {check_cancelled, record_phase} (tc : HolbuildToolchain.t) =
+fun base_loaded_modules_reserved reserve {check_cancelled, record_phase} (tc : HolbuildToolchain.t) =
   let
     val cached = HolbuildHolSharedCache.base_loaded_for_holdir (#holdir tc) (Base.exact_toolchain_key tc)
     fun read_cached () = SOME (KV.lines (Base.read_text cached)) handle IO.Io _ => NONE
@@ -92,7 +92,7 @@ fun base_loaded_modules {check_cancelled, record_phase} (tc : HolbuildToolchain.
               val waiting = ref true
               fun end_wait () =
                 if !waiting then (waiting := false; record "baseadmit" requested) else ()
-              val modules = HolbuildMachineMemory.with_reservation
+              val modules = reserve
                 (fn lease => (end_wait (); timed "baseprobe" (fn () => probe lease)))
                 handle e => (end_wait (); raise e)
             in
@@ -110,6 +110,9 @@ fun base_loaded_modules {check_cancelled, record_phase} (tc : HolbuildToolchain.
           in (fill () before release ()) handle e => (release (); raise e) end
   end
   handle e => (check_cancelled (); Base.warn ("keeping every preload: " ^ General.exnMessage e); [])
+
+fun base_loaded_modules options tc =
+  base_loaded_modules_reserved HolbuildMachineMemory.with_reservation options tc
 
 (* The spec's preloads that HOL's loader skips: Meta.load does nothing for a
    module it has loaded, so a preload of a module in BASE_LOADED (those the

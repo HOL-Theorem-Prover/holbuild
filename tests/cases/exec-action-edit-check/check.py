@@ -289,6 +289,9 @@ def replay_preparation(offer, cache):
         assert result.returncode == 0, diagnostics()
         evidence = (work / "preparation-results").read_text().splitlines()
         assert evidence[-1] == "finished", (evidence, diagnostics())
+        for retained in evidence[:-1]:
+            tag, _, _, boundary = retained.split()
+            assert tag == "retained" and not (work / f"retain-{boundary}").exists(), evidence
         return evidence
 
 
@@ -800,9 +803,19 @@ SCRIPT.write_bytes(ORIGINAL)
 skip_checkpoints = action_specs("--probes-may-follow", "--skip-checkpoints", "BTheory")["editcheck:BTheory"]
 changed_statement = PASSED.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ T")
 build(b, "checkpoint-policy", expected=1)
-without_checkpoints = edit(changed_statement, skip_checkpoints, "checkpoint-policy")
+offers = []
+without_checkpoints = edit(changed_statement, skip_checkpoints, "checkpoint-policy", on_prepare=offers.append)
 assert without_checkpoints["verdict"] == "passed", without_checkpoints
 assert without_checkpoints["statistics"]["executions"] == 3, without_checkpoints
+assert not offers, offers
+
+legacy_text = (CAS / b.spec).read_bytes().replace(b"\naction-text\n", b"\noption theorem-checkpoints=false\naction-text\n", 1)
+legacy_key = sha256(legacy_text).hexdigest()
+(CAS / legacy_key).write_bytes(legacy_text)
+legacy = Seed(b.action, legacy_key)
+build(legacy, "legacy-checkpoint-policy", expected=1)
+without_theorem_checkpoints = edit(changed_statement, legacy, "legacy-checkpoint-policy", on_prepare=offers.append)
+assert without_theorem_checkpoints["verdict"] == "passed" and not offers, (without_theorem_checkpoints, offers)
 for source, cache in ((PASSED, "stale-pass"), (below, "stale-fail")):
     parent.write_bytes(first_parent)
     build(b, cache, expected=1)
