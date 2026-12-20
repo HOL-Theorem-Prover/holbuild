@@ -142,6 +142,11 @@ fun existing_extra_output_hash path =
     (SOME (HolbuildHash.file_sha256 path) handle IO.Io _ => NONE | OS.SysErr _ => NONE)
   else NONE
 
+fun install_staged_extra_output staged destination =
+  case existing_extra_output_hash destination of
+      SOME hash => if HolbuildHash.file_sha256 staged = hash then () else copy_binary staged destination
+    | NONE => copy_binary staged destination
+
 fun logical_name node = HolbuildBuildPlan.logical_name node
 fun package node = HolbuildBuildPlan.package node
 
@@ -1160,11 +1165,6 @@ val script_active_file = ".hol/holbuild-script-active"
 val script_finished_file = ".hol/holbuild-script-finished"
 val deps_loaded_marker = ".hol/holbuild-deps-loaded"
 val mark_deps_loaded = ref false
-val verdict_file = "holbuild-verdict.sml"
-(* A restored hook must look in this run's stage, not the stage it was saved in. *)
-val verdict_if_pending =
-  "if OS.FileSys.access (" ^ HolbuildToolchain.sml_string verdict_file ^
-  ", []) then HolbuildRuntime.use " ^ HolbuildToolchain.sml_string verdict_file ^ " else ()"
 
 fun edit_parent_event path =
   "HolbuildRuntime.write_lines " ^ HolbuildToolchain.sml_string path ^
@@ -1172,7 +1172,7 @@ fun edit_parent_event path =
 
 val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
 
-fun write_theory_script_start scan verdict_target edit_parents time_declarations path source_file =
+fun write_theory_script_start scan edit_parents time_declarations path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
      A recovered proof can run indefinitely before that check. *)
   let
@@ -1195,24 +1195,7 @@ fun write_theory_script_start scan verdict_target edit_parents time_declarations
     [phase_mark_line "holscriptstart",
      "val _ = HolbuildRuntime.on_edit_script_failure := (fn () => (" ^ getOpt (failure_report, "()") ^ "));",
      "val HolbuildQUseFailOnError = ref false;"] @
-    (if scan then
-       (* Only the end-of-script barrier may report a pass in a scan. A resumed
-          session can carry an export hook registered by an earlier run. *)
-       ["val _ = Listener.remove_listener Theory.delta_hook \"holbuild verdict\";"]
-     else case verdict_target of
-         NONE => []
-       | SOME name =>
-           (* HOL calls listeners oldest first. Move the other hooks back in
-              their original order after registering the verdict hook. *)
-           ["val _ = let",
-            "  val hooks = Theory.delta_hook",
-            "  val _ = Listener.remove_listener hooks \"holbuild verdict\"",
-            "  val earlier = List.rev (Listener.listeners hooks)",
-            "  val _ = Theory.register_hook (\"holbuild verdict\", fn TheoryDelta.ExportTheory name => " ^
-            "if name = " ^ HolbuildToolchain.sml_string name ^
-            " then (" ^ verdict_if_pending ^ ") else () | _ => ())",
-            "in List.app (fn entry as (key, _) =>",
-            "  (ignore (Listener.remove_listener hooks key); Theory.register_hook entry)) earlier end;"]) @
+    ["val _ = Listener.remove_listener Theory.delta_hook \"holbuild verdict\";"] @
     (if !mark_deps_loaded then
        ["val _ = TextIO.closeOut (TextIO.openOut " ^ HolbuildToolchain.sml_string deps_loaded_marker ^ ");"]
      else []) @
@@ -1251,30 +1234,26 @@ fun write_theory_script_start scan verdict_target edit_parents time_declarations
 fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only,
                            verdict_ready, edit_parents, scan} =
   let
-    val pending = Path.concat (Path.dir path, verdict_file)
     val barrier =
       case verdict_ready of
-          NONE => phase_mark_line "holscriptend"
+          NONE => [phase_mark_line "holscriptend"]
         | SOME ready =>
-            (write_text pending (String.concatWith "\n"
-               (Option.getOpt (Option.map (fn file => [if_structure_has "HolbuildProofRuntime" ["discard_edit_failure"]
-                                                      "val _ = HolbuildProofRuntime.discard_edit_failure ();",
-                                                    "val _ = " ^ edit_parent_event file ^ ";"]) edit_parents, []) @
-               [phase_mark_line "holscriptend",
-                if_structure_has "HolbuildProbePoints" ["finish_declarations"] "val _ = HolbuildProbePoints.finish_declarations ();",
-                if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
-                  "val _ = (HolbuildProofRuntime.print_hol_phases true; TextIO.flushOut TextIO.stdErr);",
-                "val _ = let val ready = " ^ HolbuildToolchain.sml_string ready ^
-                " in TextIO.closeOut (TextIO.openOut ready); " ^
-                "while OS.FileSys.access (ready, []) do OS.Process.sleep (Time.fromMilliseconds 1) end;",
-                "val _ = OS.FileSys.remove " ^ HolbuildToolchain.sml_string pending ^ ";\n"]));
-             "val _ = " ^ verdict_if_pending ^ ";")
+            Option.getOpt (Option.map (fn file => [if_structure_has "HolbuildProofRuntime" ["discard_edit_failure"]
+                                                   "val _ = HolbuildProofRuntime.discard_edit_failure ();",
+                                                 "val _ = " ^ edit_parent_event file ^ ";"]) edit_parents, []) @
+            [phase_mark_line "holscriptend",
+             if_structure_has "HolbuildProbePoints" ["finish_declarations"] "val _ = HolbuildProbePoints.finish_declarations ();",
+             if_structure_has "HolbuildProofRuntime" ["print_hol_phases"]
+               "val _ = (HolbuildProofRuntime.print_hol_phases true; TextIO.flushOut TextIO.stdErr);",
+             "val _ = let val ready = " ^ HolbuildToolchain.sml_string ready ^
+             " in TextIO.closeOut (TextIO.openOut ready); " ^
+             "while OS.FileSys.access (ready, []) do OS.Process.sleep (Time.fromMilliseconds 1) end;"]
     val peak_rss = peak_rss_report_line (Path.concat(Path.dir path, peak_rss_report_name))
     val export = "HolbuildRuntime.export_theory_if_needed " ^ HolbuildToolchain.sml_string sig_path
     val lines =
       (if scan then [if_structure_has "HolbuildProofRuntime" ["finish_scan"]
                        "val _ = HolbuildProofRuntime.finish_scan ();"] else []) @
-      [barrier] @
+      barrier @
       (if check_only then [peak_rss] else
       (if isSome edit_parents then [phase_mark_line "holexportstart"] else []) @
       generated_metadata_report_lines {parents_report = parents_report,
@@ -1317,11 +1296,12 @@ fun theory_outputs node =
 
 fun project_artifact_root project = HolbuildProject.artifact_root project
 
-fun build_metadata_root project =
-  Path.concat(project_artifact_root project, ".holbuild/dep")
+fun build_metadata_root_at root = Path.concat(root, ".holbuild/dep")
 
-fun build_metadata_path project {package, source} =
-  Path.concat(Path.concat(build_metadata_root project, package), source ^ ".key")
+fun build_metadata_path_at root {package, source} =
+  Path.concat(Path.concat(build_metadata_root_at root, package), source ^ ".key")
+
+val build_metadata_path = build_metadata_path_at o project_artifact_root
 
 datatype extra_output_owner = ExtraOutputOwner of
   {package : string, source : string, logical : string}
@@ -1343,21 +1323,18 @@ fun extra_output_owner_text (ExtraOutputOwner {package, source, logical}) =
 fun extra_output_registry_path_exists path =
   FS.access(path, []) handle OS.SysErr _ => false
 
-fun extra_output_registry_root project =
-  Path.concat(project_artifact_root project, ".holbuild/extra-outputs")
+fun extra_output_registry_root root = Path.concat(root, ".holbuild/extra-outputs")
 
-fun extra_output_claim_path project output =
-  Path.concat(Path.concat(extra_output_registry_root project, "owners"),
+fun extra_output_claim_path root output =
+  Path.concat(Path.concat(extra_output_registry_root root, "owners"),
               HolbuildHash.string_sha256 output ^ ".owner")
 
-fun extra_output_action_path project node =
-  let
-    val ExtraOutputOwner {package, source, ...} = extra_output_owner node
-    val identity = package ^ "\000" ^ source
-  in
-    Path.concat(Path.concat(extra_output_registry_root project, "actions"),
-                HolbuildHash.string_sha256 identity ^ ".outputs")
-  end
+fun extra_output_owner_key (ExtraOutputOwner {package, source, ...}) =
+  HolbuildHash.string_sha256 (package ^ "\000" ^ source)
+
+fun extra_output_action_path root owner =
+  Path.concat(Path.concat(extra_output_registry_root root, "actions"),
+              extra_output_owner_key owner ^ ".outputs")
 
 fun extra_output_owner_fields (ExtraOutputOwner {package, source, logical}) =
   [package, source, logical]
@@ -1413,29 +1390,36 @@ fun parse_extra_output_action path expected_owner text =
            | _ => raise Error ("invalid extra-output action record: " ^ path))
     | _ => raise Error ("invalid extra-output action record: " ^ path)
 
-fun recorded_extra_outputs project node =
-  let val path = extra_output_action_path project node
+fun recorded_extra_outputs_at root owner =
+  let val path = extra_output_action_path root owner
   in
     if not (extra_output_registry_path_exists path) then []
-    else
-      let val outputs = parse_extra_output_action path (extra_output_owner node) (read_text path)
-      in
-        if package node = HolbuildProject.root_package_name project then outputs
-        else
-          List.filter (String.isPrefix (HolbuildBuildPlan.extra_output_path node "." ^ "/") o normalize_path)
-            outputs
-      end
+    else parse_extra_output_action path owner (read_text path)
   end
+
+fun scoped_extra_outputs scope outputs =
+  if null outputs then []
+  else case scope () of
+      NONE => outputs
+    | SOME dir => List.filter (String.isPrefix (dir ^ "/") o normalize_path) outputs
+
+fun extra_output_scope project node () =
+  if package node = HolbuildProject.root_package_name project then NONE
+  else SOME (HolbuildBuildPlan.extra_output_path node ".")
+
+fun recorded_extra_outputs project node =
+  scoped_extra_outputs (extra_output_scope project node)
+    (recorded_extra_outputs_at (project_artifact_root project) (extra_output_owner node))
 
 fun member_string value values = List.exists (fn existing => existing = value) values
 
 local
   val claim_mutex = Mutex.mutex ()
 
-  fun with_claim_lock project f =
+  fun with_claim_lock root f =
     (Mutex.lock claim_mutex;
      (HolbuildFileLock.with_exclusive_path_wait
-        {path = Path.concat (extra_output_registry_root project, "registry.lock")} f
+        {path = Path.concat (extra_output_registry_root root, "registry.lock")} f
       handle e => (Mutex.unlock claim_mutex; raise e))
      before Mutex.unlock claim_mutex)
 
@@ -1450,10 +1434,10 @@ local
 
   (* Once another theory can replace these bytes, the old theory must restore
      its outputs if it returns with the same input key. *)
-  fun invalidate_owner_metadata project (ExtraOutputOwner {package, source, ...}) =
+  fun invalidate_owner_metadata root (ExtraOutputOwner {package, source, ...}) =
     let
-      val path = normalize_path (build_metadata_path project {package = package, source = source})
-      val root = normalize_path (build_metadata_root project)
+      val path = normalize_path (build_metadata_path_at root {package = package, source = source})
+      val root = normalize_path (build_metadata_root_at root)
     in
       if String.isPrefix (root ^ "/") path then
         (FS.remove path handle e => if HolbuildFileUtil.missing_entry e then () else raise e)
@@ -1461,17 +1445,16 @@ local
     end
 in
 
-fun claim_extra_outputs project plan node outputs =
+fun claim_extra_outputs_at root owner still_declares outputs =
   let
-    val owner = extra_output_owner node
     fun change output =
-      let val path = extra_output_claim_path project output
+      let val path = extra_output_claim_path root output
       in
         case read_extra_output_claim path output of
             NONE => SOME (path, output, NONE)
           | SOME existing =>
               if same_extra_output_owner (owner, existing) then NONE
-              else if owner_declares plan existing output then
+              else if still_declares existing output then
                 raise Error ("extra output is already owned: " ^ output ^ " by " ^
                              extra_output_owner_text existing)
               else SOME (path, output, SOME existing)
@@ -1481,7 +1464,7 @@ fun claim_extra_outputs project plan node outputs =
         val changes = List.mapPartial change remaining
         val applied = ref []
         fun apply (entry as (path, output, previous)) =
-          (Option.app (invalidate_owner_metadata project) previous;
+          (Option.app (invalidate_owner_metadata root) previous;
            write_text path (extra_output_claim_text owner output);
            applied := entry :: !applied)
         fun undo (path, _, NONE) = remove_file path
@@ -1496,20 +1479,23 @@ fun claim_extra_outputs project plan node outputs =
       | scan (remaining as output :: rest) =
           let
             val already_owned =
-              case read_extra_output_claim (extra_output_claim_path project output) output of
+              case read_extra_output_claim (extra_output_claim_path root output) output of
                   SOME existing => same_extra_output_owner (owner, existing)
                 | NONE => false
           in
             if already_owned then scan rest
-            else with_claim_lock project (fn () => update remaining)
+            else with_claim_lock root (fn () => update remaining)
           end
   in
     scan outputs
   end
 
-fun release_extra_output project owner strict output =
-  with_claim_lock project (fn () =>
-    let val claim_path = extra_output_claim_path project output
+fun claim_extra_outputs project plan node =
+  claim_extra_outputs_at (project_artifact_root project) (extra_output_owner node) (owner_declares plan)
+
+local
+  fun release root owner strict output =
+    let val claim_path = extra_output_claim_path root output
     in
       case read_extra_output_claim claim_path output of
           SOME existing =>
@@ -1520,21 +1506,56 @@ fun release_extra_output project owner strict output =
             if strict andalso extra_output_registry_path_exists output then
               raise Error ("extra output has no ownership record; refusing to remove: " ^ output)
             else ()
-    end)
+    end
+
+  fun require_claims root owner outputs =
+    let
+      fun require output =
+        case read_extra_output_claim (extra_output_claim_path root output) output of
+            SOME existing =>
+              if same_extra_output_owner (owner, existing) then ()
+              else raise Error ("extra-output ownership changed before install: " ^ output)
+          | NONE => raise Error ("extra-output claim disappeared before install: " ^ output)
+    in List.app require outputs end
+in
+
+fun release_extra_output root owner strict output =
+  with_claim_lock root (fn () => release root owner strict output)
+
+fun with_owned_extra_outputs project plan node f =
+  let
+    val outputs = source_extra_output_paths plan node
+    val root = project_artifact_root project
+  in
+    if null outputs then f ()
+    else with_claim_lock root (fn () => (require_claims root (extra_output_owner node) outputs; f ()))
+  end
+
+fun materialize_extra_outputs_at root owner scope outputs install =
+  let
+    val recorded = recorded_extra_outputs_at root owner
+    val previous = scoped_extra_outputs scope recorded
+  in
+    if null recorded andalso null outputs then install ()
+    else with_claim_lock root (fn () =>
+      let
+        val _ = require_claims root owner outputs
+        val _ = install ()
+        val obsolete = List.filter (fn output => not (member_string output outputs)) previous
+        val _ = List.app (release root owner true) obsolete
+        val action_path = extra_output_action_path root owner
+      in
+        if null outputs then remove_file action_path
+        else write_text action_path (extra_output_action_text owner outputs)
+      end)
+  end
 
 end
+end
 
-fun record_materialized_extra_outputs project node outputs =
-  let
-    val owner = extra_output_owner node
-    val previous = recorded_extra_outputs project node
-    val obsolete = List.filter (fn output => not (member_string output outputs)) previous
-    val _ = List.app (release_extra_output project owner true) obsolete
-    val action_path = extra_output_action_path project node
-  in
-    if null outputs then remove_file action_path
-    else write_text action_path (extra_output_action_text owner outputs)
-  end
+fun materialize_extra_outputs project node =
+  materialize_extra_outputs_at (project_artifact_root project) (extra_output_owner node)
+    (extra_output_scope project node)
 
 (* Drops the ownership claims and action records of the theories of
    PACKAGES, whose extra-output roots were just emptied
@@ -1573,7 +1594,7 @@ fun drop_extra_output_records project packages =
         handle OS.SysErr (msg, _) => raise Error ("could not drop the extra-output records in " ^ dir ^ ": " ^ msg)
              | IO.Io {name, cause, ...} =>
                  raise Error ("could not read " ^ name ^ ": " ^ General.exnMessage cause)
-    val root = extra_output_registry_root project
+    val root = extra_output_registry_root (project_artifact_root project)
   in
     drop_in (Path.concat(root, "owners"));
     drop_in (Path.concat(root, "actions"))
@@ -1608,14 +1629,15 @@ fun reset_extra_output_roots project graph =
 
 fun clean_registered_extra_outputs project plan node =
   let
+    val root = project_artifact_root project
     val owner = extra_output_owner node
     val recorded = recorded_extra_outputs project node
     val current = source_extra_output_paths plan node
     val unrecorded = List.filter (fn output => not (member_string output recorded)) current
-    val _ = List.app (release_extra_output project owner true) recorded
-    val _ = List.app (release_extra_output project owner false) unrecorded
+    val _ = List.app (release_extra_output root owner true) recorded
+    val _ = List.app (release_extra_output root owner false) unrecorded
   in
-    remove_file (extra_output_action_path project node)
+    remove_file (extra_output_action_path root owner)
   end
 
 end
