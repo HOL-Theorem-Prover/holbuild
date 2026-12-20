@@ -504,6 +504,8 @@ fun remove_stale_paths cutoff paths =
     0
     paths
 
+fun remove_stale_children cutoff dir = remove_stale_paths cutoff (children dir)
+
 fun env_bool name default =
   case OS.Process.getEnv name of
       SOME "1" => true
@@ -979,20 +981,20 @@ fun collect_project project days max_checkpoints_gb {keep_current_logs} : projec
     val cutoff = retention_cutoff days
     val checkpoint_dir = project_state_dir project "checkpoints"
     val checkpoint_bytes_initial = total_checkpoint_bytes (collect_checkpoint_families checkpoint_dir)
-    fun state_children name = children (project_state_dir project name)
-    val stage = remove_stale_paths cutoff (state_children "stage")
-    val log_paths = state_children "logs"
+    val stage = remove_stale_children cutoff (project_state_dir project "stage")
+    val log_dir = project_state_dir project "logs"
     (* A new build.log in an existing theory directory leaves the current
        root's mtime unchanged. Automatic GC must retain that build's logs. *)
-    val logs = remove_stale_paths cutoff
-      (if keep_current_logs then List.filter (fn path => OS.Path.file path <> "current") log_paths
-       else log_paths)
+    val logs =
+      if keep_current_logs then
+        remove_stale_paths cutoff (List.filter (fn path => OS.Path.file path <> "current") (children log_dir))
+      else remove_stale_children cutoff log_dir
     (* Specs left by action-spec, run-action --export-only, an interrupted
        remote build, or a holbuild that kept every spec it uploaded. *)
     val action_specs =
-      remove_stale_paths cutoff (state_children "action-specs") +
-      remove_stale_paths cutoff (state_children "action-deps")
-    val run_specs = remove_stale_paths cutoff (state_children "run-specs")
+      remove_stale_children cutoff (project_state_dir project "action-specs") +
+      remove_stale_children cutoff (project_state_dir project "action-deps")
+    val run_specs = remove_stale_children cutoff (project_state_dir project "run-specs")
     val checkpoints = remove_stale_checkpoint_families cutoff checkpoint_dir
     val (_, eviction) =
       evict_from_index_excluding (rebuild_checkpoint_index checkpoint_dir) (gb_to_bytes max_checkpoints_gb) []
