@@ -177,6 +177,8 @@ class _Attempt:
         content: bytes,
         tick: Callable[[], bool],
     ) -> bool:
+        if kind == "edit-result":
+            self.edit_result_at = time.monotonic()
         delay_index = 0
         while tick():
             timeout = self._frame_timeout()
@@ -207,7 +209,6 @@ class _Attempt:
 
     def record_edit_frame(self, kind: FrameKind, content: bytes) -> None:
         if kind == "edit-result":
-            self.edit_result_at = time.monotonic()
             # The coordinator has already validated this frame and committed it.
             match cast(JsonValue, json.loads(content)):
                 case {"verdict": "failed", "handles": [_, *_]}:
