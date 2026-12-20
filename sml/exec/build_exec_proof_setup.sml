@@ -1286,7 +1286,8 @@ fun scan_proof_entries (action : Base.theory_action) source
         val (resumes, named_resume) = getOpt (Redblackmap.peek (later, owner), ([], false))
         val groups =
           if resume orelse null resumes orelse named_resume then groups
-          else (key, (HolbuildHash.string_sha256 (KV.render (key :: resumes)), resumes)) :: groups
+          else (theorem_start, {key = key, digest = HolbuildHash.string_sha256 (KV.render (key :: resumes)),
+                                resumes = resumes}) :: groups
         val later =
           if resume then
             Redblackmap.insert (later, owner, (key :: resumes, named_resume orelse binds_smlname))

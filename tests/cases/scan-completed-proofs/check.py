@@ -199,6 +199,18 @@ output, _ = run(opener + first_fails + changed_outer + inner, scan=True, fails=(
 assert "from: failed-prefix checkpoint in first" in output, output
 assert "ran inner resume" in output, output
 
+ordinary_opener = "(* Ordinary checkpoint seed. *)\n" + opener
+run(ordinary_opener + first + outer + inner, scan=True)
+saved = marks()
+output, _ = run(ordinary_opener + first + outer + inner, scan=False, checkpoints=True)
+assert "ran group theorem" in output and marks() == saved, output
+output, _ = run(ordinary_opener + first_fails + outer + inner, scan=True,
+                fails=("first",), checkpoints=True)
+assert "from: theorem-context checkpoint after grouped" in output, output
+assert "holbuild scan skipped proof: grouped[tail]" in output, output
+assert "holbuild scan skipped proof: grouped[inner]" in output, output
+assert "ran inner resume" not in output, output
+
 local_group = (
     group.replace("Theorem grouped:", "Triviality grouped:")
     .replace('"tail"', '"smlname_tail"')
