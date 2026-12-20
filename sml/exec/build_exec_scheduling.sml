@@ -191,7 +191,7 @@ fun build_speculative {check, observe_child, current_log_dir} options tc project
           LocalBuild.with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
                 LocalBuild.run_theory_action_checkpoints check (fn () => ()) observe_child NONE NONE NONE
-                  (SOME {log_dir = log_dir, time_steps = isSome current_log_dir}) false policy tc root checkpoint_root base_context NONE
+                  (SOME {log_dir = log_dir, time_steps = isSome current_log_dir}) false policy tc root (#root project) checkpoint_root base_context NONE
                   action {original_source = source_text, script_source = deferred}
                   (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
         val _ =

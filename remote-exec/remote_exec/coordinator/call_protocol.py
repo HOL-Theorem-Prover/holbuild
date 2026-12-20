@@ -31,6 +31,8 @@ __all__ = [
     "EditBuild",
     "EditCallReceipt",
     "CallReceiptAttempt",
+    "EditClaimCommitTiming",
+    "EditClaimTiming",
     "EditPublication",
     "EditResult",
     "EditStatistics",
@@ -413,11 +415,33 @@ class CallTail(CursorAck):
     detail: str | None = None
 
 
+type _Microseconds = Annotated[int, Field(ge=0)]
+
+
+class EditClaimCommitTiming(BaseModel):
+    control_write_us: _Microseconds
+    claim_response_us: _Microseconds
+    commit_us: _Microseconds
+    total_us: _Microseconds
+
+
+class EditClaimTiming(BaseModel):
+    scan_checkout_us: _Microseconds
+    scan_us: _Microseconds
+    non_winning_us: _Microseconds
+    turn_wait_us: _Microseconds
+    grant_checkout_us: _Microseconds
+    begin_and_lock_us: _Microseconds
+    grant_us: _Microseconds
+    commit: EditClaimCommitTiming | None = Field(default=None, exclude_if=partial(is_, None))
+
+
 class CallReceiptAttempt(BaseModel):
     attempt_token: UUID
     host: str | None
     outcome: str
     leased_seconds: float
+    claim_timing: EditClaimTiming | None = Field(default=None, exclude_if=partial(is_, None))
 
 
 class EditCallReceipt(BaseModel):

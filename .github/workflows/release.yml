@@ -15,6 +15,7 @@ on:
       - sml/cache/action_aux_keys.sml
       - sml/cli/machine_output.sml
       - sml/cli/machine_plan.sml
+      - sml/cli/machine_plan_records.sml
       - sml/cli/theory_handoff.sml
       - sml/cli/theory_control.sml
       - sml/cli/theory_descriptor.sml

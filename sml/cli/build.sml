@@ -59,7 +59,7 @@ datatype build_mode =
                 run_targets : {staged : (HolbuildSourceIndex.t -> string list) option,
                                empty : HolbuildProject.t -> string -> unit} option,
                 run : HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options -> BP.t -> string ->
-                      (string, string) Binarymap.dict -> unit}
+                      (string, string) Binarymap.dict -> BP.t option -> unit}
   | RemoteExec of HolbuildRemoteBuild.request
 
 fun remote_prebuild_mode url remote_only priority =
@@ -585,7 +585,7 @@ fun run_once mode tc cli_jobs prepared
                 val _ = write_handoff toolchain_key
                   (SOME {index = index, plan = plan, entry_plan = entry_plan,
                          timeouts = #node_tactic_timeouts options})
-              in fn () => run project options plan toolchain_key keys end
+              in fn () => run project options plan toolchain_key keys entry_plan end
             fun empty_plan empty =
               let
                 val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
@@ -661,7 +661,8 @@ fun run_once mode tc cli_jobs prepared
 fun prebuild mode tc cli_jobs parsed = run_once mode tc cli_jobs NONE parsed
 
 fun with_theory_plan transfer run {checkpoint_target, check_only} tc jobs parsed =
-  run_once (UsePlan {transfer = transfer, run = run, run_targets = NONE,
+  run_once (UsePlan {transfer = transfer, run = fn project => fn options => fn plan => fn key => fn keys => fn _ =>
+                       run project options plan key keys, run_targets = NONE,
                      checkpoint_targets = fn targets => if checkpoint_target then targets else [],
                      check_only_targets = fn targets => if check_only then targets else []})
     tc jobs NONE parsed
@@ -671,6 +672,8 @@ fun machine_plan_command json holdir maxheap jobs args =
     val _ = if json then () else raise Error "plan requires --json"
     val _ = if isSome maxheap then raise Error "plan does not accept --max-heap" else ()
     val (plan_out, args) = Options.split_value "--plan-out" "--plan-out requires FILE" SOME NONE args
+    val (base_slice, args) = Options.split_value "--base-slice" "--base-slice requires FILE" SOME NONE args
+    val request = args
     fun parse (contexts, loads, stages) (flag, _, _) =
       let fun read f = Options.read_operand (flag ^ " requires a value") f
       in
@@ -688,15 +691,20 @@ fun machine_plan_command json holdir maxheap jobs args =
     val _ = if run_mode andalso not (null targets) then
               raise Error "plan cannot combine positional targets with --context, --load or --stage"
             else ()
+    val _ = if isSome base_slice andalso isSome plan_out then
+              raise Error "plan cannot combine --base-slice with --plan-out" else ()
     val transfer = case plan_out of NONE => PlanHere | SOME path => WritePlan path
     val (options, _) = BuildOptions.split_flags flags
   in
     HolbuildMachineOutput.with_events 1 (fn emit =>
+      case base_slice of
+          SOME path => emit (HolbuildCliMachinePlan.incremental holdir flags request jobs path)
+        | NONE =>
       let
         val tc = HolbuildCliMachinePlan.toolchain NONE holdir NONE flags
         val theories = RunClient.toolchain_theories (#holdir tc)
         fun write project key planned =
-          emit (HolbuildCliMachinePlan.render tc theories project key planned)
+          emit (HolbuildCliMachinePlan.render request tc theories project key planned)
         fun empty project key = write project key NONE
         val selection =
           if run_mode then
@@ -726,11 +734,11 @@ fun machine_plan_command json holdir maxheap jobs args =
                   end
           end
         val targets = case selection of SOME selected => RunClient.run_planning_targets selected | NONE => targets
-        fun run project options plan key keys =
+        fun run project options plan key keys entry_plan =
           (validate_library_targets plan;
            (Option.app (RunClient.validate_run_selection plan) selection
             handle HolbuildBuildExecBase.Error msg => raise Error msg);
-           write project key (SOME (options, plan, keys)))
+           write project key (SOME (options, plan, keys, entry_plan)))
       in
         prebuild (UsePlan {transfer = transfer, checkpoint_targets = fn targets => targets,
                            check_only_targets = fn targets => targets, run_targets = run_targets, run = run})

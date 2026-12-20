@@ -1,6 +1,6 @@
 # Proof calls over HTTP
 
-A call runs a solver at a point of a checked proof. The coordinator grants a
+A call runs a solver at a point in a proof. The coordinator grants a
 worker a lease and stores the worker's results as they arrive. A client can
 follow the call before the worker finishes and can reconnect to any coordinator
 that serves the same database.
@@ -82,6 +82,12 @@ time spent replaying in microseconds, `saved` carries a new point handle
 and `refused` names an earlier declaration whose proof failed.
 Cursors increase in database commit order across all attempts of the call.
 
+For a scan point, each `candidate` or `checked` frame contains a JSON
+object with `text` and `provenance`. The provenance has `scan: true`,
+`assumed` and `skipped` declaration-name arrays. It comes from the saved
+point record. The solver can read the same declaration lists through
+`HolbuildCall.scan_provenance ()`, which returns `NONE` at ordinary points.
+
 The terminal line has `type: "tail"`, `cursor`, `state`, `outcome`,
 `off_host` and `collected`. The state is `done`, `failed` or `cancelled`.
 A successful call that used no replay has a null outcome when its saver host is unknown.
@@ -143,6 +149,24 @@ The `attempts` array lists every lease in grant order, with `attempt_token`,
 expiry or end. Receipts remain available after collection until batch retention
 expires.
 
+New edit leases include `claim_timing` in microseconds. `scan_checkout_us`
+and `scan_us` sum connection checkout and candidate scans through connection
+return across pages. `non_winning_us` covers other candidates tried in the same
+claim. For the winning candidate, `turn_wait_us` is the coordinator's
+transaction admission wait. `grant_checkout_us` covers connection checkout
+and entering the local transaction context. `begin_and_lock_us` covers
+starting the PostgreSQL transaction and acquiring the batch row lock.
+`grant_us` runs from locking the row through writing the lease and attempt.
+
+The optional `commit` fields measure the time from writing the lease through
+saving the call control (`control_write_us`), building the claim response
+before commit (`claim_response_us`), the commit round trip (`commit_us`),
+and the whole claim loop through commit (`total_us`). These fields are saved on a
+subsequent control write by the coordinator that granted the lease. They
+may be absent if it restarts, the timing is evicted, or subsequent writes
+go to another replica. These measurements add no database round trips.
+Older coordinators may omit the timing fields during a rolling upgrade.
+
 ## Edit-check publication
 
 An edit check streams an `edit-result` frame with its verdict. A
@@ -171,10 +195,22 @@ streams an `edit-failure` JSON frame for each failed proof it finds during
 the scan, starting with the original failure. Later frames name the earlier
 failed theorems that were assumed and carry elapsed time in microseconds
 from the first failure. The final `edit-result` remains the verdict and
-includes `additional_failures` and `scan_stop`. On failure the usual first
-probe point is kept when eligible. Failed edits with this option skip shared
-checkpoint and tool publication, including when the first failure ends
-the check.
+includes `additional_failures` and `scan_stop`. When the worker supports
+`edit-point-ready` and probe capture is enabled, it sends a ready frame before
+`edit-result`
+for each callable failure state it finishes installing. Its `handle`
+matches the proof failure at `failure_index`, counted from zero in this
+attempt. The first failure keeps its ordinary handle and state. Later
+saves use the remaining scan budget. A save cut off by the deadline
+produces no ready frame. Scan states are never published to a remote cache.
+Failed edits with this option skip shared checkpoint and tool publication.
+
+Later failures have `kind=scan-failed` handles bound to the attempt, source,
+and dependencies. These handles can be opened by the local `holbuild call`
+on the saving host. HTTP submission currently accepts ordinary handles.
+A missing scan generation returns `unavailable`. A newer verdict in the
+same checkout and theory makes the point stale. A scan handle cannot request
+replay.
 
 After a `passed` verdict, the same HOL run finishes the ordinary build and the
 worker streams an `edit-publication` frame. Its JSON content has an
