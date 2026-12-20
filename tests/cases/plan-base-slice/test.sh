@@ -44,7 +44,7 @@ QED
 SML
 
 "$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol
-HOLBUILD_PLAN_RECORD=off python3 - "$HOLBUILD_BIN" "$tmp" <<'PY'
+HOLBUILD_PLAN_RECORD=off HOLBUILD_PIPELINE=on python3 - "$HOLBUILD_BIN" "$tmp" <<'PY'
 import json
 import os
 from pathlib import Path
@@ -66,11 +66,11 @@ def cli(args, *, cwd=project, expected=0, env=None):
     assert run.returncode == expected, (args, run.returncode, run.stdout, run.stderr)
     return run.stdout
 
-def plan(*targets, source_dir=None):
+def plan(*targets, source_dir=None, env=None):
     args = [*planner, *targets] if source_dir is None else [
         *cmd, "--source-dir", str(source_dir), "plan", "--json", *flags, *targets,
     ]
-    return json.loads(cli(args))
+    return json.loads(cli(args, env=env))
 
 def slice_for(base, changes):
     changed = {change["path"] for change in changes}
@@ -110,6 +110,7 @@ def slice_for(base, changes):
         api_version=base["api_version"], minimum_version=base["minimum_version"], request=base["request"],
         toolchain=base["toolchain"], changes=changes, nodes=nodes,
         pipeline_switch=base["pipeline_switch"],
+        config_environment=base["config_environment"],
         records=[record for key, record in records.items() if key in dirty],
         boundary=list(boundary.values()),
         libraries=[{name: records[key][name] for name in ("key", "self_input_key")} for key in libraries - dirty],
@@ -210,6 +211,70 @@ lib, sig = "src/LocalLib.sml", "src/LocalLib.sig"
 def comment(text):
     return text + "\n(* Source changed. *)\n"
 
+
+def check_override_environment():
+    manifest = Path("holproject.toml")
+    original_manifest = manifest.read_text()
+    config = Path(".holconfig.toml")
+    parent_file = Path(parent)
+    original_parent = parent_file.read_text()
+    shim = Path("shims/leaf.toml")
+    shim.parent.mkdir()
+    shim.write_text("""[project]
+name = "leafshim"
+[build]
+members = ["src"]
+
+[[generate]]
+name = "unused"
+command = ["false"]
+inputs = ["loop"]
+outputs = ["unused.txt"]
+""")
+    roots = []
+    for value in ("true", "false"):
+        root = work / ("override-" + value)
+        (root / "src").mkdir(parents=True)
+        (root / "shim" / "src").mkdir(parents=True)
+        (root / "shim" / "loop").symlink_to("loop")
+        (root / "holbuild.toml").write_text('[project]\nname = "leaf"\n[build]\nmembers = ["src"]\n')
+        (root / "src" / "BoundLib.sml").write_text(f"structure BoundLib = struct val value = {value} end\n")
+        (root / "shim" / "src" / "Aux.sml").write_text("structure Aux = struct end\n")
+        roots.append({**os.environ, "PLAN_TEST_LEAF_OVERRIDE": str(root)})
+    try:
+        manifest.write_text(original_manifest + """
+[dependencies.leaf]
+git = "https://example.invalid/leaf.git"
+rev = "1111111111111111111111111111111111111111"
+
+[dependencies.leafshim]
+from = "leaf"
+path = "shim"
+manifest = "shims/leaf.toml"
+""")
+        config.write_text('[overrides.leaf]\npath = "$PLAN_TEST_LEAF_OVERRIDE"\n')
+        parent_file.write_text(original_parent.replace("Libs LocalLib", "Libs LocalLib BoundLib"))
+        cold = plan(env=roots[0])
+        assert cold["config_environment"]["names"] == ["PLAN_TEST_LEAF_OVERRIDE"]
+        other = plan(env=roots[1])
+        assert by_name(cold)["LeftTheory"]["input_key"] != by_name(other)["LeftTheory"]["input_key"]
+        result, _ = incremental(cold, edited(left), env=roots[1])
+        assert result == dict(api_version=2, type="fallback", reason="config_changed", path=None), result.get("type")
+        result, _ = incremental(cold, edited(left), env=os.environ)
+        assert result == dict(api_version=2, type="fallback", reason="config_changed", path=None), result.get("type")
+        result, _ = incremental(cold, edited(str(shim)), env=roots[0])
+        assert result == dict(api_version=2, type="fallback", reason="manifest_changed", path=str(shim)), result
+        generator_input = str(Path(roots[0]["PLAN_TEST_LEAF_OVERRIDE"]) / "shim" / "loop")
+        result, _ = incremental(cold, edited(generator_input), env=roots[0])
+        assert result == dict(api_version=2, type="fallback", reason="generator_changed", path=generator_input), result
+    finally:
+        config.unlink()
+        shim.unlink()
+        manifest.write_text(original_manifest)
+        parent_file.write_text(original_parent)
+
+
+check_override_environment()
 
 # Only the nested snapshot has the edited source. The enclosing checkout
 # still has its original bytes.
@@ -351,9 +416,17 @@ base_path.write_text(json.dumps(slice_for(base, edited(left))))
 result = json.loads(cli([*planner, "--base-slice", str(base_path)], cwd=staged_link))
 assert result == dict(api_version=2, type="fallback", reason="file_kind_changed", path=left), result
 
-stale_toolchain = dict(base, toolchain=dict(base["toolchain"], exact_key="0" * 64))
-result, _ = incremental(stale_toolchain, edited(left))
-assert result == dict(api_version=2, type="fallback", reason="toolchain_changed", path=None), result
+for field in ("exact_key", "analysis_key"):
+    stale_toolchain = dict(base, toolchain=dict(base["toolchain"], **{field: "0" * 64}))
+    result, _ = incremental(stale_toolchain, edited(left))
+    assert result == dict(api_version=2, type="fallback", reason="toolchain_changed", path=None), result
+
+payload = json.dumps(slice_for(base, []))
+base_path.write_text(payload + "\n\t ")
+assert json.loads(cli([*planner, "--base-slice", str(base_path)]))["type"] == "delta"
+base_path.write_text(payload + "\n{}")
+rejected = subprocess.run([*planner, "--base-slice", str(base_path)], capture_output=True, text=True, timeout=120)
+assert rejected.returncode == 4 and not rejected.stdout and "unexpected text after base slice" in rejected.stderr, rejected
 
 with Path("holproject.toml").open("a") as manifest:
     manifest.write("\n[build.root_tactic_timeouts]\nLeftTheory = 0.1\n")

@@ -206,7 +206,8 @@ read a JSON slice of a plan with the same options and selectors. Supply
 .BR api_version ,
 .BR minimum_version ,
 .BR request ,
-.B pipeline_switch
+.BR pipeline_switch ,
+.B config_environment
 and
 .B toolchain
 from the base plan. Supply the complete snapshot diff as
@@ -269,8 +270,8 @@ and optional
 .BR path .
 On fallback, plan again from the full snapshot. Changes to dependency facts,
 source inventory, toolchain, manifests, generator files, declared extra
-inputs, external files, symlinked source members and the pipelining switch
-require a full plan.
+inputs, external files, symlinked source members, the pipelining switch and
+environment bindings used by dependency overrides require a full plan.
 .B \-\-base\-slice
 and
 .B \-\-plan\-out

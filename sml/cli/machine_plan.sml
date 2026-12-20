@@ -86,6 +86,12 @@ fun result kind fields =
   Schema.object (JSON.json_int_field "api_version" Records.version ::
     JSON.json_string_field "type" kind :: fields)
 
+fun config_environment_key names =
+  let
+    fun binding name =
+      case OS.Process.getEnv name of NONE => [name, "unset"] | SOME value => [name, "set", value]
+  in HolbuildHash.string_sha256 (Plan.canonical_fields (List.concat (map binding names))) end
+
 fun render_tables tc project options plan theory_key keys entry_plan =
   let
     val root = Base.project_artifact_root project
@@ -207,19 +213,17 @@ fun render_tables tc project options plan theory_key keys entry_plan =
       if length ids = length (Base.unique_strings ids) then ()
       else raise Options.Error "plan cannot represent theories with duplicate names"
     val extra_entries = List.mapPartial (node_facts o #2) entry_nodes
-    fun generator_guards package =
+    fun package_guards package =
       let
         val dir = HolbuildProject.package_root package
+        val manifest = HolbuildProject.package_manifest package
         fun paths gen = HolbuildProject.generator_inputs gen @ HolbuildProject.generator_outputs gen
-        fun guard path = (display_path (absolute (Path.concat (dir, path))), "generator_changed")
-      in map guard (List.concat (map paths (HolbuildProject.package_generators package))) end
-    val guards =
-      Vector.foldl (fn (node : Records.source, acc) =>
-        List.foldl (fn ({path, ...} : Records.file, table) =>
-          Binarymap.insert (table, path, "extra_input_changed")) acc (#extra_inputs node))
-        (Binarymap.mkDict String.compare) records
-    val guards = List.foldl (fn ((path, reason), acc) => Binarymap.insert (acc, path, reason))
-      guards (List.concat (map generator_guards (Plan.analysis_packages (Plan.analysis_state plan))))
+        fun generator path = (display_path (absolute (Path.concat (dir, path))), "generator_changed")
+        val generators = map generator (List.concat (map paths (HolbuildProject.package_generators package)))
+      in
+        if Path.isAbsolute manifest then (display_path manifest, "manifest_changed") :: generators
+        else generators
+      end
     val physical_root = OS.FileSys.fullPath source_root
     fun resolved_path path =
       SOME (path_from physical_root (OS.FileSys.fullPath (absolute path)))
@@ -227,7 +231,7 @@ fun render_tables tc project options plan theory_key keys entry_plan =
         if err = Posix.Error.noent orelse err = Posix.Error.notdir then NONE else raise error
     fun guard_target (path, reason, table) =
       case resolved_path path of
-          SOME target => if target = path then table else Binarymap.insert (table, target, reason)
+          SOME target => Binarymap.insert (table, target, reason)
         | NONE => table
     fun guard_alias ((_, {path, ...} : Records.file, _), table) =
       case resolved_path path of
@@ -237,9 +241,18 @@ fun render_tables tc project options plan theory_key keys entry_plan =
               let val reason = "source_alias_changed"
               in Binarymap.insert (Binarymap.insert (table, path, reason), target, reason) end
         | NONE => table
-    val aliases = List.foldl guard_alias (Binarymap.mkDict String.compare) inputs
-    val guards = Binarymap.foldl (fn (path, reason, table) =>
-      guard_target (path, reason, Binarymap.insert (table, path, reason))) aliases guards
+    fun guard_input ({path, ...} : Records.file, table) =
+      let val reason = "extra_input_changed"
+      in guard_target (path, reason, Binarymap.insert (table, path, reason)) end
+    fun guard_package ((path, reason), table) =
+      let val table = Binarymap.insert (table, path, reason)
+      in guard_target (path, reason, table) handle OS.SysErr _ => table end
+    val packages = Plan.analysis_packages (Plan.analysis_state plan)
+    val guards = List.foldl guard_alias (Binarymap.mkDict String.compare) inputs
+    val guards = Vector.foldl (fn (node : Records.source, table) =>
+      List.foldl guard_input table (#extra_inputs node)) guards records
+    val guards = List.foldl guard_package guards
+      ((".holconfig.toml", "config_changed") :: List.concat (map package_guards packages))
     fun load_table ({key, modules, owners} : Descriptor.load_index) =
       let fun rows entries = Schema.array (map (fn (name, row) => string_array [name, row]) entries)
       in Schema.object [JSON.json_string_field "key" key, Schema.field "modules" (rows modules),
@@ -258,6 +271,8 @@ fun render request tc theories project exact_key planned =
     val resolution = HolbuildCliProjectContext.resolution_for_toolchain tc
     val {git, rev} = hol_pin resolution project
     val theory_key = HolbuildRemoteBuild.action_toolchain_key tc exact_key
+    val analyser_key = HolbuildHolSharedCache.analyser_identity_for_holdir (#holdir tc)
+    val env_names = Binaryset.listItems (!HolbuildManifestUtil.path_env_names)
     val tables =
       case planned of
           NONE => [Schema.field "nodes" "[]", Schema.field "records" "[]", Schema.field "entry_sources" "[]",
@@ -268,6 +283,9 @@ fun render request tc theories project exact_key planned =
       ([JSON.json_string_field "minimum_version" HolbuildVersion.version,
         Schema.field "request" (string_array request),
         JSON.json_bool_field "pipeline_switch" (LocalBuild.pipeline_switched_on ()),
+        JSON.json_object_field "config_environment"
+          [Schema.field "names" (string_array env_names),
+           JSON.json_string_field "key" (config_environment_key env_names)],
         JSON.json_object_field "toolchain"
           [JSON.json_string_field "git" (HolbuildRemoteCacheConfig.node_identity git),
            JSON.json_string_field "rev" rev,
@@ -275,6 +293,7 @@ fun render request tc theories project exact_key planned =
            JSON.json_string_field "theory_key" theory_key,
            JSON.json_string_field "exact_key" exact_key,
            JSON.json_string_field "heap_runtime" (Proof.heap_runtime_identity ()),
+           JSON.json_string_field "analysis_key" analyser_key,
            JSON.json_string_field "base_state" (TC.file_hash (TC.base_state tc)),
            Schema.field "theories" (string_array theories)]] @ tables)
   end
@@ -466,6 +485,8 @@ fun incremental holdir flags request jobs path =
     val _ = if minimum_version = HolbuildVersion.version then () else fallback "planner_changed" ""
     val _ = if #request slice = request then () else fallback "request_changed" ""
     val _ = if #pipeline_switch slice = LocalBuild.pipeline_switched_on () then () else fallback "pipeline_changed" ""
+    val {names, key} = #config_environment slice
+    val _ = if key = config_environment_key names then () else fallback "config_changed" ""
     val paths = modified_paths guards changes
     val kernel_variant = HolbuildCliProjectContext.command_kernel flags
     val chosen = acquire NONE holdir {git = #git base_tc, rev = #rev base_tc, kernel_variant = kernel_variant}
@@ -474,7 +495,8 @@ fun incremental holdir flags request jobs path =
     val theory_key = HolbuildRemoteBuild.action_toolchain_key tc exact
     val _ =
       if exact = #exact_key base_tc andalso theory_key = #theory_key base_tc andalso
-         Proof.heap_runtime_identity () = #runtime base_tc then ()
+         Proof.heap_runtime_identity () = #runtime base_tc andalso
+         HolbuildHolSharedCache.analyser_identity_for_holdir chosen = #analysis_key base_tc then ()
       else fallback "toolchain_changed" ""
     val _ = Deps.set_analyser_jobs (getOpt (jobs, HolbuildCliProjectContext.default_jobs ()))
     val hashes = refresh_sources tc paths (List.mapPartial #facts records @ entry_sources)

@@ -111,13 +111,14 @@ def plan(file):
     assert len(lines) == 1, lines
     graph = json.loads(lines[0])
     assert set(graph) == {"api_version", "type", "minimum_version", "toolchain", "request",
-                          "nodes", "records", "entry_sources", "guards", "load_index", "pipeline_switch"}
+                          "nodes", "records", "entry_sources", "guards", "load_index", "pipeline_switch", "config_environment"}
     assert graph["api_version"] == 2 and graph["type"] == "plan"
     assert re.fullmatch(r"\d+\.\d+\.\d+", graph["minimum_version"])
     toolchain = graph["toolchain"]
-    assert set(toolchain) == {"git", "rev", "kernel", "theory_key", "exact_key", "base_state", "heap_runtime", "theories"}
+    assert set(toolchain) == {"git", "rev", "kernel", "theory_key", "exact_key", "base_state", "heap_runtime",
+                              "analysis_key", "theories"}
     assert toolchain["theories"] == theories
-    for name in ("theory_key", "exact_key", "base_state"):
+    for name in ("theory_key", "exact_key", "base_state", "analysis_key"):
         assert re.fullmatch(r"[0-9a-f]{64}", toolchain[name])
     nodes = graph["nodes"]
     records = {row["key"]: row for row in graph["records"]}

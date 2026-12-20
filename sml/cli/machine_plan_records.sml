@@ -10,13 +10,14 @@ structure HolbuildMachinePlanRecords : sig
      descriptor : string option, preloads : string list, libraries : string list,
      run_contract : string, target : bool, edges : int list, pipeline : bool,
      proof_timeout : real option, extra_outputs : string list, require_trace : bool}
-  type toolchain = {git : string, rev : string, exact_key : string, theory_key : string, runtime : string}
+  type toolchain =
+    {git : string, rev : string, exact_key : string, theory_key : string, runtime : string, analysis_key : string}
   datatype change = Modified of string | Added of string | Deleted of string
   type ancestor = {key : string, input_key : string, edges : string list option}
   type guard = {path : string, reason : string}
   type slice =
     {minimum_version : string, request : string list, toolchain : toolchain, pipeline_switch : bool,
-     changes : change list,
+     config_environment : {names : string list, key : string}, changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
      boundary : ancestor list, libraries : (string * string) list}
   val version : int
@@ -50,13 +51,14 @@ struct
      descriptor : string option, preloads : string list, libraries : string list,
      run_contract : string, target : bool, edges : int list, pipeline : bool,
      proof_timeout : real option, extra_outputs : string list, require_trace : bool}
-  type toolchain = {git : string, rev : string, exact_key : string, theory_key : string, runtime : string}
+  type toolchain =
+    {git : string, rev : string, exact_key : string, theory_key : string, runtime : string, analysis_key : string}
   datatype change = Modified of string | Added of string | Deleted of string
   type ancestor = {key : string, input_key : string, edges : string list option}
   type guard = {path : string, reason : string}
   type slice =
     {minimum_version : string, request : string list, toolchain : toolchain, pipeline_switch : bool,
-     changes : change list,
+     config_environment : {names : string list, key : string}, changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
      boundary : ancestor list, libraries : (string * string) list}
 
@@ -202,17 +204,32 @@ struct
 
   fun read_slice path : slice =
     let
-      val json = JSONParser.parseFile path
-        handle Fail message => bad message
-             | IO.Io _ => bad ("cannot read " ^ path)
+      fun read () =
+        let
+          val input = JSONParser.openFile path
+          fun complete () =
+            let
+              val value = JSONParser.parse input
+              val (tail, _) = valOf (!input)
+              val _ = if CharVector.all Char.isSpace (#1 (TextIO.StreamIO.inputAll tail)) then ()
+                      else raise Fail "unexpected text after base slice"
+            in value end
+        in
+          (complete () before JSONParser.close input)
+          handle error => (JSONParser.close input; raise error)
+        end
+      val json = read () handle Fail message => bad message | IO.Io _ => bad ("cannot read " ^ path)
       val get = member json
       val _ = if integer (get "api_version") = version then () else bad "unsupported api_version"
       val tc = member (get "toolchain")
+      val env = member (get "config_environment")
     in
       {minimum_version = text (get "minimum_version"), request = texts (get "request"),
        toolchain = {git = text (tc "git"), rev = text (tc "rev"), exact_key = digest (tc "exact_key"),
-                    theory_key = digest (tc "theory_key"), runtime = digest (tc "heap_runtime")},
+                    theory_key = digest (tc "theory_key"), runtime = digest (tc "heap_runtime"),
+                    analysis_key = digest (tc "analysis_key")},
        pipeline_switch = boolean (get "pipeline_switch"),
+       config_environment = {names = texts (env "names"), key = digest (env "key")},
        changes = map parse_change (array (get "changes")), guards = map parse_guard (array (get "guards")),
        entry_sources = map parse_facts (array (get "entry_sources")),
        records = map parse_source (array (get "records")), nodes = map parse_theory (array (get "nodes")),

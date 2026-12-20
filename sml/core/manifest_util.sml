@@ -232,8 +232,7 @@ fun env_value context name =
   if name = "" then die (context ^ " contains empty environment variable reference")
   else case OS.Process.getEnv name of
            SOME value =>
-             ((case !checkout_state of ReadFacts _ => path_env_names := Binaryset.add (!path_env_names, name) | _ => ());
-              value)
+             (path_env_names := Binaryset.add (!path_env_names, name); value)
          | NONE => die (context ^ " references unset environment variable " ^ name)
 
 fun expand_env context text =
