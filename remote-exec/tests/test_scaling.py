@@ -751,6 +751,7 @@ def host_report(host_id: str, cpu_idle_pct: float | None, rank: int = 0) -> dict
         "memory_short": report.memory_short,
         "rank": report.rank,
         "disk_free": report.disk_free,
+        "preparation_charge": report.preparation_charge,
     }
 
 
