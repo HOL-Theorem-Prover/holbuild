@@ -699,34 +699,40 @@ local
              P.join ["file", "1", path, "deps", "headers", "boundaries-recovering", "terminations-strict",
                      "proof-ir-plans", "declarations"], "end"]
         end
-      val {output, response, ...} =
+      val outcome as {output, stderr, response, ...} =
         run_analyser_prepared {analyser = analyser, prepare_request = prepare, capture_stderr = true}
-    in
-      case response of
-          NONE => NONE
-        | SOME text =>
-            let
-              fun collect (row, (deps, spans)) =
-                if List.exists (fn tag => String.isPrefix tag row)
-                     ["boundary ", "termination ", "begin-proof-ir ", "parse-error ",
-                      "terminations-error ", "declaration ", "line-pragma "] then
-                  (deps, diagnostics_path (!staged) "" (P.split row) :: spans)
-                else if String.isPrefix "proof-step " row orelse String.isPrefix "end-proof-ir " row then
-                  (deps, spans)
-                else (row :: deps, spans)
-              val (deps, spans) = List.foldl collect ([], []) (HolbuildKVCodec.lines text)
-              val deps = rev deps
-              val result = dependencies source_path deps
-              val path = entry_path key
-              val _ = (ensure_parent path;
-                HolbuildFileUtil.write_text_atomic path (HolbuildKVCodec.render (key :: deps) ^ payload (rev spans)))
-                handle IO.Io _ => () | OS.SysErr _ => ()
+      fun rebase text =
+        let
+          val path = !staged
+          fun replace remaining acc =
+            let val (prefix, rest) = Substring.position path remaining
             in
-              HolbuildBoundedOutput.print output;
-              SOME result
+              if Substring.isEmpty rest then String.concat (rev (Substring.string prefix :: acc))
+              else replace (Substring.triml (size path) rest) (source_path :: Substring.string prefix :: acc)
             end
+        in replace (Substring.full text) [] end
+      val _ = HolbuildBoundedOutput.print (rebase output)
+      val text = case response of
+          NONE => raise Error (rebase (analyser_failure outcome))
+        | SOME text => (HolbuildBoundedOutput.text (TextIO.stdErr, rebase stderr); text)
+      fun collect (row, (deps, spans)) =
+        if List.exists (fn tag => String.isPrefix tag row)
+             ["boundary ", "termination ", "begin-proof-ir ", "parse-error ",
+              "terminations-error ", "declaration ", "line-pragma "] then
+          (deps, diagnostics_path (!staged) "" (P.split row) :: spans)
+        else if String.isPrefix "proof-step " row orelse String.isPrefix "end-proof-ir " row then
+          (deps, spans)
+        else (row :: deps, spans)
+      val (deps, spans) = List.foldl collect ([], []) (HolbuildKVCodec.lines text)
+      val deps = rev deps
+      val result = dependencies source_path deps
+      val path = entry_path key
+      val _ = (ensure_parent path;
+        HolbuildFileUtil.write_text_atomic path (HolbuildKVCodec.render (key :: deps) ^ payload (rev spans)))
+        handle IO.Io _ => () | OS.SysErr _ => ()
+    in
+      result
     end
-    handle Error _ => NONE | IO.Io _ => NONE | OS.SysErr _ => NONE
 in
 
 fun cached_theory_analysis source_hash source_path =
@@ -748,9 +754,8 @@ fun analyse_edited_theory {source_path, source_hash, source_text} =
     case cached of
         SOME analysis => analysis
       | NONE =>
-          case Option.mapPartial (fn analyser => analyse_full analyser source_path source_text key)
-                                 (current_analyser_path ()) of
-              SOME analysis => analysis
+          case current_analyser_path () of
+              SOME analyser => analyse_full analyser source_path source_text key
             | NONE => regular ()
   end
 

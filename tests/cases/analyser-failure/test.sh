@@ -148,6 +148,16 @@ val _ = (D.extract "AScript.sml"; raise Fail "parser error accepted")
   handle D.Error text => assert "parser error retained" (contains text "parse-error");
 val _ = count 1;
 
+val _ = reset "killed";
+val fresh_script = "Theory Fresh\n";
+val _ = (D.analyse_edited_theory
+           {source_path = "FreshScript.sml", source_text = fresh_script,
+            source_hash = HolbuildHash.string_sha256 fresh_script};
+         raise Fail "combined analysis accepted a killed analyser")
+  handle D.Error text => assert "combined analysis retains failure"
+    (contains text "exit status 137" andalso contains text "helper stderr");
+val _ = count 3;
+
 (* The runner starts with no cgroup support, also covering non-Linux hosts. *)
 val _ = assert "absent cgroups supported" (contains (#pressure failed) "unavailable");
 val _ = write "group/memory.events" "oom 7\noom_kill 3\n";
