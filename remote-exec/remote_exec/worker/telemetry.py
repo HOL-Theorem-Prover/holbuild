@@ -438,6 +438,7 @@ class HostReport:
     memory_short: bool
     rank: int
     disk_free: int
+    preparation_charge: int = 0
 
 
 class HostTelemetry:
@@ -483,6 +484,7 @@ class HostTelemetry:
             memory.foreground().shortfall(self.charge) is not None,
             self.rank,
             disk_free,
+            preparation_charge=0 if memory.preparation is None else memory.preparation.bytes,
         )
 
 

@@ -1153,27 +1153,45 @@ async def test_edit_can_use_the_other_memory_budget(http, cache, short_kind: str
 
 
 @pytest.mark.parametrize("kind", ["ordinary", "check"])
-async def test_edit_target_below_worker_memory_floor_refuses_at_submission(http, cache, kind: str) -> None:
+@pytest.mark.parametrize(("preparation_charge", "can_claim"), [(0, False), (1 << 30, False), (3 << 30, True)])
+async def test_edit_target_below_memory_floor_can_claim_if_preparation_can_yield(
+    http,
+    cache,
+    kind: str,
+    preparation_charge: int,
+    can_claim: bool,
+) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "seed", checkout=checkout)
-    if kind == "check":
-        assert (await call_claim(http, worker="source-worker")).status_code == 204
-    assert (
-        await http.post(
+
+    async def claim_at_floor(worker_kind: str) -> httpx.Response:
+        charge = preparation_charge if worker_kind == "ordinary" else 0
+        report = replace(
+            make_host_report("saver", mem_available=4 << 30, reserved=charge),
+            preparation_charge=charge,
+        )
+        return await http.post(
             "/v1/call-work/claim",
             json={
                 "tier": "standard",
-                "worker": "source-worker" if kind == "ordinary" else "check-worker",
-                "host": asdict(make_host_report("saver", mem_available=4 << 30, reserved=0)),
-                "kind": kind,
-                "host_workers": 32 if kind == "check" else None,
+                "worker": f"{worker_kind}-worker",
+                "host": asdict(report),
+                "kind": worker_kind,
+                "host_workers": 32 if worker_kind == "check" else None,
                 "accept_calls": True,
-                "accept_edits": True,
+                "accept_edits": worker_kind == kind,
             },
             headers=WORKER,
         )
-    ).status_code == 204
+
+    if kind == "check":
+        assert (await claim_at_floor("ordinary")).status_code == 204
+    assert (await claim_at_floor(kind)).status_code == 204
     call_id = await start_call(http, edit_request(point, checkout))
+    if can_claim:
+        lease = await claim_at_floor(kind)
+        assert lease.status_code == 200 and lease.json()["call_id"] == call_id
+        return
     receipt = await http.get(f"/v1/calls/{call_id}/receipt", headers=CLIENT)
     assert receipt.status_code == 200 and receipt.json()["detail"] == "target_short"
     assert receipt.json()["attempts"] == []

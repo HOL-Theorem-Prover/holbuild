@@ -310,10 +310,12 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(
     assert not wait_for_host_report(loop.coordinator.host, for_call=True).memory_short
     assert h.memory.memory().shortfall(3 * GIB) is not None
     h.memory.available(5 * GIB)
-    assert wait_for_host_report(loop.coordinator.host, for_call=True).mem_available == 5 * GIB
+    report = wait_for_host_report(loop.coordinator.host, for_call=True)
+    assert report.mem_available == 5 * GIB and report.preparation_charge == 3 * GIB
     check = HostTelemetry(str(h.root / "cooperate-check"), 3 * GIB, checks_only=True)
     check_report = wait_for_host_report(check, for_call=True)
     assert check_report.mem_available == 5 * GIB and check_report.reserved == 0
+    assert check_report.preparation_charge == 0
     h.memory.available(40 * GIB)
     began = time.monotonic()
     wait_for_memory(str(h.memory.dir), 3 * GIB)

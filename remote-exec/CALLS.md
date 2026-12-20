@@ -153,6 +153,11 @@ worker. An unclaimed edit expires after that window. A worker's
 memory refusal also ends the edit with `unavailable`. Clients can use the
 ordinary build path in these cases.
 
+A fresh ordinary host report carries the charge of a held preparation
+lease separately from measured `mem_available`. An edit may claim below the
+memory floor if reclaiming the lease could bring it up to the floor.
+The worker checks actual headroom when admitting the edit.
+
 The receipt contains `call_id`, `state` and `outcome` (as in the follow tail),
 the accepted edit `verdict`, the registered `input_key` and `spec_sha256`,
 the saved-state `target_host` and the `answering_host` of the accepted
