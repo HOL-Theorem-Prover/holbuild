@@ -1845,20 +1845,34 @@ async def test_worker_reports_source_unavailable(
         worker.close()
 
 
+async def check_edit_tail(reaper: Reaper, tail: Path, stop: Path, *, ready: bool) -> None:
+    scratch = Path(tail.read_text())
+    if ready:
+        assert reaper.busy() and (scratch / "request").is_file()
+        assert not list(tail.with_name("memory").glob("pending-start-*"))
+        stop.touch()
+        await asyncio.to_thread(reaper.stop)
+    else:
+        assert reaper.running is None
+    assert not scratch.exists()
+
+
 @pytest.mark.parametrize(
     ("version", "goal_differences", "edit_driver", "scan_requested", "handoff"),
     [
-        ("0.15.78", "", False, False, False),
-        ("0.15.79", "", True, False, False),
-        ("0.15.89", "", True, False, False),
-        ("0.15.89", "false", True, False, False),
-        ("0.15.89", "true", False, False, False),
-        ("0.15.90", "true", True, False, False),
-        ("0.15.89", "", False, True, False),
-        ("0.15.89", "true", False, True, False),
-        ("0.15.90", "", True, True, False),
-        ("0.15.90", "true", True, True, False),
-        ("0.15.90", "", True, False, True),
+        ("0.15.78", "", False, False, ""),
+        ("0.15.79", "", True, False, ""),
+        ("0.15.89", "", True, False, ""),
+        ("0.15.89", "false", True, False, ""),
+        ("0.15.89", "true", False, False, ""),
+        ("0.15.90", "true", True, False, ""),
+        ("0.15.89", "", False, True, ""),
+        ("0.15.89", "true", False, True, ""),
+        ("0.15.90", "", True, True, ""),
+        ("0.15.90", "true", True, True, ""),
+        ("0.15.90", "", True, False, "passed"),
+        ("0.15.90", "", True, False, "failed_ready"),
+        ("0.15.90", "", True, False, "failed_pending"),
     ],
 )
 async def test_edit_worker_reserves_memory_before_relaying_result(
@@ -1873,7 +1887,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     goal_differences: str,
     edit_driver: bool,
     scan_requested: bool,
-    handoff: bool,
+    handoff: str,
 ) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "edit", checkout=checkout)
@@ -1911,6 +1925,10 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     if handoff:
         action_lock.touch()
         monkeypatch.setenv("HOLBUILD_TEST_CALL_TAIL", str(tail))
+        monkeypatch.setenv("HOLBUILD_TEST_CALL_HANDOFF", handoff)
+        failed = Point(call_id, str(claim.attempt_token), "edit", file=digest)
+        handle = failed.request("fixture").splitlines()[1].removeprefix("handle=")
+        monkeypatch.setenv("HOLBUILD_TEST_CALL_HANDLE", handle if handoff.startswith("failed") else "")
     if version != "0.15.78":
         driver = Path(proof_call_driver.baked_root) / f"v{version}/bin/holbuild"
         driver.parent.mkdir(parents=True)
@@ -1943,21 +1961,29 @@ with socket.socket(socket.AF_UNIX) as bridge:
         action_lock = Path(tail).with_name("action.lock").open("a")
         fcntl.lockf(action_lock, fcntl.LOCK_EX)
         emit("edit-build", json.dumps({"input_key": fields["action"], "spec_sha256": "f" * 64}).encode())
-    emit("edit-result", json.dumps({
-        "verdict": "passed", "action": fields["action"], "file": fields["file"],
+    handle = os.environ.get("HOLBUILD_TEST_CALL_HANDLE")
+    handoff = os.environ.get("HOLBUILD_TEST_CALL_HANDOFF")
+    verdict = {
+        "verdict": "failed" if handle else "passed", "action": fields["action"], "file": fields["file"],
         "record": fields["record"], "prepare": False, "detail": "", "execution_rows": "",
         "statistics": {"phases_ms": {"admit": 1}, "executions": 0},
-    }).encode())
+    }
+    if handle:
+        verdict["handles"] = [handle]
+    emit("edit-result", json.dumps(verdict).encode())
     if tail:
-        emit("edit-publication", json.dumps({
-            "action": fields["action"], "status": "not_stored", "error": "fixture", "phases_ms": {},
-        }).encode())
+        if not handle:
+            emit("edit-publication", json.dumps({
+                "action": fields["action"], "status": "not_stored", "error": "fixture", "phases_ms": {},
+            }).encode())
+        elif handoff == "failed_ready":
+            emit("edit-probes-ready", b"")
         action_lock.close()
         Path(tail).write_text(os.getcwd())
     emit("status", b"completed")
     if tail:
         stop = Path(tail).with_name("stop-tail")
-        deadline = monotonic() + 20
+        deadline = monotonic() + (4 if handoff == "failed_pending" else 20)
         while not stop.exists() and monotonic() < deadline:
             sleep(0.01)
         assert Path("request").is_file()
@@ -1985,23 +2011,18 @@ with socket.socket(socket.AF_UNIX) as bridge:
             reaper=reaper,
         )
         rows = await follow(http, call_id)
-        if handoff:
-            assert reaper is not None and reaper.busy()
-            scratch = Path(tail.read_text())
-            assert (scratch / "request").is_file()
-            assert not list((tmp_path / "memory").glob("pending-start-*"))
-            frame, publication, terminal = rows
-            assert publication["frame"]["kind"] == "edit-publication"
-            assert terminal["state"] == "done"
-            stop_tail.touch()
-            await asyncio.to_thread(reaper.stop)
-            assert not scratch.exists()
-            rows = [frame, terminal]
+        if reaper is not None:
+            await check_edit_tail(reaper, tail, stop_tail, ready=handoff != "failed_pending")
+            if handoff == "passed":
+                frame, publication, terminal = rows
+                assert publication["frame"]["kind"] == "edit-publication"
+                rows = [frame, terminal]
         if edit_driver:
             frame, terminal = rows
             assert frame["frame"]["kind"] == "edit-result"
             verdict = json.loads(b64decode(frame["frame"]["content"]))
-            assert (verdict["verdict"], verdict["file"]) == ("passed", digest)
+            expected_verdict = "failed" if handoff.startswith("failed") else "passed"
+            assert (verdict["verdict"], verdict["file"]) == (expected_verdict, digest)
             assert terminal["state"] == "done"
         else:
             (terminal,) = rows

@@ -30,7 +30,7 @@ val _ = Actions.publish_probe_point store family publish_chain {restored = [], d
 val _ = OS.FileSys.remove module_path;
 
 val handle_line = String.concatWith "\t" ["state=saved", "point=" ^ point, "gen=" ^ point];
-val _ = HolbuildRemoteCallState.publish (Cache.remote url) tc
+val _ = HolbuildRemoteCallState.publish false (Cache.remote url) tc
   {store = store, family = family, handles = [handle_line], stop = fn () => ()};
 val receiver = Cache.remote url;
 val restored = OS.Path.concat (tmp, "restored-probe-store");

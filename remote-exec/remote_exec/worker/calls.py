@@ -114,7 +114,7 @@ class _Attempt:
         self.phase_ms: dict[str, int] | None = None
         self.detail: str | None = None
         self.edit_result_at: float | None = None
-        self.edit_publication_ready = False
+        self.edit_ready = False
 
     def driver_refusal(self, release: str) -> FinishOutcome | None:
         if not RELEASE.fullmatch(release):
@@ -209,12 +209,14 @@ class _Attempt:
             self.edit_result_at = time.monotonic()
             # The coordinator has already validated this frame and committed it.
             match cast(JsonValue, json.loads(content)):
+                case {"verdict": "failed", "handles": [_, *_]}:
+                    self.edit_ready = False
                 case {"verdict": "failed" | "declined"}:
-                    self.edit_publication_ready = True
+                    self.edit_ready = True
                 case _:
-                    self.edit_publication_ready = False
-        elif kind == "edit-publication":
-            self.edit_publication_ready = True
+                    self.edit_ready = False
+        elif kind in {"edit-publication", "edit-probes-ready"}:
+            self.edit_ready = True
 
     def terminal(self, status: bytes) -> FinishOutcome:
         match status.split(b" ", 1):
@@ -464,7 +466,7 @@ class _Driver:
             attempt.claim.previous_source is None
             or reaper is None
             or result_at is None
-            or not attempt.edit_publication_ready
+            or not attempt.edit_ready
             or attempt.cancelled
             or attempt.stopping_at is not None
             or lease.check()
