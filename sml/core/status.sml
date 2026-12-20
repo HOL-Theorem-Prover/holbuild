@@ -310,7 +310,8 @@ fun without_source_excerpts detail =
   end
 
 fun classify_failure message =
-  if String.isSubstring "tactic timed out" message then "tactic_timeout"
+  if String.isSubstring "tactic timed out" message orelse
+     String.isSubstring "tactic stopped by the work limit" message then "tactic_timeout"
   else if String.isSubstring "termination condition goal" message orelse
           String.isSubstring "\ntermination: " message orelse String.isPrefix "termination: " message then
     "termination_failure"

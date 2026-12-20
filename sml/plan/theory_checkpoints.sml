@@ -54,6 +54,9 @@ structure HolbuildTheoryCheckpoints : sig
   | DeferResume of {label: string, theorem: string}
   | Inline
   type termination = termination
+  (* build --work-limit: the words an ordinary step may allocate and the
+     stack size any timed step may reach. *)
+  type work_limit = {stack: LargeInt.int, words: LargeInt.int}
   exception Error of string
   val file_pragma: string -> string
   val generated_code_pragma: string -> string
@@ -73,14 +76,16 @@ structure HolbuildTheoryCheckpoints : sig
      source_name: string,
      start_offset: int,
      tactic_timeout: real option,
-     termination_repl: string option, terminations: termination list, timeout_marker: string option, trace_all: bool} -> string
+     termination_repl: string option, terminations: termination list, timeout_marker: string option, trace_all: bool,
+     work_limit: work_limit option} -> string
   val runtime_reinstall_prelude:
    {checkpoint_enabled: bool,
      checkpoint_seconds: real,
      context_checkpoints: bool,
      heavy_tactic_timeout: real option,
      share_failed_prefix: bool,
-     tactic_timeout: real option, termination_repl: string option, timeout_marker: string option, trace_all: bool} -> string
+     tactic_timeout: real option, termination_repl: string option, timeout_marker: string option, trace_all: bool,
+     work_limit: work_limit option} -> string
   val save_context_line: bool -> {context_ok: string, context_path: string, label: string} -> string
   val skip_comment: string -> int -> int
   val skip_comment_bounded: string -> int -> int -> int
@@ -89,6 +94,8 @@ structure HolbuildTheoryCheckpoints : sig
   val starts_with_bounded: string -> int -> int -> string -> bool
 end =
 struct
+
+type work_limit = {stack: LargeInt.int, words: LargeInt.int}
 
 type boundary = boundary
 type checkpoint = checkpoint
@@ -245,7 +252,12 @@ fun declaration_timing_prelude timeout_marker =
      "val _ = HolbuildProbePoints.load (Option.map OS.Path.dir (" ^ option_string_sml timeout_marker ^ "));",
      "val _ = OS.Process.atExit HolbuildProbePoints.finish_declarations;"]
 
-fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all} =
+fun work_limit_install_lines NONE = []
+  | work_limit_install_lines (SOME {words, stack} : work_limit option) =
+      ["val _ = HolbuildProofRuntime.install_work_limit {words = " ^ LargeInt.toString words ^
+       ", stack = " ^ LargeInt.toString stack ^ "};"]
+
+fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, work_limit} =
   ["val _ = HolbuildProofRuntime.install {checkpoint_enabled = " ^
      (if checkpoint_enabled then "true" else "false") ^
      ", context_checkpoints = " ^ (if context_checkpoints then "true" else "false") ^
@@ -257,7 +269,8 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
      ", termination_repl = " ^ option_string_sml termination_repl ^
      ", plan_theorem = NONE : string option" ^
      ", trace_all = " ^ (if trace_all then "true" else "false") ^
-     ", plan_only_marker = NONE : string option};"]
+     ", plan_only_marker = NONE : string option};"] @
+  work_limit_install_lines work_limit
 
 (* A process resuming from a heap that holds the save runtime starts its
    share of the theory's CPU time here, as loading checkpoint_save_runtime.sml
@@ -372,7 +385,7 @@ datatype deferral =
    after the script has run, where later bindings would shadow the
    theorem's; a theorem without them is not deferred, nor is a group with
    a block without them (build_exec's checkpoint_deferral). *)
-fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas}, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, runtime_installed, defer} :
+fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas}, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, trace_all, work_limit, runtime_installed, defer} :
                 {source : string, source_name : string, start_offset : int, checkpoints : checkpoint list,
                  declaration_checkpoints : declaration_checkpoint list,
                  terminations : termination list, declarations : declaration_scan, probe_points : bool, save_checkpoints : bool,
@@ -382,6 +395,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  timeout_marker : string option,
                  termination_repl : string option,
                  trace_all : bool,
+                 work_limit : work_limit option,
                  runtime_installed : bool,
                  defer : checkpoint -> deferral}) =
   let
@@ -434,7 +448,8 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
        heavy_tactic_timeout = heavy_tactic_timeout,
        timeout_marker = timeout_marker,
        termination_repl = termination_repl,
-       trace_all = trace_all}
+       trace_all = trace_all,
+       work_limit = work_limit}
     val proof_runtime =
       probe_points orelse not (null active_checkpoints andalso null active_terminations) orelse
       (not (null spans) andalso not (null active_declaration_checkpoints))

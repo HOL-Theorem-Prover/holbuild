@@ -616,7 +616,7 @@ fun commit_speculative dat_hash_cache (options : ProofSetup.build_options) proje
     TheoryCache.write_local_theory_manifests plan node generated_metadata;
     Base.remove_tree stage_root;
     Checkpoints.invalidate_cached_file_hash dat_hash_cache data_path;
-    TheoryActions.write_metadata (#emit_output_hashes options) policy (ProofSetup.tactic_timeout policy) project plan keys
+    TheoryActions.write_metadata (#emit_output_hashes options) policy (ProofSetup.recorded_proof_timeout policy) project plan keys
       input_key toolchain_key node;
     TheoryCache.cache_trace ("pipeline: committed: " ^ logical)
   end
@@ -796,7 +796,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
         | NONE =>
       (build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node;
        invalidate_node_dat_hash ();
-       TheoryActions.write_metadata (#emit_output_hashes options) policy (ProofSetup.tactic_timeout policy)
+       TheoryActions.write_metadata (#emit_output_hashes options) policy (ProofSetup.recorded_proof_timeout policy)
          project plan keys input_key toolchain_key node;
        HolbuildStatus.Built)
     (* The metadata goes before the outputs are replaced, so outputs of an
@@ -1678,13 +1678,14 @@ fun speculative_action root plan keys toolchain_key view key node : Base.theory_
 
 (* A pipelined attempt keeps promote_preload: under check, a theory built
    ahead or outlined first loads the same ancestors as its plain build. *)
-fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout, heavy_tactic_timeout, promote_preload, checkpoint_saves, ...}) =
+fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout, heavy_tactic_timeout, promote_preload, checkpoint_saves, work_limit, ...}) =
   ProofSetup.CheckpointPolicy {checkpoint = false, theorem_checkpoints = false, checkpoint_saves = checkpoint_saves, checkpoint_target = false,
                     checkpoint_seconds = ProofSetup.default_checkpoint_seconds, proof_steps = proof_steps,
                     tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
                     trace_steps = false, repl_on_failure = false, trknl = false,
-                    promote_preload = promote_preload, check_only = false, probe_points = false}
+                    promote_preload = promote_preload, check_only = false, probe_points = false,
+                    work_limit = work_limit}
 
 (* An exec-action's checkpoint tree starts empty and is emptied after it,
    so a checkpoint nothing shares would only cost the child time: under
@@ -1693,14 +1694,15 @@ fun speculative_policy (ProofSetup.CheckpointPolicy {proof_steps, tactic_timeout
 fun unshared_checkpoints_policy save_heap
       (ProofSetup.CheckpointPolicy {checkpoint, checkpoint_saves, checkpoint_target, checkpoint_seconds,
          proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure,
-         trknl, promote_preload, check_only, probe_points, ...}) =
+         trknl, promote_preload, check_only, probe_points, work_limit, ...}) =
   ProofSetup.CheckpointPolicy {checkpoint = checkpoint andalso save_heap, theorem_checkpoints = false,
                     checkpoint_saves = checkpoint_saves, checkpoint_target = checkpoint_target,
                     checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps,
                     tactic_timeout = tactic_timeout,
                     heavy_tactic_timeout = heavy_tactic_timeout,
                     trace_steps = trace_steps, repl_on_failure = repl_on_failure, trknl = trknl,
-                    promote_preload = promote_preload, check_only = check_only, probe_points = probe_points}
+                    promote_preload = promote_preload, check_only = check_only, probe_points = probe_points,
+                    work_limit = work_limit}
 
 fun signature_companion plan node =
   List.find

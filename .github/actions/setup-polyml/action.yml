@@ -10,6 +10,10 @@ inputs:
     description: 'Poly/ML git tag to use'
     required: false
     default: 'v5.9.2-seq19'
+  polyml-commit:
+    description: 'Poly/ML commit to build instead of the tag'
+    required: false
+    default: ''
 
 outputs:
   polyml-rev:
@@ -23,7 +27,8 @@ runs:
       id: version
       shell: bash
       run: |
-        rev=$(git ls-remote "${{ inputs.polyml-repo }}" refs/tags/${{ inputs.polyml-tag }} | cut -f1)
+        rev="${{ inputs.polyml-commit }}"
+        [ -n "$rev" ] || rev=$(git ls-remote "${{ inputs.polyml-repo }}" refs/tags/${{ inputs.polyml-tag }} | cut -f1)
         echo "polyml-rev=$rev" >> "$GITHUB_OUTPUT"
 
     - name: Cache Poly/ML
@@ -37,8 +42,10 @@ runs:
       if: steps.cache-polyml.outputs.cache-hit != 'true'
       shell: bash
       run: |
-        git clone -b "${{ inputs.polyml-tag }}" --depth 1 "${{ inputs.polyml-repo }}" polyml
+        git init -q polyml
         cd polyml
+        git fetch -q --depth 1 "${{ inputs.polyml-repo }}" "${{ steps.version.outputs.polyml-rev }}"
+        git checkout -q FETCH_HEAD
         ./configure --prefix=$HOME/polyml-install
         make
         make install

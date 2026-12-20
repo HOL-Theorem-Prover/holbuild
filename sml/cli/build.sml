@@ -90,13 +90,34 @@ fun plan_entries (tc : HolbuildToolchain.t) components index entries =
   time "entry_timeout.plan"
     (fn () => HolbuildBuildPlan.plan_targets components (#holdir tc) index entries)
 
+(* build --work-limit reads per-thread work counters from the toolchain's
+   Poly/ML; fail before building anything if it has none. *)
+fun require_work_counters tc =
+  let
+    val dir = HolbuildTempPath.temporary "work-counters"
+    val script = OS.Path.concat (dir, "probe.sml")
+    val argv = HolbuildToolchain.hol_subcommand_argv tc "run" @ ["--holstate", HolbuildToolchain.base_state tc, script]
+    fun probe () =
+      (HolbuildFileUtil.ensure_dir dir;
+       HolbuildFileUtil.write_text script
+         "val _ = (ignore (RunCall.rtsCallFull1 \"PolyThreadAllocation\" : unit -> unit);\n\
+         \         ignore (RunCall.rtsCallFast1 \"PolyThreadStackSize\" : unit -> unit);\n\
+         \         OS.Process.exit OS.Process.success)\n\
+         \  handle _ => OS.Process.exit OS.Process.failure;\n";
+       HolbuildToolchain.success (HolbuildToolchain.run_hol_in_dir_to_file dir argv (OS.Path.concat (dir, "probe.log"))))
+    val found = probe () before HolbuildBuildExecBase.remove_tree dir
+      handle e => (HolbuildBuildExecBase.remove_tree dir; raise e)
+  in
+    if found then () else raise Error "--work-limit needs a Poly/ML runtime with per-thread work counters"
+  end
+
 fun run_once mode tc cli_jobs prepared
     ({dry_run, watch, force, use_cache, skip_checkpoints,
       no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, trace_steps, repl_on_failure, retain_debug_artifacts,
       reachability, library_warnings, emit_output_hashes, allow_cache_timeout_discrepancy,
-      promote_preload, check_only, probes_may_follow}, targets) =
+      promote_preload, check_only, probes_may_follow, work_limit, work_stack_limit}, targets) =
   let
     val project =
       case prepared of
@@ -105,6 +126,11 @@ fun run_once mode tc cli_jobs prepared
     val resolution = Project.resolution_for_toolchain tc
     val saves_plan_record = case mode of UsePlan _ => false | _ => true
     val trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)
+    val work_limit =
+      Option.map (fn words => {words = words, stack = Option.getOpt (work_stack_limit, 1048576)}) work_limit
+    val work_limited = isSome work_limit
+    (* A work-limited build checks every step it runs and reuses nothing. *)
+    val (use_cache, skip_checkpoints) = (use_cache andalso not work_limited, skip_checkpoints orelse work_limited)
     val debug_proof_steps = trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse repl_on_failure orelse
                             proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
     val (skip_checkpoints, proof_steps) =
@@ -153,9 +179,22 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--check-only writes no proof traces; remove --trknl"
       else if check_only andalso repl_on_failure then
         raise Error "--check-only saves no checkpoints for a REPL to start from; remove --repl-on-failure"
-      else ()
+      else if isSome work_stack_limit andalso not work_limited then
+        raise Error "--work-stack-limit requires --work-limit"
+      else if not work_limited then ()
+      else if (case mode of BuildTargets => false | _ => true) then
+        raise Error "--work-limit works only for a local build"
+      else if not proof_steps then
+        raise Error "--work-limit requires proof steps; remove --skip-proof-steps"
+      else if tactic_timeout_set andalso not (isSome tactic_timeout) then
+        raise Error "--work-limit needs a time backstop; remove --tactic-timeout 0"
+      else if (case heavy_tactic_timeout of SOME NONE => true | _ => false) then
+        raise Error "--work-limit needs a time backstop; remove --heavy-tactic-timeout 0"
+      else if repl_on_failure orelse probes_may_follow orelse trknl then
+        raise Error "--work-limit does not support --repl-on-failure, --probes-may-follow or --trknl"
+      else require_work_counters tc
     val _ =
-      if proof_scope = HolbuildTacticTimeoutPolicy.ProofAll andalso
+      if proof_scope = HolbuildTacticTimeoutPolicy.ProofAll andalso not work_limited andalso
          (force <> HolbuildBuildExecProofSetup.ForceAll orelse use_cache) then
         HolbuildBuildExecBase.warn "proof-scope=all only checks actions that execute; up-to-date and cache-restored actions are not checked; use --force=full --no-cache for a full audit"
       else ()
@@ -165,6 +204,11 @@ fun run_once mode tc cli_jobs prepared
         val node_local = HolbuildTacticTimeoutPolicy.theory_timeouts project index plan
       in
         if not proof_steps then HolbuildTacticTimeoutPolicy.no_timeouts
+        else if work_limited then
+          HolbuildTacticTimeoutPolicy.backstop_timeouts
+            (if tactic_timeout_set then valOf tactic_timeout else 30.0)
+            (HolbuildTacticTimeoutPolicy.replace_timeouts
+               (default_node_timeouts proof_scope project index entry_plan plan) node_local)
         else if tactic_timeout_set then
           HolbuildTacticTimeoutPolicy.plan_timeouts proof_scope project plan tactic_timeout
         else HolbuildTacticTimeoutPolicy.replace_timeouts
@@ -193,7 +237,8 @@ fun run_once mode tc cli_jobs prepared
        allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy,
        trknl = trknl,
        restore_only = (case mode of RemoteExec {remote_only, ...} => remote_only | _ => false),
-       promote_preload = promote_preload}
+       promote_preload = promote_preload,
+       work_limit = work_limit}
     fun build_options_for index entry_plan plan targets checkpoints check_only_targets =
       build_options_with_timeouts targets checkpoints check_only_targets (resolve_node_timeouts index entry_plan plan)
     val prepared_stale = ref false

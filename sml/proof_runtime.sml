@@ -24,6 +24,14 @@ val share_failed_prefix_ref = ref false
 val tactic_timeout_ref = ref (NONE : real option)
 val heavy_tactic_timeout_ref = ref (NONE : real option)
 val tactic_timeout_marker_ref = ref (NONE : string option)
+
+(* Under build --work-limit, the words a timed step's worker may allocate
+   (twice as many for a heavy step) and the stack size it may reach, with
+   the runtime's per-thread counters. *)
+type work_limit = {words : LargeInt.int, stack : LargeInt.int,
+                   allocation : Thread.thread -> LargeInt.int,
+                   stack_size : Thread.thread -> LargeInt.int}
+val work_limit_ref = ref (NONE : work_limit option)
 val termination_repl_ref = ref (NONE : string option)
 val plan_theorem_ref = ref (NONE : string option)
 val trace_all_ref = ref false
@@ -234,14 +242,17 @@ fun print_hol_phases early =
       (if early then " failure-ready=1\n" else "\n"))
   end
 
-fun write_timeout_marker label seconds =
+fun write_marker text =
   case !tactic_timeout_marker_ref of
       NONE => ()
     | SOME path =>
         let val out = TextIO.openOut path
-        in HolbuildBoundedOutput.text (out, String.concat [label, "\t", Real.toString seconds, "\n"]);
+        in HolbuildBoundedOutput.text (out, text);
            TextIO.closeOut out
         end
+
+fun write_timeout_marker label seconds =
+  write_marker (String.concat [label, "\t", Real.toString seconds, "\n"])
 
 (* Minimal local string compiler used for proof-fragment compilation.  This is
    equivalent to the small quse_string helper holbuild previously loaded from
@@ -261,6 +272,23 @@ fun quse_string s =
 
 exception FunctionTimeout
 exception FunctionInterrupted
+
+datatype work_counter = AllocatedWords | StackWords
+
+(* A step's worker went over the work limit: the counter, its reading and
+   its limit. *)
+exception FunctionWorkLimit of work_counter * LargeInt.int * LargeInt.int
+
+fun over_work_limit ({words, stack, allocation, stack_size} : work_limit) thread =
+  let val size = stack_size thread
+  in
+    if size > stack then SOME (StackWords, size, stack)
+    else
+      let val allocated = allocation thread
+      in if allocated > words then SOME (AllocatedWords, allocated, words) else NONE end
+  end
+
+datatype wait_outcome = Completed | TimedOut | WorkStopped of work_counter * LargeInt.int * LargeInt.int
 
 datatype 'a timeout_result = TimeoutResult of 'a | TimeoutException of exn
 
@@ -305,7 +333,7 @@ val timeout_attrib_sync =
   [Thread.InterruptState Thread.InterruptSynch,
    Thread.EnableBroadcastInterrupt true]
 
-fun interruptkill worker =
+fun interruptkill polls worker =
   let
     open Thread
     val delay = Time.fromReal 0.01
@@ -316,13 +344,18 @@ fun interruptkill worker =
       else (Feedback.HOL_WARNING "HolbuildProofRuntime" "interruptkill" "thread killed";
             kill worker handle Thread _ => ())
   in
-    loop 100
+    loop polls
   end
 
 (* Local timeout helper adapted from HOL's smlTimeout.  Keeping this here avoids
    making holbuild's theorem runtime depend on src/AI/sml_inspection being built
-   into the shared HOL toolchain. *)
-fun timeout clock seconds f x =
+   into the shared HOL toolchain.
+   With a work limit, the waiter reads the worker's counters every 10 ms and
+   stops it once one is over; the worker checks its exact counts when the
+   step ends, so the verdict doesn't depend on when the waiter read them.
+   Its stack can grow once past the limit, so the counter shows the overrun,
+   but no further. *)
+fun timeout clock seconds work_limit f x =
   let
     val m = Mutex.mutex ()
     val curattrib = Thread.getAttributes ()
@@ -330,12 +363,33 @@ fun timeout clock seconds f x =
     val _ = Mutex.lock m
     val c = ConditionVar.conditionVar ()
     val resultref = ref NONE
+    fun checked result =
+      case Option.mapPartial (fn limit => over_work_limit limit (Thread.self ())) work_limit of
+          SOME stop => TimeoutException (FunctionWorkLimit stop)
+        | NONE => result
     fun worker_fun () =
-      (resultref := SOME (capture_execution clock f x);
+      (resultref := SOME (checked (capture_execution clock f x));
        Thread.setAttributes timeout_attrib_sync;
        Mutex.lock m; ConditionVar.signal c; Mutex.unlock m)
-    val worker = Thread.fork (worker_fun, timeout_attrib_async)
+    val worker_attrib =
+      case work_limit of
+          NONE => timeout_attrib_async
+        | SOME {stack, ...} => Thread.MaximumMLStack (SOME (LargeInt.toInt stack + 1)) :: timeout_attrib_async
+    val worker = Thread.fork (worker_fun, worker_attrib)
     fun stop_clock () = Option.app (fn ({stopped, ...} : execution_clock) => stopped := SOME (Time.now ())) clock
+    val deadline = Time.now () + Time.fromReal seconds
+    fun wait_polling limit =
+      let val next = Time.now () + Time.fromMilliseconds 10
+      in
+        if ConditionVar.waitUntil (c, m, if Time.< (next, deadline) then next else deadline) then Completed
+        else case over_work_limit limit worker of
+                 SOME stop => WorkStopped stop
+               | NONE => if Time.< (Time.now (), deadline) then wait_polling limit else TimedOut
+      end
+    fun wait_deadline () =
+      case work_limit of
+          NONE => if ConditionVar.waitUntil (c, m, deadline) then Completed else TimedOut
+        | SOME limit => wait_polling limit
     (* A broadcast Interrupt (heap exhausted) also reaches this waiter, whose
        wait reacquires m before raising.  Stop the worker and report the step
        as interrupted, like an Interrupt raised in the worker itself.
@@ -345,27 +399,41 @@ fun timeout clock seconds f x =
     fun wait_for_visit () =
       if isSome (!resultref) then true
       else (ConditionVar.wait (c, m); wait_for_visit ())
-    val completed =
-      (ConditionVar.waitUntil (c, m, Time.now () + Time.fromReal seconds) orelse
-       (HolbuildProbePoints.serving_visit () andalso wait_for_visit ()))
+    val outcome =
+      (case wait_deadline () of
+           TimedOut =>
+             if HolbuildProbePoints.serving_visit () andalso wait_for_visit () then Completed else TimedOut
+         | outcome => outcome)
       handle Interrupt =>
         (stop_clock ();
          Mutex.unlock m;
          Thread.setAttributes [Thread.InterruptState Thread.InterruptDefer];
-         interruptkill worker;
+         interruptkill 100 worker;
          Thread.setAttributes curattrib;
          raise FunctionInterrupted)
-    val _ = if completed then () else stop_clock ()
+    val _ = if outcome = Completed then () else stop_clock ()
     val _ = Mutex.unlock m
-    val _ = Thread.setAttributes curattrib
-    val _ = if completed then () else interruptkill worker
+    (* A worker stopped at the stack limit that catches its Interrupt keeps
+       hitting the limit, and the runtime warns on each, so it is killed
+       sooner. *)
+    val _ =
+      case (outcome, work_limit) of
+          (Completed, _) => Thread.setAttributes curattrib
+        | (_, NONE) => (Thread.setAttributes curattrib; interruptkill 100 worker)
+        | (_, SOME _) =>
+            (Thread.setAttributes [Thread.InterruptState Thread.InterruptDefer];
+             interruptkill (case outcome of WorkStopped (StackWords, _, _) => 5 | _ => 100) worker;
+             Thread.setAttributes curattrib)
     (* An Interrupt before the deadline didn't come from interruptkill. *)
     val result =
-      if not completed then TimeoutException FunctionTimeout
-      else case !resultref of
-          NONE => TimeoutException FunctionTimeout
-        | SOME (TimeoutException Interrupt) => TimeoutException FunctionInterrupted
-        | SOME r => r
+      case outcome of
+          TimedOut => TimeoutException FunctionTimeout
+        | WorkStopped stop => TimeoutException (FunctionWorkLimit stop)
+        | Completed =>
+            case !resultref of
+                NONE => TimeoutException FunctionTimeout
+              | SOME (TimeoutException Interrupt) => TimeoutException FunctionInterrupted
+              | SOME r => r
   in
     release_timeout result
   end
@@ -392,6 +460,18 @@ exception TacticInterrupted of string
 fun display_label label =
   String.translate (fn #"\n" => "\\n" | #"\t" => "\\t" | c => String.str c) label
 
+fun work_counter_name AllocatedWords = "words"
+  | work_counter_name StackWords = "stack"
+
+(* Not retried: the same step does the same work again. *)
+fun raise_work_limit label (counter, used, limit) =
+  (write_marker (String.concatWith "\t"
+     ["work-limit", work_counter_name counter, LargeInt.toString used, LargeInt.toString limit, display_label label] ^ "\n");
+   raise TacticTimeout (String.concat
+     ["holbuild work limit: ", label,
+      case counter of AllocatedWords => " allocated " | StackWords => " stack grew to ",
+      LargeInt.toString used, " words (limit ", LargeInt.toString limit, ")"]))
+
 fun active_theorem_name () =
   case !theorem_info_ref of
       SOME (_, name, _, _, _, _, _, _, _, _) => SOME name
@@ -409,6 +489,7 @@ fun retry_after_timeout label seconds first_attempt run x =
     val y = run x
       handle FunctionTimeout => raise_tactic_timeout label seconds
            | FunctionInterrupted => raise tactic_interrupted label
+           | FunctionWorkLimit stop => raise_work_limit label stop
   in
     HolbuildBoundedOutput.text (TextIO.stdErr,
       String.concat ["holbuild tactic timeout retry passed: ", display_label label,
@@ -418,17 +499,19 @@ fun retry_after_timeout label seconds first_attempt run x =
     y
   end
 
-(* The time budget of a step: NONE (untimed) when the step names a public
+datatype step_class = Untimed | Ordinary | Heavy
+
+(* The budget class of a step: untimed when the step names a public
    HolSmtLib tactic, whose solver run and proof replay can exceed any step
-   budget; the heavy budget when it names a long-running automation tactic:
+   budget; heavy when it names a long-running automation tactic:
    metis, whose proofs (e.g. those reconstructed from external provers) often
    need more than the default, or BV_DECIDE_TAC, a bit-vector decision
-   procedure that calls an external SAT solver and checks its proof; the
-   tactic timeout otherwise.
+   procedure that calls an external SAT solver and checks its proof;
+   ordinary otherwise.
    Names match under any structure qualifier, so re-exports count. Lower
    quotations first so HOL constants and string literals cannot accidentally
    change the budget. *)
-fun step_budget program =
+fun step_class program =
   let
     val untimed_names = ["GENERIC_SMT_TAC", "CVC_ORACLE_TAC", "CVC_TAC", "YICES_TAC",
                          "Z3_ORACLE_TAC", "Z3_TAC", "cvco_tac", "cvc_tac", "z3_tac", "z3o_tac"]
@@ -455,7 +538,7 @@ fun step_budget program =
     fun ident_char c = Char.isAlphaNum c orelse c = #"_" orelse c = #"'" orelse c = #"."
     fun ident_end i = if i < n andalso ident_char (String.sub (text, i)) then ident_end (i + 1) else i
     fun scan i long =
-      if i >= n then if long then !heavy_tactic_timeout_ref else !tactic_timeout_ref
+      if i >= n then if long then Heavy else Ordinary
       else if at i "(*" then scan (comment (i + 2) 1) long
       else if at i "\"" then scan (string_end (i + 1)) long
       else if ident_char (String.sub (text, i)) then
@@ -464,7 +547,7 @@ fun step_budget program =
           val parts = String.fields (fn c => c = #".") (String.substring (text, i, stop - i))
           val name = List.last parts
         in
-          if member untimed_names name then NONE
+          if member untimed_names name then Untimed
           else scan stop (long orelse member long_names name)
         end
       else scan (i + 1) long
@@ -504,9 +587,19 @@ fun measure_execution measurement retrying f x =
         end
 
 fun tactic_timeout span label program f x =
-  case (case (!tactic_timeout_ref, !heavy_tactic_timeout_ref) of
-            (NONE, NONE) => NONE
-          | _ => step_budget program) of
+  let
+    val class =
+      case (!tactic_timeout_ref, !heavy_tactic_timeout_ref) of
+          (NONE, NONE) => Untimed
+        | _ => step_class program
+    val work_limit =
+      case (class, !work_limit_ref) of
+          (Heavy, SOME {words, stack, allocation, stack_size}) =>
+            SOME {words = 2 * words, stack = stack, allocation = allocation, stack_size = stack_size}
+        | (Ordinary, limit) => limit
+        | _ => NONE
+  in
+  case (case class of Untimed => NONE | Ordinary => !tactic_timeout_ref | Heavy => !heavy_tactic_timeout_ref) of
       NONE =>
         (case span of
              NONE => f x
@@ -519,14 +612,15 @@ fun tactic_timeout span label program f x =
           val position = !failed_plan_position_ref
           val epoch = !theory_epoch_ref
           fun can_retry () = epoch = !theory_epoch_ref
-          fun attempt seconds retrying = measure_execution span retrying (fn clock => timeout clock seconds f)
+          fun attempt seconds retrying = measure_execution span retrying (fn clock => timeout clock seconds work_limit f)
           val result = capture_timeout (fn () =>
             attempt seconds can_retry x
             handle FunctionTimeout =>
                      if can_retry () then retry_after_timeout label seconds first_attempt
                        (attempt (seconds / 2.0) (fn () => false)) x
                      else raise_tactic_timeout label seconds
-                 | FunctionInterrupted => raise tactic_interrupted label) ()
+                 | FunctionInterrupted => raise tactic_interrupted label
+                 | FunctionWorkLimit stop => raise_work_limit label stop) ()
           val elapsed = Time.toReal (Timer.checkRealTimer wall)
           val _ =
             if elapsed <= seconds / 2.0 then ()
@@ -547,6 +641,7 @@ fun tactic_timeout span label program f x =
         in
           release_timeout result
         end
+  end
 
 datatype proof_execution_kind = TacticExecution | FailureOnly | InternalFocus
 
@@ -1097,7 +1192,7 @@ fun render_failed_goals total goals =
               if null rest then ()
               else (numbered 1 (fn () => #put all text); render_rest 2 rest)
             end
-    val result = capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout NONE 5.0 render ())) ()
+    val result = capture_timeout (fn () => (!with_goal_fvs_ref) (fn () => timeout NONE 5.0 NONE render ())) ()
     (* The renderer may have been killed before it could restore the printer. *)
     val _ = (!restore_printer) ()
     val stopped =
@@ -3364,6 +3459,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
    tactic_timeout_ref := tactic_timeout;
    heavy_tactic_timeout_ref := heavy_tactic_timeout;
    tactic_timeout_marker_ref := timeout_marker;
+   work_limit_ref := NONE;
    HolbuildProbePoints.load (Option.map OS.Path.dir timeout_marker);
    share_failed_prefix_ref := (share_failed_prefix orelse isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()));
    HolbuildProbePoints.execution_count := 0;
@@ -3394,5 +3490,13 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
        NONE => ()
      | SOME seconds => HolbuildBoundedOutput.text (TextIO.stdErr,
          "holbuild slow-proof-steps v1 coverage=executed limit_ms=" ^ fmt_ms seconds ^ "\n"))
+
+(* Runs after install, only under build --work-limit: the counters are
+   looked up here, since a runtime without them fails the lookup. *)
+fun install_work_limit {words, stack} =
+  work_limit_ref := SOME
+    {words = words, stack = stack,
+     allocation = RunCall.rtsCallFull1 "PolyThreadAllocation" : Thread.thread -> LargeInt.int,
+     stack_size = RunCall.rtsCallFast1 "PolyThreadStackSize" : Thread.thread -> LargeInt.int}
 
 end

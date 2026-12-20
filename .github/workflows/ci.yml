@@ -181,6 +181,47 @@ jobs:
           make HOLDIR="$HOLDIR" test
           TESTS="proof-attributes tactic-parse-compatibility tactic-leaf-compatibility proof-step-runtime-semantics proof-ir-branch-composition-behavior failed-goal-printer failed-prefix-structural-edit checkpoint-recovery recovered-theorem-blocks termination-diagnostics smt-tactic-timeout metis-tactic-timeout"
 
+  work-limit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read HOL4 pin
+        id: hol4-pin
+        run: echo "hol4-ref=$(tr -d '[:space:]' < vendor/hol/REV)" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/setup-polyml
+        id: polyml
+        with:
+          polyml-commit: 82129658aa4934b67cedf79ab0340c509ee3cb79
+
+      - name: Configure holbuild test cache
+        run: echo "HOLBUILD_CACHE=$HOME/.cache/holbuild" >> "$GITHUB_ENV"
+
+      - name: Restore work-limit HOL toolchain cache
+        id: work-limit-hol-toolchain-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.cache/holbuild/hol-toolchains
+          key: hol-toolchains-work-limit-${{ runner.os }}-${{ steps.polyml.outputs.polyml-rev }}-${{ steps.hol4-pin.outputs.hol4-ref }}-v1
+
+      - name: Build holbuild
+        run: make
+
+      - name: Run work-limit tests
+        env:
+          TMPDIR: ${{ runner.temp }}
+          HOLBUILD_TEST_REQUIRE_WORK_COUNTERS: '1'
+        run: tests/run.sh work-limit
+
+      - name: Save work-limit HOL toolchain cache
+        if: steps.work-limit-hol-toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/holbuild/hol-toolchains
+          key: hol-toolchains-work-limit-${{ runner.os }}-${{ steps.polyml.outputs.polyml-rev }}-${{ steps.hol4-pin.outputs.hol4-ref }}-v1
+
   theory-modules:
     runs-on: ubuntu-latest
     timeout-minutes: 120

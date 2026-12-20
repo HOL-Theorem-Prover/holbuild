@@ -676,7 +676,8 @@ fun checkpoint_source_reusable policy (action : Base.theory_action) =
   null (#extra_outputs action) andalso not (ProofSetup.trace_steps policy)
 
 fun resumes_from_checkpoints policy action =
-  checkpoint_source_reusable policy action andalso not (ProofSetup.probe_points_enabled policy)
+  checkpoint_source_reusable policy action andalso not (ProofSetup.probe_points_enabled policy) andalso
+  not (ProofSetup.work_limited policy)
 
 (* What the last theory script written resumes from, as result phases: a
    count of 1 for its kind (failed prefix, theorem or definition context,
@@ -1462,7 +1463,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       else ()
     fun tactic_timeout_error () =
       let
-        val words = String.tokens Char.isSpace (Base.read_text timeout_marker)
+        val marker = Base.read_text timeout_marker
         val failure_output = TheoryCache.checkpoint_failure_output log_dir stage
         val failure_output_path = TheoryCache.captured_output_path_option failure_output
         val source_context =
@@ -1488,17 +1489,20 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
              case child_failure of NONE => "" | SOME text => text,
              TheoryCache.retained_log_reference failure_output]
         fun with_detail heading = heading ^ (if detail = "" then "" else "\n" ^ detail)
+        fun fields text = String.fields (fn c => c = #"\t") (String.translate (fn #"\n" => "" | c => str c) text)
+        val heading =
+          case fields marker of
+              "work-limit" :: counter :: used :: limit :: label =>
+                "tactic stopped by the work limit (" ^ counter ^ " " ^ used ^ ", limit " ^ limit ^
+                ") while building " ^ logical ^ ": " ^ String.concatWith "\t" label
+            | _ =>
+                case rev (String.tokens Char.isSpace marker) of
+                    seconds :: rev_label_words =>
+                      "tactic timed out after " ^ seconds ^ "s while building " ^
+                      logical ^ ": " ^ String.concatWith " " (rev rev_label_words)
+                  | [] => "tactic timed out while building " ^ logical
       in
-        case rev words of
-            seconds :: rev_label_words =>
-              TheoryCache.error_with_captured_output
-                (with_detail ("tactic timed out after " ^ seconds ^ "s while building " ^
-                              logical ^ ": " ^ String.concatWith " " (rev rev_label_words)))
-                failure_output
-          | [] =>
-              TheoryCache.error_with_captured_output
-                (with_detail ("tactic timed out while building " ^ logical))
-                failure_output
+        TheoryCache.error_with_captured_output (with_detail heading) failure_output
       end
     (* Under --no-checkpoint-saves a checkpoint that can't be resumed stays,
        and the retry restores none (run_theory_action_checkpoints). *)
@@ -2399,13 +2403,6 @@ fun root_package_node project node =
 fun force_target_node targets node =
   List.exists (fn target => target = HolbuildBuildPlan.logical_name node) targets
 
-fun force_node ({force, force_targets, ...} : ProofSetup.build_options) project node =
-  case force of
-      ProofSetup.ForceNone => false
-    | ProofSetup.ForceTargets => force_target_node force_targets node
-    | ProofSetup.ForceProject => root_package_node project node
-    | ProofSetup.ForceAll => true
-
 fun effective_tactic_timeout proof_steps node_timeout =
   if proof_steps then node_timeout else NONE
 
@@ -2456,7 +2453,7 @@ fun reject_unmarked_target options node =
 (* An impure action never replays checkpoints: its script may compute
    different values on each run (a timestamp, a version string), and
    resuming past that code would restore the values of an earlier run. *)
-fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps, proof_scope, node_tactic_timeouts, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, ...} : ProofSetup.build_options) project node =
+fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps, proof_scope, node_tactic_timeouts, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, work_limit, ...} : ProofSetup.build_options) project node =
   if HolbuildTacticTimeoutPolicy.includes_node proof_scope project node then
     let val timeout = effective_tactic_timeout proof_steps
                         (HolbuildTacticTimeoutPolicy.timeout_of node_tactic_timeouts (HolbuildBuildPlan.key node))
@@ -2474,7 +2471,8 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       trknl = trknl,
                       promote_preload = promote_preload,
                       check_only = check_only_node options node,
-                      probe_points = probe_points_node options node}
+                      probe_points = probe_points_node options node,
+                      work_limit = if isSome timeout then work_limit else NONE}
     end
   else
     ProofSetup.CheckpointPolicy {checkpoint = false,
@@ -2490,7 +2488,20 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       trknl = trknl,
                       promote_preload = promote_preload,
                       check_only = check_only_node options node,
-                      probe_points = (reject_unmarked_target options node; false)}
+                      probe_points = (reject_unmarked_target options node; false),
+                      work_limit = NONE}
+
+(* A work-limited theory is always forced: no earlier output of it was
+   checked under this build's limits. *)
+fun force_node (options as {force, force_targets, work_limit, proof_steps, proof_scope, node_tactic_timeouts, ...} : ProofSetup.build_options) project node =
+  (isSome work_limit andalso HolbuildTacticTimeoutPolicy.includes_node proof_scope project node andalso
+   isSome (effective_tactic_timeout proof_steps
+             (HolbuildTacticTimeoutPolicy.timeout_of node_tactic_timeouts (HolbuildBuildPlan.key node)))) orelse
+  (case force of
+       ProofSetup.ForceNone => false
+     | ProofSetup.ForceTargets => force_target_node force_targets node
+     | ProofSetup.ForceProject => root_package_node project node
+     | ProofSetup.ForceAll => true)
 
 fun node_cache_usable (options : ProofSetup.build_options) project node =
   TheoryCache.manifest_timeout_satisfies (#allow_cache_timeout_discrepancy options)

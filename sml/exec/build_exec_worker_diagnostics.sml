@@ -172,7 +172,9 @@ fun classify_run_failure_with_logs (child_failed, signal) stage logs oom_before 
            | (true, false) => SOME "kernel-oom"
            | (false, true) => SOME "poly-out-of-store"
            | (false, false) => NONE)
-    val tactic_timed_out = child_failed andalso String.isPrefix "tactic timed out" diagnostic
+    val tactic_timed_out =
+      child_failed andalso
+      (String.isPrefix "tactic timed out" diagnostic orelse String.isPrefix "tactic stopped by the work limit" diagnostic)
     val failure =
       if Option.isSome oom_kills orelse out_of_store then
         (if tactic_timed_out then Inputs.TacticTimeoutFailure else Inputs.MemoryFailure)

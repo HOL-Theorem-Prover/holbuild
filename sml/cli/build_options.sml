@@ -15,6 +15,11 @@ local
     let val seconds = nonnegative_real flag text
     in if seconds <= 0.0 then NONE else SOME seconds end
 
+  fun positive_words flag text =
+    case Option.mapPartial (Option.filter (fn n => n > 0)) (if CharVector.all Char.isDigit text then LargeInt.fromString text else NONE) of
+        SOME n => n
+      | NONE => raise Error (flag ^ " must be a positive number of words, got " ^ HolbuildHash.quote text)
+
   fun proof_scope_value text =
     case text of
         "root" => HolbuildTacticTimeoutPolicy.ProofRoot
@@ -89,6 +94,8 @@ fun parse_flags build args =
     val retain_debug_artifacts = ref false
     val reachability = ref IgnoreUnreachable
     val library_warnings = ref false
+    val work_limit = ref NONE
+    val work_stack_limit = ref NONE
     fun set_reachability mode = (reachability := mode; Options.Consume ())
     fun build_option name set =
       if build then set () else raise Error (name ^ " is a build option")
@@ -130,6 +137,12 @@ fun parse_flags build args =
         | ("--trknl", NONE) => Options.Consume ()
         | ("--proof-scope", _) =>
             Options.ReadValue ("--proof-scope requires root or all", fn scope => proof_scope := proof_scope_value scope)
+        | ("--work-limit", _) =>
+            build_option name (fn () => Options.ReadValue ("--work-limit requires WORDS", fn words =>
+              work_limit := SOME (positive_words name words)))
+        | ("--work-stack-limit", _) =>
+            build_option name (fn () => Options.ReadValue ("--work-stack-limit requires WORDS", fn words =>
+              work_stack_limit := SOME (positive_words name words)))
         | ("--tactic-timeout", _) =>
             Options.ReadValue ("--tactic-timeout requires SECONDS", fn seconds =>
               (tactic_timeout := tactic_timeout_value "--tactic-timeout" seconds; tactic_timeout_set := true))
@@ -149,7 +162,8 @@ fun parse_flags build args =
       reachability = !reachability, library_warnings = !library_warnings, emit_output_hashes = !emit_output_hashes,
       allow_cache_timeout_discrepancy = !allow_cache_timeout_discrepancy,
       promote_preload = false, check_only = !check_only,
-      probes_may_follow = !probes_may_follow}, targets)
+      probes_may_follow = !probes_may_follow, work_limit = !work_limit,
+      work_stack_limit = !work_stack_limit}, targets)
   end
 
 val split_flags = parse_flags false
@@ -167,7 +181,7 @@ fun prebuild_request {for_check} targets =
     trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
     reachability = IgnoreUnreachable, library_warnings = false, emit_output_hashes = false,
     allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false,
-    probes_may_follow = false},
+    probes_may_follow = false, work_limit = NONE, work_stack_limit = NONE},
    targets)
 
 fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
@@ -179,7 +193,7 @@ fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
    trace_steps = false, repl_on_failure = false, emit_output_hashes = false,
    allow_cache_timeout_discrepancy = false, trknl = trknl,
    restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false,
-   probes_may_follow = false}
+   probes_may_follow = false, work_limit = NONE}
 
 fun split_action_operands args =
   let

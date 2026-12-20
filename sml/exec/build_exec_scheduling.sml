@@ -1668,7 +1668,7 @@ fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_t
    allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy, trknl = trknl,
    restore_only = restore_only, fail_fast = if restore_only then false else fail_fast,
    all_checkpoints = all_checkpoints, promote_preload = promote_preload,
-   probes_may_follow = probes_may_follow}
+   probes_may_follow = probes_may_follow, work_limit = NONE}
 
 (* Settle only after all dependencies have their final outputs; publish reused entries at the next export. *)
 fun settle_deferred (settled : settled option) (options : ProofSetup.build_options) tc project plan keys toolchain_key deferred =

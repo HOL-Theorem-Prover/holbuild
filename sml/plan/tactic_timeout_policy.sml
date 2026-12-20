@@ -7,6 +7,7 @@ structure HolbuildTacticTimeoutPolicy : sig
   val includes_node: proof_scope -> HolbuildProject.t -> HolbuildBuildPlan.node -> bool
   val no_timeouts: timeouts
   val plan_timeouts: proof_scope -> HolbuildProject.t -> HolbuildBuildPlan.t -> real option -> timeouts
+  val backstop_timeouts: real -> timeouts -> timeouts
   val replace_timeouts: timeouts -> (string * real option) list -> timeouts
   val theory_timeouts: HolbuildProject.t -> HolbuildSourceIndex.source list -> HolbuildBuildPlan.t -> (string * real option) list
   val timeout_of: timeouts -> string -> real option
@@ -154,6 +155,11 @@ fun theory_timeouts project index plan =
   end
 
 fun replace_timeouts base overrides = List.foldl (add_key_timeout #2) base overrides
+
+(* Under build --work-limit: every timed node gets the time backstop instead,
+   and untimed nodes stay untimed. *)
+fun backstop_timeouts seconds (timeouts : timeouts) =
+  Binarymap.map (fn (_, timeout) => Option.map (fn _ => seconds) timeout) timeouts
 
 fun combine_timeouts left (right : timeouts) =
   Binarymap.foldl (fn (node_key, timeout, acc) => add_key_timeout timeout_min ((node_key, timeout), acc)) left right
