@@ -364,13 +364,10 @@ fun store_families strict store =
               (HolbuildCache.children_of strict store)
 
 fun evictable_store_families strict store =
-  let
-    val checked = checked_index_store store
-    val completions = completed_proofs_store store
-    fun existing_families dir = if store_directory true dir then store_families true dir else []
+  let val checked = checked_index_store store
   in
     store_families strict store @
-    (if strict then existing_families checked @ existing_families completions else store_families false checked)
+    (if strict andalso not (store_directory true checked) then [] else store_families strict checked)
   end
 
 fun reclaim_store_leases strict store =

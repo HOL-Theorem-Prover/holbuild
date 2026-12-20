@@ -232,9 +232,16 @@ fun checked_store_bytes cache =
                     List.filter Checkpoints.is_probe_family (HolbuildCache.children store))
   end
 
-fun store_cache_families strict cache =
-  List.map (fn dir => {mtime = Checkpoints.modified_time dir, evict = fn () => Checkpoints.evict_store_family strict dir})
-           (Checkpoints.evictable_store_families strict (Checkpoints.share_store cache))
+fun store_cache_families strict include_completions cache =
+  let
+    val store = Checkpoints.share_store cache
+    val completions =
+      if include_completions then Checkpoints.store_families strict (Checkpoints.completed_proofs_store store)
+      else []
+  in
+    List.map (fn dir => {mtime = Checkpoints.modified_time dir, evict = fn () => Checkpoints.evict_store_family strict dir})
+      (Checkpoints.evictable_store_families strict store @ completions)
+  end
 
 (* The store's families no build used within DAYS, except one a running
    process leases or a heap a tree still links: removing that frees nothing.
@@ -388,12 +395,16 @@ fun cache_root_id path =
         SysWord.toString (Posix.FileSys.devToWord dev) ^ ":" ^
         SysWord.toString (Posix.FileSys.inoToWord ino)
 
-fun cache_roots strict cache =
+fun cache_roots strict include_completions cache =
   let
     fun tree name path = {name = name, id = fn () => cache_root_id path, measure = fn () => cache_root_bytes strict path}
     val store = Checkpoints.share_store cache
+    fun store_id () =
+      cache_root_id store ^
+      (if include_completions andalso File.path_exists (Checkpoints.completed_proofs_store store)
+       then "+completions" else "")
     fun store_bytes () =
-      if strict then cache_root_bytes true store
+      if include_completions then cache_root_bytes strict store
       else cache_root_measure false (fn path =>
         let
           val completed = Checkpoints.completed_proofs_store path
@@ -415,7 +426,7 @@ fun cache_roots strict cache =
              sum (map HolbuildHolSharedCache.entry_dir_for_key (HolbuildHolSharedCache.toolchain_keys strict))
       end
   in
-    [{name = "store", id = fn () => cache_root_id store, measure = store_bytes},
+    [{name = "store", id = store_id, measure = store_bytes},
      {name = "toolchain", id = toolchain_id, measure = toolchain_bytes},
      tree "actions" (HolbuildCache.actions_dir cache), tree "blobs" (HolbuildCache.blobs_dir cache),
      tree "modules" (HolbuildCache.theory_modules_dir cache)]
@@ -428,10 +439,10 @@ fun with_action_root_lock cache f =
 local
 fun sum sizes = List.foldl (op +) (0 : Position.int) sizes
 
-fun cache_sweep strict label {cache, private_root, checkpoint_root, pinned_module_stores} =
+fun cache_sweep strict label {cache, private_root, checkpoint_root, pinned_module_stores, include_completions} =
   let
     fun private_bytes () = getOpt (Option.map (cache_root_bytes strict) private_root, 0)
-    val roots = cache_roots strict cache
+    val roots = cache_roots strict include_completions cache
     fun root_ids () = map (fn {id, ...} => id ()) roots
     val steps : (string * LargeInt.int) list ref = ref []
     fun timed name f =
@@ -492,7 +503,7 @@ fun cache_sweep strict label {cache, private_root, checkpoint_root, pinned_modul
                                  SOME root => checkpoint_cache_families strict
                                    (Checkpoints.collect_checkpoint_families_for_sweep strict root)
                                | NONE => []) @
-                          kind "store" (store_cache_families strict cache) @
+                          kind "store" (store_cache_families strict include_completions cache) @
                           kind "module" (module_cache_families strict cache pinned_module_stores)))
             in
               timed "evict" (fn () => Checkpoints.evict_to_budget needs_eviction evict_family total families)
@@ -559,14 +570,14 @@ in
    starts at half the stamp's lifetime and skips a held lock. A stamp that
    handled the disk floor prevents repeat scans for space held outside the
    evictable cache. *)
-fun enforce_worker_cache_cap pinned_module_stores evict_checkpoints
+fun enforce_worker_cache_cap {pinned_module_stores, evict_checkpoints, include_completions}
     {cache, private_root, limit_bytes, reserve_bytes, min_free_bytes, refresh} =
   let
     val {roots, root_ids, private_bytes, measure, remeasure, evict, lock_path, locked, wait_for_lock} =
       cache_sweep false "worker"
         {cache = cache, private_root = SOME private_root,
          checkpoint_root = if evict_checkpoints then SOME private_root else NONE,
-         pinned_module_stores = pinned_module_stores}
+         pinned_module_stores = pinned_module_stores, include_completions = include_completions}
     val target = limit_bytes - reserve_bytes
     (* Releases before the theory-modules root keep their four-root stamp in
        worker-cache-cap.state, so a host running both doesn't thrash either. *)
@@ -704,7 +715,8 @@ fun sweep_cache {cache, limit_bytes, min_free_bytes} =
         handle e as OS.SysErr _ => measurement_failed true checkpoint_path NONE e
       val {private_bytes, measure, remeasure, evict, wait_for_lock, ...} =
         cache_sweep true "explicit"
-          {cache = cache, private_root = checkpoint_root, checkpoint_root = checkpoint_root, pinned_module_stores = []}
+          {cache = cache, private_root = checkpoint_root, checkpoint_root = checkpoint_root, pinned_module_stores = [],
+           include_completions = true}
       fun floor_short () =
         min_free_bytes > 0 andalso
         (case HolbuildCacheTransfer.disk_free cache of

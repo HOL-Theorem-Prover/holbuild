@@ -908,3 +908,14 @@ CONVOY
 cmp "$cache10/locks/worker-cache-cap-v3.state" "$tmpdir/handled-state" ||
   { echo "a sibling swept again below a floor already handled" >&2; exit 1; }
 kept "$cache10/checkpoint-store/2004" "a family while the floor was already handled"
+
+completion_cache=$tmpdir/completion-cache
+completion_family=$completion_cache/checkpoint-store/completed-proofs.lease/script
+sparse "$completion_family/marker" 2
+HOLBUILD_CACHE=$completion_cache "$HOLBUILD_BIN" exec-action --sweep-only \
+  --cache-limit-gb 1 --cache-reserve-gb 0 --cache-min-free-gb 0 > "$tmpdir/completion-sweep.log" 2>&1
+if [[ -e $completion_family ]]; then
+  echo "the dedicated sweep left the completion store over its limit" >&2
+  cat "$tmpdir/completion-sweep.log" >&2
+  exit 1
+fi
