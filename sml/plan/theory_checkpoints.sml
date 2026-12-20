@@ -30,6 +30,9 @@ local
      checkpoint_key: string,
      context_ok: string,
      context_path: string, definition_start: int, deps_key: string, name: string, prefix_hash: string, safe_name: string}
+  type scan =
+   {seconds: real, directory: string,
+    entry: checkpoint -> (string * string list option) option}
   type declaration_scan = {line_pragmas: {col: int option, line: int, offset: int} list, spans: (int * int) list}
   type termination =
    {boundary: int,
@@ -48,6 +51,7 @@ structure HolbuildTheoryCheckpoints : sig
   type checkpoint = checkpoint
   type declaration_checkpoint = declaration_checkpoint
   type declaration_scan = declaration_scan
+  type scan = scan
   datatype deferral =
     Defer
   | DeferGroup of {labels: string list, resumes: int}
@@ -68,7 +72,7 @@ structure HolbuildTheoryCheckpoints : sig
      probe_points: bool,
      runtime_installed: bool,
      save_checkpoints: bool,
-     scan_failures: real option,
+     scan_failures: scan option,
      share_failed_prefix: bool,
      source: string,
      source_name: string,
@@ -81,8 +85,9 @@ structure HolbuildTheoryCheckpoints : sig
      context_checkpoints: bool,
      heavy_tactic_timeout: real option,
      share_failed_prefix: bool,
-     scan_failures: real option,
+     scan_failures: scan option,
      tactic_timeout: real option, termination_repl: string option, timeout_marker: string option, trace_all: bool} -> string
+  val start_scan_proof: scan option -> checkpoint -> string * string
   val save_context_line: bool -> {context_ok: string, context_path: string, label: string} -> string
   val skip_comment: string -> int -> int
   val skip_comment_bounded: string -> int -> int -> int
@@ -96,6 +101,7 @@ type boundary = boundary
 type checkpoint = checkpoint
 type declaration_checkpoint = declaration_checkpoint
 type declaration_scan = declaration_scan
+type scan = scan
 type termination = termination
 
 exception Error of string
@@ -262,10 +268,10 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
      ", trace_all = " ^ (if trace_all then "true" else "false") ^
      ", plan_only_marker = NONE : string option};"] @
   (case (scan_failures, timeout_marker) of
-       (SOME seconds, SOME path) =>
+       (SOME ({seconds, directory, ...} : scan), SOME path) =>
          ["val _ = HolbuildProofRuntime.install_scan " ^
           HolbuildToolchain.sml_string (OS.Path.concat (OS.Path.dir path, "holbuild-failure-scan")) ^
-          " " ^ Real.toString seconds ^ ";"]
+          " " ^ Real.toString seconds ^ " " ^ HolbuildToolchain.sml_string directory ^ ";"]
      | _ => [])
 
 (* A process resuming from a heap that holds the save runtime starts its
@@ -376,6 +382,16 @@ datatype deferral =
 | DeferGroup of {labels : string list, resumes : int}
 | DeferResume of {theorem : string, label : string}
 
+fun start_scan_proof scan checkpoint =
+  case Option.mapPartial (fn ({entry, ...} : scan) => entry checkpoint) scan of
+      NONE => ("", "")
+    | SOME (key, required) =>
+        ("val _ = HolbuildProofRuntime.begin_scan_proof " ^
+         HolbuildToolchain.sml_string key ^ " " ^
+         (case required of NONE => "NONE"
+             | SOME keys => "(SOME " ^ HolbuildToolchain.sml_list keys ^ ")") ^ ";\n",
+         "val _ = HolbuildProofRuntime.finish_scan_proof ();\n")
+
 (* DEFER: how a pipelined build runs a theorem's proof.  A deferred proof
    keeps its precompiled steps (its factories), so no step is compiled
    after the script has run, where later bindings would shadow the
@@ -389,7 +405,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  checkpoint_seconds : real,
                  tactic_timeout : real option, heavy_tactic_timeout : real option,
                  timeout_marker : string option,
-                 termination_repl : string option, scan_failures : real option,
+                 termination_repl : string option, scan_failures : scan option,
                  trace_all : bool,
                  runtime_installed : bool,
                  defer : checkpoint -> deferral}) =
@@ -535,11 +551,12 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                     val factories =
                       if in_local orelse not (null (#proof_attrs checkpoint))
                       then #proof_ir_factories checkpoint else NONE
+                    val (begin_record, finish_record) = start_scan_proof scan_failures checkpoint
                   in
-                    emit (begin_theorem_line checkpoint)
+                    emit (begin_record ^ begin_theorem_line checkpoint)
                          "HolbuildProofRuntime.proof_ir_tactic (fn () => ("
                          ("))" ^ factories_arg factories)
-                         "val _ = HolbuildProofRuntime.finish_theorem_declaration();\n"
+                         (finish_record ^ "val _ = HolbuildProofRuntime.finish_theorem_declaration();\n")
                   end
               in
                 case (defer checkpoint, #proof_ir_factories checkpoint) of

@@ -18,7 +18,8 @@ type config = {checkpoint_enabled : bool,
                trace_all : bool,
                plan_only_marker : string option}
 
-val scan_config = ref (NONE : {dir: string, limit_us: LargeInt.int} option)
+type scan_config = {dir: string, limit_us: LargeInt.int, record_dir: string}
+val scan_config = ref (NONE : scan_config option)
 val scan_started = ref (NONE : Time.time option)
 val scan_assumptions = ref ([] : string list)
 val scan_failure_at = ref (NONE : Time.time option)
@@ -29,6 +30,56 @@ val scan_report = ref (NONE : scan_failure option)
 val scan_reporting = ref (NONE : ({tactic: string, span: (int * int) option} -> rendered_goals -> unit) option)
 
 fun scanning () = isSome (!scan_started)
+
+local
+  val current = ref (NONE : {key: string, required: string list option, completed: bool} option)
+  val groups = ref (Redblackmap.mkDict String.compare : (string, bool) Redblackmap.dict)
+
+  fun record_path ({record_dir, ...} : scan_config) key =
+    OS.Path.concat (record_dir, key)
+
+  fun record_io f = f () handle IO.Io _ => () | OS.SysErr _ => ()
+in
+  fun reset_scan_proofs () = (current := NONE; groups := Redblackmap.mkDict String.compare)
+
+  fun begin_scan_proof key required =
+    current := SOME {key = key, required = required, completed = false}
+
+  fun complete_scan_proof () =
+    case !current of
+        SOME {key, required, ...} => current := SOME {key = key, required = required, completed = true}
+      | NONE => ()
+
+  fun finish_scan_proof () =
+    (case (!scan_config, !current) of
+         (SOME config, SOME {key, completed = true, ...}) =>
+           record_io (fn () => TextIO.closeOut (TextIO.openOut (record_path config key)))
+       | _ => ();
+     current := NONE)
+
+  fun forget_scan_proof () =
+    (case (!scan_config, !current) of
+         (SOME config, SOME {key, ...}) =>
+           record_io (fn () => OS.FileSys.remove (record_path config key))
+       | _ => ();
+     current := NONE)
+
+  fun skip_scan_proof () =
+    scanning () andalso
+    (case (!scan_config, !current) of
+         (SOME config, SOME {required = SOME (keys as first :: rest), ...}) =>
+           let
+             val exists = HolbuildCheckpointSaveRuntime.file_exists o record_path config
+           in
+             if null rest then exists first
+             else case Redblackmap.peek (!groups, first) of
+                      SOME skip => skip
+                    | NONE =>
+                        let val skip = List.all exists keys
+                        in groups := Redblackmap.insert (!groups, first, skip); skip end
+           end
+       | _ => false)
+end
 
 fun scan_write file text =
   case !scan_config of
@@ -61,13 +112,13 @@ fun is_scan_export_rejection (Feedback.HOL_ERR err) =
          | _ => false)
   | is_scan_export_rejection _ = false
 
-fun install_scan dir seconds =
+fun install_scan dir seconds record_dir =
   let
     val {whole, frac} = Real.split seconds
     val limit_us = Real.toLargeInt IEEEReal.TO_ZERO whole * 1000000 +
                    Real.toLargeInt IEEEReal.TO_ZERO (frac * 1000000.0)
   in
-  (scan_config := SOME {dir = dir, limit_us = limit_us};
+  (scan_config := SOME {dir = dir, limit_us = limit_us, record_dir = record_dir};
    HolbuildRuntime.is_scan_export_rejection := is_scan_export_rejection;
    HolbuildRuntime.on_scan_interrupt := (fn () => if scanning () then scan_write "stop" "interrupted" else ());
    ignore (Listener.remove_listener Theory.delta_hook scan_export_hook);
@@ -1905,6 +1956,9 @@ fun scan_diagnostic e diagnostic =
       (SOME (kind, name, _, _, _, _, _, _, _, start), SOME {dir, ...}) =>
         let
           val at = case !scan_failure_at of SOME at => at | NONE => Time.now ()
+          val _ =
+            if reportable_proof_failure e andalso scan_terminal_reason e <> "interrupted"
+            then forget_scan_proof () else ()
           val _ = check_scan_limit at
           val terminal = scanning () andalso not (scan_candidate e)
           val _ = if terminal then scan_write "stop" (scan_terminal_reason e) else ()
@@ -3561,7 +3615,7 @@ fun finish_saved_prefix metadata kind name start tactic_text failed_prefix_path 
        val th = resume_failed_prefix kind name start (metadata ()) tactic_text failed_prefix_path failed_prefix_ok
      in
        if kind = "termination" then complete_termination {interactive = false} th before (termination_completion_ref := NONE)
-       else th
+       else (if isSome (!scan_config) then complete_scan_proof () else (); th)
      end))
 
 fun finish_failed_prefix kind name start tactic_text failed_prefix_path failed_prefix_ok =
@@ -3591,14 +3645,20 @@ fun finish_failed_point kind name start tactic_text failed_prefix_path failed_pr
 
 fun prove_outer_theorem ctxt (g, tac) (_, name, tactic_text, _, _, _, _, _, _, _) =
   let
-    val _ = if isSome (!scan_config) then scan_report := NONE else ()
-    val atomic = tactic_text = ""
+    fun prove () =
+      if tactic_text = "" then atomic_prove name g tac else proof_ir_prove name g tac tactic_text
+    fun prove_in_scan () =
+      (scan_report := NONE;
+       if skip_scan_proof () then
+         (TextIO.print ("holbuild scan skipped proof: " ^ name ^ "\n");
+          Thm.mk_oracle_thm "holbuild_diagnostic_admit" g)
+       else prove () before complete_scan_proof ())
     val th =
       with_proof_ir_execution ctxt (fn () =>
         with_theorem_trace name (fn () =>
           if HolbuildProbePoints.skips_proofs () then replay_placeholder g
-          else if atomic then atomic_prove name g tac
-          else proof_ir_prove name g tac tactic_text))
+          else if isSome (!scan_config) then prove_in_scan ()
+          else prove ()))
     val _ = theorem_info_ref := NONE
   in
     th
@@ -3629,6 +3689,7 @@ fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, chec
                          fn _ => theory_epoch_ref := Int.+ (!theory_epoch_ref, 1));
    scan_started := NONE;
    scan_config := NONE;
+   reset_scan_proofs ();
    scan_assumptions := [];
    scan_failure_at := NONE;
    scan_probe_interrupted := false;

@@ -1,0 +1,119 @@
+"""Proof completion is usable only in the diagnostic continuation."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+binary, cache = sys.argv[1:]
+source = Path("src/AScript.sml")
+header = """Theory A
+Ancestors bool
+Libs markerLib
+
+val fail_later = ref false;
+"""
+first = """Theorem first:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+"""
+first_fails = first.replace("ACCEPT_TAC TRUTH", 'FAIL_TAC "first failed"')
+first_sets_flag = first.replace("ACCEPT_TAC TRUTH", """
+  (fn goal => (fail_later := true; ALL_TAC goal)) >> ACCEPT_TAC TRUTH""".strip())
+later = """Theorem later:
+  T
+Proof
+  (fn goal => (print "ran later\\n";
+               if !fail_later then FAIL_TAC "later failed" goal else ALL_TAC goal)) >>
+  ACCEPT_TAC TRUTH
+QED
+"""
+last = """Theorem last:
+  T
+Proof
+  (fn goal => (print "ran last\\n"; ALL_TAC goal)) >> ACCEPT_TAC TRUTH
+QED
+"""
+group = r"""Theorem grouped:
+  T /\ T
+Proof
+  (fn goal => (print "ran group theorem\n"; ALL_TAC goal)) >>
+  CONJ_TAC >- ACCEPT_TAC TRUTH >> suspend "tail"
+QED
+Resume grouped[tail]:
+  (fn goal => (print "ran group resume\n"; ALL_TAC goal)) >> ACCEPT_TAC TRUTH
+QED
+Finalise grouped
+"""
+
+indexes = Path(cache, "checkpoint-store", "checked-index.lease")
+
+
+def marks():
+    return {path: path.stat().st_mtime_ns for path in indexes.glob("completed-*/*")}
+
+
+def run(script, *, scan, fails=()):
+    source.write_text(header + script)
+    command = [binary, "--json", "build", "--skip-checkpoints", "--force=theory"]
+    if scan:
+        command += ["--scan-failures", "5", "--retain-debug-artifacts"]
+    env = {**os.environ, "HOLBUILD_ECHO_CHILD_LOGS": "1"}
+    result = subprocess.run(command + ["ATheory"], capture_output=True, text=True, env=env)
+    assert (result.returncode != 0) == bool(fails), (result.stdout, result.stderr)
+    events = list(map(json.loads, result.stdout.splitlines()))
+    log = Path(".holbuild/logs/current/scan/ATheory/instrumented-failure.log")
+    output = log.read_text() if scan and fails else "\n".join(
+        event["message"] for event in events if event["event"] == "message"
+    )
+    reports = [event["theorem"] for event in events if event["event"] == "proof_failure"]
+    assert reports == (list(fails) if scan else []), reports
+    return output, [event["failure"] for event in events if event["event"] == "node_failed"]
+
+
+run(first + later, scan=False)
+assert not marks()
+run(first + later, scan=True)
+seed = marks()
+assert len(seed) == 2, seed
+
+output, _ = run(first_fails + later, scan=True, fails=("first",))
+assert "ran later" not in output and "holbuild scan skipped proof: later" in output, output
+assert marks() == seed
+
+changed_statement = first_fails.replace("  T\n", "  T /\\ T\n")
+output, _ = run(changed_statement + later, scan=True, fails=("first",))
+assert "ran later" in output and "holbuild scan skipped proof: later" not in output, output
+assert len(set(marks()) - set(seed)) == 1, marks()
+
+output, _ = run(first_sets_flag + later + last, scan=True, fails=("later",))
+assert "ran later" in output and "ran last" in output, output
+assert len(set(seed) - set(marks())) == 1, marks()
+
+output, _ = run(first_fails + later + last, scan=True, fails=("first",))
+assert "ran later" in output and "ran last" not in output, output
+
+saved = marks()
+output, with_record = run(first_fails + later, scan=False, fails=("first",))
+assert "ran later" not in output and marks() == saved
+for directory in indexes.glob("completed-*"):
+    shutil.rmtree(directory)
+output, without_record = run(first_fails + later, scan=False, fails=("first",))
+assert "ran later" not in output and not marks()
+assert with_record == without_record, (with_record, without_record)
+
+run(first + group, scan=True)
+changed_resume = group.replace('print "ran group resume', 'print "ran group resume again')
+output, _ = run(first_fails + changed_resume, scan=True, fails=("first",))
+assert "ran group theorem" in output and "ran group resume again" in output, output
+saved = marks()
+output, _ = run(first_fails + changed_resume, scan=True, fails=("first",))
+assert "ran group theorem" not in output and "ran group resume again" not in output, output
+assert "holbuild scan skipped proof: grouped" in output and marks() == saved, output
+output, _ = run(first + changed_resume, scan=False)
+assert "ran group theorem" in output and "ran group resume again" in output, output
+assert marks() == saved

@@ -797,17 +797,28 @@ fun failed_point_matches action (checkpoints : HolbuildTheoryCheckpoints.checkpo
     ProofSetup.without_proof_timeout (#failed_prefix_ok c) = ProofSetup.without_proof_timeout continuation_ok)
     checkpoints
 
-fun write_theory_script capture defer_proofs policy root checkpoint_root base_context (action : Base.theory_action) source_text checkpoints declaration_checkpoints terminations declarations script_start preload timeout_marker resume =
+fun write_theory_script capture defer_proofs policy checkout root checkpoint_root base_context (action : Base.theory_action) source_text checkpoints declaration_checkpoints terminations declarations script_start preload timeout_marker resume =
   let
     val _ = resume_steps := []
     val source_name = #source_name action
     val logical = #logical action
     val generated_script = Path.concat (Path.dir script_start, Base.generated_script_file)
     val load_lines = map (Base.theory_load_line root) (#loads action)
+    fun proof_record seconds =
+      let
+        val store = Storage.checked_index_store (Storage.share_store (Base.checkpoint_cache_root ()))
+        val identity = Storage.checked_index_identity checkout {package = #package action, relative_path = #relative_path action}
+        val directory = Path.concat (store, Storage.completed_proofs_prefix ^ identity)
+        val _ = Base.ensure_dir directory
+      in
+        {seconds = seconds, directory = directory,
+         entry = ProofSetup.scan_proof_entries action source_text checkpoints terminations}
+      end
+    val scan = if isSome defer_proofs then NONE else Option.map proof_record (ProofSetup.scan_failures policy)
   in
   if not (ProofSetup.checkpoint_enabled policy) then
     ((if ProofSetup.promotes_preload policy then Base.write_promoting_preload else Base.write_plain_preload) load_lines preload;
-     Base.write_text generated_script (ProofSetup.instrumented_source defer_proofs policy false (SOME timeout_marker) source_name source_text 0 checkpoints [] terminations declarations);
+     Base.write_text generated_script (ProofSetup.instrumented_source defer_proofs policy scan false (SOME timeout_marker) source_name source_text 0 checkpoints [] terminations declarations);
      {context = base_context, files = [preload, script_start], failure_checkpoints = [],
       failed_prefix_context = NONE, resume_before = 0, prefix_complete = true})
   else
@@ -823,7 +834,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
            List.app (fn {context_path, ...} => Base.ensure_parent context_path) declaration_checkpoints)
       fun run_from_deps_checkpoint () =
         (ensure_source_checkpoint_parents ();
-         Base.write_text generated_script (ProofSetup.instrumented_source NONE policy false (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
+         Base.write_text generated_script (ProofSetup.instrumented_source NONE policy scan false (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
          ProofSetup.checkpoint_resume_message logical ["from: deps-loaded checkpoint"];
          resume_steps := [("resdepsn", 1)];
          {context = TheoryCache.HolState deps_loaded, files = [script_start], failure_checkpoints = [deps_loaded],
@@ -835,12 +846,12 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
          ensure_source_checkpoint_parents ();
          if ProofSetup.saves_progress policy then Base.write_preload capture load_lines deps_loaded deps_ok preload
          else Base.write_plain_preload load_lines preload;
-         Base.write_text generated_script (ProofSetup.instrumented_source NONE policy (not (ProofSetup.saves_progress policy)) (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
+         Base.write_text generated_script (ProofSetup.instrumented_source NONE policy scan (not (ProofSetup.saves_progress policy)) (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
          {context = base_context, files = [preload, script_start], failure_checkpoints = [],
           failed_prefix_context = NONE, resume_before = 0, prefix_complete = true})
       fun write_prefix_script origin contexts checkpoint =
         (ensure_source_checkpoint_parents ();
-         Base.write_text generated_script (ProofSetup.failed_prefix_resume_source origin policy contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations declarations checkpoint))
+         Base.write_text generated_script (ProofSetup.failed_prefix_resume_source origin policy scan contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations declarations checkpoint))
       fun run_from_failed_prefix {checkpoint, step_count} =
         let
           val path = #failed_prefix_path checkpoint
@@ -858,7 +869,7 @@ fun write_theory_script capture defer_proofs policy root checkpoint_root base_co
       fun run_from_replay {boundary, path, safe_name, kind, failure_checkpoints} =
         let
           val _ = ensure_source_checkpoint_parents ()
-          val _ = Base.write_text generated_script (ProofSetup.instrumented_source NONE policy false (SOME timeout_marker) source_name source_text boundary checkpoints declaration_checkpoints terminations declarations)
+          val _ = Base.write_text generated_script (ProofSetup.instrumented_source NONE policy scan false (SOME timeout_marker) source_name source_text boundary checkpoints declaration_checkpoints terminations declarations)
           val _ = ProofSetup.checkpoint_resume_message logical
             ["from: " ^ kind ^ " checkpoint after " ^ safe_name,
              "continuing at: " ^ ProofSetup.source_location_text (#source_file action) source_text boundary]
@@ -1332,7 +1343,7 @@ type verdict_observer =
 exception RetryCheckedHierarchy
 
 fun run_theory_action_once direct_resume check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure speculative_log cache_allowed policy tc root checkpoint_root base_context resume (action : Base.theory_action)
-      {original_source, script_source = source_text} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
+      {original_source, script_source = source_text, checkout} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
     val speculative = Option.isSome speculative_log
@@ -1438,7 +1449,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val _ = clear_termination_repl ()
     val _ = List.app (Base.ensure_parent o #2) staged_extra_outputs
     val capture = !capture_deps_heap andalso ProofSetup.saves_progress policy
-    val run_spec = write_theory_script capture (if speculative andalso ProofSetup.proof_steps_enabled policy then SOME (ProofSetup.has_suspension_pruning tc) else NONE) policy root checkpoint_root base_context action source_text
+    val run_spec = write_theory_script capture (if speculative andalso ProofSetup.proof_steps_enabled policy then SOME (ProofSetup.has_suspension_pruning tc) else NONE) policy checkout root checkpoint_root base_context action source_text
                                     theorem_checkpoints declaration_checkpoints termination_diagnostics declarations script_start preload timeout_marker resume
     val ancestry as {restored = resumed_chain, ...} = resume_ancestry resume
     val point_load_failure = "could not load checked state"

@@ -269,9 +269,17 @@ fun with_store_family_lease store heap f =
    before release_store_family store heap)
 
 val checked_index_prefix = "checked-"
+val completed_proofs_prefix = "completed-"
 
 (* Older workers skip entries ending in .lease when evicting families. *)
 fun checked_index_store store = Path.concat (store, "checked-index.lease")
+
+fun local_record_key index_key NONE = index_key
+  | local_record_key index_key (SOME checkout) =
+      HolbuildHash.string_sha256 (index_key ^ "\ncheckout=" ^ checkout ^ "\n")
+
+fun checked_index_identity checkout {package, relative_path} =
+  local_record_key (HolbuildHash.string_sha256 (KV.render ["package=" ^ package, "path=" ^ relative_path])) checkout
 
 fun checked_generation strict dir =
   let val path = Path.concat (dir, "current")
@@ -413,7 +421,8 @@ fun is_probe_family path = String.isPrefix probe_family_prefix (Path.file path)
 fun unlinked_store_family dir =
   case store_heap_links dir of
       1 => true
-    | 0 => is_probe_family dir orelse String.isPrefix checked_index_prefix (Path.file dir)
+    | 0 => is_probe_family dir orelse String.isPrefix checked_index_prefix (Path.file dir) orelse
+           String.isPrefix completed_proofs_prefix (Path.file dir)
     | _ => false
 
 fun try_evict_unlinked_store_family dir =

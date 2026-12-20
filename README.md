@@ -1450,8 +1450,13 @@ holbuild build --skip-checkpoints MyTheory
 - `--scan-failures SECONDS` lets local `build` and `run-theory` report more failures
   after an ordinary theorem proof fails. The budget starts at the first
   failure and includes its normal diagnostic and checkpoint save. Later
-  failures list which failed theorems they assumed. A scan still fails the
-  build and exports no theory or reusable scan state. JSON builds emit
+  failures list which failed theorems they assumed. After the first failure,
+  the scan may assume proofs that completed in an earlier opted-in run with
+  the same dependencies, earlier declarations and proof text. This local
+  record ignores edits to earlier proof bodies. A suspend/Resume group needs
+  a record for every proof in the group. Ordinary runs ignore the record, and
+  a scan still fails the build and exports no theory or reusable HOL state.
+  JSON builds emit
   `proof_failure` events as failures are found. The final failure includes
   `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
   to scan when a pipelined attempt fails. The fleet batch protocol does

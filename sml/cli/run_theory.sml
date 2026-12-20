@@ -719,7 +719,7 @@ local
                   (SOME {edit = session andalso not marked,
                          report_parents = isSome cached orelse (session andalso not marked), report = proved, scan_report = SOME (send "proof_failure"),
                          validate = Option.map validate cached}) NONE NONE false policy
-                  tc root directory context resume action {original_source = source, script_source = source} selected)
+                  tc root directory context resume action {original_source = source, script_source = source, checkout = checkout} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
                   {update_store = saves, rejected = fn () => count "rstmodrejn" 1}

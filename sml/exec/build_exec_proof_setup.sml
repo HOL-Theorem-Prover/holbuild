@@ -921,12 +921,11 @@ fun mentions_at_identifier_start text word =
     search 0
   end
 
+fun resumed_theorem name =
+  Substring.string (#1 (Substring.splitl (fn c => c <> #"[") (Substring.full name)))
+
 fun resumed_theorems kinds_names =
-  List.mapPartial
-    (fn (kind, name) =>
-        if kind = "resume" then SOME (Substring.string (#1 (Substring.splitl (fn c => c <> #"[") (Substring.full name))))
-        else NONE)
-    kinds_names
+  List.mapPartial (fn (kind, name) => if kind = "resume" then SOME (resumed_theorem name) else NONE) kinds_names
 
 (* Whether the header of the `Resume` block that starts at THEORY_START in
    SOURCE_TEXT, up to its tactic at TACTIC_START, names `smlname` among its
@@ -1245,6 +1244,50 @@ fun checkpoint_deferral groups source_text (checkpoints : HolbuildTheoryCheckpoi
     fn ({theorem_start, ...} : HolbuildTheoryCheckpoints.checkpoint) => deferral theorem_start
   end
 
+fun scan_proof_entries (action : Base.theory_action) source
+      (checkpoints : HolbuildTheoryCheckpoints.checkpoint list)
+      (terminations : HolbuildTheoryCheckpoints.termination list) =
+  let
+    val proofs = List.filter (fn cp => #kind cp <> "termination") checkpoints
+    val spans = HolbuildBuildPlan.sort_pairs (fn ((a, _, _), (b, _, _)) => Int.compare (a, b))
+      (map (fn cp => (#theorem_start cp, #tactic_start cp, #tactic_end cp)) proofs @
+       map (fn t => (#definition_start t, #tactic_start t, #tactic_end t)) terminations)
+    fun erase ((start, body, body_end), (last, length, pieces, positions)) =
+      (body_end, length + body - last + 1,
+       "\000" :: String.substring (source, last, body - last) :: pieces,
+       (start, length + start - last) :: positions)
+    val (_, _, pieces, positions) = List.foldl erase (0, 0, [], []) spans
+    val ordered = rev positions
+    val prefixes = HolbuildHash.prefix_sha256s (String.concat (rev pieces)) (map #2 ordered)
+    val prefix_at = ListPair.foldlEq (fn ((start, _), prefix, table) =>
+      Redblackmap.insert (table, start, prefix)) (Redblackmap.mkDict Int.compare) (ordered, prefixes)
+    fun proof_key ({theorem_start, theorem_stop, ...} : HolbuildTheoryCheckpoints.checkpoint) =
+      HolbuildHash.string_sha256 (KV.render
+        ["holbuild-completed-proof-v1", #deps_key action, getOpt (#inputs_key action, ""),
+         Redblackmap.find (prefix_at, theorem_start),
+         String.substring (source, theorem_start, theorem_stop - theorem_start)])
+    val entries = map (fn cp => (cp, proof_key cp)) proofs
+    fun owner ({kind, name, ...} : HolbuildTheoryCheckpoints.checkpoint) =
+      if kind = "resume" then resumed_theorem name else name
+    fun group ((cp, key), table) =
+      let
+        val name = owner cp
+        val (theorems, keys) = getOpt (Redblackmap.peek (table, name), (0, []))
+      in
+        Redblackmap.insert (table, name, (theorems + (if #kind cp = "resume" then 0 else 1), key :: keys))
+      end
+    val groups = List.foldl group (Redblackmap.mkDict String.compare) entries
+    val by_start = List.foldl (fn ((cp, key), table) =>
+      let
+        val required = case Redblackmap.find (groups, owner cp) of
+                           (1, keys) => SOME keys
+                         | _ => NONE
+      in Redblackmap.insert (table, #theorem_start cp, (key, required)) end)
+      (Redblackmap.mkDict Int.compare) entries
+  in
+    fn (cp : HolbuildTheoryCheckpoints.checkpoint) => Redblackmap.peek (by_start, #theorem_start cp)
+  end
+
 fun termination_repl_path stage = Path.concat(stage, "holbuild-termination-repl.save")
 
 fun termination_repl_output policy timeout_marker =
@@ -1253,7 +1296,7 @@ fun termination_repl_output policy timeout_marker =
 
 (* SHARE_FAILED_PREFIX: the script runs from the toolchain's base state with
    no deps heap (proof_runtime.sml). *)
-fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations (declarations : HolbuildTheoryCheckpoints.declaration_scan) =
+fun instrumented_source defer_proofs policy scan share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations (declarations : HolbuildTheoryCheckpoints.declaration_scan) =
   let val steps = proof_steps_enabled policy in
   if steps orelse not (null (#spans declarations)) then
     HolbuildTheoryCheckpoints.instrument
@@ -1270,7 +1313,7 @@ fun instrumented_source defer_proofs policy share_failed_prefix timeout_marker s
        heavy_tactic_timeout = heavy_tactic_timeout policy,
        timeout_marker = timeout_marker,
        termination_repl = termination_repl_output policy timeout_marker,
-       scan_failures = if isSome defer_proofs then NONE else scan_failures policy,
+       scan_failures = scan,
        trace_all = trace_steps policy,
        runtime_installed = false,
        defer = case defer_proofs of
@@ -1297,7 +1340,7 @@ datatype failed_prefix_source = PrefixFile | ProbePoint
 (* CONTEXTS: whether the resumed run saves theorem and definition contexts:
    not on a failed prefix with no deps_loaded under it, since a context is
    reused only on a current deps_loaded. *)
-fun failed_prefix_resume_source prefix_source policy contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations declarations (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
+fun failed_prefix_resume_source prefix_source policy scan contexts timeout_marker source_name source checkpoints declaration_checkpoints terminations declarations (checkpoint : HolbuildTheoryCheckpoints.checkpoint) =
   let
     val runtime_config =
       {checkpoint_enabled = theorem_saves_enabled policy,
@@ -1308,7 +1351,7 @@ fun failed_prefix_resume_source prefix_source policy contexts timeout_marker sou
        heavy_tactic_timeout = heavy_tactic_timeout policy,
        timeout_marker = SOME timeout_marker,
        termination_repl = termination_repl_output policy (SOME timeout_marker),
-       scan_failures = scan_failures policy,
+       scan_failures = scan,
        trace_all = trace_steps policy}
     val prelude = HolbuildTheoryCheckpoints.runtime_reinstall_prelude runtime_config
     fun source_slice start stop = String.substring(source, start, stop - start)
@@ -1394,6 +1437,7 @@ fun failed_prefix_resume_source prefix_source policy contexts timeout_marker sou
             "val _ = HolbuildProbePoints.begin_declaration " ^ Int.toString (#theorem_start checkpoint) ^
             " " ^ Int.toString (#boundary checkpoint) ^ ";\n",
             "val _ = HolbuildProbePoints.end_declaration ();\n")
+    val (begin_record, finish_record) = HolbuildTheoryCheckpoints.start_scan_proof scan checkpoint
     val suffix =
       HolbuildTheoryCheckpoints.instrument
         {source = source,
@@ -1410,7 +1454,7 @@ fun failed_prefix_resume_source prefix_source policy contexts timeout_marker sou
          heavy_tactic_timeout = heavy_tactic_timeout policy,
          timeout_marker = SOME timeout_marker,
          termination_repl = NONE,
-         scan_failures = scan_failures policy,
+         scan_failures = scan,
          trace_all = trace_steps policy,
          (* The resumed theorem and the suffix share the prelude's runtime. *)
          runtime_installed = true,
@@ -1418,7 +1462,8 @@ fun failed_prefix_resume_source prefix_source policy contexts timeout_marker sou
   in
     String.concat
       [HolbuildTheoryCheckpoints.generated_code_pragma source, prelude,
-       HolbuildTheoryCheckpoints.file_pragma source_name, #1 resumed_timing, replay_block, kept_context, #2 resumed_timing, suffix]
+       HolbuildTheoryCheckpoints.file_pragma source_name, #1 resumed_timing,
+       begin_record, replay_block, finish_record, kept_context, #2 resumed_timing, suffix]
   end
 
 datatype failure_repl_checkpoint =
