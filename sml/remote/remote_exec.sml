@@ -435,7 +435,7 @@ type action_change =
    on a quiet stream, so a proxy doesn't close a healthy one for being
    idle.  The coordinator ends a batch at its deadline, so this ends too.  A failed
    batch comes with the action whose proof failed, when one did. *)
-fun follow_reporting report_events url batch_id (on_change : action_change -> unit)
+fun follow report_events on_completion url batch_id (on_change : action_change -> unit)
     : outcome * progress =
   let
     val followed_at = Time.now ()
@@ -516,6 +516,8 @@ fun follow_reporting report_events url batch_id (on_change : action_change -> un
               val status = (state, failure, log)
               val detail = json_string_field "failure_detail" line
               val metadata = (detail, rebuilt, previous_execution_log)
+              val action_changed =
+                Option.map (fn (_, status, metadata) => (status, metadata)) previous <> SOME (status, metadata)
               val attempts = json_int_field "attempts" line
               val _ = if state = "running" orelse Option.getOpt (attempts, 0) > 0
                       then ran := Binaryset.add (!ran, key) else ()
@@ -535,12 +537,14 @@ fun follow_reporting report_events url batch_id (on_change : action_change -> un
               (if Binarymap.peek (!names, key) = SOME action_name then ()
                else names := Binarymap.insert (!names, key, action_name));
               if state_changed then changed := true else ();
+              if report_events andalso rebuilt = SOME 1 andalso log = NONE then warn_missing_log key else ();
+              if action_changed andalso state = "done" andalso (Option.isSome log orelse rebuilt = SOME 1)
+              then on_completion (key, action_name, log) else ();
               if report_events andalso (state_changed orelse new_memory_retry) then
                 report_action line (theory, reported_state, failure, detail,
                   (case memory_attempt of NONE => attempts | SOME _ => memory_attempt), log)
               else ();
-              if report_events andalso rebuilt = SOME 1 andalso log = NONE then warn_missing_log key else ();
-              if Option.map (fn (_, status, metadata) => (status, metadata)) previous = SOME (status, metadata) then ()
+              if not action_changed then ()
               else
                 (sequence := !sequence + 1;
                  states := Binarymap.insert (!states, key, (!sequence, status, metadata));
@@ -660,8 +664,6 @@ fun follow_reporting report_events url batch_id (on_change : action_change -> un
                  if state = "done" orelse state = "cached" then count + 1 else count) 0 (!states),
       total = Binarymap.numItems (!states)})
   end
-
-val follow = follow_reporting true
 
 val interrupt_cancel_seconds = 5
 

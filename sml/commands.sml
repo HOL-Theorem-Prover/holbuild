@@ -121,11 +121,18 @@ fun dispatch_with_options identity_context call_record
 fun is_broken_pipe (IO.Io {cause = OS.SysErr (msg, _), ...}) = msg = "Broken pipe"
   | is_broken_pipe _ = false
 
+fun cleanup_interrupt () =
+  let val first = not (!interrupted)
+  in
+    interrupted := true;
+    if first then HolbuildBuildExecScheduling.warn_interrupted_remote_logs () else ();
+    HolbuildToolchain.cleanup_active_children ()
+  end
+
 fun install_signal_handlers () =
   let
     fun handler _ =
-      (interrupted := true;
-       HolbuildToolchain.cleanup_active_children ();
+      (cleanup_interrupt ();
        HolbuildRemoteExec.cancel_followed ();
        err "interrupted")
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE handler)
@@ -205,7 +212,7 @@ fun main raw_args =
      dispatch_with_options identity_context call_record options args;
      HolbuildCommandSummary.exit_code := 0
    end)
-  handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")
+  handle Thread.Interrupt => (cleanup_interrupt (); err "interrupted")
        | HolbuildOffline.Error msg => err msg
        | HolbuildCliCancelBatch.RequestFailed msg => exit_error 75 msg HolbuildStatus.no_debug_artifacts
        | Error msg => if !machine_run then HolbuildCliRunTheory.reject msg else plan_error msg

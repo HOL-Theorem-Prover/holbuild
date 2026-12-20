@@ -227,7 +227,7 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
               let
                 val _ = if report then HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n") else ()
                 val batch = "batch " ^ batch_id
-                val (outcome, _) = HolbuildRemoteExec.follow_reporting report url batch_id on_change
+                val (outcome, _) = HolbuildRemoteExec.follow report ignore url batch_id on_change
               in
                 case outcome of
                     HolbuildRemoteExec.Done => ()

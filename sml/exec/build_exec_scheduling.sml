@@ -1828,11 +1828,35 @@ fun marked_node options project node =
 
 fun build_log_theory node = Base.package node ^ ":" ^ Base.logical_name node
 
-fun fetch_completed_build_log {required, marked} project node sha =
+local
+  val pending = ref (Redblackmap.mkDict String.compare : (string, string) Redblackmap.dict)
+  val mutex = Mutex.mutex ()
+  fun update f =
+    (Mutex.lock mutex; (pending := f (!pending) before Mutex.unlock mutex)
+     handle e => (Mutex.unlock mutex; raise e))
+in
+  fun clear_pending_remote_logs () = update (fn _ => Redblackmap.mkDict String.compare)
+
+  fun finish_pending_remote_log key =
+    update (fn logs => #1 (Redblackmap.remove (logs, key)) handle Redblackmap.NotFound => logs)
+
+  fun note_pending_remote_log (key, theory, SOME _) =
+        update (fn logs => Redblackmap.insert (logs, key, theory))
+    | note_pending_remote_log (key, _, NONE) = finish_pending_remote_log key
+
+  (* Read an immutable snapshot without waiting for a restoring thread. *)
+  fun warn_interrupted_remote_logs () =
+    Redblackmap.app (fn (_, theory) =>
+      Base.warn ("could not fetch the remote build log for " ^ theory ^ " (interrupted before log recovery finished)"))
+      (!pending)
+end
+
+fun fetch_completed_build_log {required, marked} project node key sha =
   let
     val log = build_log_path project node
     val missing = "could not fetch the remote build log for " ^ build_log_theory node
-    fun failed e = (Base.warn missing; if required then raise e else NONE)
+    fun failed e =
+      (Base.warn missing; finish_pending_remote_log key; if required then raise e else NONE)
     val downloaded =
       (case download_remote_log log sha of
            path as SOME _ => path
@@ -1842,7 +1866,7 @@ fun fetch_completed_build_log {required, marked} project node sha =
            | e as OS.SysErr _ => failed e
            | e as IO.Io _ => failed e
   in
-    Option.map (retain_log_probes marked) downloaded
+    Option.map (fn path => (finish_pending_remote_log key; retain_log_probes marked path)) downloaded
   end
 
 fun attempt_log_restores restore items =
@@ -1875,12 +1899,12 @@ fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_opt
       (fn (node, table) => Redblackmap.insert (table, HolbuildBuildPlan.input_key_for keys node, node))
       (Redblackmap.mkDict String.compare) theories
     fun reported (key, sha) =
-      Option.map (fn node => (node, sha)) (Redblackmap.peek (nodes, key))
+      Option.map (fn node => (node, key, sha)) (Redblackmap.peek (nodes, key))
     (* A marked target that passed has its handles in this log only. *)
-    fun restore (node, NONE) = (Base.remove_file (build_log_path project node); NONE)
-      | restore (node, SOME sha) =
+    fun restore (node, _, NONE) = (Base.remove_file (build_log_path project node); NONE)
+      | restore (node, key, SOME sha) =
           let val marked = require_marked andalso marked_node options project node
-          in fetch_completed_build_log {required = marked, marked = marked} project node sha end
+          in fetch_completed_build_log {required = marked, marked = marked} project node key sha end
   in
     Base.detail_time_phase "build.remote_failure.finished_logs"
       (fn () => ignore (completed_log_restores (attempt_log_restores restore (List.mapPartial reported logs))))
@@ -1917,7 +1941,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
                 val ran = required andalso List.exists (fn run => run = (key, sha)) runs
               in
                 Option.map (fn path => (node, traced, path, ran))
-                  (fetch_completed_build_log {required = required, marked = required andalso marked node} project node sha)
+                  (fetch_completed_build_log {required = required, marked = required andalso marked node} project node key sha)
               end
       end
     (* Check all required logs before printing any trace: a missing one may

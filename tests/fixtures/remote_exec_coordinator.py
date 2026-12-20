@@ -214,19 +214,20 @@ class Handler(BaseHTTPRequestHandler):
             rotate_token()
             return self.answer(503, {"detail": "restarting"})
         recorded = state / f"{parts[3]}.events"
-        if recorded.exists():
+        has_recording = recorded.exists()
+        hang = state / (f"{parts[3]}.hang" if has_recording else "hang")
+        if has_recording or hang.exists():
             self.start_stream()
-            self.wfile.write(recorded.read_bytes())
-            return
-        if (state / "hang").exists():
-            self.start_stream()
-            action = next(line.split() for line in batch.read_text().splitlines() if line.startswith("action "))
-            running = {"type": "action", "input_key": action[1], "theory": action[4], "state": "running",
-                       "tier": "standard", "attempts": 1, "last_failure": None, "log_sha256": None}
-            self.wfile.write((json.dumps(running) + "\n").encode())
+            if has_recording:
+                self.wfile.write(recorded.read_bytes())
+            else:
+                action = next(line.split() for line in batch.read_text().splitlines() if line.startswith("action "))
+                running = {"type": "action", "input_key": action[1], "theory": action[4], "state": "running",
+                           "tier": "standard", "attempts": 1, "last_failure": None, "log_sha256": None}
+                self.wfile.write((json.dumps(running) + "\n").encode())
             self.wfile.flush()
             for _ in range(600):
-                if not (state / "hang").exists():
+                if not hang.exists():
                     break
                 time.sleep(0.1)
             return

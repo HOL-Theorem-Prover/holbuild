@@ -33,8 +33,9 @@ fun still_running _ NONE = true
   | still_running result (SOME followed) = HolbuildRemoteBuildFollow.batch_running (result followed)
 
 fun warn_unmatched_log names key =
-  Base.warn ("could not fetch the remote build log for " ^
-    Option.getOpt (Redblackmap.peek (names, key), key) ^ " (could not match the action to the build plan)")
+  (Base.warn ("could not fetch the remote build log for " ^
+    Option.getOpt (Redblackmap.peek (names, key), key) ^ " (could not match the action to the build plan)");
+   Scheduling.finish_pending_remote_log key)
 
 fun warn_unmatched_logs names logs =
   List.app (fn (key, SOME _) => warn_unmatched_log names key | _ => ()) logs
@@ -250,6 +251,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           ({url, remote_only, detach, attach, priority, batch_deadline, speculative_loading, probe,
             resubmit_args, wait_for_heaps} : request) =
   let
+    val _ = Scheduling.clear_pending_remote_logs ()
     val _ =
       if Option.isSome (HolbuildRemoteCacheConfig.url ()) then ()
       else raise Error "--remote-exec needs a remote cache: pass --remote-cache URL"

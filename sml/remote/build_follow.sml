@@ -45,7 +45,8 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
             ("failed", SOME kind, SOME sha) => on_failure (key, kind, sha)
           | _ => ()
       end
-    val result = HolbuildToolchain.time_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change)
+    val result = HolbuildToolchain.time_phase "remote_exec.follow"
+      (fn () => HolbuildRemoteExec.follow true Scheduling.note_pending_remote_log url batch_id on_change)
   in
     {result = result, logs = Redblackmap.listItems (!logs), names = !names, seen = !seen, misfit = !misfit}
   end
