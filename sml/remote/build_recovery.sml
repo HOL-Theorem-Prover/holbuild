@@ -31,6 +31,9 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
        RemoteClient.drop_local_cache_entries forced;
        resubmitted_logs := logs)
 
+    fun has_carried_log key =
+      List.exists (fn (carried_key, sha) => carried_key = key andalso Option.isSome sha) (!resubmitted_logs)
+
     fun carried_logs () =
       case !resubmitted_from of
           NONE => !resubmitted_logs
@@ -129,7 +132,8 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
             end) (novel items)
         end
   in
-    {collect_logs = collect_logs, restore_carried = restore_carried, restore_pending_logs = restore_pending_logs,
+    {collect_logs = collect_logs, has_carried_log = has_carried_log,
+     restore_carried = restore_carried, restore_pending_logs = restore_pending_logs,
      runs = fn () => !runs,
      can_retry = can_retry, retry_batch = retry_batch, retry_restore = retry_restore}
   end

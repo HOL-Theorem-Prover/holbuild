@@ -95,7 +95,8 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
         val {result, logs, names, seen, misfit} =
           (HolbuildRemoteExec.while_followed url batch_id (fn () =>
              HolbuildRemoteBuildFollow.collect url batch_id
-               {on_done = fn completion => done := completion :: !done, note_failure = ignore, on_failure = ignore})
+               {on_done = fn completion => done := completion :: !done, note_failure = ignore,
+                on_failure = ignore, has_carried_log = fn _ => false})
            before ignore (#wait recording ()))
           handle e => (#stop recording (); #stop spans (); drop_ahead (#stop planning); raise e)
         val collected = {result = result, logs = logs, names = names, seen = seen, misfit = misfit, done = !done}
@@ -446,7 +447,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
            handle Base.Error _ => ()
                 | Base.ErrorWithDebugArtifacts _ => ();
            HolbuildHolSharedCache.local_build_needed := false)
-        val {collect_logs, restore_carried, restore_pending_logs, runs, can_retry, retry_batch, retry_restore} =
+        val {collect_logs, has_carried_log, restore_carried, restore_pending_logs, runs, can_retry, retry_batch, retry_restore} =
           HolbuildRemoteBuildRecovery.for_plan
             {url = url, build_options = build_options, tc = tc, project = project,
              plan = plan, keys = keys, toolchain_key = toolchain_key}
@@ -476,7 +477,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           let
             val ((outcome, progress), batch_logs, names, seen_logs, misfit, settled, failure_spans, early) =
               case if fast then fast_followed else NONE of
-                  NONE => follow_live in_batch batch_id
+                  NONE => follow_live has_carried_log in_batch batch_id
                 | SOME {result, logs, names, seen, misfit, done} =>
                     (record_pending ();
                      (* A passed batch's outputs download while its logs restore. *)
@@ -696,7 +697,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
       let
         val {result = (outcome, _), logs, names, ...} =
           HolbuildRemoteExec.while_followed url batch_id (fn () =>
-            HolbuildRemoteBuildFollow.collect url batch_id {on_done = ignore, note_failure = ignore, on_failure = ignore})
+            HolbuildRemoteBuildFollow.collect url batch_id
+              {on_done = ignore, note_failure = ignore, on_failure = ignore, has_carried_log = fn _ => false})
         val pending = ref logs
         fun restore_logs (options, plan, keys) =
           let

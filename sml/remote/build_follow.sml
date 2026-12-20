@@ -15,7 +15,7 @@ fun batch_running (HolbuildRemoteExec.Unfollowable _, _) = true
   | batch_running (HolbuildRemoteExec.Unreachable _, _) = true
   | batch_running _ = false
 
-fun collect url batch_id {on_done, note_failure, on_failure} =
+fun collect url batch_id {on_done, note_failure, on_failure, has_carried_log} =
   let
     val logs = ref (Redblackmap.mkDict String.compare)
     val names = ref (Redblackmap.mkDict String.compare)
@@ -27,10 +27,13 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
         fun remember hash =
           (names := Redblackmap.insert (!names, key, theory);
            logs := Redblackmap.insert (!logs, key, hash))
+        fun has_retained_log () =
+          case Redblackmap.peek (!logs, key) of
+              SOME hash => Option.isSome hash
+            | NONE => has_carried_log key
         fun remember_previous () =
-          ((case (previous_execution_log, Redblackmap.peek (!logs, key)) of
-                (SOME NONE, SOME (SOME _)) => (warn_missing_log (); Scheduling.finish_pending_remote_log key)
-              | _ => ());
+          (if previous_execution_log = SOME NONE andalso has_retained_log ()
+           then (warn_missing_log (); Scheduling.finish_pending_remote_log key) else ();
            Option.app remember previous_execution_log)
         (* Compare late results to the last hash seen before cancellation. *)
         val seen_log =
@@ -164,7 +167,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
              (worker_failure name kind) HolbuildStatus.no_debug_artifacts
         end) (node_with_input_key input_key)
 
-    fun follow_live batch_keys batch_id =
+    fun follow_live has_carried_log batch_keys batch_id =
       HolbuildRemoteExec.while_followed url batch_id (fn () =>
       let
         val outside_batch =
@@ -238,7 +241,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
           val {result, logs, names, seen, misfit} =
             collect url batch_id
               {on_done = note_done build_options node_with_input_key add, note_failure = note_first_failure,
-               on_failure = queue_failure}
+               on_failure = queue_failure, has_carried_log = has_carried_log}
           val settled = HolbuildToolchain.time_phase "remote_exec.settled" stop_all
         in
           HolbuildToolchain.time_phase "remote_exec.report" (#drain early_pool);
