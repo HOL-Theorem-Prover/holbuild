@@ -404,7 +404,8 @@ local
         handle IO.Io _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
              | OS.SysErr _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
       val source_hash = HolbuildHash.string_sha256 source
-      val _ = Descriptor.validate descriptor tc source_hash
+      val _ = Base.detail_time_phase "run-theory.descriptor.validate" (fn () =>
+        Descriptor.validate descriptor tc source_hash)
         handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
       val offset = getOpt (#first_changed request, size source)
       val _ = if offset <= size source then () else raise Options.Error "--first-changed-byte exceeds script size"
@@ -415,7 +416,8 @@ local
       val {load_stem, owner_declares, extra_output_dir} = Cone.resolver cone (Descriptor.load_index_key descriptor)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
-      val scan = HolbuildTheorySpans.scan_with_proof_ir_plans true source_file source
+      val scan = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
+        HolbuildTheorySpans.scan_cached_proof_ir source_file source source_hash)
       val deps_output_key = Cone.deps_output_key cone
       val action : Base.theory_action =
         {input_key = input_key, deps_key = Descriptor.heap_key descriptor deps_output_key, inputs_key = inputs_key,

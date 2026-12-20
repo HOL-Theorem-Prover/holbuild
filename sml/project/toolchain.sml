@@ -428,7 +428,17 @@ fun toolchain_key_with hash (tc : t) =
         "hol=" ^ hash (hol tc),
         "base_state=" ^ hash (base_state tc)])
 
-val toolchain_key = toolchain_key_with file_hash
+fun toolchain_key (tc : t) =
+  let
+    val holdir = #holdir tc
+    fun compute () = toolchain_key_with file_hash tc
+  in
+    case HolbuildHolSharedCache.exact_key_cache_path holdir (kernel_variant_name (#kernel_variant tc)) of
+        NONE => compute ()
+      | SOME path => HolbuildToolchainProbeCache.exact_key
+          {path = path, inputs = [hol tc, base_state tc, HolbuildHolSharedCache.theory_toolchain_for_holdir holdir]}
+          compute
+  end
 
 (* Theory and library action keys use the toolchain's semantic identity,
    recorded when the toolchain was built; see HolbuildHolSharedCache.  A

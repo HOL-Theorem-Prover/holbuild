@@ -39,9 +39,7 @@ structure J = HolbuildStatus
 
 val format = "holbuild-resubmit-record-v3"
 
-val poly_preload = "/etc/ld.so.preload"
 
-fun poly_runtime_library path = String.isPrefix "libpolyml.so." (OS.Path.file path)
 
 fun record_dir project =
   OS.Path.concat (OS.Path.concat (HolbuildProject.artifact_root project, ".holbuild"), "resubmit")
@@ -367,109 +365,10 @@ in
            IO.Io _ => NONE | OS.SysErr _ => NONE
 end
 
-local
-  structure Cache = HolbuildHolSharedCache
-  exception Unobserved
-  fun require ok = if ok then () else raise Unobserved
-
-  fun lines text = String.tokens (fn c => c = #"\n") text
-
-  fun elf_interpreter path =
-    let
-      val prefix = "[Requesting program interpreter: "
-      val headers = Cache.command_output ("LC_ALL=C readelf -W -l -- " ^ Cache.quote path)
-      fun interpreter line =
-        let val text = Cache.trim line
-        in if String.isPrefix prefix text andalso String.isSuffix "]" text
-           then SOME (String.substring (text, size prefix, size text - size prefix - 1))
-           else NONE
-        end
-    in
-      case List.mapPartial interpreter (lines headers) of
-          [loader] =>
-            (require (OS.Path.isAbsolute loader andalso String.isPrefix "ld-linux" (OS.Path.file loader)); loader)
-        | _ => raise Unobserved
-    end
-
-  fun trace_loader loader executable =
-    let
-      val command =
-        case loader of
-            NONE => Cache.quote executable ^ " -v"
-          | SOME path => Cache.quote path ^ " --list " ^ Cache.quote executable
-      val output = lines (Cache.command_output ("LD_DEBUG=libs " ^ command))
-      fun message line =
-        let val (pid, rest) = Substring.position ":\t" (Substring.full (Cache.trim line))
-        in if Substring.isEmpty pid orelse not (List.all Char.isDigit (String.explode (Substring.string pid)))
-           then "" else Cache.trim (Substring.string (Substring.triml 2 rest)) end
-      val trace = map message output
-      fun after prefix =
-        List.mapPartial (fn line => if String.isPrefix prefix line
-          then SOME (String.extract (line, size prefix, NONE)) else NONE) trace
-      fun mapped_file line =
-        let
-          val (name, address) = Substring.position " (0x" (Substring.full (Cache.trim line))
-          val (_, mapped) = Substring.position " => " name
-          val path = Substring.string (if Substring.isEmpty mapped then name else Substring.triml 4 mapped)
-        in
-          if not (Substring.isEmpty address) andalso OS.Path.isAbsolute path then SOME path else NONE
-        end
-      val loaded =
-        case loader of NONE => after "calling init: " | SOME _ => List.mapPartial mapped_file output
-      val library =
-        case List.filter poly_runtime_library loaded of
-            [path] => path
-          | _ => raise Unobserved
-      val paths = SI.sort_unique_strings (loaded @ after "trying file=" @ after "search cache=")
-      val directories = SI.sort_unique_strings
-        (List.concat (map (String.fields (fn c => c = #":") o
-                           Substring.string o Substring.takel (fn c => c <> #"\t") o Substring.full)
-                          (after "search path=")))
-      val _ = require ((case loader of
-                            NONE => after "transferring control: " = [executable] andalso
-                                    List.exists (fn line => Cache.trim line = Cache.poly_version ()) output
-                          | SOME _ => not (List.exists (String.isSuffix " => not found" o Cache.trim) output)) andalso
-                       List.all OS.Path.isAbsolute (paths @ directories))
-    in (library, loaded, paths, directories) end
-in
-(* The native loader witnesses the runtime selection and the paths that
-   could shadow it. Launcher bytes alone cannot identify a wrapper's runtime. *)
 fun poly_runtime_evidence poly hol =
-  let
-    val _ = require (not (List.exists (fn entry => String.isPrefix "GLIBC_TUNABLES=" entry orelse
-                                (String.isPrefix "LD_" entry andalso not (String.isPrefix "LD_LIBRARY_PATH=" entry)))
-                       (Posix.ProcEnv.environ ())) andalso not (present poly_preload))
-    fun native path = File.with_input_stream (#1 (File.open_regular path))
-                        (fn input => TextIO.inputN (input, 4)) = "\127ELF"
-    val _ = require (native poly andalso native hol)
-    fun observe () =
-      let
-        val (_, poly_loaded, poly_paths, poly_dirs) = trace_loader NONE poly
-        val loader = elf_interpreter hol
-        val _ = require (List.exists (fn path => path = loader) poly_loaded)
-        val (library, hol_loaded, hol_paths, hol_dirs) = trace_loader (SOME loader) hol
-      in
-        (library, SI.sort_unique_strings (poly_loaded @ hol_loaded),
-         SI.sort_unique_strings (poly :: hol :: loader :: poly_paths @ hol_paths),
-         SI.sort_unique_strings (hol :: loader :: poly_dirs @ hol_dirs))
-      end
-    val observation as (library, loaded, paths, directories) = observe ()
-    val (present_paths, missing) = List.partition present paths
-    fun stamp path =
-      case HolbuildStatCache.regular_ident path of
-          SOME stamp => stamp
-        | NONE => raise Unobserved
-    val files = map (fn path => (path, stamp path)) present_paths
-    val bindings = map (fn path => (path, resolved_path path)) directories
-    val absent = poly_preload :: missing
-    val _ = require (List.all present loaded andalso observation = observe () andalso
-                     List.all (fn (path, st) => HolbuildStatCache.same_ident (st, stamp path)) files andalso
-                     List.all (not o present) absent andalso
-                     List.all (fn (path, real) => resolved_path path = real) bindings)
-  in (library, files, absent, bindings) end
-  handle Unobserved => ("", [], [], []) | OS.SysErr _ => ("", [], [], []) | IO.Io _ => ("", [], [], [])
-       | Cache.Error _ => ("", [], [], []) | HolbuildProcessGroup.Error _ => ("", [], [], [])
-end
+  case HolbuildLoaderWitness.hol_runtime poly hol (HolbuildHolSharedCache.poly_version ()) of
+      SOME (library, {files, absent, bindings}) => (library, files, absent, bindings)
+    | NONE => ("", [], [], [])
 
 val started_executable = ref (NONE : (string * PR.stamp) option)
 
