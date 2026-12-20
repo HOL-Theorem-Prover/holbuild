@@ -891,12 +891,13 @@ class RecentRoomAttempt(BaseModel):
     host_workers: int | None
     received_at: datetime | None
     returned: bool
+    tiers: list[str] | None
 
 
 def recent_room_attempts(
     since: datetime,
     revocation_ttl: timedelta,
-) -> sa.Select[tuple[UUID, str, str, str, str, datetime, datetime, datetime, int, datetime, bool]]:
+) -> sa.Select[tuple[UUID, str, str, str, str, datetime, datetime, datetime, int, datetime, bool, Sequence[str]]]:
     recent_batches = sa.union_all(
         sa.select(batch_id).where(batch_state == "running"),
         sa.select(batch_id).where(batch_end >= since - revocation_ttl, batch_state != "running"),
@@ -912,6 +913,7 @@ def recent_room_attempts(
             attempt_leased,
             attempt_workers,
             attempt_token,
+            attempt_tiers,
         )
         .where(
             attempt_batch == recent_batches.c.id,
@@ -945,6 +947,7 @@ def recent_room_attempts(
             a.host_workers,
             receipts.c.received_at,
             sa.func.coalesce(receipts.c.returned, False).label("returned"),
+            a.tiers,
         )
         .select_from(
             recent_batches.join(recent, sa.true()).outerjoin(

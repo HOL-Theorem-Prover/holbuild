@@ -65,6 +65,11 @@ class FinishingAction:
     kind: WorkerKind
     expires_at: datetime
     revoked: bool = False
+    tiers: tuple[str, ...] = ()
+    draining: bool = False
+
+    def in_turnaround(self, now: datetime) -> bool:
+        return not self.revoked and self.expires_at - RESULT_ROOM_TTL + timedelta(seconds=TURNAROUND_SECONDS) > now
 
 
 @dataclass
@@ -270,9 +275,10 @@ class HostTracker:
     def live_workers(self, host: str, kind: WorkerKind, now: datetime) -> Iterator[WorkerSighting]:
         leased = {lease.worker for lease in self._room_leases(now, host=host, include_pending=True)}
         sightings = self._sightings(kind).get(host, {})
+        finishing = self._finishing_sightings(host, kind, now)
         yield from (
             sighting for worker, sighting in sightings.items()
-            if worker in leased or self._active(host, worker, now, consult_drain=False)
+            if worker not in finishing and (worker in leased or self._active(host, worker, now, consult_drain=False))
         )
         for lease in self.restored_leases.values_for(host):
             if (
@@ -283,15 +289,21 @@ class HostTracker:
                 yield WorkerSighting(
                     now, now, tuple(lease.tiers or ()), kind, draining=self.draining(host, lease.worker),
                 )
+        yield from finishing.values()
+
+    def _finishing_sightings(self, host: str, kind: WorkerKind, now: datetime) -> dict[str, WorkerSighting]:
+        sightings = self._sightings(kind).get(host, {})
+        finishing: dict[str, WorkerSighting] = {}
         for action in self.finishing.values_for(host):
-            if (
-                action.kind == kind and not action.revoked
-                and action.expires_at - RESULT_ROOM_TTL + timedelta(seconds=TURNAROUND_SECONDS) > now
-                and action.worker not in sightings
-            ):
-                yield WorkerSighting(
-                    now, now, (), kind, draining=self.draining(host, action.worker),
-                )
+            if action.kind != kind or not action.in_turnaround(now):
+                continue
+            sighting = sightings.get(action.worker)
+            if sighting is None:
+                sighting = WorkerSighting(now, now, action.tiers, kind, draining=self.draining(host, action.worker))
+            finishing[action.worker] = replace(
+                sighting, tiers=sighting.tiers or action.tiers, draining=sighting.draining or action.draining,
+            )
+        return finishing
 
     def probe_due(self, host_id: str, now: datetime, *, kind: WorkerKind) -> bool:
         key = host_id, kind
@@ -326,6 +338,7 @@ class HostTracker:
             ):
                 self.finishing[attempt.host, attempt.worker] = FinishingAction(
                     attempt.attempt_token, attempt.host, attempt.worker, attempt.kind or "ordinary", deadline, stopping,
+                    tiers=tuple(attempt.tiers or ()),
                 )
         self.host_bases.update(
             (lease.host, lease.host_workers)
@@ -381,25 +394,30 @@ class HostTracker:
             if action.token == token and action.revoked and action.expires_at > now
         ), None)
 
-    def finish_revoked_room(self, action: FinishingAction, at: datetime, *, spawned: bool) -> None:
+    def finish_revoked_room(self, action: FinishingAction, at: datetime, *, spawned: bool, draining: bool = False) -> None:
         key = action.host, action.worker
         if self.finishing.get(key) != action:
             return
         if spawned:
-            self.finishing[key] = replace(action, expires_at=at + RESULT_ROOM_TTL, revoked=False)
+            self.finishing[key] = replace(
+                action, expires_at=at + RESULT_ROOM_TTL, revoked=False, draining=action.draining or draining,
+            )
         else:
             del self.finishing[key]
 
-    def finish_room(self, token: UUID, now: datetime, *, spawned: bool) -> None:
+    def finish_room(self, token: UUID, now: datetime, *, spawned: bool, draining: bool = False) -> None:
         # Completion is visible before a worker can release its action root.
-        self._move_to_finishing(token, now + RESULT_ROOM_TTL if spawned else None)
+        self._move_to_finishing(token, now + RESULT_ROOM_TTL if spawned else None, draining=draining)
 
-    def _move_to_finishing(self, token: UUID, deadline: datetime | None, *, revoked: bool = False) -> str | None:
+    def _move_to_finishing(
+        self, token: UUID, deadline: datetime | None, *, revoked: bool = False, draining: bool = False,
+    ) -> str | None:
         origin = self.room_lease(token)
         self.restored_leases.pop(token, None)
         if deadline is not None and origin is not None and origin.host is not None:
             self.finishing[origin.host, origin.worker] = FinishingAction(
                 token, origin.host, origin.worker, origin.kind or "ordinary", deadline, revoked,
+                tiers=tuple(origin.tiers or ()), draining=draining,
             )
         for leases in (self.leases, self.pending):
             if (lease := leases.get(token)) is not None:

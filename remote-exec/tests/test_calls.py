@@ -1005,7 +1005,8 @@ async def test_restored_edit_worker_can_claim_the_next_edit(
     await restarted.record_startup()
     app = create_app(restarted, restarted.settings)
     async with httpx.AsyncClient(transport=Settled(app, restarted), base_url="http://coordinator.test") as after:
-        assert (await call_claim(after, worker="legacy-sibling")).status_code == 204
+        sibling = "legacy-sibling" if kind == "ordinary" else "source-worker"
+        assert (await call_claim(after, worker=sibling)).status_code == 204
         assert (await after.post(f"{attempt_path(call_id, token)}/heartbeat", headers=WORKER)).status_code == 200
         goal_format = "goal_differences=true\n" if goal_differences else ""
         request = edit_request(point, checkout) + goal_format
@@ -1047,7 +1048,8 @@ async def test_edit_target_with_unknown_capability_after_restart(
         transport=Settled(create_app(restarted, restarted.settings), restarted),
         base_url="http://coordinator.test",
     ) as after:
-        assert (await call_claim(after, worker="legacy-sibling")).status_code == 204
+        sibling = "legacy-sibling" if kind == "ordinary" else "source-worker"
+        assert (await call_claim(after, worker=sibling)).status_code == 204
         if evidence == "report":
             assert (
                 await after.post(
@@ -1068,6 +1070,87 @@ async def test_edit_target_with_unknown_capability_after_restart(
         assert receipt.status_code == 409, receipt.text
         next_lease = await call_claim(after, kind=kind, worker=worker, accept_edits=True)
         assert next_lease.status_code == 200 and next_lease.json()["call_id"] == next_id
+
+
+@pytest.mark.parametrize("kind", ["ordinary", "check"])
+@pytest.mark.parametrize("ending", ["late_result", "restored_draining"])
+async def test_edit_admission_after_build_ends(
+    http,
+    cache,
+    coordinator: Coordinator,
+    kind: str,
+    ending: str,
+) -> None:
+    clock = coordinator.clock
+    if ending == "late_result":
+        coordinator.clock = lambda: clock() - timedelta(seconds=20)
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "seed", checkout=checkout, checkpoint_target=True)
+    worker = "source-worker" if kind == "ordinary" else "check-worker"
+    if kind == "check":
+        assert (await call_claim(http, worker="source-worker")).status_code == 204
+        assert (await call_claim(http, kind=kind, worker=worker, accept_edits=True)).status_code == 204
+    other = await submit_text(http, batch_text(["other"], theories={"other": "seed"}), checkout=checkout)
+    leased = await claim(
+        http,
+        worker=worker,
+        host=asdict(make_host_report("saver")),
+        kind=kind,
+        host_workers=32 if kind == "check" else None,
+        accept_calls=True,
+        accept_edits=True,
+    )
+    assert leased is not None and leased["batch_id"] == other
+    token = leased["attempt_token"]
+    if ending == "late_result":
+        coordinator.clock = clock
+        assert (await http.post(f"/v1/batches/{other}/cancel", headers=CLIENT)).is_success
+        response = await complete(http, token, result("other", "failed", "unavailable"))
+        assert response.is_success, response.text
+        next_id = await start_call(http, edit_request(point, checkout))
+        receipt = await http.get(f"/v1/calls/{next_id}/receipt", headers=CLIENT)
+        assert receipt.status_code == 409, receipt.text
+        next_lease = await call_claim(http, kind=kind, worker=worker, accept_edits=True)
+        assert next_lease.status_code == 200 and next_lease.json()["call_id"] == next_id
+    else:
+        restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+        await restarted.record_startup()
+        async with httpx.AsyncClient(
+            transport=Settled(create_app(restarted, restarted.settings), restarted),
+            base_url="http://coordinator.test",
+        ) as after:
+            sibling = "legacy-sibling" if kind == "ordinary" else "source-worker"
+            assert (await call_claim(after, worker=sibling)).status_code == 204
+            cache.keys.add(ac_key("other"))
+            response = await complete(after, token, result("other", "built"), draining=True)
+            assert response.is_success, response.text
+            next_id = await start_call(after, edit_request(point, checkout))
+            receipt = await after.get(f"/v1/calls/{next_id}/receipt", headers=CLIENT)
+            assert receipt.status_code == 200 and receipt.json()["detail"] == "target_draining", receipt.text
+
+
+async def test_restored_high_only_finisher_cannot_take_standard_edits(http, cache, coordinator: Coordinator) -> None:
+    checkout = spec("checkout")
+    point = await save_point(http, cache, "seed", checkout=checkout)
+    other = await submit(http, ["other"])
+    host = asdict(make_host_report("saver"))
+    standard = await claim(http, worker="source-worker", host=host)
+    assert standard is not None and standard["batch_id"] == other
+    assert (await complete(http, standard["attempt_token"], result("other", "failed", "memory"))).is_success
+    high = await claim(http, tier="high", worker="source-worker", host=host)
+    assert high is not None and high["batch_id"] == other
+    cache.keys.add(ac_key("other"))
+    assert (await complete(http, high["attempt_token"], result("other", "built"))).is_success
+    restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    await restarted.record_startup()
+    async with httpx.AsyncClient(
+        transport=Settled(create_app(restarted, restarted.settings), restarted),
+        base_url="http://coordinator.test",
+    ) as after:
+        assert (await call_claim(after, worker="legacy-sibling")).status_code == 204
+        next_id = await start_call(after, edit_request(point, checkout))
+        receipt = await after.get(f"/v1/calls/{next_id}/receipt", headers=CLIENT)
+        assert receipt.status_code == 200 and receipt.json()["detail"] == "no_edit_worker", receipt.text
 
 
 @pytest.mark.parametrize("kind", ["ordinary", "check"])

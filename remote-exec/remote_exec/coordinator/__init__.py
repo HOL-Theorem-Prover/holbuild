@@ -4162,6 +4162,7 @@ class Coordinator:
         origin: HostLease | records.RestoredLease | None,
         *,
         spawned: bool,
+        draining: bool,
     ) -> None:
         at = self.clock()
         stopping = self.hosts.revoked_room(token, at)
@@ -4174,9 +4175,9 @@ class Coordinator:
         if recorded:
             stopping = self.hosts.revoked_room(token, at)
             if stopping is None:
-                self.hosts.finish_room(token, at, spawned=spawned)
+                self.hosts.finish_room(token, at, spawned=spawned, draining=draining)
             else:
-                self.hosts.finish_revoked_room(stopping, at, spawned=spawned)
+                self.hosts.finish_revoked_room(stopping, at, spawned=spawned, draining=draining)
         self._stopped_child(token, stopping or origin)
 
     async def complete(
@@ -4204,7 +4205,7 @@ class Coordinator:
         async with self.engine.begin() as conn:
             row = (await conn.execute(sql.LEASE_BATCH, {"token": token})).mappings().one_or_none()
             if row is None:
-                await self._finish_revoked_result(conn, token, origin, spawned=not gave_back)
+                await self._finish_revoked_result(conn, token, origin, spawned=not gave_back, draining=draining)
                 return False
             lease = records.LeaseAction.model_validate(row)
             if lease.call_work:
@@ -4215,7 +4216,7 @@ class Coordinator:
                 sa.text("SELECT failure IS NOT NULL FROM batches WHERE id = :id"), {"id": batch_id}
             ):
                 kept = await self._keep_revoked_log(conn, batch_id, token, result)
-                await self._finish_revoked_result(conn, token, origin, spawned=not gave_back)
+                await self._finish_revoked_result(conn, token, origin, spawned=not gave_back, draining=draining)
                 return kept
             input_key = records.ACTION_KEY.validate_python(
                 await conn.scalar(
@@ -4226,7 +4227,7 @@ class Coordinator:
                 )
             )
             if input_key is None:
-                self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
+                self.hosts.finish_room(token, self.clock(), spawned=not gave_back, draining=draining)
                 self._stopped_child(token, origin)
                 return False
             action = await self._completion_action(conn, batch_id, input_key, result, built=built)
@@ -4246,7 +4247,7 @@ class Coordinator:
                 and origin.host is not None
             ):
                 self._queue_effects.get().refusals[(batch_id, action.input_key)] = origin.host
-        self.hosts.finish_room(token, self.clock(), spawned=not gave_back)
+        self.hosts.finish_room(token, self.clock(), spawned=not gave_back, draining=draining)
         self._settle_result(batch_id, token, completion, result, leased, draining=draining)
         peer_read = self._reading_check_wakes() if action.action_class == "build" else contextlib.nullcontext()
         with peer_read as read:
