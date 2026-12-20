@@ -2094,9 +2094,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                                   Base.warn ("could not ready edit probe points: " ^ General.exnMessage e)))
                 fun publish_spec offered =
                   if null offered then ()
-                  else (!publish_edit_spec) ()
-                       handle Inputs.ActionFailed (_, msg) => Base.warn msg
-                            | HolbuildRemoteCache.Unavailable msg => Base.warn msg
+                  else
+                    ((!publish_edit_spec) ()
+                     handle Thread.Interrupt => raise Thread.Interrupt
+                          | e => (check_cancelled ();
+                                  Base.warn ("could not publish the edited action spec: " ^ General.exnMessage e)))
                 fun retain_build () =
                   let
                     val _ = Checkpoints.lease_store_family store family
