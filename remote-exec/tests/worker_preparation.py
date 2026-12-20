@@ -117,7 +117,10 @@ if "--prepare-edit" in args:
         lease.write(str({3 * GIB}) + "\\n")
         lease.flush()
         subprocess.Popen(["sleep", "120"], pass_fds=(lease.fileno(),))
-        Path("preparation-results").write_text("retained {SAVED} 4096\\nretained partial")
+        Path("retain-10").write_text("uncommitted index")
+        Path("preparation-results").write_text(
+            "retained {SAVED} 4096 9\\nretained {"b" * 64} 2048 10\\nretained partial"
+        )
         with (root / "preparation-starts").open("a") as starts:
             print(time.monotonic_ns(), file=starts, flush=True)
         signal.pause()

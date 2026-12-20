@@ -107,7 +107,7 @@ def exercise(binary, remote, project, cache, checkout, offer):
                 sleep(0.001)
             logs = [
                 path.read_text()
-                for path in work.glob("holbuild-prepare-*/preparation.log")
+                for path in (cache / "checkpoint-store").glob("holbuild-prepare-*/preparation.log")
             ]
             raise AssertionError((label, logs))
 
@@ -132,7 +132,7 @@ def exercise(binary, remote, project, cache, checkout, offer):
         def at_save():
             saving = wait_for(
                 lambda: next(
-                    work.glob("holbuild-prepare-*/checkpoints/prepared-*.save"), None
+                    (cache / "checkpoint-store").glob("holbuild-prepare-*/checkpoints/prepared-*.save"), None
                 ),
                 "save",
             )

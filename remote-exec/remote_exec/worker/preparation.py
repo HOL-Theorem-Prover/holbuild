@@ -426,7 +426,10 @@ class PreparationQueue:
         retained: list[PreparedState] = []
         status = "stale"
         try:
-            with tempfile.TemporaryDirectory(prefix="holbuild-prepare-") as scratch:
+            # The final index rename consumes its staged file on the same volume.
+            store = self.cache / "checkpoint-store"
+            store.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=store, prefix="holbuild-prepare-", suffix=".lease") as scratch:
                 root = Path(scratch)
                 head = releases.read_spec(job.spec, local_cache=str(self.cache), local_only=True)
                 driver = releases.holbuild(head.version, installed_only=True)
@@ -525,8 +528,11 @@ class PreparationQueue:
         with contextlib.suppress(FileNotFoundError):
             for line in (root / "preparation-results").read_text().splitlines():
                 match line.split():
-                    case ["retained", state, size] if SHA256.fullmatch(state) and size.isdecimal() and host is not None:
-                        retained.append(PreparedState(job.file, host.id, int(size), state))
+                    case ["retained", state, size, boundary] if (
+                        SHA256.fullmatch(state) and size.isdecimal() and boundary.isdecimal() and host is not None
+                    ):
+                        if not (root / f"retain-{boundary}").exists():
+                            retained.append(PreparedState(job.file, host.id, int(size), state))
                     case [ending] if ending in ("finished", "unused", "memory", "stale"):
                         status = ending
                     case _:
