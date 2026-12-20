@@ -31,9 +31,9 @@ fun int field text =
       SOME n => n
     | NONE => raise HolbuildTheoryCheckpoints.Error ("bad analyser " ^ field ^ ": " ^ text)
 
-fun parse_in_local "true" = true
-  | parse_in_local "false" = false
-  | parse_in_local text = raise HolbuildTheoryCheckpoints.Error ("bad analyser in_local: " ^ text)
+fun bool _ "true" = true
+  | bool _ "false" = false
+  | bool field text = raise HolbuildTheoryCheckpoints.Error ("bad analyser " ^ field ^ ": " ^ text)
 
 fun analyser () =
   case HolbuildDependencies.current_analyser_path () of
@@ -60,14 +60,16 @@ fun run wants source_path =
 fun parse_boundary fields =
   case fields of
       ["boundary", kind, name, safe_name, theorem_start, theorem_stop, boundary,
-       tactic_start, tactic_end, proof_attrs, prefix_hash, in_local, tactic_text] =>
-        {kind = kind, name = name, safe_name = safe_name, in_local = parse_in_local in_local,
+       tactic_start, tactic_end, proof_attrs, prefix_hash, in_local, tactic_text, body_start, body_end, binds_smlname] =>
+        {kind = kind, name = name, safe_name = safe_name, in_local = bool "in_local" in_local,
          theorem_start = int "theorem_start" theorem_start,
          theorem_stop = int "theorem_stop" theorem_stop,
          boundary = int "boundary" boundary,
          tactic_start = int "tactic_start" tactic_start,
          tactic_end = int "tactic_end" tactic_end,
          tactic_text = tactic_text,
+         proof_body = (int "body_start" body_start, int "body_end" body_end),
+         binds_smlname = bool "binds_smlname" binds_smlname,
          proof_attrs = P.decode_proof_attrs proof_attrs,
          prefix_hash = prefix_hash}
     | _ => raise HolbuildTheoryCheckpoints.Error "bad analyser boundary record"
@@ -75,8 +77,9 @@ fun parse_boundary fields =
 fun parse_termination fields =
   case fields of
       ["termination", name, safe_name, definition_start, definition_stop, boundary,
-       quote_start, quote_end, tactic_start, tactic_end, quote_text, in_local, tactic_text, induction, scope] =>
-        {name = name, safe_name = safe_name, in_local = parse_in_local in_local,
+       quote_start, quote_end, tactic_start, tactic_end, quote_text, in_local, tactic_text, induction, scope,
+       body_start, body_end] =>
+        {name = name, safe_name = safe_name, in_local = bool "in_local" in_local,
          definition_start = int "definition_start" definition_start,
          induction = induction, scope = String.tokens (fn c => c = #",") scope,
          definition_stop = int "definition_stop" definition_stop,
@@ -87,6 +90,7 @@ fun parse_termination fields =
          tactic_start = int "tactic_start" tactic_start,
          tactic_end = int "tactic_end" tactic_end,
          tactic_text = tactic_text,
+         proof_body = (int "body_start" body_start, int "body_end" body_end),
          proof_ir_plan = NONE}
     | _ => raise HolbuildTheoryCheckpoints.Error "bad analyser termination record"
 

@@ -542,7 +542,8 @@ local
                (fn () => missing_state "saved state could not be resumed") observe observer
                (SOME {edit = true, report_parents = true, time_steps = true,
                       report = proved, scan_report = NONE, point_ready = NONE, validate = SOME (validate parents)}) NONE NONE false policy
-               tc root (Descriptor.checkout descriptor) checkpoint_root context resume action {original_source = source, script_source = source} checkpoints)
+               tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
+               {original_source = source, script_source = source, completion_checkout = checkout} checkpoints)
           fun from_deps () =
             case Session.with_restored_preload check (Session.preload tc cache checkpoint_root action session_key)
                    context checkpoint_root action {update_store = saves, rejected = fn () => ()}
@@ -1084,7 +1085,8 @@ local
                          time_steps = true, report = proved, scan_report = SOME (send "proof_failure"),
                          point_ready = SOME (send "point_ready"),
                          validate = Option.map validate cached}) NONE NONE false policy
-                  tc root (#root project) directory context resume action {original_source = source, script_source = source} selected)
+                  tc root (#root project) directory context resume action
+                  {original_source = source, script_source = source, completion_checkout = checkout} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
                   {update_store = saves, rejected = fn () => count "rstmodrejn" 1}

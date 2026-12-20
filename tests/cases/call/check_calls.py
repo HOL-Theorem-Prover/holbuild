@@ -241,6 +241,12 @@ Proof
   ALL_TAC >> FAIL_TAC "first"
 QED
 
+Theorem between:
+  T
+Proof
+  simp[]
+QED
+
 Theorem second:
   (T ==> T /\\ T) /\\ T
 Proof
@@ -295,6 +301,14 @@ ordinary_generation = generation(ordinary_first, ordinary_cache)
 assert not generation(ordinary_first).exists()
 scan_events = []
 
+scan_source.write_text(scan_script.lstrip().split("Theorem second:", 1)[0].replace('FAIL_TAC "first"', "simp[]"))
+seed = subprocess.run(
+    [binary, "build", "--skip-checkpoints", "--scan-failures", "5", "ScanTheory"],
+    cwd=project, capture_output=True, text=True, timeout=60,
+)
+assert seed.returncode == 0, seed
+scan_source.write_text(scan_script.lstrip())
+
 with subprocess.Popen(
     [binary, "--json", "build", "--probes-may-follow", "--force=theory", "--scan-failures", "20", "ScanTheory"],
     cwd=project, stdout=subprocess.PIPE, text=True,
@@ -310,7 +324,7 @@ with subprocess.Popen(
             with call(second, "scan", "wall=10") as child:
                 assert child.wait(timeout=15) == 0, (root / "call.log").read_text()
             [invocation, candidate_result, checked, status] = frames()
-            provenance = {"scan": True, "assumed": ["first"], "skipped": []}
+            provenance = {"scan": True, "assumed": ["first"], "skipped": ["between"]}
             assert invocation == ("invocation", "test") and status == ("status", "completed"), frames()
             assert candidate_result[0] == "candidate" and json.loads(candidate_result[1])["provenance"] == provenance
             assert checked[0] == "checked" and json.loads(checked[1]) == {
