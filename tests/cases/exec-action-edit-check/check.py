@@ -299,9 +299,12 @@ def replay_preparation(offer, cache, work_root=ROOT):
         assert result.returncode == 0, diagnostics()
         evidence = (work / "preparation-results").read_text().splitlines()
         assert evidence[-1] == "finished", (evidence, diagnostics())
+        index, = (ROOT / cache / "checkpoint-store" / "checked-index.lease").glob("*/current")
         for retained in evidence[:-1]:
             tag, _, _, boundary = retained.split()
-            assert tag == "retained" and not (work / f"retain-{boundary}").exists(), evidence
+            pending = (work / f"retain-{boundary}").readlink()
+            assert tag == "retained" and pending.parent.parent == index.parent, evidence
+            assert pending.parent.is_dir() and not pending.exists(), evidence
         return evidence
 
 
