@@ -314,7 +314,8 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
         val _ = Base.ensure_dir checkpoints
         val _ = Actions.write_probe_config (Setup.without_probes policy) false action
           {probe_config = config, probe_store = store, probe_points_dir = points,
-           family = Actions.probe_family deps_key file, source_hash = file, probe_inputs = attempt, plumbing = [],
+           family = Actions.probe_family deps_key file, scan_family = "", scan_started = "",
+           source_hash = file, probe_inputs = attempt, plumbing = [],
            depth = "", boundaries = boundaries, termination_diagnostics = termination_diagnostics,
            probe_attempt = attempt, lease = ""}
         fun next_target contexts (rows : Checked.declaration list) =

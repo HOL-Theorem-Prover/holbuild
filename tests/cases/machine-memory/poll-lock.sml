@@ -85,3 +85,23 @@ val NONE = HolbuildMachineMemory.reserve_preparation 1024 (fn _ =>
 val _ = finish := true;
 val _ = until "foreground reservations did not finish"
   (fn () => not (Thread.isActive first orelse Thread.isActive second));
+
+val race_dir = OS.Path.concat (dir, "release-race");
+val _ = OS.FileSys.mkDir race_dir;
+val preparation_path = OS.Path.concat (race_dir, "lease-preparation");
+val preparation = valOf (HolbuildMachineMemory.create_named_lease preparation_path 1073741824);
+val scans = ref 0;
+fun open_racing_file path =
+  (if path = preparation_path then
+     (scans := !scans + 1;
+      if !scans = 2 then HolbuildMachineMemory.release preparation else ())
+   else ();
+   HolbuildMachineMemory.open_existing true path);
+val began = Time.now ();
+val SOME granted = HolbuildMachineMemory.acquire open_racing_file (HolbuildMachineMemory.Polling (fn () => ())) false
+  (fn () => ()) (fn _ => fn _ => ()) HolbuildMachineMemory.release
+  {dir = race_dir, budget_mb = SOME 2048, charge_mb = 2048};
+val _ = HolbuildMachineMemory.release granted;
+val elapsed = Time.toMicroseconds (Time.- (Time.now (), began));
+val _ = print ("reservation after a racing preparation release took " ^ LargeInt.toString elapsed ^ " us\n");
+val _ = if elapsed < 100000 then () else raise Fail "preparation release missed the handoff retry";

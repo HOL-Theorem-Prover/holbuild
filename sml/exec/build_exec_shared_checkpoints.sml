@@ -733,6 +733,9 @@ struct
   fun matches_request (prior : record) heap_key runtime =
     #heap_key prior = SOME heap_key andalso #runtime prior = runtime
 
+  fun context_files_available store family (context : state) =
+    List.all (fn (_, sha) => CheckpointStorage.file_exists (TheoryActions.store_path store family sha)) (#files context)
+
   fun matching_contexts store (prior as {contexts, family, ...} : record)
                         {action, source, first_changed, deps_output_key, heap_key, declaration_ends, requested_timeouts} =
     if not (null (#extra_outputs action)) orelse not (matches_request prior heap_key (ProofSetup.runtime_identity ())) then []
@@ -746,9 +749,8 @@ struct
           (case #kind context of Context timeouts => ProofSetup.proof_timeouts_satisfy requested_timeouts timeouts
                                | _ => false)) contexts
       val hashes = HolbuildHash.prefix_sha256s source (map #boundary candidates)
-      fun available (_, sha) = CheckpointStorage.file_exists (TheoryActions.store_path store family sha)
       fun matches (context : state, hash) =
-        #prefix context = prefix_key action hash andalso List.all available (#files context)
+        #prefix context = prefix_key action hash andalso context_files_available store family context
     in
       map #1 (List.filter matches (ListPair.zipEq (candidates, hashes)))
     end
@@ -1001,9 +1003,10 @@ struct
         {attempt, action, source, base, restored, deps_heap, declaration, path, parents, timeouts, staging, report} =
     let
       val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = Path.concat (Path.dir index, ".write.lock")}
+      fun same_boundary (state : state) = #boundary state = #boundary declaration
       fun retain (record as {family, contexts, declarations, ...} : record) =
         if #attempt record <> attempt orelse
-           List.exists (fn state => #boundary state = #boundary declaration) contexts then NONE
+           List.exists (fn state => same_boundary state andalso context_files_available store family state) contexts then NONE
         else
           let
             val publish = TheoryActions.checkpoint_publisher store family base
@@ -1027,14 +1030,22 @@ struct
                    family = family, inputs = #inputs record, runtime = #runtime record,
                    deps_key = #deps_key record, deps_output_key = #deps_output_key record, heap_key = #heap_key record,
                    preload_family = #preload_family record, prefix_complete = #prefix_complete record,
-                   declarations = map kept declarations, contexts = retained :: contexts, points = #points record}
+                   declarations = map kept declarations,
+                   contexts = retained :: List.filter (not o same_boundary) contexts, points = #points record}
                 val generation = valOf (CheckpointStorage.checked_generation false (Path.dir index))
                 val number = Int.toString boundary
-                val pending = Path.concat (staging, "retain-" ^ number)
+                val marker = Path.concat (staging, "retain-" ^ number)
+                val index_dir = Path.dir index
+                fun device path = Posix.FileSys.ST.dev (Posix.FileSys.stat path)
+                val pending =
+                  if device staging = device index_dir then marker
+                  else Path.concat (Path.dir index_dir, ".retain-" ^ HolbuildTempPath.suffix ())
                 val bytes = Position.toString (OS.FileSys.fileSize path)
                 (* The worker counts this report only after the rename
                    consumes the staged index, even if the driver is killed. *)
                 val _ = write_index_with HolbuildFileUtil.write_text pending generation (#inputs record) merged
+                val _ = if pending = marker then () else Posix.FileSys.symlink
+                  {old = Path.mkAbsolute {path = pending, relativeTo = OS.FileSys.getDir ()}, new = marker}
                 val _ = report ("retained " ^ state ^ " " ^ bytes ^ " " ^ number)
                 val _ = OS.FileSys.rename {old = pending, new = index}
               in retained end
