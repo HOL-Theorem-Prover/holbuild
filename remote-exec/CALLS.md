@@ -149,6 +149,24 @@ The `attempts` array lists every lease in grant order, with `attempt_token`,
 expiry or end. Receipts remain available after collection until batch retention
 expires.
 
+New edit leases include `claim_timing` in microseconds. `scan_checkout_us`
+and `scan_us` sum connection checkout and candidate scans through connection
+return across pages. `non_winning_us` covers other candidates tried in the same
+claim. For the winning candidate, `turn_wait_us` is the coordinator's
+transaction admission wait. `grant_checkout_us` covers connection checkout
+and entering the local transaction context. `begin_and_lock_us` covers
+starting the PostgreSQL transaction and acquiring the batch row lock.
+`grant_us` runs from locking the row through writing the lease and attempt.
+
+The optional `commit` fields measure the time from writing the lease through
+saving the call control (`control_write_us`), building the claim response
+before commit (`claim_response_us`), the commit round trip (`commit_us`),
+and the whole claim loop through commit (`total_us`). These fields are saved on a
+subsequent control write by the coordinator that granted the lease. They
+may be absent if it restarts, the timing is evicted, or subsequent writes
+go to another replica. These measurements add no database round trips.
+Older coordinators may omit the timing fields during a rolling upgrade.
+
 ## Edit-check publication
 
 An edit check streams an `edit-result` frame with its verdict. A

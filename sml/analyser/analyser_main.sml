@@ -257,7 +257,12 @@ fun span_lines path wants =
 
 fun analyse_file ({id, path, wants} : file_req) =
   let
-    val deps_lines = if null wants orelse member "deps" wants then emit_deps (D.extract path) else []
+    val deps_lines =
+      if null wants orelse member "deps" wants then
+        let val {deps, headers} = D.extract {headers = member "headers" wants} path
+        in emit_deps deps @ map (fn fact => P.join ["header", fact]) headers
+        end
+      else []
     val span_lines = span_lines path wants
   in
     P.join ["begin-file", id] :: deps_lines @ span_lines @ [P.join ["end-file", id]]

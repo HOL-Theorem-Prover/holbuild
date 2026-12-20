@@ -12,6 +12,7 @@ structure HolbuildTheoryDescriptor : sig
      policy : HolbuildBuildExecProofSetup.checkpoint_policy,
      input_hash : string -> string, extra_output_path : string -> string, theory_ui : string, theory_uo : string,
      script_uo : string, script_loads : HolbuildBuildExecBase.theory_load list}
+  val rekey : {input_key : string, deps_key : string, source_sha256 : string} -> string -> string
   val render : description -> string option
   val dependency_timeout_line : HolbuildBuildExecProofSetup.checkpoint_policy -> HolbuildBuildPlan.node -> string
   val dependency_timeout_key : string list -> string
@@ -19,7 +20,7 @@ structure HolbuildTheoryDescriptor : sig
   val run_contract : HolbuildBuildExecProofSetup.checkpoint_policy -> string
   val install_dependencies_first : HolbuildBuildPlan.t -> HolbuildBuildPlan.node -> bool
   val from_plan : {project : HolbuildProject.t, plan : HolbuildBuildPlan.t, tc : HolbuildToolchain.t,
-                   toolchain_key : string, keys : (string, string) Binarymap.dict} ->
+                   toolchain_key : string, load_index_key : string option, keys : (string, string) Binarymap.dict} ->
     {node : HolbuildBuildPlan.node, deps_key : string, preloads : string list, dependency_timeouts : string,
      policy : HolbuildBuildExecProofSetup.checkpoint_policy} -> string option
   val read : string -> t
@@ -123,6 +124,9 @@ struct
         NONE => true
       | SOME pkg => HolbuildProject.package_install_dependencies_first pkg
 
+  fun key_line input_key deps_key source_sha256 inputs_key timeouts load_index =
+    Record.line "K" ["", input_key, deps_key, source_sha256, inputs_key, timeouts, load_index]
+
   fun render ({root, checkout, action, toolchain_key, exact_toolchain, heap_runtime, source_sha256,
                install_dependencies_first, preload_order_lines, dependency_timeouts, load_index_key, policy, input_hash, extra_output_path,
                theory_ui, theory_uo, script_uo, script_loads} : description) =
@@ -142,9 +146,10 @@ struct
         else Record.line "C" ["", Record.check_text (Path.mkRelative {path = checkout, relativeTo = root})]
     in
       SOME (String.concat
-        [format ^ "\n", checkout_row, Record.line "T" ["", toolchain_key, exact_toolchain, heap_runtime],
-         Record.line "K" ["", #input_key action, #deps_key action, source_sha256, getOpt (#inputs_key action, ""),
-                          dependency_timeouts, load_index_key],
+        [format ^ "\n", Record.line "T" ["", toolchain_key, exact_toolchain, heap_runtime],
+         key_line (#input_key action) (#deps_key action) source_sha256 (getOpt (#inputs_key action, ""))
+                  dependency_timeouts load_index_key,
+         checkout_row,
          Record.line "N" ("" :: checked [#package action, #logical action, #relative_path action,
                       relative (#source_file action), #source_name action, #script_dir action,
                       Proof.bool_text install_dependencies_first]),
@@ -156,12 +161,11 @@ struct
          "E\n"])
     end handle Nonportable => NONE | Record.Unencodable _ => NONE
 
-  fun from_plan {project, plan, tc, toolchain_key, keys} =
+  fun from_plan {project, plan, tc, toolchain_key, load_index_key, keys} =
     let
       val root = Base.project_artifact_root project
       val exact_toolchain = Base.exact_toolchain_key tc
       val heap_runtime = Proof.heap_runtime_identity ()
-      val load_index_key = SOME (#key (plan_load_index root plan)) handle Record.Unencodable _ => NONE
       fun describe {node, deps_key, preloads, dependency_timeouts, policy} =
         case load_index_key of
             NONE => NONE
@@ -170,17 +174,35 @@ struct
               else
                 let val {theory_ui, theory_uo, script_uo, ...} = Base.theory_outputs node
                 in
-                  render {root = root, checkout = #root project, action = Actions.theory_action root plan keys toolchain_key deps_key node,
+                  render {root = root, checkout = #root project,
+                          action = Actions.theory_action_from_planned_inputs root plan keys toolchain_key deps_key node,
                           toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
                           source_sha256 = Plan.source_hash plan node, install_dependencies_first = install_dependencies_first plan node,
                           preload_order_lines = preloads, dependency_timeouts = dependency_timeouts, load_index_key = key, policy = policy,
-                          input_hash = Plan.input_hash plan,
+                          input_hash = Plan.snapshot_input_hash plan,
                           extra_output_path = Plan.extra_output_path node, theory_ui = theory_ui, theory_uo = theory_uo,
                           script_uo = script_uo, script_loads = Cache.theory_script_loads plan node (Base.root_relative root o Base.load_stem)}
                 end
     in describe end
 
   fun bad field = raise Invalid ("invalid theory descriptor " ^ field)
+  fun rekey {input_key, deps_key, source_sha256} text =
+    let
+      val lines = String.fields (fn c => c = #"\n") text
+    in
+      case lines of
+          version :: toolchain :: keys :: rest =>
+            (case Record.fields_on #"\001" keys of
+                 ["K", _, _, _, inputs_key, timeouts, load_index] =>
+                   if version = format then
+                     version ^ "\n" ^ toolchain ^ "\n" ^
+                     key_line input_key deps_key source_sha256 inputs_key timeouts load_index ^
+                     String.concatWith "\n" rest
+                   else bad "format"
+               | _ => bad "keys")
+        | _ => bad "format"
+    end
+
   fun digest value = if Hash.valid_sha256 value then value else bad "digest"
   fun relative value = if portable value then value else bad "path"
   fun basename value = if Path.file value = value then relative value else bad "name"
@@ -236,9 +258,9 @@ struct
       val split = Record.split_items
       val (checkout, rows) =
         case Record.lines_fields text of
-            header :: ["C", path] :: rows =>
+            version :: toolchain :: keys :: ["C", path] :: rows =>
               if path = "" orelse Path.isAbsolute path orelse Path.mkCanonical path <> path then bad "checkout"
-              else (Path.mkAbsolute {path = path, relativeTo = root}, header :: rows)
+              else (Path.mkAbsolute {path = path, relativeTo = root}, version :: toolchain :: keys :: rows)
           | rows => (root, rows)
     in
       case rows of
