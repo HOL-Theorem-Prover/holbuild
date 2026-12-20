@@ -405,6 +405,7 @@ fast_key=$(awk '$1 == "action" { print $2 }' "$state/${sent[0]}.batch")
 plan_key=$(awk '$1 == "action" { print $2 }' "$state/${sent[1]}.batch")
 [[ $fast_key != "$plan_key" ]] || { echo "the two batches sent the same input key" >&2; exit 1; }
 resubmit plan-key declined "the plan's input key differs"
+require_grep 'could not fetch the remote build log for rr:BTheory.*could not match the action to the build plan' "$tmpdir/plan-key.log"
 ! grep -q "/cancel" "$state/requests.log" || { echo "a batch was cancelled" >&2; exit 1; }
 echo "PASS a differing input key replaces the fast batch"
 

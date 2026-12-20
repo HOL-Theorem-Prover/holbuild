@@ -1955,8 +1955,9 @@ rm "$state/$batch.events"
 
 # Scripted batches for a forced target whose first batch fails for
 # resubmission: only a done with its own log, from the latest batch that
-# reported the action, marks it.  B's log comes from the first batch each time.
-for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted"; do
+# reported the action, marks it. Preserve the first log unless another
+# execution replaces it, including when that execution has no hash.
+for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "hashless done hashless" "refused done refused" "export-error done export-error"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   {
@@ -1970,18 +1971,48 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
     case $second in
       cached) record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' ;;
       unlogged) record_action "$key" rxf:BTheory done null "" ;;
+      hashless) record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}' ;;
     esac
     printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
   } > "$state/b$((n + 2)).events"
-  HOLBUILD_ECHO_CHILD_LOGS=1 run "resubmitted-$name" 0 --json build --remote-exec "$coordinator" --remote-only --force=theory BTheory
+  expected=0
+  case $second in
+    hashless) expected=75 ;;
+    refused)
+      printf 'touch %q\nrm %q\n' "$state/refuse" "$state/on-submit" > "$state/on-submit"
+      expected=75
+      ;;
+    export-error)
+      printf 'echo 403 > %q\nrm %q\n' "$tmpdir/cache-control/cas-put-status" "$state/on-submit" > "$state/on-submit"
+      expected=75
+      ;;
+  esac
+  rm -f "$local_log"
+  HOLBUILD_ECHO_CHILD_LOGS=1 run "resubmitted-$name" "$expected" --json build --remote-exec "$coordinator" --remote-only --force=theory BTheory
   rm "$state/b$((n + 1)).events" "$state/b$((n + 2)).events"
   require_grep "resubmitting" "$tmpdir/resubmitted-$name.log"
+  case $second in
+    hashless)
+      require_grep_count 1 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/resubmitted-$name.log"
+      require_grep 'reported no log hash for required theory rxf:BTheory' "$tmpdir/resubmitted-$name.log"
+      require_no_file "$local_log"
+      continue
+      ;;
+    refused)
+      rm "$state/refuse"
+      require_grep 'batch refused by the stub' "$tmpdir/resubmitted-$name.log"
+      ;;
+    export-error)
+      rm "$tmpdir/cache-control/cas-put-status"
+      require_grep 'could not upload .*HTTP 403' "$tmpdir/resubmitted-$name.log"
+      ;;
+  esac
   require_grep "the first batch's worker log for B" "$local_log"
   if [[ $second == cached ]]; then
     require_grep 'remote rxf:BTheory: cached' "$tmpdir/resubmitted-$name.log"
     require_no_grep 'could not fetch the remote build log' "$tmpdir/resubmitted-$name.log"
   fi
-  remote_json "resubmitted-$name" "${marked:-}" ${marked:+"$local_log"}
+  if [[ $expected == 0 ]]; then remote_json "resubmitted-$name" "${marked:-}" ${marked:+"$local_log"}; fi
 done
 
 for flag in --force=project --force=full --force --force-project --force-full; do

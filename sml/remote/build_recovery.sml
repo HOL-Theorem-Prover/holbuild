@@ -45,16 +45,16 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
               List.mapPartial (fn (key, log) =>
                 if Redblackmap.peek (seen, key) = SOME ("done", log)
                 then Option.map (fn sha => (key, sha)) log else NONE) batch_logs
+    fun latest_logs logs =
+      Redblackmap.listItems (List.foldl (fn ((key, log), table) => Redblackmap.insert (table, key, log))
+        (Redblackmap.mkDict String.compare) logs)
     fun collect_logs batch_logs seen failed =
       let
         val _ = note_runs batch_logs seen
-        fun put ((key, log), table) =
-          if Option.isSome log orelse not (Redblackmap.inDomain (table, key))
-          then Redblackmap.insert (table, key, log) else table
         val earlier = List.filter (fn (key, _) => not (List.exists (fn k => k = key) failed)) (carried_logs ())
       in
-        Redblackmap.listItems (List.foldl put (Redblackmap.mkDict String.compare) (earlier @ batch_logs))
-        before resubmitted_logs := []
+        (* An empty entry records a newer execution without a hash. *)
+        latest_logs (earlier @ batch_logs) before resubmitted_logs := []
       end
     fun restore_carried () =
       let val logs = carried_logs ()
@@ -62,6 +62,11 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
            (HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs (!runs);
             resubmitted_logs := []))
       end
+    fun restore_pending_logs () =
+      case carried_logs () before resubmitted_logs := [] of
+          [] => ()
+        | logs => HolbuildBuildExecScheduling.restore_finished_build_logs {require_marked = false}
+                    build_options project plan keys (latest_logs logs)
 
     fun retry_batch proof_failure reason {misfit, fast, batch_id, seen, logs} =
       if proof_failure orelse not (can_retry ()) then NONE
@@ -112,7 +117,8 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
             end) (novel items)
         end
   in
-    {collect_logs = collect_logs, restore_carried = restore_carried, runs = fn () => !runs,
+    {collect_logs = collect_logs, restore_carried = restore_carried, restore_pending_logs = restore_pending_logs,
+     runs = fn () => !runs,
      can_retry = can_retry, retry_batch = retry_batch, retry_restore = retry_restore}
   end
 
