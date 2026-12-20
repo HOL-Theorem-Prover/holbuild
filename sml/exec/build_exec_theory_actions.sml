@@ -630,18 +630,25 @@ fun tree_digest dir =
 
 (* What the script can read of its run, besides its environment: the
    action's declared extra inputs, the contents of its scratch inputs and of
-   the tool cache it sees, and that cache's name.  The child digests its own
-   environment but for the variables listed here: those that name a path of
-   this run or are read only to run a build.  Poly stamps every save, so
+   the tool cache it sees, and that cache's name and local directory.
+   The child digests its own environment except for plumbing variables
+   that name a path of this run or are read only to run a build.  Poly stamps every save, so
    equal runs never give equal bytes; a point is one generation for as long
    as this is the same. *)
 fun probe_inputs tc (action : Base.theory_action) =
-  String.concatWith ","
-    ("holbuild-probe-inputs-v1" :: Base.exact_toolchain_key tc :: FS.fullPath (#holdir tc) ::
-     Option.getOpt (#inputs_key action, "") ::
-     Option.getOpt (!TheoryCache.tool_cache_name, "") ::
-     String.concatWith ";" (case !Base.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
-     map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths))
+  let
+    val local_cache =
+      case Storage.local_tool_cache_key () of
+          SOME key => ["tool-cache-dir=" ^ key]
+        | NONE => []
+  in
+    String.concatWith ","
+      ("holbuild-probe-inputs-v1" :: Base.exact_toolchain_key tc :: FS.fullPath (#holdir tc) ::
+       Option.getOpt (#inputs_key action, "") ::
+       Option.getOpt (!TheoryCache.tool_cache_name, "") ::
+       String.concatWith ";" (case !Base.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
+       map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths) @ local_cache)
+  end
 
 fun probe_run_inputs tc (action : Base.theory_action) =
   let val inputs = probe_inputs tc action

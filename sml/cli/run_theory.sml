@@ -610,13 +610,7 @@ local
           val checked_key =
             if session then worker_key
             else if checked andalso isSome deps_output_key then
-              let
-                val heap = Shared.shared_heap_key tc root action
-                val scoped =
-                  case Storage.local_tool_cache_key () of
-                      SOME key => heap ^ "\ntool-cache-dir=" ^ key
-                    | NONE => heap
-              in SOME (input_key scoped) end
+              SOME (input_key (Shared.shared_heap_key tc root action))
             else NONE
           val checkout =
             if session then (if marked then NONE else SOME "session-edit")

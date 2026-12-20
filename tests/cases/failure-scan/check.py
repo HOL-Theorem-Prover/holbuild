@@ -425,8 +425,17 @@ def checked_run(*args):
     return list(map(json.loads, result.stdout.splitlines()))
 
 
-checked_run("--tool-cache-dir", str(tools) + "/")
+def checked_generation(events):
+    [verdict] = [event for event in events if event["type"] == "verdict"]
+    [handle] = [point for point in verdict["probe_points"] if "\tstate=saved" in point]
+    [generation] = [field for field in handle.split("\t") if field.startswith("gen=")]
+    return generation
+
+
+cached_generation = checked_generation(checked_run("--tool-cache-dir", str(tools) + "/"))
 assert not list(tools.iterdir()), tools
+plain_generation = checked_generation(checked_run())
+assert plain_generation != cached_generation, (plain_generation, cached_generation)
 checked_source.write_text(saved_source.replace("first error", "edited first error"))
 events = checked_run("--edit-base-sha", hashlib.sha256(saved_source.encode()).hexdigest(), "--scan-failures", "5")
 assert [report["theorem"] for report in events if report["type"] == "proof_failure"] == ["first", "second"], events
