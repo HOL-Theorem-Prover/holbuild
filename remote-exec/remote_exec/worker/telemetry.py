@@ -26,7 +26,7 @@ HOL_SAMPLE_SECONDS = 1.0
 MIB = 2**20
 GIB = 1024 * MIB
 PREPARATION_LEASE_PREFIX = "lease-preparation-"
-FIRST_PREPARATION_RELEASE = (0, 15, 90)
+FIRST_PREPARATION_RELEASE = (0, 15, 91)
 PREPARATION_POLL_SECONDS = 0.005
 PREPARATION_RECHECK_SECONDS = 0.1
 
@@ -262,9 +262,13 @@ class SharedPreparationWait:
         return self.waiter.recheck_after_yield(preparing)
 
 
+def supports_preparation(version: str) -> bool:
+    return tuple(map(int, version.split("."))) >= FIRST_PREPARATION_RELEASE
+
+
 @contextlib.contextmanager
 def legacy_preparation_wait(version: str, cooperate_dir: str | None, drain: lifecycle.Drain) -> Iterator[None]:
-    if cooperate_dir is None or tuple(map(int, version.split("."))) >= FIRST_PREPARATION_RELEASE:
+    if cooperate_dir is None or supports_preparation(version):
         yield
         return
     # Older drivers cannot retry their reservation as soon as a preparation releases.

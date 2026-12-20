@@ -39,6 +39,7 @@ from .telemetry import (
     Phases,
     check_preparation_env,
     legacy_preparation_wait,
+    supports_preparation,
 )
 
 __all__ = ["run_call"]
@@ -438,6 +439,7 @@ def _driver_env(version: str, releases: Releases, attempt: _Attempt, timing: Pat
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
     env.pop("HOLBUILD_PROBE_LEASE", None)
     env.pop("HOLBUILD_REMOTE_EDIT_ORDER", None)
+    env.pop("HOLBUILD_REMOTE_EDIT_PREPARATION", None)
     env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(claim.attempt_token)
     if claim.previous_source is None:
         env.setdefault("HOLBUILD_TIMING_LOG", str(timing))
@@ -448,7 +450,7 @@ def _driver_env(version: str, releases: Releases, attempt: _Attempt, timing: Pat
         (root / "call-attempt").write_text(token)
         env["HOLBUILD_PROBE_LEASE"] = token
         env["HOLBUILD_EDIT_POINT_READY"] = "1"
-        if attempt.preparations is not None:
+        if attempt.preparations is not None and supports_preparation(version):
             env["HOLBUILD_REMOTE_EDIT_PREPARATION"] = "1"
         if (trace := claim.trace) is not None and trace.created_us is not None:
             env["HOLBUILD_REMOTE_EDIT_ORDER"] = f"{trace.created_us} {trace.leased_us}"

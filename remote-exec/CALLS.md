@@ -167,7 +167,9 @@ the reason and ends the hold without leasing work.
 
 The `preparation` object reports `state`, `worker_seconds`, `reason` and
 `retained`. Its state is `none`, `queued`, `running`, `finished` or
-`stopped`. The worker stops preparation at the request's wall deadline
+`stopped`. The worker offers preparation with holbuild 0.15.91 and later
+drivers, which participate in the shared memory handoff. The worker stops
+preparation at the request's wall deadline
 or when it cannot deliver running reports before they expire. The report
 route returns HTTP 204 only for a stored update. It returns HTTP 409
 when the call already has a terminal report or the update is stale.

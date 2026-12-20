@@ -59,6 +59,7 @@ from remote_exec.coordinator.call_notifications import ReadyEdit
 from remote_exec.worker.call_pins import CallPins
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator as WorkerCoordinator
+from remote_exec.worker.preparation import PreparationQueue
 from remote_exec.worker.protection import Protection
 from remote_exec.worker.releases import Releases
 from remote_exec.worker.runner import Reaper
@@ -2867,6 +2868,7 @@ def set_up_edit_tail(monkeypatch: pytest.MonkeyPatch, tail: Path, claim: CallCla
         ("0.15.89", "false", True, False, ""),
         ("0.15.89", "true", False, False, ""),
         ("0.15.90", "true", True, False, ""),
+        ("0.15.91", "true", True, False, ""),
         ("0.15.89", "", False, True, ""),
         ("0.15.89", "true", False, True, ""),
         ("0.15.90", "", True, True, ""),
@@ -2904,7 +2906,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
             f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
             f"checkout={checkout}\nrecord={spec('record')}\nfile={digest}\n"
-            f"source={text.hex()}\nprepare=false\n{goal_format}" + ("scan_failures=1\n" if scan_requested else "")
+            f"source={text.hex()}\nprepare=true\n{goal_format}" + ("scan_failures=1\n" if scan_requested else "")
         ),
     )
     opted_in = goal_differences == "true"
@@ -2926,6 +2928,8 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     tail = tmp_path / "tail-scratch"
     stop_tail = tmp_path / "stop-tail"
     action_lock = tmp_path / "action.lock"
+    monkeypatch.setenv("HOLBUILD_REMOTE_EDIT_PREPARATION", "1")
+    monkeypatch.setenv("HOLBUILD_TEST_CALL_PREPARATION", "1" if version == "0.15.91" else "")
     if handoff:
         set_up_edit_tail(monkeypatch, tail, claim, digest, handoff)
     if version != "0.15.78":
@@ -2945,6 +2949,7 @@ if sys.argv[1:] == ["sandbox-check"]:
 cooperate_dir = Path(sys.argv[sys.argv.index("--cooperate-dir") + 1])
 assert Path("call-attempt").read_text() == os.environ["HOLBUILD_PROBE_LEASE"]
 assert len(Path("previous-source").read_text()) == 64
+assert os.environ.get("HOLBUILD_REMOTE_EDIT_PREPARATION", "") == os.environ["HOLBUILD_TEST_CALL_PREPARATION"]
 fields = dict(line.split("=", 1) for line in Path("request").read_text().splitlines()[1:])
 with socket.socket(socket.AF_UNIX) as bridge:
     bridge.connect("bridge")
@@ -2998,6 +3003,13 @@ with socket.socket(socket.AF_UNIX) as bridge:
     worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
     pins = CallPins(tmp_path, worker)
     reaper = Reaper(proof_call_driver.drain, str(action_lock)) if handoff else None
+    preparations = PreparationQueue(
+        tmp_path,
+        worker,
+        worker="edit-worker",
+        cooperate_dir=str(tmp_path / "memory"),
+        max_heap=1000,
+    )
     try:
         await asyncio.to_thread(
             run_call,
@@ -3011,6 +3023,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
             pins,
             Phases(),
             time.monotonic(),
+            preparations=preparations,
             reaper=reaper,
         )
         rows = await follow(http, call_id)
@@ -3042,6 +3055,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
         if reaper is not None:
             stop_tail.touch()
             await asyncio.to_thread(reaper.stop)
+        await asyncio.to_thread(preparations.close)
         await asyncio.to_thread(pins.close)
         worker.close()
 
