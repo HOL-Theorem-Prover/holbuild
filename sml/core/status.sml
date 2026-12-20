@@ -1,7 +1,8 @@
 structure HolbuildStatus : sig
   type scan_summary = {reason : string, failures : string list}
   type debug_artifacts = {log : string option, scan : scan_summary option}
-  type failure = {message : string, artifacts : debug_artifacts, kind : string option}
+  type failure = {message : string, artifacts : debug_artifacts,
+                  confirmed : {kind : string, source_file : string option} option}
   type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool}
   type node_identity = {key: string, label: string, source_path: string}
   datatype outcome = Built | Restored | RestoredRemote | UpToDate
@@ -78,7 +79,8 @@ datatype outcome = Built | UpToDate | Restored | RestoredRemote
 val command_outcome = ref (fn (_ : outcome) => ())
 type scan_summary = {reason : string, failures : string list}
 type debug_artifacts = {log : string option, scan : scan_summary option}
-type failure = {message : string, artifacts : debug_artifacts, kind : string option}
+type failure = {message : string, artifacts : debug_artifacts,
+                confirmed : {kind : string, source_file : string option} option}
 
 val command_failure = ref (fn (_ : string, _ : failure) => ())
 
@@ -114,7 +116,7 @@ val retain_debug_artifacts_ref = ref false
 val json_mutex = Mutex.mutex ()
 
 val no_debug_artifacts : debug_artifacts = {log = NONE, scan = NONE}
-fun inferred_failure message artifacts : failure = {message = message, artifacts = artifacts, kind = NONE}
+fun inferred_failure message artifacts : failure = {message = message, artifacts = artifacts, confirmed = NONE}
 
 val clear_to_eol = "\027[0K"
 
@@ -360,8 +362,7 @@ fun without_source_excerpts detail =
 val scan_failure_marker = "holbuild scanned failure: "
 val scan_stop_marker = "holbuild failure scan stopped: "
 
-fun classify_failure (SOME kind) _ _ = kind
-  | classify_failure NONE ({scan, ...} : debug_artifacts) message =
+fun classify_failure ({scan, ...} : debug_artifacts) message =
   if isSome scan then "proof_failure"
   else if String.isSubstring "tactic timed out" message then "tactic_timeout"
   else if String.isSubstring "termination condition goal" message orelse
@@ -385,8 +386,8 @@ fun classify_failure (SOME kind) _ _ = kind
     "child_failure"
   else Option.getOpt (remote_failure_kind message, "unknown")
 
-fun failure_kind ({message, artifacts, kind} : failure) =
-  classify_failure kind artifacts (without_source_excerpts message)
+fun failure_kind ({confirmed = SOME {kind, ...}, ...} : failure) = kind
+  | failure_kind {message, artifacts, ...} = classify_failure artifacts (without_source_excerpts message)
 
 fun theorem_from_lines lines =
   Option.map (fn text => take_before " (line " text)
@@ -465,7 +466,10 @@ fun scan_summary_text NONE = ""
   | scan_summary_text (SOME ({reason, failures} : scan_summary)) =
       String.concat (map (fn row => scan_failure_marker ^ row ^ "\n") failures) ^ scan_stop_marker ^ reason ^ "\n"
 
-fun json_failure_fields source_override ({message, artifacts, kind} : failure) =
+fun json_failure_fields source_override ({confirmed = SOME {kind, source_file}, ...} : failure) =
+      [json_string_field "kind" kind] @
+      json_optional_string_field "source_file" (case source_override of NONE => source_file | SOME _ => source_override)
+  | json_failure_fields source_override {message, artifacts, ...} =
   let
     val message = without_source_excerpts message
     val lines = String.fields (fn c => c = #"\n") message
@@ -476,7 +480,7 @@ fun json_failure_fields source_override ({message, artifacts, kind} : failure) =
         | NONE => Option.map #file source_location
     val source_line = Option.map #line source_location
   in
-    [json_string_field "kind" (classify_failure kind artifacts message)] @
+    [json_string_field "kind" (classify_failure artifacts message)] @
     json_optional_string_field "theorem" (theorem_from_lines lines) @
     json_optional_string_field "source_file" source_file @
     json_optional_int_field "source_line" source_line @

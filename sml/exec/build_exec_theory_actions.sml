@@ -1805,7 +1805,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             NONE => Base.Error msg
           | SOME excerpt =>
               Base.BuildFailure
-                {message = "child failure:\n" ^ excerpt ^ "\n", kind = SOME "child_failure",
+                {message = "child failure:\n" ^ excerpt ^ "\n",
+                 confirmed = SOME {kind = "child_failure", source_file = SOME (#relative_path action)},
                  artifacts = TheoryCache.captured_output_debug_artifacts
                                (TheoryCache.checkpoint_failure_output log_dir stage)}
     fun failure_message_text (Base.Error msg) = msg

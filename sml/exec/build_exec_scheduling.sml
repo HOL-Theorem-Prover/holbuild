@@ -225,8 +225,8 @@ fun reported_failure e =
   if HolbuildStatus.failure_printed () then
     case e of
         Base.Error msg => Base.Error (HolbuildStatus.failure_brief msg)
-      | Base.BuildFailure {message, artifacts, kind} =>
-          Base.BuildFailure {message = HolbuildStatus.failure_brief message, artifacts = artifacts, kind = kind}
+      | Base.BuildFailure {message, artifacts, confirmed} =>
+          Base.BuildFailure {message = HolbuildStatus.failure_brief message, artifacts = artifacts, confirmed = confirmed}
       | _ => e
   else e
 
@@ -243,17 +243,17 @@ fun raise_build_failures failures =
           val msg = Int.toString (length failures) ^ " build failures:\n\n" ^
                     combined details
           val artifacts = {log = #log (#artifacts first), scan = NONE}
-          val kind =
-            case List.mapPartial (#kind o #2) details of
+          val confirmed =
+            case List.mapPartial (#confirmed o #2) details of
                 [] => NONE
-              | known :: _ =>
+              | {kind, ...} :: _ =>
                   let
-                    val unclassified = combined (List.filter (not o isSome o #kind o #2) details)
+                    val unclassified = combined (List.filter (not o isSome o #confirmed o #2) details)
                     val inferred = HolbuildStatus.failure_kind (HolbuildStatus.inferred_failure unclassified artifacts)
-                  in SOME (if inferred = "unknown" then known else inferred) end
+                  in SOME {kind = if inferred = "unknown" then kind else inferred, source_file = NONE} end
         in
-          if not (isSome kind) andalso HolbuildStatus.debug_artifacts_empty artifacts then raise Base.Error msg
-          else raise Base.BuildFailure {message = msg, artifacts = artifacts, kind = kind}
+          if not (isSome confirmed) andalso HolbuildStatus.debug_artifacts_empty artifacts then raise Base.Error msg
+          else raise Base.BuildFailure {message = msg, artifacts = artifacts, confirmed = confirmed}
         end
 
 fun build_serial prepare_probe is_settled is_failed dat_hash_cache status (options : ProofSetup.build_options)

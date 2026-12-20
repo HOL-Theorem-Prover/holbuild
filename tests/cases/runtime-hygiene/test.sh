@@ -74,5 +74,7 @@ require_grep '^{"event":"error".*"kind":"child_failure"' "$tmpdir/definition.jso
 
 cat >> "$project/src/ShadowSize.sml" <<'SML'
 structure HolKernel = struct open HolKernel val ERR_outstream = 64 end;
+datatype shadow_fail = Fail of int;
+structure Option = struct open Option val app = 64 end;
 SML
 (cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints --force ShadowClientTheory) > "$tmpdir/sink-build.log" 2>&1

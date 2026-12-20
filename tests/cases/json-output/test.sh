@@ -84,7 +84,8 @@ val _ = print "Uncaught exception in earlier output";
 val _ =
   let val render = !Feedback.ERR_to_string
   in Feedback.ERR_to_string := fn error =>
-       let val header = render error ^ "\ntactic timed out in diagnostic text\n"
+       let val header = render error ^
+             "\ntactic timed out in diagnostic text\ntheorem: unrelated (line 99)\nsource: unrelated.sml:99\n"
            (* Put the first byte of a multibyte character across the excerpt limit. *)
            val padding = String.implode (List.tabulate (65535 - String.size header, fn _ => #"x"))
        in header ^ padding ^ "\226\128\166\n" ^
@@ -192,9 +193,13 @@ node, error = failure_events(sys.argv[1])
 assert node['target'] == 'BadDefinitionTheory', node
 assert node['failure']['source_file'] == 'src/BadDefinitionScript.sml', node
 assert node['failure']['kind'] == error['failure']['kind'] == 'child_failure', (node, error)
+assert error['failure']['source_file'] == node['failure']['source_file'], error
+for event in (node, error):
+    assert 'theorem' not in event['failure'] and 'source_line' not in event['failure'], event
 assert 'child failure:\nException raised at TotalDefn.xDefine:' in error['message'], error
 assert "Don't expect to find a <" in error['message'], error
 assert 'tactic timed out in diagnostic text' in error['message'], error
+assert 'source: unrelated.sml:99' in error['message'], error
 assert "\ufffd" not in error['message'], error
 
 node, error = failure_events(sys.argv[2])

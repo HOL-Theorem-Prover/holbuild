@@ -1198,12 +1198,20 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
     val error_sink_binding =
       if not record_script_error then []
       else
-        ["val HolbuildScriptErrorSink = NONE : (string -> unit) ref option;",
+        ["val HolbuildScriptErrorSink = ref (NONE : (string -> unit) ref option);",
          "val _ = let",
-         "  fun bind name = CompilerSpecific.quietbind",
-         "    (\"val HolbuildScriptErrorSink : (string -> unit) ref option = SOME \" ^ name ^ \".ERR_outstream;\")",
-         "in bind \"HolKernel\" handle Fail \"Static Errors\" =>",
-         "  (bind \"Feedback\" handle Fail \"Static Errors\" => ()) end;"]
+         "  fun bind name = let",
+         "    val input = TextIO.openString",
+         "      (\"val _ = HolbuildScriptErrorSink := SOME \" ^ name ^ \".ERR_outstream;\")",
+         "    fun run (_, NONE) () = ()",
+         "      | run (_, SOME code) () = let val _ = code () in () end",
+         "  in PolyML.compiler (fn () => TextIO.input1 input,",
+         "       [PolyML.Compiler.CPOutStream (fn _ => ()), PolyML.Compiler.CPCompilerResultFun run]) ();",
+         "     TextIO.closeIn input",
+         "  end",
+         "in bind \"HolKernel\";",
+         "   case !HolbuildScriptErrorSink of NONE => bind \"Feedback\" | SOME _ => ()",
+         "end;"]
     (* A batch HOL error exits inside the sink caller. Ordinary returns and
        exceptions escaping the declaration must discard any earlier record. *)
     val error_sink =
@@ -1236,7 +1244,7 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
            "        | _ => ()",
            "    end)",
            "  end",
-           "  val _ = Option.app wrap HolbuildScriptErrorSink"]
+           "  val _ = case !HolbuildScriptErrorSink of SOME sink => wrap sink | NONE => ()"]
         end
   in
   write_text path (String.concatWith "\n" (
