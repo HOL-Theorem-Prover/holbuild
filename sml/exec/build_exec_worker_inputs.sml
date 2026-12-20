@@ -528,24 +528,45 @@ fun action_failed failure msg = ActionFailed (classify_failure failure msg)
    names is evicted on its own when least recently used
    (local_cache_families).  The spec names each blob, so its read is
    required (HolbuildRemoteCache.required). *)
-fun fetch_spec_blob_from remote {hash, dst} =
+fun stage_spec_blob local_fetch keep remote (request as {hash, dst}) =
   let
     val cache = Cache.cache_root ()
     fun missing () = raise ActionFailed (InputMissing ["blob " ^ hash], "blob " ^ hash ^ " is not in the cache")
     fun fetch_remote remote =
       case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_unlisted_blob remote {hash = hash, dst = dst}) of
           HolbuildCacheBackend.Hit =>
-            (case HolbuildCache.publish_blob cache {hash = hash, src = dst} of
+            (case keep cache {hash = hash, src = dst} of
                  HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep blob " ^ hash ^ ": " ^ msg)
                | _ => ())
         | HolbuildCacheBackend.Miss => missing ()
         | HolbuildCacheBackend.Corrupt msg => raise action_failed InternalFailure ("cannot fetch blob " ^ hash ^ ": " ^ msg)
   in
     Base.ensure_parent dst;
-    case HolbuildCache.fetch_blob cache {hash = hash, dst = dst} of
+    case local_fetch cache request of
         HolbuildCacheBackend.Hit => HolbuildCache.touch (HolbuildCache.blob_path cache hash)
       | _ => (case remote of SOME cache => fetch_remote cache | NONE => missing ())
   end
+
+fun fetch_spec_blob_from remote request =
+  stage_spec_blob HolbuildCache.fetch_blob HolbuildCache.publish_blob remote request
+
+fun keep_verified_call_blob cache (request as {hash, src}) =
+  if OS.Process.getEnv "HOLBUILD_NO_BLOB_HARDLINKS" = SOME "1" then HolbuildCache.publish_blob cache request
+  else
+    let
+      val link = HolbuildTempPath.near src ".cache"
+      fun remove () = Base.remove_file link
+    in
+      case (Posix.FileSys.link {old = src, new = link}; true) handle OS.SysErr _ => false of
+          false => HolbuildCache.publish_blob cache request
+        | true =>
+            (HolbuildFSCacheBackend.consume_verified_blob (HolbuildCache.filesystem_cache cache) {hash = hash, src = link}
+             before remove ())
+            handle e => (remove (); raise e)
+    end
+
+fun restore_spec_blob remote request =
+  stage_spec_blob HolbuildCache.restore_blob keep_verified_call_blob (SOME remote) request
 
 (* The text of blob HASH, as fetch_spec_blob would leave it at DST: read
    once from the local cache when it holds it intact, without writing DST. *)

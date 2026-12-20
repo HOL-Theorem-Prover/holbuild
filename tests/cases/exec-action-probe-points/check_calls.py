@@ -176,7 +176,7 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
         run = subprocess.run(
             ["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "build",
              binary, "build", "--probes-may-follow", *options, "PassingTheory"],
-            cwd=project, env=env, capture_output=True, text=True, timeout=90,
+            cwd=project, env=env, capture_output=True, text=True, timeout=90, check=False,
         )
         assert run.returncode == 0, run.stdout + run.stderr
         return run.stdout
@@ -184,7 +184,7 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
     def call(selector: str, expected: bytes) -> list[bytes]:
         request.write_text(f"holbuild-call-request-v1\ninvocation={uuid4()}\n{common}{selector}")
         run = subprocess.run([binary, "call", "--request", request, "--results", results],
-                             cwd=project, env=env, capture_output=True, timeout=30)
+                             cwd=project, env=env, capture_output=True, timeout=30, check=False)
         if expected == b"parse-error":
             assert run.returncode != 0 and b"requires a source span" in run.stderr, run.stderr
             return []
@@ -372,9 +372,27 @@ def main(
     evictable = cache / "actions" / "unused-call-cache-entry"
     sweep = Sweep(binary, generation, unrelated.generation(cache), evictable)
     with closing(CallPins(cache, worker)) as pins:
+        worker_args.cache_limit_gb = 4
         check_waiting_reservation(root, worker_args,
                                   lambda: check_default_timing(worker, lambda: call(pins, point, "find"), tactic))
         assert generation.is_file()
+        cached_data = cache / "blobs" / data
+        assert cached_data.read_bytes() == b"call input"
+        remote_data = remote / "cas" / data
+        hidden_data = remote_data.with_suffix(".hidden")
+        remote_data.rename(hidden_data)
+        try:
+            call(pins, point, tactic.decode())
+            assert worker.outcome == "done" and worker.frames == [("checked", tactic)]
+            assert worker.detail is None
+        finally:
+            hidden_data.rename(remote_data)
+        cached_data.unlink()
+        cached_data.write_bytes(b"corrupt")
+        call(pins, point, "find")
+        assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
+        assert cached_data.read_bytes() == b"call input"
+        worker_args.cache_limit_gb = 0
         # Subsequent calls must use this worker's saved copy.
         published.unlink()
         with (generation.parent / "sweep-pressure").open("wb") as pressure:

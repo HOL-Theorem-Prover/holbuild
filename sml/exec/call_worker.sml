@@ -63,10 +63,7 @@ fun materialize stop remote dir chain (request : Request.t) =
         val source = HolbuildCache.blob_path cache sha
       in
         case remote of
-            SOME cache =>
-              (case HolbuildCache.restore_blob (HolbuildCache.cache_root ()) {hash = sha, dst = destination} of
-                   HolbuildCacheBackend.Hit => HolbuildCache.touch source
-                 | _ => HolbuildBuildExecWorkerInputs.fetch_spec_blob cache {hash = sha, dst = destination})
+            SOME remote => Inputs.restore_spec_blob remote {hash = sha, dst = destination}
           | NONE =>
               if not (Storage.file_exists source) then raise Ended (Failed ("the cache has no blob " ^ sha))
               else if HolbuildFileUtil.checked_regular_sha256 (fn () => require_running stop)
