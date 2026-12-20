@@ -5,7 +5,6 @@ structure HolbuildTheoryDiagnostics : sig
   val column_number_at: string -> int -> int
   val find_failed_declaration_start: string list -> int option
   val failed_goal_log: string -> string
-  val has_child_hol_exception: string -> bool
   val has_child_parse_error: string -> string -> bool
   val line_number_at: string -> int -> int
   val open_termination_start: string list -> int option
@@ -959,7 +958,7 @@ fun take_n n lines acc =
 val statement_error_header = "Exception raised at Q.store_thm_at:"
 val statement_error_marker = "holbuild terminal theorem statement error: "
 
-fun child_failure_excerpt failure_line lines =
+fun child_failure_excerpt lines =
   let
     (* Worker reports can quote past failures. Runtime marker values are per-run. *)
     fun runtime_marker line = String.isPrefix "holbuild " line
@@ -974,7 +973,7 @@ fun child_failure_excerpt failure_line lines =
           else if runtime_marker line then scan rest preceding result
           else
             scan rest (take_n 10 (line :: preceding) [])
-              (if failure_line line then SOME remaining else failure,
+              (if child_failure_line line then SOME remaining else failure,
                if String.isPrefix "Uncaught exception" line then SOME (line, rev preceding) else terminal,
                if CharVector.all Char.isSpace line then statement_location else NONE)
     fun raw_excerpt [] = []
@@ -989,16 +988,6 @@ fun child_failure_excerpt failure_line lines =
       | SOME (line, preceding) => SOME (line :: "preceding HOL output:" :: preceding, NONE)
       | NONE => Option.map (fn rest => (raw_excerpt (take_n 12 rest []), statement_location)) failure
   end
-
-fun has_child_hol_exception path =
-  let
-    fun failure_line line = child_failure_line line orelse String.isPrefix "Exception- " line
-  in
-    case child_failure_excerpt failure_line (log_lines path) of
-        SOME (line :: _, _) => String.isPrefix "Exception raised at " line
-      | _ => false
-  end
-  handle IO.Io _ => false | OS.SysErr _ => false
 
 fun statement_error_source source_path source_text boundaries {source_name, statement_source_matches}
                            excerpt statement_location =
@@ -1075,7 +1064,7 @@ fun statement_error_source source_path source_text boundaries {source_name, stat
 fun child_failure_summary source_path source_text boundaries statement_source path =
   let val lines = log_lines path
   in
-    case child_failure_excerpt child_failure_line lines of
+    case child_failure_excerpt lines of
         NONE => NONE
       | SOME (excerpt, statement_location) =>
           SOME ((if null boundaries then "" else

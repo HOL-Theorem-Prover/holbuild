@@ -80,11 +80,12 @@ cat > "$project/src/BadDefinitionScript.sml" <<'SML'
 Theory BadDefinition
 Ancestors arithmetic
 
+val _ = print "Uncaught exception in earlier output";
 val _ =
   let val render = !Feedback.ERR_to_string
-  in
-    Feedback.ERR_to_string := fn error =>
-      render error ^ String.concat (List.tabulate (100, fn _ => "continued diagnostic\n"))
+      val line = String.implode (List.tabulate (700, fn _ => #"x")) ^ "\n"
+  in Feedback.ERR_to_string := fn error =>
+       render error ^ String.concat (List.tabulate (100, fn _ => line))
   end;
 
 Definition malformed_def:
@@ -95,14 +96,17 @@ cat > "$project/src/KilledScript.sml" <<'SML'
 Theory Killed
 Ancestors bool
 
+val _ =
+  (Feedback.output_ERR (Feedback.exn_to_string (mk_HOL_ERR "Optional" "branch" "handled diagnostic"));
+   Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill));
+SML
+cat > "$project/src/LaterExceptionScript.sml" <<'SML'
+Theory LaterException
+Ancestors bool
+
 val _ = ((raise mk_HOL_ERR "Optional" "branch" "handled diagnostic")
          handle e as HOL_ERR _ => print (Feedback.exn_to_string e));
-val _ = TextIO.flushOut TextIO.stdOut;
-val _ = Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill);
 SML
-sed -e 's/^Theory Killed$/Theory LaterException/' \
-  -e '/^val _ = TextIO.flushOut/,$d' "$project/src/KilledScript.sml" \
-  > "$project/src/LaterExceptionScript.sml"
 cat >> "$project/src/LaterExceptionScript.sml" <<'SML'
 val _ = print (String.concat (List.tabulate (100, fn _ => "ordinary output\n")));
 val _ = raise Fail "terminal Basis exception";
@@ -118,7 +122,28 @@ val _ =
   else OS.Process.exit OS.Process.failure;
 SML
 
-for theory in BadDefinition Killed LaterException NativeException; do
+cat > "$project/src/PlainExitScript.sml" <<'SML'
+Theory PlainExit
+Ancestors bool
+
+val _ =
+  (print (Feedback.exn_to_string (mk_HOL_ERR "Optional" "branch" "handled diagnostic"));
+   print (String.concat (List.tabulate (100, fn _ => "ordinary output\n")));
+   print "leaving with a failure status\n";
+   OS.Process.exit OS.Process.failure);
+SML
+sed -e 's/^Theory PlainExit$/Theory SinkThenExit/' \
+  -e 's/(print (Feedback.exn_to_string/(Feedback.output_ERR (Feedback.exn_to_string/' \
+  "$project/src/PlainExitScript.sml" > "$project/src/SinkThenExitScript.sml"
+cat > "$project/src/SinkThenSilentExitScript.sml" <<'SML'
+Theory SinkThenSilentExit
+Ancestors bool
+
+val _ = Feedback.output_ERR (Feedback.exn_to_string (mk_HOL_ERR "Optional" "branch" "handled diagnostic"));
+val _ = OS.Process.exit OS.Process.failure;
+SML
+
+for theory in BadDefinition Killed LaterException NativeException PlainExit SinkThenExit SinkThenSilentExit; do
   if (cd "$project" && "$HOLBUILD_BIN" --json build "${theory}Theory") > "$tmpdir/$theory.jsonl"; then
     echo "expected ${theory}Theory build to fail" >&2
     exit 1
@@ -126,7 +151,8 @@ for theory in BadDefinition Killed LaterException NativeException; do
 done
 
 python3 - "$tmpdir/BadDefinition.jsonl" "$tmpdir/Killed.jsonl" \
-  "$tmpdir/LaterException.jsonl" "$tmpdir/NativeException.jsonl" <<'PY'
+  "$tmpdir/LaterException.jsonl" "$tmpdir/NativeException.jsonl" \
+  "$tmpdir/PlainExit.jsonl" "$tmpdir/SinkThenExit.jsonl" "$tmpdir/SinkThenSilentExit.jsonl" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -160,6 +186,14 @@ assert node['target'] == 'NativeExceptionTheory', node
 assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
 assert 'Exception- Fail "terminal Basis exception" raised' in error['message'], error
 assert 'handled diagnostic' not in error['message'], error
+
+for path in sys.argv[5:7]:
+    node, error = failure_events(path)
+    assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
+    assert 'leaving with a failure status' in error['message'], error
+
+node, error = failure_events(sys.argv[7])
+assert node['failure']['kind'] == error['failure']['kind'] == 'unknown', (node, error)
 PY
 
 check_source_path() {

@@ -112,6 +112,7 @@ fun external_sha256_fd fd =
     case attempt "sha256sum" of SOME digest => SOME digest | NONE => attempt "shasum -a 256"
   end
 
+in
 fun open_regular_fd path =
   let val fd = Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.nonblock)
   in
@@ -124,7 +125,7 @@ fun open_regular_fd path =
     handle e => ((Posix.IO.close fd handle OS.SysErr _ => ()); raise e)
   end
   handle e as OS.SysErr _ => raise IO.Io {name = path, function = "open_regular", cause = e}
-in
+
 fun open_regular path =
   let val (fd, st) = open_regular_fd path
   in

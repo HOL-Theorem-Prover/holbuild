@@ -418,6 +418,56 @@ fun captured_output_retained (RetainedLog _) = true
 
 fun stage_build_output stage = Path.concat(stage, "holbuild-build.log")
 
+(* Validate the range recorded by the script's error sink. Read a bounded
+   excerpt and only the suffix after the diagnostic, never the whole log. *)
+fun script_error_excerpt stage =
+  let
+    val receipt = Path.concat (stage, Base.script_error_file)
+    fun read_range ending length =
+      let
+        val (fd, info) = HolbuildFileUtil.open_regular_fd (stage_build_output stage)
+        val total = Posix.FileSys.ST.size info
+        val limit = Position.fromInt 65536
+        fun read start count =
+          (ignore (Posix.IO.lseek (fd, start, Posix.IO.SEEK_SET));
+           Byte.bytesToString (Posix.IO.readVec (fd, Position.toInt count)))
+        val lines = String.fields (fn c => c = #"\n")
+        val blank = CharVector.all Char.isSpace
+        fun drop_blank [] = []
+          | drop_blank (line :: rest) = if blank line then drop_blank rest else line :: rest
+        fun excerpt () =
+          if length <= 0 orelse length > ending orelse ending > total orelse total - ending > limit then NONE
+          else
+            let val suffix = read ending (total - ending)
+            in
+              if size suffix <> Position.toInt (total - ending) orelse
+                 not (List.all (fn line => blank line orelse String.isPrefix "holbuild " line) (lines suffix))
+              then NONE
+              else
+                case drop_blank (lines (read (ending - length) (Position.min (length, limit)))) of
+                    [] => NONE
+                  | text as header :: _ =>
+                      if String.isPrefix "Exception raised at " header then
+                        SOME (String.concatWith "\n" (List.take (text, Int.min (12, List.length text))))
+                      else NONE
+            end
+      in
+        (excerpt () handle e => (Posix.IO.close fd; raise e)) before Posix.IO.close fd
+      end
+    val (input, _) = HolbuildFileUtil.open_regular receipt
+    val offset_text = HolbuildFileUtil.with_input_stream input (fn input => TextIO.inputN (input, 128))
+  in
+    if size offset_text = 128 then NONE
+    else
+      case String.tokens Char.isSpace offset_text of
+          [ending, length] =>
+            (case (Position.fromString ending, Position.fromString length) of
+                 (SOME pos, SOME bytes) => read_range pos bytes
+               | _ => NONE)
+        | _ => NONE
+  end
+  handle IO.Io _ => NONE | OS.SysErr _ => NONE | Overflow => NONE
+
 fun available_output path = if Storage.file_exists path then SOME path else NONE
 
 fun retained_or_ephemeral_output retain src dst =
