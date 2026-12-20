@@ -415,7 +415,7 @@ val _ =
             env={**os.environ, "PYTHONPATH": str(remote_exec)}, check=True, timeout=90,
         )
         scratch_fs = Path("/dev/shm")
-        if not (scratch_fs.is_dir() and os.access(scratch_fs, os.W_OK)):
+        if not (scratch_fs.is_dir() and os.access(scratch_fs, os.W_OK) and shutil.disk_usage(scratch_fs).free >= 256 << 20):
             scratch_fs = ROOT
         evidence = replay_preparation(offer, "prepare", scratch_fs)
         _, state, _, boundary = evidence[0].split()

@@ -44,7 +44,7 @@ from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
 import helpers
 from worker_host import GIB, Host, exit_state, wait_for_file
-from worker_preparation import PreparationHost
+from worker_preparation import VERSION, PreparationHost
 from worker_server import RECORD, SPEC, Server
 
 
@@ -361,26 +361,31 @@ def running_worker(tmp_path: Path, server: Server, drain: str, *extra: str) -> I
                 lifecycle.stop_group(process)
 
 
+@pytest.mark.parametrize("work_class", ["build", "run"])
 def test_last_ordinary_worker_keeps_an_open_claim_while_preparing(
-    preparation_host: PreparationHost,
+    preparation_host: PreparationHost, work_class: str,
 ) -> None:
     h = preparation_host
     pending = h.edit()
     h.enqueue(h.queue("answered"), pending)
     h.sink.hold_claim = threading.Event()
+    spec_type = "action" if work_class == "build" else "run"
+    spec_text = f"holbuild-{spec_type}-spec-v1\nholbuild-version={VERSION}\n"
+    digest = hashlib.sha256(spec_text.encode()).hexdigest()
+    h.sink.specs[digest] = spec_text
     with running_worker(h.root, h.sink, "0", "--cooperate-dir", str(h.memory.dir),
                         "--baked-releases", h.releases.baked_root) as worker:
         wait_for_file(h.started)
         assert h.sink.claim_started.wait(5)
         assert not h.lease_free()
-        h.sink.next_claim = replace(claim(), spec_sha256=h.spec)
+        h.sink.next_claim = replace(claim(), spec_sha256=digest)
         began = time.monotonic_ns()
         try:
             h.sink.hold_claim.set()
             started = h.root / "foreground-started"
             wait_for_file(started)
             elapsed = (int(started.read_text()) - began) / 1_000_000_000
-            print(f"last loop claim to foreground child took {elapsed * 1000:.1f} ms")
+            print(f"last loop {work_class} claim to foreground child took {elapsed * 1000:.1f} ms")
             assert elapsed < 0.1
             assert h.lease_free()
             assert h.terminal(pending)["reason"] == "foreground"

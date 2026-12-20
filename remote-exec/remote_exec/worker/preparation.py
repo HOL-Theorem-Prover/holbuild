@@ -538,7 +538,7 @@ class PreparationQueue:
                 if remaining <= 0:
                     return
                 time.sleep(min(0.05, remaining))
-                if self._flush():
+                if self._flush(deadline=deadline):
                     return
         except OSError as error:
             print(f"could not update edit preparation reports: {error}", file=sys.stderr)
@@ -561,7 +561,7 @@ class PreparationQueue:
                 if not retry:
                     return
 
-    def _flush(self) -> bool:
+    def _flush(self, *, deadline: float | None = None) -> bool:
         lock = _try_lock(self._flush_lock)
         if lock is None:
             return False
@@ -572,7 +572,10 @@ class PreparationQueue:
                 try:
                     body = path.read_text()
                     call, token = path.name.split(".")
-                    self.coordinator.report_preparation(call, token, body)
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        return False
+                    self.coordinator.report_preparation(call, token, body, remaining=remaining)
                     with _locked(self._index_lock):
                         if path.read_text() == body:
                             path.unlink()

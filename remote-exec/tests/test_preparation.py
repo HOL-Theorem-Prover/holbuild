@@ -26,7 +26,7 @@ from remote_exec.worker.telemetry import (
     preparation_running_lock,
 )
 from worker_host import GIB, wait_for_file
-from worker_preparation import SAVED, SOURCE, PreparationHost, concurrently
+from worker_preparation import SAVED, SOURCE, PreparationHost, concurrently, wait_for_host_report
 
 
 @pytest.mark.parametrize("marker_error", [False, True])
@@ -98,13 +98,18 @@ def test_close_retries_disk_reports_after_lock_contention_and_timeout(
     waiting = replace(waiting, trace=replace(waiting.trace, file="checkout:waiting"))
     report = loop.coordinator.report_preparation
     timed_out = False
+    retry_time: float | None = None
 
-    def report_on_drain(call: str, token: str, body: str) -> None:
-        nonlocal timed_out
-        if json.loads(body)["preparation"]["state"] == "stopped" and not timed_out:
-            timed_out = True
-            raise TimeoutError("preparation report timed out")
-        report(call, token, body)
+    def report_on_drain(call: str, token: str, body: str, *, remaining: float | None = None) -> None:
+        nonlocal timed_out, retry_time
+        if json.loads(body)["preparation"]["state"] == "stopped":
+            if not timed_out:
+                assert retry_time is not None
+                timed_out = True
+                retry_time += 4.7
+                raise TimeoutError("preparation report timed out")
+            assert remaining is not None and 0 < remaining < 0.5
+        report(call, token, body, remaining=remaining)
 
     monkeypatch.setattr(loop.coordinator, "report_preparation", report_on_drain)
     with (loop.directory.parent / "edit-preparation-report.lock").open("a") as sibling:
@@ -112,14 +117,22 @@ def test_close_retries_disk_reports_after_lock_contention_and_timeout(
         loop.start(h.releases)
         wait_for_file(h.started)
         h.enqueue(loop, waiting)
-        monkeypatch.setattr(
-            "remote_exec.worker.preparation.time",
-            Mock(wraps=time, sleep=lambda _: fcntl.flock(sibling, fcntl.LOCK_UN)),
-        )
+
+        def now() -> float:
+            return time.monotonic() if retry_time is None else retry_time
+
+        def sleep(seconds: float) -> None:
+            nonlocal retry_time
+            retry_time = now() + seconds
+            fcntl.flock(sibling, fcntl.LOCK_UN)
+
+        monkeypatch.setattr("remote_exec.worker.preparation.time", Mock(wraps=time, monotonic=now, sleep=sleep))
         loop.coordinator.drain.stop.set()
         loop.close()
 
     assert timed_out
+    stopped = {call for call, update in h.sink.preparations if update["preparation"]["state"] == "stopped"}
+    assert stopped == {str(active.call_id), str(waiting.call_id)}
     terminal = h.terminal(active)
     assert terminal["reason"] == "drain" and terminal["worker_seconds"] > 0
     assert terminal["retained"] == [{"file": SOURCE, "state": SAVED, "host": "home", "bytes": 4096}]
@@ -231,16 +244,10 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(
     h.enqueue(loop, claim)
     loop.start(h.releases)
     wait_for_file(h.started)
-    report = loop.coordinator.host.report(for_call=True)
-    deadline = time.monotonic() + 2
-    while report is None and time.monotonic() < deadline:
-        time.sleep(0.005)
-        report = loop.coordinator.host.report(for_call=True)
-    assert report is not None and not report.memory_short
+    assert not wait_for_host_report(loop.coordinator.host, for_call=True).memory_short
     assert h.memory.memory().shortfall(3 * GIB) is not None
     h.memory.available(5 * GIB)
-    report = loop.coordinator.host.report(for_call=True)
-    assert report is not None and report.mem_available == 8 * GIB
+    assert wait_for_host_report(loop.coordinator.host, for_call=True).mem_available == 8 * GIB
     check = HostTelemetry(str(h.root / "cooperate-check"), 3 * GIB, checks_only=True)
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
@@ -508,7 +515,7 @@ def test_a_failed_terminal_write_releases_the_slot_and_reports_the_retained_stat
         Mock(wraps=time, monotonic=lambda: time.monotonic() + report_time),
     )
 
-    def report_after_release(call: str, token: str, body: str) -> None:
+    def report_after_release(call: str, token: str, body: str, *, remaining: float | None = None) -> None:
         nonlocal failed, report_time
         if json.loads(body)["preparation"]["state"] == "stopped":
             with SharedPreparationWait() as waiting:
@@ -517,7 +524,7 @@ def test_a_failed_terminal_write_releases_the_slot_and_reports_the_retained_stat
                 failed = True
                 report_time += 2
                 raise TimeoutError("preparation report timed out")
-        report(call, token, body)
+        report(call, token, body, remaining=remaining)
 
     monkeypatch.setattr(loop.coordinator, "report_preparation", report_after_release)
     with (
@@ -559,9 +566,9 @@ def test_close_sends_all_disk_receipts_after_a_slow_success(
         Mock(wraps=time, monotonic=lambda: time.monotonic() + report_time),
     )
 
-    def slow_report(call: str, token: str, body: str) -> None:
+    def slow_report(call: str, token: str, body: str, *, remaining: float | None = None) -> None:
         nonlocal report_time
-        report(call, token, body)
+        report(call, token, body, remaining=remaining)
         if json.loads(body)["preparation"]["state"] == "stopped":
             if not reports:
                 report_time += 1.5

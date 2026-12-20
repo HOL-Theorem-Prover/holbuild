@@ -16,7 +16,7 @@ from remote_exec.call_work import CallClaim, ClaimTrace
 from remote_exec.worker.client import Coordinator
 from remote_exec.worker.preparation import PreparationQueue, PreparationSource
 from remote_exec.worker.releases import Releases
-from remote_exec.worker.telemetry import HostTelemetry
+from remote_exec.worker.telemetry import HostReport, HostTelemetry
 from worker_host import GIB, Host
 from worker_server import Server
 
@@ -139,9 +139,10 @@ if "--prepare-edit" in args:
             print(time.monotonic_ns(), file=starts, flush=True)
         signal.pause()
 elif "exec-action" in args:
+    claim_spec = args[args.index("exec-action") + 1]
     (root / "foreground-started").write_text(str(time.monotonic_ns()))
     Path(args[args.index("--result") + 1]).write_text(
-        f"holbuild-action-result-v1\\nspec={digest}\\ninput-key={{'6' * 64}}\\nstatus=built\\n"
+        f"holbuild-action-result-v1\\nspec={{claim_spec}}\\ninput-key={{'6' * 64}}\\nstatus=built\\n"
     )
 """
     )
@@ -149,6 +150,16 @@ elif "exec-action" in args:
     releases = Releases(str(tmp_path / "releases"), "", server.url, None, baked_root=str(baked))
     with ExitStack() as cleanup:
         yield PreparationHost(tmp_path, host, releases, server, cleanup, digest)
+
+
+def wait_for_host_report(telemetry: HostTelemetry, *, for_call: bool = False) -> HostReport:
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        report = telemetry.report(for_call=for_call)
+        if report is not None:
+            return report
+        time.sleep(0.005)
+    pytest.fail("the worker did not publish a host report")
 
 
 def concurrently(*jobs: Callable[[], None]) -> None:

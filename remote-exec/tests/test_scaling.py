@@ -117,7 +117,7 @@ def test_burst_demand(queue: QueueCounts, expected: int) -> None:
 
 
 from worker_host import wait_for_file
-from worker_preparation import PreparationHost
+from worker_preparation import PreparationHost, wait_for_host_report
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1127,8 +1127,8 @@ async def test_a_new_wave_refills_the_live_burst_hosts_at_once_and_only_more_wai
     assert not preparation_host.lease_free()
 
     preparation_host.memory.lease(3 << 30)
-    live = telemetry.report()
-    assert live is not None and not live.memory_short and live.reserved == 6 << 30
+    live = await asyncio.to_thread(wait_for_host_report, telemetry)
+    assert not live.memory_short and live.reserved == 6 << 30
 
     # The next wave refills both hosts at once; the 4 actions beyond their 8 slots need new hosts and wait.
     fleet.at(100)
@@ -1473,8 +1473,8 @@ async def test_recheck_turnaround_hold_at_production_timer(
 
     home = asdict(make_host_report("home", mem_available=18 << 30))
     preparation_host.memory.lease(3 << 30)
-    live = telemetry.report()
-    assert live is not None and not live.memory_short and live.reserved == 6 << 30
+    live = await asyncio.to_thread(wait_for_host_report, telemetry)
+    assert not live.memory_short and live.reserved == 6 << 30
     away = asdict(live)
     await submit_as(http, "seed", "repeat")
     source = await claim(http, worker="home-ordinary", host=home)

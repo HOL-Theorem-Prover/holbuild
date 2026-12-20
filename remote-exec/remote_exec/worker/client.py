@@ -465,12 +465,12 @@ class Coordinator:
             case _:
                 raise FormatError("invalid call frame acknowledgement")
 
-    def report_preparation(self, call_id: str, token: str, update: str) -> None:
+    def report_preparation(self, call_id: str, token: str, update: str, *, remaining: float | None = None) -> None:
         reply = self._post(
             f"/v1/call-work/{call_id}/{token}/preparation",
             update.encode(),
             "application/json",
-            2,
+            2 if remaining is None else min(2, remaining),
         )
         if reply.status not in (204, 404, 410):
             raise RuntimeError(f"preparation report answered HTTP {reply.status}")

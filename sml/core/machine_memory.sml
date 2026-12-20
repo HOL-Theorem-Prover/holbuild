@@ -517,6 +517,7 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
            before close fd) handle e => (close fd; raise e)
         end
     val waiter = ref (NONE : lease option)
+    val fast_retry_until = ref Time.zeroTime
     val shared_waiter_dir = OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_WAITER_DIR"
     val shared_running_lock = OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_RUNNING_LOCK"
     fun lock_is_held path =
@@ -525,11 +526,17 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
         | SOME fd =>
             (not (try_shared_lock path fd) before close fd) handle e => (close fd; raise e)
     fun ask_preparation_to_yield local_preparation shared_preparation =
-      if isSome (!waiter) orelse (case mode of Try => true | _ => false) then ()
-      else if local_preparation then waiter := SOME (create_waiter dir)
-      else if shared_preparation then
-        Option.app (fn directory => waiter := SOME (create_waiter directory)) shared_waiter_dir
-      else ()
+      if not (local_preparation orelse shared_preparation) orelse
+         (case mode of Try => true | _ => false) then ()
+      else
+        (if isSome (!waiter) then ()
+         else if local_preparation then waiter := SOME (create_waiter dir)
+         else Option.app (fn directory => waiter := SOME (create_waiter directory)) shared_waiter_dir;
+         (* Keep the waiter registered until admission, even after the quick
+            memory rechecks following release are over. *)
+         if isSome (!waiter) then
+           fast_retry_until := Time.+ (Time.now (), Time.fromMilliseconds 100)
+         else ())
     fun try () =
       lock (fn () =>
         let
@@ -613,7 +620,8 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
                        | _ => ());
                  retry true)))
     and retry waiting =
-      (OS.Process.sleep (if isSome (!waiter) then Time.fromMilliseconds 5 else retry_delay ());
+      (OS.Process.sleep (if Time.< (Time.now (), !fast_retry_until) then Time.fromMilliseconds 5
+                        else retry_delay ());
        loop waiting)
     fun clear_waiter () = Option.app (fn lease => (remove_file (#path lease); release lease)) (!waiter)
   in

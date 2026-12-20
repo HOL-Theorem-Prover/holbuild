@@ -17,15 +17,15 @@ from remote_exec.worker.client import Coordinator
 from remote_exec.worker.preparation import PreparationQueue, PreparationSource
 from remote_exec.worker.preparation_trace import now_us
 from remote_exec.worker.releases import Releases
-from remote_exec.worker.telemetry import HostTelemetry, check_preparation_env
+from remote_exec.worker.telemetry import check_preparation_env
 
 
 class Receipts(Coordinator):
-    def __init__(self, remote, host):
-        super().__init__(remote, "test-worker", host=host)
+    def __init__(self, remote):
+        super().__init__(remote, "test-worker")
         self.results = Queue()
 
-    def report_preparation(self, call_id, token, update):
+    def report_preparation(self, call_id, token, update, *, remaining=None):
         receipt = json.loads(update)["preparation"]
         if receipt["state"] in ("stopped", "finished"):
             self.results.put((call_id, receipt))
@@ -63,7 +63,7 @@ def exercise(binary, remote, project, cache, checkout, offer):
             f"os.execv({binary!r}, [{binary!r}, *sys.argv[1:]])\n"
         )
         driver.chmod(0o755)
-        coordinator = Receipts(remote, HostTelemetry(str(cooperate), 512 * 1024**2))
+        coordinator = Receipts(remote)
         releases = Releases(
             str(work / "releases"), "", remote, None, baked_root=str(work / "baked")
         )
