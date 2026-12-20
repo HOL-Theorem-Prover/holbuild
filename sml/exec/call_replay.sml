@@ -57,7 +57,7 @@ fun location_limit source place =
     | Request.Visit {declaration, ...} => declaration
     | Request.End => size source
 
-fun stage_source check remote tc {spec = text, file, deps, parents} dir root resident =
+fun stage_source check remote tc {spec = text, file, deps, parents} dir root resident {scratch_path, tool_path} =
   let
     val checkpoints = Path.concat (dir, "checkpoints")
     val spec = Inputs.parse_action_spec
@@ -94,14 +94,14 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir root res
     val stage = Actions.action_stage root action
     val _ = Actions.prepare_theory_stage false true true tc root action
     fun scratch_file sha =
-      let val path = Path.concat (dir, "scratch/" ^ sha)
+      let val path = scratch_path sha
       in Base.ensure_parent path; Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; path end
     val scratch = map scratch_file (#scratch_inputs spec)
     val tools = Option.map (fn name =>
       let
         val (deps_key, _) = Modules.tool_cache_deps_keys (#deps_key spec) cutoff
         val key = HolbuildActionAuxKeys.tool_cache_key (Inputs.action_text_value spec "toolchain") deps_key name
-        val tools = Path.concat (dir, "tools")
+        val tools = tool_path name
         val _ = Base.ensure_dir tools
         fun copy_local () =
           let val local_dir = Path.concat (HolbuildCache.cache_root (), "tool-cache/" ^ name)
@@ -132,6 +132,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
     val {checkpoints, cutoff, action, policy, source, analysis, stage, environment, ...} =
       stage_source check remote tc {spec = text, file = file, deps = SOME deps, parents = parents}
         dir root (HolbuildActionResident.empty ())
+        {scratch_path = fn sha => Path.concat (dir, "scratch/" ^ sha), tool_path = fn _ => Path.concat (dir, "tools")}
     val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val _ = List.app (fn place =>
       case place of Request.End => ()
@@ -284,6 +285,7 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
         val _ = Base.ensure_dir root
         val {checkpoints, spec, cutoff, action, policy, source, analysis, stage, environment, ...} =
           stage_source (fn () => ()) (SOME remote) tc {spec = text, file = file, deps = NONE, parents = []} dir root resident
+            {scratch_path = Cache.action_scratch_path root, tool_path = Cache.action_tool_path root}
         val _ = Base.write_text (Path.concat (stage, Path.file (#source_file action))) source
         val _ = Base.write_text (Path.concat (root, ".holbuild/resident")) ""
         val {boundaries, theorem_checkpoints, termination_diagnostics, declarations, ...} = analysis
@@ -320,7 +322,10 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
                     case Binarymap.peek (kept, #boundary declaration) of
                         SOME state => choose (SOME state) 0 rest
                       | NONE =>
-                          let val spent = elapsed + #elapsed_us declaration
+                          (* A resumed proof reports only its suffix time. Count
+                             enough fully timed work to justify a save even
+                             if some of the preceding replay is untimed. *)
+                          let val spent = elapsed + (if #timing_complete declaration then #elapsed_us declaration else 0)
                           in
                             if spent > 100000 then SOME (anchor, declaration)
                             else choose anchor spent rest
@@ -393,8 +398,6 @@ fun prepare remote tc {spec = text, attempt, checkout, file, next_charge_mb} dir
               if #attempt record <> attempt orelse #source_hash record <> file orelse
                  #heap_key record <> SOME heap_key orelse #deps_key record <> deps_key orelse
                  Option.map #deps_output_key cutoff <> SOME (#deps_output_key record) then End "stale"
-              (* A declaration resumed inside a failed proof has only a suffix time. *)
-              else if not (#prefix_complete record) then End "unused"
               else
                 let
                   val contexts = Checked.replay_contexts slot record
