@@ -278,6 +278,7 @@ def replay_preparation(offer, cache):
              "--machine-max-mem", "128", "--child-charge", "64",
              "exec-call", offer["spec"], offer["attempt"], "--prepare-edit", "64"],
             cwd=work, env={**os.environ, "HOLBUILD_CACHE": str(ROOT / cache),
+                           "HOLBUILD_TOOL_CACHE_DIR": "inherited-tools", "HOLBUILD_SCRATCH_INPUT": "inherited-scratch",
                            "TMPDIR": str(WORKER_TMP)}, capture_output=True, text=True, timeout=30,
         )
         def diagnostics():
