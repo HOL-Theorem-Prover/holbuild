@@ -156,6 +156,8 @@ def execute(node, expected):
     descriptor.write_text(node["descriptor"])
     manifest = cache / "actions" / node["input_key"] / "manifest"
     manifest.unlink(missing_ok=True)
+    script = Path(node["stem"]).with_name(node["id"].removesuffix("Theory") + "Script.uo")
+    script.unlink(missing_ok=True)
     lines = cli([*cmd, "run-theory", "--event-fd", "1", "--descriptor", str(descriptor),
                  "--force=theory", *flags], expected=expected)
     events = [json.loads(line) for line in lines.splitlines()]
@@ -163,6 +165,7 @@ def execute(node, expected):
     if expected == 0:
         assert event["type"] == "outputs" and event["input_key"] == node["input_key"], event
         outputs = artifact_bytes(node["id"])
+        outputs[script] = script.read_bytes()
         assert {path.suffix for path in outputs} >= {".dat", ".sml", ".sig", ".uo", ".ui"}, outputs.keys()
         return manifest.read_bytes(), outputs, event["cutoff"]
     assert event["type"] == "failed" and not manifest.exists(), event
@@ -232,6 +235,76 @@ def check_non_utf8_input():
 
 
 check_non_utf8_input()
+
+def check_del_input():
+    script = Path(parent)
+    original = script.read_text()
+    paths = [Path("data/z\x7f"), Path("data/a")]
+    try:
+        for path in paths:
+            path.write_text("input\n")
+        script.write_text(original.replace("../data/input", "../data"))
+        raw = cli(planner)
+        assert "\x7f" not in raw and r"\u007f" in raw
+        cold = json.loads(raw)
+        assert cold["slice_compatible"]
+        row = next(row for row in cold["records"] if row["key"] == by_name(cold)["ParentTheory"]["key"])
+        assert [entry["path"] for entry in row["extra_inputs"]] == ["data/a", "data/input", "data/z\x7f"]
+        script.write_text(comment(script.read_text()))
+        result, _ = incremental(cold, edited(parent))
+        assert result["type"] == "delta", result
+        updated = plan()
+        assert by_name(result) == by_name(updated)
+        records = {row["key"]: row for row in updated["records"]}
+        assert all(records[row["key"]] == row for row in result["records"])
+    finally:
+        for path in paths:
+            path.unlink()
+        script.write_text(original)
+
+
+def check_generated_input_alias():
+    manifest = Path("holproject.toml")
+    original_manifest = manifest.read_text()
+    source_files = {Path(path): Path(path).read_text() for path in (parent, middle)}
+    generated = Path("data/generated")
+    alias = Path("data/alias")
+    seed = Path("data/seed")
+    generated.write_text("old\n")
+    seed.write_text("new\n")
+    alias.symlink_to(generated.name)
+    try:
+        with manifest.open("a") as stream:
+            stream.write("""
+[[generate]]
+name = "copy"
+command = ["cp", "data/seed", "data/generated"]
+inputs = ["data/seed"]
+outputs = ["data/generated"]
+""")
+        parent_source = Path(parent)
+        parent_source.write_text(source_files[parent_source].replace("../data/input", "../data/alias"))
+        middle_source = Path(middle)
+        middle_source.write_text(source_files[middle_source].replace(
+            "Theorem middle_true:",
+            'fun holbuild_extra_deps (_ : string list) = ();\n'
+            'val _ = holbuild_extra_deps ["../data/generated"];\nTheorem middle_true:',
+        ))
+        result = subprocess.run(planner, capture_output=True, text=True, timeout=120)
+        assert generated.read_text() == "new\n"
+        assert result.returncode == 4 and not result.stdout and "plan read different versions of" in result.stderr, (
+            result.returncode, result.stderr,
+        )
+    finally:
+        for path in (alias, seed, generated):
+            path.unlink()
+        for path, text in source_files.items():
+            path.write_text(text)
+        manifest.write_text(original_manifest)
+
+
+check_generated_input_alias()
+check_del_input()
 
 def check_override_environment():
     manifest = Path("holproject.toml")
@@ -462,7 +535,8 @@ try:
     expected = [row for row in plan("ParentTheory")["entry_sources"] if row["file"]["path"] == middle]
     assert result["type"] == "delta" and not result["records"] and not result["nodes"], result
     assert len(expected) == 1 and result["entry_sources"] == expected, result
-    assert budget["entry_sources"] != expected
+    previous = next(row for row in budget["entry_sources"] if row["file"]["path"] == middle)
+    assert expected[0]["file"]["sha256"] != previous["file"]["sha256"]
 finally:
     middle_source.write_text(original_middle)
 

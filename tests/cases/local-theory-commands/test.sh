@@ -173,16 +173,21 @@ assert timeout["ParentTheory"]["reuse"]["proof_timeout"] == 25
 assert [order[i]["id"] for i in initial["ChildTheory"]["edges"]] == ["MiddleTheory"]
 records = {row["key"]: row for row in json.loads((temp / "plan.json").read_text())["records"]}
 
-def source_and_input_paths(node):
-    rows = [records[key] for key in [node["key"], *node["libraries"]]]
-    return ({row["facts"]["file"]["path"] for row in rows},
-            {item["path"] for row in rows for item in row["extra_inputs"]})
+def files(row):
+    return row["facts"]["file"]["path"], [item["path"] for item in row["extra_inputs"]]
 
-assert source_and_input_paths(initial["ParentTheory"]) == (
-    {"src/ParentScript.sml", "src/LocalLib.sml", "src/SharedLib.sml"},
-    {"data/message", "data/table"})
+parent = initial["ParentTheory"]
+assert files(records[parent["key"]]) == ("src/ParentScript.sml", ["data/message"])
+assert [files(records[key]) for key in parent["libraries"]] == [
+    ("src/SharedLib.sml", ["data/table"]),
+    ("src/LocalLib.sml", []),
+]
 assert "listRangeTheory" not in initial
-assert source_and_input_paths(initial["ChildTheory"])[1] == {"data/table"}
+child = initial["ChildTheory"]
+assert files(records[child["key"]]) == ("src/ChildScript.sml", [])
+assert [files(records[key]) for key in child["libraries"] if records[key]["extra_inputs"]] == [
+    ("src/SharedLib.sml", ["data/table"]),
+]
 (temp / "parent-key").write_text(changed["ParentTheory"]["input_key"])
 (temp / "middle-key").write_text(changed["MiddleTheory"]["input_key"])
 PY

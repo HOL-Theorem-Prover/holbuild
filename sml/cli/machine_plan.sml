@@ -92,9 +92,9 @@ fun config_environment_key names =
 
 fun render_tables encode tc project options plan theory_key keys entry_plan =
   let
-    val _ = Option.app
-      (fn path => raise Options.Error ("plan read different versions of " ^ HolbuildHash.quote path))
-      (Plan.changed_input plan)
+    fun reject_changed_input path =
+      raise Options.Error ("plan read different versions of " ^ HolbuildHash.quote path)
+    val _ = Option.app reject_changed_input (Plan.changed_input plan)
     val root = Base.project_artifact_root project
     val source_root = #root project
     val hol_prefix = Path.mkCanonical (#holdir tc) ^ "/"
@@ -245,9 +245,21 @@ fun render_tables encode tc project options plan theory_key keys entry_plan =
               let val reason = "source_alias_changed"
               in Binarymap.insert (Binarymap.insert (table, path, reason), target, reason) end
         | NONE => table
-    fun guard_input ({path, ...} : Records.file, table) =
-      let val reason = "extra_input_changed"
-      in guard_target (path, reason, Binarymap.insert (table, path, reason)) end
+    val live_generators = HolbuildComponentProvider.runs_generators (Plan.analysis_state plan)
+    fun guard_input ({path, sha256} : Records.file, table) =
+      let
+        val reason = "extra_input_changed"
+        val table = Binarymap.insert (table, path, reason)
+      in
+        case resolved_path path of
+            SOME target =>
+              let
+                val _ = if live_generators andalso target <> path andalso
+                           HolbuildFileUtil.hash_regular (absolute path) <> sha256
+                        then reject_changed_input path else ()
+              in Binarymap.insert (table, target, reason) end
+          | NONE => if live_generators then reject_changed_input path else table
+      end
     fun guard_package ((path, reason), table) =
       let val table = Binarymap.insert (table, path, reason)
       in guard_target (path, reason, table) handle OS.SysErr _ => table end

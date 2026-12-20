@@ -1452,7 +1452,7 @@ fun extra_input_lines plan node =
 
 fun snapshot_input_files ({input_expansions, ...} : t) node (_, base, decl) =
   case Binarymap.peek (!input_expansions, expansion_key (#package (source_of node)) base decl) of
-      SOME {files, ...} => files
+      SOME {files, ...} => sort_pairs (fn ((left, _), (right, _)) => String.compare (left, right)) files
     | NONE => raise Error ("missing planned extra input expansion for " ^ decl)
 
 fun snapshot_input_hash ({input_hashes, ...} : t) path =
