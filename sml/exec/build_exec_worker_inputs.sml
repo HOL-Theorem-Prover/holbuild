@@ -1151,10 +1151,14 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
            else (SOME {records = fn () => records, hints = fn () => !hints} : light_hydration option, !hints))
         else
           let val walked = ref false
+              val first_walk = ref trace
+              fun read_records () =
+                Stats.phase cache_stats Stats.Walk (fn () => restorable_all record stale)
               fun walk () =
                 (if !walked then () else
-                   (trace_step "hydrecordwalk" (fn () =>
-                      Stats.phase cache_stats Stats.Walk (fn () => restorable_all record stale));
+                   (if !first_walk then
+                      (first_walk := false; HolbuildStatus.edit_check_timed "hydrecordwalk" read_records)
+                    else read_records ();
                     walked := true);
                  records)
           in (SOME {records = walk, hints = fn () => !hints}, !hints) end
