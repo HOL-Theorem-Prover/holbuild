@@ -349,7 +349,7 @@ fun build_theory_action cache_allowed policy tc root checkout checkpoint_root ba
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
       run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE NONE cache_allowed policy tc root checkout checkpoint_root base_context NONE action
-        {original_source = source_text, script_source = source_text} checkpoints
+        {original_source = source_text, script_source = source_text, completion_checkout = SOME ("run-theory:" ^ root)} checkpoints
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
     generated_metadata

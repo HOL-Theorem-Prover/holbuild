@@ -192,7 +192,7 @@ fun build_speculative {check, observe_child, current_log_dir} options tc project
             (fn () =>
                 LocalBuild.run_theory_action_checkpoints check (fn () => ()) observe_child NONE NONE NONE
                   (SOME {log_dir = log_dir, time_steps = isSome current_log_dir}) false policy tc root (#root project) checkpoint_root base_context NONE
-                  action {original_source = source_text, script_source = deferred}
+                  action {original_source = source_text, script_source = deferred, completion_checkout = NONE}
                   (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
         val _ =
           if Checkpoints.path_exists (Base.stage_finalized_marker stage) then ()

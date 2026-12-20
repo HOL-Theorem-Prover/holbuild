@@ -874,6 +874,22 @@ session_handoff = temp / "session.handoff"
 target_key = session_plan(first_root, first_cache, "--holdir", str(session_hol), "--plan-out", str(session_handoff))
 assert session_plan(second_root, second_cache, "--holdir", str(second_holdir)) == target_key
 
+scan_session = temp / "scan-session"
+suffix_ran = temp / "session-suffix-ran"
+scan_source = passing.replace(
+    "  conj_tac",
+    f"  (fn goal => (TextIO.closeOut (TextIO.openOut {json.dumps(str(suffix_ran))}); ALL_TAC goal)) >>\n  conj_tac",
+)
+first_script.write_text(scan_source)
+scan_flags = ("--skip-checkpoints", "--scan-failures", "5")
+session_run(first_root, first_cache, *scan_flags, session_dir=scan_session)
+suffix_ran.unlink()
+second_script.write_text(scan_source.replace("ACCEPT_TAC parent_true", 'FAIL_TAC "earlier proof failed"'))
+scanned = session_run(second_root, second_cache, *scan_flags, session_dir=scan_session, expected=1)
+assert scanned["scan_stop"] == "end_of_file" and "earlier proof failed" in scanned["detail"], scanned
+assert not suffix_ran.exists(), "a completed proof ran after changing the project root"
+second_script.write_text(session_source)
+
 def fresh_run(label, *flags, source=passing, use_session=False, expected=0):
     second_script.write_text(f"(* {label} *)\n" + source)
     directory = temp / label if use_session else None

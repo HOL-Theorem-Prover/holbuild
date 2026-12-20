@@ -2217,7 +2217,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                      then SOME (emit "edit-point-ready" o Json.json_fields) else NONE}) edit)
                 early_failure (if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE) true policy tc
                 root (getOpt (checkout, root)) checkpoint_root base_context resume action
-                {original_source = original_source, script_source = source_text} checkpoints
+                {original_source = original_source, script_source = source_text, completion_checkout = checkout} checkpoints
             fun edit_run (request : Edit.request) =
               let
                 fun replay () = execute (SOME Actions.ReplayEdit)
