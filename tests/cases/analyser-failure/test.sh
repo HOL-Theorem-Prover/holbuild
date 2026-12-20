@@ -34,7 +34,7 @@ done
 [ -f "$request" ]
 # Stale output from a previous attempt must never reach a retry.
 [ ! -e "$response" ] || exit 78
-if [ -f "$state/build-spans" ] && grep -q '^file [^ ]* [^ ]* deps$' "$request"; then
+if [ -f "$state/build-spans" ] && grep -q '^file [^ ]* [^ ]* deps headers$' "$request"; then
   awk 'BEGIN { print "version 1\nok" }
        $1 == "file" { print "begin-file " $2 "\nend-file " $2 }
        END { print "end" }' "$request" > "$response"

@@ -654,6 +654,20 @@ Local and fleet calls can replay to a proof visit, a declaration boundary or the
 end of a checked revision. An unsaved handle replays its location. Replay returns
 any new state generations it saves, which later calls can open directly.
 
+On a local build with both `--probes-may-follow` and `--scan-failures`, use
+`--json` to receive a `point_ready` event once each callable failure
+state is installed. The event contains the complete `handle` and the
+zero-based `failure_index` for the theory's `proof_failure` events.
+A local call can use the handle as soon as the event arrives.
+
+Later failures have `kind=scan-failed` handles. Their states live on the
+host that ran the scan and are usable only by `holbuild call`. A newer
+verdict in the same checkout and theory makes them stale. A lost state
+returns `unavailable`. Neither case starts a replay.
+`HolbuildCall.scan_provenance ()` gives the solver the assumed and skipped
+declarations from the state record. Each result from a scan point carries
+that provenance alongside the solver's text.
+
 For a local location request, use an entry under `local_actions[].action` in the
 marked build's command record. Set `action` to `input_key`, `attempt` to
 `proof_lease`, and `checked-file` and `checked-deps` to the two `proof_source`
@@ -1477,7 +1491,8 @@ holbuild build --skip-checkpoints MyTheory
   after an ordinary theorem proof fails. The budget starts at the first
   failure and includes its normal diagnostic and checkpoint save. Later
   failures list which failed theorems they assumed. A scan still fails the
-  build and exports no theory or reusable scan state. JSON builds emit
+  build and exports no theory. A marked scan can save [states for
+  calls](#calls-at-proof-points). JSON builds emit
   `proof_failure` events as failures are found. The final failure includes
   `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
   to scan when a pipelined attempt fails. The fleet batch protocol does

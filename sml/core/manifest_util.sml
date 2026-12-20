@@ -21,6 +21,7 @@ structure HolbuildManifestUtil : sig
   val package_relative_path: string -> string -> string
   val package_relative_paths: string -> string list -> string list
   val path_env_names: string Binaryset.set ref
+  val observed_path_env_names: unit -> string list
   val path_matches: string list -> string list -> string -> bool
   val path_string_field: string -> TOML.table -> string -> string option
   val positive_int_field: string -> IntInf.int -> int
@@ -179,6 +180,7 @@ datatype checkout_observations =
 val checkout_state = ref Untracked
 fun checkout_reads () = !checkout_state
 val path_env_names = ref (Binaryset.empty String.compare)
+fun observed_path_env_names () = Binaryset.listItems (!path_env_names)
 
 fun track_checkout_reads () =
   (checkout_state := ReadFacts (Binarymap.mkDict String.compare);
@@ -232,8 +234,7 @@ fun env_value context name =
   if name = "" then die (context ^ " contains empty environment variable reference")
   else case OS.Process.getEnv name of
            SOME value =>
-             ((case !checkout_state of ReadFacts _ => path_env_names := Binaryset.add (!path_env_names, name) | _ => ());
-              value)
+             (path_env_names := Binaryset.add (!path_env_names, name); value)
          | NONE => die (context ^ " references unset environment variable " ^ name)
 
 fun expand_env context text =

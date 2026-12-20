@@ -285,7 +285,7 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
             return await call_claim(http, "burst", tier="high", rank=1, accept_edits=accept_edits)
         return await call_claim(http, accept_edits=accept_edits)
 
-    async def fail_edit(name: str, action: str, attempt: str) -> tuple[Point, str, JsonValue]:
+    async def fail_edit(name: str, action: str, attempt: str) -> tuple[Point, str, JsonValue, JsonValue]:
         source = name.encode()
         digest = sha256(source).hexdigest()
         seconds = "1_0" if burst else "10 "
@@ -324,11 +324,13 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
             "execution_rows": "",
             "statistics": {"phases_ms": {}, "executions": 0},
         }
+        ready: JsonValue = {"failure_index": 0, "handle": handle}
         await post(1, "edit-failure", {"theorem": name, "assumed": []})
-        await post(2, "edit-result", verdict)
-        return point, descriptor, verdict
+        await post(2, "edit-point-ready", ready)
+        await post(3, "edit-result", verdict)
+        return point, descriptor, verdict, ready
 
-    point, descriptor, verdict = await fail_edit("failed", input_key(seed.name), seed.attempt)
+    point, descriptor, verdict, point_ready = await fail_edit("failed", input_key(seed.name), seed.attempt)
 
     for caller in (None, spec("other checkout")):
         request = point.request(str(uuid4()))
@@ -357,9 +359,9 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
 
     if publication == "ready":
         response = await http.post(
-            f"{path}/frames/3", headers=WORKER, json={"kind": "edit-probes-ready", "content": ""}
+            f"{path}/frames/4", headers=WORKER, json={"kind": "edit-probes-ready", "content": ""}
         )
-        assert response.status_code == 200 and response.json()["cursor"] == 2
+        assert response.status_code == 200 and response.json()["cursor"] == 3
     else:
         (await finish(http, point.batch, point.attempt)).raise_for_status()
 
@@ -385,9 +387,11 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     (await finish(http, probe, lease["attempt_token"])).raise_for_status()
 
     (await finish(http, point.batch, point.attempt)).raise_for_status()
-    failure, frame, tail = await follow(http, point.batch)
+    failure, ready, frame, tail = await follow(http, point.batch)
     assert failure["frame"]["kind"] == "edit-failure"
     assert json.loads(b64decode(failure["frame"]["content"])) == {"theorem": point.name, "assumed": []}
+    assert ready["frame"]["kind"] == "edit-point-ready"
+    assert json.loads(b64decode(ready["frame"]["content"])) == point_ready
     assert frame["frame"]["kind"] == "edit-result"
     assert json.loads(b64decode(frame["frame"]["content"])) == verdict
     receipt = (await http.get(f"/v1/calls/{point.batch}/receipt", headers=CLIENT)).json()
@@ -399,7 +403,7 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
     )
     assert (await collect(http, point.batch, tail["cursor"])).json()["collected"]
 
-    newer, _, _ = await fail_edit("newer", input_key(point.name), point.attempt)
+    newer, _, _, _ = await fail_edit("newer", input_key(point.name), point.attempt)
     response = await http.post(
         "/v1/calls",
         content=point.request(str(uuid4())) + f"checkout={checkout}\n",
@@ -410,7 +414,7 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
 
 
 async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
-    http: httpx.AsyncClient, cache, coordinator: Coordinator
+    http: httpx.AsyncClient, cache, coordinator: Coordinator, replica: httpx.AsyncClient
 ) -> None:
     checkout = spec("checkout")
     record = spec("record")
@@ -430,15 +434,15 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
     await http.post(f"/v1/calls/{proof_call}/cancel", headers=CLIENT)
     first = (await call_claim(http, accept_edits=True)).json()["attempt_token"]
 
-    async def post(attempt: str, seq: int, kind: str, content: dict) -> None:
-        response = await http.post(
+    async def post(client: httpx.AsyncClient, attempt: str, seq: int, kind: str, content: dict) -> None:
+        response = await client.post(
             f"{attempt_path(call_id, attempt)}/frames/{seq}",
             headers=WORKER,
             json={"kind": kind, "content": b64encode(json.dumps(content).encode()).decode()},
         )
         response.raise_for_status()
 
-    await post(first, 0, "edit-build", {"input_key": input_key("discarded"), "spec_sha256": spec("discarded")})
+    await post(http, first, 0, "edit-build", {"input_key": input_key("discarded"), "spec_sha256": spec("discarded")})
     async with coordinator.engine.begin() as conn:
         await conn.execute(
             records.attempts.update()
@@ -454,10 +458,13 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
     assert (await http.get(receipt_path, headers=CLIENT)).status_code == 409
     later = coordinator.clock() + timedelta(seconds=30)
     coordinator.clock = lambda: later
+    refused = (await call_claim(http, "elsewhere", accept_edits=True)).json()["attempt_token"]
+    assert (await finish(http, call_id, refused, "memory_refused")).json()["state"] == "running"
     replacement = (await call_claim(http, "elsewhere", accept_edits=True)).json()["attempt_token"]
     key, descriptor = input_key("replacement"), spec("replacement")
-    await post(replacement, 0, "edit-build", {"input_key": key, "spec_sha256": descriptor})
+    await post(replica, replacement, 0, "edit-build", {"input_key": key, "spec_sha256": descriptor})
     await post(
+        replica,
         replacement,
         1,
         "edit-result",
@@ -472,18 +479,25 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
             "statistics": {"phases_ms": {}, "executions": 0},
         },
     )
-    (await finish(http, call_id, replacement)).raise_for_status()
+    (await finish(replica, call_id, replacement)).raise_for_status()
     receipt = (await http.get(receipt_path, headers=CLIENT)).json()
     assert (receipt["state"], receipt["outcome"], receipt["verdict"]) == ("done", "off_host", "failed")
     assert (receipt["input_key"], receipt["spec_sha256"]) == (key, descriptor)
     assert (receipt["target_host"], receipt["answering_host"]) == ("saver", "elsewhere")
-    assert receipt["attempts"][0] == {
+    expired, refused_receipt, second = receipt["attempts"]
+    assert refused_receipt["attempt_token"] == refused
+    assert refused_receipt["outcome"] == "memory_refused"
+    assert refused_receipt["claim_timing"]["commit"]["total_us"] > 0
+    assert expired.pop("claim_timing")["commit"]["total_us"] > 0
+    assert expired == {
         "attempt_token": first,
         "host": "saver",
         "outcome": "expired",
         "leased_seconds": 5.0,
     }
-    second = receipt["attempts"][1]
+    timing = second.pop("claim_timing")
+    assert timing["scan_us"] > 0 and timing["begin_and_lock_us"] > 0 and timing["grant_us"] > 0
+    assert "commit" not in timing
     async with coordinator.engine.begin() as conn:
         leased, ended = (
             await conn.execute(
@@ -672,6 +686,11 @@ async def test_passing_edit_holds_only_its_ordinary_spec(
     assert attempt_receipt["host"] == "saver"
     assert attempt_receipt["outcome"] == ("expired" if settle in ("ready_expired", "lease_lost") else "done")
     assert attempt_receipt["leased_seconds"] >= 0
+    timing = attempt_receipt["claim_timing"]
+    commit = timing["commit"]
+    assert commit["total_us"] >= sum(value for phase, value in timing.items() if phase != "commit") + sum(
+        value for phase, value in commit.items() if phase != "total_us"
+    )
     assert (await collect(http, call_id, tail["cursor"])).json()["collected"]
     assert (await http.get(receipt_path, headers=CLIENT)).json() == receipt
     if published:

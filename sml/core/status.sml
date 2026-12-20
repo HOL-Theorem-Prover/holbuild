@@ -203,6 +203,7 @@ fun json_escape s =
       | #"\t" => "\\t"
       | #"\b" => "\\b"
       | #"\f" => "\\f"
+      | #"\127" => "\\u007f"
       | c => if Char.ord c < 32 then unicode_escape (Char.ord c) else String.str c)
     (replace_invalid_utf8 s)
 
