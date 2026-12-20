@@ -61,13 +61,14 @@ fun parse_flags build args =
     val fail_fast = ref false
     val check_only = ref false
     val no_checkpoint_saves = ref false
+    val goal_differences = ref false
     val probes_may_follow = ref false
     val args = Options.split_switches
       [("--emit-output-hashes", emit_output_hashes),
        ("--allow-cache-timeout-discrepancy", allow_cache_timeout_discrepancy),
        ("--all-checkpoints", all_checkpoints), ("--fail-fast", fail_fast),
        ("--check-only", check_only), ("--no-checkpoint-saves", no_checkpoint_saves),
-       ("--probes-may-follow", probes_may_follow)] args
+       ("--probes-may-follow", probes_may_follow), ("--goal-differences", goal_differences)] args
     (* Early switches are removed even where a later scan would read a value. *)
     val (checkpoint_seconds, args) =
       Options.split_value "--checkpoint-seconds" "--checkpoint-seconds requires SECONDS"
@@ -141,6 +142,10 @@ fun parse_flags build args =
             if String.isPrefix "--" arg then raise Error ("unknown build option: " ^ arg)
             else Options.Keep ()
     val ((), targets) = Options.split_options parse () args
+    val _ =
+      if !goal_differences andalso not (!proof_steps) then
+        raise Error "--goal-differences requires proof steps and conflicts with --skip-proof-steps"
+      else ()
   in
     ({dry_run = !dry_run, watch = !watch, force = !force, use_cache = !use_cache,
       skip_checkpoints = !skip_checkpoints,
@@ -153,7 +158,7 @@ fun parse_flags build args =
       reachability = !reachability, library_warnings = !library_warnings, emit_output_hashes = !emit_output_hashes,
       allow_cache_timeout_discrepancy = !allow_cache_timeout_discrepancy,
       promote_preload = false, check_only = !check_only,
-      probes_may_follow = !probes_may_follow}, targets)
+      goal_differences = !goal_differences, probes_may_follow = !probes_may_follow}, targets)
   end
 
 val split_flags = parse_flags false
@@ -171,7 +176,7 @@ fun prebuild_request {for_check} targets =
     trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
     reachability = IgnoreUnreachable, library_warnings = false, emit_output_hashes = false,
     allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false,
-    probes_may_follow = false},
+    goal_differences = false, probes_may_follow = false},
    targets)
 
 fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
@@ -183,7 +188,7 @@ fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
    trace_steps = false, repl_on_failure = false, emit_output_hashes = false,
    allow_cache_timeout_discrepancy = false, trknl = trknl,
    restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false,
-   probes_may_follow = false}
+   goal_differences = false, probes_may_follow = false}
 
 fun split_action_operands args =
   let

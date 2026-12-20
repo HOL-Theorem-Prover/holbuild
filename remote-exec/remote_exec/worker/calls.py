@@ -31,7 +31,8 @@ _DRAIN_GRACE = 8.0
 _FRAME_TIMEOUT = 4.0
 _FIRST_CALL_DRIVER_RELEASE = (0, 15, 76)
 _FIRST_EDIT_DRIVER_RELEASE = (0, 15, 79)
-_FIRST_SCAN_DRIVER_RELEASE = (0, 15, 89)
+_FIRST_GOAL_DIFFERENCES_DRIVER_RELEASE = (0, 15, 90)
+_FIRST_SCAN_DRIVER_RELEASE = (0, 15, 90)
 _CALL_PHASE = re.compile(rb"^phase\tname=(call-[a-z-]{1,59})\tstatus=(?:ok|fail)\tms=([0-9]{1,12})(?:\t|$)")
 
 
@@ -103,6 +104,24 @@ class _Attempt:
         self.saved = False
         self.phase_ms: dict[str, int] | None = None
         self.detail: str | None = None
+
+    def driver_refusal(self, release: str) -> FinishOutcome | None:
+        if not RELEASE.fullmatch(release):
+            return None
+        version = tuple(map(int, release.split(".")))
+        edit = self.claim.previous_source is not None
+        if (
+            edit
+            and version < _FIRST_SCAN_DRIVER_RELEASE
+            and any(line.startswith("scan_failures=") for line in self.claim.request.splitlines())
+        ):
+            required = ".".join(map(str, _FIRST_SCAN_DRIVER_RELEASE))
+            self.detail = f"This failure scan requires holbuild {required} or later."
+            return "failed"
+        minimum = _FIRST_EDIT_DRIVER_RELEASE if edit else _FIRST_CALL_DRIVER_RELEASE
+        if self.claim.goal_differences:
+            minimum = _FIRST_GOAL_DIFFERENCES_DRIVER_RELEASE
+        return "unavailable" if version < minimum else None
 
     def heartbeat(self, draining: bool) -> bool:
         response = self.coordinator.heartbeat_call(self.claim, draining=draining)
@@ -286,19 +305,9 @@ def _drive(
             local_cache=os.environ.get("HOLBUILD_CACHE") if attempt.claim.local_spec else None,
         )
         check_preparing()
-        minimum = _FIRST_CALL_DRIVER_RELEASE if previous_source is None else _FIRST_EDIT_DRIVER_RELEASE
-        if RELEASE.fullmatch(head.version):
-            version = tuple(map(int, head.version.split(".")))
-            if (
-                previous_source is not None
-                and version < _FIRST_SCAN_DRIVER_RELEASE
-                and any(line.startswith("scan_failures=") for line in attempt.claim.request.splitlines())
-            ):
-                required = ".".join(map(str, _FIRST_SCAN_DRIVER_RELEASE))
-                attempt.detail = f"This failure scan requires holbuild {required} or later."
-                return "failed"
-            if version < minimum:
-                return "unavailable"
+        refusal = attempt.driver_refusal(head.version)
+        if refusal is not None:
+            return refusal
         holbuild = releases.holbuild(head.version)
     if not lease.protected(phases):
         return "memory_refused"

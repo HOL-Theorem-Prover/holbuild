@@ -1,7 +1,7 @@
 structure HolbuildEditCheckRequest : sig
   type request =
     {theory : string, previous_action : string, file : string, source : string, previous_source : string,
-     record : string, prepare : bool, scan_failures : real option, attempt : string}
+     record : string, prepare : bool, goal_differences : bool, scan_failures : real option, attempt : string}
   type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit}
   datatype decline = StaleSeed | IneligibleSeed | SourceUnavailable | AnalysisFailed |
                      DependenciesChanged | ConeMissing | ConeChanged | ParentChanged | BuildInFlight
@@ -18,7 +18,7 @@ struct
 
   type request =
     {theory : string, previous_action : string, file : string, source : string, previous_source : string,
-     record : string, prepare : bool, scan_failures : real option, attempt : string}
+     record : string, prepare : bool, goal_differences : bool, scan_failures : real option, attempt : string}
   type observer = {request : request, admit_ms : LargeInt.int, emit : string -> string -> unit}
 
   datatype decline = StaleSeed | IneligibleSeed | SourceUnavailable | AnalysisFailed |
@@ -51,7 +51,10 @@ struct
     in
       {theory = field "theory", previous_action = field "action", file = file, source = source,
        previous_source = previous_source,
-       record = field "record", prepare = Inputs.spec_bool "prepare" (field "prepare"), scan_failures = scan_failures, attempt = attempt}
+       record = field "record", prepare = Inputs.spec_bool "prepare" (field "prepare"),
+       goal_differences = Option.getOpt (Option.map (Inputs.spec_bool "goal_differences")
+                                         (KV.find "goal_differences" fields), false),
+       scan_failures = scan_failures, attempt = attempt}
     end
 
   fun eligible (spec : Inputs.action_spec) =

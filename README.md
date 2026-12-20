@@ -326,9 +326,10 @@ pass `--trknl` to each child HOL process.
 root-package theories as `--skip-checkpoints --skip-proof-steps` would, as
 dependency packages are by default. Kernel inference checking and the `.tr.gz`
 outputs are unaffected. An explicit debugging flag turns back on what it needs:
-`--trace-steps`, `--tactic-timeout`, and `--proof-scope=all` enable proof steps, and
-`--repl-on-failure` enables proof steps and checkpoints. Explicit
-`--skip-proof-steps` or `--skip-checkpoints` still conflicts with those flags.
+`--trace-steps`, `--tactic-timeout`, `--proof-scope=all`, and `--goal-differences`
+enable proof steps, and `--repl-on-failure` enables proof steps and
+checkpoints. Explicit `--skip-proof-steps` conflicts with those flags.
+`--skip-checkpoints` conflicts with `--repl-on-failure`.
 
 ## Common commands
 
@@ -1485,7 +1486,14 @@ holbuild build --skip-checkpoints MyTheory
   replay so their trace covers every proof step.
 - `--repl-on-failure` starts a HOL REPL from the newest useful checkpoint after a
   theory failure. It serialises the build and is not supported with `--json`.
-- `HOLBUILD_FAILED_GOALS_LIMIT` sets the byte limit for the all-input-goals
+- `build --goal-differences` and `run-theory --goal-differences` keep the first
+  failed input goal in full and give the later goals a separate 4096-byte
+  section. Each later goal keeps its original number and shows its shared
+  leading assumptions, remaining assumptions, and conclusion. A goal is
+  shown in full when it has no shared prefix or when that is shorter.
+  The log marks omissions due to the byte limit or printer deadline.
+  This option requires proof steps and conflicts with `--skip-proof-steps`.
+- `HOLBUILD_FAILED_GOALS_LIMIT` sets the byte limit for the default all-input-goals
   section of `instrumented-failure.log`; `HOLBUILD_GOAL_STATE_LIMIT` separately
   sets the top-goal preview limit in text and JSON diagnostics. Both default to
   `4096`. Set either environment variable to a nonnegative decimal integer to
