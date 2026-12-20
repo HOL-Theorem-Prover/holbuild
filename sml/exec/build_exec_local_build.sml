@@ -35,27 +35,40 @@ fun run_from_state tc project plan keys node =
       then ProofSetup.dependency_context_key project toolchain_key plan keys node
       else ProofSetup.dependency_input_context_key toolchain_key plan keys node
     val base = Checkpoints.checkpoint_base project node
+    fun heap_path dir = OS.Path.concat(dir, "deps_loaded.save")
     fun deps_loaded_current dir =
-      HolbuildCheckpointStore.ok_current (OS.Path.concat(dir, "deps_loaded.save"))
+      HolbuildCheckpointStore.ok_current (heap_path dir)
         [("kind", "deps_loaded"), ("deps_key", OS.Path.file dir)]
-    val deps_dir = OS.Path.concat(Checkpoints.deps_checkpoint_root base, deps_key)
-    fun deps_changed () =
-      List.exists (fn dir => dir <> deps_dir andalso deps_loaded_current dir)
-        (Checkpoints.children (Checkpoints.deps_checkpoint_root base))
+    val deps_root = Checkpoints.deps_checkpoint_root base
+    fun deps_dir root = OS.Path.concat(root, deps_key)
+    fun ready dir =
+      DepsLoadedState {path = heap_path dir,
+                       load = if built_for_current_source node then SOME (Base.load_stem node) else NONE}
+    fun search_tool_cache_checkpoints () =
+      let
+        val scoped_roots = map Checkpoints.deps_checkpoint_root
+          (Checkpoints.tool_cache_checkpoint_families base)
+        fun deps_changed root =
+          List.exists (fn dir => OS.Path.file dir <> deps_key andalso deps_loaded_current dir)
+            (Checkpoints.children root)
+      in
+        case List.find deps_loaded_current (map deps_dir scoped_roots) of
+            SOME dir => ready dir
+          | NONE =>
+              if List.exists deps_changed (deps_root :: scoped_roots) then
+                NoRunFromState ("the dependencies or HOL toolchain of " ^ name ^
+                                " changed since its checkpoints were saved")
+              else
+                NoRunFromState (name ^ " has no current checkpoint (not built yet, restored from the cache " ^
+                                "without a local build, " ^
+                                "built with --skip-checkpoints, or removed by gc)")
+      end
   in
     if not (TheoryActions.root_package_node project node) then
       NoRunFromState (name ^ " is in dependency package " ^ Base.package node ^
                       "; holbuild keeps checkpoints only for root-package theories")
-    else if deps_loaded_current deps_dir then
-      DepsLoadedState {path = Checkpoints.deps_loaded_path base deps_key,
-                       load = if built_for_current_source node then SOME (Base.load_stem node) else NONE}
-    else if deps_changed () then
-      NoRunFromState ("the dependencies or HOL toolchain of " ^ name ^
-                      " changed since its checkpoints were saved")
-    else
-      NoRunFromState (name ^ " has no current checkpoint (not built yet, restored from the cache " ^
-                      "without a local build, " ^
-                      "built with --skip-checkpoints, or removed by gc)")
+    else if deps_loaded_current (deps_dir deps_root) then ready (deps_dir deps_root)
+    else search_tool_cache_checkpoints ()
   end
 
 type proof_ir_input = {name : string, tactic_start : int, tactic_end : int, tactic_text : string}

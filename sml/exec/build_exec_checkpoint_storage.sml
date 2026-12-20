@@ -548,7 +548,7 @@ fun checkpoint_marker_base path =
       | NONE => NONE
   end
 
-fun remove_tool_cache_checkpoint_families base =
+fun tool_cache_checkpoint_families base =
   let
     val prefix = base ^ tool_cache_family_suffix
     fun matches family =
@@ -556,7 +556,7 @@ fun remove_tool_cache_checkpoint_families base =
       HolbuildHash.valid_sha256 (String.extract (family, size prefix, NONE))
     val families = List.filter matches (List.mapPartial checkpoint_marker_base (children (Path.dir base)))
   in
-    List.app remove_checkpoint_family (Base.unique_strings families)
+    Binaryset.listItems (Binaryset.addList (Binaryset.empty String.compare, families))
   end
 
 fun checkpoint_family_base root path =
