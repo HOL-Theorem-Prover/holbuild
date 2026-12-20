@@ -278,8 +278,10 @@ fun preload_order_lines plan node =
       (Base.ordered_loads plan node (fn dep => Base.package dep ^ ":" ^ HolbuildBuildPlan.relative_path dep)
                      (Base.project_preload_deps plan node))
 
+fun project_input_line key input_key = "project " ^ key ^ " " ^ input_key
+
 fun dependency_input_line keys dep =
-  "project " ^ HolbuildBuildPlan.key dep ^ " " ^ HolbuildBuildPlan.input_key_for keys dep
+  project_input_line (HolbuildBuildPlan.key dep) (HolbuildBuildPlan.input_key_for keys dep)
 
 fun dependency_input_digest_for_order toolchain_key project_lines preload_order =
   HolbuildToolchain.hash_text

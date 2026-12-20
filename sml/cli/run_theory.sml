@@ -232,7 +232,7 @@ local
           if isSome started then Diagnostics.merge_phases (Diagnostics.hol_log_phases early path started (Option.map #ended outcome))
           else []
         end
-      fun send_verdict phases handles rows failed detail scan =
+      fun send_verdict record_verdict phases handles rows failed detail scan =
         let
           val {started, launched_at, ...} = !(!observation)
           fun resume [] = NONE
@@ -254,6 +254,7 @@ local
              List.mapPartial (fn (name, value) => if value > 0 then SOME (name, LargeInt.fromInt value) else NONE)
                [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)])
         in
+          record_verdict ();
           send "verdict"
             ([Status.json_bool_field "ok" (not (isSome failed)),
              Wire.field "failure" (Wire.nullable Wire.string (Option.map kind failed)),
@@ -270,12 +271,12 @@ local
              @ Status.scan_summary_fields scan);
           verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
         end
-      fun recorded_verdict failure detail scan =
+      fun recorded_verdict record_verdict failure detail scan =
         let
           val log = if isSome (#started (!(!observation))) then attempt_log () else NONE
           val text = getOpt (Option.map (fn path => Base.read_text path handle IO.Io _ => "") log, "")
         in
-          send_verdict (getOpt (Option.map (observed_phases false) log, [])) (getOpt (Base.probe_handle_block text, []))
+          send_verdict record_verdict (getOpt (Option.map (observed_phases false) log, [])) (getOpt (Base.probe_handle_block text, []))
             (getOpt (Base.proof_execution_rows text, [])) failure detail scan
         end
     in {observed_phases = observed_phases, send_verdict = send_verdict, recorded_verdict = recorded_verdict} end
@@ -472,7 +473,7 @@ local
           if parents_match selected andalso parents_match actual then validated := true
           else raise IncrementalFallback (InvalidCone, "saved or current HOL parents changed")
         end
-      fun proved ({log, executions, handles, failure, ...} : Actions.verdict_event) =
+      fun proved record_verdict ({log, executions, handles, failure, ...} : Actions.verdict_event) =
           let
             val _ = check ()
             val (failed, detail) =
@@ -487,7 +488,7 @@ local
                           handle Cone.Invalid detail => raise IncrementalFallback (ChangedDependencies, detail)
                                | Base.Error detail => raise IncrementalFallback (ChangedDependencies, detail))
           in
-            send_verdict (observed_phases true log) handles (String.tokens (fn c => c = #"\n") executions) failed detail NONE;
+            send_verdict record_verdict (observed_phases true log) handles (String.tokens (fn c => c = #"\n") executions) failed detail NONE;
             if installs then (OS.FileSys.remove metadata_path
                               handle e => if HolbuildFileUtil.missing_entry e then () else raise e) else ();
             if isSome failed then () else export_start := SOME (Time.now ())
@@ -538,9 +539,8 @@ local
              LocalBuild.run_theory_action_checkpoints check
                (fn () => missing_state "saved state could not be resumed") observe observer
                (SOME {edit = true, report_parents = true, time_steps = true,
-                      report = proved, scan_report = NONE, validate = SOME (validate parents)}) NONE NONE false policy
-               tc root checkpoint_root context resume action
-               {original_source = source, script_source = source, checkout = checkout} checkpoints)
+                      report = proved, scan_report = NONE, point_ready = NONE, validate = SOME (validate parents)}) NONE NONE false policy
+               tc root (Descriptor.checkout descriptor) checkpoint_root context resume action {original_source = source, script_source = source} checkpoints)
           fun from_deps () =
             case Session.with_restored_preload check (Session.preload tc cache checkpoint_root action session_key)
                    context checkpoint_root action {update_store = saves, rejected = fn () => ()}
@@ -586,7 +586,7 @@ local
                 val manifest = publish_outputs input_key policy target source_file paths parents extras metadata
               in send "outputs" (output_fields start input_key paths verify_dat manifest (Option.map millis (!export_start))) end
         in 0 end
-      fun report_failure e =
+      fun report_failure locked_started e =
         (check ();
          case e of
              Wire.EventOutput _ => raise e
@@ -610,13 +610,19 @@ local
                                (Option.map #status (#outcome (!(!observation)))) root log [] detail)
                  val code = Failure.failure_exit_code failure
                  val _ = if !verdict = AwaitingVerdict andalso (code = 1 orelse code = 2)
-                         then recorded_verdict (SOME failure) detail NONE else ()
+                         then recorded_verdict
+                           (fn () => Actions.record_scan_verdict
+                             (Actions.scan_family (Descriptor.checkout descriptor) {package = package, relative_path = relative_path}) locked_started)
+                           (SOME failure) detail NONE else ()
                in failed emit (kind failure) detail [] (!Diagnostics.memory_cause); code end)
       val lock = metadata_path ^ ".run.lock"
     in
       HolbuildFileLock.with_exclusive_path_wait_checked check {path = lock} (fn () =>
-        ((build () handle e => report_failure e) before Base.remove_tree stage_root)
-        handle e => (Base.remove_tree stage_root; raise e))
+        let val locked_started = Time.toMicroseconds (Time.now ())
+        in
+          ((build () handle e => report_failure locked_started e) before Base.remove_tree stage_root)
+          handle e => (Base.remove_tree stage_root; raise e)
+        end)
     end
 
   fun execute_theory emit interrupted control (request : request) {key, write_cone, descriptor} tc start context options project plan toolchain_key keys =
@@ -703,6 +709,7 @@ local
       fun observe value = observation := value
       val notified = ref false
       val verdict = ref AwaitingVerdict
+      val locked_started = ref (0 : LargeInt.int)
       val event_lock = Mutex.mutex ()
       fun locked f =
         (Mutex.lock event_lock;
@@ -764,6 +771,10 @@ local
           deps;
           deps_restored := true;
           check ())
+      fun record_locked_verdict () =
+        case operation of
+            Build _ => Actions.record_local_scan_verdict project node (!locked_started)
+          | Probe _ => ()
       fun index_cone () = Option.app (fn directory =>
         let
           val _ = check ()
@@ -876,6 +887,7 @@ local
           val action = Actions.theory_action root plan keys toolchain_key heap_key node
           fun unavailable msg = raise Failure.ActionFailed (Failure.ToolchainFailure, msg)
           fun check_probe () = (check (); if !interrupted then raise Control.Cancelled else ())
+          val _ = if isSome (#scan point) then unavailable "scan states are only for solver calls" else ()
           val _ =
             if (session andalso not (isSome (Proof.deps_output_key project toolchain_key plan node))) orelse
                #runtime point <> Proof.runtime_identity () orelse #deps point <> heap_key orelse
@@ -921,7 +933,7 @@ local
                     handle e => (TextIO.closeOut log; raise e)) before TextIO.closeOut log
                 in
                   if OS.Process.isSuccess status andalso Storage.file_exists ready then
-                    (send_verdict [] [] [] NONE "" NONE; 0)
+                    (send_verdict (fn () => ()) [] [] [] NONE "" NONE; 0)
                   else if Posix.Process.fromStatus status = Posix.Process.W_EXITSTATUS 0w4 andalso
                           not (Storage.file_exists ready)
                   then raise Options.Error "the inputs or environment have changed since the probe point was saved"
@@ -1039,7 +1051,7 @@ local
                 then () else need_dependencies ()
               val _ = if passed then prepare_export parents else ()
             in Deps.refresh view; verified := true end
-          fun proved ({log, handles, executions, parents, failure, scan} : Actions.verdict_event) =
+          fun proved record_verdict ({log, handles, executions, parents, failure, scan} : Actions.verdict_event) =
             let
               val _ = check ()
               val _ = if !verified orelse (marked andalso not (isSome cached) andalso isSome failure) orelse
@@ -1056,7 +1068,7 @@ local
                         let val (cause, msg) = Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
                         in (SOME cause, msg) end
             in
-              send_verdict (observed_phases true log) handles
+              send_verdict record_verdict (observed_phases true log) handles
                 (String.tokens (fn c => c = #"\n") executions) failed detail scan;
               if isSome failed then () else export_start := SOME (Time.now ())
             end
@@ -1068,8 +1080,9 @@ local
                   (SOME {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
                          report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
                          time_steps = true, report = proved, scan_report = SOME (send "proof_failure"),
+                         point_ready = SOME (send "point_ready"),
                          validate = Option.map validate cached}) NONE NONE false policy
-                  tc root directory context resume action {original_source = source, script_source = source, checkout = checkout} selected)
+                  tc root (#root project) directory context resume action {original_source = source, script_source = source} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
                   {update_store = saves, rejected = fn () => count "rstmodrejn" 1}
@@ -1298,7 +1311,7 @@ local
                   val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
                   val _ = if has_pending_parents then index_cone () else ()
                   val rows = getOpt (Base.proof_execution_rows (Base.read_text attempt_log), [])
-                  val _ = send_verdict phases [] rows NONE "" NONE
+                  val _ = send_verdict record_locked_verdict phases [] rows NONE "" NONE
                   val export_started = Time.now ()
                   val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
                   val _ = Actions.install_theory_stage check false policy
@@ -1387,7 +1400,7 @@ local
             if check_only then ()
             else Base.with_owned_extra_outputs project plan node (fn () =>
               Actions.write_metadata false policy built_timeout project plan keys key toolchain_key node)
-          val _ = if !verdict <> AwaitingVerdict then () else recorded_verdict NONE "" NONE
+          val _ = if !verdict <> AwaitingVerdict then () else recorded_verdict record_locked_verdict NONE "" NONE
           val _ = Option.app (send "outputs") outputs
         in
           0
@@ -1429,14 +1442,15 @@ local
               val missing = case failure of Failure.InputMissing keys => keys | _ => []
           in
             if !verdict = AwaitingVerdict andalso (code = 1 orelse code = 2) then
-              recorded_verdict (SOME failure) detail (#scan (Schedule.build_error_debug_artifacts e))
+              recorded_verdict record_locked_verdict (SOME failure) detail (#scan (Schedule.build_error_debug_artifacts e))
             else ();
             failed emit (kind failure) detail missing (!Diagnostics.memory_cause);
             code
           end
     in
       lock_theory node (fn () =>
-        (check ();
+        (locked_started := Time.toMicroseconds (Time.now ());
+         check ();
          case operation of
              Build edit_base => build edit_base
            | Probe (point, script) => (restore_deps (); run_probe point script))

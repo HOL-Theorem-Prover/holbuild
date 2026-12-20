@@ -35,7 +35,7 @@ local
      context_ok: string,
      context_path: string, definition_start: int, deps_key: string, name: string, prefix_hash: string, safe_name: string}
   type scan =
-   {seconds: real, directory: string,
+   {directory: string,
     entry: checkpoint -> {key: string, owner: string} option,
     groups: (int * {key: string, digest: string, resumes: string list}) list}
   type declaration_scan = {line_pragmas: {col: int option, line: int, offset: int} list, spans: (int * int) list}
@@ -275,7 +275,7 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
      ", trace_all = " ^ (if trace_all then "true" else "false") ^
      ", plan_only_marker = NONE : string option};"] @
   (case (scan_failures, timeout_marker) of
-       (SOME ({seconds, directory, groups, ...} : scan), SOME path) =>
+       (SOME ({directory, groups, ...} : scan), SOME path) =>
          let
            fun group (start, {key, digest, resumes}) =
              "(" ^ Int.toString start ^ ", {key = " ^ HolbuildToolchain.sml_string key ^
@@ -284,7 +284,7 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
          in
            ["val _ = HolbuildProofRuntime.install_scan " ^
             HolbuildToolchain.sml_string (OS.Path.concat (OS.Path.dir path, "holbuild-failure-scan")) ^
-            " " ^ Real.toString seconds ^ " " ^ HolbuildToolchain.sml_string directory ^
+            " " ^ HolbuildToolchain.sml_string directory ^
             " [" ^ String.concatWith ", " (map group groups) ^ "];"]
          end
      | _ => [])

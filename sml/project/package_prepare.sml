@@ -8,6 +8,7 @@ structure HolbuildPackagePrepare : sig
   val ensure_output: t -> string -> string -> unit
   val ensure_outputs: t -> string -> (string -> bool) -> unit
   val graph: t -> HolbuildProjectGraph.t
+  val generator_runs: t -> int
   val prepare: (int -> unit) -> HolbuildProjectGraph.t -> t
   val requires_live_preparation: t -> bool
 end =
@@ -19,6 +20,7 @@ exception ErrorWithDebugArtifacts of string * HolbuildStatus.debug_artifacts
 type t =
   {graph : HolbuildProjectGraph.t,
    record_generator_runs : int -> unit,
+   generator_runs : int ref,
    prepared_packages : string list,
    generator_packages : string list,
    expected_outputs : (string * string) list,
@@ -52,6 +54,7 @@ fun prepare record_generator_runs graph : t =
   in
     {graph = graph,
      record_generator_runs = record_generator_runs,
+     generator_runs = ref 0,
      prepared_packages = rev prepared,
      generator_packages = rev generator_packages,
      expected_outputs = rev outputs,
@@ -59,6 +62,7 @@ fun prepare record_generator_runs graph : t =
   end
 
 fun graph ({graph, ...} : t) = graph
+fun generator_runs ({generator_runs, ...} : t) = !generator_runs
 fun prepared_packages ({prepared_packages, ...} : t) = prepared_packages
 fun generator_packages ({generator_packages, ...} : t) = generator_packages
 fun expected_outputs ({expected_outputs, ...} : t) = expected_outputs
@@ -70,7 +74,7 @@ fun package_named graph name =
     (HolbuildProjectGraph.packages graph)
 
 (* Run generators owning any output selected by the caller. *)
-fun ensure_outputs ({graph, record_generator_runs, ...} : t) package_name matches =
+fun ensure_outputs ({graph, record_generator_runs, generator_runs, ...} : t) package_name matches =
   case package_named graph package_name of
       NONE => ()
     | SOME package =>
@@ -87,7 +91,7 @@ fun ensure_outputs ({graph, record_generator_runs, ...} : t) package_name matche
                  | HolbuildGenerators.ErrorWithDebugArtifacts (msg, artifacts) =>
                      raise ErrorWithDebugArtifacts (msg, artifacts)
         in
-          if runs > 0 then record_generator_runs runs else ()
+          if runs > 0 then (generator_runs := !generator_runs + runs; record_generator_runs runs) else ()
         end
 
 fun ensure_output preparation package_name relative_path =
