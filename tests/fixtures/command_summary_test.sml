@@ -12,7 +12,8 @@ fun result state attempt started failure = event state attempt
    ",\"finished\":" ^ Int.toString (started + 500) ^ "}");
 fun observe line = HolbuildCommandSummary.observe_action ("batch", line);
 fun observe_failure (theory, detail) =
-  !HolbuildStatus.command_failure (theory, detail, HolbuildStatus.no_debug_artifacts);
+  !HolbuildStatus.command_failure
+    (theory, HolbuildStatus.inferred_failure detail HolbuildStatus.no_debug_artifacts);
 fun entries kind = List.filter (fn line => HolbuildRemoteExec.json_string_field "observation" line = SOME kind)
   (map #2 (Binarymap.listItems (!HolbuildCommandSummary.actions)));
 fun assert condition message = if condition then () else raise Fail message;

@@ -130,8 +130,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                                ("holbuild: remote execution: " ^ batch_reason batch_id reason progress ^ "\n");
                              HolbuildStatus.report_remote_failure
                                {key = key, label = name, source_path = #script ready}
-                               (Scheduling.build_error_message error)
-                               (Scheduling.build_error_debug_artifacts error);
+                               (Scheduling.build_failure error);
                              Scheduling.raise_build_failures [(name, error)])
                           else ()
                   end
@@ -417,7 +416,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                 build_checked settled failed (restore_options true)));
             run_pending pending_resubmit_record)
            handle Base.Error _ => ()
-                | Base.ErrorWithDebugArtifacts _ => ();
+                | Base.BuildFailure _ => ();
            HolbuildHolSharedCache.local_build_needed := false)
         val {collect_logs, restore_carried, runs, can_retry, retry_batch, retry_restore} =
           HolbuildRemoteBuildRecovery.for_plan
@@ -550,7 +549,8 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                                 (List.app (fn (key, _) => Option.app (fn node =>
                                    let val name = HolbuildBuildPlan.logical_name node
                                    in HolbuildStatus.report_remote_failure (Base.status_identity node)
-                                        (LocalBuild.not_in_remote_cache name) HolbuildStatus.no_debug_artifacts
+                                        (HolbuildStatus.inferred_failure (LocalBuild.not_in_remote_cache name)
+                                           HolbuildStatus.no_debug_artifacts)
                                    end) (node_with_input_key key)) recorded;
                                  raise e)
                         end)

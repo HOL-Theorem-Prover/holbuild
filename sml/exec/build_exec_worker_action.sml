@@ -1272,7 +1272,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                              {token = SOME token, on_lease = fn await => await_lease := await,
                               child_time = child_time, tools = Option.map tool_path (#tool_cache spec),
                               scratch = map scratch_path (#scratch_inputs spec), ready = Option.map Cache.PrefixFailure ready, missing_loads = true, monitor = NONE}
-                             observation tc Cache.theory_child_oom_score stage stage prepare "holbuild-build.log"
+                             observation tc Cache.theory_child_oom_score stage stage prepare Base.script_build_log_file
                              (SOME (Checkpoints.current_build_log (Checkpoints.current_log_dir root (#package spec) (#logical spec))))
                              "hol run failed while building theory script"))
                       fun stop () =
@@ -2288,7 +2288,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
             metadata
           end
           handle Base.Error msg => child_failure NONE msg
-               | Base.ErrorWithDebugArtifacts (msg, {scan, ...}) => child_failure scan msg)
+               | Base.BuildFailure {message, artifacts, ...} => child_failure (#scan artifacts) message)
           handle e => build_failure e
         val _ = peak := Diagnostics.peak_rss_mb stage
         val cutoff =

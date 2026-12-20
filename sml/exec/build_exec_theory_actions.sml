@@ -1130,7 +1130,8 @@ fun theory_name_from_logical logical =
 
 (* Callers prepare the stage before choosing the final dependency context,
    so staged files here must not depend on parent outputs. *)
-fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan speculative check_only time_declarations tc root (action : Base.theory_action) =
+fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_script_error speculative check_only
+                                      time_declarations tc root (action : Base.theory_action) =
   let
     val stage_root = Storage.stage_root_at root (#input_key action)
     val stage = action_stage root action
@@ -1152,7 +1153,8 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan speculativ
     List.app stage_input (#inputs action);
     Base.write_child_policy_with {module_cache = not speculative orelse !Base.speculative_module_cache orelse HolbuildActionSandbox.active ()} tc
       (Path.concat(stage, "holbuild-child-policy.sml"));
-    Base.write_theory_script_start scan edit_parents time_declarations (Path.concat(stage, Base.script_start_file)) (#source_file action);
+    Base.write_theory_script_start scan edit_parents time_declarations record_script_error
+      (Path.concat(stage, Base.script_start_file)) (#source_file action);
     Base.write_theory_exporter
       {sig_path = Storage.staged_theory_file stage (#logical action) ".sig",
        path = Path.concat(stage, "holbuild-export-theory.sml"),
@@ -1161,7 +1163,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan speculativ
        pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready, edit_parents = edit_parents, scan = scan}
   end
 
-val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE false
+val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE false false
 
 (* Set for the next run_theory_action on the same thread: the theory child
    exec-action or a local pipelined build started ahead of the action's
@@ -1496,9 +1498,16 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
           (#extra_outputs action)
     val attached = take_attached_child ()
     val preloaded = take_preloaded_child ()
-    val _ = if Option.isSome attached orelse Option.isSome preloaded then ()
-            else prepare_theory_stage_with_verdict verdict_ready edit_parents scan speculative (ProofSetup.checks_only policy)
-                   recording tc root action
+    val record_script_error =
+      not scan andalso HolbuildStatus.json_mode () andalso not (HolbuildActionSandbox.active ()) andalso
+      null boundaries andalso null termination_diagnostics
+    val _ =
+      if isSome attached orelse isSome preloaded then
+        (* An ahead child is still waiting for the parent to release it. *)
+        if record_script_error then Base.write_theory_script_start scan edit_parents recording true script_start source_file
+        else ()
+      else prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_script_error speculative
+             (ProofSetup.checks_only policy) recording tc root action
     (* A script can read its own source even when the child runs only a suffix. *)
     val _ = Base.write_text staged_source original_source
     val _ = if ProofSetup.checkpoint_enabled policy andalso ProofSetup.checkpoint_saves_enabled policy then Base.ensure_parent deps_loaded else ()
@@ -1714,11 +1723,11 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                         proof_reported = proof_reported}
       in
         if continued then
-          Base.ErrorWithDebugArtifacts
-            (detail, {log = #log (TheoryCache.captured_output_debug_artifacts failure_output), scan = !scan_summary})
+          Base.BuildFailure (HolbuildStatus.inferred_failure detail
+            {log = #log (TheoryCache.captured_output_debug_artifacts failure_output), scan = !scan_summary})
         else TheoryCache.error_with_captured_output detail failure_output
       end
-    val build_log = Path.concat(stage, "holbuild-build.log")
+    val build_log = Path.concat(stage, Base.script_build_log_file)
     val validate = Option.mapPartial #validate on_verdict
     val validated = ref false
     fun validate_attempt passed parents_path =
@@ -1887,14 +1896,23 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                 | HolbuildFileLock.Error msg => Base.warn msg
          else if preparation_timing andalso checked then report_declaration_timings ()
          else ())
-    fun describe_failure msg =
+    fun describe_failure script_error msg =
       if Storage.file_exists timeout_marker then tactic_timeout_error ()
-      else if null boundaries andalso null termination_diagnostics andalso
-              not (HolbuildTheoryDiagnostics.has_child_parse_error source_file msg)
-      then Base.Error msg
-      else checkpoint_failure_error msg
+      else
+        case script_error of
+            SOME excerpt =>
+              Base.BuildFailure
+                {message = "child failure:\n" ^ excerpt ^ "\n",
+                 confirmed = SOME {kind = "child_failure", source_file = SOME (#relative_path action)},
+                 artifacts = TheoryCache.captured_output_debug_artifacts
+                               (TheoryCache.checkpoint_failure_output log_dir stage)}
+          | NONE =>
+              if not (null boundaries) orelse not (null termination_diagnostics) orelse
+                 HolbuildTheoryDiagnostics.has_child_parse_error source_file msg
+              then checkpoint_failure_error msg
+              else Base.Error msg
     fun failure_message_text (Base.Error msg) = msg
-      | failure_message_text (Base.ErrorWithDebugArtifacts (msg, _)) = msg
+      | failure_message_text (Base.BuildFailure {message, ...}) = message
       | failure_message_text e = General.exnMessage e
     fun check_extra_outputs () =
       List.app
@@ -2038,7 +2056,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                   let
                     val parents = marker ^ ".parents"
                     val _ = validate_attempt false (SOME parents)
-                    val detail = failure_message_text (describe_failure msg)
+                    val detail = failure_message_text (describe_failure NONE msg)
                     val (handles, executions) = failure_footer (SOME (marker ^ ".handles"))
                   in
                     report record_verdict
@@ -2075,7 +2093,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                 in
                   if retryable_failure msg then ()
                   else
-                    case describe_failure msg of
+                    case describe_failure NONE msg of
                         Base.Error detail =>
                           let val (count, ms) = TheoryCache.admission_since before_run
                           in
@@ -2152,7 +2170,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               TheoryCache.theory_child_oom_score stage stage
               run_context
               (restore_files @ [child_policy] @ #files run_spec @ [theory_exporter])
-              "holbuild-build.log"
+              Base.script_build_log_file
               (SOME (Storage.current_build_log log_dir))
               failure_message
           in
@@ -2201,9 +2219,15 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
            val invalid_prefix = if answered orelse scan_failed () orelse invalid_state orelse invalid_resume then NONE else failed_prefix_to_discard msg
            val checked = not invalid_state andalso not invalid_resume andalso not (isSome invalid_prefix) andalso
              (script_failed () orelse (Storage.file_exists script_finished andalso child_exited_with_error ()))
+           (* Appending a probe footer changes the log past the recorded range. *)
+           val script_error =
+             if record_script_error andalso
+                not (isSome (TheoryCache.hol_exit_line TheoryCache.hol_signal_marker msg))
+             then TheoryCache.script_error_excerpt stage
+             else NONE
            fun report_failure ({report, ...} : verdict_observer, path) =
              let
-               val detail = failure_message_text (describe_failure msg)
+               val detail = failure_message_text (describe_failure script_error msg)
                val (handles, executions) = failure_footer NONE
              in
                report record_verdict
@@ -2247,7 +2271,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
            raise Base.RetryInvalidCheckpoint)
         else
           let
-            val failure_error = describe_failure msg
+            val failure_error = describe_failure script_error msg
             val _ = if ProofSetup.probe_points_enabled policy andalso
                        (script_failed () orelse Storage.file_exists timeout_marker)
                     then !script_failure (#package action, #relative_path action, logical) else ()
