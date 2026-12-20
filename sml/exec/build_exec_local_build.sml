@@ -324,12 +324,12 @@ fun action_checkpoints tc policy checkpoint_root action source_text =
 
 (* Failed-prefix checkpoints can have descendants created by a successful resume. *)
 fun run_theory_action_checkpoints check_cancelled retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
-                                 tc root checkpoint_root base_context resume (action : Base.theory_action) sources
+                                 tc root checkout checkpoint_root base_context resume (action : Base.theory_action) sources
       {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, deps = _} =
   let
     fun run_attempt resume failure policy =
       TheoryActions.run_theory_action check_cancelled retrying observe_child observe_checked on_verdict failure speculative_log cache_allowed policy
-        tc root checkpoint_root base_context resume action sources
+        tc root checkout checkpoint_root base_context resume action sources
         boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run resume retries_left =
       run_attempt resume early_failure policy
@@ -343,12 +343,12 @@ fun run_theory_action_checkpoints check_cancelled retrying observe_child observe
     run resume (length theorem_checkpoints + length declaration_checkpoints + 1)
   end
 
-fun build_theory_action cache_allowed policy tc root checkpoint_root base_context (action : Base.theory_action) =
+fun build_theory_action cache_allowed policy tc root checkout checkpoint_root base_context (action : Base.theory_action) =
   let
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE NONE cache_allowed policy tc root checkpoint_root base_context NONE action
+      run_theory_action_checkpoints (fn () => ()) (fn () => ()) (fn _ => ()) NONE NONE NONE NONE cache_allowed policy tc root checkout checkpoint_root base_context NONE action
         {original_source = source_text, script_source = source_text} checkpoints
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
@@ -584,7 +584,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
                    loads = #loads action}}
     fun run_action () =
       (Thread.setLocal (TheoryActions.fresh_preload_fill_tag, if cache_allowed then SOME fill else NONE);
-       build_theory_action cache_allowed policy tc root checkpoint_root base_context action
+       build_theory_action cache_allowed policy tc root (#root project) checkpoint_root base_context action
        before Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE))
       handle e => (Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE); raise e)
     val deps_loaded = Checkpoints.deps_loaded_path (TheoryActions.action_checkpoint_base checkpoint_root action) (#deps_key action)
@@ -730,6 +730,7 @@ fun cached_parent_rejection dat_hash_cache plan node input_key text =
 
 fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_options) tc project base_context plan keys toolchain_key node input_key =
   let
+    val started = Time.toMicroseconds (Time.now ())
     val policy = TheoryActions.checkpoint_policy_for_node options project node
     val stage = Checkpoints.stage_dir project input_key
     val forced = TheoryActions.force_node options project node orelse ProofSetup.trace_steps policy
@@ -892,18 +893,21 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
         (build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node;
          HolbuildStatus.Built)
       end
+    val status =
+      if ProofSetup.checks_only policy then (Base.remove_tree stage; check_only_verdict ())
+      else if forced orelse Base.always_reexecute node then restore_or_build ()
+      else if TheoryActions.up_to_date dat_hash_cache (#emit_output_hashes options) allow_timeout_discrepancy
+                policy project plan keys input_key toolchain_key node then
+        (Base.remove_tree stage;
+         HolbuildStatus.UpToDate)
+      else
+        case early_cutoff_metadata ProofSetup.deps_output_key dat_hash_cache allow_timeout_discrepancy policy project plan
+               toolchain_key node of
+            SOME text => reuse_outputs text
+          | NONE => restore_or_build ()
   in
-    if ProofSetup.checks_only policy then (Base.remove_tree stage; check_only_verdict ())
-    else if forced orelse Base.always_reexecute node then restore_or_build ()
-    else if TheoryActions.up_to_date dat_hash_cache (#emit_output_hashes options) allow_timeout_discrepancy
-              policy project plan keys input_key toolchain_key node then
-      (Base.remove_tree stage;
-       HolbuildStatus.UpToDate)
-    else
-      case early_cutoff_metadata ProofSetup.deps_output_key dat_hash_cache allow_timeout_discrepancy policy project plan
-             toolchain_key node of
-          SOME text => reuse_outputs text
-        | NONE => restore_or_build ()
+    TheoryActions.record_local_scan_verdict project node started;
+    status
   end
 
 fun build_node speculated dat_hash_cache options tc project base_context plan keys toolchain_key node =
@@ -941,12 +945,15 @@ fun node_is_up_to_date options project plan keys toolchain_key node =
 
 fun report_up_to_date_node status project keys node =
   let
+    val started = Time.toMicroseconds (Time.now ())
     val input_key = HolbuildBuildPlan.input_key_for keys node
     val identity = Base.status_identity node
   in
     HolbuildStatus.start_node status identity;
     case #kind (HolbuildBuildPlan.source_of node) of
-        HolbuildSourceIndex.TheoryScript => Base.remove_tree (Checkpoints.stage_dir project input_key)
+        HolbuildSourceIndex.TheoryScript =>
+          (Base.remove_tree (Checkpoints.stage_dir project input_key);
+           TheoryActions.record_local_scan_verdict project node started)
       | _ => ();
     HolbuildStatus.finish_node status identity HolbuildStatus.UpToDate (TheoryCache.ran_remotely input_key)
   end

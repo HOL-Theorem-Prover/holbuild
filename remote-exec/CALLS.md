@@ -29,11 +29,6 @@ per line.
   request. This also applies to a location call anchored on that verdict.
 - A handle with a generation opens that exact state or returns `unavailable`.
   An unsaved handle with an empty generation requests a replay at its visit.
-- A later failure in a scan supplies a `kind=scan-failed` handle with a
-  saved generation. Its state is specific to the attempt, source and
-  dependencies and can be opened only on the host that saved it. A missing
-  generation returns `unavailable`. A newer verdict in the same checkout
-  and theory makes it stale. A scan handle cannot request replay.
 - To address a location directly, supply `location` as
   `hole DECL_START PATH SPAN VISIT`, `step DECL_START PATH SPAN VISIT`,
   `before DECL_START`, or `end`. Declaration starts are byte offsets in
@@ -170,7 +165,7 @@ returns HTTP 409 with `probe_publication_failed` on submission, or an
 verdict in the same checkout and theory makes the handles stale.
 
 An edit request may set `scan_failures` to a duration in seconds. Its seed
-must use a holbuild driver at version 0.15.89 or later. A worker
+must use a holbuild driver at version 0.15.90 or later. A worker
 streams an `edit-failure` JSON frame for each failed proof it finds during
 the scan, starting with the original failure. Later frames name the earlier
 failed theorems that were assumed and carry elapsed time in microseconds
@@ -183,6 +178,13 @@ attempt. The first failure keeps its ordinary handle and state. Later
 saves use the remaining scan budget. A save cut off by the deadline
 produces no ready frame. Scan states are never published to a remote cache.
 Failed edits with this option skip shared checkpoint and tool publication.
+
+Later failures have `kind=scan-failed` handles bound to the attempt, source,
+and dependencies. These handles can be opened by the local `holbuild call`
+on the saving host. HTTP submission currently accepts ordinary handles.
+A missing scan generation returns `unavailable`. A newer verdict in the
+same checkout and theory makes the point stale. A scan handle cannot request
+replay.
 
 After a `passed` verdict, the same HOL run finishes the ordinary build and the
 worker streams an `edit-publication` frame. Its JSON content has an

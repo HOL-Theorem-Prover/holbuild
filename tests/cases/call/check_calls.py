@@ -45,10 +45,10 @@ def fields(point: str) -> dict[str, str]:
     return dict(field.split("=", 1) for field in point.split("\t")[1:])
 
 
-def generation(point: str) -> Path:
+def generation(point: str, cache_dir: Path = cache) -> Path:
     tags = fields(point)
     return (
-        cache
+        cache_dir
         / "checkpoint-store"
         / tags["family"]
         / f"{tags['point']}.{tags['gen']}.gen"
@@ -224,6 +224,14 @@ scan_script = f'''
 Theory Scan
 Ancestors Parent
 
+val scan_printer_calls = ref 0;
+val scan_print_owner = Thread.self ();
+val _ = ignore (Parse.temp_add_user_printer
+  ("scan_count", ``T``, fn _ => fn _ => fn _ => fn _ => fn _ => fn _ => fn _ =>
+     (scan_printer_calls := !scan_printer_calls +
+        (if Thread.equal (scan_print_owner, Thread.self ()) then 1 else 1000);
+      raise term_pp_types.UserPP_Failed)));
+
 Theorem first:
   T
 Proof
@@ -231,9 +239,9 @@ Proof
 QED
 
 Theorem second:
-  T /\\ T
+  (T /\\ T) /\\ T
 Proof
-  FAIL_TAC "second"
+  CONJ_TAC >- FAIL_TAC "second" >- simp[]
 QED
 
 val _ =
@@ -248,19 +256,38 @@ Proof
   FAIL_TAC "third"
 QED
 '''
+passing_source = "Theory Scan\nAncestors Parent\nTheorem cached:\n  T\nProof\n  simp[]\nQED\n"
+scan_source.write_text(passing_source)
+seed = subprocess.run([binary, "build", "ScanTheory"], cwd=project, capture_output=True, text=True, timeout=60)
+assert seed.returncode == 0, seed
 scan_source.write_text(scan_script.lstrip())
+ordinary_cache = root / "ordinary-scan-cache"
+ordinary_cache.mkdir()
+for name in ("hol-toolchains", "toolchain-trust", "blobs"):
+    (ordinary_cache / name).symlink_to(cache / name, target_is_directory=True)
 with (root / "ordinary-scan.log").open("w") as ordinary_log:
     ordinary = subprocess.run(
         [binary, "build", "--probes-may-follow", "--force=theory", "ScanTheory"],
         cwd=project, stdout=ordinary_log, stderr=subprocess.STDOUT, timeout=60,
+        env=os.environ | {"HOLBUILD_CACHE": str(ordinary_cache)},
     )
 assert ordinary.returncode == 1
-[ordinary_first] = handles("ordinary-scan.log", "failed")
-ordinary_generation = generation(ordinary_first)
-ordinary_state = {name: hashlib.sha256((ordinary_generation.parent / name).read_bytes()).digest()
-                  for line in ordinary_generation.read_text().splitlines()
-                  if line.startswith("state ") and (name := line.removeprefix("state "))}
-ordinary_checkpoint = ordinary_generation.read_bytes()
+ordinary_handles = handles("ordinary-scan.log", "failed")
+assert len(ordinary_handles) == 1, (root / "ordinary-scan.log").read_text()
+[ordinary_first] = ordinary_handles
+observation = root / "printer-count"
+(root / "observe-first.sml").write_text(
+    f'val out = TextIO.openOut "{observation}";\n'
+    'val _ = TextIO.output (out, Int.toString (!scan_printer_calls));\n'
+    'val _ = TextIO.closeOut out;\n'
+)
+with call(ordinary_first, "first-scan", cache_dir=ordinary_cache) as child:
+    check(child, "completed", ("checked", "read saved printer count"))
+ordinary_count = int(observation.read_text())
+assert ordinary_count > 0
+observation.unlink()
+ordinary_generation = generation(ordinary_first, ordinary_cache)
+assert not generation(ordinary_first).exists()
 scan_events = []
 
 with subprocess.Popen(
@@ -293,12 +320,19 @@ with subprocess.Popen(
 
 ready = [event["handle"] for event in scan_events if event["event"] == "point_ready"]
 assert len(ready) == 3, scan_events
-assert {k: v for k, v in fields(ready[0]).items() if k != "attempt"} == {
-    k: v for k, v in fields(ordinary_first).items() if k != "attempt"
-}, ready[0]
-assert generation(ready[0]).read_bytes() == ordinary_checkpoint
-assert all(hashlib.sha256((ordinary_generation.parent / name).read_bytes()).digest() == digest
-           for name, digest in ordinary_state.items())
+differences = {k: (fields(ordinary_first)[k], v) for k, v in fields(ready[0]).items()
+               if k not in {"attempt", "gen"} and fields(ordinary_first)[k] != v}
+assert not differences, differences
+
+
+def point_metadata(path: Path) -> list[str]:
+    return [line for line in path.read_text().splitlines() if not line.startswith(("state ", "module "))]
+
+
+assert point_metadata(generation(ready[0])) == point_metadata(ordinary_generation)
+with call(ready[0], "first-scan") as child:
+    check(child, "completed", ("checked", "read saved printer count"))
+assert int(observation.read_text()) == ordinary_count
 
 plan = json.loads(subprocess.check_output([binary, "plan", "--json", "--probes-may-follow", "ScanTheory"], cwd=project))
 key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ScanTheory")
@@ -323,6 +357,41 @@ assert resume.returncode == 1 and "second" in resume.stdout + resume.stderr, res
 assert "from: failed-prefix checkpoint" in resume.stdout + resume.stderr, resume
 with call(second, "scan") as child:
     check(child, "stale")
+
+def finished_scan(*flags: str) -> list[dict]:
+    completed = subprocess.run(
+        [binary, "--json", "build", "--probes-may-follow", "--force=theory", "--scan-failures", "5", *flags, "ScanTheory"],
+        cwd=project, text=True, capture_output=True, timeout=60,
+    )
+    assert completed.returncode == 1, completed
+    return [json.loads(line) for line in completed.stdout.splitlines()]
+
+
+def second_point(events: list[dict]) -> str:
+    [point] = [event["handle"] for event in events if event["event"] == "point_ready" and event["failure_index"] == 1]
+    return point
+
+
+scan_source.write_text(scan_script.lstrip())
+before_cached = second_point(finished_scan())
+scan_source.write_text(passing_source)
+other_output = root / "other-output"
+other_output.mkdir()
+restored = subprocess.run(
+    [binary, "--source-dir", project, "build", "ScanTheory"], cwd=other_output,
+    text=True, capture_output=True, timeout=60,
+)
+assert restored.returncode == 0 and "restored" in restored.stdout, restored
+with call(before_cached, "scan") as child:
+    check(child, "stale")
+
+terminal_script = scan_script.replace('CONJ_TAC >- FAIL_TAC "second" >- simp[]',
+                                    'TRY (fn goal => (while true do (); ALL_TAC goal))')
+scan_source.write_text(terminal_script.lstrip())
+terminal = finished_scan("--tactic-timeout", "0.5")
+assert [event["theorem"] for event in terminal if event["event"] == "proof_failure"] == ["first", "second"], terminal
+assert any(event["failure"]["scan_stop"] == "tactic_timeout" for event in terminal if event["event"] == "node_failed")
+before_kill = second_point(terminal)
 
 pause = root / "pause-scan-save"
 pause.mkdir()
@@ -349,6 +418,27 @@ assert set(scan_store.glob("*.gen")) == existing_generations
 assert [event["theorem"] for event in events if event["event"] == "proof_failure"] == ["first", "second"], events
 assert [event["failure_index"] for event in events if event["event"] == "point_ready"] == [0], events
 assert any(event["failure"]["scan_stop"] == "limit" for event in events if event["event"] == "node_failed"), events
+with call(before_kill, "scan") as child:
+    check(child, "stale")
+
+first_generation = generation(ready[0])
+first_manifest = first_generation.read_bytes()
+state_hashes = {
+    state: hashlib.sha256((first_generation.parent / state).read_bytes()).digest()
+    for line in first_manifest.decode().splitlines() if line.startswith("state ")
+    for state in [line.removeprefix("state ")]
+}
+with (root / "warm-ordinary-scan.log").open("w") as ordinary_log:
+    warm_ordinary = subprocess.run(
+        [binary, "build", "--probes-may-follow", "--force=theory", "ScanTheory"],
+        cwd=project, stdout=ordinary_log, stderr=subprocess.STDOUT, timeout=60,
+    )
+assert warm_ordinary.returncode == 1
+[warm_first] = handles("warm-ordinary-scan.log", "failed")
+assert generation(warm_first) == first_generation
+assert first_generation.read_bytes() == first_manifest
+assert all(hashlib.sha256((first_generation.parent / state).read_bytes()).digest() == digest
+           for state, digest in state_hashes.items())
 
 
 def check_saved_points(*, tmpdir: str | None = None) -> None:

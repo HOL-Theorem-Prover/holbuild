@@ -360,6 +360,9 @@ local
              Wire.field "timings" (Wire.object
                (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))]
             @ Status.scan_summary_fields scan);
+          (case operation of
+               Build _ => Actions.record_local_scan_verdict project node (Time.toMicroseconds start)
+             | Probe _ => ());
           verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
         end
       fun recorded_verdict failure detail scan =
@@ -719,10 +722,10 @@ local
                   require_restored observe observer
                   (SOME {edit = session andalso not marked,
                          report_parents = isSome cached orelse (session andalso not marked), report = proved,
-                         scan_checkout = NONE, scan_report = SOME (send "proof_failure"),
+                         scan_report = SOME (send "proof_failure"),
                          point_ready = SOME (send "point_ready"),
                          validate = Option.map validate cached}) NONE NONE false policy
-                  tc root directory context resume action {original_source = source, script_source = source} selected)
+                  tc root (#root project) directory context resume action {original_source = source, script_source = source} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
                   {update_store = saves, rejected = fn () => count "rstmodrejn" 1}
