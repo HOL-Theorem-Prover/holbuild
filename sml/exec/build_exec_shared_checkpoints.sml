@@ -453,7 +453,7 @@ sig
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : module_references}
   type declaration = {start : int, boundary : int, prefix : string, elapsed_us : LargeInt.int,
-                      finished : bool, kept : bool}
+                      finished : bool, kept : bool, timing_complete : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
                  deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
                  prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list}
@@ -515,7 +515,7 @@ struct
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : module_references}
   type declaration = {start : int, boundary : int, prefix : string, elapsed_us : LargeInt.int,
-                      finished : bool, kept : bool}
+                      finished : bool, kept : bool, timing_complete : bool}
   type record = {input_key : string, attempt : string, source_hash : string, family : string, inputs : inputs option, runtime : string,
                  deps_key : string, deps_output_key : string, heap_key : string option, preload_family : string option,
                  prefix_complete : bool, declarations : declaration list, contexts : state list, points : state list}
@@ -652,15 +652,22 @@ struct
                          options = values "spec-option", timing = values "spec-timing", files = []},
            scratch_hashes = values "scratch",
            deps = dependency_facts lines}) (field lines "spec-deps")
+        val prefix_complete = field lines "prefix_complete" = SOME "true"
+        val untimed = Option.map
+          (fn text => Redblackset.addList (Redblackset.empty Int.compare, map number (String.tokens (fn c => c = #",") text)))
+          (field lines "untimed")
+        fun timing_complete start =
+          case untimed of SOME starts => not (Redblackset.member (starts, start))
+                        | NONE => prefix_complete
         fun declaration [start, boundary, prefix, elapsed, finished, kept] =
               {start = number start, boundary = number boundary, prefix = prefix, elapsed_us = valOf (LargeInt.fromString elapsed),
-               finished = finished = "true", kept = kept = "true"} : declaration
+               finished = finished = "true", kept = kept = "true", timing_complete = timing_complete (number start)} : declaration
           | declaration _ = raise Base.Error "invalid checked declaration"
       in
         {input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
               family = required lines "family", inputs = inputs, runtime = runtime, deps_key = deps_key, deps_output_key = deps_output_key,
               heap_key = field lines "heap_key", preload_family = field lines "preload_family",
-              prefix_complete = field lines "prefix_complete" = SOME "true",
+              prefix_complete = prefix_complete,
               declarations = kind "declaration" (declaration o map decode),
               contexts = kind "context" (timed_state Context),
               points = kind "failed-step" (timed_state FailedStep) @ kind "failed-point" (timed_state FailedPoint) @
@@ -784,14 +791,16 @@ struct
       ({input_key, attempt, source_hash, family, runtime, deps_key, deps_output_key, heap_key, preload_family,
         contexts, points, declarations, prefix_complete, ...} : record) =
     let
-      fun declaration_row ({start, boundary, elapsed_us, finished, prefix, kept} : declaration) =
+      fun declaration_row ({start, boundary, elapsed_us, finished, prefix, kept, ...} : declaration) =
         row "declaration" [Int.toString start, Int.toString boundary, prefix, LargeInt.toString elapsed_us,
                            Bool.toString finished, Bool.toString kept]
+      val untimed = List.mapPartial (fn (d : declaration) =>
+        if #timing_complete d then NONE else SOME (Int.toString (#start d))) declarations
       val index =
         KV.render (["holbuild-checked-theory-v1", "run=" ^ generation, "input-key=" ^ input_key,
                     "attempt=" ^ attempt, "source=" ^ source_hash, "family=" ^ family,
                     "deps_key=" ^ deps_key, "deps_output_key=" ^ deps_output_key,
-                    "prefix_complete=" ^ Bool.toString prefix_complete] @
+                    "prefix_complete=" ^ Bool.toString prefix_complete, "untimed=" ^ String.concatWith "," untimed] @
           (case heap_key of SOME heap => ["heap_key=" ^ heap] | NONE => []) @
           (case preload_family of SOME heap => ["preload_family=" ^ heap] | NONE => []) @
           ["runtime=" ^ runtime] @ getOpt (Option.map input_rows inputs, []) @ map state_row contexts @ map state_row points @ map declaration_row declarations)
@@ -997,7 +1006,7 @@ struct
                 fun kept (d : declaration) =
                   if #boundary d = boundary then
                     {start = #start d, boundary = boundary, prefix = #prefix d,
-                     elapsed_us = #elapsed_us d, finished = #finished d, kept = true}
+                     elapsed_us = #elapsed_us d, finished = #finished d, kept = true, timing_complete = #timing_complete d}
                   else d
                 val merged : record =
                   {input_key = #input_key record, attempt = attempt, source_hash = #source_hash record,
@@ -1127,18 +1136,19 @@ struct
           val hashes = HolbuildHash.prefix_sha256s source (map #boundary prefix_rows @ map #boundary declarations)
           val prefix_hashes = List.take (hashes, length prefix_rows)
           val declaration_hashes = List.drop (hashes, length prefix_rows)
-          fun declaration start boundary elapsed_us finished prefix : declaration =
+          fun declaration start boundary elapsed_us finished prefix timing_complete : declaration =
             {start = start, boundary = boundary, elapsed_us = elapsed_us, finished = finished,
-             prefix = prefix, kept = Redblackset.member (kept, start)}
+             prefix = prefix, kept = Redblackset.member (kept, start), timing_complete = timing_complete}
           val prefix_rows = List.mapPartial (fn (d, hash) =>
             if #prefix d = prefix_key action hash
-            then SOME (declaration (#start d) (#boundary d) (#elapsed_us d) (#finished d) (#prefix d))
+            then SOME (declaration (#start d) (#boundary d) (#elapsed_us d) (#finished d) (#prefix d) (#timing_complete d))
             else NONE)
             (ListPair.zipEq (prefix_rows, prefix_hashes))
           val declaration_rows = ListPair.mapEq (fn ({start, boundary, elapsed_us, finished}, hash) =>
-            declaration start boundary elapsed_us finished (prefix_key action hash))
+            declaration start boundary elapsed_us finished (prefix_key action hash)
+              (prefix_complete orelse start <> resume_before))
             (declarations, declaration_hashes)
-          val complete = prefix_complete andalso (null prefix_rows orelse Option.map #prefix_complete previous = SOME true)
+          val complete = prefix_complete andalso List.all #timing_complete prefix_rows
           val record =
             {input_key = #input_key action, attempt = attempt, source_hash = source_hash, family = family, inputs = inputs, runtime = runtime,
              deps_key = #deps_key action, deps_output_key = deps_output_key, heap_key = SOME heap_key,

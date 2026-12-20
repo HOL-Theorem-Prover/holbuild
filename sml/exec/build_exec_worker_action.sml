@@ -357,8 +357,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
       let fun add_steps () = phases := !Inputs.hydrate_steps @ !phases
       in (phase "hydrate" f before add_steps ()) handle e => (add_steps (); raise e) end
     fun add_restore_steps () = phases := !Shared.restore_steps @ !phases
-    fun tool_path name = OS.FileSys.fullPath root ^ "/.holbuild/tool-cache/" ^ name
-    fun scratch_path sha = OS.FileSys.fullPath root ^ "/.holbuild/scratch/" ^ sha
+    val tool_path = Cache.action_tool_path root
+    val scratch_path = Cache.action_scratch_path root
     fun prepare_tool_cache_dir name =
       let val dir = tool_path name
       in

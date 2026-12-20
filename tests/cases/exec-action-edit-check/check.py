@@ -265,8 +265,35 @@ assert replacement != first_parent
 parent.write_bytes(first_parent)
 build(b, expected=1)
 
+def replay_preparation(offer, cache):
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix="preparation-") as directory:
+        work = Path(directory)
+        (work / "request").write_text(offer["file"])
+        (work / "checkout").write_text(CHECKOUT)
+        (work / "spec").write_bytes((ROOT / cache / "blobs" / offer["spec"]).read_bytes())
+        cooperate = work / "memory"
+        cooperate.mkdir()
+        result = subprocess.run(
+            [BINARY, "--remote-cache", REMOTE, "--cooperate-dir", str(cooperate),
+             "--machine-max-mem", "128", "--child-charge", "64",
+             "exec-call", offer["spec"], offer["attempt"], "--prepare-edit", "64"],
+            cwd=work, env={**os.environ, "HOLBUILD_CACHE": str(ROOT / cache),
+                           "TMPDIR": str(WORKER_TMP)}, capture_output=True, text=True, timeout=30,
+        )
+        def diagnostics():
+            return result.stdout, result.stderr, {
+                path.name: path.read_text() for pattern in ("preparation-hol.log", "declarations")
+                for path in (ROOT / cache / "action").rglob(pattern)
+            }
+
+        assert result.returncode == 0, diagnostics()
+        evidence = (work / "preparation-results").read_text().splitlines()
+        assert evidence[-1] == "finished", (evidence, diagnostics())
+        return evidence
+
+
 def exercise_preparation():
-    slow = b'''val preparation_data = let
+    slow = b'''val (prepared_tools, prepared_scratch, preparation_data) = let
   val input = TextIO.openIn "BScript.sml"
   val full = TextIO.inputAll input
   val _ = TextIO.closeIn input
@@ -274,8 +301,13 @@ in
   if String.isSubstring ("check " ^ "original source") full
   then OS.Process.sleep (Time.fromMilliseconds 160)
   else raise Fail "incomplete source";
-  Word8Array.array (128 * 1024 * 1024, 0w42)
+  (valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR"), valOf (OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT"),
+   Word8Array.array (128 * 1024 * 1024, 0w42))
 end;
+
+val _ =
+  if OS.FileSys.isDir prepared_tools andalso OS.FileSys.access (prepared_scratch, [OS.FileSys.A_READ])
+  then () else raise Fail "preparation saved a transient input path";
 
 '''
     marker = b"\n(* check original source *)\n"
@@ -285,7 +317,10 @@ end;
     before = os.environ.pop("HOLBUILD_CHECKPOINT_EVERY_CONTEXT", None)
     try:
         SCRIPT.write_bytes(previous)
-        seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+        scratch = ROOT / "prepare-scratch-input"
+        scratch.write_text("preparation scratch input")
+        seed = action_specs("--probes-may-follow", "--tool-cache", "prepare",
+                            "--scratch-input", str(scratch), "BTheory")["editcheck:BTheory"]
         build(seed, "prepare", expected=1)
         build(seed, "prepare-cold", expected=1)
         accepted = edit(checked, seed, "prepare", previous=previous, on_prepare=offers.append)
@@ -299,30 +334,8 @@ end;
              BINARY, REMOTE, str(PROJECT), str(ROOT / "prepare"), CHECKOUT, json.dumps(offer)],
             env={**os.environ, "PYTHONPATH": str(remote_exec)}, check=True, timeout=90,
         )
-        with tempfile.TemporaryDirectory(dir=ROOT, prefix="preparation-") as directory:
-            work = Path(directory)
-            (work / "request").write_text(offer["file"])
-            (work / "checkout").write_text(CHECKOUT)
-            (work / "spec").write_bytes((ROOT / "prepare" / "blobs" / offer["spec"]).read_bytes())
-            cooperate = work / "memory"
-            cooperate.mkdir()
-            result = subprocess.run(
-                [BINARY, "--remote-cache", REMOTE, "--cooperate-dir", str(cooperate),
-                 "--machine-max-mem", "128", "--child-charge", "64",
-                 "exec-call", offer["spec"], offer["attempt"], "--prepare-edit", "64"],
-                cwd=work, env={**os.environ, "HOLBUILD_CACHE": str(ROOT / "prepare"),
-                               "TMPDIR": str(WORKER_TMP)}, capture_output=True, text=True, timeout=30,
-            )
-            def diagnostics():
-                return result.stdout, result.stderr, {
-                    path.name: path.read_text() for pattern in ("preparation-hol.log", "declarations")
-                    for path in (ROOT / "prepare" / "action").rglob(pattern)
-                }
-
-            assert result.returncode == 0, diagnostics()
-            evidence = (work / "preparation-results").read_text().splitlines()
-            assert evidence[-1] == "finished", (evidence, diagnostics())
-            retained = {line.split()[1] for line in evidence[:-1]}
+        evidence = replay_preparation(offer, "prepare")
+        retained = {line.split()[1] for line in evidence[:-1]}
         edited = checked.replace(b"Theorem first:\n  T", b"Theorem first:\n  F")
         spec = Seed(accepted["action"], seed.spec)
         resumed = edit(edited, spec, "prepare", previous=checked, prepare=False)
@@ -1039,3 +1052,38 @@ rejected_spec = subprocess.run(
 )
 assert rejected_spec.returncode == 1 and "fleet batch protocol" in rejected_spec.stderr, rejected_spec
 assert not any(line.startswith("action ") for line in rejected_spec.stdout.splitlines()), rejected_spec
+
+
+# The checked theorem's suffix timing survives in the next revision.
+# Preparation must still use the full timing of a later declaration.
+later = b"\nval _ = OS.Process.sleep (Time.fromMilliseconds 0);\n"
+from_seed = ORIGINAL + later
+SCRIPT.write_bytes(from_seed)
+timing_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+build(timing_seed, "prepare-timing", expected=1)
+broken = from_seed + b"\n(* below the failed proof *)\n"
+failed = edit(broken, timing_seed, "prepare-timing", previous=from_seed, prepare=False)
+assert failed["verdict"] == "failed", failed
+completed = PASSED + later
+resumed = edit(completed, Seed(failed["action"], timing_seed.spec), "prepare-timing", previous=broken,
+               check_failed_point_timing=True, prepare=False)
+assert resumed["verdict"] == "passed", resumed
+offers = []
+before = os.environ.pop("HOLBUILD_CHECKPOINT_EVERY_CONTEXT", None)
+try:
+    latest = edit(PASSED + later.replace(b"Milliseconds 0", b"Milliseconds 160"),
+                  Seed(resumed["action"], timing_seed.spec), "prepare-timing", previous=completed,
+                  on_prepare=offers.append)
+finally:
+    if before is not None:
+        os.environ["HOLBUILD_CHECKPOINT_EVERY_CONTEXT"] = before
+assert latest["verdict"] == "passed", latest
+offer, = offers
+index, = (ROOT / "prepare-timing" / "checkpoint-store").glob("checked-index.lease/*/current")
+pending = index.read_text().splitlines()
+untimed, = (line for line in pending if line.startswith("untimed="))
+partial, = [int(at) for at in untimed.removeprefix("untimed=").split(",")]
+assert partial == PASSED.index(b"Theorem edited:"), untimed
+replay_preparation(offer, "prepare-timing")
+kept = [line.split() for line in index.read_text().splitlines() if line.startswith("context ")]
+assert any(int(row[2]) > len(PASSED) for row in kept), kept
