@@ -34,6 +34,8 @@ from remote_exec.coordinator import (
     is_auth_failure,
 )
 from remote_exec.formats import DISK_FLOOR, PROCESS_STOP_GRACE_SECONDS, Result, WorkerKind
+from remote_exec.worker.preparation import PreparationQueue
+from remote_exec.worker.telemetry import HostReport as WorkerHostReport
 from helpers import (
     CLIENT,
     WORKER,
@@ -1095,6 +1097,22 @@ class BurstHosts:
         return (await self.coordinator.queue()).desired_burst_workers
 
 
+async def report_preparing_refill_host(
+    preparation_host: PreparationHost, queue: PreparationQueue, host: str,
+) -> WorkerHostReport:
+    telemetry = queue.coordinator.host
+    assert telemetry is not None
+    telemetry.id = host
+    (preparation_host.memory.dir / "budget").write_text(str(6 << 30))
+    queue.start(preparation_host.releases)
+    await asyncio.to_thread(wait_for_file, preparation_host.started)
+    assert not preparation_host.lease_free()
+    preparation_host.memory.lease(3 << 30)
+    live = await asyncio.to_thread(wait_for_host_report, telemetry)
+    assert not live.memory_short and live.reserved == 6 << 30
+    return live
+
+
 async def test_a_new_wave_refills_the_live_burst_hosts_at_once_and_only_more_waits_for_the_scale_up_hold(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, preparation_host: PreparationHost,
 ) -> None:
@@ -1116,19 +1134,9 @@ async def test_a_new_wave_refills_the_live_burst_hosts_at_once_and_only_more_wai
     assert await fleet.desired() == 2
 
     preparing = preparation_host.queue("h1-w4")
-    telemetry = preparing.coordinator.host
-    assert telemetry is not None
-    telemetry.id = "h1"
-    (preparation_host.memory.dir / "budget").write_text(str(6 << 30))
     edit = preparation_host.edit()
     preparation_host.enqueue(preparing, edit)
-    preparing.start(preparation_host.releases)
-    await asyncio.to_thread(wait_for_file, preparation_host.started)
-    assert not preparation_host.lease_free()
-
-    preparation_host.memory.lease(3 << 30)
-    live = await asyncio.to_thread(wait_for_host_report, telemetry)
-    assert not live.memory_short and live.reserved == 6 << 30
+    live = await report_preparing_refill_host(preparation_host, preparing, "h1")
 
     # The next wave refills both hosts at once; the 4 actions beyond their 8 slots need new hosts and wait.
     fleet.at(100)
@@ -1152,6 +1160,7 @@ async def test_a_new_wave_refills_the_live_burst_hosts_at_once_and_only_more_wai
 
 async def test_a_wave_after_a_lull_refills_the_live_hosts_at_once_with_a_theory_s_upload_pending(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch,
+    preparation_host: PreparationHost,
 ) -> None:
     """At the shipped timers (the 60 s scale-down and 180 s scale-up holds, LOCALITY_HOLD_SECONDS and
     PUBLICATION_CAP_SECONDS unchanged): after a dip, h1's last worker fails ``a0`` and answers before uploading its
@@ -1181,6 +1190,10 @@ async def test_a_wave_after_a_lull_refills_the_live_hosts_at_once_with_a_theory_
         patch.setattr(loop, "time", lambda: tick)
         assert (await complete(http, token, record)).status_code == 200
         assert coordinator.holds.prefix_publication(f"pkg:{name}").host == host
+        preparing = preparation_host.queue("h1-w4")
+        edit = preparation_host.edit()
+        preparation_host.enqueue(preparing, edit)
+        live = await report_preparing_refill_host(preparation_host, preparing, host)
 
         fleet.at(100)
         await submit_as(http, "a0-edit", name)
@@ -1191,7 +1204,11 @@ async def test_a_wave_after_a_lull_refills_the_live_hosts_at_once_with_a_theory_
             await fleet.run("h2", f"h2-w{i}")
         assert all(theory.startswith("b") for host, _, theory in fleet.leases.values() if host == "h2")
         tick += 0.1
-        await fleet.run("h1", "h1-w4")
+        await fleet.run("h1", "h1-w4", report=asdict(live))
+        assert not preparation_host.lease_free()
+        preparing.stop_for_claim(None)
+        assert (await asyncio.to_thread(preparation_host.terminal, edit))["reason"] == "foreground"
+        assert preparation_host.lease_free()
         assert fleet.leases["h1-w4"][2] == name
         for i in range(5, 7):
             await fleet.run("h1", f"h1-w{i}")

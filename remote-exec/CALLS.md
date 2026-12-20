@@ -176,9 +176,11 @@ Each retained context has a `file`, `host`, `bytes`
 and stable `state` ID.
 
 `used_state` gives the ID of the selected saved state, with `resumed_host`
-when known. `replay_seconds` counts declaration execution before the edit
-during this attempt, excluding saves, and includes setup for resumed proof
-prefixes where the declaration timing does not already cover it.
+when known. A declaration-end context uses a digest. A failed-proof state
+uses its point and generation digests joined by a dot.
+`replay_seconds` counts declaration execution before the edit and unchanged
+tactic execution in the edited declaration, excluding saves. It includes
+setup for resumed proof prefixes where the declaration timing leaves it out.
 
 New edit leases include `claim_timing` in microseconds. `scan_checkout_us`
 and `scan_us` sum connection checkout and candidate scans through connection

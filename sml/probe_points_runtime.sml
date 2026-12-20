@@ -95,7 +95,7 @@ val continuations_file = "continuations"
 val declaration = ref (NONE : {start : int, boundary : int, began : Time.time} option)
 val declaration_evidence_closed = ref false
 val declaration_evidence_bytes = ref 0
-val edit_replay = ref (NONE : (int * LargeInt.int) option)
+val edit_replay = ref (NONE : int option, 0 : LargeInt.int)
 val saving_time = ref Time.zeroTime
 val visits_ref : (string, int) Binarymap.dict ref = ref (Binarymap.mkDict String.compare)
 
@@ -154,7 +154,7 @@ fun load stage_dir =
     declaration := NONE;
     declaration_evidence_closed := false;
     declaration_evidence_bytes := 0;
-    edit_replay := NONE;
+    edit_replay := (NONE, 0);
     visits_ref := Binarymap.mkDict String.compare;
     config_ref :=
       (case path of
@@ -354,11 +354,16 @@ fun declaration_row fields =
 fun parents () =
   map (fn name => name ^ " " ^ Theory.hash name) (Theory.parents "-")
 
+fun add_edit_replay start elapsed =
+  let val (first, total) = !edit_replay
+  in edit_replay := (if isSome first then first else start, total + elapsed) end
+
 fun write_edit_replay () =
   case (!config_ref, !edit_replay) of
-      (SOME {points_dir, ...}, SOME (first, elapsed)) =>
+      (_, (NONE, 0)) => ()
+    | (SOME {points_dir, ...}, (first, elapsed)) =>
         (HolbuildCheckpointSaveRuntime.write_text_atomically (OS.Path.concat (points_dir, "edit-replay-timing"))
-           (Int.toString first ^ "\t" ^ LargeInt.toString elapsed ^ "\n")
+           (Int.toString (Option.getOpt (first, ~1)) ^ "\t" ^ LargeInt.toString elapsed ^ "\n")
          handle IO.Io _ => () | OS.SysErr _ => ())
     | _ => ()
 
@@ -379,8 +384,7 @@ fun finish_declaration finished =
           (case Option.mapPartial #replay_until (!config_ref) of
                SOME stop =>
                  if boundary <= stop then
-                   let val (first, total) = Option.getOpt (!edit_replay, (start, 0))
-                   in edit_replay := SOME (first, total + elapsed) end
+                   add_edit_replay (SOME start) elapsed
                  else ()
              | NONE => ());
           declaration_row (fn () => ["declaration", Int.toString start, Int.toString boundary,
@@ -626,6 +630,14 @@ fun append_execution text =
 fun record_execution (first, last) began ended excluded outcome =
   let val index = !execution_count
   in
+    (case (Option.mapPartial #replay_until (!config_ref), !declaration) of
+         (SOME stop, SOME {boundary, ...}) =>
+           (* Whole declarations are counted by finish_declaration. *)
+           if last <= stop andalso stop < boundary then
+             add_edit_replay NONE (LargeInt.max (0, Time.toMicroseconds ended -
+               Time.toMicroseconds began - Time.toMicroseconds excluded))
+           else ()
+       | _ => ());
     append_execution (String.concatWith "\t"
       ["holbuild proof-execution", Int.toString first, Int.toString last,
        LargeInt.toString (Time.toMicroseconds began),

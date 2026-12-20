@@ -19,6 +19,7 @@ from .call_protocol import (
     EditPublication,
     EditStatistics,
     Outcome,
+    SavedStateId,
 )
 
 __all__ = ["StoredEditReceipt", "CallAnchor", "CallControl", "CallStatus"]
@@ -33,7 +34,7 @@ class StoredEditReceipt(BaseModel):
     prepare: bool
     statistics: EditStatistics
     proof_deps: str | None = None
-    used_state: str | None = None
+    used_state: SavedStateId | None = None
 
 
 class CallAnchor(BaseModel):

@@ -37,7 +37,6 @@ from .telemetry import (
     preparation_directory,
     preparation_running_lock,
     preparation_waiting,
-    running_preparation_charge,
 )
 
 __all__ = ["PreparationQueue", "PreparationSource"]
@@ -316,7 +315,6 @@ class PreparationQueue:
         if lock is None:
             return
         try:
-            lock.truncate(0)
             if self._recovering_disk():
                 return
             with _locked(self._index_lock):
@@ -693,17 +691,12 @@ class PreparationQueue:
 
     def _monitor(self, active: _Running, cooperate: Path, began: float) -> None:
         next_report = began
-        published_charge = False
         while active.running():
             stopped_at = time.monotonic()
             reason = self._stop_reason(active, cooperate)
             if reason is not None:
                 active.stop(reason)
                 return
-            if not published_charge and (charge := running_preparation_charge(cooperate)) is not None:
-                active.lock.write(f"{charge}\n")
-                active.lock.flush()
-                published_charge = True
             if stopped_at >= next_report:
                 with _locked(self._index_lock):
                     self._record(active.job, "running", seconds=stopped_at - began)

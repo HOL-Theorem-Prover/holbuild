@@ -82,19 +82,14 @@ class HostMemory:
         margin = min(reserve(self.total), max(GIB, self.total - self.budget))
         return min(self.budget - self.reserved, self.available - self.starting - margin)
 
-    def foreground(self, shared_charge: int | None = None) -> "HostMemory":
+    def foreground(self) -> "HostMemory":
         lease = self.preparation
-        charge = shared_charge if lease is None else lease.bytes
-        if charge is None:
+        if lease is None:
             return self
-        available = None if self.available is None else self.available + charge
-        if available is not None and self.total is not None:
-            available = min(available, self.total)
         return replace(
             self,
-            available=available,
-            reserved=self.reserved - (0 if lease is None else lease.bytes),
-            starting=self.starting - (lease.bytes if lease is not None and lease.age < STARTUP_SECONDS else 0),
+            reserved=self.reserved - lease.bytes,
+            starting=self.starting - (lease.bytes if lease.age < STARTUP_SECONDS else 0),
         )
 
     def shortfall(self, charge: int) -> str | None:
@@ -165,24 +160,6 @@ def preparation_directory(cache: Path) -> Path:
 
 def preparation_running_lock(directory: Path) -> Path:
     return directory.parent / "edit-preparation-running.lock"
-
-def running_preparation_charge(directory: Path) -> int | None:
-    with contextlib.suppress(FileNotFoundError, BlockingIOError), _directory_lock(directory, existing=True, wait=False):
-        if lease := next(_held_charges(directory.glob(f"{PREPARATION_LEASE_PREFIX}*")), None):
-            return lease.bytes
-    return None
-
-
-def _shared_preparation_charge() -> int | None:
-    cache = os.environ.get("HOLBUILD_CACHE")
-    if cache is None:
-        return None
-    lock = preparation_running_lock(preparation_directory(Path(cache)))
-    for _, file in _locked_files(iter((lock,)), shared=True):
-        if (text := file.read().strip()).isdecimal():
-            return int(text)
-    return None
-
 
 class ForegroundMemoryWait:
     """Keep a waiting foreground slot visible until its memory check passes."""
@@ -534,7 +511,6 @@ class HostTelemetry:
         # A heartbeat must renew its lease even while a child holds the admission lock.
         try:
             memory = HostMemory.read(self.cooperate_dir, wait=False)
-            shared = _shared_preparation_charge() if self.checks_only else None
             with open(PROC_STAT) as file:
                 idle, total = cpu_times(file.readline())
             disk_free = least_free_bytes()
@@ -550,16 +526,15 @@ class HostTelemetry:
                 if self.cpu is not None and total > self.cpu[2] and 0 <= idle - self.cpu[1] <= total - self.cpu[2]:
                     idle_pct = round(100 * (idle - self.cpu[1]) / (total - self.cpu[2]), 1)
                 self.cpu = (now, idle, total)
-        foreground = memory.foreground(shared)
         return HostReport(
             self.id,
             idle_pct,
             memory.total,
-            foreground.available,
+            memory.available,
             memory.budget,
             memory.reserved,
             memory.leases,
-            foreground.shortfall(self.charge) is not None,
+            memory.foreground().shortfall(self.charge) is not None,
             self.rank,
             disk_free,
         )

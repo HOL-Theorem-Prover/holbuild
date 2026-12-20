@@ -324,6 +324,7 @@ assert replacement != first_parent
 parent.write_bytes(first_parent)
 build(b, expected=1)
 
+
 def replay_preparation(offer, cache, work_root=ROOT):
     with tempfile.TemporaryDirectory(dir=work_root, prefix="preparation-") as directory:
         work = Path(directory)
@@ -760,6 +761,7 @@ previous_manifest = local_entry.read_bytes()
 passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below, check_failed_point_timing=True)
 assert passed["verdict"] == "passed", passed
 assert passed["statistics"]["executions"] == 1, passed
+assert [len(part) for part in passed["used_state"].split(".")] == [64, 64], passed
 assert passed["registered"] == {"input_key": passing_spec.action, "spec_sha256": passing_spec.spec}
 assert passed["publication"]["status"] == "ready", passed
 passing_entry = ROOT / "remote" / "ac" / cache_key(passing_spec.action)
@@ -1233,3 +1235,24 @@ assert partial == PASSED.index(b"Theorem edited:"), untimed
 replay_preparation(offer, "prepare-timing")
 kept = [line.split() for line in index.read_text().splitlines() if line.startswith("context ")]
 assert any(int(row[2]) > len(PASSED) for row in kept), kept
+
+
+def exercise_edited_proof_replay():
+    prefix = b"(fn goal => (OS.Process.sleep (Time.fromMilliseconds 160); ALL_TAC goal))"
+    previous = PASSED.replace(b"ALL_TAC >> simp[]", prefix + b" >> simp[]")
+    changed = previous.replace(b'>> simp[]', b'>> FAIL_TAC "late edited tactic"')
+    SCRIPT.write_bytes(previous)
+    try:
+        seed = action_specs("--probes-may-follow", "--skip-checkpoints", "BTheory")["editcheck:BTheory"]
+        build(seed, "replay-prefix")
+        result = edit(changed, seed, "replay-prefix", previous=previous, prepare=False)
+        assert result["verdict"] == "failed" and "late edited tactic" in result["detail"], result
+        assert "used_state" not in result and result["statistics"]["executions"] == 3, result
+        replay = result["statistics"]["phases_ms"]["replay"]
+        print(f"edit replay including unchanged tactic: {replay} ms", flush=True)
+        assert replay >= 150, result["statistics"]
+    finally:
+        SCRIPT.write_bytes(ORIGINAL)
+
+
+exercise_edited_proof_replay()

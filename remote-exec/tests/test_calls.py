@@ -148,7 +148,13 @@ async def call_claim(
     )
 
 
-async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache, coordinator: Coordinator) -> None:
+@pytest.mark.parametrize("used_state", ["2" * 64, f"{'2' * 64}.{'4' * 64}"])
+async def test_edit_verdict_is_committed_once_and_seeds_another_edit(
+    http,
+    cache,
+    coordinator: Coordinator,
+    used_state: str,
+) -> None:
     checkout = sha256(b"checkout").hexdigest()
     record = sha256(b"record").hexdigest()
     point = await save_point(http, cache, "edit", checkout=checkout)
@@ -212,7 +218,7 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
             "detail": "",
             "execution_rows": "",
             "statistics": {"phases_ms": {"analyse": 2, "replay": 7, "run": 13}, "executions": 1},
-            "used_state": "2" * 64,
+            "used_state": used_state,
         }
         body.update(changes)
         path = attempt_path(lease["call_id"], lease["attempt_token"])
@@ -249,7 +255,7 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
         "retained": prepared,
         "reason": None,
     }
-    assert receipt["used_state"] == "2" * 64
+    assert receipt["used_state"] == used_state
     assert receipt["answering_host"] == receipt["resumed_host"] == "saver"
     assert receipt["replay_seconds"] == 0.007
     frames = await follow(http, call_id)

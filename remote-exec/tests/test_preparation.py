@@ -247,22 +247,10 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(
     assert not wait_for_host_report(loop.coordinator.host, for_call=True).memory_short
     assert h.memory.memory().shortfall(3 * GIB) is not None
     h.memory.available(5 * GIB)
-    assert wait_for_host_report(loop.coordinator.host, for_call=True).mem_available == 8 * GIB
+    assert wait_for_host_report(loop.coordinator.host, for_call=True).mem_available == 5 * GIB
     check = HostTelemetry(str(h.root / "cooperate-check"), 3 * GIB, checks_only=True)
-    deadline = time.monotonic() + 2
-    while time.monotonic() < deadline:
-        check_report = check.report(for_call=True)
-        if check_report is not None and check_report.mem_available == 8 * GIB:
-            break
-        time.sleep(0.005)
-    else:
-        pytest.fail("the preparing worker did not publish its live charge")
-    unmounted = h.memory.dir.rename(h.root / "unmounted-cooperate")
-    try:
-        check_report = check.report(for_call=True)
-        assert check_report is not None and check_report.mem_available == 8 * GIB and check_report.reserved == 0
-    finally:
-        unmounted.rename(h.memory.dir)
+    check_report = wait_for_host_report(check, for_call=True)
+    assert check_report.mem_available == 5 * GIB and check_report.reserved == 0
     h.memory.available(40 * GIB)
     began = time.monotonic()
     wait_for_memory(str(h.memory.dir), 3 * GIB)
@@ -581,7 +569,7 @@ def test_close_sends_all_disk_receipts_after_a_slow_success(
     assert all(h.terminal(claim)["reason"] == "drain" for claim in (first, second))
 
 
-def test_charge_flush_and_close_errors_allow_the_next_preparation(preparation_host: PreparationHost) -> None:
+def test_lock_close_error_allows_the_next_preparation(preparation_host: PreparationHost) -> None:
     h = preparation_host
     loop = h.queue("preparing")
     original = h.edit()
@@ -591,12 +579,6 @@ def test_charge_flush_and_close_errors_allow_the_next_preparation(preparation_ho
     disk_full = OSError(errno.ENOSPC, "disk full")
     with lock_path.open("a") as lock:
         failing_lock = Mock(wraps=lock)
-
-        def flush() -> None:
-            wait_for_file(h.started)
-            raise disk_full
-
-        failing_lock.flush.side_effect = flush
 
         def close() -> None:
             lock.close()
@@ -618,8 +600,10 @@ def test_charge_flush_and_close_errors_allow_the_next_preparation(preparation_ho
 
         with patch.object(Path, "open", open_file):
             loop.start(h.releases)
-            assert h.terminal(original)["state"] == "stopped"
-        assert failing_lock.flush.called and failing_lock.close.called
+            wait_for_file(h.started)
+            loop.stop_for_claim(None)
+            assert h.terminal(original)["reason"] == "foreground"
+        assert failing_lock.close.called
 
     h.started.unlink()
     following = h.edit()

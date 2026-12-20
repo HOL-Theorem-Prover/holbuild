@@ -47,12 +47,14 @@ __all__ = [
     "Outcome",
     "PinQuery",
     "PinRelease",
+    "SavedStateId",
     "TheoryNotStored",
     "TheoryReady",
 ]
 
 type Cursor = Annotated[int, Field(ge=0, le=2**63 - 1)]
 type Digest = Annotated[str, Field(pattern=f"^{SHA256.pattern}$")]
+type SavedStateId = Annotated[str, Field(pattern=rf"^{SHA256.pattern}(\.{SHA256.pattern})?$")]
 type Outcome = Literal["on_host", "off_host", "replayed", "stale_handle", "unavailable", "failed", "cancelled"]
 type BatchState = Literal["running", "done", "failed", "cancelled"]
 
@@ -304,7 +306,7 @@ class EditResult(BaseModel):
     record: Digest
     action: Digest | None = None
     prepare: bool
-    used_state: Digest | None = None
+    used_state: SavedStateId | None = None
     detail: str
     execution_rows: str
     statistics: EditStatistics
@@ -465,7 +467,7 @@ class EditCallReceipt(BaseModel):
     outputs: TheoryOutputs | None
     attempts: list[CallReceiptAttempt]
     preparation: PreparationReceipt
-    used_state: Digest | None = None
+    used_state: SavedStateId | None = None
     replay_seconds: float = 0.0
     resumed_host: str | None = None
     ready_at: datetime
