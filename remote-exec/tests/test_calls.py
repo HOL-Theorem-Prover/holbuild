@@ -53,7 +53,7 @@ from helpers import (
 )
 
 from remote_exec.app import create_app
-from remote_exec.call_work import CallClaim, FrameKind, JsonValue
+from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FrameKind, JsonValue
 from remote_exec.coordinator import Coordinator, call_queries, records
 from remote_exec.coordinator.call_notifications import ReadyEdit
 from remote_exec.worker.call_pins import CallPins
@@ -280,6 +280,144 @@ async def test_ready_scan_point_can_run_before_its_edit_verdict(
     assert (await call_claim(http)).status_code == 204
     ordinary_again = await http.post("/v1/calls", content=request(ordinary), headers=CLIENT)
     assert ordinary_again.status_code == {"edit": 409, "build": 201, "ahead": 201, "peer": 201}[superseder]
+
+
+@pytest.mark.parametrize("superseder", ["edit", "build"])
+async def test_build_scan_live_frames_pin_exact_point(http, cache, replica, coordinator, superseder: str) -> None:
+    checkout = spec("checkout")
+    seed = await save_point(http, cache, "seed", checkout=checkout)
+    name = "scanning build"
+    batch_id = await submit_text(http, batch_text([name], theories={name: "seed"}), checkout=checkout)
+    lease = await claim(http, host=asdict(make_host_report("saver")), accept_calls=True)
+    assert lease is not None and lease["batch_id"] == batch_id
+    point = Point(batch_id, lease["attempt_token"], name, file=spec("source"))
+    ordinary = point.request("fixture").splitlines()[1].removeprefix("handle=")
+    later = ordinary.replace("\tfamily=probe-", "\tkind=scan-failed\tfamily=probe-scan-")
+    later = later.replace(f"\tpoint={point.file}", f"\tpoint={spec('second failure')}")
+
+    def request(handle: str = later, owner: str = checkout) -> str:
+        return point.request(str(uuid4())).replace(ordinary, handle) + f"checkout={owner}\n"
+
+    async def stale(text: str) -> None:
+        response = await http.post("/v1/calls", content=text, headers=CLIENT)
+        assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
+
+    async def post(seq: int, kind: FrameKind, content: JsonValue) -> None:
+        response = await http.post(
+            f"/v1/build-work/{batch_id}/{point.attempt}/frames/{seq}",
+            headers=WORKER,
+            json={
+                "source": {"file": point.file, "deps": point.deps},
+                "frame": {"kind": kind, "content": b64encode(json.dumps(content).encode()).decode()},
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["cursor"] == seq + 1
+
+    await stale(request())
+    await notify_backend(coordinator)
+    async with replica.stream("GET", f"/v1/batches/{batch_id}/follow", headers=CLIENT) as stream:
+        assert stream.status_code == 200
+        lines = stream.aiter_lines()
+        assert json.loads(await anext(lines))["state"] == "running"
+        await post(0, "edit-failure", {"theorem": "first", "assumed": []})
+
+        async def received(seq: int, kind: str) -> None:
+            async with asyncio.timeout(2):
+                frame = json.loads(await anext(lines))
+            assert frame["type"] == "scan-frame"
+            assert frame["input_key"] == input_key(name) and frame["attempt_token"] == point.attempt
+            assert frame["seq"] == seq and frame["cursor"] == seq + 1
+            assert frame["progress"]["frame"]["kind"] == kind
+
+        await received(0, "edit-failure")
+        await post(0, "edit-failure", {"theorem": "first", "assumed": []})
+        await post(1, "edit-point-ready", {"failure_index": 0, "handle": ordinary, "local_spec": True})
+        await received(1, "edit-point-ready")
+        await post(2, "edit-failure", {"theorem": "second", "assumed": ["first"]})
+        await received(2, "edit-failure")
+        await stale(request())
+        await post(3, "edit-point-ready", {"failure_index": 1, "handle": later, "local_spec": True})
+        await received(3, "edit-point-ready")
+
+    async with replica.stream("GET", f"/v1/batches/{batch_id}/follow?cursor=3", headers=CLIENT) as stream:
+        async with asyncio.timeout(2):
+            frame = json.loads(await anext(stream.aiter_lines()))
+        assert frame["cursor"] == 4 and frame["seq"] == 3
+
+    await stale(request(owner=spec("other checkout")))
+    await stale(request(later.replace(f"gen={point.deps}", f"gen={spec('unready')}")))
+    for handle in (ordinary, later):
+        admitted = await start_call(http, request(handle))
+        assert (await call_claim(http, "somewhere-else")).status_code == 204
+        response = await call_claim(http)
+        assert response.status_code == 200, response.text
+        grant = response.json()
+        assert grant["call_id"] == admitted and grant["source_attempt"] == point.attempt
+        assert grant["local_spec"] and not grant["off_host"]
+        assert grant["source_spec_sha256"] == spec(name) and grant["checkout"] == checkout
+        (await finish(http, admitted, grant["attempt_token"])).raise_for_status()
+    assert (await batch(http, batch_id))["state"] == "running"
+    record = result(
+        name,
+        "failed",
+        "proof",
+        proof_attempt="4EE47A86620A764F",
+        proof_source=f"{point.file} {point.deps}",
+    )
+    (await complete(http, point.attempt, record)).raise_for_status()
+    admitted = await start_call(http, request())
+    response = await call_claim(http)
+    assert response.json()["call_id"] == admitted
+    await finish(http, admitted, response.json()["attempt_token"])
+
+    if superseder == "build":
+        await claim_newer_build(http, spec("other checkout"))
+        admitted = await start_call(http, request())
+        response = await call_claim(http)
+        assert response.json()["call_id"] == admitted
+        await finish(http, admitted, response.json()["attempt_token"])
+        await claim_newer_build(http, checkout)
+    else:
+        source = b"newer edit"
+        file = sha256(source).hexdigest()
+        record = spec("record")
+        edit = await start_call(
+            http,
+            f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:seed\n"
+            f"action={input_key(seed.name)}\nattempt={seed.attempt}\ncheckout={checkout}\n"
+            f"record={record}\nfile={file}\nsource={source.hex()}\nprepare=false\n",
+        )
+        response = await call_claim(http, accept_edits=True)
+        grant = response.json()
+        assert grant["call_id"] == edit
+        for seq, kind, body in (
+            (0, "edit-build", {"input_key": input_key("edit"), "spec_sha256": spec("edit")}),
+            (
+                1,
+                "edit-result",
+                {
+                    "verdict": "failed",
+                    "file": file,
+                    "record": record,
+                    "action": input_key("edit"),
+                    "prepare": False,
+                    "detail": "failed",
+                    "execution_rows": "",
+                    "statistics": {"phases_ms": {}, "executions": 0},
+                },
+            ),
+        ):
+            response = await http.post(
+                f"{attempt_path(edit, grant['attempt_token'])}/frames/{seq}",
+                headers=WORKER,
+                json={"kind": kind, "content": b64encode(json.dumps(body).encode()).decode()},
+            )
+            response.raise_for_status()
+        (await finish(http, edit, grant["attempt_token"])).raise_for_status()
+
+    await stale(request())
+    await stale(request(ordinary))
 
 
 async def claim_newer_build(http: httpx.AsyncClient, checkout: str) -> None:
@@ -1309,6 +1447,8 @@ async def test_edit_target_with_unknown_capability_after_restart(
     kind: str,
     evidence: str,
 ) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     checkout = spec("checkout")
     point = await save_point(http, cache, "seed", checkout=checkout)
     worker = "source-worker" if kind == "ordinary" else "check-worker"
@@ -1318,6 +1458,7 @@ async def test_edit_target_with_unknown_capability_after_restart(
         assert lease.status_code == 200, lease.text
         assert (await finish(http, call_id, lease.json()["attempt_token"], "failed")).is_success
     restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    restarted.clock = coordinator.clock
     await restarted.record_startup()
     async with httpx.AsyncClient(
         transport=Settled(create_app(restarted, restarted.settings), restarted),
@@ -1964,6 +2105,16 @@ async def test_quiet_follow_uses_the_keepalive_interval(
         assert await anext(stream) is None
         async with asyncio.timeout(2):
             assert await anext(stream) is None
+
+
+async def test_build_follow_rejects_call_ids_with_retained_frames(http, point) -> None:
+    call_id = await start_call(http, point.request("build-follow"))
+    attempt = await take_call(http, call_id)
+    (await send_frame(http, call_id, attempt, 0)).raise_for_status()
+    (await finish(http, call_id, attempt)).raise_for_status()
+    assert (await http.get(f"/v1/batches/{call_id}/follow", headers=CLIENT)).status_code == 404
+    (await collect(http, call_id, 1)).raise_for_status()
+    assert (await http.get(f"/v1/batches/{call_id}/follow", headers=CLIENT)).status_code == 404
 
 
 @pytest.mark.parametrize("previous_image", [False, True], ids=["expiry", "rollback-expiry"])
@@ -2687,6 +2838,15 @@ with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
     if "invocation=wrapper-failure\\n" in request:
         emit("status", b'failed HOL exited before the solver finished\\nwrapper: could not start "HOL"\\n' + b'x' * 10000)
         sys.exit(1)
+    if "invocation=refused-replay" in request:
+        name = b"long\\0" + b"x" * 10000 if "invocation=refused-replay-long\\n" in request else b"ev_step_ok_initial_fmp"
+        emit("replay-us", b"12856433")
+        emit("refused", name)
+        emit("status", b"refused " + name)
+        sys.exit(0)
+    if "invocation=limit-status\\n" in request:
+        emit("status", b"limit")
+        sys.exit(0)
     if "invocation=lost-lease\\n" in request:
         def stopped(*_):
             emit("status", b"cancelled")
@@ -2772,15 +2932,27 @@ async def worker_claim(
     return claim
 
 
-async def test_worker_relays_failed_wrapper_detail_to_client(
+@pytest.mark.parametrize(
+    ("invocation", "detail"),
+    [
+        ("wrapper-failure", 'HOL exited before the solver finished\nwrapper: could not start "HOL"\n' + "x" * 10000),
+        ("refused-replay", "the replay stopped at the failed proof of ev_step_ok_initial_fmp"),
+        ("refused-replay-long", "the replay stopped at the failed proof of long\ufffd" + "x" * 10000),
+        ("limit-status", "the call driver ended with status limit"),
+    ],
+    ids=["wrapper-failure", "refused", "refused-long", "other-status"],
+)
+async def test_worker_relays_the_drivers_failure_detail_to_client(
     http: httpx.AsyncClient,
     replica: httpx.AsyncClient,
     point: Point,
     proof_call_driver: Releases,
     server: Server,
     tmp_path: Path,
+    invocation: str,
+    detail: str,
 ) -> None:
-    claim = await worker_claim(http, server, point.request("wrapper-failure"))
+    claim = await worker_claim(http, server, point.request(invocation))
     finish_path = f"{attempt_path(str(claim.call_id), str(claim.attempt_token))}/finish"
     oversized = await http.post(finish_path, json={"outcome": "failed", "detail": "x" * 8193}, headers=WORKER)
     assert oversized.status_code == 422
@@ -2798,11 +2970,9 @@ async def test_worker_relays_failed_wrapper_detail_to_client(
             Phases(),
             time.monotonic(),
         )
-        [tail] = await follow(http, str(claim.call_id))
+        *_, tail = await follow(http, str(claim.call_id))
         assert tail["state"] == tail["outcome"] == "failed"
-        assert tail["cursor"] == 0
-        expected = 'HOL exited before the solver finished\nwrapper: could not start "HOL"\n' + "x" * 10000
-        assert tail["detail"] == expected[:8192]
+        assert tail["detail"] == detail[:CALL_DETAIL_LIMIT]
         assert (await follow(replica, str(claim.call_id)))[-1] == tail
         path = f"/v1/calls/{claim.call_id}/follow"
         assert (await http.get(path)).status_code == 401

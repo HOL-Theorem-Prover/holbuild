@@ -5351,7 +5351,7 @@ async def test_a_failed_run_without_a_log_gives_its_detail_in_events(http: httpx
 async def test_a_failure_without_a_log_keeps_the_log_of_an_earlier_attempt(http: httpx.AsyncClient) -> None:
     batch_id = await submit(http, ["a"])
     token = await claim_named(http, "a")
-    assert (await complete(http, token, result("a", "failed", "memory"))).status_code == 200
+    assert (await complete(http, token, result("a", "failed", "memory", scan_log="3 7"))).status_code == 200
     token = await claim_named(http, "a", tier="high")
     draining = "the worker drained before exec-action finished"
     assert (await complete(http, token, result("a", "failed", "unavailable", detail=draining))).status_code == 200
@@ -5359,12 +5359,14 @@ async def test_a_failure_without_a_log_keeps_the_log_of_an_earlier_attempt(http:
     assert (action["state"], action["last_failure"], action["failure_detail"], action["log_sha256"]) == (
         "ready", "unavailable", draining, "a" * 64
     )
+    assert action["scan_log"] == {"primary_end": 3, "trailer_start": 7}
     # A success's log, or its lack of one, replaces it.
     token = await claim_named(http, "a", tier="high")
     built = f"holbuild-action-result-v1\nspec={spec('a')}\ninput-key={input_key('a')}\nstatus=built\nwall-ms=10\n"
     assert (await complete(http, token, built)).status_code == 200
     action = (await batch(http, batch_id))["actions"][0]
     assert (action["state"], action["last_failure"], action["log_sha256"]) == ("done", None, None)
+    assert "scan_log" not in action
 
 
 async def test_expired_run_attempt_fails_only_its_action(http: httpx.AsyncClient, coordinator: Coordinator) -> None:
@@ -5781,3 +5783,20 @@ async def test_a_request_that_raised_counts_as_a_500() -> None:
     with pytest.raises(RuntimeError):
         await CountResponses(failing, counts)({"type": "http", "method": "GET"}, None, None)  # type: ignore[arg-type]
     assert counts == {("GET", "-", 500): 1}
+
+
+async def test_scan_log_receipt_is_retained_with_the_failed_action(http: httpx.AsyncClient) -> None:
+    batch_id = await submit(http, ["a"])
+    token = await claim_named(http, "a")
+    assert (await complete(http, token, result("a", "failed", "proof", scan_log="3 7"))).status_code == 200
+    action = (await batch(http, batch_id))["actions"][0]
+    assert action["scan_log"] == {"primary_end": 3, "trailer_start": 7}
+    async with http.stream("GET", f"/v1/batches/{batch_id}/events", headers=CLIENT) as response:
+        events = [json.loads(line) async for line in response.aiter_lines() if line]
+    assert events[0]["scan_log"] == action["scan_log"]
+
+
+@pytest.mark.parametrize("bounds", ["-1 2", "8 7", "3 12", "0", "word 7"])
+def test_invalid_scan_log_receipt(bounds: str) -> None:
+    with pytest.raises(FormatError):
+        parse_result(result("a", "failed", "proof", scan_log=bounds))

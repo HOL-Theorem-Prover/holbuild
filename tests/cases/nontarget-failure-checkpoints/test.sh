@@ -6,6 +6,8 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/exec_action.sh
+source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
 # A theory that isn't a build target saves no checkpoint while it passes: no
 # deps heap, no theorem context.  When one of its proofs fails or times out
@@ -15,7 +17,14 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 tmpdir=$(make_temp_dir)
 server_pid=""
-trap 'cleanup_test_server "$tmpdir" "$server_pid" "$?"' EXIT
+worker_pid=""
+worker_pause=""
+cleanup() {
+  if [[ -n "$worker_pause" ]]; then touch "$worker_pause/release"; fi
+  cleanup_pids TERM "$worker_pid"
+  cleanup_test_server "$tmpdir" "$server_pid" "$1"
+}
+trap 'cleanup "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -166,23 +175,31 @@ require_grep "from: failed-prefix checkpoint in a2" "$tmpdir/after-timeout.log"
 
 # exec-action --share-heaps: A's spec names it a dependency of the target T.
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server"
-url=$remote_url
 worker_cache=$tmpdir/worker
-# worker NAME [TARGET]: exec-action of A's current spec, in a batch for
+# start_worker NAME TARGET [OPTIONS]: exec-action of A's current spec, in a batch for
 # TARGET (T, where A is a dependency), on a worker that holds nothing from
 # an earlier run.
-worker() {
-  local name=$1 target=${2:-TTheory} spec
-  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$url" action-spec --upload "$target") > "$tmpdir/$name.batch"
+start_worker() {
+  local name=$1 target=$2 spec
+  shift 2
+  (cd "$project" && "$HOLBUILD_BIN" --remote-cache "$remote_url" action-spec --upload "$target") > "$tmpdir/$name.batch"
   spec=$(action_field "$tmpdir/$name.batch" nontarget:ATheory 4)
   [[ -n "$spec" ]] || { cat "$tmpdir/$name.batch" >&2; exit 1; }
   rm -rf "$worker_cache"
   link_hol_toolchain_cache "$worker_cache"
-  set +e
-  HOLBUILD_CACHE=$worker_cache "$HOLBUILD_BIN" --remote-cache "$url" exec-action "$spec" --share-heaps \
-    --cache-limit-gb 1000 --result "$tmpdir/$name.result" > "$tmpdir/$name.log" 2>&1
-  worker_status=$?
-  set -e
+  HOLBUILD_CACHE=$worker_cache "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" \
+    exec-action "$spec" --share-heaps --cache-limit-gb 1000 --result "$tmpdir/$name.result" \
+    "$@" > "$tmpdir/$name.log" 2>&1 &
+  worker_pid=$!
+}
+finish_worker() {
+  worker_status=0
+  wait "$worker_pid" || worker_status=$?
+  worker_pid=""
+}
+worker() {
+  start_worker "$@"
+  finish_worker
 }
 expect_worker() {
   local name=$1 code=$2
@@ -199,32 +216,72 @@ expect_worker() {
 }
 # published HEADER: the remote cache's entries of that kind.
 published() { grep -lx "$1" "$tmpdir"/remote/ac/* 2>/dev/null || true; }
+standalone_manifest() {
+  local entry
+  entry=$(published holbuild-shared-failed-prefix-v1)
+  if [[ -n "$entry" ]]; then cat "$entry"; fi
+}
+
+# Either pause hook reaches the same gate, but only the deferred path
+# has written the failed result by then.
+pending_worker() {
+  local name=$1 spine_count=$2 before after
+  before=$(standalone_manifest)
+  worker_pause=$tmpdir/$name.pause
+  mkdir "$worker_pause"
+  HOLBUILD_TEST_PUBLISH_PAUSE=$worker_pause HOLBUILD_TEST_UPLOAD_PAUSE=$worker_pause \
+    start_worker "$name" TTheory --answer-before-upload
+  if ! wait_for_exec_action_marker "$worker_pause/reached" "$worker_pid"; then
+    echo "$name did not reach the publication gate" >&2
+    cat "$tmpdir/$name.log" >&2
+    exit 1
+  fi
+  require_file "$tmpdir/$name.result"
+  require_grep '^status=failed$' "$tmpdir/$name.result"
+  require_grep '^failure=proof$' "$tmpdir/$name.result"
+  require_grep '^publication=pending$' "$tmpdir/$name.result"
+  require_no_grep '^publication-scope=' "$tmpdir/$name.result"
+  require_no_file "$tmpdir/$name.result.published"
+  [[ "$(standalone_manifest)" == "$before" ]]
+  touch "$worker_pause/release"
+  finish_worker
+  worker_pause=""
+  expect_worker "$name" 1 "status=failed" "failure=proof"
+  require_grep '^ok$' "$tmpdir/$name.result.published"
+  after=$(standalone_manifest)
+  [[ "$after" != "$before" ]]
+  [[ $(awk '$2 == "spine" {n++} END {print n+0}' <<< "$after") == "$spine_count" ]]
+  [[ $(awk '$2 == "leaf" {n++} END {print n+0}' <<< "$after") == 1 ]]
+  [[ -z "$(published holbuild-shared-heap-v1)" ]]
+}
 
 write_a "ACCEPT_TAC TRUTH"
-worker share-pass
+worker share-pass TTheory
 expect_worker share-pass 0 "status=built"
 if [[ -n "$(published holbuild-shared-heap-v1)$(published holbuild-shared-failed-prefix-v1)" ]]; then
   echo "the passing dependency A shared a heap or checkpoint" >&2; exit 1
 fi
 
 write_a 'FAIL_TAC "shared failure"'
-worker share-fail
-expect_worker share-fail 1 "status=failed" "failure=proof"
-[[ -n "$(published holbuild-shared-failed-prefix-v1)" ]] || {
-  echo "the failing dependency A shared no failed prefix" >&2; cat "$tmpdir/share-fail.log" >&2; exit 1; }
-[[ -z "$(published holbuild-shared-heap-v1)" ]] || { echo "the failing dependency A shared a deps heap" >&2; exit 1; }
+pending_worker share-fail 0
+
+# The same failure restores the prefix and leaves it unchanged.
+worker share-repeat TTheory --answer-before-upload
+expect_worker share-repeat 1 "status=failed" "failure=proof"
+require_grep "from: failed-prefix checkpoint in a2" "$tmpdir/share-repeat.log"
+require_no_grep '^publication=' "$tmpdir/share-repeat.result"
+require_no_file "$tmpdir/share-repeat.result.published"
 
 # Resumed from that prefix, a later proof fails: the new prefix is published
 # with the chain under it, and the next worker resumes at the later proof.
 write_a "ALL_TAC >> ACCEPT_TAC TRUTH" 'FAIL_TAC "later failure"'
-worker share-chain
-expect_worker share-chain 1 "status=failed" "failure=proof"
+pending_worker share-chain 1
 require_grep "restored shared standalone failed_prefix checkpoint" "$tmpdir/share-chain.log"
 require_grep "from: failed-prefix checkpoint in a2" "$tmpdir/share-chain.log"
 require_grep "later failure" "$tmpdir/share-chain.log"
 
 write_a "ALL_TAC >> ACCEPT_TAC TRUTH" "ALL_TAC >> ACCEPT_TAC TRUTH"
-worker share-fixed
+worker share-fixed TTheory
 expect_worker share-fixed 0 "status=built"
 require_grep "restored shared standalone failed_prefix checkpoint" "$tmpdir/share-fixed.log"
 require_grep "from: failed-prefix checkpoint in a3" "$tmpdir/share-fixed.log"
@@ -240,7 +297,7 @@ indexes() { for f in $(grep -lx holbuild-shared-checkpoint-index-v1 "$tmpdir"/re
 before=$(indexes)
 # A new proof, so A isn't already in the cache; its deps heap is the same.
 write_a "ALL_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH"
-worker share-dep-pass
+worker share-dep-pass TTheory
 expect_worker share-dep-pass 0 "status=built"
 require_grep "restored shared" "$tmpdir/share-dep-pass.log"
 if [[ "$(indexes)" != "$before" ]]; then

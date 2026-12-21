@@ -19,6 +19,7 @@ from remote_exec.formats import ProofSource, WorkerKind, action_cache_key
 from . import call_queries as q
 from . import records as r
 from . import sql
+from .build_scan import BuildScan
 from .call_notifications import CallNotifications, CallWaiter, ReadyEdit
 from .call_placement import CALL_HOLD, CallPlacement
 from .call_protocol import (
@@ -284,6 +285,7 @@ class CallCoordinator:
         self._placement = CallPlacement(hosts, holds, clock, ordinary_allowed)
         self._producers = producers
         self._notifications = CallNotifications(engine, self._placement.edit_memory_available)
+        self.build_scan = BuildScan(engine, self._notifications)
         self._claim_timings = PendingClaimTimings()
         self._stale_submissions = 0
         self._edit_rejections: Counter[EditDecline] = Counter()

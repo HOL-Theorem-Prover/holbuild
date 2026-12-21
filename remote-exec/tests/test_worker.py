@@ -99,7 +99,7 @@ if [ -n "$HOLBUILD_FAKE_PUBLISH" ]; then
   for arg in "$@"; do [ "$previous" != --result ] || result=$arg; previous=$arg; done
   sleep 120 &
   child=$!
-  trap 'sleep 0.1; kill -0 "$child" || exit 1; kill "$child"; wait "$child" || true; sleep 3; echo published > "$HOLBUILD_FAKE_LOG.published"; printf "%s" "{INTERRUPTED}" > "$result.tmp"; mv "$result.tmp" "$result"; exit 1' TERM
+  trap 'sleep 0.1; kill -0 "$child" || exit 1; kill "$child"; wait "$child" || true; sleep 3; echo published > "$HOLBUILD_FAKE_LOG.published"; printf "%s" "${{HOLBUILD_FAKE_TERM_RECORD:-{INTERRUPTED}}}" > "$result.tmp"; mv "$result.tmp" "$result"; exit 1' TERM
   echo ready > "$HOLBUILD_FAKE_LOG.ready"
   wait
 fi
@@ -142,6 +142,11 @@ while [ "$#" -gt 0 ]; do
   fi
   # HOLBUILD_FAKE_RENAME_AFTER: write the result's temporary file that many seconds before renaming it
   if [ "$1" = --result ]; then
+    if [ -n "$HOLBUILD_FAKE_SCAN_FRAME" ]; then
+      printf '%s' "$HOLBUILD_FAKE_SCAN_FRAME" > "$2.scan-0.tmp"
+      mv "$2.scan-0.tmp" "$2.scan-0"
+      sleep 0.2
+    fi
     printf '%s' "${{HOLBUILD_FAKE_RECORD:-{RECORD}}}" > "$2.tmp"
     [ -z "$HOLBUILD_FAKE_RENAME_AFTER" ] || sleep "$HOLBUILD_FAKE_RENAME_AFTER"
     mv "$2.tmp" "$2"
@@ -342,6 +347,75 @@ def run_default_action(tmp_path: Path, server: Server) -> bool:
         Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
         Protection(None, None), claim(), Phases(),
     )
+
+
+@pytest.mark.parametrize("status", [503, 404, 422])
+def test_scanning_build_reports_result_when_frame_endpoint_is_unavailable(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    stage_release(tmp_path, server, "0.15.92")
+    server.specs[SPEC] += "option scan-failures=5\n"
+    server.build_frame_status = status
+    record = RECORD.replace("status=built\n", "status=failed\nfailure=proof\n")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
+    monkeypatch.setenv("HOLBUILD_FAKE_SCAN_FRAME", f"edit-failure\t{'a' * 64}\t{'b' * 64}\t{{}}")
+    monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "0.5")
+
+    def result_written() -> None:
+        args = logs[1].read_text().split()
+        wait_for_file(Path(args[args.index("--result") + 1]))
+
+    server.build_frame_answering = result_written
+    # Let an unbounded retry eventually escape so a regression fails instead of hanging the suite.
+    recovery = threading.Timer(15, lambda: setattr(server, "build_frame_status", 200))
+    recovery.start()
+    try:
+        run_one(
+            Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), replace(claim(), batch_id="scan-batch"), Phases(),
+        )
+        assert server.completed == [record]
+        assert server.build_frame_posts == 1 and server.build_frame_status == status
+    finally:
+        recovery.cancel()
+        recovery.join()
+
+
+@pytest.mark.parametrize("wake_on", ["result", "drain"])
+def test_scanning_build_frame_retry_wakes_before_the_backoff(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, wake_on: str,
+) -> None:
+    stage_release(tmp_path, server, "0.15.92")
+    server.specs[SPEC] += "option scan-failures=5\n"
+    server.build_frame_status = 503
+    record = RECORD.replace("status=built\n", "status=failed\nfailure=proof\n")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
+    monkeypatch.setenv("HOLBUILD_FAKE_SCAN_FRAME", f"edit-failure\t{'a' * 64}\t{'b' * 64}\t{{}}")
+    monkeypatch.setenv("HOLBUILD_FAKE_RENAME_AFTER", "1.5")
+    monkeypatch.setattr(runner, "COMPLETE_RETRY_DELAYS", (10.0, 10.0))
+    coordinator = Coordinator(server.url, "w")
+    answered = threading.Event()
+    server.build_frame_answering = answered.set
+    def drain_after_refusal() -> None:
+        if answered.wait(5):
+            time.sleep(0.5)
+            coordinator.drain.request()
+    drain_thread = threading.Thread(target=drain_after_refusal) if wake_on == "drain" else None
+    if drain_thread is not None:
+        drain_thread.start()
+    start = time.monotonic()
+    try:
+        run_one(
+            coordinator, worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), replace(claim(), batch_id="scan-batch"), Phases(),
+        )
+        assert server.completed == [record] and server.build_frame_posts == 1
+        assert time.monotonic() - start < 8
+    finally:
+        if drain_thread is not None:
+            drain_thread.join()
 
 
 @contextlib.contextmanager
@@ -767,14 +841,16 @@ def test_sigterm_kills_descendants_that_ignore_term_and_repeated_signals_do_not_
 
 
 @pytest.mark.parametrize("share_heaps", [False, True])
-@pytest.mark.parametrize("stop", ["drain", "lease-loss"])
+@pytest.mark.parametrize(("stop", "scan"), [("drain", False), ("lease-loss", False), ("drain", True)])
 def test_an_interrupted_action_publishes_its_checkpoints_and_reports_its_log(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, stop: str,
-    share_heaps: bool,
+    share_heaps: bool, scan: bool,
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_PUBLISH", "1")
+    scan_log = "scan-log=4 8\n" if scan else ""
+    monkeypatch.setenv("HOLBUILD_FAKE_TERM_RECORD", INTERRUPTED + scan_log)
     with running_worker(tmp_path, server, "0", *(["--share-heaps"] if share_heaps else [])) as process:
         wait_for_file(Path(f"{logs[1]}.ready"))
         if stop == "drain":
@@ -785,7 +861,7 @@ def test_an_interrupted_action_publishes_its_checkpoints_and_reports_its_log(
         if stop == "lease-loss":
             process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
-    assert server.completed == ([f"{DRAINED}{LOG}\n"] if stop == "drain" else [INTERRUPTED])
+    assert server.completed == ([f"{DRAINED}{LOG}\n{scan_log}"] if stop == "drain" else [INTERRUPTED])
 
 
 def test_the_result_is_reported_before_exec_action_exits_and_a_lost_lease_then_stops_nothing(

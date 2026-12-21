@@ -60,13 +60,19 @@ def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried
         assert timings == transport, timings
         return
     if release_verdict is not None:
-        persistence = ["checked_index"]
+        probe_copy = {"probe_state_remote", "probe_state_manifest"}
+        events = {row.event for row in timings}
         if release_verdict == "failed":
             persistence = ["edit_spec_local", "probes_ready", "checked_index", "edit_spec_remote"]
-        required = ["verdict", *persistence, "probe_state_remote", "edit_publication", "action_unlocked", "post_result_tail"]
+            assert probe_copy.isdisjoint(events), timings
+        else:
+            assert release_verdict == "passed", release_verdict
+            persistence = ["checked_index", "probe_state_remote", "edit_spec_remote"]
+            assert probe_copy <= events, timings
+        required = ["verdict", *persistence, "edit_publication", "action_unlocked", "post_result_tail"]
         intervals = [next(row for row in timings if row.event == event) for event in required]
         assert all(left.end_us <= right.start_us for left, right in zip(intervals, intervals[1:])), timings
-        assert any(row.event == "probe_state_manifest" for row in timings), timings
+        _, = (row for row in timings if row.event == "edit_spec_remote")
         return
     hydrate, = (row for row in timings if row.event == "hydrate")
     staged, = (row for row in timings if row.event == "hydblobs" and hydrate.contains(row))
@@ -1118,6 +1124,10 @@ assert "holbuild goal 1 of 2:" not in scan_reports[-1]["goal_log"], scan_reports
 assert scan["handles"]
 assert scan_points == ["failed", "scan-failed", "scan-failed"], scan_points
 
+SCRIPT.write_bytes(scan_source + additional)
+scan_spec = action_specs("--probes-may-follow", "--scan-failures", "5", "--goal-differences", "BTheory")["editcheck:BTheory"]
+assert scan["registered"] == {"input_key": scan_spec.action, "spec_sha256": scan_spec.spec}
+
 ordinary_source = (scan_source + additional).replace(
     b'FAIL_TAC "first scanned failure"', b"(fn goal => (first_checked := true; simp[] goal))",
 ).replace(
@@ -1125,7 +1135,12 @@ ordinary_source = (scan_source + additional).replace(
     b'(fn goal => if !first_checked then FAIL_TAC "ordinary second failure" goal '
     b'else FAIL_TAC "reused diagnostic assumption" goal)',
 )
-ordinary_edit = edit(ordinary_source, b, "scan", previous=scan_source + additional)
+SCRIPT.write_bytes(ordinary_source)
+ordinary_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+SCRIPT.write_bytes(scan_source + additional)
+ordinary_edit = edit(ordinary_source, scan_spec, "scan", previous=scan_source + additional)
+assert ordinary_edit["registered"] == {"input_key": ordinary_spec.action, "spec_sha256": ordinary_spec.spec}
+SCRIPT.write_bytes(ORIGINAL)
 assert ordinary_edit["verdict"] == "failed" and "ordinary second failure" in ordinary_edit["detail"], ordinary_edit
 
 diagnostic = f'\nval _ = print "Cannot find file {scan_objects}/CTheory.ui\\n";\n'.encode()
@@ -1194,12 +1209,29 @@ for script, seed, reason, evidence in (
     assert stopped["scan_stop"] == reason, stopped
     assert stopped["additional_failures"] == delayed_reports[1:], stopped
 
-rejected_spec = subprocess.run(
-    [BINARY, "--remote-cache", REMOTE, "action-spec", "--upload", "--scan-failures", "5", "BTheory"],
-    cwd=PROJECT, capture_output=True, text=True, timeout=30,
-)
-assert rejected_spec.returncode == 1 and "fleet batch protocol" in rejected_spec.stderr, rejected_spec
-assert not any(line.startswith("action ") for line in rejected_spec.stdout.splitlines()), rejected_spec
+scan_specs = action_specs("--scan-failures", "5", "BTheory")
+assert "editcheck:BTheory" in scan_specs, scan_specs
+
+# A marked ordinary seed can carry a tool cache. The failed edit must
+# retain its seed's tools and report the scan rather than decline.
+SCRIPT.write_bytes(ORIGINAL)
+tool_seed = action_specs("--probes-may-follow", "--tool-cache", "scan-tools", "BTheory")["editcheck:BTheory"]
+build(tool_seed, "scan", expected=1)
+tool_reports = []
+tool_source = scan_source.replace(
+    b"val first_checked =",
+    b'val _ = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");\nval first_checked =',
+) + additional
+tool_scan = edit(tool_source, tool_seed, "scan", request_extra=b"scan_failures=5\n",
+                 on_failure=tool_reports.append)
+assert tool_scan["verdict"] == "failed" and tool_scan["scan_stop"] == "end_of_file", tool_scan
+assert [report["theorem"] for report in tool_reports] == ["edited", "another", "last"], tool_reports
+assert tool_scan["additional_failures"] == tool_reports[1:], tool_scan
+tool_spec = Seed(tool_scan["registered"]["input_key"], tool_scan["registered"]["spec_sha256"])
+assert b"option tool-cache=scan-tools" in (CAS / tool_spec.spec).read_bytes()
+tool_result = ROOT / "tool-scan-ordinary.result"
+build(tool_spec, "scan", expected=4, options=("--scan-frames", "--result", str(tool_result)))
+assert "detail=scan-failures excludes a persistent tool cache for ordinary builds" in tool_result.read_text()
 
 
 # The checked theorem's suffix timing survives in the next revision.

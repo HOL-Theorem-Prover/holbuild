@@ -41,6 +41,14 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
     fun with_ahead f = (Mutex.lock ahead_mutex; (f () before Mutex.unlock ahead_mutex)
                         handle e => (Mutex.unlock ahead_mutex; raise e))
     fun wait_for_plan_gate () = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_PLAN_GATE"
+    fun matching_fast_keys input_key plan keys =
+      case HolbuildBuildPlan.root_nodes plan of
+          [root] =>
+            if not (null (HolbuildBuildPlan.generated_source_owners plan)) then NONE
+            else
+              let val computed = keys ()
+              in if HolbuildBuildPlan.input_key_for computed root = input_key then SOME computed else NONE end
+        | _ => NONE
     fun plan_ahead input_key () =
       let
         val _ = wait_for_plan_gate ()
@@ -48,19 +56,9 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
           (planning_ahead := true; plan_build_with true before planning_ahead := false)
           handle e => (planning_ahead := false; raise e)
         fun settle () =
-          case HolbuildBuildPlan.root_nodes plan of
-              [root] =>
-                let val keys = keys ()
-                in
-                  if null (HolbuildBuildPlan.generated_source_owners plan) andalso
-                     HolbuildBuildPlan.input_key_for keys root = input_key
-                  then settled_ahead :=
-                         SOME (Scheduling.start_settled_check
-                                 (Scheduling.remote_restore_options true build_options) tc project plan
-                                 keys toolchain_key jobs [input_key] [])
-                  else ()
-                end
-            | _ => ()
+          Option.app (fn keys => settled_ahead := SOME (Scheduling.start_settled_check
+            (Scheduling.remote_restore_options true build_options) tc project plan
+            keys toolchain_key jobs [input_key] [])) (matching_fast_keys input_key plan keys)
       in
         with_ahead (fn () => if !plan_dropped then () else settle ());
         planned
@@ -84,18 +82,41 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
         val recording = TheoryActions.start_in_background
                           (fn () => HolbuildToolchain.time_phase "remote_exec.record_pending" record)
         val done = ref []
-        val {result, logs, seen, misfit} =
-          (HolbuildRemoteExec.while_followed url batch_id (fn () =>
-             HolbuildRemoteBuildFollow.collect url batch_id
-               {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore})
-           before ignore (#wait recording ()))
+        val scanning = isSome (#scan_failures spec)
+        val outcome =
+          (let
+             val scan_sources =
+               if not scanning then NONE
+               else
+                 (let val (({plan, ...}, _, keys), _) = #wait planning ()
+                  in
+                    if isSome (matching_fast_keys (#input_key ready) plan keys) then
+                      SOME (fn key => if key = #input_key ready then SOME (#script ready) else NONE)
+                    else NONE
+                  end
+                  handle Thread.Interrupt => raise Thread.Interrupt
+                       | e => (HolbuildResubmit.note_decline "planning failed";
+                               ignore (HolbuildRemoteExec.cancel url batch_id);
+                               HolbuildRemoteExec.unregister (); raise e))
+           in
+             (if scanning andalso not (isSome scan_sources) then
+                (ignore (HolbuildRemoteExec.cancel url batch_id);
+                 HolbuildRemoteExec.unregister (); NONE)
+              else SOME (HolbuildRemoteExec.while_followed url batch_id (fn () =>
+                HolbuildRemoteBuildFollow.collect url batch_id
+                  {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore,
+                   scan_sources = scan_sources})))
+             before ignore (#wait recording ())
+           end)
           handle e => (#stop recording (); #stop spans (); drop_ahead (#stop planning); raise e)
-        val collected = {result = result, logs = logs, seen = seen, misfit = misfit, done = !done}
+        val collected = Option.map (fn {result, logs, seen, misfit} =>
+          {result = result, logs = logs, seen = seen, misfit = misfit, done = !done}) outcome
         (* Matching recorded inputs let a terminal proof failure report before planning. *)
         val _ =
-          case result of
-              (HolbuildRemoteExec.Failed (reason, [{input_key, kind, log_sha256 = SOME sha, ...}]),
-               progress as {built = 0, ...}) =>
+          case outcome of
+              SOME {result =
+                (HolbuildRemoteExec.Failed (reason, [{input_key, kind, log_sha256 = SOME sha, scan_log, ...}]),
+                 progress as {built = 0, ...}), ...} =>
                 (* A source the cone check rehashed may differ from
                    what .holbuild/command-sources holds, as when it went
                    back to the record's content after another build saw
@@ -110,7 +131,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                     val error =
                       HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
                         WorkerInputs.spec_proof_failure project spec (#script ready) (fn () => #1 (#wait spans ()))
-                          {kind = kind, log_sha256 = sha})
+                          {kind = kind, log_sha256 = sha, scan_log = scan_log})
                       handle Thread.Interrupt => raise Thread.Interrupt | _ => NONE
                     val package = #package spec
                     val path = #path (#source spec)
@@ -138,7 +159,8 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
       in
         #stop spans ();
         (* An interrupt must still cancel a batch whose follow did not see it end. *)
-        if HolbuildRemoteBuildFollow.batch_running result then HolbuildRemoteExec.register url batch_id else ();
+        Option.app (fn {result, ...} =>
+          if HolbuildRemoteBuildFollow.batch_running result then HolbuildRemoteExec.register url batch_id else ()) outcome;
         (collected, planning)
       end
 
@@ -149,9 +171,12 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
 
     (* Keep registration until the cancel answers. *)
     fun cancel_fast batch_id =
-      if still_running (#result o #1) fast_followed
-      then (ignore (HolbuildRemoteExec.cancel url batch_id); HolbuildRemoteExec.unregister ())
-      else ()
+      case fast_followed of
+          SOME (NONE, _) => ()
+        | _ =>
+            if still_running #result (Option.mapPartial #1 fast_followed)
+            then (ignore (HolbuildRemoteExec.cancel url batch_id); HolbuildRemoteExec.unregister ())
+            else ()
     fun decline reason no_batch =
       case fast_batch of
           SOME batch_id => (HolbuildResubmit.note_decline reason; cancel_fast batch_id)
@@ -178,7 +203,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
     val started = with_ahead (fn () => !settled_ahead before settled_ahead := NONE)
   in
     case (confirmed, fast_followed) of
-        (SOME _, SOME (collected, _)) =>
+        (SOME _, SOME (SOME collected, _)) =>
           (initial, confirmed, SOME collected, started)
       | _ =>
           (Option.app (fn {settled, ...} => ignore (settled ())) started;

@@ -394,8 +394,15 @@ with a block of them (the line `holbuild probe-points:`, the handles, the line
 and upload that log, and the client prints the handles from the logs of the
 targets that ran and of a failed proof; a marked target whose log or block is
 missing fails the build instead of building locally. A worker keeps the first
-16 MiB and last 48 MiB of a log over 64 MiB. The proof timing rows and probe
-handles share a 47 MiB footer limit. The worker fails the marked action if the
+16 MiB and last 48 MiB of a log over 64 MiB. For a failure scan it
+instead reserves the scan summary and proof footer, retains as much of the
+log ending at the first failure as fits, and uses any spare room for the
+final log tail. To leave room for that diagnostic, the retained scan
+summary keeps a prefix of whole additional-failure rows (up to 8 MiB on
+marked builds, 47 MiB otherwise, reduced to reserve the first diagnostic). It preserves the stop reason and reports
+`additional_failures_omitted` in JSON if any rows were omitted from the
+summary. This retention limit does not change the live failure and ready-point events.
+The proof timing rows and probe handles share a 47 MiB footer limit. The worker fails the marked action if the
 footer would exceed that limit. A marked build refuses
 `--no-checkpoint-saves`, `--skip-proof-steps`, the tracing kernel, `--attach`
 and `--detach`, a target that is not pure and a target outside the proof scope, and fails when the analysis of a theory's proofs is unavailable.
@@ -684,11 +691,13 @@ Local and fleet calls can replay to a proof visit, a declaration boundary or the
 end of a checked revision. An unsaved handle replays its location. Replay returns
 any new state generations it saves, which later calls can open directly.
 
-On a local build with both `--probes-may-follow` and `--scan-failures`, use
+On a build with both `--probes-may-follow` and `--scan-failures`, use
 `--json` to receive a `point_ready` event once each callable failure
 state is installed. The event contains the complete `handle` and the
 zero-based `failure_index` for the theory's `proof_failure` events.
-A local call can use the handle as soon as the event arrives.
+A call can use the handle as soon as the event arrives. Fleet events also
+identify the batch, action input key and attempt token. Fleet calls at
+these points must supply the checkout of the scanning build.
 
 Later failures have `kind=scan-failed` handles. Their states live on the
 host that ran the scan and are usable only by `holbuild call`. A newer
@@ -1517,7 +1526,7 @@ holbuild build --skip-checkpoints MyTheory
   `BV_DECIDE_TAC` (a bit-vector decision procedure that calls an external SAT
   solver), matched the same way, get twice the timeout (5 seconds at the 2.5
   second default).
-- `--scan-failures SECONDS` lets local `build` and `run-theory` report more failures
+- `--scan-failures SECONDS` lets `build` and `run-theory` report more failures
   after an ordinary theorem proof fails. The budget starts at the first
   failure and includes its normal diagnostic and checkpoint save. Later
   failures list which failed theorems they assumed. After the first failure,
@@ -1530,9 +1539,12 @@ holbuild build --skip-checkpoints MyTheory
   recorded as provenance. JSON builds emit
   `proof_failure` events as failures are found. The final failure includes
   `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
-  to scan when a pipelined attempt fails. The fleet batch protocol does
-  not carry this option, so `build --remote-exec` and `action-spec` reject it.
-  Local builds and sessions reject combinations with `--tool-cache` and
+  to scan when a pipelined attempt fails. Fleet builds with the option
+  receive live failure and point-ready events through the batch follow
+  stream. Ordinary shared-checkpoint publication retains eligible states saved
+  before the first failure was assumed. The attached final verdict comes from
+  the retained scan log even if the client omits the scan option.
+  Builds and sessions reject combinations with `--tool-cache` and
   `--tool-cache-dir` to keep the scan from writing to a persistent tool cache.
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
   `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them
@@ -2882,13 +2894,16 @@ The next such build first computes from the record alone the action
 it would send, checking the record's files and directories with `stat` as the
 plan record does, hashing the script, and analysing it again when its hash
 moved. When it can, this fast path uploads the action's spec, script and
-scratch inputs and sends its batch before planning, and follows it at once.
+scratch inputs and sends its batch before planning. It follows the batch
+at once unless failure scanning is enabled, when it first checks the full plan
+against the submitted inputs before streaming scan events.
 Up to four of those files of at most 64 KiB each also ride inline in the
 batch, and the worker takes them from the coordinator instead of the remote
 cache. A coordinator that refuses the batch with a client error, as an older
 one does, gets the batch sent again without them, once. A coordinator too busy
 to take it (429) gets no second send: the build takes the full path.
-For an unmarked build, when the theory's proof fails there and the batch built nothing else, the
+For an unmarked build without failure scanning, when the theory's proof fails
+there and the batch built nothing else, the
 build reports the failure from the record alone, as a local build would,
 without planning or restoring anything; it plans as usual when
 `.holbuild/command-sources` doesn't know the theory yet. The plan, and the

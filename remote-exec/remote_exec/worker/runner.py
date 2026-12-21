@@ -22,6 +22,7 @@ from remote_exec.formats import (
     POST_RESULT_SECONDS,
     AheadParent,
     DepsHeapReport,
+    ProofSource,
     parse_deps_heap_report,
     parse_result,
     sanitize_detail,
@@ -30,7 +31,7 @@ from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
 from .admission import AdmissionWait
-from .client import COORDINATOR_ERRORS, Claim, Coordinator
+from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Claim, Coordinator
 from .directory_watch import IN_CREATE, IN_MOVED_TO, DirectoryWatch
 from .lifecycle import Drain, DrainStopped, stop_group
 from .preparation_trace import WorkerTrace, now_us
@@ -136,7 +137,7 @@ class Lease:
         with self.checking:
             if not self.lost.is_set() and not self.completing.is_set() and time.monotonic() >= self.expires:
                 print("lease ran out without a renewal; stopping the action", file=sys.stderr)
-                self._lose()
+                self.lose()
         return self.lost.is_set()
 
     def _beat(self) -> None:
@@ -171,7 +172,7 @@ class Lease:
                 # A heartbeat that crossed the posted result finds its token spent: the lease ended as it should.
                 if not self.completing.is_set():
                     print("lease lost; stopping the action", file=sys.stderr)
-                    self._lose()
+                    self.lose()
                 break
             delivered_drain |= draining
             with self.checking:
@@ -197,7 +198,7 @@ class Lease:
                     break
                 drain.heartbeat_wake.wait()
 
-    def _lose(self) -> None:
+    def lose(self) -> None:
         self.lost.set()
         self.stop_renewing()
         self.coordinator.drain.wake.set()
@@ -559,7 +560,7 @@ def exec_action_command(
     args: argparse.Namespace, holbuild: str, version: str, spec: str, result: str, max_heap_mb: int | None,
     ahead_parents: Sequence[AheadParent], *, pipeline: bool = False, last_host: bool = False,
     spec_file: str | None = None, checkout: str | None = None, cone_records: bool = False,
-    blob_files: Sequence[str] = (),
+    blob_files: Sequence[str] = (), scan_frames: bool = False,
 ) -> list[str]:
     release = tuple(map(int, version.split(".")))
     command = [holbuild, "--remote-cache", args.remote_cache]
@@ -570,6 +571,8 @@ def exec_action_command(
     if release >= MIN_FREE_FLOOR_RELEASE:
         command += ["--cache-min-free-gb", str(args.cache_min_free_gb)]
     command += ["--result", result]
+    if scan_frames:
+        command.append("--scan-frames")
     if spec_file is not None:
         command += ["--spec-file", spec_file]
     if args.share_heaps:
@@ -757,7 +760,7 @@ def _start_action(
         exec_action_command(
             args, holbuild, version, spec, result, max_heap_mb, claim.ahead_parents,
             pipeline=claim.pipeline, last_host=claim.last_host, spec_file=spec_file,
-            checkout=claim.checkout, blob_files=blob_files,
+            checkout=claim.checkout, blob_files=blob_files, scan_frames=head.scan_failures,
             cone_records=LEGACY_MANIFESTS.records(env.get("HOLBUILD_CACHE")) and args.cone_records,
         ),
         env=env, starting=starting,
@@ -768,6 +771,59 @@ def _start_action(
         stop_group(process)
         raise
     return _StartedAction(process, memory, result, stepped, cooperate_dir)
+
+
+def _post_scan_frames(result: str, seq: int, lease: Lease, claim: Claim, memory: ActionMemory) -> int | None:
+    drain = lease.coordinator.drain
+    while not lease.check() and memory.detail is None and drain.remaining() > 0:
+        path = f"{result}.scan-{seq}"
+        try:
+            with open(path, "rb") as file:
+                tag, source, deps, content = file.read().split(b"\t", 3)
+        except FileNotFoundError:
+            break
+        if tag == b"edit-failure":
+            kind = "edit-failure"
+        elif tag == b"edit-point-ready":
+            kind = "edit-point-ready"
+        else:
+            raise ValueError("invalid build scan frame")
+        proof_source = ProofSource(source.decode("ascii"), deps.decode("ascii"))
+        retry = 0
+        retry_at = 0.0
+        while not lease.check() and memory.detail is None and drain.remaining() > 0:
+            if retry_at > 0:
+                drain.wake.clear()
+                if os.path.exists(result) or memory.process.poll() is not None or drain.stop.is_set():
+                    return None
+                delay = retry_at - time.monotonic()
+                if delay > 0:
+                    drain.wake.wait(min(delay, drain.remaining(), POLL_SECONDS))
+                    continue
+            timeout = min(5.0, lease.expires - time.monotonic(), drain.remaining())
+            if timeout <= 0:
+                continue
+            try:
+                status = lease.coordinator.build_frame(claim, seq, proof_source, kind, content, timeout)
+            except COORDINATOR_ERRORS as error:
+                if os.path.exists(result) or memory.process.poll() is not None:
+                    print(f"build scan frame {seq} could not be posted ({error}); reporting the result",
+                          file=sys.stderr)
+                    return None
+                retry_at = time.monotonic() + COMPLETE_RETRY_DELAYS[retry]
+                retry = min(retry + 1, len(COMPLETE_RETRY_DELAYS) - 1)
+                print(f"build scan frame {seq} could not be posted ({error}), retrying", file=sys.stderr)
+                continue
+            if status == 409:
+                lease.lose()
+                return None
+            if status != 200:
+                print(f"coordinator refused build scan frame {seq}: HTTP {status}; abandoning progress",
+                      file=sys.stderr)
+                return None
+            seq += 1
+            break
+    return seq
 
 
 def _watch_action(
@@ -791,6 +847,7 @@ def _watch_action(
     withdrawal_started = False
     # Pending keeps the action lock and the coordinator's host hold until the upload ends.
     pending = told_published = False
+    scan_seq = 0 if lease.spec_head is not None and lease.spec_head.scan_failures else None
 
     try:
         while True:
@@ -805,6 +862,8 @@ def _watch_action(
             if published_outline and os.path.exists(outline_withdrawn):
                 withdrawal_started = True
                 threading.Thread(target=lease.withdraw_outline, args=(outline_report,), daemon=True).start()
+            if scan_seq is not None and reported is None:
+                scan_seq = _post_scan_frames(result, scan_seq, lease, claim, memory)
             if process.poll() is not None or memory.detail is not None:
                 break
             if reported is None:
@@ -818,6 +877,8 @@ def _watch_action(
                     )
                     outline_report.start()
                 if (record := read_result(result)) is not None:
+                    if scan_seq is not None:
+                        scan_seq = _post_scan_frames(result, scan_seq, lease, claim, memory)
                     now = time.monotonic()
                     if cooperate_dir is None:
                         phases.add("exec", now - stepped)
@@ -900,6 +961,8 @@ def _watch_action(
     if reported is not None:
         print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
         return reported
+    if scan_seq is not None and not lost and not drained_out:
+        _post_scan_frames(result, scan_seq, lease, claim, memory)
     return _late_result(
         action, claim, drain, lease, report, lost=lost or (refusal is not None and lease.check()),
         drained_out=drained_out, refusal=refusal,
@@ -946,8 +1009,12 @@ def _late_result(
     record = read_result(action.result)
     if drained_out:
         unavailable = failed_record(spec, "unavailable", "the worker's drain deadline passed before exec-action finished")
-        log = next((line for line in (record or "").splitlines() if line.startswith("log=")), None)
-        return unavailable if log is None else f"{unavailable}{log}\n"
+        lines = (record or "").splitlines()
+        log = next((line for line in lines if line.startswith("log=")), None)
+        if log is None:
+            return unavailable
+        scan_log = next((line for line in lines if line.startswith("scan-log=")), None)
+        return f"{unavailable}{log}\n" + (f"{scan_log}\n" if scan_log is not None else "")
     if refusal is not None and not lost:
         failure = "unavailable"
         if record is not None:

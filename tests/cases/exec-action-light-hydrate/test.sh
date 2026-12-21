@@ -338,6 +338,9 @@ for phase in write hit; do
   expect_exec_action "fill-$phase" 1 "status=failed" "failure=proof"
   exec_action_phases "fill-$phase" | grep -qx "cone$phase:1"
 done
+hydrated fill-write 2 0
+exec_action_phases fill-write | grep -qx 'cachewalkbloblocaln:2'
+require_no_grep '^phase-ms=.*cachewalkpeak:' "$tmpdir/fill-write.result"
 
 # If a nonportable remote read loses to a valid local publication, the
 # successful retry contributes no hint and the cone can be written.

@@ -163,7 +163,7 @@ fun command_text "build" =
     \  --proof-scope root|all (default: root)\n\
     \  --tactic-timeout SECONDS\n\
     \  --scan-failures SECONDS\n\
-    \      Continue a failed local proof check for diagnostics within SECONDS\n\
+    \      Continue a failed proof check for diagnostics within SECONDS\n\
     \      of its first failure. The build still fails and exports no theory.\n\
     \      Cannot be combined with --tool-cache.\n\
     \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\
@@ -393,7 +393,7 @@ fun command_text "build" =
     \  holbuild --remote-cache URL [GLOBAL OPTIONS] exec-action SPEC-SHA256\n\
     \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\
     \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host] [--checkout ID]\n\
-    \      [--answer-before-upload] [--cone-records] [--inline-log]\n\
+    \      [--answer-before-upload] [--cone-records] [--inline-log] [--scan-frames]\n\
     \      [--result FILE] [--spec-file FILE] [--blob-file FILE ...]\n\
     \      [--ahead-parent INPUT_KEY:SPEC-SHA256 ... [--ahead-wait-seconds N]]\n\
     \  holbuild [GLOBAL OPTIONS] exec-action --sweep-only\n\
@@ -440,11 +440,12 @@ fun command_text "build" =
     \                     per checkout, so checkouts building the same theory\n\
     \                     keep their own.\n\
     \--answer-before-upload\n\
-    \                     With --share-heaps, a failed action that left a failed\n\
-    \                     prefix on the deps heap it restored puts it in the\n\
-    \                     host store and record, writes its result with\n\
-    \                     publication=pending, and only then uploads it. With\n\
-    \                     --result FILE, FILE.published then says ok or failed.\n\
+    \                     With --share-heaps, a failed action can write its\n\
+    \                     result with publication=pending before uploading a\n\
+    \                     saved checkpoint. It stages deps-backed checkpoints\n\
+    \                     on the host before the result and adds standalone\n\
+    \                     prefixes to the host store after upload.\n\
+    \                     With --result FILE, FILE.published says ok or failed.\n\
     \--cone-records       Keep and use the host's per-cone records of a light\n\
     \                     check's dependency cutoff. Only for a worker that\n\
     \                     holds CACHE/action-locks/legacy-manifests.lock while\n\
@@ -457,6 +458,7 @@ fun command_text "build" =
     \--inline-log         A proof, tactic-timeout, script or timeout failure\n\
     \                     whose log is at most 64 KiB also carries the log, as\n\
     \                     hex, in its result record (log-inline=).\n\
+    \--scan-frames        Write running failure scan frames beside --result.\n\
     \--ahead-parent INPUT_KEY:SPEC-SHA256\n\
     \                     Load ahead of this parent, a dependency of the theory\n\
     \                     that another worker is still building from SPEC-SHA256:\n\

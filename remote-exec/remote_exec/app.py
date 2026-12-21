@@ -28,6 +28,7 @@ from remote_exec.call_work import PreparationUpdate
 from remote_exec.coordinator import (
     DATABASE_UNAVAILABLE,
     ActionStatus,
+    BuildScanProgress,
     CallClaim,
     CallError,
     CallFinish,
@@ -349,11 +350,33 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
 
     @app.get("/v1/batches/{batch_id}/events", dependencies=client)
     async def events(batch_id: UUID) -> StreamingResponse:
-        first = await coordinator.changes(batch_id, 0)
+        return await batch_events(batch_id, scan_cursor=None)
+
+    @app.get("/v1/batches/{batch_id}/follow", dependencies=client)
+    async def follow_build(batch_id: UUID, cursor: Cursor = 0) -> StreamingResponse:
+        return await batch_events(batch_id, scan_cursor=cursor)
+
+    async def batch_events(batch_id: UUID, *, scan_cursor: int | None) -> StreamingResponse:
+        first = (
+            await coordinator.changes(batch_id, 0)
+            if scan_cursor is None
+            else await coordinator.changes(batch_id, 0, build_only=True)
+        )
         if first is None:
             raise HTTPException(404, f"no batch {batch_id}")
 
         async def lines() -> AsyncIterator[str]:
+            cursor = scan_cursor
+
+            async def scan_frames() -> AsyncIterator[str]:
+                nonlocal cursor
+                if cursor is None:
+                    return
+                while page := await coordinator.calls.build_scan.page(batch_id, cursor):
+                    for frame in page:
+                        cursor = frame.cursor
+                        yield frame.model_dump_json() + "\n"
+
             # Each read gets only the actions written since the last one, maybe some again, so `seen` drops repeats.
             seen: dict[str, ActionStatus] = {}
             # The actions last sent held, read again each time so that the end of a hold, which writes nothing to
@@ -364,8 +387,16 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
             last_line = last_read = time.monotonic()
             # Reads in hand, a token bucket: it refills one every events_poll_seconds, up to events_burst.
             credit = settings.events_burst - 1.0
-            with coordinator.watch(batch_id) as written:
+            watch_scan = (
+                coordinator.calls.build_scan.watch(batch_id) if cursor is not None else contextlib.nullcontext()
+            )
+            with coordinator.watch(batch_id) as written, watch_scan as scan_written:
                 while True:
+                    if scan_written is not None:
+                        scan_written.clear()
+                        async for frame in scan_frames():
+                            yield frame
+                            last_line = time.monotonic()
                     for action in actions:
                         if seen.get(action.input_key) != action:
                             seen[action.input_key] = action
@@ -381,6 +412,11 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                     # Read again once this process wrote to the batch, as soon as the bucket holds a read, or after
                     # events_fallback_seconds, for other processes' writes.
                     while True:
+                        if scan_written is not None and scan_written.is_set():
+                            scan_written.clear()
+                            async for frame in scan_frames():
+                                yield frame
+                                last_line = time.monotonic()
                         now = time.monotonic()
                         # A blank line, which clients skip, keeps a proxy from closing a quiet stream as idle; also
                         # between reads that take longer than the keepalive, such as failing ones.
@@ -394,11 +430,23 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
                         if now >= read_at:
                             break
                         wait = min(read_at, last_line + settings.events_keepalive_seconds) - now
-                        if written.is_set():
-                            await asyncio.sleep(wait)
+                        if scan_written is None:
+                            if written.is_set():
+                                await asyncio.sleep(wait)
+                            else:
+                                with contextlib.suppress(TimeoutError):
+                                    await asyncio.wait_for(written.wait(), wait)
                         else:
-                            with contextlib.suppress(TimeoutError):
-                                await asyncio.wait_for(written.wait(), wait)
+                            # Scan notifications have no relation to the batch's reread credit.
+                            waits = [asyncio.create_task(scan_written.wait())]
+                            if not written.is_set():
+                                waits.append(asyncio.create_task(written.wait()))
+                            try:
+                                await asyncio.wait(waits, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+                            finally:
+                                for task in waits:
+                                    task.cancel()
+                                await asyncio.gather(*waits, return_exceptions=True)
                     written.clear()
                     now = time.monotonic()
                     credit = max(0.0, min(float(settings.events_burst),
@@ -610,6 +658,12 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         if not await renew_worker_lease(attempt_token, body, arrived, call_work=True):
             raise CallError("lease_revoked", 409)
         return CallHeartbeat(lease_s=settings.lease_seconds, stop=stop)
+
+    @app.post("/v1/build-work/{batch_id}/{attempt_token}/frames/{seq}", dependencies=worker)
+    async def build_frame(
+        batch_id: UUID, attempt_token: UUID, body: BuildScanProgress, seq: int = PathParameter(ge=0, le=MAX_PG_INT),
+    ) -> CursorAck:
+        return CursorAck(cursor=await coordinator.calls.build_scan.append(batch_id, attempt_token, seq, body))
 
     @app.post("/v1/call-work/{call_id}/{attempt_token}/frames/{seq}", dependencies=worker)
     async def call_frame(

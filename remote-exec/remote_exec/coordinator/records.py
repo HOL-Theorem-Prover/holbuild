@@ -455,6 +455,7 @@ class BurstSample(BaseModel):
 class BatchSnapshot(BaseModel):
     state: str
     failure: str | None
+    check_mark: str | None
     xmin: str
 
 

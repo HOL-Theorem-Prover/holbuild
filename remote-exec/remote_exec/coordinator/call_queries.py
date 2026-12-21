@@ -12,6 +12,11 @@ __all__ = [
     "APPEND_FRAME",
     "ATTEMPT_EXISTS",
     "BATCH_END",
+    "BUILD_PAGE",
+    "BUILD_FRAME_CURSOR",
+    "LOCK_BUILD_SCAN_BATCH",
+    "LOCK_BUILD_SCAN_ATTEMPT",
+    "STORE_BUILD_SCAN",
     "CALLS_READY",
     "CARRIER_END",
     "CHANNEL",
@@ -232,7 +237,6 @@ _build_anchor = (
 _scan = sa.bindparam("scan", type_=r.boolean)
 _checkout = sa.bindparam("checkout", type_=r.string)
 _reference = sa.bindparam("point", type_=r.string) + "." + sa.bindparam("generation", type_=r.string)
-FIND_ANCHOR = _build_anchor.where(~_scan, _source_record == _source)
 _edit_theory = r.action_theory == sa.bindparam("theory", type_=r.string)
 FIND_EDIT_SEED = _build_anchor.where(
     _edit_theory, sa.func.jsonb_extract_path_text(_source_record, "file", type_=r.string).is_not(None)
@@ -263,7 +267,8 @@ _superseded_edit = (
         ).join(_new_batch, _new_id == r.alias_column(_new_attempt, r.attempt_batch))
     )
     .where(
-        r.alias_column(_new_attempt, r.attempt_locality) == r.attempt_locality,
+        r.alias_column(_new_attempt, r.attempt_locality)
+        == sa.case((_is_call, r.attempt_locality), else_=sa.literal(EDIT_LOCALITY_PREFIX) + r.attempt_locality),
         _new_leased >= r.batch_created,
         _new_id != r.batch_id,
         sa.tuple_(_new_created, _new_leased) > sa.tuple_(r.batch_created, r.attempt_leased),
@@ -278,7 +283,10 @@ _superseded_build = (
     .select_from(_new_attempt.join(_new_batch, _new_id == r.alias_column(_new_attempt, r.attempt_batch)))
     .where(
         r.alias_column(_new_attempt, r.attempt_locality)
-        == sa.func.substr(r.attempt_locality, len(EDIT_LOCALITY_PREFIX) + 1),
+        == sa.case(
+            (_is_call, sa.func.substr(r.attempt_locality, len(EDIT_LOCALITY_PREFIX) + 1)),
+            else_=r.attempt_locality,
+        ),
         r.alias_column(_new_attempt, r.attempt_class) == "build",
         _new_leased >= r.batch_created,
         sa.tuple_(_new_created, _new_leased) > sa.tuple_(r.batch_created, r.attempt_leased),
@@ -321,6 +329,81 @@ _superseded_by_peer = (
     .correlate(r.actions, r.attempts, r.batches)
     .exists()
 )
+# Retain progress by attempt without changing the ordinary proof receipt.
+_build_scan_key = sa.cast(_token, r.string) + "/scan"
+_build_scan = _control[_build_scan_key]
+_build_point_ready = sa.func.coalesce(sa.func.jsonb_exists(_build_scan["ready"], _reference), False)
+_build_attempt_live = sa.select(r.lease_token).where(r.lease_token == _token, r.lease_expiry > sa.func.now()).exists()
+_build_attempt_failed = r.attempt_outcome.in_(("proof", "tactic-timeout"))
+_build_scan_valid = sa.and_(
+    _build_scan["source"] == _source,
+    r.batch_checkout == _checkout,
+    r.attempt_host.is_not(None),
+    (_build_attempt_live & (r.batch_state == "running")) | _build_attempt_failed,
+    ~_superseded_edit,
+    ~_superseded_build,
+    ~_superseded_by_peer,
+)
+FIND_ANCHOR = _build_anchor.add_columns(
+    sa.case((_build_point_ready, r.batch_id)).label("probe_source"),
+    _build_point_ready.label("point_ready"),
+).where(
+    sa.case(
+        (_build_point_ready, _build_scan_valid),
+        else_=~_scan & (_source_record == _source),
+    ),
+)
+
+LOCK_BUILD_SCAN_BATCH = (
+    sa.select(r.batch_id)
+    .where(
+        r.batch_id == _id,
+        r.batch_state == "running",
+        r.batch_mark.is_distinct_from(ACTIVE),
+        r.batch_mark.is_distinct_from(COLLECTED),
+    )
+    .with_for_update(of=r.batches, key_share=True)
+)
+# Keep the action lookup keyed even when the planner underestimates running actions.
+_scan_action = (
+    sa.select(_build_scan["source"].label("source"), r.action_state)
+    .where(r.action_batch == r.attempt_batch, r.action_key == r.attempt_key)
+    .correlate(r.attempts)
+    .offset(0)
+    .lateral()
+)
+LOCK_BUILD_SCAN_ATTEMPT = (
+    sa.select(r.attempt_key, _scan_action.c.source)
+    .select_from(r.leases.join(r.attempts, r.attempt_token == r.lease_token).join(_scan_action, sa.true()))
+    .where(
+        r.lease_batch == _id,
+        r.lease_token == _token,
+        r.lease_expiry > sa.func.now(),
+        r.attempt_class == "build",
+        _scan_action.c.state == "running",
+    )
+    .with_for_update(of=r.leases)
+)
+STORE_BUILD_SCAN = (
+    r.actions.update()
+    .where(r.action_batch == _id, r.action_key == sa.bindparam("action", type_=r.string))
+    .values(
+        display_timings=sa.func.coalesce(_control, sa.func.jsonb_build_object()).op("||")(
+            sa.func.jsonb_build_object(
+                _build_scan_key,
+                sa.func.jsonb_build_object(
+                    "source",
+                    _source,
+                    "ready",
+                    sa.func.coalesce(_build_scan["ready"], sa.cast(sa.literal("[]"), JSONB())).op("||")(
+                        sa.cast(sa.bindparam("ready", type_=r.string), JSONB())
+                    ),
+                ),
+            )
+        )
+    )
+)
+
 _edit_scan = _control["edit_scan"]
 _point_ready = sa.func.coalesce(sa.func.jsonb_exists(_edit_scan["ready"], _reference), False)
 _edit_action = sa.bindparam("action", type_=r.string)
@@ -528,6 +611,17 @@ PAGE = (
     .select_from(_call.outerjoin(_page, sa.true()))
     .where(r.batch_id == _id, _is_call)
     .order_by(_page.c.cursor)
+)
+BUILD_FRAME_CURSOR = sa.select(
+    _existing_cursor.label("previous_cursor"),
+    sa.select(sa.func.coalesce(sa.func.max(_position), 0)).where(_call_id == _id).scalar_subquery().label("cursor"),
+)
+BUILD_PAGE = (
+    sa.select(_position, _attempt, _sequence, _frame, r.attempt_key.label("input_key"))
+    .select_from(_results.join(r.attempts, r.attempt_token == _attempt))
+    .where(_call_id == _id, _position > _cursor)
+    .order_by(_position)
+    .limit(PAGE_SIZE)
 )
 COLLECT_FRAMES = _results.delete().where(_call_id == _id)
 MARK_COLLECTED = r.batches.update().where(r.batch_id == _id).values(check_mark=COLLECTED)

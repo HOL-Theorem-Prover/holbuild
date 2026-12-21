@@ -1059,6 +1059,7 @@ expect_exec_action u-seed 1 "status=failed" "failure=proof"
 standalone=$(standalone_entry)
 [[ -n "$standalone" ]] || { echo "u-seed published no standalone failed prefix" >&2; exit 1; }
 standalone_key=${standalone##*/}
+standalone_seed=$(awk '$2 == "leaf" { print $1 }' "$standalone")
 cp "$standalone" "$tmpdir/control/ac-stale-$standalone_key"
 cp "$standalone" "$tmpdir/control/ac-stale-next-$standalone_key"
 rm -f "$tmpdir/control/no-cache-gets"
@@ -1070,6 +1071,10 @@ worker u-advance "$shared_url" "$shared" "$spec_u" --share-heaps
 expect_exec_action u-advance 1 "status=failed" "failure=proof"
 resumed u-advance "failed-prefix checkpoint in u2" "standalone failed_prefix checkpoint"
 require_grep '^deps-heap=remote$' "$tmpdir/u-advance.result"
+standalone_spine=$(awk '$2 == "spine" { print }' "$standalone")
+standalone_first_leaf=$(awk '$2 == "leaf" { print $1 }' "$standalone")
+[[ "$standalone_spine" == "$standalone_seed spine "* ]] || {
+  echo "u-advance did not share the original standalone heap as its only spine" >&2; exit 1; }
 [[ "$(grep -cx "$standalone_key" "$tmpdir/control/no-cache-gets")" -ge 1 ]] || {
   echo "u-advance did not revalidate the standalone failed-prefix manifest" >&2; exit 1; }
 
@@ -1086,6 +1091,17 @@ u_repeat_steps=$(restored_steps u-repeat)
 }
 [[ "$(grep -cx "$standalone_key" "$tmpdir/control/no-cache-gets")" -ge 2 ]] || {
   echo "u-repeat did not revalidate the advanced standalone failed-prefix manifest" >&2; exit 1; }
+
+write_u 'ALL_TAC >> ALL_TAC >> FAIL_TAC "standalone second advance"'
+export_u second VTheory
+forget_local
+worker u-second "$shared_url" "$shared" "$spec_u" --share-heaps
+expect_exec_action u-second 1 "status=failed" "failure=proof"
+resumed u-second "failed-prefix checkpoint in u2" "standalone failed_prefix checkpoint"
+[[ "$(restored_steps u-second)" == "$u_repeat_steps" ]]
+[[ "$(awk '$2 == "spine" { print }' "$standalone")" == "$standalone_spine" ]]
+standalone_second_leaf=$(awk '$2 == "leaf" { print $1 }' "$standalone")
+[[ -n "$standalone_second_leaf" && "$standalone_second_leaf" != "$standalone_first_leaf" ]]
 
 # A proof that timed out from a shared failed prefix is not resumed from it
 # again with the same inputs, on any worker; an edited proof still is.
@@ -1154,3 +1170,21 @@ resumed u-with-heap "deps-loaded checkpoint" "deps-loaded heap"
 require_no_grep 'restored shared standalone failed_prefix checkpoint' "$tmpdir/u-with-heap.log"
 u_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/u-with-heap.result")"
 require_grep '^holbuild checkpoint kind=theorem_context ' "$u_log"
+
+# A diagnostic continuation cannot replace the ordinary failed prefix.
+# A worker with no local states resumes the first proof after a scanning
+# action has reported a second failure.
+write_t 'T /\ (2 = 2)' 'FAIL_TAC "scan first failure"' 'FAIL_TAC "scan second failure"'
+export_t scan --scan-failures 10
+forget_local
+worker scan "$shared_url" "$shared" "$spec_t" --share-heaps --scan-frames
+expect_exec_action scan 1 "status=failed" "failure=proof"
+require_grep "scan first failure" "$tmpdir/scan.log"
+require_grep "scan second failure" "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/scan.result")"
+write_t 'T /\ (2 = 2)' 'REFL_TAC' 'FAIL_TAC "scan second failure"'
+export_t scan-resume
+forget_local
+worker scan-resume "$shared_url" "$shared" "$spec_t" --share-heaps
+expect_exec_action scan-resume 1 "status=failed" "failure=proof"
+resumed scan-resume "failed-prefix checkpoint in t3" "failed_prefix checkpoint"
+require_grep "scan second failure" "$tmpdir/scan-resume.log"
