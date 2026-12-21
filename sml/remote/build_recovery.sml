@@ -72,9 +72,10 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     fun note_runs batch_logs (seen : (string, HolbuildRemoteBuildFollow.observed_action) Redblackmap.dict) =
       let
         fun keep_run (key, _) =
-          if Redblackmap.inDomain (seen, key) then
-            (HolbuildBuildExecTheoryCache.forget_remote_run key; false)
-          else true
+          case Redblackmap.peek (seen, key) of
+              NONE => true
+            | SOME {state = "done", log = SOME _, ...} => false
+            | SOME _ => (HolbuildBuildExecTheoryCache.forget_remote_run key; false)
       in
         runs := List.filter keep_run (!runs) @
                 List.mapPartial (fn (key, log) =>

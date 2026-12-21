@@ -97,6 +97,8 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
     fun proof_failed reason failures separate spans early restore_finished_logs later =
       let
         val _ = HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ reason ^ "\n")
+        val log_error = (restore_finished_logs (); NONE)
+          handle Scheduling.MissingMarkedLog reason => SOME (Base.Error reason)
         val needs_local = ref false
         fun diagnose (failure as {input_key, kind, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
           case node_with_input_key input_key of
@@ -138,7 +140,8 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                   fun without_log () =
                     let val e = Base.Error (missing_log ^ ": " ^ name ^ " (" ^ kind ^ ")")
                     in
-                      if remote_only then (needs_local := true; e)
+                      if Option.isSome log_error then e
+                      else if remote_only then (needs_local := true; e)
                       else if is_proof then
                         (warn_log ("; building " ^ name ^ " locally");
                          (HolbuildStatus.reporting_finished_only (fn () => build_theory_locally name);
@@ -154,9 +157,11 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                      | NONE => without_log (),
                    Option.isSome previous andalso not (HolbuildStatus.json_mode ()))
                 end
-        val _ = restore_finished_logs ()
         val diagnosed = map diagnose failures
-        val later_errors = later ()
+        val later_errors =
+          case log_error of
+              NONE => later ()
+            | SOME e => [("remote build logs", e)]
         fun report (SOME identity, _, e, _) =
               HolbuildStatus.report_remote_failure identity (Scheduling.build_failure e)
           | report (NONE, _, _, _) = ()

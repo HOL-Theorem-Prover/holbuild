@@ -561,7 +561,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                       in
                         if proof_failure then
                           proof_failed reason failures separate (#spans failure_spans) early
-                            restore_finished deferred_errors
+                            (fn () => restore_finished_logs true) deferred_errors
                         else
                           (restore_finished ();
                            List.app (report_failed_log separate) failures;

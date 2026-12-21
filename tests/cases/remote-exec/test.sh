@@ -716,7 +716,12 @@ for mode in fallback remote-only; do
   require_grep '"event":"node_failed".*"target":"CTheory".*"kind":"memory"' "$tmpdir/$failure_case.log"
   require_grep 'reported no log hash for required theory rx:BTheory' "$tmpdir/$failure_case.log"
 done
-rm "$state/missing-log-hash" "$state/memory-failure" "$state/keep-going" "$project/src/CScript.sml"
+rm "$state/memory-failure"
+write_theories failed-batch-hashless-proof
+run failed-batch-hashless-proof 1 --json build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory CTheory
+require_grep '"event":"node_failed".*"target":"CTheory".*"theorem":"c_thm"' "$tmpdir/failed-batch-hashless-proof.log"
+require_grep 'reported no log hash for required theory rx:BTheory' "$tmpdir/failed-batch-hashless-proof.log"
+rm "$state/missing-log-hash" "$state/keep-going" "$project/src/CScript.sml"
 write_theories cut
 
 # With --remote-only, a HOL toolchain that no cache holds is an error (exit
@@ -1237,15 +1242,15 @@ cmp "$tmpdir/deferred-parent.log" "$project/.holbuild/logs/current/rxk/ATheory/b
 rm "$state/$first.events"
 
 # A parent executed in the first wave may be needed again after a cache miss
-# in a deferred wave. Its log survives a retry that stops or is cached.
-for retry in stopped cached; do
+# in a deferred wave. A cache hit or a second build has its own attribution.
+for retry in stopped cached rebuilt; do
   write_cutoff "deferred-$retry" one "$a2"$'\nTheorem deferred_'"$retry"$'_thm: T\nProof\n  simp[]\nQED'
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   first=b$((n + 1))
   deferred=b$((n + 2))
   replacement=b$((n + 3))
   {
-    declare -f action_field record_action
+    declare -f action_field record_action result_log_hash
     printf 'state=%q\nfirst=%q\ndeferred=%q\nreplacement=%q\nstopped_sha=%q\nretry=%q\n' \
       "$state" "$first" "$deferred" "$replacement" "$stopped_sha" "$retry"
     cat <<'SH'
@@ -1255,13 +1260,17 @@ test -n "$key"
 if [[ -f $state/$replacement.batch ]]; then
   test "$(action_field "$state/$replacement.batch" rxk:ATheory 2)" = "$key"
   {
-    if [[ $retry == cached ]]; then
-      record_action "$key" rxk:ATheory done null "" '{"rebuilt":0}'
+    if [[ $retry == stopped ]]; then
+      record_action "$key" rxk:ATheory cancelled '"deadline"' "$stopped_sha"
+    else
+      if [[ $retry == cached ]]; then
+        record_action "$key" rxk:ATheory done null "" '{"rebuilt":0}'
+      else
+        record_action "$key" rxk:ATheory done null "$(result_log_hash "$state/result-$key")" '{"rebuilt":1}'
+      fi
       key=$(action_field "$state/$replacement.batch" rxk:CTheory 2)
       test -n "$key"
-      record_action "$key" rxk:BTheory cancelled '"deadline"' ""
-    else
-      record_action "$key" rxk:ATheory cancelled '"deadline"' "$stopped_sha"
+      record_action "$key" rxk:CTheory cancelled '"deadline"' ""
     fi
     printf '%s\n' '{"type":"batch","state":"failed","failure":"deadline: still running after 12 h"}'
   } > "$state/$replacement.events"
@@ -1274,15 +1283,20 @@ fi
 SH
   } > "$state/on-submit"
   cutoff_case="client-cutoff-deadline-$retry"
-  if [[ $retry == cached ]]; then
-    run "$cutoff_case" 75 --json build --remote-exec "$coordinator" --remote-only --probes-may-follow ATheory CTheory
-    require_grep 'remote rxk:ATheory: cached' "$tmpdir/$cutoff_case.log"
-    require_grep '"event":"node_finished".*"target":"ATheory"' "$tmpdir/$cutoff_case.log"
-    require_no_grep '"event":"node_finished".*"target":"ATheory".*"built_remotely":true' "$tmpdir/$cutoff_case.log"
-  else
+  if [[ $retry == stopped ]]; then
     run "$cutoff_case" 75 build --remote-exec "$coordinator" --remote-only CTheory
     require_grep 'the deferred parent stopped at the deadline' "$tmpdir/$cutoff_case.log"
     cmp "$tmpdir/deferred-parent.log" "$project/.holbuild/logs/remote/$stopped_sha.log"
+  else
+    run "$cutoff_case" 75 --json build --remote-exec "$coordinator" --remote-only --probes-may-follow ATheory CTheory
+    if [[ $retry == cached ]]; then
+      require_grep 'remote rxk:ATheory: cached' "$tmpdir/$cutoff_case.log"
+      require_grep '"event":"node_finished".*"target":"ATheory"' "$tmpdir/$cutoff_case.log"
+      require_no_grep '"event":"node_finished".*"target":"ATheory".*"built_remotely":true' "$tmpdir/$cutoff_case.log"
+    else
+      require_grep_count 2 'remote rxk:ATheory: done' "$tmpdir/$cutoff_case.log"
+      require_grep '"event":"node_finished".*"target":"ATheory".*"built_remotely":true' "$tmpdir/$cutoff_case.log"
+    fi
   fi
   require_grep 'early cutoff reused 0 of [12] deferred theories' "$tmpdir/$cutoff_case.log"
   require_grep 'resubmitting' "$tmpdir/$cutoff_case.log"
