@@ -174,7 +174,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
          check_failed_point_timing=False, goal_differences=False, on_registered=lambda: None, request_extra=b"",
          on_failure=None, on_point=None, on_prepare=None, prepare=True, *, check_hydrate_retry=False,
-         check_release_order=False):
+         check_release_order=False, claim_order=None):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -196,6 +196,9 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                "HOLBUILD_COMMAND_RECORD": str(work / "command.json"), "TMPDIR": str(WORKER_TMP)}
         if on_prepare is not None:
             env["HOLBUILD_REMOTE_EDIT_PREPARATION"] = "1"
+        if claim_order is not None:
+            created, leased = claim_order
+            env["HOLBUILD_REMOTE_EDIT_ORDER"] = f"{created} {leased}"
         if on_point is not None:
             env["HOLBUILD_EDIT_POINT_READY"] = "1"
         else:
@@ -321,6 +324,7 @@ assert replacement != first_parent
 parent.write_bytes(first_parent)
 build(b, expected=1)
 
+
 def replay_preparation(offer, cache, work_root=ROOT):
     with tempfile.TemporaryDirectory(dir=work_root, prefix="preparation-") as directory:
         work = Path(directory)
@@ -362,7 +366,7 @@ def replay_preparation(offer, cache, work_root=ROOT):
 
 def exercise_preparation():
     slow = b'''val length = String.size;
-val (prepared_tools, prepared_scratch) = let
+val (prepared_tools, prepared_scratch, preparation_data) = let
   val input = TextIO.openIn "BScript.sml"
   val full = TextIO.inputAll input
   val _ = TextIO.closeIn input
@@ -373,7 +377,7 @@ in
   then OS.Process.sleep (Time.fromMilliseconds 160)
   else raise Fail "incomplete source";
   if SysWord.andb (mode, 0wx1ff) = 0wx124 then () else raise Fail "writable scratch input";
-  (valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR"), scratch)
+  (valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR"), scratch, Word8Array.array (128 * 1024 * 1024, 0w42))
 end;
 
 val _ =
@@ -394,12 +398,25 @@ val _ =
                             "--scratch-input", str(scratch), "BTheory")["editcheck:BTheory"]
         build(seed, "prepare", expected=1)
         build(seed, "prepare-cold", expected=1)
-        accepted = edit(checked, seed, "prepare", previous=previous, on_prepare=offers.append)
+        created = time_ns() // 1000
+        accepted = edit(checked, seed, "prepare", previous=previous, on_prepare=offers.append,
+                        claim_order=(created, created))
         edit(checked, seed, "prepare-cold", previous=previous, on_prepare=offers.append, prepare=False)
         assert offers, accepted
         offer, = offers
+        late_offers = []
+        late = edit(checked + b"\n(* previous edit retried late *)\n", seed, "prepare", previous=previous,
+                    on_prepare=late_offers.append, claim_order=(created - 1, time_ns() // 1000))
+        assert late["verdict"] == "passed" and not late_offers, (late, late_offers)
+        remote_exec = Path(os.environ["HOLBUILD_ROOT"]) / "remote-exec"
+        subprocess.run(
+            ["uv", "run", "--frozen", "--project", str(remote_exec),
+             "python", str(Path(__file__).with_name("real_preparation.py")),
+             BINARY, REMOTE, str(PROJECT), str(ROOT / "prepare"), CHECKOUT, json.dumps(offer)],
+            env={**os.environ, "PYTHONPATH": str(remote_exec)}, check=True, timeout=90,
+        )
         scratch_fs = Path("/dev/shm")
-        if not (scratch_fs.is_dir() and os.access(scratch_fs, os.W_OK)):
+        if not (scratch_fs.is_dir() and os.access(scratch_fs, os.W_OK) and shutil.disk_usage(scratch_fs).free >= 256 << 20):
             scratch_fs = ROOT
         evidence = replay_preparation(offer, "prepare", scratch_fs)
         _, state, _, boundary = evidence[0].split()
@@ -415,11 +432,29 @@ val _ =
         assert resumed["used_state"] in retained, (resumed, evidence)
         assert resumed["verdict"] == from_dependencies["verdict"] == "failed", (resumed, from_dependencies)
         assert resumed["goal_log"] == from_dependencies["goal_log"]
+        cold_replay = from_dependencies["statistics"]["phases_ms"]["replay"]
+        prepared_replay = resumed["statistics"]["phases_ms"]["replay"]
+        assert cold_replay >= 150 and cold_replay - prepared_replay >= 150, (cold_replay, prepared_replay)
         after = checked + b"\n(* retain the earlier state in a new source family *)\n"
         carried = edit(after, spec, "prepare", previous=edited, prepare=False)
         assert carried["verdict"] == "passed", carried
         used = edit(edited, Seed(carried["action"], seed.spec), "prepare", previous=after, prepare=False)
         assert used["used_state"] == resumed["used_state"], (resumed, used)
+
+        # Fill the declaration evidence before the unchanged slow declaration runs.
+        cap = b'''val _ = HolbuildProbePoints.declaration_row
+  (fn () => [CharVector.tabulate (16 * 1024 * 1024, fn _ => #"x")]);
+'''
+        capped = checked.replace(slow, cap + slow)
+        SCRIPT.write_bytes(capped)
+        capped_seed = action_specs("--probes-may-follow", "--tool-cache", "prepare",
+                                   "--scratch-input", str(scratch), "BTheory")["editcheck:BTheory"]
+        capped_edit = capped.replace(b"Theorem first:\n  T", b"Theorem first:\n  F")
+        result = edit(capped_edit, capped_seed, "prepare-cold", previous=capped, prepare=False)
+        assert result["verdict"] == "failed" and "used_state" not in result, result
+        capped_replay = result["statistics"]["phases_ms"]["replay"]
+        assert capped_replay >= 150, result["statistics"]
+        print(f"edit replay after declaration evidence cap: {capped_replay} ms")
     finally:
         SCRIPT.write_bytes(ORIGINAL)
         if before is not None:
@@ -726,6 +761,7 @@ previous_manifest = local_entry.read_bytes()
 passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below, check_failed_point_timing=True)
 assert passed["verdict"] == "passed", passed
 assert passed["statistics"]["executions"] == 1, passed
+assert [len(part) for part in passed["used_state"].split(".")] == [64, 64], passed
 assert passed["registered"] == {"input_key": passing_spec.action, "spec_sha256": passing_spec.spec}
 assert passed["publication"]["status"] == "ready", passed
 passing_entry = ROOT / "remote" / "ac" / cache_key(passing_spec.action)
@@ -1225,3 +1261,57 @@ assert partial == PASSED.index(b"Theorem edited:"), untimed
 replay_preparation(offer, "prepare-timing")
 kept = [line.split() for line in index.read_text().splitlines() if line.startswith("context ")]
 assert any(int(row[2]) > len(PASSED) for row in kept), kept
+
+
+def exercise_edited_proof_replay():
+    prefix = b"(fn goal => (OS.Process.sleep (Time.fromMilliseconds 160); ALL_TAC goal))"
+    previous = PASSED.replace(b"ALL_TAC >> simp[]", prefix + b" >> simp[]")
+    changed = previous.replace(b'>> simp[]', b'>> FAIL_TAC "late edited tactic"')
+    SCRIPT.write_bytes(previous)
+    try:
+        seed = action_specs("--probes-may-follow", "--skip-checkpoints", "BTheory")["editcheck:BTheory"]
+        build(seed, "replay-prefix")
+        result = edit(changed, seed, "replay-prefix", previous=previous, prepare=False)
+        assert result["verdict"] == "failed" and "late edited tactic" in result["detail"], result
+        assert "used_state" not in result and result["statistics"]["executions"] == 3, result
+        replay = result["statistics"]["phases_ms"]["replay"]
+        print(f"edit replay including unchanged tactic: {replay} ms", flush=True)
+        assert replay >= 150, result["statistics"]
+    finally:
+        SCRIPT.write_bytes(ORIGINAL)
+
+
+exercise_edited_proof_replay()
+
+
+def exercise_scan_replay_without_save_wait():
+    build(b, "replay-prefix", expected=1)
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix="scan-save-") as directory, ThreadPoolExecutor(1) as thread:
+        pause = Path(directory)
+        variable = "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE"
+        os.environ[variable] = directory
+        try:
+            reports = []
+            scanned = thread.submit(
+                edit, ORIGINAL + additional, b, "replay-prefix", prepare=False,
+                request_extra=b"scan_failures=5\n", on_failure=reports.append,
+            )
+            try:
+                deadline = monotonic() + 10
+                while not (pause / "reached").exists() and not scanned.done() and monotonic() < deadline:
+                    sleep(0.01)
+                assert (pause / "reached").exists(), "first scanned failure did not reach its forked save"
+                sleep(1.2)
+            finally:
+                (pause / "release").touch()
+            result = scanned.result()
+        finally:
+            del os.environ[variable]
+    assert result["verdict"] == "failed" and result["scan_stop"] == "end_of_file", result
+    assert [row["theorem"] for row in reports] == ["edited", "another", "last"], reports
+    replay = result["statistics"]["phases_ms"]["replay"]
+    print(f"edit replay with a paused scan save: {replay} ms", flush=True)
+    assert replay < 1000, result["statistics"]
+
+
+exercise_scan_replay_without_save_wait()

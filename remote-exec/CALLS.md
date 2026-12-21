@@ -153,6 +153,11 @@ worker. An unclaimed edit expires after that window. A worker's
 memory refusal also ends the edit with `unavailable`. Clients can use the
 ordinary build path in these cases.
 
+A fresh ordinary host report carries the charge of a held preparation
+lease separately from measured `mem_available`. An edit may claim below the
+memory floor if reclaiming the lease could bring it up to the floor.
+The worker checks actual headroom when admitting the edit.
+
 The receipt contains `call_id`, `state` and `outcome` (as in the follow tail),
 the accepted edit `verdict`, the registered `input_key` and `spec_sha256`,
 the saved-state `target_host` and the `answering_host` of the accepted
@@ -164,6 +169,29 @@ expiry or end. Receipts remain available after collection until batch retention
 expires. The receipt also includes `ready_at`, `saver_hold_end_at`,
 `saver_released_at` and optional `detail`. An admission refusal records
 the reason and ends the hold without leasing work.
+
+The `preparation` object reports `state`, `worker_seconds`, `reason` and
+`retained`. Its state is `none`, `queued`, `running`, `finished` or
+`stopped`. The worker offers preparation with holbuild 0.15.92 and later
+drivers, which participate in the shared memory handoff. A preparation that
+exceeds the worker's process-tree anonymous memory cap stops with reason
+`memory_cap`. The worker also stops preparation at the request's wall deadline
+or when it cannot deliver running reports before they expire. The report
+route returns HTTP 204 only for a stored update. It returns HTTP 409
+when the call already has a terminal report or the update is stale.
+After a deadline or report expiry, the last queued or running state stays
+visible for up to ten seconds while the worker reports final accounting.
+If no terminal report arrives in that time, the receipt shows a stop with
+the latest available accounting. A later terminal report can update it.
+Each retained context has a `file`, `host`, `bytes`
+and stable `state` ID.
+
+`used_state` gives the ID of the selected saved state, with `resumed_host`
+when known. A declaration-end context uses a digest. A failed-proof state
+uses its point and generation digests joined by a dot.
+`replay_seconds` counts declaration execution before the edit and unchanged
+tactic execution in the edited declaration, excluding saves. It includes
+setup for resumed proof prefixes where the declaration timing leaves it out.
 
 New edit leases include `claim_timing` in microseconds. `scan_checkout_us`
 and `scan_us` sum connection checkout and candidate scans through connection

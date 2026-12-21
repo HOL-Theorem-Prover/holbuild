@@ -148,15 +148,27 @@ Each record contains its own source digest, extracted facts, declared inputs,
 action recipe, keys and ordered project edges. The
 .B nodes
 array describes scheduled theories. Each scheduling edge is an index into
-that array. A node references its source record and its ordered library
-records by key. Use those records' source and extra input paths to stage the
-theory. Paths within the source root are relative to it. External paths are
-absolute. Sources supplied by the HOL toolchain have
+that array. In API version 3, plan table text fields index the shared
+.B strings
+array. Ordered text lists index the shared
+.B lists
+array, whose entries contain string indices. Decode a node's record key
+and ordered library keys before looking up source records. Use those
+records' source and extra input paths to stage the theory. Paths within
+the source root are relative to it. External paths are absolute.
+Sources supplied by the HOL toolchain have
 .B facts
 set to JSON null.
 The shared
 .B load_index
 contains the module and output-owner tables referenced by descriptors.
+Its rows contain pairs of string indices. A descriptor is a sequence
+of rows. Decode each field as a string index, except for the fields
+following the
+.B L
+tag, which are list indices. Join each of those decoded lists with
+byte 0x02. Join the fields of each row with byte 0x01 and end each row
+with a newline to reconstruct the descriptor.
 Each node's
 .B target
 boolean marks a requested or default target after expansion.
@@ -872,10 +884,11 @@ tries per checkout, so checkouts building the same theory keep their own.
 .B \-\-answer\-before\-upload
 With
 .BR \-\-share\-heaps ,
-a failed action that left a failed prefix on the deps-loaded heap it restored
-puts the prefix in the host store and record, writes its result with
-.BR publication=pending ,
-and only then uploads it.
+a failed action can write its result with
+.B publication=pending
+before uploading a saved checkpoint.
+It stages dependency heap-backed checkpoints in the host store before the
+result and adds standalone failed prefixes to the host store after upload.
 With
 .BR \-\-result " FILE" ,
 .I FILE.published

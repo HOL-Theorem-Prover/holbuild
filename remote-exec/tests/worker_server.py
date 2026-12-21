@@ -19,6 +19,8 @@ RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=
 class Server:
     url: str = ""
     specs: dict[str, str] = field(default_factory=dict)  # under /cas/
+    preparations: list[tuple[str, dict]] = field(default_factory=list)
+    preparation_response: Callable[[str], int] = field(default=lambda _: 204)
     start_memory: list[str] = field(default_factory=list)
     completed: list[str] = field(default_factory=list)  # without the memory lines, which go in ``memory``
     completion_draining: list[str | None] = field(default_factory=list)
@@ -127,6 +129,11 @@ def server() -> Iterator[Server]:
                 if state.build_frame_answering is not None:
                     state.build_frame_answering()
                 return self.reply(state.build_frame_status, '{"cursor": 1}')
+            if self.path.endswith("/preparation"):
+                status = state.preparation_response(body)
+                if status == 204:
+                    state.preparations.append((self.path.split("/")[3], json.loads(body)))
+                return self.reply(status)
             if self.path == "/v1/work/report":
                 state.reports.append(json.loads(body))
                 return self.reply(state.report_status)

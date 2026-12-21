@@ -19,13 +19,35 @@ fun current_metadata path = SOME (read_text path) handle IO.Io _ => NONE
 val replacement_suffixes =
   List.concat (map (fn suffix => [".new" ^ suffix, ".new" ^ suffix ^ ".tmp"]) ["", ".ok", ".meta", ".prefix"])
 
+val spine_suffix = ".spine.save"
+
 fun checkpoint_file_paths path =
   map (fn suffix => path ^ suffix)
-      ([".ok.tmp", ".tmp", ".ok.bak", ".bak", ".ok", ".meta", ".prefix", ".steps"] @ replacement_suffixes @ [""])
+      ([".ok.tmp", ".tmp", ".ok.bak", ".bak", ".ok", ".meta", ".prefix", ".steps"] @ replacement_suffixes @ ["", spine_suffix])
 
-fun remove_checkpoint_with remove_file path = List.app remove_file (checkpoint_file_paths path)
+fun leaf_paths path = [path ^ ".new", path]
+
+fun remove_checkpoint_with remove_file path =
+  let
+    fun absent file =
+      (ignore (Posix.FileSys.lstat file); false) handle e as OS.SysErr _ => HolbuildFileUtil.missing_entry e
+    fun remove file =
+      if file <> path ^ spine_suffix orelse List.all absent (leaf_paths path) then remove_file file else ()
+  in List.app remove (checkpoint_file_paths path) end
 
 val remove_checkpoint = remove_checkpoint_with remove_file
+
+fun remove_tree {restore_access, strict} path =
+  let
+    fun unlink_if_present file =
+      FS.remove file handle e as OS.SysErr _ => if HolbuildFileUtil.missing_entry e then () else raise e
+    fun unlink file =
+      (if String.isSuffix ("_failed_prefix.save" ^ spine_suffix) file then
+         List.app unlink_if_present (leaf_paths (String.substring (file, 0, size file - size spine_suffix)))
+       else ();
+       FS.remove file)
+    val remove = HolbuildRemoveTree.remove_with {restore_access = restore_access, unlink = unlink}
+  in (if strict then HolbuildRemoveTree.strict remove else remove) path end
 
 val ok_header = "holbuild-checkpoint-ok-v2"
 

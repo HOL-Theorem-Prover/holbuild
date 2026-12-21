@@ -37,7 +37,7 @@ from .lifecycle import Drain, DrainStopped, stop_group
 from .preparation_trace import WorkerTrace, now_us
 from .protection import Protection
 from .releases import RELEASE, CacheUnavailable, MissingSpec, Releases, SpecHead, Unreleased, exec_action_env
-from .telemetry import MIB, ActionMemory, ExecSpans, HostMemory, Phases
+from .telemetry import ANON_HEADROOM_MIB, MIB, ActionMemory, ExecSpans, HostMemory, Phases
 
 
 MIN_AHEAD_RELEASE = (0, 14, 26)
@@ -59,8 +59,6 @@ WRITER_ROOT_PREFIX = "module-writer-"
 MEMORY_POLL_SECONDS = 2
 MEMORY_REPORT_SECONDS = 10
 DISK_POLL_SECONDS = 10
-# Poly/ML permanent space, the driver and solvers are outside --maxheap.
-ANON_HEADROOM_MIB = 12288
 CHECKPOINT_PUBLISH_SECONDS = 15
 DRAIN_CHECKPOINT_PUBLISH_SECONDS = 8
 POLL_SECONDS = 0.1
@@ -672,10 +670,13 @@ def execute(
     cleanup = contextlib.closing(admission) if admission is not None else contextlib.nullcontext()
     with tempfile.TemporaryDirectory() as scratch, cleanup:
         try:
-            action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
+            with telemetry.legacy_preparation_wait(version, cooperate_dir, drain):
+                action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
+                return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission)
+        except DrainStopped:
+            return failed_record(spec, "unavailable", DRAINING)
         except _CheckMemoryRefused as refusal:
             return failed_record(spec, "memory_refused", str(refusal))
-        return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission)
 
 
 class _CheckMemoryRefused(Exception):
@@ -725,6 +726,8 @@ def _start_action(
     stepped = time.monotonic()
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
     env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = claim.attempt_token
+    if args.checks_only and cooperate_dir is not None:
+        telemetry.check_preparation_env(env)
     if claim.trace is not None and claim.trace.recheck:
         env["HOLBUILD_REMOTE_PREPARATION_RECHECK"] = "1"
     if release >= MIN_PROBE_LEASE_RELEASE:
@@ -1049,26 +1052,38 @@ def wait_for_memory(
     admitted: HostMemory | None = None
     called = 0.0
     try:
-        while drain is None or not drain.stop.is_set():
-            if check_memory is None:
-                sample = HostMemory.read(directory)
-                why = sample.shortfall(charge)
-            else:
-                sample = None
-                why = check_memory.shortfall()
-            if why is None:
-                admitted = sample
-                break
-            if waited_since is None:
-                waited_since = now_us()
-                print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
-            if while_waiting is not None and (not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS):
-                called = time.monotonic()
-                while_waiting()
-            if drain is None:
-                time.sleep(MEMORY_POLL_SECONDS)
-            elif drain.stop.wait(MEMORY_POLL_SECONDS):
-                break
+        with telemetry.ForegroundMemoryWait(directory) as foreground, telemetry.SharedPreparationWait() as shared:
+            while drain is None or not drain.stop.is_set():
+                if check_memory is None:
+                    sample = HostMemory.read(directory)
+                    why = sample.shortfall(charge)
+                    preparing = sample.preparation is not None
+                else:
+                    sample = None
+                    preparing = shared.running()
+                    why = check_memory.shortfall()
+                if why is None:
+                    admitted = sample
+                    break
+                if waited_since is None:
+                    waited_since = now_us()
+                    print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
+                if (
+                    shared.request_yield(observed=preparing)
+                    if check_memory is not None else foreground.request_yield(charge, observed=preparing)
+                ):
+                    if drain is None:
+                        time.sleep(telemetry.PREPARATION_POLL_SECONDS)
+                    else:
+                        drain.stop.wait(telemetry.PREPARATION_POLL_SECONDS)
+                    continue
+                if while_waiting is not None and (not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS):
+                    called = time.monotonic()
+                    while_waiting()
+                if drain is None:
+                    time.sleep(MEMORY_POLL_SECONDS)
+                elif drain.stop.wait(MEMORY_POLL_SECONDS):
+                    break
     finally:
         if trace is not None:
             if waited_since is not None:
@@ -1141,30 +1156,34 @@ def sweep_cache(releases: Releases, cache_limit_gb: int, cache_min_free_gb: int 
 def wait_for_disk(
     drain: Drain, coordinator: Coordinator, tiers: list[str], worker: str, sweep: Callable[[], None],
     *, reaper: Reaper | None = None, before_wait: Callable[[], None] | None = None,
+    quiesce: Callable[[], contextlib.AbstractContextManager[None]] | None = None,
 ) -> None:
-    """Stop the reaper and clear worker-local scratch before sweeping shared cache entries."""
+    """Stop background work before clearing worker scratch and sweeping the cache."""
     if disk_shortfall() is None:
         return
     if before_wait is not None:
         before_wait()
     if reaper is not None:
         reaper.stop()
-    cache = os.environ.get("HOLBUILD_CACHE")
-    if cache:
-        writer_roots: list[os.DirEntry[str]] = []
-        with contextlib.suppress(FileNotFoundError), os.scandir(cache) as entries:
-            writer_roots = [entry for entry in entries if entry.name.startswith(WRITER_ROOT_PREFIX)]
-        for entry in writer_roots:
-            remove_entry(entry)
-        # Clear records before the roots they describe, including files left by older releases.
-        for records in ("action-resident", "parked-records", "parked-stats"):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(os.path.join(cache, records))
-        for directory in ("action", "action-scratch", "parked", "action-parked", "tmp"):
-            remove_children(os.path.join(cache, directory))
+    hold = contextlib.nullcontext if quiesce is None else quiesce
+    with hold():
+        cache = os.environ.get("HOLBUILD_CACHE")
+        if cache:
+            writer_roots: list[os.DirEntry[str]] = []
+            with contextlib.suppress(FileNotFoundError), os.scandir(cache) as entries:
+                writer_roots = [entry for entry in entries if entry.name.startswith(WRITER_ROOT_PREFIX)]
+            for entry in writer_roots:
+                remove_entry(entry)
+            # Clear records before the roots they describe, including files left by older releases.
+            for records in ("action-resident", "parked-records", "parked-stats"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(cache, records))
+            for directory in ("action", "action-scratch", "parked", "action-parked", "tmp"):
+                remove_children(os.path.join(cache, directory))
     logged = False
-    while disk_shortfall() is not None:
-        sweep()
+    while not drain.stop.is_set() and disk_shortfall() is not None:
+        with hold():
+            sweep()
         if drain.stop.is_set() or (why := disk_shortfall()) is None:
             return
         if not logged:

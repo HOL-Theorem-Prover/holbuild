@@ -5,6 +5,7 @@ HOLBUILD_BIN=$1
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 
 tmp=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
@@ -46,6 +47,7 @@ SML
 "$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol
 HOLBUILD_PLAN_RECORD=off HOLBUILD_PIPELINE=on python3 - "$HOLBUILD_BIN" "$tmp" <<'PY'
 import json
+from machine_plan import load_plan
 import os
 from pathlib import Path
 import subprocess
@@ -73,7 +75,7 @@ def plan(*targets, source_dir=None, env=None):
     args = [*planner, *targets] if source_dir is None else [
         *cmd, "--source-dir", str(source_dir), "plan", "--json", *flags, *targets,
     ]
-    return json.loads(cli(args, env=env))
+    return load_plan(cli(args, env=env))
 
 def slice_for(base, changes):
     changed = {change["path"] for change in changes}
@@ -109,14 +111,21 @@ def slice_for(base, changes):
             for parent in records[node["key"]]["edges"]:
                 add_ancestors(parent)
 
+    dirty_rows = [record for key, record in records.items() if key in dirty]
+    boundary_rows = list(boundary.values())
+    source_index = {row["key"]: index for index, row in enumerate(boundary_rows + dirty_rows)}
+    for row in boundary_rows:
+        if "edges" in row:
+            row["edges"] = [source_index[key] for key in row["edges"]]
+
     return dict(
         api_version=base["api_version"], minimum_version=base["minimum_version"], request=base["request"],
         toolchain=base["toolchain"], changes=changes, nodes=nodes,
         pipeline_switch=base["pipeline_switch"],
         slice_compatible=base["slice_compatible"],
         config_environment=base["config_environment"],
-        records=[record for key, record in records.items() if key in dirty],
-        boundary=list(boundary.values()),
+        records=dirty_rows,
+        boundary=boundary_rows,
         libraries=[{name: records[key][name] for name in ("key", "self_input_key")} for key in libraries - dirty],
         guards=[guard for guard in base["guards"] if guard["path"] in changed],
         entry_sources=[row for row in base["entry_sources"] if row["file"]["path"] in changed],
@@ -236,7 +245,7 @@ def check_non_utf8_input():
         assert not cold["slice_compatible"]
         script.write_text(comment(script.read_text()))
         result, _ = incremental(cold, edited(parent))
-        assert result == dict(api_version=2, type="fallback", reason="non_utf8_plan", path=None), result.get("type")
+        assert result == dict(api_version=3, type="fallback", reason="non_utf8_plan", path=None), result.get("type")
     finally:
         os.unlink(path)
         script.write_text(original)
@@ -254,7 +263,7 @@ def check_del_input():
         script.write_text(original.replace("../data/input", "../data"))
         raw = cli(planner)
         assert "\x7f" not in raw and r"\u007f" in raw
-        cold = json.loads(raw)
+        cold = load_plan(raw)
         assert cold["slice_compatible"]
         row = next(row for row in cold["records"] if row["key"] == by_name(cold)["ParentTheory"]["key"])
         assert [entry["path"] for entry in row["extra_inputs"]] == ["data/a", "data/input", "data/z\x7f"]
@@ -337,7 +346,7 @@ outputs = {json.dumps([str(declared_output)])}
         assert generated.read_text() == new_content, (variant, result.returncode, result.stderr)
         if variant == "unmatched_directory":
             assert result.returncode == 0, (variant, result.returncode, result.stderr)
-            assert json.loads(result.stdout) == plan()
+            assert load_plan(result.stdout) == plan()
             return
         problem = "source inventory changed" if variant == "inventory_alias" else "plan read different versions of"
         assert result.returncode == 4 and not result.stdout and problem in result.stderr, (
@@ -409,14 +418,14 @@ manifest = "shims/leaf.toml"
         other = plan(env=roots[1])
         assert by_name(cold)["LeftTheory"]["input_key"] != by_name(other)["LeftTheory"]["input_key"]
         result, _ = incremental(cold, edited(left), env=roots[1])
-        assert result == dict(api_version=2, type="fallback", reason="config_changed", path=None), result.get("type")
+        assert result == dict(api_version=3, type="fallback", reason="config_changed", path=None), result.get("type")
         result, _ = incremental(cold, edited(left), env=os.environ)
-        assert result == dict(api_version=2, type="fallback", reason="config_changed", path=None), result.get("type")
+        assert result == dict(api_version=3, type="fallback", reason="config_changed", path=None), result.get("type")
         result, _ = incremental(cold, edited(str(shim)), env=roots[0])
-        assert result == dict(api_version=2, type="fallback", reason="manifest_changed", path=str(shim)), result
+        assert result == dict(api_version=3, type="fallback", reason="manifest_changed", path=str(shim)), result
         generator_input = str(Path(roots[0]["PLAN_TEST_LEAF_OVERRIDE"]) / "shim" / "loop")
         result, _ = incremental(cold, edited(generator_input), env=roots[0])
-        assert result == dict(api_version=2, type="fallback", reason="generator_changed", path=generator_input), result
+        assert result == dict(api_version=3, type="fallback", reason="generator_changed", path=generator_input), result
     finally:
         config.unlink()
         shim.unlink()
@@ -455,7 +464,7 @@ def structural(path, edit):
         assert old != new
         Path(path).write_text(new)
         result, _ = incremental(base, edited(path))
-        assert result == dict(api_version=2, type="fallback", reason="dependency_facts_changed", path=path), (path, result["type"])
+        assert result == dict(api_version=3, type="fallback", reason="dependency_facts_changed", path=path), (path, result["type"])
     finally:
         Path(path).write_text(old)
 
@@ -477,11 +486,11 @@ for path, kind, reason in (
     ("data/input", "modified", "extra_input_changed"),
 ):
     result, _ = incremental(base, [dict(path=path, kind=kind)])
-    assert result == dict(api_version=2, type="fallback", reason=reason, path=path), result
+    assert result == dict(api_version=3, type="fallback", reason=reason, path=path), result
 
 pipeline_off = {**os.environ, "HOLBUILD_PIPELINE": "off"}
 result, _ = incremental(base, edited(left), env=pipeline_off)
-assert result == dict(api_version=2, type="fallback", reason="pipeline_changed", path=None), result
+assert result == dict(api_version=3, type="fallback", reason="pipeline_changed", path=None), result
 
 source = Path(left)
 original = source.read_bytes()
@@ -491,7 +500,7 @@ source.unlink()
 source.symlink_to(linked)
 try:
     result, _ = incremental(base, edited(left))
-    assert result == dict(api_version=2, type="fallback", reason="file_kind_changed", path=left), result
+    assert result == dict(api_version=3, type="fallback", reason="file_kind_changed", path=left), result
 finally:
     source.unlink()
     source.write_bytes(original)
@@ -509,7 +518,7 @@ try:
         symlink_base = plan(source_dir=source_dir)
         source.write_text(comment(original))
         result, _ = incremental(symlink_base, edited(lib))
-        assert result == dict(api_version=2, type="fallback", reason="extra_input_changed", path=lib), result.get("type")
+        assert result == dict(api_version=3, type="fallback", reason="extra_input_changed", path=lib), result.get("type")
         source.write_text(original)
 
     external = work / "external-input"
@@ -519,9 +528,9 @@ try:
     external_base = plan()
     external.write_bytes(b"changed")
     result, _ = incremental(external_base, edited(str(external)))
-    assert result == dict(api_version=2, type="fallback", reason="extra_input_changed", path=str(external)), result
+    assert result == dict(api_version=3, type="fallback", reason="extra_input_changed", path=str(external)), result
     result, _ = incremental(external_base, edited(str(linked)))
-    assert result == dict(api_version=2, type="fallback", reason="external_path_changed", path=str(linked)), result
+    assert result == dict(api_version=3, type="fallback", reason="external_path_changed", path=str(linked)), result
 finally:
     source.write_text(original)
     extra.unlink()
@@ -552,7 +561,7 @@ try:
     compat_base = plan()
     assert any(row["facts"] and row["facts"]["file"]["path"] == str(compat) for row in compat_base["records"])
     result, _ = incremental(compat_base, edited(lib))
-    assert result == dict(api_version=2, type="fallback", reason="source_alias_changed", path=lib), result.get("type")
+    assert result == dict(api_version=3, type="fallback", reason="source_alias_changed", path=lib), result.get("type")
 finally:
     compat.unlink()
     manifest.write_text(original_manifest)
@@ -564,12 +573,12 @@ staged_link.mkdir()
 (staged_link / "src").symlink_to(project / "src", target_is_directory=True)
 base_path.write_text(json.dumps(slice_for(base, edited(left))))
 result = json.loads(cli([*planner, "--base-slice", str(base_path)], cwd=staged_link))
-assert result == dict(api_version=2, type="fallback", reason="file_kind_changed", path=left), result
+assert result == dict(api_version=3, type="fallback", reason="file_kind_changed", path=left), result
 
 for field in ("exact_key", "analysis_key"):
     stale_toolchain = dict(base, toolchain=dict(base["toolchain"], **{field: "0" * 64}))
     result, _ = incremental(stale_toolchain, edited(left))
-    assert result == dict(api_version=2, type="fallback", reason="toolchain_changed", path=None), result
+    assert result == dict(api_version=3, type="fallback", reason="toolchain_changed", path=None), result
 
 payload = json.dumps(slice_for(base, []))
 base_path.write_text(payload + "\r\n\t ")
@@ -605,5 +614,5 @@ assert not sliced["records"] and len(sliced["entry_sources"]) == 1
 after = by_name(plan("ParentTheory"))["ParentTheory"]
 assert before["input_key"] == after["input_key"]
 assert after["reuse"]["proof_timeout"] == 2.5
-assert result == dict(api_version=2, type="fallback", reason="dependency_facts_changed", path=middle), result
+assert result == dict(api_version=3, type="fallback", reason="dependency_facts_changed", path=middle), result
 PY

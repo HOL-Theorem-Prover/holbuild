@@ -11,6 +11,17 @@ val two = env "RING_TWO";
 val three = env "RING_THREE";
 val four = env "RING_FOUR";
 fun assert message ok = if ok then () else raise Fail message;
+val _ =
+  let
+    val caller = Thread.self ()
+    fun check () =
+      (assert "cache scope checked on a worker thread" (not (Thread.equal (caller, Thread.self ())));
+       assert "worker inherits required cache reads" (RC.reads_required ());
+       assert "worker inherits cache revalidation" (RC.reads_revalidate ()))
+  in
+    RC.required (fn () => RC.revalidating (fn () =>
+      HolbuildBuildExecProofSetup.parallel_all 2 check [(), ()]))
+  end;
 val cache = RC.remote (one ^ "///, " ^ two ^ "/ " ^ one);
 val reversed = RC.remote (two ^ "," ^ one);
 val _ = assert "normalize ring" (RC.base_url cache = one ^ "," ^ two);

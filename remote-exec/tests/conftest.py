@@ -19,6 +19,7 @@ from remote_exec.formats import parse_batch
 from remote_exec.worker import releases
 from helpers import FakeCache, Settled, batch_text, make_settings
 from worker_host import host as host, telemetry as telemetry
+from worker_preparation import preparation_host as preparation_host
 from worker_server import server as server
 
 REMOTE_EXEC_DIR = Path(__file__).resolve().parents[1]

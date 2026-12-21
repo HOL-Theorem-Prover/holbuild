@@ -114,6 +114,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
     (* The attempt's place among this host's: when its driver started, not
        when its build began, which hydration and reruns delay. *)
     val _ = Actions.run_started := start
+    (* The checked index follows edit submission order even when an older call is retried. *)
+    val checked_generation =
+      case if isSome edit then OS.Process.getEnv "HOLBUILD_REMOTE_EDIT_ORDER" else NONE of
+          NONE => Actions.run_stamp start
+        | SOME order =>
+            (case map LargeInt.fromString (String.tokens Char.isSpace order) of
+                 [SOME created, SOME leased] =>
+                   Actions.run_stamp (Time.fromMicroseconds created) ^ "." ^
+                   Actions.run_stamp (Time.fromMicroseconds leased)
+               | _ => raise Base.Error "invalid remote edit order")
     val remote =
       case HolbuildRemoteCacheConfig.url () of
           SOME url => HolbuildRemoteCache.remote url
@@ -305,8 +315,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
           map (fn name => OS.Path.concat (dir, name))
               (HolbuildBuildPlan.list_dir dir handle HolbuildBuildPlan.Error _ => [])
       in
+        HolbuildCheckpointStore.remove_tree {restore_access = true, strict = strict} checkpoint_root;
         List.app (if strict then HolbuildRemoveTree.remove_untrusted_strict else HolbuildRemoveTree.remove_untrusted)
-          (checkpoint_root :: ahead_staging :: outline_staging :: outline_snapshot ::
+          (ahead_staging :: outline_staging :: outline_snapshot ::
            List.filter (fn path => not (List.exists (fn k => k = path) kept)) (entries root @ entries holbuild))
       end
     fun reset_build_dirs () =
@@ -941,6 +952,21 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                          (Option.map #ended (#outcome (observed_child ())))
             val display = Diagnostics.merge_phases (!phases @ view @ !Actions.resume_steps)
             fun measured name = getOpt (Option.map #2 (List.find (fn (key, _) => key = name) display), 0)
+            val prefix_setup_ms = measured "holreplay"
+            fun replay_ms ({replay_timing_path, resumed_declaration, ...} : Actions.verdict_event) =
+              let
+                val timing = Base.read_probe_sidecar replay_timing_path 128 "edit replay timing exceeds 128 bytes"
+              in
+                case String.tokens Char.isSpace timing of
+                    [first, elapsed] =>
+                      (case (Int.fromString first, LargeInt.fromString elapsed) of
+                           (SOME start, SOME us) => us div 1000 +
+                             (if resumed_declaration = SOME start then 0 else prefix_setup_ms)
+                         | _ => prefix_setup_ms)
+                  | _ => prefix_setup_ms
+              end
+              handle Base.Error _ => prefix_setup_ms | IO.Io _ => prefix_setup_ms | OS.SysErr _ => prefix_setup_ms
+            val replay = getOpt (Option.map (replay_ms o #1) (!edit_verdict), prefix_setup_ms)
             val answer_ms = case !edit_verdict of
                 NONE => 0 | SOME (_, start) => Time.toMilliseconds (Time.- (Time.now (), start))
             val timings =
@@ -950,7 +976,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                ("parents_precheck", measured "editparentsprecheck"), ("parents_recheck", measured "editparentsrecheck"),
                ("hydrate", measured "hydrate"), ("restore", measured "restore"), ("resume_modules", measured "editmodules"),
                ("admit", admit_ms + #2 (Cache.admission_since edit_admission_before)), ("start_hol", measured "holload"),
-               ("replay", measured "holreplay"), ("run", measured "holscript"),
+               ("replay", replay), ("run", measured "holscript"),
                ("print_goal", measured "holprint"), ("answer", answer_ms)]
             val body = "{" ^ String.concatWith ","
               ([Json.json_string_field "verdict" verdict,
@@ -1468,7 +1494,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               else ()
             fun retain identity (cone : Run.early_cutoff) =
               let
-                val generation = Actions.run_stamp start
+                val generation = checked_generation
                 val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec (SOME cone))
                 val heap_key = Shared.shared_heap_key tc root action
                 val deps_output_key = #deps_output_key cone
@@ -1968,9 +1994,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                         else if not (Option.isSome (!early_result)) andalso
                            Option.isSome (!Actions.captured_deps_heap) andalso !Actions.captured_deps_heap <> #heap restored
                         then Option.mapPartial stage_heap (Shared.stage_deps_heap ctx attempt)
-                        else if stage_prefix NONE = "staged" then
-                          publish_later (Shared.PublishStaged attempt) "staged" Diagnostics.PendingPrefix
-                        else NONE
+                        else
+                          case stage_prefix NONE of
+                              "staged" => publish_later (Shared.PublishStaged attempt) "staged" Diagnostics.PendingPrefix
+                            | "standalone" =>
+                                if isSome (!early_result) then NONE
+                                else publish_later Shared.PublishNow "pending-standalone" Diagnostics.PendingPrefix
+                            | _ => NONE
                       end)
             (* A load-ahead child is still behind the preload barrier.
                Restore using the dependency outputs before its join lets
@@ -2106,7 +2136,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                             case retain_preload () of
                                 SOME preload_family =>
                                   (Shared.Checked.write slot
-                                  {generation = Actions.run_stamp start, carry_previous = true, attempt = attempt_id,
+                                  {generation = checked_generation, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE}
                                                     (!marked_spec) spec (valOf (#deps checkpoints))),
                                    action = action, base_state = HolbuildToolchain.base_state tc,
@@ -2292,7 +2322,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                   val emit = report_build_scan (#sha256 (#source spec)) (#deps_key action)
                 in
                   SOME {edit = false, report_parents = false, time_steps = false, report = NONE, validate = NONE,
-                    scan_report = SOME (emit "edit-failure"),
+                    replay_until = NONE, scan_report = SOME (emit "edit-failure"),
                     scan_log = SOME {row_limit = SOME (Base.fleet_scan_row_limit (#probe_points spec)),
                                      ready = fn bounds => scan_log_bounds := bounds},
                     point_ready = SOME (fn fields => emit "edit-point-ready" (Json.json_bool_field "local_spec" true :: fields))}
@@ -2303,6 +2333,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (case edit of NONE => scan_observer | SOME {emit, ...} =>
                   SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
+                   replay_until = SOME (!first_changed),
                    scan_report = SOME (emit "edit-failure" o Json.json_fields),
                    scan_log = SOME {row_limit = NONE, ready = fn bounds => scan_log_bounds := bounds},
                    point_ready =

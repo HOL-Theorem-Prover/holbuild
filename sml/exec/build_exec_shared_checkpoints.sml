@@ -1417,7 +1417,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
       (Base.warn ("the cache lost blob " ^ sha ^ " of shared entry " ^ key);
        stale := key :: !stale; missing := sha :: !missing)
     val no_files = {heap = NONE, files = []}
-    fun wipe () = (stop (); Base.remove_tree checkpoint_root)
+    fun wipe () = (stop (); CheckpointStorage.remove_checkpoint_tree false checkpoint_root)
     fun place heap (sha, dst) =
       if keep (dst, sha) then (Stats.local_hits Stats.Blob 1; add_restore_step "rsthitn" 1)
       else place_shared_blob remote store heap {sha = sha, dst = dst, save = true}
@@ -1925,7 +1925,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
        | e => (Base.warn ("shared checkpoint restore failed: " ^ General.exnMessage e);
                shared_heap_line "lookup" (#theory ctx) (#heap_key ctx)
                  (case e of HolbuildRemoteCache.Unavailable _ => "unavailable" | _ => "error");
-               stop (); Base.remove_tree (#checkpoint_root ctx); nothing_restored)
+               stop (); CheckpointStorage.remove_checkpoint_tree false (#checkpoint_root ctx); nothing_restored)
 
 val restore_shared_checkpoints = restore_shared_checkpoints_with_preload (fn _ => false) (fn () => ()) NONE
 
@@ -2220,8 +2220,8 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
       List.exists (fn (p, sha) => p = path andalso (hash path = sha handle _ => false)) restored
     (* A resume that timed out again marks its prefix's .meta, which must be republished. *)
     fun was_restored path =
-      restored_unchanged path andalso
-      (not (restored_path (path ^ ".meta")) orelse restored_unchanged (path ^ ".meta"))
+      (not (restored_path (path ^ ".meta")) orelse restored_unchanged (path ^ ".meta")) andalso
+      restored_unchanged path
     (* Put used keys first to retain the common prefix. A replacement heap starts a new index. *)
     fun update_index heap used =
       let
@@ -2506,11 +2506,17 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
         if staged then ()
         else record_prefix heap (if publishing then map #1 (List.filter (! o #2) sending) else [])
       end
-    fun publish_standalone direct_only =
+    fun changed_standalone direct_only =
       case standalone_failed_prefix direct_only ctx of
+          NONE => NONE
+        | SOME c => if was_restored (#path c) then NONE else SOME c
+    fun standalone_without_deps () =
+      not (#heap_only ctx orelse ProofSetup.deps_checkpoint_exists deps_loaded deps_key)
+    fun publish_standalone direct_only =
+      case changed_standalone direct_only of
           NONE => ()
         | SOME c =>
-            case (if was_restored (#path c) then NONE else prepare true (c, standalone_key, ref true)) of
+            case prepare true (c, standalone_key, ref true) of
                 NONE => ()
               | SOME (_, _, entries, blobs) =>
                   let
@@ -2527,7 +2533,7 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
                                         text = shared_manifest shared_standalone_header (SOME (#kind c)) entries ^
                                                "key=" ^ #key c ^ "\n"})
                         then (TheoryActions.published_checkpoints := !TheoryActions.published_checkpoints + 1;
-                              if direct_only then TheoryActions.pending_checkpoint_published := true else ())
+                              TheoryActions.pending_checkpoint_published := true)
                         else ();
                         List.app (fn (path, sha, save) => TheoryActions.store_add store family {sha = sha, src = path, save = save})
                                  blobs
@@ -2563,7 +2569,7 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
       TheoryActions.later_run (Base.read_text (local_record_path store heap (#record_key ctx))) handle _ => false
     fun publish staged =
       case publish_deps_heap () of
-          NONE => if #heap_only ctx orelse ProofSetup.deps_checkpoint_exists deps_loaded deps_key then () else publish_standalone false
+          NONE => if standalone_without_deps () then publish_standalone false else ()
         | SOME heap => if #heap_only ctx then () else publish_candidates heap staged
     fun publish_staged_prefix heap attempt upload =
       case with_record_lock heap (fn () =>
@@ -2594,7 +2600,13 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
                      then restored_heap else NONE
            in
              verdict (if #heap_only ctx then "no-prefix"
-                      else case heap of SOME h => stage h attempt | NONE => "unstaged")
+                      else
+                        case heap of
+                            SOME h => stage h attempt
+                          | NONE =>
+                              if standalone_without_deps () andalso
+                                 Option.isSome (Option.mapPartial (ancestors true o #path) (changed_standalone false))
+                              then "standalone" else "unstaged")
            end
        | PublishStaged attempt =>
            (case restored_heap of

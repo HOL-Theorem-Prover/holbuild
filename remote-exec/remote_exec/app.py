@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, SecretStr, model_validator
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from remote_exec.auth import cache_discovery_token
+from remote_exec.call_work import PreparationUpdate
 from remote_exec.coordinator import (
     DATABASE_UNAVAILABLE,
     ActionStatus,
@@ -669,6 +670,10 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         call_id: UUID, attempt_token: UUID, body: CallFrame, seq: int = PathParameter(ge=0, le=MAX_PG_INT),
     ) -> CursorAck:
         return CursorAck(cursor=await coordinator.calls.append(call_id, attempt_token, seq, body))
+
+    @app.post("/v1/call-work/{call_id}/{attempt_token}/preparation", dependencies=worker, status_code=204)
+    async def update_preparation(call_id: UUID, attempt_token: UUID, body: PreparationUpdate) -> None:
+        await coordinator.calls.preparation(call_id, attempt_token, body)
 
     @app.post("/v1/call-work/{call_id}/{attempt_token}/finish", dependencies=worker)
     async def finish_call(call_id: UUID, attempt_token: UUID, body: CallFinish) -> CallTail:
