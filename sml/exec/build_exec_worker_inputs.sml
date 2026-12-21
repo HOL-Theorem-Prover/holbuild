@@ -495,7 +495,7 @@ fun spec_proof_failure project (spec : action_spec) source_file spans {kind, log
   let
     val log_dir = Checkpoints.current_log_dir (Base.project_artifact_root project) (#package spec) (#logical spec)
     fun diagnose () =
-      case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_proof_failure_log log_dir log_sha256) of
+      case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_build_log_in log_dir log_sha256) of
           NONE => NONE
         | SOME log =>
             SOME (Remote.remote_proof_error (spec_policy spec) (spec_action_here spec source_file) log

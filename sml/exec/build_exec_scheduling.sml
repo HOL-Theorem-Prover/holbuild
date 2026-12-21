@@ -1777,13 +1777,14 @@ fun print_probe_logs () =
 
 (* A failure's log its batch event carried (log_inline) is in the local
    blob store already. *)
-fun download_remote_log log log_sha256 =
+fun download_remote_log log trace log_sha256 =
   if HolbuildCache.is_regular_entry log andalso
      (HolbuildFileUtil.hash_regular log = log_sha256 handle IO.Io _ => false)
   then SOME log
   else
     (Base.ensure_parent log;
      Base.remove_file log;
+     Option.app Base.remove_file trace;
      (if HolbuildHash.valid_sha256 log_sha256 andalso
          HolbuildCache.fetch_blob (HolbuildCache.cache_root ()) {hash = log_sha256, dst = log} = HolbuildCacheBackend.Hit
       then SOME log
@@ -1801,8 +1802,8 @@ fun download_remote_log log log_sha256 =
 fun retain_log_probes required path =
   (if required orelse !Base.show_probe_handles then hold_probe_log required path else (); path)
 
-fun fetch_remote_log log log_sha256 =
-  Option.map (retain_log_probes false) (download_remote_log log log_sha256)
+fun fetch_remote_log log trace log_sha256 =
+  Option.map (retain_log_probes false) (download_remote_log log trace log_sha256)
 
 fun current_log_dir project node =
   Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)
@@ -1811,11 +1812,10 @@ fun build_log_path project node = Checkpoints.current_build_log (current_log_dir
 
 fun proof_trace_log_path project node = Checkpoints.current_proof_trace_log (current_log_dir project node)
 
-fun fetch_remote_build_log project node = fetch_remote_log (build_log_path project node)
+fun fetch_remote_build_log_in dir sha =
+  fetch_remote_log (Checkpoints.current_build_log dir) (SOME (Checkpoints.current_proof_trace_log dir)) sha
 
-fun fetch_remote_proof_failure_log dir sha =
-  Option.map (fn log => (Base.remove_file (Checkpoints.current_proof_trace_log dir); log))
-    (fetch_remote_log (Checkpoints.current_build_log dir) sha)
+fun fetch_remote_build_log project node = fetch_remote_build_log_in (current_log_dir project node)
 
 (* Name an unassigned batch log by its validated hash, leaving theory logs alone. *)
 fun fetch_remote_batch_log project log_sha256 =
@@ -1824,7 +1824,7 @@ fun fetch_remote_batch_log project log_sha256 =
   else
     fetch_remote_log
       (OS.Path.concat(OS.Path.concat(Base.project_artifact_root project, ".holbuild/logs/remote"), log_sha256 ^ ".log"))
-      log_sha256
+      NONE log_sha256
 
 fun report_batch_log project theory log_sha256 =
   let
@@ -1883,7 +1883,7 @@ fun fetch_completed_build_log {required, marked} project node key sha =
     fun failed e =
       (Base.warn missing; finish_pending_remote_log key; if required then raise e else NONE)
     val downloaded =
-      (case download_remote_log log sha of
+      (case download_remote_log log NONE sha of
            path as SOME _ => path
          | NONE => raise Base.Error missing)
       handle e as HolbuildRemoteCache.Unavailable _ => failed e

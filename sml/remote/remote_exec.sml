@@ -534,13 +534,16 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
               val done = raw_state = SOME "done"
               val failure = json_string_field "last_failure" line
               val evicted = raw_state = SOME "failed" andalso not (Option.isSome failure)
-              val (rebuilt, previous_execution_log) =
+              val (rebuilt, receipt) =
                 if done orelse evicted orelse Option.isSome (HolbuildStatus.find_substring "\"previous_execution_log_sha256\"" line)
                         orelse Option.isSome (HolbuildStatus.find_substring "\"previous_execution_log_missing\"" line)
                 then action_log_metadata (done orelse evicted) line else (NONE, NONE)
               val reported_state = if done andalso rebuilt = SOME 0 then SOME "cached" else raw_state
               val state = Option.getOpt (reported_state, "")
               val log = if evicted andalso rebuilt = SOME 0 then NONE else json_string_field "log_sha256" line
+              val previous_execution_log =
+                if evicted andalso rebuilt = SOME 1 andalso log = NONE andalso receipt = NONE then SOME NONE
+                else receipt
               val previous = Binarymap.peek (!states, key)
               val state_changed = Option.map (fn (_, (s, _, _), _) => s) previous <> SOME state
               val status = (state, failure, log)

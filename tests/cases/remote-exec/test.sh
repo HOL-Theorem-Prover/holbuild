@@ -2059,6 +2059,27 @@ rm "$state/$batch.events"
 # reported the action, marks it. Preserve the first log unless another
 # execution replaces it, including when that execution has no hash.
 stopped_b_sha=$(seed_worker_log "$tmpdir/stopped-target.log" "the partial log from B's stopped retry")
+for stop in cancelled deadline; do
+  failure=null
+  expected=1
+  if [[ $stop == deadline ]]; then failure='"deadline"'; expected=75; fi
+  {
+    record_action "$key" rxf:BTheory cancelled "$failure" "$stopped_b_sha"
+    if [[ $stop == deadline ]]; then
+      printf '%s\n' '{"type":"batch","state":"failed","failure":"deadline: still running after 12 h"}'
+    else
+      printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
+    fi
+  } > "$state/$batch.events"
+  cp "$tmpdir/resubmitted-first.log" "$local_log"
+  printf 'trace from an earlier build\n' > "${local_log%/*}/proof-trace.log"
+  run "stopped-trace-$stop" "$expected" build --remote-exec "$coordinator" --remote-only \
+    --attach "$batch" --trace-steps BTheory
+  cmp "$tmpdir/stopped-target.log" "$local_log"
+  require_no_file "${local_log%/*}/proof-trace.log"
+done
+rm "$state/$batch.events"
+
 for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "refused done refused" "evicted failed refused" "export-error done export-error" "prepare-error done prepare-error"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
@@ -2198,7 +2219,7 @@ cmp "$tmpdir/later-target.log" "$local_log"
 # A cache eviction keeps the first batch's log. A definitive proof failure
 # or a known hashless rebuild supersedes it even if the replacement stops.
 failed_b_sha=$(seed_worker_log "$tmpdir/failed-target.log" "the proof failure in B's replacement batch")
-for outcome in evicted-cache cancelled disconnected missed-hashless expired-receipt expired-carried; do
+for outcome in evicted-cache legacy-hashless cancelled disconnected missed-hashless expired-receipt expired-carried; do
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   first_batch=b$((n + 1))
   replacement=b$((n + 2))
@@ -2207,9 +2228,13 @@ for outcome in evicted-cache cancelled disconnected missed-hashless expired-rece
     printf '{"type":"batch","state":"failed","failure":"resubmit: an action is still missing blob %s after 3 attempts"}\n' "$first_sha"
   } > "$state/$first_batch.events"
   {
-    if [[ $outcome == evicted-cache ]]; then
-      record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}'
-      record_action "$key" rxf:BTheory failed null "$cone_sha" '{"rebuilt":0}'
+    if [[ $outcome == evicted-cache || $outcome == legacy-hashless ]]; then
+      if [[ $outcome == evicted-cache ]]; then
+        record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}'
+        record_action "$key" rxf:BTheory failed null "$cone_sha" '{"rebuilt":0}'
+      else
+        record_action "$key" rxf:BTheory failed null "" '{"rebuilt":1}'
+      fi
       printf '{"type":"batch","state":"failed","failure":"resubmit: rxf:BTheory (theory %s) is not in the cache after it built"}\n' "$key"
     elif [[ $outcome == missed-hashless ]]; then
       record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' missing
@@ -2229,22 +2254,27 @@ for outcome in evicted-cache cancelled disconnected missed-hashless expired-rece
     fi
   } > "$state/$replacement.events"
   expected=75
-  if [[ $outcome == evicted-cache ]]; then
+  if [[ $outcome == evicted-cache || $outcome == legacy-hashless ]]; then
     printf 'if [[ -f %q ]]; then touch %q; rm %q; fi\n' \
       "$state/$replacement.batch" "$state/refuse" "$state/on-submit" > "$state/on-submit"
   elif [[ $outcome == cancelled || $outcome == missed-hashless ]]; then
     expected=1
   fi
   rm -f "$local_log"
-  if [[ $outcome == missed-hashless ]]; then cp "$tmpdir/resubmitted-first.log" "$local_log"; fi
+  if [[ $outcome == *-hashless ]]; then cp "$tmpdir/resubmitted-first.log" "$local_log"; fi
   run "resubmitted-$outcome" "$expected" build --remote-exec "$coordinator" --remote-only --force=theory BTheory
   rm "$state/$first_batch.events" "$state/$replacement.events"
   require_grep 'resubmitting' "$tmpdir/resubmitted-$outcome.log"
-  if [[ $outcome == evicted-cache ]]; then
+  if [[ $outcome == evicted-cache || $outcome == legacy-hashless ]]; then
     rm "$state/refuse"
     require_grep_count 2 'resubmitting' "$tmpdir/resubmitted-$outcome.log"
     require_grep 'batch refused by the stub' "$tmpdir/resubmitted-$outcome.log"
-    cmp "$tmpdir/resubmitted-first.log" "$local_log"
+    if [[ $outcome == legacy-hashless ]]; then
+      require_grep_count 1 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/resubmitted-$outcome.log"
+      require_no_file "$local_log"
+    else
+      cmp "$tmpdir/resubmitted-first.log" "$local_log"
+    fi
   elif [[ $outcome == missed-hashless ]]; then
     require_grep 'remote rxf:BTheory: cached' "$tmpdir/resubmitted-$outcome.log"
     require_grep_count 1 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/resubmitted-$outcome.log"
