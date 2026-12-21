@@ -46,6 +46,7 @@ SML
 
 "$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol
 HOLBUILD_PLAN_RECORD=off HOLBUILD_PIPELINE=on python3 - "$HOLBUILD_BIN" "$tmp" <<'PY'
+import hashlib
 import json
 from machine_plan import load_plan
 import os
@@ -121,6 +122,7 @@ def slice_for(base, changes):
     return dict(
         api_version=base["api_version"], minimum_version=base["minimum_version"], request=base["request"],
         toolchain=base["toolchain"], changes=changes, nodes=nodes,
+        load_index_key=base["load_index_key"], plan_deps_key=base["plan_deps_key"],
         pipeline_switch=base["pipeline_switch"],
         slice_compatible=base["slice_compatible"],
         config_environment=base["config_environment"],
@@ -131,7 +133,7 @@ def slice_for(base, changes):
         entry_sources=[row for row in base["entry_sources"] if row["file"]["path"] in changed],
     )
 
-def incremental(base, changes, *targets, env=None, ensure_ascii=True, stdin=False):
+def incremental(base, changes, *targets, env=None, ensure_ascii=True, stdin=False, table_flags=()):
     sparse = project / "sparse"
     sparse.mkdir(exist_ok=True)
     base_slice = slice_for(base, changes)
@@ -151,7 +153,7 @@ def incremental(base, changes, *targets, env=None, ensure_ascii=True, stdin=Fals
     try:
         path = "/dev/stdin" if stdin else str(base_path)
         result = cli(
-            [*planner, "--base-slice", path, *targets], cwd=sparse, env=env,
+            [*planner, "--base-slice", path, *table_flags, *targets], cwd=sparse, env=env,
             input_text=payload if stdin else None,
         )
         return json.loads(result), base_slice
@@ -232,6 +234,49 @@ lib, sig = "src/LocalLib.sml", "src/LocalLib.sig"
 def comment(text):
     return text + "\n(* Source changed. *)\n"
 
+
+
+def check_cumulative_dependencies():
+    output = work / "plan-deps"
+    index_output = work / "load-index"
+    full = load_plan(cli([*planner, "--plan-deps-out", str(output), "--load-index-out", str(index_output)]))
+    for path, key in [(output, "plan_deps_key"), (index_output, "load_index_key")]:
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == full[key]
+    assert (cache / "hol-toolchains" / full["toolchain"]["install_key"] / "hol").is_dir()
+
+    original_lib = Path(lib).read_text()
+    original_left = Path(left).read_text()
+    first = work / "first.delta"
+    cumulative = work / "cumulative.delta"
+    all_at_once = work / "one.delta"
+    try:
+        Path(lib).write_text(comment(original_lib))
+        delta, _ = incremental(full, edited(lib), table_flags=("--plan-deps-delta-out", str(first)))
+        for key in ("plan_deps_key", "load_index_key"):
+            assert delta[key] == full[key]
+        updated = {record["key"]: record for record in delta["records"]}
+        base_nodes = {node["key"]: node for node in delta["nodes"]}
+        intermediate = dict(
+            full,
+            records=[updated.get(row["key"], row) for row in full["records"]],
+            nodes=[base_nodes.get(node["key"], node) for node in full["nodes"]],
+        )
+        Path(left).write_text(comment(original_left))
+        second, _ = incremental(
+            intermediate, edited(left),
+            table_flags=("--plan-deps-delta-out", str(cumulative), "--base-plan-deps-delta", str(first)),
+        )
+        assert second["type"] == "delta"
+        together, _ = incremental(
+            full, edited(lib, left), table_flags=("--plan-deps-delta-out", str(all_at_once)),
+        )
+        assert together["type"] == "delta"
+        assert cumulative.read_bytes() == all_at_once.read_bytes()
+    finally:
+        Path(lib).write_text(original_lib)
+        Path(left).write_text(original_left)
+
+check_cumulative_dependencies()
 
 def check_non_utf8_input():
     script = Path(parent)

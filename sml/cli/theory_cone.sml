@@ -11,7 +11,7 @@ structure HolbuildTheoryCone : sig
   val check_timeouts : t -> string -> unit
   val deps_output_key : t -> string
   val parents_match : HolbuildToolchain.t -> t -> (string * string) list -> bool
-  val resolver : t -> string ->
+  val resolver : t -> string -> string ->
     {load_stem : string -> (string * HolbuildBuildPlan.load_order) option,
      owner_declares : HolbuildBuildExecBase.extra_output_owner -> string -> bool,
      extra_output_dir : HolbuildBuildExecBase.extra_output_owner -> string}
@@ -74,7 +74,7 @@ struct
     (#deps_output_key (read path deps_key) = deps_output_key andalso List.all (parent_matches tc path) parents)
     handle IO.Io _ => false | OS.SysErr _ => false | Invalid _ => false
 
-  fun resolver ({path, ...} : t) index_key =
+  fun resolver ({path, ...} : t) holdir index_key =
     let
       val index = member (Path.dir path) "loads" index_key
       val modules = Path.concat (index, "modules")
@@ -91,14 +91,16 @@ struct
                    [["L", stem, tier, package, dir, file], [""]] =>
                      SOME (Base.in_root root stem, {tier = Record.parse_int tier, package = package, dir = dir, file = file})
                  | _ => raise Invalid "invalid dependency cone load")
+      val resolve = Descriptor.resolve_path {root = root, holdir = SOME holdir}
       fun owner_paths owner =
         case optional_read (Path.concat (owners, Base.extra_output_owner_key owner)) of
             NONE => NONE
           | SOME row =>
               (case Record.lines_fields row of
-                   [["O", script, dir], [""]] => SOME (Base.in_root root script, Base.in_root root dir)
+                   [["O", script, dir], [""]] => SOME (resolve script, resolve dir)
                  | _ => raise Invalid "extra-output owner is outside the run root")
-        handle IO.Io _ => raise Invalid "extra-output owner record cannot be read"
+        handle Descriptor.Invalid detail => raise Invalid detail
+             | IO.Io _ => raise Invalid "extra-output owner record cannot be read"
              | OS.SysErr _ => raise Invalid "extra-output owner record cannot be read"
       fun owner_declares owner output =
         case owner_paths owner of

@@ -169,6 +169,14 @@ following the
 tag, which are list indices. Join each of those decoded lists with
 byte 0x02. Join the fields of each row with byte 0x01 and end each row
 with a newline to reconstruct the descriptor.
+Source paths starting with
+.B $HOLDIR/
+are relative to the selected HOL toolchain. Supply its path with
+.B \-\-holdir
+when running a descriptor. The descriptor's
+.B G
+row is empty unless the script or a declared input needs a Git checkout.
+In that case the row names the immutable plan dependency table.
 Each node's
 .B target
 boolean marks a requested or default target after expansion.
@@ -179,7 +187,20 @@ The toolchain object includes a sorted
 .B theories
 array of theory names from the toolchain's
 .B sigobj
-directory.
+directory, and an
+.B install_key
+naming the installation directory beneath
+.B hol-toolchains .
+The plan's
+.B load_index_key
+and
+.B plan_deps_key
+identify its immutable tables. Use
+.BI \-\-load\-index\-out " FILE"
+and
+.BI \-\-plan\-deps\-out " FILE"
+to write them as opaque files. The dependency table carries checkout
+recipes, library load metadata, and source digests.
 For a script run, repeat
 .BI \-\-context " NAME" ,
 .BI \-\-load " MODULE" ,
@@ -223,7 +244,11 @@ read a JSON slice of a plan with the same options and selectors. Supply
 .B config_environment
 and
 .B toolchain
-from the base plan. A plan whose machine fields contain non-UTF-8 bytes has
+from the base plan. Also copy the
+.B load_index_key
+and
+.B plan_deps_key
+from that plan. A plan whose machine fields contain non-UTF-8 bytes has
 .B slice_compatible
 set to false. Slice planning returns a typed fallback for such a plan.
 Supply the complete snapshot diff as
@@ -279,7 +304,13 @@ and contains replacement
 .B nodes
 and
 .BR entry_sources ,
-or type
+as well as the base table keys. Use
+.BI \-\-plan\-deps\-delta\-out " FILE"
+to write an opaque overlay of changed dependency records.
+Pass the previous overlay with
+.BI \-\-base\-plan\-deps\-delta " FILE"
+to carry its changes forward. The base tables are written only by a full
+plan. An incompatible slice returns type
 .B fallback
 with a machine-readable
 .B reason
@@ -1234,9 +1265,12 @@ Print the version. With
 .B \-\-json ,
 print one JSON line containing
 .BR release ", " api_version ", " runtime ", " manifest ", " cutoff ,
+.BR theory_manifest ,
+.BR theory_handoff ,
+.BR machine_plan ,
 and
-.B theory_manifest .
-These fields identify the release, runtime sources, and supported cache formats.
+.B theory_descriptor .
+These fields identify the release, runtime sources, and supported formats.
 .
 .SH BUILD OPTIONS
 Options of

@@ -222,6 +222,7 @@ for entry, path in (
     assert entry["sha256"] == hashlib.sha256(actual.read_bytes()).hexdigest(), entry
 for theory in ("countcharsTheory", "sortingTheory"):
     assert sources(theory) == [], sources(theory)
+assert nodes["useTheory"]["descriptor"] is None
 assert {file["path"] for file in sources("useTheory")} == {
     "src/top/useScript.sml", "src/b/aLib.sml",
 }
@@ -280,3 +281,53 @@ while read -r _ key _ spec target; do
     exit 1
   fi
 done < <(grep '^action ' "$tmpdir/batch.txt")
+
+# The portable target's mixed closure is independent of the other selected
+# target's local path override. Its Git dependency needs the checkout table.
+git_dep=$tmpdir/git-dependency
+write_simple_project "$git_dep" retrieved
+write_action_theorem "$git_dep" Retrieved bool retrieved_true 'simp[]'
+rev=$(init_git_repo "$git_dep")
+cat >> "$project/holproject.toml" <<TOML
+
+[dependencies.retrieved]
+git = "$git_dep"
+rev = "$rev"
+TOML
+cat > "$project/src/top/portableScript.sml" <<'SML'
+Theory portable
+Ancestors Retrieved
+Libs permLib
+
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["portable.out"];
+SML
+store=$tmpdir/plan-tables
+mkdir -p "$store/plan-deps"
+(cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json \
+  --plan-deps-out "$store/deps" portableTheory depTheory) > "$store/plan.json"
+key=$(python3 - "$store" <<'PYTEST'
+from machine_plan import load_plan
+from pathlib import Path
+import sys
+
+store = Path(sys.argv[1])
+plan = load_plan((store / "plan.json").read_bytes())
+nodes = {node["id"]: node for node in plan["nodes"]}
+key = plan["plan_deps_key"]
+assert nodes["depTheory"]["descriptor"] is None
+assert f"\nG\x01{key}\n" in nodes["RetrievedTheory"]["descriptor"]
+portable = nodes["portableTheory"]["descriptor"]
+assert "\nG\x01\n" in portable
+assert "$HOLDIR/" in nodes["sortingTheory"]["descriptor"]
+assert any("$HOLDIR/" in row for _, row in plan["load_index"]["owners"])
+(store / "descriptor").write_text(portable)
+print(key)
+PYTEST
+)
+mv "$store/deps" "$store/plan-deps/$key"
+(
+  cd "$HOLBUILD_ROOT"
+  PLAN_TEST_ROOT="$project" PLAN_TEST_HOLDIR="$HOLDIR" PLAN_TEST_STORE="$store" PLAN_TEST_KEY="$key" \
+    poly -q --error-exit < "$SCRIPT_DIR/verify-plan-deps.sml"
+)

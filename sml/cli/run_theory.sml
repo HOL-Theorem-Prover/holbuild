@@ -45,7 +45,7 @@ local
   fun required name value =
     case value of SOME text => text | NONE => raise Options.Error ("run-theory requires " ^ name)
 
-  fun parse args : request =
+  fun parse holdir args : request =
     let
       val target = ref NONE
       val key = ref NONE
@@ -114,7 +114,7 @@ local
                         then () else raise Options.Error ("unreadable --probe-script " ^ HolbuildHash.quote filename)
               in Probe (point, script) end
           | _ => raise Options.Error "--probe-point and --probe-script must be used together"
-      val descriptor = Option.map Descriptor.read (!descriptor)
+      val descriptor = Option.map (Descriptor.read holdir) (!descriptor)
         handle Descriptor.Invalid detail => raise Options.Error detail
       val (target, key) =
         case descriptor of
@@ -413,7 +413,7 @@ local
         let val index = Cone.read cone deps_key
         in Cone.check_timeouts index (Descriptor.dependency_timeouts descriptor); index end
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
-      val {load_stem, owner_declares, extra_output_dir} = Cone.resolver cone (Descriptor.load_index_key descriptor)
+      val {load_stem, owner_declares, extra_output_dir} = Cone.resolver cone holdir (Descriptor.load_index_key descriptor)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
       val scan = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
@@ -655,7 +655,10 @@ local
         if Position.fromInt offset <= OS.FileSys.fileSize (Base.source_file node) then ()
         else raise Options.Error "--first-changed-byte exceeds script size") (#first_changed request)
       val policy = Actions.checkpoint_policy_for_node options project node
-      val load_index = if isSome descriptor orelse isSome write_cone then SOME (Descriptor.plan_load_index root plan) else NONE
+      val load_index =
+        if isSome descriptor orelse isSome write_cone
+        then SOME (Descriptor.plan_load_index {root = root, holdir = #holdir tc} plan)
+        else NONE
       val _ = Option.app (fn expected =>
         if Descriptor.run_contract (Descriptor.policy expected) = Descriptor.run_contract policy andalso
            #deps_key (Descriptor.action expected) = Proof.dependency_input_context_key toolchain_key plan keys node andalso
@@ -1481,7 +1484,7 @@ fun run interrupted holdir maxheap jobs args =
       (failed emit classification detail [] NONE; code)
     val code = (Wire.with_events event_fd (fn emit =>
       (let
-         val request = parse args
+         val request = parse holdir args
          val parsed as ({scan_failures, ...}, _) =
            HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
          val _ =
