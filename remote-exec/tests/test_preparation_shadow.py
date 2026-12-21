@@ -89,6 +89,7 @@ def test_worker_records_each_claim_and_idle_span(capsys, monkeypatch: pytest.Mon
         "leased_us": 40,
         "file": "theory",
         "recheck": True,
+        "created_us": None,
     }
     assert events[-1]["at_us"] == 85
 

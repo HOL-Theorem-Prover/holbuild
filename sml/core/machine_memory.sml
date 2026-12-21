@@ -61,7 +61,8 @@ local
   open Foreign
   val libc = loadExecutable ()
   val flock_call = buildCall2 (getSymbol libc "flock", (cInt, cInt), cInt)
-  (* LOCK_EX and LOCK_NB have these values on Linux and the BSDs. *)
+  (* These flock operation values are shared by Linux and the BSDs. *)
+  val lock_sh = 1
   val lock_ex = 2
   val lock_nb = 4
   (* Foreign caches flock's address on the first call without synchronising,
@@ -69,17 +70,16 @@ local
      (HolbuildHttp has the details).  One call at a time; errno is read
      before unlocking. *)
   val flock_mutex = Mutex.mutex ()
-  fun flock fd =
+  fun flock mode fd =
     (Mutex.lock flock_mutex;
-     (if flock_call (SysWord.toInt (Posix.FileSys.fdToWord fd), lock_ex + lock_nb) = 0 then NONE
+     (if flock_call (SysWord.toInt (Posix.FileSys.fdToWord fd), mode + lock_nb) = 0 then NONE
       else SOME (Error.getLastError ()))
      before Mutex.unlock flock_mutex)
-in
   (* False when another descriptor holds the lock (EWOULDBLOCK, which is EAGAIN
      on Linux and the BSDs).  Any other failure, such as a filesystem without
      flock, raises: waiting would never end. *)
-  fun try_lock path fd =
-    case flock fd of
+  fun try_flock mode path fd =
+    case flock mode fd of
         NONE => true
       | SOME errno =>
           let val err = Error.fromWord errno
@@ -88,6 +88,9 @@ in
             then false
             else raise Error (path ^ ": flock: " ^ OS.errorMsg err)
           end
+in
+  val try_lock = try_flock lock_ex
+  val try_shared_lock = try_flock lock_sh
 end
 
 val file_mode =
@@ -402,7 +405,8 @@ fun names_with_prefix dir prefix =
   end
   handle OS.SysErr (msg, _) => raise sys_error dir msg
 
-val preparation_name = "lease-preparation"
+val preparation_prefix = "lease-preparation-"
+val waiter_prefix = "preparation-wait-"
 
 (* The charges of all leases in DIR, and of those still starting. *)
 fun reserved_bytes open_file dir =
@@ -412,13 +416,11 @@ fun reserved_bytes open_file dir =
        in
          {reserved = reserved + #charge lease,
           starting = if #starting lease then starting + #charge lease else starting,
-          preparing = preparing orelse (name = preparation_name andalso #charge lease > 0)}
+          preparing = preparing orelse (#charge lease > 0 andalso String.isPrefix preparation_prefix name)}
        end)
     {reserved = 0, starting = 0, preparing = false} (names_with_prefix dir "lease-")
 
 type lease = {path : string, fd : Posix.IO.file_desc}
-
-val waiter_prefix = "preparation-wait-"
 
 fun create_named_lease path charge : lease option =
   case create_file path (Int.toString charge ^ "\n") of
@@ -432,6 +434,15 @@ fun create_lease dir prefix charge =
   case create_named_lease (Path.concat (dir, prefix ^ HolbuildTempPath.suffix ())) charge of
       SOME lease => lease
     | NONE => create_lease dir prefix charge
+
+fun create_waiter dir : lease =
+  let
+    val {path, fd} = create_lease dir ("." ^ waiter_prefix) 1
+    val visible = Path.concat (dir, String.extract (Path.file path, 1, NONE))
+  in
+    (OS.FileSys.rename {old = path, new = visible}; {path = visible, fd = fd})
+    handle e => (close fd; remove_file path; raise e)
+  end
 
 (* Closes the parent's copy; never LOCK_UN, which would also unlock the
    child's inherited copy.  The child's group holds the lock until its last
@@ -506,13 +517,26 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
            before close fd) handle e => (close fd; raise e)
         end
     val waiter = ref (NONE : lease option)
-    fun ask_preparation_to_yield () =
-      let
-        val _ = if isSome (!waiter) orelse mode_is_try () then ()
-                else waiter := SOME (create_lease dir waiter_prefix 1)
-        val _ = Option.app close (create_file (Path.concat (dir, "preparation-yield")) "")
-      in () end
-    and mode_is_try () = case mode of Try => true | _ => false
+    val fast_retry_until = ref Time.zeroTime
+    val shared_waiter_dir = OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_WAITER_DIR"
+    val shared_running_lock = OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_RUNNING_LOCK"
+    fun lock_is_held path =
+      case open_file path of
+          NONE => false
+        | SOME fd =>
+            (not (try_shared_lock path fd) before close fd) handle e => (close fd; raise e)
+    fun ask_preparation_to_yield local_preparation shared_preparation =
+      if not (local_preparation orelse shared_preparation) orelse
+         (case mode of Try => true | _ => false) then ()
+      else
+        (if isSome (!waiter) then ()
+         else if local_preparation then waiter := SOME (create_waiter dir)
+         else Option.app (fn directory => waiter := SOME (create_waiter directory)) shared_waiter_dir;
+         (* Keep the waiter registered until admission, even after the quick
+            memory rechecks following release are over. *)
+         if isSome (!waiter) then
+           fast_retry_until := Time.+ (Time.now (), Time.fromMilliseconds 100)
+         else ())
     fun try () =
       lock (fn () =>
         let
@@ -524,6 +548,9 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
                          "exceeds the machine budget of " ^ mib_text budget ^ " in " ^ dir)
           else
             let
+              val shared_preparation =
+                case mode of Preparation _ => false
+                  | _ => Option.getOpt (Option.map lock_is_held shared_running_lock, false)
               val {reserved, starting, preparing} = reserved_bytes open_file dir
               val spare = budget - reserved
               fun limit room NONE = room | limit room (SOME bound) = Int.min (room, bound)
@@ -548,10 +575,8 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
                               case live_pressure budget needed starting of
                                   Short _ => Busy
                                 | Fits live =>
-                                    (remove_file (Path.concat (dir, "preparation-yield"));
-                                     case create_named_lease (Path.concat (dir, preparation_name)) charge of
-                                         SOME lease => admitted lease (Option.map (fn bytes => bytes + next) room) live
-                                       | NONE => Busy)
+                                    admitted (create_lease dir preparation_prefix charge)
+                                      (Option.map (fn bytes => bytes + next) room) live
                     end
                 | _ =>
                     let
@@ -569,8 +594,7 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
                                   | Short (room, why) =>
                                       if reserved = 0 then grant cgroup (SOME room) else Wait why
                     in
-                      case result of Wait _ => (if preparing then ask_preparation_to_yield () else (); result)
-                                   | _ => result
+                      case result of Wait _ => (ask_preparation_to_yield preparing shared_preparation; result) | _ => result
                     end
             end
         end)
@@ -596,7 +620,8 @@ fun acquire open_file mode recording on_wait on_grant on_release {dir, budget_mb
                        | _ => ());
                  retry true)))
     and retry waiting =
-      (OS.Process.sleep (if isSome (!waiter) then Time.fromMilliseconds 5 else retry_delay ());
+      (OS.Process.sleep (if Time.< (Time.now (), !fast_retry_until) then Time.fromMilliseconds 5
+                        else retry_delay ());
        loop waiting)
     fun clear_waiter () = Option.app (fn lease => (remove_file (#path lease); release lease)) (!waiter)
   in

@@ -29,6 +29,7 @@ from starlette.types import Receive, Scope, Send
 
 from remote_exec.app import create_app
 from remote_exec.auth import cache_discovery_token
+from remote_exec.call_work import CallClaim
 from remote_exec.coordinator import Coordinator as FleetCoordinator
 from remote_exec.coordinator.locality import theory_key
 from remote_exec.formats import DISK_FLOOR, AheadParent, InlineBlob, parse_result
@@ -43,6 +44,7 @@ from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
 import helpers
 from worker_host import GIB, Host, exit_state, wait_for_file
+from worker_preparation import VERSION, PreparationHost
 from worker_server import RECORD, SPEC, Server
 
 
@@ -357,6 +359,115 @@ def running_worker(tmp_path: Path, server: Server, drain: str, *extra: str) -> I
         finally:
             if process.poll() is None:
                 lifecycle.stop_group(process)
+
+
+@pytest.mark.parametrize("work_class", ["build", "run"])
+def test_last_ordinary_worker_keeps_an_open_claim_while_preparing(
+    preparation_host: PreparationHost, work_class: str,
+) -> None:
+    h = preparation_host
+    pending = h.edit()
+    h.enqueue(h.queue("answered"), pending)
+    h.sink.hold_claim = threading.Event()
+    spec_type = "action" if work_class == "build" else "run"
+    spec_text = f"holbuild-{spec_type}-spec-v1\nholbuild-version={VERSION}\n"
+    digest = hashlib.sha256(spec_text.encode()).hexdigest()
+    h.sink.specs[digest] = spec_text
+    with running_worker(h.root, h.sink, "0", "--cooperate-dir", str(h.memory.dir),
+                        "--baked-releases", h.releases.baked_root) as worker:
+        wait_for_file(h.started)
+        assert h.sink.claim_started.wait(5)
+        assert not h.lease_free()
+        h.sink.next_claim = replace(claim(), spec_sha256=digest)
+        began = time.monotonic_ns()
+        try:
+            h.sink.hold_claim.set()
+            started = h.root / "foreground-started"
+            wait_for_file(started)
+            child_start, preparation_released = started.read_text().split()
+            elapsed = (int(child_start) - began) / 1_000_000_000
+            print(f"last loop {work_class} claim to foreground child took {elapsed * 1000:.1f} ms")
+            assert elapsed < 0.1
+            assert preparation_released == "True"
+            assert h.lease_free()
+            assert h.terminal(pending)["reason"] == "foreground"
+            assert len(h.started.read_text().splitlines()) == 1
+        finally:
+            worker.send_signal(signal.SIGTERM)
+    assert h.sink.claims
+
+
+def test_preparation_releases_its_group_on_worker_death(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    h.enqueue(h.queue("answered"), h.edit())
+    h.sink.hold_claim = threading.Event()
+    with running_worker(h.root, h.sink, "0", "--cooperate-dir", str(h.memory.dir),
+                        "--baked-releases", h.releases.baked_root) as worker:
+        wait_for_file(h.started)
+        group = int(h.driver_pid.read_text())
+        assert not h.lease_free()
+        try:
+            worker.kill()
+            worker.wait(timeout=2)
+            deadline = time.monotonic() + 0.3
+            while not h.lease_free() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert h.lease_free()
+        finally:
+            h.sink.hold_claim.set()
+            if not h.lease_free():
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
+
+
+def test_preparation_marker_write_failure_preserves_the_foreground_edit(
+    preparation_host: PreparationHost, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(
+        h.root, h.sink, "--cooperate-dir", str(h.memory.dir), "--baked-releases", h.releases.baked_root,
+    ))
+    pending, foreground = h.edit(), h.edit()
+    inbox = h.queue("answered")
+    h.enqueue(inbox, pending)
+    real_replace = Path.replace
+    failed = False
+
+    def replace_file(path: Path, target: Path) -> Path:
+        nonlocal failed
+        if target.parent == inbox.latest:
+            failed = True
+            raise OSError(errno.ENOSPC, "disk full")
+        return real_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", replace_file)
+    claims = iter([foreground])
+    ran: list[CallClaim] = []
+
+    def wait_for_claim(*_: object) -> ClaimResult:
+        work = next(claims, None)
+        if work is None:
+            raise KeyboardInterrupt
+        wait_for_file(h.started)
+        assert not h.lease_free()
+        return ClaimResult(call=work)
+
+    def run_call(
+        _coordinator: Coordinator, _args: argparse.Namespace, _releases: Releases, _protection: Protection,
+        call: CallClaim, *_rest: object, reaper: runner.Reaper | None = None,
+    ) -> bool:
+        ran.append(call)
+        return False
+
+    monkeypatch.setattr(Coordinator, "claim", wait_for_claim)
+    monkeypatch.setattr(cli, "run_call", run_call)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main()
+    assert failed and ran == [foreground]
+    assert h.terminal(pending)["reason"] == "newer_request"
+    assert h.lease_free()
 
 
 def test_check_worker_waits_for_starting_charges_before_claiming(
@@ -1363,15 +1474,16 @@ def scripted_main(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, fresh: list[bool], claims: int | list[bool],
     *, unavailable: bool = False, calls: list[float] | None = None, clears: list[bool] | None = None,
     timeouts: list[float] | None = None, drain: bool = False, spells: bool = True, unknown: bool = False,
-    unknown_before: bool = False, args: tuple[str, ...] = (), exits: bool = False, reaper_busy: list[bool] | None = None,
+    unknown_before: bool = False, args: tuple[str, ...] = (), exits: bool = False,
+    reaper_finishes_on_claim: int | None = None,
     failed: bool = False, idle_exit: float = 0, empty_claim_seconds: float = 0, spilled: bool = False,
 ) -> list[str]:
     """Run ``cli.main`` with extra arguments ``args`` on ``claims`` claims (or, as a list, claims that find work
     or not), each run as an action that sets protection (with no answer, with ``unknown``; from an unknown state,
     with ``unknown_before``) and reports the cache ``unavailable`` or not (after a SIGTERM, with ``drain``), and
     return the claims, runs and protection calls in order. With ``exits``, the worker exits before the claims run
-    out; ``reaper_busy`` says whether exec-action's work after a result still runs, at each check (not, once it
-    runs out). With ``failed``, the claims that find no work fail instead. A burst worker exits after ``idle_exit``
+    out. With ``reaper_finishes_on_claim``, work after the first result stays busy until that numbered claim returns.
+    With ``failed``, the claims that find no work fail instead. A burst worker exits after ``idle_exit``
     seconds without work; each claim that finds none takes ``empty_claim_seconds`` and says the host is ``spilled``."""
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
@@ -1410,9 +1522,8 @@ def scripted_main(
             protection.on = None
         return refused or unavailable
 
-    if reaper_busy is not None:
-        busy = list(reaper_busy)
-        monkeypatch.setattr(runner.Reaper, "busy", lambda _self: bool(busy) and busy.pop(0))
+    if reaper_finishes_on_claim is not None:
+        monkeypatch.setattr(runner.Reaper, "busy", lambda _self: 0 < len(works) - len(left) < reaper_finishes_on_claim)
     monkeypatch.setattr(Coordinator, "claim", take)
     monkeypatch.setattr(runner, "run_one", run)
     with pytest.raises(KeyboardInterrupt) if not drain and not exits else contextlib.nullcontext():
@@ -1571,7 +1682,7 @@ def test_a_burst_worker_exits_only_once_exec_actions_work_after_its_result_is_do
     # Exiting would stop the cache cap's sweep and the module writer, so it waits for the next claim's.
     events = scripted_main(
         tmp_path, server, monkeypatch, [], [True, False, False, True], args=BURST_ARGS, exits=True,
-        reaper_busy=[True],
+        reaper_finishes_on_claim=3,
     )
     assert events == ["claim", "run", "on:True", "claim", "off", "claim"]
 

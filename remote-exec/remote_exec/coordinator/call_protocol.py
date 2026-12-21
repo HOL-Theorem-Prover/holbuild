@@ -11,7 +11,14 @@ from uuid import UUID
 
 from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, PrivateAttr, model_validator
 
-from remote_exec.call_work import CALL_DETAIL_LIMIT, EditDecline, FinishOutcome, FrameKind
+from remote_exec.call_work import (
+    CALL_DETAIL_LIMIT,
+    EditDecline,
+    FinishOutcome,
+    FrameKind,
+    PreparationReceipt,
+    PreparationUpdate,
+)
 from remote_exec.formats import MAX_PG_INT, SHA256, RunOutput, TheoryOutputs
 
 __all__ = [
@@ -42,12 +49,14 @@ __all__ = [
     "Outcome",
     "PinQuery",
     "PinRelease",
+    "SavedStateId",
     "TheoryNotStored",
     "TheoryReady",
 ]
 
 type Cursor = Annotated[int, Field(ge=0, le=2**63 - 1)]
 type Digest = Annotated[str, Field(pattern=f"^{SHA256.pattern}$")]
+type SavedStateId = Annotated[str, Field(pattern=rf"^{SHA256.pattern}(\.{SHA256.pattern})?$")]
 type Outcome = Literal["on_host", "off_host", "replayed", "stale_handle", "unavailable", "failed", "cancelled"]
 type BatchState = Literal["running", "done", "failed", "cancelled"]
 
@@ -325,6 +334,7 @@ class EditResult(BaseModel):
     record: Digest
     action: Digest | None = None
     prepare: bool
+    used_state: SavedStateId | None = None
     detail: str
     execution_rows: str
     statistics: EditStatistics
@@ -493,6 +503,10 @@ class EditCallReceipt(BaseModel):
     answering_host: str | None
     outputs: TheoryOutputs | None
     attempts: list[CallReceiptAttempt]
+    preparation: PreparationReceipt
+    used_state: SavedStateId | None = None
+    replay_seconds: float = 0.0
+    resumed_host: str | None = None
     ready_at: datetime
     saver_hold_end_at: datetime | None = None
     saver_released_at: datetime | None = None
@@ -508,6 +522,7 @@ class CallFinish(BaseModel):
     replayed: bool = False
     saved: bool = False
     phase_ms: CallPhaseMilliseconds | None = None
+    preparation: PreparationUpdate | None = None
     detail: Annotated[str, Field(max_length=CALL_DETAIL_LIMIT, pattern=r"^[^\x00]*$")] | None = None
 
     @model_validator(mode="after")

@@ -14,16 +14,16 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FinishOutcome, FrameKind, JsonValue
+from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FinishOutcome, FrameKind, JsonValue, PreparationUpdate
 
 from .call_pins import CallPins
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Coordinator
 from .lifecycle import DrainStopped, kill_group, stop_group
+from .preparation import PreparationQueue, PreparationSource
 from .preparation_trace import now_us
 from .protection import Protection
 from .releases import RELEASE, MissingSpec, Releases, Unreleased, exec_action_env
 from .runner import (
-    ANON_HEADROOM_MIB,
     DEFAULT_MAX_HEAP_MB,
     POST_RESULT_SECONDS,
     Lease,
@@ -31,7 +31,16 @@ from .runner import (
     effective_max_heap,
     released,
 )
-from .telemetry import ActionMemory, CheckMemory, PendingStart, Phases
+from .telemetry import (
+    ANON_HEADROOM_MIB,
+    ActionMemory,
+    CheckMemory,
+    PendingStart,
+    Phases,
+    check_preparation_env,
+    legacy_preparation_wait,
+    supports_preparation,
+)
 
 __all__ = ["run_call"]
 
@@ -99,12 +108,19 @@ class _Bridge:
 
 
 class _Attempt:
-    def __init__(self, coordinator: Coordinator, claim: CallClaim, pins: CallPins) -> None:
+    def __init__(
+        self, coordinator: Coordinator, claim: CallClaim, pins: CallPins, preparations: PreparationQueue | None
+    ) -> None:
         self.coordinator = coordinator
         self.claim = claim
         self.pins = pins
         self.cancelled = False
-        self.deadline = None if claim.wall_s is None else time.monotonic() + claim.wall_s
+        received = now_us()
+        deadline_us = claim.edit_deadline_us(received)
+        wall = claim.wall_s if deadline_us is None else (deadline_us - received) / 1_000_000
+        self.deadline = None if wall is None else time.monotonic() + wall
+        self.preparations = preparations
+        self.preparation: PreparationUpdate | None = None
         self.stopping_at: float | None = None
         self.wall_expired = False
         self.family: str | None = None
@@ -238,6 +254,32 @@ class _Attempt:
             case _:
                 return "failed"
 
+    def prepare(self, body: bytes, heap: int) -> None:
+        if self.preparations is not None and not self.cancelled:
+            try:
+                self.preparation = self.preparations.enqueue(self.claim, PreparationSource.parse(body), heap)
+            except OSError as error:
+                print(f"could not queue edit preparation for {self.claim.call_id}: {error}", file=sys.stderr)
+
+    def forward(self, frame: _Frame, tick: Callable[[], bool]) -> bool:
+        match frame.tag:
+            case (
+                "candidate"
+                | "checked"
+                | "saved"
+                | "replay-us"
+                | "refused"
+                | "edit-result"
+                | "edit-publication"
+                | "edit-failure"
+                | "edit-point-ready"
+            ):
+                self.replayed |= frame.tag in {"replay-us", "saved", "refused"}
+                self.saved |= frame.tag == "saved"
+                return self.append(frame.tag, frame.body, tick)
+            case _:
+                raise ValueError("unknown proof call worker frame")
+
     def finish(self, outcome: FinishOutcome) -> None:
         deadline = time.monotonic() + self.claim.lease_s
         drain = self.coordinator.drain
@@ -255,6 +297,7 @@ class _Attempt:
                     saved=self.saved,
                     phase_ms=self.phase_ms,
                     detail=self.detail if outcome == "failed" else None,
+                    preparation=self.preparation,
                 )
                 return
             except COORDINATOR_ERRORS:
@@ -284,6 +327,7 @@ def _serve(
     tick: Callable[[], bool],
     cooperate_dir: str | None,
     process: subprocess.Popen[bytes],
+    heap: int,
     release_tail: Callable[[PendingStart | None], bool],
 ) -> FinishOutcome:
     status: FinishOutcome = "failed"
@@ -298,22 +342,8 @@ def _serve(
             case "edit-build" | "edit-probes-ready":
                 # A refused reservation lets the driver emit a typed decline.
                 bridge.answer(attempt.append(frame.tag, frame.body, tick))
-            case (
-                "candidate"
-                | "checked"
-                | "saved"
-                | "replay-us"
-                | "refused"
-                | "edit-result"
-                | "edit-publication"
-                | "edit-failure"
-                | "edit-point-ready"
-            ):
-                attempt.replayed |= frame.tag in {"replay-us", "saved", "refused"}
-                attempt.saved |= frame.tag == "saved"
-                if not attempt.append(frame.tag, frame.body, tick):
-                    bridge.answer(False)
-                    return "failed"
+            case "prepare-edit":
+                attempt.prepare(frame.body, heap)
                 bridge.answer()
             case "status":
                 status = attempt.terminal(frame.body)
@@ -321,7 +351,10 @@ def _serve(
                 if status == "done" and release_tail(admission):
                     break
             case _:
-                raise ValueError("unknown proof call worker frame")
+                if not attempt.forward(frame, tick):
+                    bridge.answer(False)
+                    return "failed"
+                bridge.answer()
     return status
 
 
@@ -379,9 +412,15 @@ def _drive(
             str(cast(int, args.cache_min_free_gb)),
         ]
         timing = root / "call-timing"
-        env = _driver_env(head.version, releases, attempt.claim, timing)
+        env = _driver_env(head.version, releases, attempt, timing)
+        checks_only = cast(bool, getattr(args, "checks_only", False))
+        if checks_only and cooperate_dir is not None:
+            check_preparation_env(env)
         supports_handoff = tuple(map(int, head.version.split("."))) >= _FIRST_EDIT_HANDOFF_DRIVER_RELEASE
-        with _driver(command, root, env, heap, attempt) as driver:
+        with (
+            legacy_preparation_wait(head.version, cooperate_dir, releases.drain),
+            _driver(command, root, env, heap, attempt) as driver,
+        ):
 
             def release_tail(admission: PendingStart | None) -> bool:
                 finished = supports_handoff and driver.finish_tail(attempt, lease, reaper, admission, scratch.cleanup)
@@ -389,15 +428,18 @@ def _drive(
                     scratch_owner.pop_all()
                 return finished
 
-            outcome = _run_bridge(listener, driver.process, lease, attempt, cooperate_dir, release_tail)
+            outcome = _run_bridge(listener, driver.process, lease, attempt, cooperate_dir, heap, release_tail)
         if outcome == "done" and previous_source is None:
             attempt.phase_ms = _call_phases(timing)
         return outcome
 
 
-def _driver_env(version: str, releases: Releases, claim: CallClaim, timing: Path) -> dict[str, str]:
+def _driver_env(version: str, releases: Releases, attempt: _Attempt, timing: Path) -> dict[str, str]:
+    claim = attempt.claim
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
     env.pop("HOLBUILD_PROBE_LEASE", None)
+    env.pop("HOLBUILD_REMOTE_EDIT_ORDER", None)
+    env.pop("HOLBUILD_REMOTE_EDIT_PREPARATION", None)
     env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(claim.attempt_token)
     if claim.previous_source is None:
         env.setdefault("HOLBUILD_TIMING_LOG", str(timing))
@@ -408,6 +450,10 @@ def _driver_env(version: str, releases: Releases, claim: CallClaim, timing: Path
         (root / "call-attempt").write_text(token)
         env["HOLBUILD_PROBE_LEASE"] = token
         env["HOLBUILD_EDIT_POINT_READY"] = "1"
+        if attempt.preparations is not None and supports_preparation(version):
+            env["HOLBUILD_REMOTE_EDIT_PREPARATION"] = "1"
+        if (trace := claim.trace) is not None and trace.created_us is not None:
+            env["HOLBUILD_REMOTE_EDIT_ORDER"] = f"{trace.created_us} {trace.leased_us}"
     for name in ("HOLBUILD_CACHE", "HOLBUILD_REMOTE_CACHE_CURL_CONFIG"):
         if name in env:
             env[name] = os.path.abspath(env[name])
@@ -436,6 +482,7 @@ def _run_bridge(
     lease: Lease,
     attempt: _Attempt,
     cooperate_dir: str | None,
+    heap: int,
     release_tail: Callable[[PendingStart | None], bool],
 ) -> FinishOutcome:
     def tick() -> bool:
@@ -446,7 +493,7 @@ def _run_bridge(
     while tick():
         if poller.poll(_POLL_MS):
             with listener.accept()[0] as conn:
-                return _serve(_Bridge(conn, tick), attempt, tick, cooperate_dir, process, release_tail)
+                return _serve(_Bridge(conn, tick), attempt, tick, cooperate_dir, process, heap, release_tail)
         if process.poll() is not None:
             break
     return "failed"
@@ -540,10 +587,11 @@ def run_call(
     pins: CallPins,
     phases: Phases,
     started: float,
+    preparations: PreparationQueue | None = None,
     *,
     reaper: Reaper | None = None,
 ) -> bool:
-    attempt = _Attempt(coordinator, claim, pins)
+    attempt = _Attempt(coordinator, claim, pins, preparations)
     with Lease(
         coordinator, str(claim.attempt_token), claim.lease_s, protection, claimed=started, renew=attempt.heartbeat
     ).held(phases) as lease:

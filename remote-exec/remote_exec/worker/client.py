@@ -18,7 +18,7 @@ from email.message import Message
 from typing import IO, cast, override
 from uuid import UUID
 
-from remote_exec.call_work import CallClaim, ClaimTrace, FinishOutcome, FrameKind
+from remote_exec.call_work import CallClaim, ClaimTrace, FinishOutcome, FrameKind, PreparationUpdate
 from remote_exec.call_work import JsonValue as _JSON
 from remote_exec.formats import AheadParent, DepsHeapReport, FormatError, InlineBlob, WorkerKind
 from remote_exec.membership import REFRESH_SECONDS, Membership
@@ -187,6 +187,7 @@ class _CallFinish:
     saved: bool
     phase_ms: dict[str, int] | None
     detail: str | None
+    preparation: PreparationUpdate | None
 
 
 @dataclass(frozen=True)
@@ -464,6 +465,17 @@ class Coordinator:
             case _:
                 raise FormatError("invalid call frame acknowledgement")
 
+    def report_preparation(self, call_id: str, token: str, update: str, *, remaining: float | None = None) -> bool:
+        reply = self._post(
+            f"/v1/call-work/{call_id}/{token}/preparation",
+            update.encode(),
+            "application/json",
+            2 if remaining is None else min(2, remaining),
+        )
+        if reply.status in (204, 404, 409, 410):
+            return reply.status == 204
+        raise RuntimeError(f"preparation report answered HTTP {reply.status}")
+
     def finish_call(
         self,
         claim: CallClaim,
@@ -474,10 +486,11 @@ class Coordinator:
         saved: bool = False,
         phase_ms: dict[str, int] | None = None,
         detail: str | None = None,
+        preparation: PreparationUpdate | None = None,
     ) -> None:
         reply = self._post_json(
             f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/finish",
-            _CallFinish(outcome, replayed, saved, phase_ms, detail),
+            _CallFinish(outcome, replayed, saved, phase_ms, detail, preparation),
             timeout,
         )
         if reply.status not in (200, 404):
