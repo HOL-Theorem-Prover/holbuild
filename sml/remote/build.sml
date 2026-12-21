@@ -506,7 +506,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                   case Option.mapPartial (fn sha => early (input_key, sha)) log_sha256 of
                       NONE => report_failed_log separate failure
                     | SOME e =>
-                        if HolbuildStatus.json_mode () then
+                        if (remote_only orelse detach) andalso HolbuildStatus.json_mode () then
                           Option.app (fn node => HolbuildStatus.report_remote_failure
                             (Base.status_identity node) (Scheduling.build_failure e)) (node_with_input_key input_key)
                         else ()

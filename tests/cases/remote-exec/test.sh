@@ -1776,8 +1776,37 @@ if seen != sys.argv[2].split("\n"):
 PY
 }
 write_broken json
+proof_batch=b$(($(find "$state" -maxdepth 1 -name '*.batch' | wc -l) + 1))
 run proof-json 1 --json build --remote-exec "$coordinator" --remote-only BTheory CTheory
 json_events proof-json $'node_finished ATheory\nnode_failed BTheory proof_failure b_thm\nerror'
+
+# The local fallback owns the JSON failure event if the remote batch is cancelled.
+write_action_theorem "$project" JsonFallback bool fallback_thm 'simp[]'
+proof_key=$(action_field "$state/$proof_batch.batch" rxp:BTheory 2)
+proof_sha=$(result_log_hash "$state/result-$proof_key")
+next_batch=b$(($(find "$state" -maxdepth 1 -name '*.batch' | wc -l) + 1))
+{
+  declare -f action_field record_action
+  printf 'state=%q\nbatch=%q\nproof_sha=%q\n' "$state" "$next_batch" "$proof_sha"
+  cat <<'SH'
+set -euo pipefail
+b_key=$(action_field "$state/$batch.batch" rxp:BTheory 2)
+sibling_key=$(action_field "$state/$batch.batch" rxp:JsonFallbackTheory 2)
+test -n "$b_key" && test -n "$sibling_key"
+{
+  record_action "$sibling_key" rxp:JsonFallbackTheory running null ""
+  record_action "$b_key" rxp:BTheory failed '"proof"' "$proof_sha" '{"rebuilt":0}'
+  record_action "$sibling_key" rxp:JsonFallbackTheory cancelled null ""
+  printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
+} > "$state/$batch.events"
+rm "$state/on-submit"
+SH
+} > "$state/on-submit"
+run proof-json-fallback 1 --json build --remote-exec "$coordinator" BTheory JsonFallbackTheory
+require_grep 'building locally' "$tmpdir/proof-json-fallback.log"
+require_grep_count 1 '"event":"node_failed".*"target":"BTheory"' "$tmpdir/proof-json-fallback.log"
+require_grep '"event":"node_failed".*"target":"BTheory".*"kind":"proof_failure".*"theorem":"b_thm"' "$tmpdir/proof-json-fallback.log"
+
 cp "$HOLBUILD_ROOT/tests/fixtures/UnterminatedOutputScript.sml" "$project/src/UnterminatedOutputScript.sml"
 run unterminated-json 1 --json build --remote-exec "$coordinator" --remote-only UnterminatedOutputTheory
 json_events unterminated-json $'node_failed UnterminatedOutputTheory child_failure\nerror'
