@@ -422,12 +422,39 @@ for mode in stepped native; do
   cmp "$resumed_dat" "$resume_project/.holbuild/obj/src/ATheory.dat"
 done
 
+machine_termination_run() (
+  cd "$resume_project"
+  PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}" python3 - "$HOLBUILD_BIN" "$tmpdir" "$1" <<'PY'
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from machine_plan import load_plan
+
+binary, temp, expected = sys.argv[1:]
+code = int(expected)
+plan = load_plan(subprocess.check_output([binary, "plan", "--json", "ATheory"], timeout=60))
+descriptor = Path(temp) / "termination.descriptor"
+descriptor.write_text(next(node["descriptor"] for node in plan["nodes"] if node["target"]))
+result = subprocess.run([
+    binary, "run-theory", "--descriptor", str(descriptor), "--event-fd", "1", "--force=theory",
+], stdout=subprocess.PIPE, text=True, timeout=60)
+events = [json.loads(line) for line in result.stdout.splitlines()]
+assert result.returncode == code, events
+verdict, = [event for event in events if event["type"] == "verdict"]
+assert verdict["ok"] == (code == 0), events
+if code:
+    assert verdict["failure"] == "proof", events
+    print(verdict["detail"])
+else:
+    assert events[-1]["type"] == "outputs", events
+PY
+)
+
 cp "$tmpdir/advanced.sml" "$resume_source"
 suspended_log=$tmpdir/suspended-termination.log
-if (cd "$resume_project" && "$HOLBUILD_BIN" build ATheory) > "$suspended_log" 2>&1; then
-  echo "expected a failed prefix before the suspension edit" >&2
-  exit 1
-fi
+machine_termination_run 1 > "$suspended_log" 2>&1 || { cat "$suspended_log" >&2; exit 1; }
 require_grep "expected advanced termination failure" "$suspended_log"
 sed -i 's/FAIL_TAC "expected advanced termination failure"/suspend "termination_tc"/; /^val _ = export_theory();$/d' "$resume_source"
 cat >> "$resume_source" <<'SML'
@@ -440,10 +467,9 @@ Finalise second_def
 val _ = check_second (second_def, second_steps);
 val _ = export_theory();
 SML
-(cd "$resume_project" && "$HOLBUILD_BIN" build ATheory) > "$suspended_log" 2>&1 || { cat "$suspended_log" >&2; exit 1; }
+machine_termination_run 0 > "$suspended_log" 2>&1 || { cat "$suspended_log" >&2; exit 1; }
 require_grep "from: failed-prefix checkpoint in second_def" "$suspended_log"
 require_grep "discarding failed-prefix checkpoint after failed resume" "$suspended_log"
-require_grep "ATheory built" "$suspended_log"
 
 fallback_project=$tmpdir/fallback-project
 write_simple_project "$fallback_project" termination-diagnostics

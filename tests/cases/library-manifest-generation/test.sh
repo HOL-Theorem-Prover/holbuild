@@ -44,6 +44,10 @@ write_action_theorem "$tmp/b" Different "bool" different_true "simp[]"
 for target in Race FullForced FullCapture; do
   sed "s/Theory First/Theory $target/" "$tmp/a/src/FirstScript.sml" > "$tmp/a/src/${target}Script.sml"
 done
+for target in MarkedDescriptor MarkedFull; do
+  sed -e "s/Theory First/Theory $target/" -e '/^Theorem first:/i\val cheat = simp[];' \
+    -e 's/^  simp\[\]$/  cheat/' "$tmp/a/src/FirstScript.sml" > "$tmp/a/src/${target}Script.sml"
+done
 for source in "$tmp/a/src/EqualScript.sml" "$tmp/b/src/DifferentScript.sml"; do
   sed '/^Ancestors bool/a\
 Libs Binding
@@ -66,11 +70,13 @@ binary, holdir = sys.argv[1:]
 root = Path.cwd()
 base = [binary, "--cache-dir", str(root / "cache"), "--holdir", holdir]
 plans = {}
-targets = [("a", name) for name in ("First", "Race", "FullForced", "FullCapture", "Equal")]
+marked_targets = {"MarkedDescriptor", "MarkedFull"}
+targets = [("a", name) for name in ("First", "Race", "FullForced", "FullCapture", "Equal", *sorted(marked_targets))]
 for checkout, target in [*targets, ("b", "Different")]:
+    mark = ["--probes-may-follow"] if target in marked_targets else []
     doc = load_plan(subprocess.check_output([
         *base, "--source-dir", checkout, "plan", "--json", "--plan-deps-out", target + ".deps",
-        "--load-index-out", target + ".loads", target + "Theory",
+        "--load-index-out", target + ".loads", *mark, target + "Theory",
     ], timeout=60))
     node = next(node for node in doc["nodes"] if node["target"])
     Path(target + ".descriptor").write_text(node["descriptor"])
@@ -81,9 +87,12 @@ def command(checkout, target, portable, force=True):
     flags = ["run-theory", "--event-fd", "1", "--descriptor", target + ".descriptor"]
     if force:
         flags.append("--force=theory")
+    if target in marked_targets and not portable:
+        flags.append("--probes-may-follow")
     if portable:
         return [*base, *flags, "--cone-index-dir", "cones", "--plan-deps-key", plans[target],
-                "--plan-deps", target + ".deps", "--load-index", target + ".loads"]
+                "--plan-deps", target + ".deps", "--load-index", target + ".loads",
+                *(["--write-cone-index"] if target in marked_targets else [])]
     return [*base, "--source-dir", checkout, *flags]
 
 
@@ -105,10 +114,12 @@ os.mkfifo(release)
 tool_cache = ["--tool-cache-dir", str(root / "tools")]
 shared_store = root / "cache/checkpoint-store"
 for target, portable, force in (("First", True, True), ("Race", True, True),
-                                ("FullForced", False, True), ("FullCapture", False, False)):
+                                ("FullForced", False, True), ("FullCapture", False, False),
+                                ("MarkedDescriptor", True, True), ("MarkedFull", False, True)):
     change = target != "First"
     run = [*command("a", target, portable, force), *tool_cache]
     stored_before = set(shared_store.glob("probe-deps-*/deps_loaded.save"))
+    points_before = set(shared_store.glob("*/*.gen"))
     # Separate targets share the artifact root. Hold the first child before loading,
     # then let it read the live library while the other binding is installed.
     with subprocess.Popen([
@@ -121,9 +132,10 @@ for target, portable, force in (("First", True, True), ("Race", True, True),
             while True:
                 assert select.select([proc.stdout], [], [], 30)[0], "no tool-cache request"
                 request = json.loads(proc.stdout.readline())
-                if request["type"] != "module_need":
+                if request["type"] == "module_need":
+                    ready_reply(proc, "module_ready", request["key"])
+                elif request["type"] != "cone_index":
                     break
-                ready_reply(proc, "module_ready", request["key"])
             assert request["type"] == "tool_cache_need", request
             binding_a = manifest.read_bytes()
             assert remapped.read_bytes() == binding_a
@@ -152,10 +164,29 @@ for target, portable, force in (("First", True, True), ("Race", True, True),
         assert all(event["type"] not in ("verdict", "outputs") for event in events), events
         assert not any(heap.exists() or Path(str(heap) + ".ok").exists() for heap in heaps), heaps
         assert set(shared_store.glob("probe-deps-*/deps_loaded.save")) == stored_before
-        retry = subprocess.run(run, env={**os.environ, "HOLBUILD_TEST_EXPECT_LIBRARY": "a"},
+        assert set(shared_store.glob("*/*.gen")) == points_before
+        retry_env = {**os.environ, "HOLBUILD_TEST_EXPECT_LIBRARY": "a"}
+        retry = subprocess.run(run, env=retry_env,
                                text=True, capture_output=True, timeout=60)
         assert retry.returncode == 0, (retry.stdout, retry.stderr)
-        assert json.loads(retry.stdout.splitlines()[-1])["type"] == "outputs", retry.stdout
+        retried = [json.loads(line) for line in retry.stdout.splitlines()]
+        assert retried[-1]["type"] == "outputs", retried
+        if target in marked_targets:
+            verdict, = [event for event in retried if event["type"] == "verdict"]
+            point = next(point for point in verdict["probe_points"] if "\tstate=saved" in point)
+            assert set(shared_store.glob("*/*.gen")) - points_before
+            Path("probe.sml").write_text('val _ = if Binding.name = "a" then () else raise Fail "wrong binding";\n')
+            project = [] if portable else ["--source-dir", "a"]
+            if portable:
+                cone, = [event for event in retried if event["type"] == "cone_index"]
+                policy = ["--cone-index-dir", "cones", "--deps-output-key", cone["deps_output_key"]]
+            else:
+                policy = ["--probes-may-follow"]
+            probe = subprocess.run([
+                *base, *project, "run-theory", "--event-fd", "1", "--descriptor", target + ".descriptor",
+                *policy, *tool_cache, "--probe-point", point, "--probe-script", "probe.sml",
+            ], env=retry_env, text=True, capture_output=True, timeout=60)
+            assert probe.returncode == 0, (probe.stdout, probe.stderr)
     else:
         assert proc.returncode == 0 and events[-1]["type"] == "outputs", (events, stderr)
 PY

@@ -606,40 +606,45 @@ fun publish_probe_point store family publish_chain before_install {restored, dep
     Base.remove_file sidecar
   end handle Storage.UnusableState msg => raise Base.Error msg
 
-fun publish_probe_reference store family publish_chain ancestry points_dir name {announce, before_install} =
+fun publish_probe_reference store family publish_chain ancestry points_dir name {announce, before_install, parents_match} =
   let val sidecar = Path.concat (points_dir, name ^ ".point")
   in
     case Base.read_probe_sidecar_if_present sidecar Base.probe_metadata_limit
            "probe point metadata exceeds 16 MiB" of
-        NONE => announce ()
+        NONE => (announce (); true)
       | SOME text =>
           let
             val metadata =
               if String.isSuffix "\ncomplete\n" text then
                 KV.lines (Base.drop_suffix "complete\n" text)
               else raise Base.Error ("incomplete probe point metadata: " ^ Path.file sidecar)
-            val _ = ignore (parse_probe_metadata sidecar (List.filter (not o scan_binding) metadata))
-            val lock = HolbuildFileLock.acquire_shared_path_wait
-              {path = probe_pending_path (probe_generation_path store family name)}
-            fun release () = HolbuildFileLock.release lock
+            val {parents, ...} = parse_probe_metadata sidecar (List.filter (not o scan_binding) metadata)
           in
-            ((announce (); publish_probe_point store family publish_chain before_install ancestry sidecar metadata)
-             handle e => (release (); raise e))
-            before release ()
+            if not (parents_match parents) then false
+            else
+              let
+                val lock = HolbuildFileLock.acquire_shared_path_wait
+                  {path = probe_pending_path (probe_generation_path store family name)}
+                fun release () = HolbuildFileLock.release lock
+              in
+                ((announce (); publish_probe_point store family publish_chain before_install ancestry sidecar metadata; true)
+                 handle e => (release (); raise e))
+                before release ()
+              end
           end
   end
 
-fun publish_probe_handle store family publish_chain ancestry points_dir line =
+fun publish_probe_handle store family publish_chain ancestry points_dir parents_match line =
   let
     val fields = String.fields (fn c => c = #"\t") line
     fun announce () = HolbuildStatus.message_stdout (line ^ "\n")
   in
-    if KV.find "state" fields <> SOME "saved" then announce ()
+    if KV.find "state" fields <> SOME "saved" then (announce (); true)
     else publish_probe_reference store family publish_chain ancestry points_dir (probe_generation_reference fields)
-      {announce = announce, before_install = fn () => ()}
+      {announce = announce, before_install = fn () => (), parents_match = parents_match}
   end
 
-fun publish_continuations store family publish_chain ancestry points_dir =
+fun publish_continuations store family publish_chain ancestry points_dir parents_match =
   let
     val rows = Base.read_probe_sidecar (Path.concat (points_dir, "continuations"))
                  Base.probe_metadata_limit "checked continuation evidence exceeds 16 MiB"
@@ -649,12 +654,13 @@ fun publish_continuations store family publish_chain ancestry points_dir =
             (case (Int.fromString start, String.fields (fn c => c = #".") name) of
                  (SOME offset, [point, gen]) =>
                    if offset >= 0 andalso HolbuildHash.valid_sha256 point andalso HolbuildHash.valid_sha256 gen
-                   then (publish_probe_reference store family publish_chain ancestry points_dir name
-                     {announce = fn () => (), before_install = fn () => ()}; (offset, name))
+                   then if publish_probe_reference store family publish_chain ancestry points_dir name
+                     {announce = fn () => (), before_install = fn () => (), parents_match = parents_match}
+                     then SOME (offset, name) else NONE
                    else raise Base.Error "invalid checked continuation reference"
                | _ => raise Base.Error "invalid checked continuation reference")
         | _ => raise Base.Error "invalid checked continuation row"
-  in map publish (KV.lines rows) end
+  in List.mapPartial publish (KV.lines rows) end
 
 fun call_generation store family reference =
   let
@@ -1451,6 +1457,7 @@ type verdict_event =
 type verdict_observer =
   {edit : bool, report_parents : bool, time_steps : bool, report : (unit -> unit) -> verdict_event -> unit, scan_report : (string list -> unit) option,
    point_ready : (string list -> unit) option, replay_until : int option,
+   probe_guard : {confirm : unit -> unit, parents_match : (string * string) list -> bool} option,
    check_staged_inputs : (string -> unit) option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
@@ -1755,6 +1762,10 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       end
     val build_log = Path.concat(stage, Base.script_build_log_file)
     val validate = Option.mapPartial #validate on_verdict
+    val probe_guard = Option.mapPartial #probe_guard on_verdict
+    fun confirm_probe_inputs () = Option.app (fn {confirm, ...} => confirm ()) probe_guard
+    fun probe_parents_match parents =
+      case probe_guard of NONE => true | SOME {parents_match, ...} => parents_match parents
     val validated = ref false
     fun validate_attempt passed parents_path =
       Option.app (fn accept =>
@@ -1875,6 +1886,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       else if isSome (!prepared_probe_footer) then ([], "")
       else
         let
+          val _ = confirm_probe_inputs ()
           val saves = point_saves ()
           fun prepare () =
             let
@@ -1883,9 +1895,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               val executions = read_executions ()
               val execution_block = Base.proof_execution_block probe_attempt executions
               val handles =
-                (let val handles = read_probe_handles execution_block NONE
-                 in List.app (publish_probe_handle probe_store family publish_chain ancestry probe_points_dir) handles;
-                    handles end
+                (List.filter (publish_probe_handle probe_store family publish_chain ancestry probe_points_dir probe_parents_match)
+                   (read_probe_handles execution_block NONE)
                  handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
             in (handles, executions, execution_block ^ Base.probe_block handles) end
           val (handles, executions, footer) = prepare () handle e => (observe false [] [] saves; raise e)
@@ -1918,8 +1929,9 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
          else ();
          if isSome observe_checked andalso checked then
            let
+             val _ = confirm_probe_inputs ()
              val saves = point_saves ()
-             val continuations = publish_continuations probe_store family publish_chain ancestry probe_points_dir
+             val continuations = publish_continuations probe_store family publish_chain ancestry probe_points_dir probe_parents_match
            in observe checked [] continuations saves end
            handle IO.Io _ => () | OS.SysErr _ => () | Base.Error msg => Base.warn msg
                 | HolbuildFileLock.Error msg => Base.warn msg
@@ -2030,8 +2042,9 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             fun budget () = if index > 0 andalso scan_expired () then raise ScanLimit else ()
             fun install () =
               (budget ();
+               confirm_probe_inputs ();
                publish_probe_reference probe_store store_family publish ancestry points_dir reference
-                 {announce = fn () => (), before_install = budget};
+                 {announce = fn () => (), before_install = budget, parents_match = probe_parents_match} andalso
                Storage.file_exists (probe_generation_path probe_store store_family reference))
             val installed = install ()
               handle ScanLimit => false | IO.Io _ => false | OS.SysErr _ => false | Base.Error _ => false
@@ -2248,7 +2261,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
            val invalid_state = not (answered orelse scan_failed ()) andalso invalid_state msg
            val invalid_resume = not (answered orelse scan_failed ()) andalso invalid_resume msg
            val invalid_prefix = if answered orelse scan_failed () orelse invalid_state orelse invalid_resume then NONE else failed_prefix_to_discard msg
-           val checked = not invalid_state andalso not invalid_resume andalso not (isSome invalid_prefix) andalso
+           val retry_checkpoint = invalid_state orelse invalid_resume orelse isSome invalid_prefix
+           val checked = not retry_checkpoint andalso
              (script_failed () orelse (Storage.file_exists script_finished andalso child_exited_with_error ()))
            (* Appending a probe footer changes the log past the recorded range. *)
            val script_error =
@@ -2267,16 +2281,15 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                   parents = current_parents path, failure = SOME detail, scan = !scan_summary}
              end
          in
-           (if !passed orelse invalid_state orelse invalid_resume orelse isSome invalid_prefix then ()
-            else if !failed_reported then () else validate_attempt false edit_parents);
+           (if answered orelse retry_checkpoint then () else validate_attempt false edit_parents);
            (case (on_verdict, edit_parents) of
                 (SOME observer, SOME path) =>
-                  if not (!passed orelse !failed_reported orelse invalid_state orelse invalid_resume) andalso
+                  if not (answered orelse retry_checkpoint) andalso
                      (checked orelse not editing) andalso Storage.file_exists path then report_failure (observer, path)
                   else ()
-              | _ => if not answered andalso not (invalid_state orelse invalid_resume orelse isSome invalid_prefix)
+              | _ => if not (answered orelse retry_checkpoint)
                          andalso (scan_failed () orelse child_exited_with_error ()) then record_verdict () else ());
-           (if Storage.file_exists build_log then finish_probe_points checked else ())
+           (if not retry_checkpoint andalso Storage.file_exists build_log then finish_probe_points checked else ())
            handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
            check_cancelled ();
         if invalid_state then

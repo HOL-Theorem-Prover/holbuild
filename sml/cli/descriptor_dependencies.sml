@@ -71,6 +71,50 @@ struct
       fun verify_library_manifest binding =
         if Base.LiveLibraryManifest.current binding then ()
         else raise Cone.Invalid "library load manifest changed during descriptor execution"
+      fun signature_entry (node : Table.node, dict) =
+        case #kind node of
+            Table.Library {signature_only = true, ...} =>
+              Binarymap.insert (dict, #stem node ^ ".ui", node)
+          | _ => dict
+      val signatures = List.foldl signature_entry (Binarymap.mkDict String.compare) nodes
+      fun parts (node as {keys, relative_path, source_file, stem, kind, extra_outputs, ...} : Table.node) =
+        let
+          val absolute = path stem
+          val extras = map (fn (name, target) => (name, path target)) extra_outputs
+        in
+          case kind of
+              Table.Theory _ =>
+                let val {data_path, sig_path, sml_path} = theory_paths stem
+                in Proof.theory_output_parts Storage.file_exists
+                     {data_path = data_path, sig_path = sig_path, sml_path = sml_path,
+                      theory_ui = absolute ^ ".ui", theory_uo = absolute ^ ".uo"} extras end
+            | Table.Library {signature_only, sig_ui} =>
+                let
+                  val ui = absolute ^ ".ui"
+                  val objects = if signature_only then [ui] else [ui, absolute ^ ".uo"]
+                  fun signature_loads () =
+                    if signature_only then loads node ()
+                    else case Option.mapPartial (fn ui => Binarymap.peek (signatures, ui)) sig_ui of
+                             SOME sig_node => loads sig_node ()
+                           | NONE => []
+                in
+                  Proof.library_output_parts
+                    {source = path source_file, relative = relative_path, loads = loads node,
+                     signature_loads = signature_loads, objects = objects, self_input_key = #self_input_key keys} extras
+                end
+        end
+      fun snapshot node =
+        let
+          val described as (_, files) = parts node
+          val started = Time.toNanoseconds (Time.now ())
+          fun stamp (_, file, _) =
+            (file, Option.mapPartial (Option.filter (not o Stat.racy_at started)) (Stat.regular_ident file))
+          val stamps = map stamp files
+        in
+          case Proof.installed_output_digests root (fn _ => described) [node] of
+              [(_, digest)] => (node, stamps, digest)
+            | _ => raise Cone.Invalid "cannot verify dependency outputs"
+        end
       fun install (node as {keys, package, relative_path, logical, source_file, stem, kind, extra_outputs, ...} : Table.node) =
         let
           val key = #input_key keys
@@ -128,53 +172,19 @@ struct
                   end
         in
           check ();
-          HolbuildFileLock.with_exclusive_path_wait_checked check {path = metadata ^ ".run.lock"} run
+          HolbuildFileLock.with_exclusive_path_wait_checked check {path = metadata ^ ".run.lock"}
+            (fn () => (run (); snapshot node))
           handle Base.Error detail => missing key detail
                | Cache.NonportableTheorySml detail => missing key detail
                | Actions.DatParentHeaderError detail => missing key detail
         end
-      val _ = List.app install nodes
-      fun signature_entry (node : Table.node, dict) =
-        case #kind node of
-            Table.Library {signature_only = true, ...} =>
-              Binarymap.insert (dict, #stem node ^ ".ui", node)
-          | _ => dict
-      val signatures = List.foldl signature_entry (Binarymap.mkDict String.compare) nodes
-      fun parts (node as {keys, relative_path, source_file, stem, kind, extra_outputs, ...} : Table.node) =
-        let
-          val absolute = path stem
-          val extras = map (fn (name, target) => (name, path target)) extra_outputs
-        in
-          case kind of
-              Table.Theory _ =>
-                let val {data_path, sig_path, sml_path} = theory_paths stem
-                in Proof.theory_output_parts Storage.file_exists
-                     {data_path = data_path, sig_path = sig_path, sml_path = sml_path,
-                      theory_ui = absolute ^ ".ui", theory_uo = absolute ^ ".uo"} extras end
-            | Table.Library {signature_only, sig_ui} =>
-                let
-                  val ui = absolute ^ ".ui"
-                  val objects = if signature_only then [ui] else [ui, absolute ^ ".uo"]
-                  fun signature_loads () =
-                    if signature_only then loads node ()
-                    else case Option.mapPartial (fn ui => Binarymap.peek (signatures, ui)) sig_ui of
-                             SOME sig_node => loads sig_node ()
-                           | NONE => []
-                in
-                  Proof.library_output_parts
-                    {source = path source_file, relative = relative_path, loads = loads node,
-                     signature_loads = signature_loads, objects = objects, self_input_key = #self_input_key keys} extras
-                end
-        end
+      val outputs = map install nodes
       fun node_key (node : Table.node) = #node_key (#keys node)
-      fun stamps node = map (fn (_, file, _) => (file, Stat.regular_ident file)) (#2 (parts node))
-      val outputs = map (fn node => (node, stamps node)) nodes
-      val digests = Proof.installed_output_digests root parts nodes
-      val by_key = List.foldl (fn ((node, digest), dict) => Binarymap.insert (dict, node_key node, digest))
-        (Binarymap.mkDict String.compare) digests
+      val by_key = List.foldl (fn ((node, _, digest), dict) => Binarymap.insert (dict, node_key node, digest))
+        (Binarymap.mkDict String.compare) outputs
       fun confirm () =
         let
-          val changed = List.mapPartial (fn (node, files) => if List.all same files then NONE else SOME node) outputs
+          val changed = List.mapPartial (fn (node, files, _) => if List.all same files then NONE else SOME node) outputs
           val actual = Proof.installed_output_digests root parts changed
           val _ = if length actual = length changed andalso
                      List.all (fn (node, digest) => Binarymap.peek (by_key, node_key node) = SOME digest) actual

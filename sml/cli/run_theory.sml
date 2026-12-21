@@ -774,6 +774,7 @@ local
                  observe observer
                  (SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
                         report = proved attempt, scan_report = NONE, point_ready = SOME (send "point_ready"), replay_until = NONE,
+                        probe_guard = SOME {confirm = fn () => (check (); confirm ()), parents_match = parents_match},
                         check_staged_inputs = SOME check_staged_inputs,
                         validate = if warm then SOME (validate parents) else NONE})
                  NONE NONE false policy tc root (Descriptor.checkout descriptor) checkpoint_root context
@@ -1259,6 +1260,7 @@ local
              theorems = #theorem_checkpoints checkpoints, declarations = #declaration_checkpoints checkpoints}
           fun preload_at directory = Session.preload tc cache directory action
           fun retain_preload () = Option.app (Session.retain o preload_at checkpoint_root) preload_key
+          fun saved_parents_match parents = parents_match (if !deps_restored then NONE else cached) parents
           fun record evidence =
             if Storage.Attempt.confirmed attempt then
               Option.app (fn deps_key =>
@@ -1267,7 +1269,7 @@ local
                    action = action, tc = tc, start = start, carry_previous = not replay, source = source,
                    declaration_ends = declaration_ends, theorem_checkpoints = #theorem_checkpoints checkpoints,
                    heap_key = valOf checked_key, policy = policy,
-                   parents_match = fn parents => parents_match (if !deps_restored then NONE else cached) parents,
+                   parents_match = saved_parents_match,
                    deps_output_key = deps_key} evidence) deps_output_key
             else ()
           val observer =
@@ -1327,7 +1329,7 @@ local
                         let val (cause, msg) = Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
                         in (SOME cause, msg) end
             in
-              send_verdict record_verdict (observed_phases true log) handles
+              send_verdict record_verdict (observed_phases true log) (if parents_confirmed then handles else [])
                 (String.tokens (fn c => c = #"\n") executions) failed detail scan;
               if isSome failed then () else export_start := SOME (Time.now ())
             end
@@ -1340,6 +1342,8 @@ local
                          report_parents = retain_checkpoints orelse require_parent_match,
                          time_steps = true, report = proved, scan_report = SOME (send "proof_failure"),
                          point_ready = SOME (send "point_ready"), replay_until = NONE,
+                         probe_guard = SOME {confirm = fn () => (check (); confirm_libraries ()),
+                                             parents_match = saved_parents_match},
                          check_staged_inputs = NONE,
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root (#root project) directory context resume action

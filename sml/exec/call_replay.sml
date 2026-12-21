@@ -224,7 +224,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                 (Base.read_probe_sidecar handles Base.proof_log_footer_limit Base.proof_log_footer_overflow)) else []
               val publish_chain = Actions.checkpoint_publisher store family (TC.base_state tc)
               val ancestry = {restored = rev chain, deps_heap = deps_heap}
-              val _ = List.app (Actions.publish_probe_handle store family publish_chain ancestry points) lines
+              val lines = List.filter (Actions.publish_probe_handle store family publish_chain ancestry points (fn _ => true)) lines
               val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc pinned_stores
                 {store = store, family = family, handles = lines, stop = check} attempt) remote
             in lines end
