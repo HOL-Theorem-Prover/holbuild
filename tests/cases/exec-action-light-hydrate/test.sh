@@ -284,6 +284,26 @@ install_test_entry() {
   mv "$entry/"{staged,manifest}
 }
 
+# A full install fetches a lost payload even when its manifest is local.
+rm -rf "$worker_cache"
+link_hol_toolchain_cache "$worker_cache"
+for key in "${fill_keys[@]}"; do
+  install_test_entry "$worker_cache" "$key" "$tmpdir/$key.manifest"
+done
+c_sig=$(awk '$1 == "blob" && $2 == "sig" { print $3 }' "$tmpdir/$c_key.manifest")
+[[ -n $c_sig ]]
+rm "$worker_cache/blobs/$c_sig"
+write_t 'ALL_TAC >> FAIL_TAC "after mixed full install"'
+export_spec mixed-full unnamed
+pause_download mixed-full "$c_sig"
+# The pass over complete entries finished before any download began.
+find "$worker_cache" -path '*/obj/src/ATheory.sig' -print -quit | grep -q .
+finish_fill mixed-full
+require_grep 'after mixed full install' "$tmpdir/mixed-full.log"
+hydrated mixed-full full 2
+exec_action_phases mixed-full | grep -qx 'cacheinstallblobokn:1'
+cmp "$tmpdir/remote/cas/$c_sig" "$worker_cache/blobs/$c_sig"
+
 rm -rf "$worker_cache"
 link_hol_toolchain_cache "$worker_cache"
 pause_fill fill-interrupted
