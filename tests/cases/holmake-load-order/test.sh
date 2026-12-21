@@ -386,6 +386,18 @@ ln -sf ../.holbuild/checkouts/retrieved/src/input.txt "$project/src/RelativeCach
 (cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json \
   RetrievedTheory CheckoutAliasTheory RelativeCacheAliasTheory) > "$store/symlinked-mount.json"
 
+mv "$project/.holbuild" "$project/_build"
+ln -s _build "$project/.holbuild"
+ln -sf ../_build/checkouts/retrieved/src/input.txt "$project/src/RelativeCacheAlias.txt"
+(cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json \
+  RetrievedTheory CheckoutAliasTheory RelativeCacheAliasTheory) > "$store/relative-build-state.json"
+
+mv "$project/_build" "$tmpdir/build-state"
+rm "$project/.holbuild"
+ln -s "$tmpdir/build-state" "$project/.holbuild"
+(cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json \
+  RetrievedTheory CheckoutAliasTheory) > "$store/absolute-build-state.json"
+
 cat >> "$project/holproject.toml" <<'TOML'
 
 [[generate]]
@@ -405,6 +417,8 @@ for layout, requested, excluded in (
     ("generator", ("RetrievedTheory",), ()),
     ("override-cache", ("RetrievedTheory",), ("OverrideAliasTheory",)),
     ("symlinked-mount", ("RetrievedTheory", "CheckoutAliasTheory"), ("RelativeCacheAliasTheory",)),
+    ("relative-build-state", ("RetrievedTheory", "CheckoutAliasTheory"), ("RelativeCacheAliasTheory",)),
+    ("absolute-build-state", ("RetrievedTheory", "CheckoutAliasTheory"), ()),
 ):
     plan = load_plan((store / f"{layout}.json").read_bytes())
     descriptors = {node["id"]: node["descriptor"] for node in plan["nodes"]}

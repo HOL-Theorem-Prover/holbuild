@@ -198,7 +198,18 @@ struct
       val mount_paths = List.mapPartial (fn (dir, pkg) =>
         if isSome (#checkout pkg) then SOME dir else NONE) checkout_paths
       val checkout_mounts = Binaryset.addList (Binaryset.empty String.compare, mount_paths)
-      val checkout_parents = Binaryset.addList (Binaryset.empty String.compare, map Path.dir mount_paths)
+      val checkout_prefixes = Binaryset.addList (Binaryset.empty String.compare,
+        List.concat (map (fn path => let val parent = Path.dir path in [parent, Path.dir parent] end) mount_paths))
+      fun managed_mount path rest =
+        if Binaryset.member (checkout_mounts, path) then SOME (path, rest)
+        else if Binaryset.member (checkout_prefixes, path) then
+          (case rest of
+               [] => NONE
+             | ".." :: _ => NONE
+             | "" :: tail => managed_mount path tail
+             | "." :: tail => managed_mount path tail
+             | arc :: tail => managed_mount (Path.concat (path, arc)) tail)
+        else NONE
       val shared_checkout_dirs = map (fn (_, {git, rev, ...}) =>
         physical (HolbuildGitCache.checkout_path {git = git, rev = rev})) git_deps
       val shared_checkouts = Binaryset.addList (Binaryset.empty String.compare, shared_checkout_dirs)
@@ -219,34 +230,36 @@ struct
           val toolchain = Option.getOpt (Option.map Descriptor.is_toolchain_path encoded, false)
           fun record hidden path paths = if hidden then paths else path :: paths
           fun exposed_checkout hidden path = not hidden andalso Binaryset.member (shared_checkouts, path)
-          (* Follow symlink targets first so '..' uses the resolved directory.
-             Keep a linked mount parent's lexical path for its immediate child. *)
-          fun walk _ _ _ dir [] state = (dir, state)
-            | walk seen hidden mount_parent dir (arc :: rest) (hops, nonportable) =
-                if arc = "" orelse arc = "." then walk seen hidden mount_parent dir rest (hops, nonportable)
-                else if arc = ".." then walk seen hidden NONE (Path.dir dir) rest
+          (* The consumer recreates the named mount, so only paths below
+             that mount depend on the links encountered during planning. *)
+          fun walk _ _ dir [] state = (dir, state)
+            | walk seen hidden dir (arc :: rest) (hops, nonportable) =
+                if arc = "" orelse arc = "." then walk seen hidden dir rest (hops, nonportable)
+                else if arc = ".." then walk seen hidden (Path.dir dir) rest
                   (record hidden dir hops, nonportable orelse exposed_checkout hidden dir)
                 else
                   let val here = Path.concat (dir, arc)
                   in
                     case read_link here of
-                        NONE => walk seen hidden NONE here rest (hops, nonportable orelse exposed_checkout hidden here)
+                        NONE => walk seen hidden here rest (hops, nonportable orelse exposed_checkout hidden here)
                       | SOME target =>
                           if Binaryset.member (seen, here) then raise LinkCycle
                           else
-                            let
-                              val {isAbs, arcs, ...} = Path.fromString target
-                              val mount_path = case mount_parent of NONE => here | SOME parent => Path.concat (parent, arc)
-                              val mount = Binaryset.member (checkout_mounts, mount_path)
-                              val host = within here root orelse (toolchain andalso within here holdir)
-                              val nonportable = nonportable orelse (isAbs andalso not (hidden orelse mount orelse host))
-                              val (next, (visited, nonportable)) =
-                                walk (Binaryset.add (seen, here)) (hidden orelse mount orelse host) NONE
-                                  (if isAbs then "/" else dir) arcs (record hidden here hops, nonportable)
-                              val mount_parent = if Binaryset.member (checkout_parents, here) then SOME here else NONE
-                            in
-                              walk seen hidden mount_parent next rest (record (hidden orelse host) next visited, nonportable)
-                            end
+                            (case managed_mount here rest of
+                                 SOME (mount, remaining) =>
+                                   let val target_dir = OS.FileSys.fullPath mount
+                                   in walk seen hidden target_dir remaining
+                                        (record hidden target_dir (record hidden mount hops), nonportable)
+                                   end
+                               | NONE =>
+                                   let
+                                     val {isAbs, arcs, ...} = Path.fromString target
+                                     val host = within here root orelse (toolchain andalso within here holdir)
+                                     val nonportable = nonportable orelse (isAbs andalso not (hidden orelse host))
+                                     val (next, (visited, nonportable)) =
+                                       walk (Binaryset.add (seen, here)) (hidden orelse host)
+                                         (if isAbs then "/" else dir) arcs (record hidden here hops, nonportable)
+                                   in walk seen hidden next rest (record (hidden orelse host) next visited, nonportable) end)
                   end
           fun known hop =
             within hop root orelse within hop holdir orelse
@@ -257,7 +270,7 @@ struct
           else
             let
               val (final, (hops, nonportable)) =
-                walk (Binaryset.empty String.compare) false NONE "/" (#arcs (Path.fromString path)) ([], false)
+                walk (Binaryset.empty String.compare) false "/" (#arcs (Path.fromString path)) ([], false)
               val route = path :: final :: hops
             in (route, final = resolved andalso (toolchain orelse (not nonportable andalso List.all known route))) end
         end handle OS.SysErr _ => ([], false) | LinkCycle => ([], false)
