@@ -387,7 +387,9 @@ to restore a cold run from a dependency table. Use
 .BI \-\-load\-index " FILE"
 or
 .BI \-\-plan\-deps " FILE"
-to install the respective table in the directory. Apply a cumulative
+to install the respective table in the directory. Warm edits use the
+dependency table when the theory script or declared inputs come from a Git
+checkout. Apply a cumulative
 dependency overlay with
 .BI \-\-plan\-deps\-delta " FILE" .
 Pass

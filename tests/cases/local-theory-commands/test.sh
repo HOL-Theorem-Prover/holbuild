@@ -1837,9 +1837,11 @@ config = Path("holproject.toml")
 original_config = config.read_text()
 for override in ("cache = false", "always_reexecute = true"):
     config.write_text(original_config + f"\n[actions.ParentTheory]\n{override}\n")
-    restricted_plan = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
-    restricted_parent = restricted_plan["nodes"][-1]
+    restricted_plan = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "ChildTheory"]))
+    restricted = {node["id"]: node for node in restricted_plan["nodes"]}
+    restricted_parent = restricted["ParentTheory"]
     assert not restricted_parent["pipeline"] and restricted_parent["descriptor"] is None, restricted_parent
+    assert restricted["ChildTheory"]["descriptor"] is None, restricted["ChildTheory"]
     rejected = run("ParentTheory", restricted_parent["input_key"], expected=4)
     assert rejected[-1]["kind"] == "rejected" and override.split()[0] in rejected[-1]["detail"], rejected
 config.write_text(original_config)
@@ -2117,14 +2119,36 @@ val _ = export_theory ();
 nondet = {n["id"]: n["input_key"] for n in
           load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "NondetChildTheory"]))["nodes"]}
 assert run("NondetTheory", nondet["NondetTheory"])[-1]["type"] == "outputs"
-assert run("NondetChildTheory", nondet["NondetChildTheory"])[-1]["type"] == "outputs"
+warm_plan = load_plan(subprocess.check_output([*base, "plan", "--json", "NondetChildTheory"]))
+warm_descriptor = temp / "nondet-warm-descriptor"
+warm_descriptor.write_text(next(node["descriptor"] for node in warm_plan["nodes"] if node["target"]))
+warm_cones = temp / "nondet-warm-cones"
+warm_session = temp / "nondet-warm-session"
+warm_command = [
+    *base, "run-theory", "--holdir", holdir, "--event-fd", "1", "--descriptor", str(warm_descriptor),
+    "--session-checkpoints", str(warm_session),
+]
+seeded = subprocess.run([*warm_command, "--write-cone-index", str(warm_cones)],
+                        check=True, capture_output=True, text=True, timeout=60)
+warm_cone = next(event["path"] for event in map(json.loads, seeded.stdout.splitlines())
+                 if event["type"] == "cone_index")
 child_manifest = cache / "actions" / nondet["NondetChildTheory"] / "manifest"
 stale_child = child_manifest.read_bytes()
 rebuilt = subprocess.run([*base, "build", "--force", "NondetTheory"], capture_output=True, text=True, timeout=120)
 assert rebuilt.returncode == 0, rebuilt
 replaced = run("NondetChildTheory", nondet["NondetChildTheory"])
 assert replaced[-1]["type"] == "outputs", replaced
-assert child_manifest.read_bytes() != stale_child
+current_child = child_manifest.read_bytes()
+assert current_child != stale_child
+
+warm_root = temp / "nondet-warm"
+(warm_root / "src").mkdir(parents=True)
+(warm_root / "src/NondetChildScript.sml").write_bytes(Path("src/NondetChildScript.sml").read_bytes())
+warm = subprocess.run([*warm_command, "--cone-index", warm_cone], cwd=warm_root,
+                      capture_output=True, text=True, timeout=60)
+warm_events = list(map(json.loads, warm.stdout.splitlines()))
+assert any(event["type"] == "verdict" and event["ok"] for event in warm_events), (warm_events, warm.stderr)
+assert child_manifest.read_bytes() == current_child, (warm_events, warm.stderr)
 
 # A forced run drops a resident built against since-rebuilt parents before it publishes.
 stale_child = child_manifest.read_bytes()

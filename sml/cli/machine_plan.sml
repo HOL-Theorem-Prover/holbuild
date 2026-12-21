@@ -106,9 +106,6 @@ fun render_tables {load_index_out, plan_deps_out} (encoding as {text = encode, .
     val config = Actions.build_config_lines_for_node options project
     val load_index =
       SOME (Descriptor.plan_load_index root plan) handle HolbuildPlanRecord.Unencodable _ => NONE
-    val descriptor = Descriptor.from_plan
-      {project = project, plan = plan, tc = tc, toolchain_key = theory_key,
-       load_index_key = Option.map #key load_index, keys = keys}
     val pipeline = LocalBuild.pipeline_enabled options andalso LocalBuild.has_context_tactics tc
     val all = Plan.selected_nodes plan
     val targets = Binaryset.addList (Binaryset.empty String.compare, map Plan.key (Plan.root_nodes plan))
@@ -195,6 +192,9 @@ fun render_tables {load_index_out, plan_deps_out} (encoding as {text = encode, .
     val plan_deps_key = HolbuildPlanDeps.write_plan plan_deps_out
       {project = project, plan = plan, tc = tc, policy = node_policy, keys = node_keys}
       handle HolbuildPlanDeps.Invalid detail => raise Options.Error detail
+    val descriptor = Descriptor.from_plan
+      {project = project, plan = plan, tc = tc, toolchain_key = theory_key,
+       load_index_key = Option.map #key load_index, plan_deps_key = plan_deps_key, keys = keys}
     val _ = case (load_index_out, load_index) of
                 (SOME path, SOME index) => Descriptor.write_load_index path index
               | _ => ()

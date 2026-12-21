@@ -35,7 +35,7 @@ local
   datatype operation = Build of string option | Probe of HolbuildCallRequest.point * string
 
   datatype descriptor_mode =
-      Warm of {cone : string, output_key : string option}
+      Warm of {cone : string, output_key : string option, deps_file : string option}
     | Cold of {deps_key : string, deps_file : string option, delta : string option, write_cone : bool}
 
   datatype run_source =
@@ -146,13 +146,13 @@ local
                 if getOpt (!target, logical) = logical andalso getOpt (!key, input_key) = input_key
                 then (logical, input_key) else raise Options.Error "theory descriptor target or input key changed"
               end
-      fun saved descriptor cone out =
+      fun saved descriptor cone out deps_file =
         if isSome (!plan_file) orelse isSome (!write_cone) orelse !write_saved_cone orelse
            not (null (!late)) orelse not (null flags) orelse !checkpoint_target orelse
-           isSome (!deps_file) orelse isSome (!delta)
+           isSome (!delta)
         then raise Options.Error "warm descriptor runs use the policy in --descriptor"
         else Portable {descriptor = descriptor, directory = Path.dir cone, load_index = !load_index,
-                       mode = Warm {cone = cone, output_key = out}}
+                       mode = Warm {cone = cone, output_key = out, deps_file = deps_file}}
       val source =
         case (!cone_dir, !cone_index, descriptor) of
             (SOME directory, NONE, SOME descriptor) =>
@@ -160,7 +160,7 @@ local
                    (SOME output, NONE) =>
                      let val output = digest "--deps-output-key" output
                      in saved descriptor (Cone.path directory (#deps_key (Descriptor.action descriptor)) output)
-                          (SOME output) end
+                          (SOME output) (!deps_file) end
                  | (NONE, SOME graph) =>
                      if isSome (!plan_file) orelse isSome (!write_cone) orelse not (null (!late)) orelse
                         isSome (!probe_point) orelse !checkpoint_target orelse
@@ -174,7 +174,9 @@ local
           | (NONE, SOME cone, SOME descriptor) =>
               if isSome (!output_key) orelse isSome (!deps_key) then
                 raise Options.Error "--deps-output-key and --plan-deps-key require --cone-index-dir"
-              else saved descriptor cone NONE
+              else if isSome (!deps_file) then
+                raise Options.Error "--plan-deps requires --cone-index-dir"
+              else saved descriptor cone NONE NONE
           | (NONE, NONE, _) =>
               if List.exists isSome [!output_key, !deps_key, !deps_file, !delta, !load_index] then
                 raise Options.Error "descriptor table options require --cone-index-dir"
@@ -524,24 +526,31 @@ local
       val _ = check ()
       val _ = if warm andalso not is_probe andalso Descriptor.requires_files descriptor
               then raise IncrementalFallback (ChangedDependencies, "install_dependencies_first is set") else ()
+      val git_key = Descriptor.git_plan_deps_key descriptor
       val closure =
         case mode of
             Warm _ => NONE
           | Cold {deps_key = key, deps_file, delta, ...} =>
               let
+                val _ = if getOpt (git_key, key) = key then ()
+                        else raise IncrementalFallback (InvalidDescriptor, "descriptor and plan-deps keys differ")
                 val table = Base.detail_time_phase "run-theory.plan-deps.read" (fn () =>
                   HolbuildPlanDeps.load {directory = directory, key = key, file = deps_file, delta = delta})
               in SOME (Base.detail_time_phase "run-theory.plan-deps.verify" (fn () =>
                    HolbuildPlanDeps.verified_closure table root descriptor)) end
       val git_deps =
-        case closure of
-            SOME restored => #git_deps restored
-          | NONE =>
+        case (closure, mode, git_key) of
+            (SOME restored, _, _) => #git_deps restored
+          | (NONE, Warm {deps_file, ...}, SOME key) =>
               if is_probe then []
               else
-                let val paths = map (fn path => Path.mkRelative {path = path, relativeTo = root})
-                                  (source_file :: map #from inputs)
-                in HolbuildTheorySources.required paths (Descriptor.git_deps descriptor) end
+                let
+                  val recipes = HolbuildPlanDeps.load_git_deps {directory = directory, key = key, file = deps_file}
+                    handle HolbuildPlanDeps.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
+                  val paths = map (fn path => Path.mkRelative {path = path, relativeTo = root})
+                    (source_file :: map #from inputs)
+                in HolbuildTheorySources.required paths recipes end
+          | _ => []
       val _ = HolbuildTheorySources.materialize root git_deps
         handle HolbuildTheorySources.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
       val source = Base.read_text source_file
@@ -563,7 +572,7 @@ local
       fun send kind fields = event emit kind fields
       val (deps_output_key, parents_match, confirm) =
         case mode of
-            Warm {cone, output_key} =>
+            Warm {cone, output_key, ...} =>
               (let
                 val index = Cone.read cone deps_key
                 val key = Cone.deps_output_key index
@@ -607,6 +616,7 @@ local
       val verdict = ref AwaitingVerdict
       val export_start = ref NONE
       val validated = ref (not warm)
+      val rejected_dependencies = ref false
       val metrics = ref []
       val finish_tools = Option.map (fn dir => prepare_tool_cache send control (Descriptor.tool_key descriptor (Path.file dir)) dir)
                                     (#tool_cache request)
@@ -636,8 +646,9 @@ local
       fun proved record_verdict ({log, executions, handles, failure, parents, ...} : Actions.verdict_event) =
           let
             val _ = check ()
-            val _ = confirm ()
-            val _ = if parents_match parents then () else missing input_key "HOL parents differ from the verified cone"
+            val _ = (confirm ();
+                     if parents_match parents then () else missing input_key "HOL parents differ from the verified cone")
+                    handle e => (rejected_dependencies := true; raise e)
             val (failed, detail) =
               case failure of
                   NONE => (NONE, "")
@@ -708,6 +719,9 @@ local
       val preload =
         not (forced orelse Proof.checks_only policy orelse Proof.trace_steps policy orelse Proof.trknl_enabled policy)
         andalso Proof.checkpoint_enabled policy
+      fun check_staged_inputs stage_root =
+        Descriptor.validate_staged_inputs descriptor stage_root
+        handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
       fun run checkpoint_root =
         let
           val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
@@ -734,6 +748,7 @@ local
                  observe observer
                  (SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
                         report = proved, scan_report = NONE, point_ready = SOME (send "point_ready"),
+                        check_staged_inputs = SOME check_staged_inputs,
                         validate = if warm then SOME (validate parents) else NONE})
                  NONE NONE false policy tc root (Descriptor.checkout descriptor) checkpoint_root context
                  resume action
@@ -771,7 +786,7 @@ local
                    parents_match = parents_match} resume)
             else if warm then missing_state "checkpoint loading is disabled"
             else from_deps (Option.map Actions.ResumeAtOrBefore (#first_changed request))
-          fun finish () =
+          fun finish_capture () =
             if !Actions.capture_deps_heap then
               let
                 fun drop () = (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
@@ -782,6 +797,13 @@ local
                        | Base.Error msg => Base.warn msg | HolbuildFileLock.Error msg => Base.warn msg
               in (retain () before drop ()) handle e => (drop (); raise e) end
             else ()
+          fun finish () =
+            (finish_capture ();
+             if !rejected_dependencies andalso not (warm orelse session) andalso saves then
+               let val base = Actions.action_checkpoint_base checkpoint_root action
+                   val deps = #deps_key action
+               in Storage.remove_deps_checkpoint_family base deps (Storage.deps_loaded_path base deps) end
+             else ())
           val _ = Actions.capture_deps_heap := (not warm andalso preload andalso Proof.saves_progress policy)
           val metadata = (build () handle e => (finish (); raise e)) before finish ()
           val _ = if not warm andalso saves then Proof.remove_failed_prefix_checkpoints theorem_checkpoints else ()
@@ -812,7 +834,7 @@ local
                   (fn () => Descriptor.install_extra_outputs descriptor stage)
                 val _ = Descriptor.install_manifests descriptor load_stem metadata
                 val extras = map (fn name => (name, Base.staged_extra_output_path stage name)) (#extra_outputs action)
-                val _ = Option.app drop_rejected (HolbuildCache.get_action cache input_key)
+                val _ = if warm then () else Option.app drop_rejected (HolbuildCache.get_action cache input_key)
                 val manifest = publish_outputs input_key policy target source_file paths parents extras metadata
               in send "outputs" (output_fields start input_key paths verify_dat manifest (Option.map millis (!export_start))) end
         in 0 end
@@ -1291,6 +1313,7 @@ local
                          report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
                          time_steps = true, report = proved, scan_report = SOME (send "proof_failure"),
                          point_ready = SOME (send "point_ready"),
+                         check_staged_inputs = NONE,
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root (#root project) directory context resume action
                   {original_source = source, script_source = source, completion_checkout = checkout} selected)

@@ -1449,6 +1449,7 @@ type verdict_event =
 type verdict_observer =
   {edit : bool, report_parents : bool, time_steps : bool, report : (unit -> unit) -> verdict_event -> unit, scan_report : (string list -> unit) option,
    point_ready : (string list -> unit) option,
+   check_staged_inputs : (string -> unit) option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
 
@@ -1533,6 +1534,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
              (ProofSetup.checks_only policy) recording tc root action
     (* A script can read its own source even when the child runs only a suffix. *)
     val _ = Base.write_text staged_source original_source
+    val _ = Option.app (fn verify => verify stage_root) (Option.mapPartial #check_staged_inputs on_verdict)
     val _ = if ProofSetup.checkpoint_enabled policy andalso ProofSetup.checkpoint_saves_enabled policy then Base.ensure_parent deps_loaded else ()
     val _ =
       if ProofSetup.theorem_saves_enabled policy then

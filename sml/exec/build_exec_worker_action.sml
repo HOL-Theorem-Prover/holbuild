@@ -2256,6 +2256,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (Option.map (fn {emit, ...} =>
                   {edit = true, report_parents = true, time_steps = false, report = report_edit, validate = NONE,
+                   check_staged_inputs = NONE,
                    scan_report = SOME (emit "edit-failure" o Json.json_fields),
                    point_ready =
                      if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"

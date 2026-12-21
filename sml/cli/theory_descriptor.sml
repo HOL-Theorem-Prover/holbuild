@@ -9,7 +9,7 @@ structure HolbuildTheoryDescriptor : sig
   val load_index_key : t -> string
   val extra_output_paths : t -> string list
   type description =
-    {roots : HolbuildTheorySources.roots, checkout : string, git_deps : HolbuildTheorySources.git_dep list, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
+    {roots : HolbuildTheorySources.roots, checkout : string, git_plan_deps_key : string option, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
      exact_toolchain : string, heap_runtime : string, source_sha256 : string, install_dependencies_first : bool,
      preload_order_lines : string list, dependency_timeouts : string, load_index_key : string,
      policy : HolbuildBuildExecProofSetup.checkpoint_policy,
@@ -23,17 +23,18 @@ structure HolbuildTheoryDescriptor : sig
   val run_contract : HolbuildBuildExecProofSetup.checkpoint_policy -> string
   val install_dependencies_first : HolbuildBuildPlan.t -> HolbuildBuildPlan.node -> bool
   val from_plan : {project : HolbuildProject.t, plan : HolbuildBuildPlan.t, tc : HolbuildToolchain.t,
-                   toolchain_key : string, load_index_key : string option, keys : (string, string) Binarymap.dict} ->
+                   toolchain_key : string, load_index_key : string option, plan_deps_key : string, keys : (string, string) Binarymap.dict} ->
     {node : HolbuildBuildPlan.node, deps_key : string, preloads : string list, dependency_timeouts : string,
      policy : HolbuildBuildExecProofSetup.checkpoint_policy} -> string option
   val read : HolbuildTheorySources.roots -> string -> t
-  val git_deps : t -> HolbuildTheorySources.git_dep list
+  val git_plan_deps_key : t -> string option
   val verify_dependencies : t -> string list -> string list -> string list -> unit
   val action : t -> HolbuildBuildExecBase.theory_action
   val checkout : t -> string
   val policy : t -> HolbuildBuildExecProofSetup.checkpoint_policy
   val requires_files : t -> bool
   val validate : t -> HolbuildToolchain.t -> string -> unit
+  val validate_staged_inputs : t -> string -> unit
   val heap_key : t -> string -> string
   val tool_key : t -> string -> string
   val install_extra_outputs : t -> string -> unit
@@ -59,7 +60,7 @@ struct
   type load_index = {key : string, modules : (string * string) list, owners : (string * string) list}
 
   type description =
-    {roots : HolbuildTheorySources.roots, checkout : string, git_deps : HolbuildTheorySources.git_dep list, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
+    {roots : HolbuildTheorySources.roots, checkout : string, git_plan_deps_key : string option, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
      exact_toolchain : string, heap_runtime : string, source_sha256 : string, install_dependencies_first : bool,
      preload_order_lines : string list, dependency_timeouts : string, load_index_key : string,
      policy : HolbuildBuildExecProofSetup.checkpoint_policy,
@@ -67,10 +68,10 @@ struct
      script_uo : string, script_loads : Base.theory_load list}
 
   type t =
-    {action : Base.theory_action, checkout : string, git_deps : Sources.git_dep list, toolchain_key : string, exact_toolchain : string, heap_runtime : string,
+    {action : Base.theory_action, checkout : string, git_plan_deps_key : string option, toolchain_key : string, exact_toolchain : string, heap_runtime : string,
      source_sha256 : string, requires_files : bool, preloads : string list, dependency_timeouts : string, load_index_key : string,
      policy : Proof.checkpoint_policy,
-     input_digests : (string * string) list, destinations : (string * string) list,
+     input_digests : string list, destinations : (string * string) list,
      theory_ui : string, theory_uo : string, script_uo : string, script_loads : Base.theory_load list}
 
   fun run_contract_lines (Proof.CheckpointPolicy
@@ -156,7 +157,7 @@ struct
   fun key_line input_key deps_key source_sha256 inputs_key timeouts load_index =
     Record.line "K" ["", input_key, deps_key, source_sha256, inputs_key, timeouts, load_index]
 
-  fun render ({roots as {root, ...}, checkout, git_deps, action, toolchain_key, exact_toolchain, heap_runtime, source_sha256,
+  fun render ({roots as {root, ...}, checkout, git_plan_deps_key, action, toolchain_key, exact_toolchain, heap_runtime, source_sha256,
                install_dependencies_first, preload_order_lines, dependency_timeouts, load_index_key, policy, input_hash, extra_output_path,
                theory_ui, theory_uo, script_uo, script_loads} : description) =
     let
@@ -181,7 +182,7 @@ struct
                       relative (#source_file action), #source_name action, #script_dir action,
                       Proof.bool_text install_dependencies_first]),
          Record.line "P" ["", Record.items (run_contract_lines policy)],
-         Record.line "G" ["", Record.items (map (Record.parts o Sources.git_fields) git_deps)],
+         Record.line "G" ["", getOpt (git_plan_deps_key, "")],
          Record.line "L" ["", Record.items preload_order_lines, loads (#loads action), loads script_loads],
          Record.line "I" ["", Record.items (map input (#inputs action))],
          Record.line "O" ("" :: checked [sig_path, sml_path, data_path, relative theory_ui, relative theory_uo, relative script_uo] @
@@ -189,7 +190,7 @@ struct
          "E\n"])
     end handle Nonportable => NONE | Record.Unencodable _ => NONE | Sources.Invalid _ => NONE
 
-  fun from_plan {project, plan, tc, toolchain_key, load_index_key, keys} =
+  fun from_plan {project, plan, tc, toolchain_key, load_index_key, plan_deps_key, keys} =
     let
       val root = Base.project_artifact_root project
       val roots = {root = root, holdir = #holdir tc}
@@ -208,6 +209,7 @@ struct
               #kind (Plan.source_of node) = HolbuildSourceIndex.TheoryScript orelse
               List.all (portable_path o #from) (#inputs (Actions.planned_theory_inputs plan node))
       fun mark node = Array.update (supported, id node,
+        not (isSome (Base.cache_only_restriction node)) andalso
         own_sources node andalso List.all (fn dep => Array.sub (supported, id dep))
           (Plan.direct_project_deps plan node))
       val _ = List.app mark all
@@ -217,16 +219,17 @@ struct
         case load_index_key of
             NONE => NONE
           | SOME key =>
-              if isSome (Base.cache_only_restriction node) orelse not (Array.sub (supported, id node)) then NONE
+              if not (Array.sub (supported, id node)) then NONE
               else
                 let
                   val {theory_ui, theory_uo, script_uo, ...} = Base.theory_outputs node
                   val action = Actions.theory_action_from_planned_inputs root plan keys toolchain_key deps_key node
                   val source_paths = map (fn path => Path.mkRelative {path = path, relativeTo = root})
                     (#source_file action :: map #from (#inputs action))
-                  val git = Sources.required source_paths git
+                  val git_plan_deps_key =
+                    if null (Sources.required source_paths git) then NONE else SOME plan_deps_key
                 in
-                  render {roots = roots, checkout = #root project, git_deps = git, action = action,
+                  render {roots = roots, checkout = #root project, git_plan_deps_key = git_plan_deps_key, action = action,
                           toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
                           source_sha256 = Plan.source_hash plan node, install_dependencies_first = install_dependencies_first plan node,
                           preload_order_lines = preloads, dependency_timeouts = dependency_timeouts, load_index_key = key, policy = policy,
@@ -317,7 +320,7 @@ struct
           [[version], ["T", toolchain_key, exact_toolchain, heap_runtime],
            ["K", input_key, deps_key, source_sha256, inputs_key, dependency_timeouts, load_index_key],
            ["N", package, logical, relative_path, source_file, source_name, script_dir, install],
-           ["P", policy], ["G", git], ["L", preloads, loads, script_loads], ["I", inputs],
+           ["P", policy], ["G", git_key], ["L", preloads, loads, script_loads], ["I", inputs],
            ["O", sig_path, sml_path, data_path, theory_ui, theory_uo, script_uo, extras], ["E"], [""]] =>
             let
               val _ = if version = format then () else bad "format"
@@ -337,12 +340,13 @@ struct
                          inputs = map #1 inputs, loads = map load (split loads),
                          outputs = {sig_path = relative sig_path, sml_path = relative sml_path, data_path = relative data_path},
                          extra_outputs = map #1 destinations},
-               checkout = checkout, git_deps = map (Sources.git_dep o Record.split_parts) (split git), toolchain_key = digest toolchain_key, exact_toolchain = digest exact_toolchain,
+               checkout = checkout, git_plan_deps_key = if git_key = "" then NONE else SOME (digest git_key),
+               toolchain_key = digest toolchain_key, exact_toolchain = digest exact_toolchain,
                heap_runtime = digest heap_runtime, source_sha256 = digest source_sha256,
                requires_files = (case install of "true" => true | "false" => false | _ => bad "dependency policy"),
                preloads = split preloads, dependency_timeouts = digest dependency_timeouts, load_index_key = digest load_index_key,
                policy = read_policy (split policy),
-               input_digests = map (fn ({from, ...}, hash) => (from, hash)) inputs,
+               input_digests = map #2 inputs,
                destinations = destinations, theory_ui = absolute theory_ui, theory_uo = absolute theory_uo,
                script_uo = absolute script_uo, script_loads = map load (split script_loads)}
             end
@@ -351,7 +355,7 @@ struct
 
   fun action (descriptor : t) = #action descriptor
   fun checkout (descriptor : t) = #checkout descriptor
-  fun git_deps (descriptor : t) = #git_deps descriptor
+  fun git_plan_deps_key (descriptor : t) = #git_plan_deps_key descriptor
 
   fun verify_dependencies (descriptor : t) project_lines preloads timeout_lines =
     if preloads = #preloads descriptor andalso
@@ -366,19 +370,23 @@ struct
   fun load_index_key (descriptor : t) = #load_index_key descriptor
   fun extra_output_paths (descriptor : t) = map #2 (#destinations descriptor)
 
-  fun validate (descriptor : t) tc source_sha256 =
+  fun verify_inputs (descriptor : t) locate =
     let
-      fun verify (path, expected) =
-        let val actual = Hash.file_sha256 path
+      fun verify (input, expected) =
+        let val actual = Hash.file_sha256 (locate input)
               handle IO.Io _ => raise Invalid "declared extra input is unavailable"
                    | OS.SysErr _ => raise Invalid "declared extra input is unavailable"
         in if actual = expected then () else raise Invalid "declared extra input changed" end
-    in
-      if Base.exact_toolchain_key tc <> #exact_toolchain descriptor orelse
-         Proof.heap_runtime_identity () <> #heap_runtime descriptor then raise Invalid "theory descriptor toolchain changed"
-      else if source_sha256 <> #source_sha256 descriptor then raise Invalid "theory descriptor source changed"
-      else List.app verify (#input_digests descriptor)
-    end
+    in ListPair.appEq verify (#inputs (#action descriptor), #input_digests descriptor) end
+
+  fun validate (descriptor : t) tc source_sha256 =
+    if Base.exact_toolchain_key tc <> #exact_toolchain descriptor orelse
+       Proof.heap_runtime_identity () <> #heap_runtime descriptor then raise Invalid "theory descriptor toolchain changed"
+    else if source_sha256 <> #source_sha256 descriptor then raise Invalid "theory descriptor source changed"
+    else verify_inputs descriptor #from
+
+  fun validate_staged_inputs descriptor stage_root =
+    verify_inputs descriptor (fn {path, ...} => Base.in_root stage_root path)
 
   fun heap_key (descriptor : t) output_key =
     Proof.dependency_output_digest (#toolchain_key descriptor) (#preloads descriptor) output_key

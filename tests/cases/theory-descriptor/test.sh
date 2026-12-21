@@ -208,27 +208,36 @@ finally:
 
 heap_store = cache / "checkpoint-store"
 saved_preloads = set(heap_store.glob("*/deps_loaded.save.modules"))
-race_command = command(original, *cold_flags, "--edit-base-sha", digest(original_text),
-                       "--tool-cache-dir", str(work / "changed-library-tools"), "--control-fd", "0")
-with subprocess.Popen(race_command, cwd=cold_root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                      stderr=subprocess.PIPE, text=True) as proc:
-    try:
-        assert select.select([proc.stdout], [], [], 30)[0], "no tool cache request"
-        request = json.loads(proc.stdout.readline())
-        assert request["type"] == "tool_cache_need", request
-        changed_library = library_bytes.replace(b"used = true", b"used = true andalso true")
-        assert changed_library != library_bytes
-        staged_library.write_bytes(changed_library)
-        response = json.dumps({"type": "tool_cache_ready", "key": request["key"], "found": False})
-        race_stdout, race_log = proc.communicate(response + "\n", timeout=60)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.communicate()
-        staged_library.write_bytes(library_bytes)
-race_events = [json.loads(line) for line in race_stdout.splitlines()]
-assert proc.returncode == 3 and race_events[-1]["type"] == "failed", (race_events, race_log)
-assert "library input changed since planning" in race_events[-1]["detail"], race_events
+changed_library = library_bytes.replace(b"used = true", b"used = true andalso true")
+assert changed_library != library_bytes
+for path, changed, kind, detail in (
+    (staged_library, changed_library, "infra", "library input changed since planning"),
+    (cold_root / "data/value", b"changed during staging\n", "invalid_descriptor", "declared extra input changed"),
+):
+    before = path.read_bytes()
+    race_command = command(original, *cold_flags, "--edit-base-sha", digest(original_text),
+                           "--tool-cache-dir", str(work / "changed-input-tools"), "--control-fd", "0")
+    session_arg = race_command.index("--session-checkpoints")
+    del race_command[session_arg:session_arg + 2]
+    with subprocess.Popen(race_command, cwd=cold_root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as proc:
+        try:
+            assert select.select([proc.stdout], [], [], 30)[0], "no tool cache request"
+            request = json.loads(proc.stdout.readline())
+            assert request["type"] == "tool_cache_need", request
+            path.write_bytes(changed)
+            response = json.dumps({"type": "tool_cache_ready", "key": request["key"], "found": False})
+            race_stdout, race_log = proc.communicate(response + "\n", timeout=60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            path.write_bytes(before)
+    race_events = [json.loads(line) for line in race_stdout.splitlines()]
+    assert proc.returncode == 3 and not any(e["type"] == "verdict" for e in race_events), (race_events, race_log)
+    assert (race_events[-1].get("kind") or race_events[-1]["reason"]) == kind, race_events
+    assert detail in race_events[-1]["detail"], race_events
+    assert not list((cold_root / ".holbuild/checkpoints").rglob("deps_loaded.save"))
 assert set(heap_store.glob("*/deps_loaded.save.modules")) == saved_preloads
 
 plain_table = work / "plain-deps"

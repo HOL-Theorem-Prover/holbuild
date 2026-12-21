@@ -277,7 +277,8 @@ fun command_text "build" =
     \Descriptor runs use --descriptor FILE --holdir PATH --cone-index-dir DIR.\n\
     \Use --deps-output-key SHA256 to select a saved cone, or --plan-deps-key SHA256\n\
     \to restore its dependencies. --load-index FILE and --plan-deps FILE install\n\
-    \tables into DIR. --plan-deps-delta FILE applies the cumulative overlay.\n\
+    \tables into DIR. Warm edits with Git-backed inputs use the table's recipes.\n\
+    \--plan-deps-delta FILE applies the cumulative overlay for cold runs.\n\
     \For a cold run, --write-cone-index publishes the verified cone in DIR.\n\
     \Use --first-changed-byte N to count only proof steps reaching past the edit.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\

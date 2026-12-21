@@ -16,6 +16,7 @@ structure HolbuildPlanDeps : sig
   val write_delta : string ->
     {base_key : string, previous : string option, changed : keys list} -> unit
   val load : {directory : string, key : string, file : string option, delta : string option} -> t
+  val load_git_deps : {directory : string, key : string, file : string option} -> HolbuildTheorySources.git_dep list
   val verified_closure : t -> string -> HolbuildTheoryDescriptor.t ->
     {nodes : node list, git_deps : HolbuildTheorySources.git_dep list, ordered_loads : node -> HolbuildBuildExecBase.theory_load list}
 end =
@@ -149,7 +150,7 @@ struct
       val _ = if head = prefix ^ key ^ "\n" andalso
                  key = Hash.string_sha256 (prefix ^ body) andalso
                  getOpt (expected, key) = key then () else invalid "content key mismatch"
-    in (text, Record.lines_fields body) end
+    in (text, body) end
     handle IO.Io _ => invalid "file is unavailable"
 
   fun delta_rows path key =
@@ -165,7 +166,7 @@ struct
       and fold [[""]] map = map
         | fold (entry :: rest) map = fold rest (insert entry map)
         | fold [] _ = invalid "unterminated delta"
-    in parse (#2 (read_table path delta_format NONE)) end
+    in parse (Record.lines_fields (#2 (read_table path delta_format NONE))) end
 
   fun write_delta path {base_key, previous, changed} =
     let
@@ -253,12 +254,11 @@ struct
                                       else invalid "delta contains an unknown node") (Binarymap.listItems updates)
     in table end
 
-  fun load {directory, key, file, delta} =
+  fun load_using decode {directory, key, file} =
     let
       val path = Path.concat (Path.concat (directory, "plan-deps"), digest key)
-      val updates = case delta of NONE => Binarymap.mkDict String.compare | SOME path => delta_rows path key
-      fun read path = let val (text, rows) = read_table path plan_format (SOME key)
-                      in (text, parse rows updates) end
+      fun read path = let val (text, body) = read_table path plan_format (SOME key)
+                      in (text, decode body) end
     in
       case file of
           NONE => #2 (read path)
@@ -272,6 +272,27 @@ struct
     end
     handle Record.Error detail => invalid detail
          | Sources.Invalid detail => invalid detail
+
+  fun load {directory, key, file, delta} =
+    let
+      val updates = case delta of NONE => Binarymap.mkDict String.compare | SOME path => delta_rows path key
+    in load_using (fn body => parse (Record.lines_fields body) updates)
+         {directory = directory, key = key, file = file} end
+    handle Record.Error detail => invalid detail
+
+  fun load_git_deps {directory, key, file} =
+    let
+      val path = Path.concat (Path.concat (directory, "plan-deps"), digest key)
+      fun parse_git rest acc =
+        if Substring.isPrefix "G\001" rest then
+          let
+            val (line, tail) = Substring.position "\n" rest
+            val dep = Sources.git_dep (Record.fields_on #"\001" (Substring.string (Substring.triml 2 line)))
+          in parse_git (Substring.triml 1 tail) (dep :: acc) end
+        else rev acc
+      val seed = if HolbuildCache.is_regular_entry path then NONE else file
+    in load_using (fn body => parse_git (Substring.full body) [])
+         {directory = directory, key = key, file = seed} end
 
   fun verified_closure ({nodes, positions, git} : t) root descriptor =
     let
