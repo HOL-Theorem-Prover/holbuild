@@ -40,6 +40,9 @@ fun base_url (RemoteCache {urls, ...}) = String.concatWith "," urls
 
 fun current_urls (RemoteCache {urls, ...}) = HolbuildCacheDiscovery.urls urls
 
+fun fixed_single_node (RemoteCache {urls = [_], ...}) = not (HolbuildCacheDiscovery.enabled ())
+  | fixed_single_node _ = false
+
 (* Authentication does not change node identity; full URLs are kept for requests.
    Preferred nodes come first, each group in rendezvous order. *)
 fun ranked_urls cache digest =
