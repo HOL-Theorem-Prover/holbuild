@@ -53,12 +53,13 @@ from helpers import (
 )
 
 from remote_exec.app import create_app
-from remote_exec.call_work import CallClaim, FrameKind, JsonValue
+from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FrameKind, JsonValue
 from remote_exec.coordinator import Coordinator, call_queries, records
 from remote_exec.coordinator.call_notifications import ReadyEdit
 from remote_exec.worker.call_pins import CallPins
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator as WorkerCoordinator
+from remote_exec.worker.preparation import PreparationQueue
 from remote_exec.worker.protection import Protection
 from remote_exec.worker.releases import Releases
 from remote_exec.worker.runner import Reaper
@@ -324,7 +325,13 @@ async def check_scan_worker(
         worker.close()
 
 
-async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache, coordinator: Coordinator) -> None:
+@pytest.mark.parametrize("used_state", ["2" * 64, f"{'2' * 64}.{'4' * 64}"])
+async def test_edit_verdict_is_committed_once_and_seeds_another_edit(
+    http,
+    cache,
+    coordinator: Coordinator,
+    used_state: str,
+) -> None:
     checkout = sha256(b"checkout").hexdigest()
     record = sha256(b"record").hexdigest()
     point = await save_point(http, cache, "edit", checkout=checkout)
@@ -387,7 +394,8 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
             "prepare": True,
             "detail": "",
             "execution_rows": "",
-            "statistics": {"phases_ms": {"analyse": 2, "run": 13}, "executions": 1},
+            "statistics": {"phases_ms": {"analyse": 2, "replay": 7, "run": 13}, "executions": 1},
+            "used_state": used_state,
         }
         body.update(changes)
         path = attempt_path(lease["call_id"], lease["attempt_token"])
@@ -407,6 +415,32 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert (await commit(active)).json() == receipt.json()
     call_id, attempt = active["call_id"], active["attempt_token"]
     assert (await finish(http, call_id, attempt)).json()["outcome"] == "on_host"
+    receipt_path = f"/v1/calls/{call_id}/receipt"
+    prepared = [{"file": digest, "host": "saver", "bytes": 4096, "state": "3" * 64}]
+    record_path = f"{attempt_path(call_id, attempt)}/preparation"
+    wrong_attempt = f"{attempt_path(call_id, str(uuid4()))}/preparation"
+    running = {"preparation": {"state": "running", "worker_seconds": 0.125}}
+    assert (await http.post(wrong_attempt, json=running, headers=WORKER)).status_code == 409
+    for duration in ("NaN", "Infinity"):
+        invalid = {"preparation": {"state": "running", "worker_seconds": duration}}
+        assert (await http.post(record_path, json=invalid, headers=WORKER)).status_code == 422
+    for state, status in (("queued", 204), ("running", 204), ("finished", 204), ("queued", 409)):
+        retained = prepared if state == "finished" else []
+        update = {"preparation": {"state": state, "worker_seconds": 0.125, "retained": retained, "reason": None}}
+        assert (await http.post(record_path, json=update, headers=WORKER)).status_code == status
+        if state == "running":
+            during_report = (await http.get(receipt_path, headers=CLIENT)).json()
+            assert during_report["preparation"]["state"] == "running"
+    receipt = (await http.get(receipt_path, headers=CLIENT)).json()
+    assert receipt["preparation"] == {
+        "state": "finished",
+        "worker_seconds": 0.125,
+        "retained": prepared,
+        "reason": None,
+    }
+    assert receipt["used_state"] == used_state
+    assert receipt["answering_host"] == receipt["resumed_host"] == "saver"
+    assert receipt["replay_seconds"] == 0.007
     frames = await follow(http, call_id)
     assert frames[0]["frame"]["kind"] == "edit-result"
     assert (await collect(http, call_id, frames[-1]["cursor"])).json()["collected"]
@@ -436,8 +470,43 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(http, cache
     assert metrics["edit_on_host"] == 2
     assert metrics["edit_off_host"] == 0
     assert metrics["edit_executions"] == 3
-    assert metrics["edit_phases_ms"] == {"analyse": 6, "run": 39}
+    assert metrics["edit_phases_ms"] == {"analyse": 6, "replay": 21, "run": 39}
     assert metrics["edit_declined"] == {"stale_seed": 3, "wrong_checkout": 1, "cone_missing": 1}
+
+    for field, reason, waiting in (
+        ("expires_us", "worker_lost", False),
+        ("deadline_us", "deadline", False),
+        ("deadline_us", "deadline", True),
+    ):
+        lost = await start_call(http, request(edited_action, attempt))
+        lost_lease = (await call_claim(http, accept_edits=True)).json()
+        assert lost_lease["call_id"] == lost
+        assert (await commit(lost_lease)).is_success
+        lost_attempt = lost_lease["attempt_token"]
+        assert (await finish(http, lost, lost_attempt)).is_success
+        lost_update = f"{attempt_path(lost, lost_attempt)}/preparation"
+        queued = {"state": "queued", "worker_seconds": 0, "retained": [], "reason": None}
+        running = dict(queued, state="running", worker_seconds=0.25)
+        update = {"preparation": running if waiting else queued, field: time.time_ns() // 1000 - 1 if waiting else 1}
+        assert (await http.post(lost_update, headers=WORKER, json=update)).status_code == 204
+        lost_path = f"/v1/calls/{lost}/receipt"
+        async with lock_call(coordinator, lost):
+            response = await asyncio.wait_for(http.get(lost_path, headers=CLIENT), timeout=1)
+        before_report = response.json()["preparation"]
+        if waiting:
+            assert before_report == running
+        else:
+            assert before_report["state"] == "stopped" and before_report["reason"] == reason
+        assert (await http.post(lost_update, headers=WORKER, json={"preparation": running})).status_code == 409
+        assert (await http.get(lost_path, headers=CLIENT)).json()["preparation"] == before_report
+        final = {
+            "state": "stopped" if waiting else "finished",
+            "worker_seconds": 0.375,
+            "retained": prepared,
+            "reason": reason if waiting else None,
+        }
+        assert (await http.post(lost_update, headers=WORKER, json={"preparation": final})).status_code == 204
+        assert (await http.get(lost_path, headers=CLIENT)).json()["preparation"] == final
 
     incomplete = await start_call(http, request(edited_action, attempt))
     lease = (await call_claim(http, accept_edits=True)).json()
@@ -605,7 +674,7 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
     request = (
         f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:seed\n"
         f"action={input_key(seed.name)}\nattempt={seed.attempt}\n"
-        f"checkout={checkout}\nrecord={record}\nfile={file}\nsource={source.hex()}\nprepare=false\n"
+        f"checkout={checkout}\nrecord={record}\nfile={file}\nsource={source.hex()}\nprepare=false\nwall_s=300\n"
     )
     call_id = await start_call(http, request)
     receipt_path = f"/v1/calls/{call_id}/receipt"
@@ -613,7 +682,8 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
     assert (await http.get(f"/v1/calls/{proof_call}/receipt", headers=CLIENT)).status_code == 404
     assert (await http.get(f"/v1/calls/{uuid4()}/receipt", headers=CLIENT)).status_code == 404
     await http.post(f"/v1/calls/{proof_call}/cancel", headers=CLIENT)
-    first = (await call_claim(http, accept_edits=True)).json()["attempt_token"]
+    first_claim = CallClaim.from_wire((await call_claim(http, accept_edits=True)).json())
+    first = str(first_claim.attempt_token)
 
     async def post(client: httpx.AsyncClient, attempt: str, seq: int, kind: str, content: dict) -> None:
         response = await client.post(
@@ -652,11 +722,17 @@ async def test_edit_receipt_accounts_for_expired_and_replacement_leases(
             await coordinator.expire_leases()
             claimed = await asyncio.wait_for(parked, timeout=2)
             assert claimed.status_code == 200, claimed.text
-            replacement = claimed.json()["attempt_token"]
+            replacement_claim = CallClaim.from_wire(claimed.json())
         finally:
             listener.cancel()
     assert (await http.get(receipt_path, headers=CLIENT)).status_code == 409
     assert (await call_claim(http, "elsewhere", accept_edits=True)).status_code == 204
+    replacement = str(replacement_claim.attempt_token)
+    assert first_claim.trace is not None and replacement_claim.trace is not None
+    assert first_claim.trace.created_us == replacement_claim.trace.created_us is not None
+    assert first_claim.trace.ready_us is not None and replacement_claim.trace.ready_us is not None
+    assert replacement_claim.trace.ready_us > first_claim.trace.ready_us
+    assert first_claim.edit_deadline_us(0) == replacement_claim.edit_deadline_us(0)
     key, descriptor = input_key("replacement"), spec("replacement")
     await post(replica, replacement, 0, "edit-build", {"input_key": key, "spec_sha256": descriptor})
     await post(
@@ -1077,27 +1153,45 @@ async def test_edit_can_use_the_other_memory_budget(http, cache, short_kind: str
 
 
 @pytest.mark.parametrize("kind", ["ordinary", "check"])
-async def test_edit_target_below_worker_memory_floor_refuses_at_submission(http, cache, kind: str) -> None:
+@pytest.mark.parametrize(("preparation_charge", "can_claim"), [(0, False), (1 << 30, False), (3 << 30, True)])
+async def test_edit_target_below_memory_floor_can_claim_if_preparation_can_yield(
+    http,
+    cache,
+    kind: str,
+    preparation_charge: int,
+    can_claim: bool,
+) -> None:
     checkout = spec("checkout")
     point = await save_point(http, cache, "seed", checkout=checkout)
-    if kind == "check":
-        assert (await call_claim(http, worker="source-worker")).status_code == 204
-    assert (
-        await http.post(
+
+    async def claim_at_floor(worker_kind: str) -> httpx.Response:
+        charge = preparation_charge if worker_kind == "ordinary" else 0
+        report = replace(
+            make_host_report("saver", mem_available=4 << 30, reserved=charge),
+            preparation_charge=charge,
+        )
+        return await http.post(
             "/v1/call-work/claim",
             json={
                 "tier": "standard",
-                "worker": "source-worker" if kind == "ordinary" else "check-worker",
-                "host": asdict(make_host_report("saver", mem_available=4 << 30, reserved=0)),
-                "kind": kind,
-                "host_workers": 32 if kind == "check" else None,
+                "worker": f"{worker_kind}-worker",
+                "host": asdict(report),
+                "kind": worker_kind,
+                "host_workers": 32 if worker_kind == "check" else None,
                 "accept_calls": True,
-                "accept_edits": True,
+                "accept_edits": worker_kind == kind,
             },
             headers=WORKER,
         )
-    ).status_code == 204
+
+    if kind == "check":
+        assert (await claim_at_floor("ordinary")).status_code == 204
+    assert (await claim_at_floor(kind)).status_code == 204
     call_id = await start_call(http, edit_request(point, checkout))
+    if can_claim:
+        lease = await claim_at_floor(kind)
+        assert lease.status_code == 200 and lease.json()["call_id"] == call_id
+        return
     receipt = await http.get(f"/v1/calls/{call_id}/receipt", headers=CLIENT)
     assert receipt.status_code == 200 and receipt.json()["detail"] == "target_short"
     assert receipt.json()["attempts"] == []
@@ -2593,6 +2687,15 @@ with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
     if "invocation=wrapper-failure\\n" in request:
         emit("status", b'failed HOL exited before the solver finished\\nwrapper: could not start "HOL"\\n' + b'x' * 10000)
         sys.exit(1)
+    if "invocation=refused-replay" in request:
+        name = b"long\\0" + b"x" * 10000 if "invocation=refused-replay-long\\n" in request else b"ev_step_ok_initial_fmp"
+        emit("replay-us", b"12856433")
+        emit("refused", name)
+        emit("status", b"refused " + name)
+        sys.exit(0)
+    if "invocation=limit-status\\n" in request:
+        emit("status", b"limit")
+        sys.exit(0)
     if "invocation=lost-lease\\n" in request:
         def stopped(*_):
             emit("status", b"cancelled")
@@ -2678,15 +2781,27 @@ async def worker_claim(
     return claim
 
 
-async def test_worker_relays_failed_wrapper_detail_to_client(
+@pytest.mark.parametrize(
+    ("invocation", "detail"),
+    [
+        ("wrapper-failure", 'HOL exited before the solver finished\nwrapper: could not start "HOL"\n' + "x" * 10000),
+        ("refused-replay", "the replay stopped at the failed proof of ev_step_ok_initial_fmp"),
+        ("refused-replay-long", "the replay stopped at the failed proof of long\ufffd" + "x" * 10000),
+        ("limit-status", "the call driver ended with status limit"),
+    ],
+    ids=["wrapper-failure", "refused", "refused-long", "other-status"],
+)
+async def test_worker_relays_the_drivers_failure_detail_to_client(
     http: httpx.AsyncClient,
     replica: httpx.AsyncClient,
     point: Point,
     proof_call_driver: Releases,
     server: Server,
     tmp_path: Path,
+    invocation: str,
+    detail: str,
 ) -> None:
-    claim = await worker_claim(http, server, point.request("wrapper-failure"))
+    claim = await worker_claim(http, server, point.request(invocation))
     finish_path = f"{attempt_path(str(claim.call_id), str(claim.attempt_token))}/finish"
     oversized = await http.post(finish_path, json={"outcome": "failed", "detail": "x" * 8193}, headers=WORKER)
     assert oversized.status_code == 422
@@ -2704,11 +2819,9 @@ async def test_worker_relays_failed_wrapper_detail_to_client(
             Phases(),
             time.monotonic(),
         )
-        [tail] = await follow(http, str(claim.call_id))
+        *_, tail = await follow(http, str(claim.call_id))
         assert tail["state"] == tail["outcome"] == "failed"
-        assert tail["cursor"] == 0
-        expected = 'HOL exited before the solver finished\nwrapper: could not start "HOL"\n' + "x" * 10000
-        assert tail["detail"] == expected[:8192]
+        assert tail["detail"] == detail[:CALL_DETAIL_LIMIT]
         assert (await follow(replica, str(claim.call_id)))[-1] == tail
         path = f"/v1/calls/{claim.call_id}/follow"
         assert (await http.get(path)).status_code == 401
@@ -2792,6 +2905,8 @@ def set_up_edit_tail(monkeypatch: pytest.MonkeyPatch, tail: Path, claim: CallCla
         ("0.15.89", "false", True, False, ""),
         ("0.15.89", "true", False, False, ""),
         ("0.15.90", "true", True, False, ""),
+        ("0.15.91", "true", True, False, ""),
+        ("0.15.92", "true", True, False, ""),
         ("0.15.89", "", False, True, ""),
         ("0.15.89", "true", False, True, ""),
         ("0.15.90", "", True, True, ""),
@@ -2829,7 +2944,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
             f"holbuild-edit-check-v1\ninvocation={uuid4()}\ntheory=pkg:edit\n"
             f"action={input_key(point.name)}\nattempt={point.attempt}\nhost=saver\n"
             f"checkout={checkout}\nrecord={spec('record')}\nfile={digest}\n"
-            f"source={text.hex()}\nprepare=false\n{goal_format}" + ("scan_failures=1\n" if scan_requested else "")
+            f"source={text.hex()}\nprepare=true\n{goal_format}" + ("scan_failures=1\n" if scan_requested else "")
         ),
     )
     opted_in = goal_differences == "true"
@@ -2851,6 +2966,8 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     tail = tmp_path / "tail-scratch"
     stop_tail = tmp_path / "stop-tail"
     action_lock = tmp_path / "action.lock"
+    monkeypatch.setenv("HOLBUILD_REMOTE_EDIT_PREPARATION", "1")
+    monkeypatch.setenv("HOLBUILD_TEST_CALL_PREPARATION", "1" if version == "0.15.92" else "")
     if handoff:
         set_up_edit_tail(monkeypatch, tail, claim, digest, handoff)
     if version != "0.15.78":
@@ -2870,6 +2987,7 @@ if sys.argv[1:] == ["sandbox-check"]:
 cooperate_dir = Path(sys.argv[sys.argv.index("--cooperate-dir") + 1])
 assert Path("call-attempt").read_text() == os.environ["HOLBUILD_PROBE_LEASE"]
 assert len(Path("previous-source").read_text()) == 64
+assert os.environ.get("HOLBUILD_REMOTE_EDIT_PREPARATION", "") == os.environ["HOLBUILD_TEST_CALL_PREPARATION"]
 fields = dict(line.split("=", 1) for line in Path("request").read_text().splitlines()[1:])
 with socket.socket(socket.AF_UNIX) as bridge:
     bridge.connect("bridge")
@@ -2889,7 +3007,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
     handoff = os.environ.get("HOLBUILD_TEST_CALL_HANDOFF")
     verdict = {
         "verdict": "failed" if handle else "passed", "action": fields["action"], "file": fields["file"],
-        "record": fields["record"], "prepare": False, "detail": "", "execution_rows": "",
+        "record": fields["record"], "prepare": fields["prepare"] == "true", "detail": "", "execution_rows": "",
         "statistics": {"phases_ms": {"admit": 1}, "executions": 0},
     }
     if handle:
@@ -2923,6 +3041,13 @@ with socket.socket(socket.AF_UNIX) as bridge:
     worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
     pins = CallPins(tmp_path, worker)
     reaper = Reaper(proof_call_driver.drain, str(action_lock)) if handoff else None
+    preparations = PreparationQueue(
+        tmp_path,
+        worker,
+        worker="edit-worker",
+        cooperate_dir=str(tmp_path / "memory"),
+        max_heap=1000,
+    )
     try:
         await asyncio.to_thread(
             run_call,
@@ -2936,6 +3061,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
             pins,
             Phases(),
             time.monotonic(),
+            preparations=preparations,
             reaper=reaper,
         )
         rows = await follow(http, call_id)
@@ -2967,6 +3093,7 @@ with socket.socket(socket.AF_UNIX) as bridge:
         if reaper is not None:
             stop_tail.touch()
             await asyncio.to_thread(reaper.stop)
+        await asyncio.to_thread(preparations.close)
         await asyncio.to_thread(pins.close)
         worker.close()
 

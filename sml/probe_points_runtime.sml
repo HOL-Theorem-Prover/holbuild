@@ -20,7 +20,7 @@ type config = {points_dir : string, generations_dir : string, family : string, s
                file_hash : string, source_name_key : string,
                capture_probes : bool,
                deps_key : string, runtime : string, generation : string, action : string, attempt : string, lease : string,
-               proof_timeout : string, heavy_tactic_timeout : string, declaration_limit : int,
+               proof_timeout : string, heavy_tactic_timeout : string, declaration_limit : int, replay_until : int option,
                standalone_failed_prefix_depth : int option, tactic_spans : (int, int * int) Binarymap.dict}
 
 (* What a state saved at a point holds for a call that loads it: the
@@ -95,6 +95,7 @@ val continuations_file = "continuations"
 val declaration = ref (NONE : {start : int, boundary : int, began : Time.time} option)
 val declaration_evidence_closed = ref false
 val declaration_evidence_bytes = ref 0
+val edit_replay = ref (NONE : int option, 0 : LargeInt.int)
 val saving_time = ref Time.zeroTime
 val visits_ref : (string, int) Binarymap.dict ref = ref (Binarymap.mkDict String.compare)
 
@@ -144,6 +145,7 @@ fun load stage_dir =
               proof_timeout = field "proof_timeout",
               heavy_tactic_timeout = field "heavy_tactic_timeout",
               declaration_limit = valOf (Int.fromString (field "declaration_limit")),
+              replay_until = Int.fromString (field "replay_until"),
               standalone_failed_prefix_depth = Int.fromString (field "standalone_failed_prefix_depth"),
               tactic_spans = List.foldl add_span (Binarymap.mkDict Int.compare)
                 (String.tokens (fn c => c = #",") (field "tactic_spans"))}
@@ -152,6 +154,7 @@ fun load stage_dir =
     declaration := NONE;
     declaration_evidence_closed := false;
     declaration_evidence_bytes := 0;
+    edit_replay := (NONE, 0);
     visits_ref := Binarymap.mkDict String.compare;
     config_ref :=
       (case path of
@@ -351,6 +354,19 @@ fun declaration_row fields =
 fun parents () =
   map (fn name => name ^ " " ^ Theory.hash name) (Theory.parents "-")
 
+fun add_edit_replay start elapsed =
+  let val (first, total) = !edit_replay
+  in edit_replay := (if isSome first then first else start, total + elapsed) end
+
+fun write_edit_replay () =
+  case (!config_ref, !edit_replay) of
+      (_, (NONE, 0)) => ()
+    | (SOME {points_dir, ...}, (first, elapsed)) =>
+        (HolbuildCheckpointSaveRuntime.write_text_atomically (OS.Path.concat (points_dir, "edit-replay-timing"))
+           (Int.toString (Option.getOpt (first, ~1)) ^ "\t" ^ LargeInt.toString elapsed ^ "\n")
+         handle IO.Io _ => () | OS.SysErr _ => ())
+    | _ => ()
+
 fun begin_declaration start boundary =
   (declaration := SOME {start = start, boundary = boundary, began = Time.now ()};
    saving_time := Time.zeroTime;
@@ -365,6 +381,12 @@ fun finish_declaration finished =
             Time.toMicroseconds began - Time.toMicroseconds (!saving_time))
         in
           declaration := NONE;
+          (case Option.mapPartial #replay_until (!config_ref) of
+               SOME stop =>
+                 if boundary <= stop then
+                   add_edit_replay (SOME start) elapsed
+                 else ()
+             | NONE => ());
           declaration_row (fn () => ["declaration", Int.toString start, Int.toString boundary,
                                      LargeInt.toString elapsed, Bool.toString finished]);
           declaration_row (fn () => "parents" :: Int.toString start :: parents ());
@@ -375,12 +397,14 @@ fun end_declaration () = finish_declaration true
 fun abort_declaration () = finish_declaration false
 
 fun finish_declarations_with holbuild_read_parents =
-  if not (recording ()) orelse !declaration_evidence_closed then ()
+  if not (recording ()) then ()
   else
     (abort_declaration ();
-     declaration_row (fn () => "final-parents" :: holbuild_read_parents ());
-     declaration_row (fn () => ["complete"]);
-     declaration_evidence_closed := true)
+     if !declaration_evidence_closed then ()
+     else (declaration_row (fn () => "final-parents" :: holbuild_read_parents ());
+           declaration_row (fn () => ["complete"]);
+           declaration_evidence_closed := true);
+     write_edit_replay ())
 
 fun finish_declarations () = finish_declarations_with parents
 
@@ -606,6 +630,14 @@ fun append_execution text =
 fun record_execution (first, last) began ended excluded outcome =
   let val index = !execution_count
   in
+    (case (Option.mapPartial #replay_until (!config_ref), !declaration) of
+         (SOME stop, SOME {boundary, ...}) =>
+           (* Whole declarations are counted by finish_declaration. *)
+           if last <= stop andalso stop < boundary then
+             add_edit_replay NONE (LargeInt.max (0, Time.toMicroseconds ended -
+               Time.toMicroseconds began - Time.toMicroseconds excluded))
+           else ()
+       | _ => ());
     append_execution (String.concatWith "\t"
       ["holbuild proof-execution", Int.toString first, Int.toString last,
        LargeInt.toString (Time.toMicroseconds began),

@@ -696,12 +696,22 @@ class HostTracker:
     def memory_short(
         self, host_id: str, clock: Callable[[], datetime], *, kind: WorkerKind = "ordinary", edit: bool = False,
     ) -> bool:
+        now = clock()
         reports = self.reports if kind == "ordinary" else self.check_reports
         entry = reports.get(host_id)
-        if entry is None or (clock() - entry.at).total_seconds() >= HOST_REPORT_SECONDS:
+        if entry is None or (now - entry.at).total_seconds() >= HOST_REPORT_SECONDS:
             return False
-        return bool(entry.report.memory_short) or (
-            edit and entry.report.mem_available is not None and entry.report.mem_available < MEMORY_FLOOR
+        if entry.report.memory_short:
+            return True
+        available = entry.report.mem_available
+        if not edit or available is None or available >= MEMORY_FLOOR:
+            return False
+        # The edit can take the lease back and checks measured headroom before starting.
+        ordinary = self.reports.get(host_id)
+        return (
+            ordinary is None
+            or (now - ordinary.at).total_seconds() >= HOST_REPORT_SECONDS
+            or available + ordinary.report.preparation_charge < MEMORY_FLOOR
         )
 
     def forget_silent(self, now: datetime) -> bool:
