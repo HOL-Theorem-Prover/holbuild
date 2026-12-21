@@ -240,6 +240,7 @@ class HostReport:
     memory_short: bool | None = None
     rank: Annotated[int, Field(ge=0, le=MAX_HOST_RANK)] = 0
     disk_free: Amount | None = None  # bytes free on the host disk the worker's claims depend on
+    preparation_charge: Amount = 0
 
 
 # Seconds of a worker's time in one phase since its last report. No upper bound: a worker that couldn't report

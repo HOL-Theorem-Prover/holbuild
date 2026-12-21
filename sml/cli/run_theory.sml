@@ -541,7 +541,8 @@ local
              LocalBuild.run_theory_action_checkpoints check
                (fn () => missing_state "saved state could not be resumed") observe observer
                (SOME {edit = true, report_parents = true, time_steps = true,
-                      report = proved, scan_report = NONE, point_ready = NONE, validate = SOME (validate parents)}) NONE NONE false policy
+                      report = proved, scan_report = NONE, point_ready = NONE, replay_until = NONE,
+                      validate = SOME (validate parents)}) NONE NONE false policy
                tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
                {original_source = source, script_source = source, completion_checkout = checkout} checkpoints)
           fun from_deps () =
@@ -1054,7 +1055,7 @@ local
                 then () else need_dependencies ()
               val _ = if passed then prepare_export parents else ()
             in Deps.refresh view; verified := true end
-          fun proved record_verdict ({log, handles, executions, parents, failure, scan} : Actions.verdict_event) =
+          fun proved record_verdict ({log, handles, executions, parents, failure, scan, ...} : Actions.verdict_event) =
             let
               val _ = check ()
               val _ = if !verified orelse (marked andalso not (isSome cached) andalso isSome failure) orelse
@@ -1083,7 +1084,7 @@ local
                   (SOME {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
                          report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
                          time_steps = true, report = proved, scan_report = SOME (send "proof_failure"),
-                         point_ready = SOME (send "point_ready"),
+                         point_ready = SOME (send "point_ready"), replay_until = NONE,
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root (#root project) directory context resume action
                   {original_source = source, script_source = source, completion_checkout = checkout} selected)

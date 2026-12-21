@@ -13,7 +13,7 @@ from uuid import UUID, uuid4, uuid5
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from remote_exec.call_work import CallClaim, ClaimTrace, EditDecline
+from remote_exec.call_work import CallClaim, ClaimTrace, EditDecline, PreparationUpdate
 from remote_exec.formats import ProofSource, WorkerKind, action_cache_key
 
 from . import call_queries as q
@@ -74,6 +74,7 @@ class EditBuildRelease:
 class _Call(CallStatus):
     call_id: UUID
     request_sha: str
+    created_at: datetime
 
     @property
     def claimable(self) -> bool:
@@ -101,6 +102,7 @@ class _Call(CallStatus):
             leased,
             file,
             recheck=edit is not None and edit.prepare == "true",
+            created=self.created_at if edit is not None else None,
         )
 
     def saver_hold_end(self, claimed_at: datetime) -> datetime:
@@ -866,6 +868,7 @@ class CallCoordinator:
             prepare=edit.prepare,
             statistics=edit.statistics,
             proof_deps=edit.proof_deps,
+            used_state=edit.used_state,
         )
 
     @staticmethod
@@ -955,6 +958,32 @@ class CallCoordinator:
         if call.mark == q.COLLECTED:
             raise CallError("call_collected", 410)
 
+    @staticmethod
+    def _record_preparation(call: _Call, update: PreparationUpdate) -> bool:
+        receipt = call.control.edit_receipt
+        if receipt is None or not receipt.prepare or receipt.verdict == "declined":
+            return False
+        previous = call.control.preparation
+        state = update.preparation.state
+        now_us = int(datetime.now(UTC).timestamp() * 1_000_000)
+        ongoing = state in ("queued", "running")
+        if previous is not None and (
+            previous.preparation.state in ("finished", "stopped")
+            or (ongoing and previous.expires_us is not None and now_us >= previous.expires_us)
+            or (ongoing and previous.deadline_us is not None and now_us >= previous.deadline_us)
+            or (previous.preparation.state == "running" and state == "queued")
+        ):
+            return False
+        call.control.preparation = update
+        return True
+
+    async def preparation(self, call_id: UUID, token: UUID, update: PreparationUpdate) -> None:
+        async with self._turns.enter(call_id), self._engine.begin() as conn:
+            call = await self._locked(conn, call_id)
+            if call.control.latest != token or not self._record_preparation(call, update):
+                raise CallError("preparation_report_discarded", 409)
+            await self._save(conn, call)
+
     async def finish(self, call_id: UUID, token: UUID, finish: CallFinish) -> CallTail:
         async with self._turns.enter(call_id), self._engine.begin() as conn:
             call = await self._locked(conn, call_id)
@@ -966,6 +995,8 @@ class CallCoordinator:
             build = call.control.edit_build
             if build is not None:
                 await self._end_edit_build(conn, call, build, expiry=None)
+            if finish.preparation is not None:
+                self._record_preparation(call, finish.preparation)
             await self._finish_attempt(conn, call, token, finish)
         self._hosts.refresh_finishing_worker(
             ended,

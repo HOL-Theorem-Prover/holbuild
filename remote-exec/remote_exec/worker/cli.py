@@ -31,6 +31,7 @@ from .call_pins import CallPins
 from .calls import run_call
 from .client import COORDINATOR_ERRORS, Coordinator
 from .lifecycle import Drain, DrainStopped
+from .preparation import PreparationQueue
 from .preparation_trace import WorkerTrace, now_us
 from .protection import MAX_PROTECTION_MINUTES, MIN_PROTECTION_MINUTES, PROTECTION_MINUTES, Protection
 from .releases import MIN_SANDBOX_RELEASE, RELEASE, Releases
@@ -364,6 +365,11 @@ def main() -> None:
         resources.callback(coordinator.close)
         pins = CallPins(Path(os.environ["HOLBUILD_CACHE"]), coordinator)
         resources.callback(pins.close)
+        preparations = PreparationQueue(
+            Path(os.environ["HOLBUILD_CACHE"]), coordinator, worker=args.name, max_heap=args.max_heap,
+            cooperate_dir=None if args.checks_only else args.cooperate_dir,
+        )
+        resources.callback(preparations.close)
         resources.enter_context(drain.installed())
         if discovery_url:
             membership, releases = _prepare_discovery(resources, coordinator, releases, discovery_url)
@@ -405,7 +411,10 @@ def main() -> None:
         idle_since: float | None = None
         while not drain.stop.is_set():
             with phases.timed("idle"):
-                runner.wait_for_disk(drain, coordinator, tiers, args.name, sweep, reaper=reaper, before_wait=unprotect)
+                runner.wait_for_disk(
+                    drain, coordinator, tiers, args.name, sweep,
+                    reaper=reaper, before_wait=unprotect, quiesce=preparations.quiesce_for_disk,
+                )
             if args.cooperate_dir is not None:
                 try:
                     with phases.timed("memory_wait"), drain.interruptible():
@@ -426,11 +435,23 @@ def main() -> None:
                     with phases.timed("idle"):
                         drain.stop.wait(CLAIM_RETRY_SECONDS)
                     continue
+            if not reaper.busy():
+                try:
+                    preparations.start(releases)
+                except (OSError, ValueError) as error:
+                    print(f"could not start edit preparation: {error}", file=sys.stderr)
             started = time.monotonic()
             started_us = now_us()
             claim = coordinator.claim(tiers, args.name, args.claim_wait_seconds, phases)
             call = claim.call
             action = claim.action
+            if call is not None or action is not None:
+                preparations.stop_for_claim(call)
+            if call is not None:
+                try:
+                    preparations.begin(call)
+                except (OSError, ValueError) as error:
+                    print(f"could not update edit preparation for {call.call_id}: {error}", file=sys.stderr)
             if trace is not None:
                 work = call if call is not None else action
                 trace.claim(
@@ -461,7 +482,7 @@ def main() -> None:
             try:
                 if call is not None:
                     unavailable = run_call(
-                        coordinator, args, releases, protection, call, pins, phases, started, reaper=reaper,
+                        coordinator, args, releases, protection, call, pins, phases, started, preparations, reaper=reaper,
                     )
                 else:
                     assert action is not None

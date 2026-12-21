@@ -23,8 +23,14 @@ BOOT_ID = "/proc/sys/kernel/random/boot_id"
 PROC_STAT = "/proc/stat"
 CPU_SAMPLE_SECONDS = 1.0
 HOL_SAMPLE_SECONDS = 1.0
+# Poly/ML permanent space, the driver and solvers are outside --maxheap.
+ANON_HEADROOM_MIB = 12288
 MIB = 2**20
 GIB = 1024 * MIB
+PREPARATION_LEASE_PREFIX = "lease-preparation-"
+FIRST_PREPARATION_RELEASE = (0, 15, 92)
+PREPARATION_POLL_SECONDS = 0.005
+PREPARATION_RECHECK_SECONDS = 0.1
 
 
 def reserve(total: int) -> int:
@@ -39,6 +45,7 @@ class HostMemory:
     reserved: int
     starting: int
     leases: int
+    preparation: "_HeldCharge | None" = None
 
     @classmethod
     def read(cls, directory: str | None, *, wait: bool = True) -> "HostMemory":
@@ -67,6 +74,7 @@ class HostMemory:
             self, budget=budget, reserved=sum(charge.bytes for charge in charges),
             starting=_starting_bytes(charges),
             leases=len(charges),
+            preparation=next((charge for charge in charges if charge.path.name.startswith(PREPARATION_LEASE_PREFIX)), None),
         )
 
     def spare_for_preparation(self) -> int | None:
@@ -75,6 +83,16 @@ class HostMemory:
             return None
         margin = min(reserve(self.total), max(GIB, self.total - self.budget))
         return min(self.budget - self.reserved, self.available - self.starting - margin)
+
+    def foreground(self) -> "HostMemory":
+        lease = self.preparation
+        if lease is None:
+            return self
+        return replace(
+            self,
+            reserved=self.reserved - lease.bytes,
+            starting=self.starting - (lease.bytes if lease.age < STARTUP_SECONDS else 0),
+        )
 
     def shortfall(self, charge: int) -> str | None:
         # With no held lease or budget, exec-action's own admission decides.
@@ -106,11 +124,12 @@ def lease_session(name: str) -> int | None:
     return None
 
 
-def _locked_files(paths: Iterator[Path]) -> Iterator[tuple[Path, IO[str]]]:
+def _locked_files(paths: Iterator[Path], *, shared: bool = False) -> Iterator[tuple[Path, IO[str]]]:
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     for path in paths:
         with contextlib.suppress(FileNotFoundError), path.open() as file:
             try:
-                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(file, mode | fcntl.LOCK_NB)
             except BlockingIOError:
                 yield path, file
 
@@ -125,10 +144,141 @@ def _starting_bytes(charges: list[_HeldCharge]) -> int:
 
 
 @contextlib.contextmanager
-def _directory_lock(directory: Path, *, blocking: bool = True) -> Iterator[None]:
-    with (directory / "lock").open("a") as lock:
-        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
-        fcntl.flock(lock, flags)
+def _directory_lock(directory: Path, *, existing: bool = False, wait: bool = True) -> Iterator[None]:
+    with (directory / "lock").open("r" if existing else "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _session_has_lease(directory: Path, session: int) -> bool:
+    # The caller holds DIR/lock so the probe cannot take a lease being created.
+    paths = (path for path in directory.glob("lease-*") if lease_session(path.name) == session)
+    return any(True for _ in _locked_files(paths))
+
+
+def preparation_directory(cache: Path) -> Path:
+    return cache / "action-locks" / "edit-preparation"
+
+
+def preparation_running_lock(directory: Path) -> Path:
+    return directory.parent / "edit-preparation-running.lock"
+
+class ForegroundMemoryWait:
+    """Keep a waiting foreground slot visible until its memory check passes."""
+
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory)
+        self._file: IO[str] | None = None
+        self._path: Path | None = None
+        self._recheck_until = 0.0
+
+    def __enter__(self) -> "ForegroundMemoryWait":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._recheck_until = 0.0
+        if self._file is not None and self._path is not None:
+            self._path.unlink(missing_ok=True)
+            self._file.close()
+            self._file = None
+            self._path = None
+
+    def register(self) -> None:
+        if self._file is not None:
+            return
+        fd, name = tempfile.mkstemp(prefix=".preparation-wait-", dir=self.directory)
+        self._path = Path(name)
+        self._file = os.fdopen(fd, "w")
+        os.fchmod(fd, 0o644)
+        fcntl.flock(self._file, fcntl.LOCK_EX)
+        self._file.write("1\n")
+        self._file.flush()
+        visible = self._path.with_name(self._path.name.removeprefix("."))
+        self._path.replace(visible)
+        self._path = visible
+
+    def request_yield(self, charge: int, *, observed: bool = False) -> bool:
+        directory = self.directory
+        try:
+            with _directory_lock(directory, existing=True):
+                memory = HostMemory.read(None).with_leases(directory)
+                if memory.shortfall(charge) is None:
+                    return True
+                return self.recheck_after_yield(observed or memory.preparation is not None)
+        except FileNotFoundError:
+            return self.recheck_after_yield(observed)
+
+    def recheck_after_yield(self, preparing: bool) -> bool:
+        if preparing:
+            self.register()
+            self._recheck_until = time.monotonic() + PREPARATION_RECHECK_SECONDS
+            return True
+        return time.monotonic() < self._recheck_until
+
+
+def preparation_waiting(directory: Path) -> bool:
+    return any(True for _ in _locked_files(directory.glob("preparation-wait-*")))
+
+
+def check_preparation_env(env: dict[str, str]) -> None:
+    if cache := env.get("HOLBUILD_CACHE"):
+        directory = preparation_directory(Path(cache))
+        waiters = directory / "waiters"
+        waiters.mkdir(parents=True, exist_ok=True)
+        env["HOLBUILD_REMOTE_PREPARATION_WAITER_DIR"] = str(waiters.resolve())
+        env["HOLBUILD_REMOTE_PREPARATION_RUNNING_LOCK"] = str(preparation_running_lock(directory).resolve())
+
+
+class SharedPreparationWait:
+    """Signal across the ordinary and repeat-check cooperation directories."""
+
+    def __init__(self) -> None:
+        cache = os.environ.get("HOLBUILD_CACHE")
+        self.directory = None if cache is None else preparation_directory(Path(cache))
+        self.waiter = None if self.directory is None else ForegroundMemoryWait(self.directory / "waiters")
+
+    def __enter__(self) -> "SharedPreparationWait":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.waiter is not None:
+            self.waiter.close()
+
+    def running(self) -> bool:
+        return self.directory is not None and any(
+            True for _ in _locked_files(iter((preparation_running_lock(self.directory),)), shared=True)
+        )
+
+    def request_yield(self, *, observed: bool = False) -> bool:
+        if self.waiter is None:
+            return False
+        preparing = observed or self.running()
+        if preparing:
+            self.waiter.directory.mkdir(parents=True, exist_ok=True)
+        return self.waiter.recheck_after_yield(preparing)
+
+
+def supports_preparation(version: str) -> bool:
+    return tuple(map(int, version.split("."))) >= FIRST_PREPARATION_RELEASE
+
+
+@contextlib.contextmanager
+def legacy_preparation_wait(version: str, cooperate_dir: str | None, drain: lifecycle.Drain) -> Iterator[None]:
+    if cooperate_dir is None or supports_preparation(version):
+        yield
+        return
+    # Older drivers cannot retry their reservation as soon as a preparation releases.
+    with SharedPreparationWait() as preparation:
+        preparation.request_yield(observed=True)
+        while preparation.running():
+            if drain.stop.wait(PREPARATION_POLL_SECONDS):
+                raise lifecycle.DrainStopped()
         yield
 
 
@@ -160,7 +310,8 @@ class CheckMemory:
         sessions = {lease_session(lease.path.name) for lease in leases}
         starting = _starting_bytes(leases)
         for path, file in _locked_files(self.directory.glob("pending-start-*")):
-            if int(file.read()) in sessions:
+            session = int(file.read())
+            if session in sessions:
                 path.unlink()
             else:
                 starting += DEFAULT_CHARGE_MIB * MIB
@@ -173,21 +324,27 @@ class CheckMemory:
 
     @contextlib.contextmanager
     def reserve(self) -> Iterator["PendingStart"]:
-        with _directory_lock(self.directory):
-            memory = HostMemory.read(None)
-            start = PendingStart(memory.available, self._shortfall(memory))
-            try:
-                if start.refusal is None:
-                    descriptor, name = tempfile.mkstemp(prefix="pending-start-", dir=self.directory)
-                    start.path = Path(name)
-                    start.file = os.fdopen(descriptor, "w")
-                    fcntl.flock(start.file, fcntl.LOCK_EX)
-                    start.file.write("0")
-                    start.file.flush()
-                yield start
-            except BaseException:
-                start.close()
-                raise
+        with SharedPreparationWait() as foreground:
+            while True:
+                with _directory_lock(self.directory):
+                    preparing = foreground.running()
+                    memory = HostMemory.read(None)
+                    start = PendingStart(memory.available, self._shortfall(memory))
+                    if start.refusal is None or not foreground.request_yield(observed=preparing):
+                        try:
+                            if start.refusal is None:
+                                descriptor, name = tempfile.mkstemp(prefix="pending-start-", dir=self.directory)
+                                start.path = Path(name)
+                                start.file = os.fdopen(descriptor, "w")
+                                fcntl.flock(start.file, fcntl.LOCK_EX)
+                                start.file.write("0")
+                                start.file.flush()
+                            yield start
+                        except BaseException:
+                            start.close()
+                            raise
+                        return
+                time.sleep(PREPARATION_POLL_SECONDS)
 
 
 @dataclass
@@ -206,7 +363,7 @@ class PendingStart:
     def try_release(self) -> bool:
         if self.file is not None and self.path is not None:
             try:
-                with _directory_lock(self.path.parent, blocking=False):
+                with _directory_lock(self.path.parent, wait=False):
                     self.close()
             except OSError:
                 return False
@@ -225,9 +382,7 @@ class PendingStart:
         try:
             while process.poll() is None:
                 with _directory_lock(directory):
-                    if not self.path.exists() or any(
-                        lease_session(lease.path.name) == process.pid for lease in _held_charges(directory.glob("lease-*"))
-                    ):
+                    if not self.path.exists() or _session_has_lease(directory, process.pid):
                         self.close()
                         return
                 try:
@@ -285,6 +440,7 @@ class HostReport:
     memory_short: bool
     rank: int
     disk_free: int
+    preparation_charge: int = 0
 
 
 class HostTelemetry:
@@ -327,9 +483,10 @@ class HostTelemetry:
             memory.budget,
             memory.reserved,
             memory.leases,
-            memory.shortfall(self.charge) is not None,
+            memory.foreground().shortfall(self.charge) is not None,
             self.rank,
             disk_free,
+            preparation_charge=0 if memory.preparation is None else memory.preparation.bytes,
         )
 
 
@@ -535,12 +692,16 @@ def append_worker_memory_log(cache: str, line: bytes) -> None:
 
 
 class ActionMemory:
-    """Sample until exec-action exits, including during result reporting and after handoff to Reaper."""
+    """Sample the process tree until it exits, including any post-result work."""
 
-    def __init__(self, process: subprocess.Popen[Any], cap_mb: int, theory: str) -> None:
+    def __init__(
+        self, process: subprocess.Popen[Any], cap_mb: int, theory: str, *,
+        on_exceeded: Callable[[], None] | None = None,
+    ) -> None:
         self.process = process
         self.cap_mb = cap_mb
         self.theory = theory
+        self.on_exceeded = on_exceeded
         self.detail: str | None = None
         self.peak_kib: int | None = None
         self.result_lock = threading.Lock()
@@ -566,7 +727,10 @@ class ActionMemory:
                     f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={anon_kib / 1024:.2f} "
                     f"largest_process comm={comm!r} pid={pid} anon_mb={process_kib / 1024:.2f} cap_mb={self.cap_mb}"
                 )
-            self._kill(pids)
+            if self.on_exceeded is None:
+                self._kill(pids)
+            else:
+                self.on_exceeded()
             return
 
     def peak_mb(self) -> int | None:
