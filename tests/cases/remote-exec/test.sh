@@ -1179,6 +1179,35 @@ for t in B C; do
     { echo "${t}Theory's reused entry was not published again" >&2; exit 1; }
 done
 
+printf 'the deferred parent stopped at the deadline\n' > "$tmpdir/deferred-parent.log"
+stopped_sha=$(sha256sum < "$tmpdir/deferred-parent.log" | cut -d' ' -f1)
+cp "$tmpdir/deferred-parent.log" "$remote_root/cas/$stopped_sha"
+
+# A stopped attempt can leave a log after a hashless execution. Settling
+# blocked deferred theories must leave the diagnostic log in place.
+write_cutoff deferred-hashless one "$a2"
+n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+first=b$((n + 1))
+{
+  declare -f action_field record_action
+  printf 'state=%q\nfirst=%q\nstopped_sha=%q\n' "$state" "$first" "$stopped_sha"
+  cat <<'SH'
+set -euo pipefail
+key=$(action_field "$state/$first.batch" rxk:ATheory 2)
+test -n "$key"
+{
+  record_action "$key" rxk:ATheory cancelled '"deadline"' "$stopped_sha" null missing
+  printf '%s\n' '{"type":"batch","state":"failed","failure":"deadline: still running after 12 h"}'
+} > "$state/$first.events"
+rm "$state/on-submit"
+SH
+} > "$state/on-submit"
+run client-cutoff-hashless 75 build --remote-exec "$coordinator" --remote-only CTheory
+require_grep 'early cutoff reused 0 of 2 deferred theories' "$tmpdir/client-cutoff-hashless.log"
+require_grep 'the deferred parent stopped at the deadline' "$tmpdir/client-cutoff-hashless.log"
+cmp "$tmpdir/deferred-parent.log" "$project/.holbuild/logs/current/rxk/ATheory/build.log"
+rm "$state/$first.events"
+
 # A parent can execute in the first wave, then be needed again when a
 # deferred theory loses its parent entry. The stopped retry keeps its own log.
 write_cutoff deferred-deadline one "$a2"$'\nTheorem deferred_deadline_thm: T\nProof\n  simp[]\nQED'
@@ -1186,9 +1215,6 @@ n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
 first=b$((n + 1))
 deferred=b$((n + 2))
 replacement=b$((n + 3))
-printf 'the deferred parent stopped at the deadline\n' > "$tmpdir/deferred-parent.log"
-stopped_sha=$(sha256sum < "$tmpdir/deferred-parent.log" | cut -d' ' -f1)
-cp "$tmpdir/deferred-parent.log" "$remote_root/cas/$stopped_sha"
 {
   declare -f action_field record_action
   printf 'state=%q\nfirst=%q\ndeferred=%q\nreplacement=%q\nstopped_sha=%q\n' \

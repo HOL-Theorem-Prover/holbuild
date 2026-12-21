@@ -538,9 +538,20 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                         val separate = separate_failure_log retained_logs
                         fun deferred_errors () =
                           if not build_deferred then []
-                          else (submit_deferred settled skip retained_logs; [])
-                               handle Thread.Interrupt => raise Thread.Interrupt
-                                    | e => [("theories deferred for early cutoff", e)]
+                          else
+                            let
+                              val logged_failures = Redblackset.addList (Redblackset.empty String.compare,
+                                List.mapPartial (fn {input_key, log_sha256, ...} =>
+                                  Option.map (fn _ => input_key) log_sha256) failures)
+                              (* This receipt already cleared the file before the worker log was restored. *)
+                              fun carry (key, HolbuildRemoteBuildRecovery.Execution NONE) =
+                                    not (Redblackset.member (logged_failures, key))
+                                | carry _ = true
+                            in
+                              (submit_deferred settled skip (List.filter carry retained_logs); [])
+                              handle Thread.Interrupt => raise Thread.Interrupt
+                                   | e => [("theories deferred for early cutoff", e)]
+                            end
                       in
                         if proof_failure then
                           proof_failed reason failures separate (#spans failure_spans) early
