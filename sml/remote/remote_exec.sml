@@ -514,35 +514,36 @@ fun follow_with_scan report_events scan_sources url batch_id (on_change : string
             | NONE => raise Fail ("missing " ^ name ^ " in scan frame")
         val cursor = valOf (json_int_field "cursor" line)
         val key = required "input_key"
-        val kind = required "kind"
-        val attempt = required "attempt_token"
-        val body = decode_base64 Fail (required "content")
-        val json = Substring.string (Substring.dropr Char.isSpace (Substring.full body))
-        val fields = String.substring (json, 1, size json - 2)
-        fun source_fields source =
-          let
-            val worker = valOf (json_string_field "source_file" json)
-            val prefix = HolbuildStatus.json_string_field "source_file" worker ^ ","
-            val rest = if String.isPrefix prefix fields then String.extract (fields, size prefix, NONE)
-                       else raise Fail "invalid failure scan source"
-          in HolbuildStatus.json_string_field "source_file" source ^ "," ^ rest end
-        val (event, fields) =
-          if kind = "edit-point-ready" then ("point_ready", fields)
-          else if kind = "edit-failure" then
-            ("proof_failure",
-             case Option.mapPartial (fn sources => sources key) scan_sources of
-                 SOME source => source_fields source
-               | NONE => fields)
-          else raise Fail ("unknown build scan frame " ^ kind)
+        fun emit source =
+          if not (HolbuildStatus.json_mode ()) then ()
+          else
+            let
+              val kind = required "kind"
+              val attempt = required "attempt_token"
+              val body = decode_base64 Fail (required "content")
+              val json = Substring.string (Substring.dropr Char.isSpace (Substring.full body))
+              val fields = String.substring (json, 1, size json - 2)
+              fun source_fields () =
+                let
+                  val worker = valOf (json_string_field "source_file" json)
+                  val prefix = HolbuildStatus.json_string_field "source_file" worker ^ ","
+                  val rest = if String.isPrefix prefix fields then String.extract (fields, size prefix, NONE)
+                             else raise Fail "invalid failure scan source"
+                in HolbuildStatus.json_string_field "source_file" source ^ "," ^ rest end
+              val (event, fields) =
+                if kind = "edit-point-ready" then ("point_ready", fields)
+                else if kind = "edit-failure" then ("proof_failure", source_fields ())
+                else raise Fail ("unknown build scan frame " ^ kind)
+            in
+              HolbuildStatus.emit_json event
+                [HolbuildStatus.json_string_field "batch_id" batch_id,
+                 HolbuildStatus.json_string_field "input_key" key,
+                 HolbuildStatus.json_string_field "attempt_token" attempt, fields]
+            end
       in
         if cursor <= !scan_cursor then false
         else
-          (if HolbuildStatus.json_mode () then
-             HolbuildStatus.emit_json event
-               [HolbuildStatus.json_string_field "batch_id" batch_id,
-                HolbuildStatus.json_string_field "input_key" key,
-                HolbuildStatus.json_string_field "attempt_token" attempt, fields]
-           else ();
+          (Option.app emit (Option.mapPartial (fn sources => sources key) scan_sources);
            scan_cursor := cursor;
            true)
       end

@@ -272,9 +272,10 @@ Each additional `scan-frame` record carries the batch-wide `cursor`,
 `progress.source` contains the worker's exact `file` and `deps` digests.
 `progress.frame` has the call frame's `kind` and base64 `content`.
 The kinds are `edit-failure` and `edit-point-ready` with the JSON
-payloads described above. The build client emits their contents as
-`proof_failure` and `point_ready` JSON events. Reconnect using the greatest
-received cursor. The stream retains frames until the batch is collected
+payloads described above. The build client emits `proof_failure` and
+`point_ready` JSON events for input keys in its confirmed plan. It advances
+the cursor past unmatched frames without emitting them. Reconnect using
+the greatest received cursor. The stream retains frames until the batch is collected
 by retention.
 
 A ready frame records the exact point and generation before it is visible

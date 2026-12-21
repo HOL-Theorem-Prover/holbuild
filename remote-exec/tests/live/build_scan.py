@@ -474,3 +474,17 @@ source.write_text(
 )
 marked_scan_log()
 print("long first diagnostic ending in the ordinary tail retains its header", flush=True)
+
+
+# Attaching after the source changes still reports the old batch's failure,
+# but cannot publish that revision's failure or ready-point events.
+original_events = json.loads((root / "fleet-events.json").read_text())
+[(original_batch, original_key)] = {
+    (row["batch_id"], row["input_key"]) for row in original_events if row["event"] == "proof_failure"
+}
+attached = holbuild("--json", "build", "--attach", original_batch, *remote_options, capture_output=True)
+assert attached.returncode == 1, (attached.returncode, attached.stderr[-10000:])
+events = [json.loads(line) for line in attached.stdout.splitlines()]
+assert any(original_key in row.get("message", "") for row in events if row["event"] == "error"), events
+assert not any(row["event"] in ("proof_failure", "point_ready") for row in events), events
+print("attaching with a changed plan omits stale failure and point-ready frames", flush=True)
