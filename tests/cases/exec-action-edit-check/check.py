@@ -1256,3 +1256,36 @@ def exercise_edited_proof_replay():
 
 
 exercise_edited_proof_replay()
+
+
+def exercise_scan_replay_without_save_wait():
+    build(b, "replay-prefix", expected=1)
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix="scan-save-") as directory, ThreadPoolExecutor(1) as thread:
+        pause = Path(directory)
+        variable = "HOLBUILD_TEST_FAILED_PREFIX_SAVE_PAUSE"
+        os.environ[variable] = directory
+        try:
+            reports = []
+            scanned = thread.submit(
+                edit, ORIGINAL + additional, b, "replay-prefix", prepare=False,
+                request_extra=b"scan_failures=5\n", on_failure=reports.append,
+            )
+            try:
+                deadline = monotonic() + 10
+                while not (pause / "reached").exists() and not scanned.done() and monotonic() < deadline:
+                    sleep(0.01)
+                assert (pause / "reached").exists(), "first scanned failure did not reach its forked save"
+                sleep(1.2)
+            finally:
+                (pause / "release").touch()
+            result = scanned.result()
+        finally:
+            del os.environ[variable]
+    assert result["verdict"] == "failed" and result["scan_stop"] == "end_of_file", result
+    assert [row["theorem"] for row in reports] == ["edited", "another", "last"], reports
+    replay = result["statistics"]["phases_ms"]["replay"]
+    print(f"edit replay with a paused scan save: {replay} ms", flush=True)
+    assert replay < 1000, result["statistics"]
+
+
+exercise_scan_replay_without_save_wait()

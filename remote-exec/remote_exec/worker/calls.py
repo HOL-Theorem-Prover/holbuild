@@ -24,7 +24,6 @@ from .preparation_trace import now_us
 from .protection import Protection
 from .releases import RELEASE, MissingSpec, Releases, Unreleased, exec_action_env
 from .runner import (
-    ANON_HEADROOM_MIB,
     DEFAULT_MAX_HEAP_MB,
     POST_RESULT_SECONDS,
     Lease,
@@ -33,6 +32,7 @@ from .runner import (
     released,
 )
 from .telemetry import (
+    ANON_HEADROOM_MIB,
     ActionMemory,
     CheckMemory,
     PendingStart,

@@ -31,8 +31,10 @@ from .lifecycle import kill_group
 from .preparation_trace import now_us
 from .releases import Releases, Unreleased, exec_action_env
 from .telemetry import (
+    ANON_HEADROOM_MIB,
     MIB,
     PREPARATION_POLL_SECONDS,
+    ActionMemory,
     child_charge,
     preparation_directory,
     preparation_running_lock,
@@ -163,10 +165,16 @@ class _Running:
     thread: threading.Thread | None = None
     stop_seconds: float = 0.0
 
-    def start(self, command: list[str], root: Path, env: dict[str, str], output: IO[bytes]) -> bool:
+    def start(
+        self,
+        command: list[str],
+        root: Path,
+        env: dict[str, str],
+        output: IO[bytes],
+    ) -> subprocess.Popen[bytes] | None:
         with self.mutex:
             if self.stopped.is_set():
-                return False
+                return None
             launcher = Path(__file__).with_name("preparation_process.py")
             self.process = subprocess.Popen(
                 [sys.executable, str(launcher), str(self.lock.fileno()), *command],
@@ -178,7 +186,7 @@ class _Running:
                 stdout=output,
                 stderr=output,
             )
-            return True
+            return self.process
 
     def running(self) -> bool:
         with self.mutex:
@@ -687,9 +695,19 @@ class PreparationQueue:
                 if reason := self._stop_reason(active, cooperate):
                     active.stop(reason)
                 with (root / "preparation.log").open("wb") as output:
-                    if active.start(command, root, env, output):
+                    process = active.start(command, root, env, output)
+                    if process is not None:
                         try:
-                            self._monitor(active, cooperate, began)
+                            memory = ActionMemory(
+                                process,
+                                job.heap + ANON_HEADROOM_MIB,
+                                "edit preparation",
+                                on_exceeded=lambda: active.stop("memory_cap"),
+                            )
+                            try:
+                                self._monitor(active, cooperate, began)
+                            finally:
+                                memory.stop()
                         finally:
                             active.stop("unavailable")
                             seconds = time.monotonic() - began

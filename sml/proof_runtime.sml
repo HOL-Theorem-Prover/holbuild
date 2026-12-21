@@ -3395,7 +3395,8 @@ fun admit_scan_failure name goal e =
             let
               val _ =
                 if not (scanning ()) then
-                  (finish_edit_failure false NONE;
+                  (HolbuildProbePoints.abort_declaration ();
+                   finish_edit_failure false NONE;
                    (!HolbuildRuntime.on_edit_script_failure) ();
                    HolbuildProbePoints.finish_declarations ();
                    HolbuildProbePoints.enter_scan ();

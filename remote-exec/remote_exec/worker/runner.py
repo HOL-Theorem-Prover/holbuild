@@ -36,7 +36,7 @@ from .lifecycle import Drain, DrainStopped, stop_group
 from .preparation_trace import WorkerTrace, now_us
 from .protection import Protection
 from .releases import RELEASE, CacheUnavailable, MissingSpec, Releases, SpecHead, Unreleased, exec_action_env
-from .telemetry import MIB, ActionMemory, ExecSpans, HostMemory, Phases
+from .telemetry import ANON_HEADROOM_MIB, MIB, ActionMemory, ExecSpans, HostMemory, Phases
 
 
 MIN_AHEAD_RELEASE = (0, 14, 26)
@@ -58,8 +58,6 @@ WRITER_ROOT_PREFIX = "module-writer-"
 MEMORY_POLL_SECONDS = 2
 MEMORY_REPORT_SECONDS = 10
 DISK_POLL_SECONDS = 10
-# Poly/ML permanent space, the driver and solvers are outside --maxheap.
-ANON_HEADROOM_MIB = 12288
 CHECKPOINT_PUBLISH_SECONDS = 15
 DRAIN_CHECKPOINT_PUBLISH_SECONDS = 8
 POLL_SECONDS = 0.1

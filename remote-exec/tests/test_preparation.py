@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from remote_exec.worker.preparation import PreparationSource
-from remote_exec.worker import runner
+from remote_exec.worker import runner, telemetry
 from remote_exec.worker.runner import wait_for_memory
 from remote_exec.worker.telemetry import (
     CheckMemory,
@@ -81,6 +81,34 @@ def test_a_drain_stops_running_and_never_started_work(preparation_host: Preparat
     assert h.terminal(active)["reason"] == "drain"
     assert h.terminal(waiting)["reason"] == "drain"
     assert h.terminal(waiting)["worker_seconds"] == 0
+    assert h.lease_free()
+
+
+def test_process_tree_memory_cap_stops_preparation(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    samples: list[int] = []
+
+    def over_cap(pids: set[int], cap_kib: int) -> tuple[int, tuple[str, int, int] | None]:
+        if not h.started.exists():
+            return 0, None
+        driver = int(h.driver_pid.read_text())
+        if driver not in pids:
+            return 0, None
+        samples.append(cap_kib)
+        return cap_kib + 1, ("hol", driver, cap_kib + 1)
+
+    monkeypatch.setattr(telemetry, "process_tree_anon_kib", over_cap)
+    claim = h.edit()
+    loop = h.queue("capped")
+    h.enqueue(loop, claim)
+    loop.start(h.releases)
+    receipt = h.terminal(claim)
+    assert samples == [(3072 + 12288) * 1024]
+    assert receipt["reason"] == "memory_cap"
+    assert receipt["retained"] == [{"file": SOURCE, "state": SAVED, "host": "home", "bytes": 4096}]
     assert h.lease_free()
 
 

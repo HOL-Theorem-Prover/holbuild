@@ -23,6 +23,8 @@ BOOT_ID = "/proc/sys/kernel/random/boot_id"
 PROC_STAT = "/proc/stat"
 CPU_SAMPLE_SECONDS = 1.0
 HOL_SAMPLE_SECONDS = 1.0
+# Poly/ML permanent space, the driver and solvers are outside --maxheap.
+ANON_HEADROOM_MIB = 12288
 MIB = 2**20
 GIB = 1024 * MIB
 PREPARATION_LEASE_PREFIX = "lease-preparation-"
@@ -690,12 +692,16 @@ def append_worker_memory_log(cache: str, line: bytes) -> None:
 
 
 class ActionMemory:
-    """Sample until exec-action exits, including during result reporting and after handoff to Reaper."""
+    """Sample the process tree until it exits, including any post-result work."""
 
-    def __init__(self, process: subprocess.Popen[Any], cap_mb: int, theory: str) -> None:
+    def __init__(
+        self, process: subprocess.Popen[Any], cap_mb: int, theory: str, *,
+        on_exceeded: Callable[[], None] | None = None,
+    ) -> None:
         self.process = process
         self.cap_mb = cap_mb
         self.theory = theory
+        self.on_exceeded = on_exceeded
         self.detail: str | None = None
         self.peak_kib: int | None = None
         self.result_lock = threading.Lock()
@@ -721,7 +727,10 @@ class ActionMemory:
                     f"worker RssAnon cap exceeded: process_tree_anon_peak_mb={anon_kib / 1024:.2f} "
                     f"largest_process comm={comm!r} pid={pid} anon_mb={process_kib / 1024:.2f} cap_mb={self.cap_mb}"
                 )
-            self._kill(pids)
+            if self.on_exceeded is None:
+                self._kill(pids)
+            else:
+                self.on_exceeded()
             return
 
     def peak_mb(self) -> int | None:
