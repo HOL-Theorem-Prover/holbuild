@@ -211,6 +211,7 @@ struct
       fun read_trail (path, encoded) =
         let
           val resolved = OS.FileSys.fullPath path
+          val toolchain = Option.getOpt (Option.map Descriptor.is_toolchain_path encoded, false)
           fun record hidden path paths = if hidden then paths else path :: paths
           (* Resolve each link's target before its remaining path, preserving
              where '..' actually traverses after links. A managed checkout
@@ -230,7 +231,7 @@ struct
                             let
                               val {isAbs, arcs, ...} = Path.fromString target
                               val mount = Binaryset.member (checkout_mounts, here)
-                              val host = within here root orelse within here holdir
+                              val host = within here root orelse (toolchain andalso within here holdir)
                               val absolute_link = absolute_link orelse (isAbs andalso not (hidden orelse mount orelse host))
                               val (next, (visited, absolute_link)) =
                                 walk (Binaryset.add (seen, here)) (hidden orelse mount orelse host)
@@ -240,7 +241,6 @@ struct
           fun known hop =
             within hop root orelse within hop holdir orelse
             not (null (materialization_owners hop)) orelse isSome (encode hop)
-          val toolchain = Option.getOpt (Option.map Descriptor.is_toolchain_path encoded, false)
         in
           if path = resolved then ([path], true)
           else

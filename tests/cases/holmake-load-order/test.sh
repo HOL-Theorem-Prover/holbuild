@@ -343,9 +343,12 @@ ln -s ../.holbuild/src/retrieved/src/input.txt "$project/src/CheckoutAlias.txt"
 ln -s ../../dep/a/message.txt "$project/src/OverrideAlias.txt"
 checkout=$(cd "$project/.holbuild/src/retrieved" && pwd -P)
 ln -s "$checkout/src/input.txt" "$project/src/AbsoluteAlias.txt"
-printf '%s\n' fixture > "$project/src/return.txt"
-ln -s ../../project/src/return.txt "$dep/a/return.txt"
-ln -s ../../dep/a/return.txt "$project/src/RoundTripAlias.txt"
+mkdir "$project/data"
+printf '%s\n' fixture > "$project/data/input.txt"
+ln -s ../../project/data "$dep/a/back"
+ln -s ../dep/a/back "$project/shared"
+ln -s "$tmpdir/local" "$project/data/cache"
+ln -s ../shared/input.txt "$project/src/RoundTripAlias.txt"
 for name in CheckoutAlias OverrideAlias AbsoluteAlias RoundTripAlias; do
   cat > "$project/src/${name}Script.sml" <<SML
 Theory $name
@@ -353,7 +356,7 @@ fun holbuild_extra_deps (_ : string list) = ();
 val _ = holbuild_extra_deps ["$name.txt"];
 SML
 done
-(cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json \
+(cd "$project" && "$HOLBUILD_BIN" --cache-dir "$project/shared/cache" plan --json \
   CheckoutAliasTheory OverrideAliasTheory AbsoluteAliasTheory RoundTripAliasTheory) > "$store/aliases.json"
 python3 - "$store/aliases.json" <<'PYTEST'
 from machine_plan import load_plan
@@ -365,7 +368,7 @@ descriptors = {node["id"]: node["descriptor"] for node in plan["nodes"]}
 assert f'\nG\x01{plan["plan_deps_key"]}\n' in descriptors["CheckoutAliasTheory"]
 assert descriptors["OverrideAliasTheory"] is None
 assert descriptors["AbsoluteAliasTheory"] is None
-assert descriptors["RoundTripAliasTheory"] is None
+assert descriptors["RoundTripAliasTheory"] is None, "cache alias hides an out-of-root override"
 PYTEST
 
 cat >> "$project/holproject.toml" <<'TOML'
