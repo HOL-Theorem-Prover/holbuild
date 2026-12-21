@@ -24,6 +24,8 @@ structure HolbuildBuildPlan : sig
     {head: string list, before_inputs: string list, after_inputs: string list, deps: action_dependency list}
   val action_template: t -> (node -> string list) -> string -> node -> action_template
   val action_extra_input_lines: t -> node -> string list
+  val extra_input_lines_with: ((string * string * string) -> (string * string) list) ->
+    (string -> string) -> (string * string * string) list -> string list
   val snapshot_input_files: t -> node -> string * string * string -> (string * string) list
   val snapshot_input_hash: t -> string -> string
   val action_keys_from_template: action_template -> {inputs: string list, source_hash: string,

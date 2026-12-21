@@ -60,7 +60,7 @@ struct
     {keys : change, edges : string list, source_file : string, paths : string list,
      timeout : string option, library : library option, theory : theory option, checkouts : string list}
   type library_inputs =
-    {template : Plan.action_template, input_lines : string list, input_digests : (string * string) list}
+    {template : Plan.action_template, input_lines : string list, input_decls : (string * string * string) list}
   type row = {entry : entry, portable : bool, library_inputs : library_inputs option}
   type t = {key : string, text : string, rows : row list, git_deps : checkout list}
 
@@ -124,11 +124,11 @@ struct
     in
       case (library, library_inputs, theory) of
           (SOME {stem, relative_path, ordered_loads, has_sig_companion, sig_ui, preload_edges, ...},
-           SOME {template = {head, before_inputs, after_inputs, deps}, input_lines, input_digests}, NONE) =>
+           SOME {template = {head, before_inputs, after_inputs, deps}, input_lines, input_decls}, NONE) =>
             node ^ line "L" (map Record.check_text [stem, relative_path, sig_ui] @
               [Bool.toString has_sig_companion, items ordered_loads, items preload_edges,
                items head, items before_inputs, items after_inputs, template_deps deps, items input_lines,
-               Record.items (map (fn (path, hash) => parts [Record.check_text path, hash]) input_digests)])
+               Record.items (map (fn (label, base, decl) => parts [label, base, decl]) input_decls)])
         | (NONE, NONE, SOME {stem, script_loads, extra_outputs, require_trace}) =>
             node ^ line "T" [Record.check_text stem, items script_loads,
               Record.items (map (fn (name, path) => parts [name, path]) extra_outputs), Bool.toString require_trace]
@@ -314,6 +314,12 @@ struct
                extra_outputs = map (fn name => (name, getOpt (encode_output (Plan.extra_output_path node name), ""))) outputs,
                require_trace = trace node}
             else NONE
+          fun library_input (entry as (label, base, decl)) =
+            let
+              val literal = not (HolbuildManifestUtil.glob_like decl) andalso
+                (case Plan.snapshot_input_files plan node entry of [(rel, _)] => rel = decl | _ => false)
+              val direct = Path.isAbsolute decl orelse not (isSome (#extra_output_root pkg)) orelse literal
+            in (label, if direct then getOpt (encode_output base, "") else "", decl) end
           val library =
             if theory then NONE
             else
@@ -337,8 +343,7 @@ struct
                     library = library, theory = theory_recipe, checkouts = checkout_names},
            portable = allowed, library_inputs = if theory then NONE else SOME
              {template = template, input_lines = input_lines,
-              input_digests = ListPair.mapEq (fn (path, encoded) =>
-                (getOpt (encoded, ""), Plan.snapshot_input_hash plan path)) (input_paths, tl encoded_reads)}}
+              input_decls = map library_input (Plan.extra_input_decls plan node)}}
         end
       val table = build (map row (Plan.selected_nodes plan)) (map #2 git_deps)
       fun descriptor_key node = Option.map (fn needs_checkout => if needs_checkout then SOME (#key table) else NONE)
@@ -418,13 +423,13 @@ struct
           | [key, name] => Plan.ProjectAction {key = key, name = name}
           | _ => bad "library action dependency"
       fun parse_library source_file
-          ["L", stem, rel, sig_ui, companion, loads, preload, head, before_inputs, after_inputs, deps, inputs, digests] =
+          ["L", stem, rel, sig_ui, companion, loads, preload, head, before_inputs, after_inputs, deps, inputs, input_decls] =
             let fun input row =
-                  case Record.split_parts row of [path, hash] => (path, digest hash) | _ => bad "library extra input"
+                  case Record.split_parts row of [label, base, decl] => (label, base, decl) | _ => bad "library extra input"
             in (SOME {stem = stem, relative_path = rel, source_file = source_file, sig_ui = sig_ui,
                    has_sig_companion = bool companion, ordered_loads = split loads, preload_edges = split preload},
              SOME {template = {head = split head, before_inputs = split before_inputs, after_inputs = split after_inputs,
-                               deps = map dep (split deps)}, input_lines = split inputs, input_digests = map input (split digests)}) end
+                               deps = map dep (split deps)}, input_lines = split inputs, input_decls = map input (split input_decls)}) end
         | parse_library _ _ = bad "library row"
       fun parse_theory ["T", stem, loads, extras, trace] =
             let fun extra row =
@@ -522,6 +527,17 @@ struct
       val recipes = checkout_recipes git_deps
       val git_deps = map (lookup recipes) (Binaryset.listItems needed)
       val _ = materialize git_deps
+      val encode = Descriptor.encode_output_path {root = root, holdir = holdir}
+      fun input_decl (label, base, decl) =
+        if base = "" then bad "library extra input requires project discovery"
+        else (label, resolve base, decl)
+      fun expand (_, base, decl) =
+        let val path = Path.mkCanonical (Base.in_root base decl)
+        in
+          if HolbuildManifestUtil.glob_like decl orelse isSome (encode path)
+          then Plan.expand_extra_dep base decl
+          else bad "library extra input is outside the run root"
+        end
       fun verify id =
         let
           val {entry = {keys, paths, source_file, library, theory, ...}, portable, library_inputs} =
@@ -533,14 +549,14 @@ struct
             List.app verify_output (stem :: map #2 extra_outputs)) theory
           val _ =
             case (library_inputs, source_hash) of
-                (SOME {template, input_lines, input_digests}, SOME expected) =>
+                (SOME {template, input_lines, input_decls}, SOME expected) =>
                   let
                     val actual = FileUtil.hash_regular (resolve source_file)
-                    val _ = List.app (fn (path, expected) =>
-                      if FileUtil.hash_regular (resolve path) = expected then () else bad "library extra input changed") input_digests
+                    val inputs = Plan.extra_input_lines_with expand FileUtil.hash_regular (map input_decl input_decls)
+                    val _ = if inputs = input_lines then () else bad "library extra inputs changed"
                     fun key_of key = #input_key (#keys (entry (lookup ids key)))
                     val computed = Plan.action_keys_from_template template
-                      {inputs = input_lines, source_hash = actual, input_key_of = key_of}
+                      {inputs = inputs, source_hash = actual, input_key_of = key_of}
                   in
                     if actual = expected andalso #input_key computed = input_key andalso
                        #self_input_key computed = self_input_key then () else bad "library source changed"
@@ -550,7 +566,8 @@ struct
         in () end
       val _ = List.app verify ordered_ids
     in {target = target, dependencies = dependencies, git_deps = git_deps} end
-    handle IO.Io _ => bad "library source unavailable"
-         | OS.SysErr _ => bad "library source unavailable"
+    handle IO.Io _ => bad "library source or input unavailable"
+         | OS.SysErr _ => bad "library source or input unavailable"
+         | Plan.Error detail => bad detail
          | Descriptor.Invalid detail => bad detail
 end

@@ -81,10 +81,13 @@ SML
 mkdir data
 printf '%s\n' fixture > data/value
 printf '%s\n' library-input > data/library-value
+mkdir -p src/library-dir src/library-glob
+printf '%s\n' directory-member > src/library-dir/seed
+printf '%s\n' glob-member > src/library-glob/seed.txt
 cat > src/LocalLib.sml <<'SML'
 structure LocalLib :> LocalLib = struct
   fun holbuild_extra_deps (_ : string list) = ();
-  val _ = holbuild_extra_deps ["../data/library-value"];
+  val _ = holbuild_extra_deps ["../data/library-value", "library-dir", "library-glob/*.txt"];
   val _ = ParentTheory.parent_true;
   val used = true
 end
@@ -155,12 +158,12 @@ descriptor = work / "descriptor"
 session = work / "session"
 source = Path("src/TargetScript.sml")
 base = [binary, "--cache-dir", str(cache)]
-common = ["run-theory", "--holdir", holdir, "--event-fd", "1", "--session-checkpoints", str(session)]
+common = ["run-theory", "--event-fd", "1", "--session-checkpoints", str(session)]
 
 
-def command(node, *args, cache_dir=cache):
+def command(node, *args, cache_dir=cache, run_holdir=holdir):
     descriptor.write_text(node["descriptor"])
-    return [binary, "--cache-dir", str(cache_dir), *common, "--descriptor", str(descriptor), *args]
+    return [binary, "--cache-dir", str(cache_dir), *common, "--holdir", run_holdir, "--descriptor", str(descriptor), *args]
 
 
 def run_saved(node, *args, cone_path=None, cone_receipt=None, cache_dir=cache, cwd=None):
@@ -227,7 +230,8 @@ assert (cone / "parents/Parent").read_text() == parent["digest"]
 cone_stamp = (cone / "keys").stat().st_mtime_ns
 
 cold_root = work / "cold"
-for leaf in (source, Path("data/value"), Path("data/library-value"), Path("src/LocalLib.sig"), Path("src/LocalLib.sml")):
+for leaf in (source, Path("data/value"), Path("data/library-value"), Path("src/LocalLib.sig"), Path("src/LocalLib.sml"),
+             Path("src/library-dir/seed"), Path("src/library-glob/seed.txt")):
     dest = cold_root / leaf
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(leaf.read_bytes())
@@ -235,8 +239,8 @@ cold_cones = work / "cold-cones"
 cold_flags = ["--cone-index-dir", str(cold_cones), "--plan-deps-key", original_plan["plan_deps_key"]]
 
 
-def run_cold(node, *args, expected=0, flags=cold_flags, cwd=cold_root, cache_dir=cache):
-    result = subprocess.run(command(node, *flags, *args, cache_dir=cache_dir),
+def run_cold(node, *args, expected=0, flags=cold_flags, cwd=cold_root, cache_dir=cache, run_holdir=holdir):
+    result = subprocess.run(command(node, *flags, *args, cache_dir=cache_dir, run_holdir=run_holdir),
                             cwd=cwd, capture_output=True, text=True, timeout=60)
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == expected, (events, result.stderr)
@@ -250,6 +254,14 @@ rejected = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str
 assert rejected[-1]["reason"] == "invalid_descriptor", rejected
 assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
 library_input.write_bytes(Path("data/library-value").read_bytes())
+
+for added in (cold_root / "src/library-dir/added", cold_root / "src/library-glob/added.txt"):
+    added.write_text("new matching input\n")
+    rejected = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
+                        "--write-cone-index", expected=3)
+    assert rejected[-1]["reason"] == "invalid_descriptor", rejected
+    assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
+    added.unlink()
 
 cold = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
                 "--write-cone-index", "--force=theory")
@@ -954,7 +966,7 @@ hol_cold_root = work / "hol-cold"
 shutil.copyfile(hol_project / "src/HolSourceScript.sml", hol_cold_root / "src/HolSourceScript.sml")
 hol_cold_cones = work / "hol-cold-cones"
 hol_cold = run_cold(hol_target, "--plan-deps", str(hol_table), "--load-index", str(hol_loads),
-                    "--write-cone-index", "--force=theory", cwd=hol_cold_root,
+                    "--write-cone-index", "--force=theory", cwd=hol_cold_root, run_holdir=str(Path(holdir).resolve()),
                     flags=["--cone-index-dir", str(hol_cold_cones), "--plan-deps-key", hol_plan["plan_deps_key"]])
 assert emitted_cone(hol_cold)["deps_output_key"] == emitted_cone(hol_full)["deps_output_key"], (hol_cold, hol_full)
 assert hol_cold[-1]["cutoff"] == hol_full[-1]["cutoff"]

@@ -838,7 +838,7 @@ local
       val policy = Descriptor.policy descriptor
       fun check () = (Control.check control; if !interrupted then raise Control.Cancelled else ())
       val holdir = case holdir of
-          SOME path => (HolbuildHolSharedCache.require_ready_holdir check path
+          SOME path => (#physical (HolbuildHolSharedCache.require_ready_holdir check path)
             handle HolbuildHolSharedCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail))
         | NONE => raise Options.Error "a saved descriptor run requires --holdir"
       val tc = {holdir = holdir, maxheap = maxheap,
@@ -927,11 +927,10 @@ local
     let
       val start = Time.now ()
       fun check () = (Control.check control; if !interrupted then raise Control.Cancelled else ())
-      val discovery_holdir = case holdir of
-          SOME path => HolbuildProject.absolute_from_cwd path
+      val {physical = holdir, discovery = discovery_holdir} = case holdir of
+          SOME path => (HolbuildHolSharedCache.require_ready_holdir check path
+            handle HolbuildHolSharedCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail))
         | NONE => raise Options.Error "a cold descriptor run requires --holdir"
-      val holdir = HolbuildHolSharedCache.require_ready_holdir check discovery_holdir
-        handle HolbuildHolSharedCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail)
       val descriptor = #resolve (descriptor : Descriptor.unresolved) (SOME discovery_holdir)
         handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
       val policy = Descriptor.policy descriptor
