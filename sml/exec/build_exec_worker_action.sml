@@ -1758,15 +1758,6 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         val oom_before = Diagnostics.cgroup_oom_kills ()
         fun validated_child_failure scan status log_path msg =
           let
-            val primary = Actions.first_scan_failure_log stage
-            val trailer = Actions.scan_log_trailer_offset stage
-            val _ = scan_log_bounds :=
-              (if isSome (ProofSetup.scan_failures policy) andalso Checkpoints.file_exists primary andalso
-                  Checkpoints.file_exists trailer
-               then Option.map (fn offset => {primary_end = if isSome scan then Checkpoints.file_size primary else offset,
-                                      trailer_start = offset})
-                      (Position.fromString (Base.read_text trailer))
-               else NONE)
             val (failure, text) =
               if isSome scan
               then (Inputs.ProofFailure, msg)
@@ -2302,7 +2293,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 in
                   SOME {edit = false, report_parents = false, time_steps = false, report = NONE, validate = NONE,
                     scan_report = SOME (emit "edit-failure"),
-                    scan_log_limit = SOME (Base.fleet_scan_row_limit (#probe_points spec)),
+                    scan_log = SOME {row_limit = SOME (Base.fleet_scan_row_limit (#probe_points spec)),
+                                     ready = fn bounds => scan_log_bounds := bounds},
                     point_ready = SOME (fn fields => emit "edit-point-ready" (Json.json_bool_field "local_spec" true :: fields))}
                 end
               else NONE
@@ -2311,7 +2303,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (case edit of NONE => scan_observer | SOME {emit, ...} =>
                   SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
-                   scan_report = SOME (emit "edit-failure" o Json.json_fields), scan_log_limit = NONE,
+                   scan_report = SOME (emit "edit-failure" o Json.json_fields),
+                   scan_log = SOME {row_limit = NONE, ready = fn bounds => scan_log_bounds := bounds},
                    point_ready =
                      if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
                      then SOME (report_point emit) else NONE})

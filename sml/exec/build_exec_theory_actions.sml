@@ -91,7 +91,6 @@ fun action_checkpoint_base checkpoint_root (action : Base.theory_action) =
   Storage.checkpoint_base_in checkpoint_root (#package action) (#relative_path action)
 
 fun first_scan_failure_log stage = Path.concat (stage, "holbuild-failure-scan/first.log")
-fun scan_log_trailer_offset stage = Path.concat (stage, "holbuild-failure-scan/trailer-offset")
 
 fun action_outputs root ({outputs = {sig_path, sml_path, data_path}, ...} : Base.theory_action) =
   {sig_path = Base.in_root root sig_path, sml_path = Base.in_root root sml_path,
@@ -1449,7 +1448,9 @@ type verdict_event =
    failure : string option, scan : HolbuildStatus.scan_summary option}
 type verdict_observer =
   {edit : bool, report_parents : bool, time_steps : bool, report : ((unit -> unit) -> verdict_event -> unit) option, scan_report : (string list -> unit) option,
-   point_ready : (string list -> unit) option, scan_log_limit : int option,
+   point_ready : (string list -> unit) option,
+   scan_log : {row_limit : (Position.int -> Position.int -> int) option,
+               ready : {primary_end : Position.int, trailer_start : Position.int} option -> unit} option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
 
@@ -1460,6 +1461,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       {original_source, script_source = source_text, completion_checkout} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
+    val retained_scan = Option.mapPartial #scan_log on_verdict
+    val _ = Option.app (fn {ready, ...} => ready NONE) retained_scan
     val speculative = Option.isSome speculative_log
     val input_key = #input_key action
     val logical = #logical action
@@ -2158,19 +2161,45 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             else if isSome (Option.mapPartial (TheoryCache.death_signal o #status)
                          (Option.mapPartial (fn child => #outcome (!child)) (!running_child))) then "interrupted"
             else "ml_error"
+          val trailer_start = Storage.file_size build_log
+          val primary_bytes = Storage.file_size scan_primary_log
+          fun diagnostic_bytes () =
+            let
+              val path = Path.concat (scan_dir, "diagnostic-start")
+              val start = if Storage.file_exists path then Position.fromString (Base.read_text path) else NONE
+            in case start of
+                   SOME offset => if offset >= 0 andalso offset <= primary_bytes then primary_bytes - offset else primary_bytes
+                 | NONE => primary_bytes
+            end
+          fun footer_bytes () =
+            if not marked then 0
+            else case !prepared_probe_footer of
+                     SOME (footer, _, _) => Position.fromInt (size footer)
+                   | NONE =>
+                       let
+                         val executions = Storage.file_size execution_path
+                         (* Resolving rollbacks can add one byte per execution row;
+                            resolving a reported failure also removes its longer edit row. *)
+                         val expansion = executions div Position.fromInt (size "holbuild proof-execution\t")
+                         val markers = size (Base.proof_execution_block probe_attempt "" ^ Base.probe_block [])
+                       in Position.min (Position.fromInt Base.proof_log_footer_limit,
+                            Storage.file_size handles_path + executions + expansion + Position.fromInt markers)
+                       end
           val summary = if scan_failed () then
             let val summary = {reason = reason, failures = rev (!scan_rows), omitted = 0}
-            in SOME (case Option.mapPartial #scan_log_limit on_verdict of
+            in SOME (case Option.mapPartial #row_limit retained_scan of
                          NONE => summary
-                       | SOME limit => HolbuildStatus.limit_scan_summary limit summary)
+                       | SOME limit => HolbuildStatus.limit_scan_summary (limit (diagnostic_bytes ()) (footer_bytes ())) summary)
             end else NONE
-          val _ = Base.write_text (scan_log_trailer_offset stage) (Position.toString (Storage.file_size build_log))
           val out = TextIO.openAppend build_log
         in
           scan_summary := summary;
-          (HolbuildBoundedOutput.text (out, "\n" ^ HolbuildStatus.scan_log_text (Storage.file_size scan_primary_log) summary) before TextIO.closeOut out)
+          (HolbuildBoundedOutput.text (out, "\n" ^ HolbuildStatus.scan_log_text primary_bytes summary) before TextIO.closeOut out)
             handle e => (TextIO.closeOut out handle _ => (); raise e);
-          refresh_current_log ()
+          Option.app (fn {ready, ...} => ready (SOME
+            {primary_end = if isSome summary then primary_bytes else trailer_start, trailer_start = trailer_start})) retained_scan;
+          refresh_current_log ();
+          test_pause "HOLBUILD_TEST_SCAN_TRAILER_PAUSE"
         end
     fun run_child () =
       case attached of

@@ -380,6 +380,42 @@ def test_scanning_build_reports_result_when_frame_endpoint_is_unavailable(
         recovery.join()
 
 
+@pytest.mark.parametrize("wake_on", ["result", "drain"])
+def test_scanning_build_frame_retry_wakes_before_the_backoff(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, wake_on: str,
+) -> None:
+    stage_release(tmp_path, server, "0.15.92")
+    server.specs[SPEC] += "option scan-failures=5\n"
+    server.build_frame_status = 503
+    record = RECORD.replace("status=built\n", "status=failed\nfailure=proof\n")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
+    monkeypatch.setenv("HOLBUILD_FAKE_SCAN_FRAME", f"edit-failure\t{'a' * 64}\t{'b' * 64}\t{{}}")
+    monkeypatch.setenv("HOLBUILD_FAKE_RENAME_AFTER", "1.5")
+    monkeypatch.setattr(runner, "COMPLETE_RETRY_DELAYS", (10.0, 10.0))
+    coordinator = Coordinator(server.url, "w")
+    answered = threading.Event()
+    server.build_frame_answering = answered.set
+    def drain_after_refusal() -> None:
+        if answered.wait(5):
+            time.sleep(0.5)
+            coordinator.drain.request()
+    drain_thread = threading.Thread(target=drain_after_refusal) if wake_on == "drain" else None
+    if drain_thread is not None:
+        drain_thread.start()
+    start = time.monotonic()
+    try:
+        run_one(
+            coordinator, worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), replace(claim(), batch_id="scan-batch"), Phases(),
+        )
+        assert server.completed == [record] and server.build_frame_posts == 1
+        assert time.monotonic() - start < 8
+    finally:
+        if drain_thread is not None:
+            drain_thread.join()
+
+
 @contextlib.contextmanager
 def running_worker(tmp_path: Path, server: Server, drain: str, *extra: str) -> Iterator[subprocess.Popen[bytes]]:
     env = {**os.environ, "REMOTE_EXEC_WORKER_TOKEN": "w", "HOLBUILD_CACHE": str(tmp_path / "cache")}

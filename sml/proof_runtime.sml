@@ -2265,6 +2265,10 @@ fun scan_diagnostic e diagnostic =
               fn goals => scan_report := SOME (report goals)
             end
         in
+          (if scanning () then () else
+             ((TextIO.flushOut TextIO.stdOut; TextIO.flushOut TextIO.stdErr;
+               scan_write "diagnostic-start" (Position.toString (Posix.IO.lseek (Posix.FileSys.stderr, 0, Posix.IO.SEEK_CUR))))
+              handle OS.SysErr _ => ()));
           scan_report := NONE;
           scan_reporting := SOME capture;
           ((diagnostic () before scan_reporting := NONE)

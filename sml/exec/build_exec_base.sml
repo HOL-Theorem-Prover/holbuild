@@ -348,7 +348,12 @@ val proof_log_footer_limit = 47 * 1024 * 1024
 
 (* Whole scan summary rows must leave room for the primary diagnostic and
    for a marked action's proof footer even when the scan produces many failures. *)
-fun fleet_scan_row_limit marked = (if marked then 8 else 47) * 1024 * 1024
+fun fleet_scan_row_limit marked primary_bytes footer_bytes =
+  let
+    val cap = (if marked then 8 else 47) * 1024 * 1024
+    (* Leave a MiB for the receipt's markers and other worker diagnostics. *)
+    val room = Position.fromInt (63 * 1024 * 1024) - primary_bytes - footer_bytes
+  in Position.toInt (Position.max (0, Position.min (Position.fromInt cap, room))) end
 
 val proof_log_footer_overflow = "the proof timing and probe points exceed the retained log tail"
 

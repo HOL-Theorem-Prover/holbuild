@@ -787,7 +787,16 @@ def _post_scan_frames(result: str, seq: int, lease: Lease, claim: Claim, memory:
             raise ValueError("invalid build scan frame")
         proof_source = ProofSource(source.decode("ascii"), deps.decode("ascii"))
         retry = 0
+        retry_at = 0.0
         while not lease.check() and memory.detail is None and drain.remaining() > 0:
+            if retry_at > 0:
+                drain.wake.clear()
+                if os.path.exists(result) or memory.process.poll() is not None or drain.stop.is_set():
+                    return None
+                delay = retry_at - time.monotonic()
+                if delay > 0:
+                    drain.wake.wait(min(delay, drain.remaining(), POLL_SECONDS))
+                    continue
             timeout = min(5.0, lease.expires - time.monotonic(), drain.remaining())
             if timeout <= 0:
                 continue
@@ -798,10 +807,9 @@ def _post_scan_frames(result: str, seq: int, lease: Lease, claim: Claim, memory:
                     print(f"build scan frame {seq} could not be posted ({error}); reporting the result",
                           file=sys.stderr)
                     return None
-                delay = COMPLETE_RETRY_DELAYS[retry]
+                retry_at = time.monotonic() + COMPLETE_RETRY_DELAYS[retry]
                 retry = min(retry + 1, len(COMPLETE_RETRY_DELAYS) - 1)
                 print(f"build scan frame {seq} could not be posted ({error}), retrying", file=sys.stderr)
-                lease.lost.wait(min(delay, drain.remaining()))
                 continue
             if status == 409:
                 lease.lose()

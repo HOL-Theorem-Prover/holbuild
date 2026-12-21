@@ -399,9 +399,9 @@ instead reserves the scan summary and proof footer, retains as much of the
 log ending at the first failure as fits, and uses any spare room for the
 final log tail. To leave room for that diagnostic, the retained scan
 summary keeps a prefix of whole additional-failure rows (up to 8 MiB on
-marked builds, 47 MiB otherwise). It preserves the stop reason and reports
+marked builds, 47 MiB otherwise, reduced to reserve the first diagnostic). It preserves the stop reason and reports
 `additional_failures_omitted` in JSON if any rows were omitted from the
-summary. All live failure and ready-point events are still delivered.
+summary. This retention limit does not change the live failure and ready-point events.
 The proof timing rows and probe handles share a 47 MiB footer limit. The worker fails the marked action if the
 footer would exceed that limit. A marked build refuses
 `--no-checkpoint-saves`, `--skip-proof-steps`, the tracing kernel, `--attach`
