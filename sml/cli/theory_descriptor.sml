@@ -10,6 +10,7 @@ structure HolbuildTheoryDescriptor : sig
   val version : int
   val encode_path : {root : string, holdir : string} -> string -> string option
   val encode_output_path : {root : string, holdir : string} -> string -> string option
+  val is_toolchain_path : string -> bool
   val resolve_path : {root : string, holdir : string option} -> string -> string
   val load_index_text : load_index -> string
   val dependency_context : t -> {toolchain_key : string, preloads : string list, plan_deps_key : string option}
@@ -101,6 +102,7 @@ struct
     path <> "." andalso not (List.exists (fn arc => arc = "..") (#arcs (Path.fromString path)))
 
   val holdir_prefix = "$HOLDIR/"
+  val is_toolchain_path = String.isPrefix holdir_prefix
 
   fun relative value = if portable value then value else bad "path"
 
@@ -120,7 +122,7 @@ struct
                    SOME rel => SOME (holdir_prefix ^ rel)
                  | NONE =>
                      (case beneath root path of
-                          SOME rel => if String.isPrefix holdir_prefix rel then NONE else SOME rel
+                          SOME rel => if is_toolchain_path rel then NONE else SOME rel
                         | NONE => NONE))
     in encode end
 
@@ -128,7 +130,7 @@ struct
   fun encode_output_path paths = encode_path_with (fn path => path) paths
 
   fun resolve_path {root, holdir} value =
-    if String.isPrefix holdir_prefix value then
+    if is_toolchain_path value then
       case holdir of
           NONE => bad "path requires --holdir"
         | SOME dir =>

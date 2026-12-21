@@ -179,12 +179,12 @@ struct
         (#package_root pkg, pkg) :: (case #extra_output_root pkg of NONE => [] | SOME dir => [(dir, pkg)])) packages)
       val checkout_paths = map (fn pkg => (#source_root pkg, pkg)) packages
       val physical_checkout_paths = map (fn (dir, pkg) => (physical dir, pkg)) checkout_paths
+      fun within dir path = dir = path orelse String.isPrefix (if dir = "/" then dir else dir ^ "/") path
       fun owners candidates path =
         let
           val path = Path.mkCanonical path
           fun closest ((dir, pkg), (best, depth)) =
-            if size dir >= depth andalso
-               String.isPrefix (if dir = "/" then dir else dir ^ "/") path
+            if size dir >= depth andalso within dir path
             then (pkg :: (if size dir = depth then best else []), size dir) else (best, depth)
         in #1 (List.foldl closest ([], 0) candidates) end
       fun input_owner preferred path =
@@ -194,6 +194,62 @@ struct
               SOME pkg => SOME pkg
             | NONE => Option.map #1 (List.getItem matches)
         end
+      fun materialization_owners path = owners checkout_paths path @ owners physical_checkout_paths path
+      val checkout_mounts = Binaryset.addList (Binaryset.empty String.compare,
+        List.mapPartial (fn (dir, pkg) => if isSome (#checkout pkg) then SOME dir else NONE) checkout_paths)
+      val links = ref (dict ())
+      fun read_link path =
+        case Binarymap.peek (!links, path) of
+            SOME target => target
+          | NONE =>
+              let
+                val target = SOME (Posix.FileSys.readlink path)
+                  handle e as OS.SysErr (_, err) => if err = SOME Posix.Error.inval then NONE else raise e
+                val _ = links := Binarymap.insert (!links, path, target)
+              in target end
+      exception LinkCycle
+      fun read_trail (path, encoded) =
+        let
+          val resolved = OS.FileSys.fullPath path
+          fun record hidden path paths = if hidden then paths else path :: paths
+          (* Resolve each link's target before its remaining path, preserving
+             where '..' actually traverses after links. A managed checkout
+             mount's target prefix is supplied by checkout materialization. *)
+          fun walk _ _ dir [] state = (dir, state)
+            | walk seen hidden dir (arc :: rest) (hops, absolute_link) =
+                if arc = "" orelse arc = "." then walk seen hidden dir rest (hops, absolute_link)
+                else if arc = ".." then walk seen hidden (Path.dir dir) rest (record hidden dir hops, absolute_link)
+                else
+                  let val here = Path.concat (dir, arc)
+                  in
+                    case read_link here of
+                        NONE => walk seen hidden here rest (hops, absolute_link)
+                      | SOME target =>
+                          if Binaryset.member (seen, here) then raise LinkCycle
+                          else
+                            let
+                              val {isAbs, arcs, ...} = Path.fromString target
+                              val mount = Binaryset.member (checkout_mounts, here)
+                              val host = within here root orelse within here holdir
+                              val absolute_link = absolute_link orelse (isAbs andalso not (hidden orelse mount orelse host))
+                              val (next, (visited, absolute_link)) =
+                                walk (Binaryset.add (seen, here)) (hidden orelse mount orelse host)
+                                  (if isAbs then "/" else dir) arcs (record hidden here hops, absolute_link)
+                            in walk seen hidden next rest (record (hidden orelse host) next visited, absolute_link) end
+                  end
+          fun known hop =
+            within hop root orelse within hop holdir orelse
+            not (null (materialization_owners hop)) orelse isSome (encode hop)
+          val toolchain = Option.getOpt (Option.map Descriptor.is_toolchain_path encoded, false)
+        in
+          if path = resolved then ([path], true)
+          else
+            let
+              val (final, (hops, absolute_link)) =
+                walk (Binaryset.empty String.compare) false "/" (#arcs (Path.fromString path)) ([], false)
+              val route = path :: final :: hops
+            in (route, final = resolved andalso (toolchain orelse (not absolute_link andalso List.all known route))) end
+        end handle OS.SysErr _ => ([], false) | LinkCycle => ([], false)
       fun node_checkout node = Array.sub (portable, Plan.plan_node_id plan node)
       fun row node =
         let
@@ -204,18 +260,20 @@ struct
           val pkg = lookup by_package (Plan.package node)
           val input_paths = map #from inputs
           val reads = src :: input_paths
-          val physical_reads = map physical reads
-          val encoded = map encode reads @ map (encode_output o Plan.extra_output_path node) outputs
+          val encoded_reads = map encode reads
+          val trails = ListPair.map read_trail (reads, encoded_reads)
+          val read_paths = List.concat (map #1 trails)
+          val encoded = encoded_reads @ map (encode_output o Plan.extra_output_path node) outputs
           val source_file = getOpt (hd encoded, "")
           val used_packages = pkg :: List.mapPartial (input_owner (#name pkg)) input_paths
-          val used_checkouts = List.concat (map (owners checkout_paths) reads @
-                                           map (owners physical_checkout_paths) physical_reads)
+          val used_checkouts = List.concat (map materialization_owners read_paths)
           val checkout_names = Plan.unique_strings (List.mapPartial (Option.map #name o #checkout) used_checkouts)
           val relative_path = Plan.relative_path node
           val theory = kind = "theory"
-          val allowed = List.all isSome encoded andalso #usable pkg andalso List.all #usable used_checkouts andalso
+          val allowed = List.all isSome encoded andalso List.all #2 trails andalso
+            #usable pkg andalso List.all #usable used_checkouts andalso
             not (List.exists #generates used_packages) andalso
-            not (List.exists generated_input reads orelse List.exists generated_input physical_reads) andalso
+            not (List.exists generated_input read_paths) andalso
             not (isSome (Base.cache_only_restriction node))
           val dependencies = Plan.direct_project_deps plan node
           val descriptor = allowed andalso List.all (isSome o node_checkout) dependencies
