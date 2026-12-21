@@ -60,13 +60,19 @@ def check_edit_timings(lines: list[str], attempt: str, *, refused: bool, retried
         assert timings == transport, timings
         return
     if release_verdict is not None:
-        persistence = ["checked_index"]
+        probe_copy = {"probe_state_remote", "probe_state_manifest"}
+        events = {row.event for row in timings}
         if release_verdict == "failed":
             persistence = ["edit_spec_local", "probes_ready", "checked_index", "edit_spec_remote"]
-        required = ["verdict", *persistence, "probe_state_remote", "edit_publication", "action_unlocked", "post_result_tail"]
+            assert probe_copy.isdisjoint(events), timings
+        else:
+            assert release_verdict == "passed", release_verdict
+            persistence = ["checked_index", "probe_state_remote", "edit_spec_remote"]
+            assert probe_copy <= events, timings
+        required = ["verdict", *persistence, "edit_publication", "action_unlocked", "post_result_tail"]
         intervals = [next(row for row in timings if row.event == event) for event in required]
         assert all(left.end_us <= right.start_us for left, right in zip(intervals, intervals[1:])), timings
-        assert any(row.event == "probe_state_manifest" for row in timings), timings
+        _, = (row for row in timings if row.event == "edit_spec_remote")
         return
     hydrate, = (row for row in timings if row.event == "hydrate")
     staged, = (row for row in timings if row.event == "hydblobs" and hydrate.contains(row))

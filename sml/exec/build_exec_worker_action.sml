@@ -2168,7 +2168,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         {store = store, family = family, previous = previous,
                          ready = fn () => if isSome failure then report_ready emit offered else (),
                          write = fn () => finish true,
-                         publish = fn () => (if isSome failure then publish_spec offered else (); publish_points ())}
+                         publish = fn () => if isSome failure then publish_spec offered else publish_points ()}
                   | _ => ()
               end)
             fun reset_checked () =
