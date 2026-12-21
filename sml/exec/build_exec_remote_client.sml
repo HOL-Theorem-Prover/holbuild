@@ -86,20 +86,18 @@ fun remote_proof_error policy (action : Base.theory_action) log
 fun remote_proof_failure (options : ProofSetup.build_options) tc project plan keys toolchain_key node spans {kind, log_sha256} =
   let
     fun diagnose node =
-      case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_build_log project node log_sha256) of
+      case Base.detail_time_phase "build.remote_failure.log"
+             (fn () => Scheduling.fetch_remote_proof_failure_log (Scheduling.current_log_dir project node) log_sha256) of
           NONE => NONE
         | SOME log =>
-            let val _ = Base.remove_file (Scheduling.proof_trace_log_path project node)
-            in
-              if Scheduling.marked_node options project node andalso not (Option.isSome (Base.probe_handle_block (Base.read_text log)))
-              then NONE
-              else SOME (remote_proof_error (TheoryActions.checkpoint_policy_for_node options project node)
-                           (TheoryActions.theory_action (Base.project_artifact_root project) plan keys toolchain_key "" node) log
-                           (case spans of
-                                SOME spans => spans
-                              | NONE => remote_failure_spans options project plan keys toolchain_key node)
-                           kind (HolbuildBuildPlan.source_hash plan node))
-            end
+            if Scheduling.marked_node options project node andalso not (Option.isSome (Base.probe_handle_block (Base.read_text log)))
+            then NONE
+            else SOME (remote_proof_error (TheoryActions.checkpoint_policy_for_node options project node)
+                         (TheoryActions.theory_action (Base.project_artifact_root project) plan keys toolchain_key "" node) log
+                         (case spans of
+                              SOME spans => spans
+                            | NONE => remote_failure_spans options project plan keys toolchain_key node)
+                         kind (HolbuildBuildPlan.source_hash plan node))
   in
     Base.detail_time_phase "build.remote_failure.report" (fn () => diagnose node handle Base.Error _ => NONE)
   end

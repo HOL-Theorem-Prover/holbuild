@@ -1207,7 +1207,7 @@ remain unmarked regardless of the parameter.
         "attempts": 1,
         "interruptions": 0,
         "last_failure": "<failure class>|null",
-        "log_sha256": "<sha256 of the current build log or cache-hit diagnostic, in /cas/; a failure without a log keeps the earlier one>|null",
+        "log_sha256": "<sha256 of the current build log or cache-hit diagnostic, in /cas/; requeuing a completion clears this field>|null",
         "previous_execution_log_sha256": "<sha256 of the last execution log retained after requeue or terminal eviction, in /cas/>|null",
         "previous_execution_log_missing": "<true when the last retained execution reported no log, false otherwise>",
         "failure_detail": "<the last result's detail: why it failed without a log, or why one that didn't fail has no log or built plain after its pipelined attempt failed; after lease expiries in a row (last_failure \"lease expired\", or \"lease expired N times\" once it fails), the workers that held it>|null",

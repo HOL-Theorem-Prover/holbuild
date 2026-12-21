@@ -2209,7 +2209,7 @@ for outcome in evicted-cache cancelled disconnected missed-hashless; do
   {
     if [[ $outcome == evicted-cache ]]; then
       record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}'
-      record_action "$key" rxf:BTheory failed null "" '{"rebuilt":0}'
+      record_action "$key" rxf:BTheory failed null "$cone_sha" '{"rebuilt":0}'
       printf '{"type":"batch","state":"failed","failure":"resubmit: rxf:BTheory (theory %s) is not in the cache after it built"}\n' "$key"
     elif [[ $outcome == missed-hashless ]]; then
       record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' missing

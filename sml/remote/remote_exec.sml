@@ -423,7 +423,7 @@ type action_change =
    detail : string option, rebuilt : LargeInt.int option, previous_execution_log : string option option,
    warn_missing_log : unit -> unit}
 
-fun action_log_metadata done line =
+fun action_log_metadata read_rebuilt line =
   let
     val input = JSONParser.openString line
     val event = (JSONParser.parse input handle Fail _ => JSON.NULL) before JSONParser.close input
@@ -433,7 +433,7 @@ fun action_log_metadata done line =
              | NONE => JSON.NULL)
       | field _ _ = JSON.NULL
     val rebuilt =
-      if done then
+      if read_rebuilt then
         (case field "rebuilt" (field "timings" event) of JSON.INT value => SOME value | _ => NONE)
       else NONE
     val previous =
@@ -527,14 +527,15 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
                         (json_string_field "heap_key" line)
               val raw_state = json_string_field "state" line
               val done = raw_state = SOME "done"
-              val (rebuilt, previous_execution_log) =
-                if done orelse Option.isSome (HolbuildStatus.find_substring "\"previous_execution_log_sha256\"" line)
-                        orelse Option.isSome (HolbuildStatus.find_substring "\"previous_execution_log_missing\"" line)
-                then action_log_metadata done line else (NONE, NONE)
-              val reported_state = if rebuilt = SOME 0 then SOME "cached" else raw_state
-              val state = Option.getOpt (reported_state, "")
               val failure = json_string_field "last_failure" line
-              val log = json_string_field "log_sha256" line
+              val evicted = raw_state = SOME "failed" andalso not (Option.isSome failure)
+              val (rebuilt, previous_execution_log) =
+                if done orelse evicted orelse Option.isSome (HolbuildStatus.find_substring "\"previous_execution_log_sha256\"" line)
+                        orelse Option.isSome (HolbuildStatus.find_substring "\"previous_execution_log_missing\"" line)
+                then action_log_metadata (done orelse evicted) line else (NONE, NONE)
+              val reported_state = if done andalso rebuilt = SOME 0 then SOME "cached" else raw_state
+              val state = Option.getOpt (reported_state, "")
+              val log = if evicted andalso rebuilt = SOME 0 then NONE else json_string_field "log_sha256" line
               val previous = Binarymap.peek (!states, key)
               val state_changed = Option.map (fn (_, (s, _, _), _) => s) previous <> SOME state
               val status = (state, failure, log)
@@ -561,7 +562,7 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
                 ((if Binarymap.peek (!names, key) = SOME action_name then ()
                else names := Binarymap.insert (!names, key, action_name));
               if state_changed then changed := true else ();
-              if report_events andalso rebuilt = SOME 1 andalso log = NONE then warn_missing_log key else ();
+              if report_events andalso done andalso rebuilt = SOME 1 andalso log = NONE then warn_missing_log key else ();
               if report_events andalso (state_changed orelse new_memory_retry) then
                 report_action line (theory, reported_state, failure, detail,
                   (case memory_attempt of NONE => attempts | SOME _ => memory_attempt), log)

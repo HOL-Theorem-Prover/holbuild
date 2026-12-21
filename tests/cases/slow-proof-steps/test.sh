@@ -96,6 +96,7 @@ cat > "$tmpdir/batch-retry.json" <<'JSON'
 {"state":"done","actions":[
   {"theory":"before","input_key":"before","state":"done","timings":{"rebuilt":1},"log_sha256":null},
   {"theory":"after","input_key":"after","state":"done","timings":{"rebuilt":0},"log_sha256":"3333333333333333333333333333333333333333333333333333333333333333"},
+  {"theory":"failed-without-log","input_key":"failed-without-log","state":"failed","last_failure":null,"timings":{"rebuilt":0},"log_sha256":"3333333333333333333333333333333333333333333333333333333333333333"},
   {"theory":"reattached","input_key":"reattached","state":"done","timings":{"rebuilt":0},"log_sha256":"3333333333333333333333333333333333333333333333333333333333333333","previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
   {"theory":"legacy","input_key":"legacy","state":"done","previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}
 ]}
@@ -105,13 +106,14 @@ PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
   > "$tmpdir/retry.tsv" 2> "$tmpdir/retry-coverage.log"
 require_no_grep '^before@before' "$tmpdir/retry.tsv"
 require_grep '^after@after' "$tmpdir/retry.tsv"
+require_grep $'^failed-without-log@failed-without-log\tslow_success\t' "$tmpdir/retry.tsv"
 require_grep '^reattached@reattached' "$tmpdir/retry.tsv"
 require_grep $'^legacy@legacy\tslow_success\t' "$tmpdir/retry.tsv"
 require_grep '^timings unavailable: before@before' "$tmpdir/retry-coverage.log"
 
 cat > "$tmpdir/batch-failed.json" <<'JSON'
 {"state":"failed","actions":[
-  {"theory":"new-failure","input_key":"new-failure","state":"failed","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444"},
+  {"theory":"new-failure","input_key":"new-failure","state":"failed","last_failure":"proof","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444"},
   {"theory":"after","input_key":"after","state":"failed","last_failure":"tactic-timeout","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
   {"theory":"failed-without-log","input_key":"failed-without-log","state":"failed","last_failure":"proof","timings":{"rebuilt":0},"log_sha256":null},
   {"theory":"before","input_key":"before","state":"done","timings":{"rebuilt":0},"log_sha256":null,"previous_execution_log_missing":true},

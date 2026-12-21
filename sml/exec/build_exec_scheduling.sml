@@ -1813,6 +1813,10 @@ fun proof_trace_log_path project node = Checkpoints.current_proof_trace_log (cur
 
 fun fetch_remote_build_log project node = fetch_remote_log (build_log_path project node)
 
+fun fetch_remote_proof_failure_log dir sha =
+  Option.map (fn log => (Base.remove_file (Checkpoints.current_proof_trace_log dir); log))
+    (fetch_remote_log (Checkpoints.current_build_log dir) sha)
+
 (* Name an unassigned batch log by its validated hash, leaving theory logs alone. *)
 fun fetch_remote_batch_log project log_sha256 =
   if not (HolbuildHash.valid_sha256 log_sha256)

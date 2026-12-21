@@ -342,6 +342,22 @@ resubmit fast-after-full-fail submitted
 ! grep -q "name=build.execute" "$tmpdir/fast-after-full-fail.timing" || { echo "fast-after-full-fail restored" >&2; exit 1; }
 echo "PASS a fast proof failure is reported without planning or restoring"
 
+(
+  project=$tmpdir/trace-project
+  build_target=TraceTheory
+  write_simple_project "$project" rrtrace
+  write_action_theorem "$project" Trace bool traced_proof 'simp[]'
+  check trace-seed 0 --trace-steps
+  trace_dir=$project/.holbuild/logs/current/rrtrace/TraceTheory
+  require_file "$trace_dir/proof-trace.log"
+  write_action_theorem "$project" Trace bool traced_proof 'FAIL_TAC "failed traced retry"'
+  HOLBUILD_TIMING_LOG=$tmpdir/trace-failure.timing check trace-failure 1 --trace-steps
+  resubmit trace-failure submitted
+  require_no_grep 'name=build.execute' "$tmpdir/trace-failure.timing"
+  require_grep 'failed traced retry' "$trace_dir/build.log"
+  require_no_file "$trace_dir/proof-trace.log"
+)
+
 # The fast path's spec and script ride inline in its batch, as well as in
 # the remote cache before the submit.
 last_batch() { grep -o 'remote batch b[0-9]*' "$tmpdir/$1.log" | tail -1 | cut -d' ' -f3; }

@@ -3623,7 +3623,8 @@ async def test_missing_parent_in_the_batch_is_requeued(
     assert (await complete(http, token, record)).status_code == 200
     assert await states(http, batch_id) == {"a": "ready", "b": "waiting"}
     requeued = next(a for a in (await batch(http, batch_id))["actions"] if a["theory"] == "pkg:a")
-    assert requeued["log_sha256"] == ("a" * 64 if parent_status == "built" else None)
+    assert requeued["log_sha256"] is None
+    assert requeued["previous_execution_log_sha256"] == ("a" * 64 if parent_status == "built" else None)
 
     parent = await claim_named(http, "a")
     cache.keys.add(ac_key("a"))
@@ -3637,8 +3638,9 @@ async def test_missing_parent_in_the_batch_is_requeued(
     assert retried["previous_execution_log_sha256"] == ("a" * 64 if parent_status == "built" else None)
 
 
+@pytest.mark.parametrize("expire_retry", [False, True])
 async def test_hashless_worker_failure_after_requeue_does_not_report_the_success_log(
-    http: httpx.AsyncClient, cache: FakeCache,
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, expire_retry: bool,
 ) -> None:
     batch_id = await submit(http, ["a", "b"], [("b", "a")])
     await build(http, cache, "a")
@@ -3646,6 +3648,13 @@ async def test_hashless_worker_failure_after_requeue_does_not_report_the_success
     cache.keys.discard(ac_key("a"))
     miss = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
     assert (await complete(http, child, miss)).status_code == 200
+
+    if expire_retry:
+        await claim_named(http, "a")
+        await backdate_leases(coordinator.engine)
+        await coordinator.sweep()
+        [action, _] = (await batch(http, batch_id))["actions"]
+        assert (action["state"], action["last_failure"]) == ("ready", "lease expired")
 
     parent = await claim_named(http, "a")
     failed = result("a", "failed", "proof", phase_ms="rebuilt:0", detail="log upload failed")

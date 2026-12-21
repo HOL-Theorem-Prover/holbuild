@@ -79,7 +79,8 @@ def _evict_completed_parent(state: Literal["waiting", "failed"]) -> sa.Update:
                 ),
                 else_=display,
             ),
-            log_sha256=sa.case((cached, sa.null()), else_=r.action_log),
+            log_sha256=None if state == "waiting" else sa.case((cached, sa.null()), else_=r.action_log),
+            display_log=None if state == "waiting" else r.actions.c.display_log,
         )
     )
 
@@ -764,8 +765,7 @@ FINISH_PEERS = (
 
 COMPLETE_ACTION = sa.text("""
 UPDATE actions SET
-    log_sha256 = CASE WHEN CAST(:failed AS boolean) AND last_failure IS NOT NULL
-                      THEN COALESCE(:log, log_sha256) ELSE :log END,
+    log_sha256 = CASE WHEN CAST(:failed AS boolean) THEN COALESCE(:log, log_sha256) ELSE :log END,
     last_failure = :failure, failure_detail = :detail,
     timings = CAST(CAST(:timings AS text) AS jsonb), finished_at = now(), display_log = :log_inline,
     display_timings = (coalesce(display_timings, '{}'::jsonb) - 'heap_key' - 'outputs') || jsonb_strip_nulls(
