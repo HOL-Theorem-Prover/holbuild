@@ -18,6 +18,9 @@ cat >> "$tmp/hol-source/holproject.toml" <<'TOML'
 from = "hol"
 path = "."
 manifest = "shims/holexamples.toml"
+
+[actions.HolSourceTheory]
+loads = ["HolAlias"]
 TOML
 cat > "$tmp/hol-source/shims/holexamples.toml" <<'TOML'
 [holbuild]
@@ -271,6 +274,13 @@ cold_receipt = emitted_cone(cold)
 assert cold_receipt["deps_output_key"] == receipt["deps_output_key"], (cold, initial)
 assert cold[-1]["cutoff"] == output["cutoff"] and cold[-1]["manifest_sha256"] == output["manifest_sha256"]
 assert loaded_heap(cold) == loaded_heap(initial)
+assert (cold_root / "src/parent.txt").read_text() == "parent output\n"
+
+relocated_root = work / "relocated-cold"
+shutil.copytree(cold_root, relocated_root, symlinks=True)
+relocated = run_cold(original, cwd=relocated_root)
+assert relocated[-1]["manifest_sha256"] == cold[-1]["manifest_sha256"]
+assert (relocated_root / "src/parent.txt").read_text() == "parent output\n"
 assert (cold_root / "src/parent.txt").read_text() == "parent output\n"
 assert (cold_cones / "plan-deps" / original_plan["plan_deps_key"]).read_bytes() == deps_file.read_bytes()
 for file in cone.rglob("*"):
@@ -981,6 +991,11 @@ hol_project = work / "hol-source"
 hol_cones = work / "hol-cones"
 hol_table = work / "hol-table"
 hol_loads = work / "hol-loads"
+hol_alias = Path("src/HolAlias.sml")
+(hol_project / hol_alias).symlink_to(Path(holdir) / "src/portableML/Inttab.sml")
+hol_manifest = hol_project / "holproject.toml"
+hol_manifest.write_text(hol_manifest.read_text().replace('members = ["src"]',
+                                                        'members = ["src", "src/HolAlias.sml"]'))
 subprocess.check_call([*base, "build", "HolSourceTheory"], cwd=hol_project)
 hol_plan = load_plan(subprocess.check_output(
     [*base, "plan", "--json", "--plan-deps-out", str(hol_table), "--load-index-out", str(hol_loads),
@@ -991,10 +1006,12 @@ hol_full = run_full(hol_target, "--force=theory", "--write-cone-index", str(hol_
 hol_cold_root = work / "hol-cold"
 (hol_cold_root / "src").mkdir(parents=True)
 shutil.copyfile(hol_project / "src/HolSourceScript.sml", hol_cold_root / "src/HolSourceScript.sml")
+(hol_cold_root / hol_alias).symlink_to((hol_project / hol_alias).readlink())
 hol_cold_cones = work / "hol-cold-cones"
+hol_flags = ["--cone-index-dir", str(hol_cold_cones), "--plan-deps-key", hol_plan["plan_deps_key"]]
 hol_cold = run_cold(hol_target, "--plan-deps", str(hol_table), "--load-index", str(hol_loads),
                     "--write-cone-index", "--force=theory", cwd=hol_cold_root, run_holdir=str(Path(holdir).resolve()),
-                    flags=["--cone-index-dir", str(hol_cold_cones), "--plan-deps-key", hol_plan["plan_deps_key"]])
+                    flags=hol_flags)
 assert emitted_cone(hol_cold)["deps_output_key"] == emitted_cone(hol_full)["deps_output_key"], (hol_cold, hol_full)
 assert hol_cold[-1]["cutoff"] == hol_full[-1]["cutoff"]
 assert hol_cold[-1]["manifest_sha256"] == hol_full[-1]["manifest_sha256"]
@@ -1003,6 +1020,12 @@ for file in (hol_cold_root / ".holbuild").rglob("*"):
         expected = hol_project / file.relative_to(hol_cold_root)
         actual = file.read_bytes().replace(bytes(hol_cold_root), bytes(hol_project))
         assert actual == expected.read_bytes(), file
+alias_manifest = hol_cold_root / ".holbuild/obj/src/HolAlias.uo"
+assert str(hol_cold_root / hol_alias) in alias_manifest.read_text().splitlines()
+(hol_cold_root / hol_alias).unlink()
+(hol_cold_root / hol_alias).write_text("structure HolAlias = struct end\n")
+rejected = run_cold(hol_target, cwd=hol_cold_root, flags=hol_flags, expected=3)
+assert rejected[-1]["reason"] == "invalid_descriptor", rejected
 
 git_project = work / "git-project"
 git_minimal = work / "git-minimal"

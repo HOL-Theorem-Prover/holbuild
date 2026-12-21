@@ -280,13 +280,14 @@ struct
           val encoded_reads = map encode reads
           val trails = ListPair.map read_trail (reads, encoded_reads)
           val read_paths = List.concat (map #1 trails)
-          val encoded = encoded_reads @ map (encode_output o Plan.extra_output_path node) outputs
-          val source_file = getOpt (hd encoded, "")
+          val theory = kind = "theory"
+          val encoded_source = if theory then hd encoded_reads else encode_output src
+          val encoded = encoded_source :: tl encoded_reads @ map (encode_output o Plan.extra_output_path node) outputs
+          val source_file = getOpt (encoded_source, "")
           val used_packages = pkg :: List.mapPartial (input_owner (#name pkg)) input_paths
           val used_checkouts = List.concat (map materialization_owners read_paths)
           val checkout_names = Plan.unique_strings (List.mapPartial (Option.map #name o #checkout) used_checkouts)
           val relative_path = Plan.relative_path node
-          val theory = kind = "theory"
           val allowed = List.all isSome encoded andalso List.all #2 trails andalso
             #usable pkg andalso List.all #usable used_checkouts andalso
             not (List.exists #generates used_packages) andalso

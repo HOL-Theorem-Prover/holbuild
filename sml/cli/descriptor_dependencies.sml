@@ -93,7 +93,7 @@ struct
               | NONE => raise PlanDeps.Invalid "missing extra-output destination"
           fun scope () =
             if String.isPrefix (Path.concat (root, ".holbuild/obj") ^ "/") stem
-            then NONE else SOME (extra_output_dir owner)
+            then SOME root else SOME (extra_output_dir owner)
           val manifest_hashes = ref []
           fun write generated =
             let
