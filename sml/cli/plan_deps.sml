@@ -143,9 +143,7 @@ struct
       fun physical path = OS.FileSys.fullPath path handle OS.SysErr _ => path
       val generated_paths = List.concat (map generator_outputs packages)
       val generated = Binaryset.addList (Binaryset.empty String.compare, generated_paths @ map physical generated_paths)
-      fun generated_input path =
-        not (Binaryset.isEmpty generated) andalso
-        (Binaryset.member (generated, Path.mkCanonical path) orelse Binaryset.member (generated, physical path))
+      fun generated_input path = Binaryset.member (generated, Path.mkCanonical path)
       fun provenance package =
         let
           val info = Project.package_provenance package
@@ -180,14 +178,22 @@ struct
       val package_paths = List.concat (map (fn pkg =>
         (#package_root pkg, pkg) :: (case #extra_output_root pkg of NONE => [] | SOME dir => [(dir, pkg)])) packages)
       val checkout_paths = map (fn pkg => (#source_root pkg, pkg)) packages
-      fun ownership candidates preferred path =
+      val physical_checkout_paths = map (fn (dir, pkg) => (physical dir, pkg)) checkout_paths
+      fun owners candidates path =
         let
           val path = Path.mkCanonical path
           fun closest ((dir, pkg), (best, depth)) =
-            if (size dir > depth orelse (size dir = depth andalso preferred = #name pkg)) andalso
+            if size dir >= depth andalso
                String.isPrefix (if dir = "/" then dir else dir ^ "/") path
-            then (SOME pkg, size dir) else (best, depth)
-        in #1 (List.foldl closest (NONE, 0) candidates) end
+            then (pkg :: (if size dir = depth then best else []), size dir) else (best, depth)
+        in #1 (List.foldl closest ([], 0) candidates) end
+      fun input_owner preferred path =
+        let val matches = rev (owners package_paths path)
+        in
+          case List.find (fn pkg => preferred = #name pkg) matches of
+              SOME pkg => SOME pkg
+            | NONE => Option.map #1 (List.getItem matches)
+        end
       fun node_checkout node = Array.sub (portable, Plan.plan_node_id plan node)
       fun row node =
         let
@@ -198,16 +204,18 @@ struct
           val pkg = lookup by_package (Plan.package node)
           val input_paths = map #from inputs
           val reads = src :: input_paths
+          val physical_reads = map physical reads
           val encoded = map encode reads @ map (encode_output o Plan.extra_output_path node) outputs
           val source_file = getOpt (hd encoded, "")
-          val used_packages = pkg :: List.mapPartial (ownership package_paths (#name pkg)) input_paths
-          val used_checkouts = List.mapPartial (ownership checkout_paths (#name pkg)) reads
+          val used_packages = pkg :: List.mapPartial (input_owner (#name pkg)) input_paths
+          val used_checkouts = List.concat (map (owners checkout_paths) reads @
+                                           map (owners physical_checkout_paths) physical_reads)
           val checkout_names = Plan.unique_strings (List.mapPartial (Option.map #name o #checkout) used_checkouts)
           val relative_path = Plan.relative_path node
           val theory = kind = "theory"
           val allowed = List.all isSome encoded andalso #usable pkg andalso List.all #usable used_checkouts andalso
             not (List.exists #generates used_packages) andalso
-            not (List.exists generated_input reads) andalso
+            not (List.exists generated_input reads orelse List.exists generated_input physical_reads) andalso
             not (isSome (Base.cache_only_restriction node))
           val dependencies = Plan.direct_project_deps plan node
           val descriptor = allowed andalso List.all (isSome o node_checkout) dependencies
