@@ -420,15 +420,14 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         fun build_locally () =
           observe_local_verdict (fn () =>
             HolbuildToolchain.time_phase "build.execute" (fn () => build_checked NONE [] build_options))
+        val local_fallback = not (detach orelse remote_only)
         (* Under --remote-only the build options only restore (restore_only);
            a detached build has nothing to fall back to. *)
         fun fall_back reason =
-          if detach orelse remote_only then
+          if not local_fallback then
             (if detach then () else HolbuildHolSharedCache.local_build_needed := true;
              raise Error ("remote execution: " ^ reason))
           else (Base.warn ("remote execution: " ^ reason ^ "; building locally"); build_locally ())
-        fun abandon batch_id reason =
-          fall_back (if HolbuildRemoteExec.cancel url batch_id then reason ^ ", cancelled the batch" else reason)
         val {follow_live, proof_failed, report_failed_log, report_failed_theory} =
           HolbuildRemoteBuildFollow.for_plan
             {url = url, tc = tc, project = project, plan = plan, keys = keys, toolchain_key = toolchain_key,
@@ -504,15 +503,26 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                 val separate = separate_failure_log retained_logs
                 fun report (failure as {input_key, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
                   case Option.mapPartial (fn sha => early (input_key, sha)) log_sha256 of
-                      NONE => report_failed_log separate failure
-                    | SOME e =>
-                        if (remote_only orelse detach) andalso HolbuildStatus.json_mode () then
-                          Option.app (fn node => HolbuildStatus.report_remote_failure
-                            (Base.status_identity node) (Scheduling.build_failure e)) (node_with_input_key input_key)
-                        else ()
+                      NONE => (report_failed_log separate failure; NONE)
+                    | SOME e => SOME (input_key, e)
+                val _ = restore_finished_logs false
+                val diagnosed = List.mapPartial report (HolbuildRemoteBuildFollow.definitive_failure_logs seen_logs)
+                fun emit (input_key, e) =
+                  Option.app (fn node => HolbuildStatus.report_remote_failure
+                    (Base.status_identity node) (Scheduling.build_failure e)) (node_with_input_key input_key)
               in
-                restore_finished_logs false;
-                List.app report (HolbuildRemoteBuildFollow.definitive_failure_logs seen_logs)
+                fn () => if HolbuildStatus.json_mode () then List.app emit diagnosed else ()
+              end
+            fun abandon reason =
+              let
+                val report_early = restore_interrupted_logs ()
+                val _ = if local_fallback then () else report_early ()
+                fun cancel_failed e = (if local_fallback then report_early () else (); raise e)
+                val cancelled = HolbuildRemoteExec.cancel url batch_id
+                  handle e as OS.SysErr _ => cancel_failed e
+                       | e as IO.Io _ => cancel_failed e
+              in
+                fall_back (if cancelled then reason ^ ", cancelled the batch" else reason)
               end
           in
           case outcome of
@@ -606,27 +616,28 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                     (if kind = "cancelled" then ()
                      else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n");
                      report_failed_log separate log)
+                  val report_early = restore_interrupted_logs ()
                 in
-                  restore_interrupted_logs ();
+                  (if local_fallback then () else report_early ());
                   List.app report cancelled_logs;
                   (* Whoever cancelled it stopped this work, so a --remote-only
                      build doesn't ask for it to be built locally instead. *)
                   if remote_only then raise Error ("remote execution: " ^ reason) else fall_back reason
                 end
             | HolbuildRemoteExec.Unfollowable reason =>
-                (restore_interrupted_logs (); abandon batch_id (batch_status reason))
+                abandon (batch_status reason)
             | HolbuildRemoteExec.Unreachable reason =>
                 (* Reattachment expects a build that can restore outputs. *)
-                (restore_interrupted_logs ();
-                 if remote_only
-                 then fall_back (with_progress reason progress ^
+                if remote_only
+                then (restore_interrupted_logs () ();
+                      fall_back (with_progress reason progress ^
                                  (if check_only then "" else
                                   "; reattach with --attach " ^ batch_id ^
                                   (if priority = 0 then "" else " --priority " ^ Int.toString priority) ^
                                   (case speculative_loading of
                                        SOME n => " --speculative-loading=" ^ Int.toString n
-                                     | NONE => "")))
-                 else abandon batch_id (with_progress reason progress))
+                                     | NONE => ""))))
+                else abandon (with_progress reason progress)
           end
         (* An attached build can't retry a restore miss without starting a batch of its own. *)
         and restore skip logs settled =

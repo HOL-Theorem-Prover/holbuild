@@ -4,10 +4,11 @@ struct
 structure RemoteClient = HolbuildBuildExecRemoteClient
 
 datatype missing_input = Theory of string | Blob
-datatype retained_log = Execution of string option | Late of string
+datatype retained_log = Execution of string option | Late of string | FailedWithoutLog
 
 fun log_hash (Execution hash) = hash
   | log_hash (Late hash) = SOME hash
+  | log_hash FailedWithoutLog = NONE
 
 fun log_hashes logs = map (fn (key, log) => (key, log_hash log)) logs
 
@@ -94,11 +95,14 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     fun collect_logs batch_logs seen =
       let
         val _ = note_runs batch_logs seen
-        fun superseded (key, _) =
+        fun retain (entry as (key, _)) =
           case Redblackmap.peek (seen, key) of
-              SOME {state = "failed", failure, ...} => not (HolbuildRemoteExec.keeps_execution_log failure)
-            | _ => false
-        val earlier = List.filter (not o superseded) (carried_logs ())
+              SOME {state = "failed", failure, log, ...} =>
+                if HolbuildRemoteExec.keeps_execution_log failure then SOME entry
+                else if Option.isSome log then NONE
+                else SOME (key, FailedWithoutLog)
+            | _ => SOME entry
+        val earlier = List.mapPartial retain (carried_logs ())
       in
         latest_logs (earlier @ map (fn (key, hash) => (key, Execution hash)) batch_logs)
         before resubmitted_logs := []

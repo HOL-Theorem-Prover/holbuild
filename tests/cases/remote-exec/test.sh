@@ -1245,22 +1245,23 @@ rm "$state/$first.events"
 
 # A parent executed in the first wave may be needed again after a cache miss
 # in a deferred wave. A cache hit or a second build has its own attribution.
-for retry in stopped cached rebuilt rebuilt-after-cache; do
-  if [[ $retry == rebuilt-after-cache ]]; then
-    project=$tmpdir/client-cutoff-cache-first
+for retry in stopped cached rebuilt rebuilt-after-cache hashless-failure; do
+  if [[ $retry == rebuilt-after-cache || $retry == hashless-failure ]]; then
+    project=$tmpdir/client-cutoff-$retry
     write_simple_project "$project" rxk
     write_cutoff one one
-    run client-cutoff-cache-first-seed 0 build CTheory
+    run "client-cutoff-$retry-seed" 0 build CTheory
   fi
   write_cutoff "deferred-$retry" one "$a2"$'\nTheorem deferred_'"${retry//-/_}"$'_thm: T\nProof\n  simp[]\nQED'
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   first=b$((n + 1))
   deferred=b$((n + 2))
   replacement=b$((n + 3))
+  parent_log=$project/.holbuild/logs/current/rxk/ATheory/build.log
   {
     declare -f action_field record_action result_log_hash
-    printf 'state=%q\nfirst=%q\ndeferred=%q\nreplacement=%q\nstopped_sha=%q\nretry=%q\n' \
-      "$state" "$first" "$deferred" "$replacement" "$stopped_sha" "$retry"
+    printf 'state=%q\nfirst=%q\ndeferred=%q\nreplacement=%q\nstopped_sha=%q\nretry=%q\nparent_log=%q\nremote_root=%q\n' \
+      "$state" "$first" "$deferred" "$replacement" "$stopped_sha" "$retry" "$parent_log" "$remote_root"
     cat <<'SH'
 set -euo pipefail
 key=$(action_field "$state/$first.batch" rxk:ATheory 2)
@@ -1268,7 +1269,12 @@ test -n "$key"
 if [[ -f $state/$replacement.batch ]]; then
   test "$(action_field "$state/$replacement.batch" rxk:ATheory 2)" = "$key"
   {
-    if [[ $retry == stopped ]]; then
+    if [[ $retry == hashless-failure ]]; then
+      sha=$(result_log_hash "$state/result-$key")
+      cmp "$remote_root/cas/$sha" "$parent_log"
+      printf 'trace from the first wave\n' > "${parent_log%/*}/proof-trace.log"
+      record_action "$key" rxk:ATheory failed '"internal"' "" '{"rebuilt":0}'
+    elif [[ $retry == stopped ]]; then
       record_action "$key" rxk:ATheory cancelled '"deadline"' "$stopped_sha"
     else
       if [[ $retry == cached ]]; then
@@ -1280,7 +1286,11 @@ if [[ -f $state/$replacement.batch ]]; then
       test -n "$key"
       record_action "$key" rxk:CTheory cancelled '"deadline"' ""
     fi
-    printf '%s\n' '{"type":"batch","state":"failed","failure":"deadline: still running after 12 h"}'
+    if [[ $retry == hashless-failure ]]; then
+      printf '%s\n' '{"type":"batch","state":"failed","failure":"an action failed"}'
+    else
+      printf '%s\n' '{"type":"batch","state":"failed","failure":"deadline: still running after 12 h"}'
+    fi
   } > "$state/$replacement.events"
   rm "$state/on-submit"
 elif [[ -f $state/$deferred.batch ]]; then
@@ -1291,7 +1301,12 @@ fi
 SH
   } > "$state/on-submit"
   cutoff_case="client-cutoff-deadline-$retry"
-  if [[ $retry == stopped ]]; then
+  if [[ $retry == hashless-failure ]]; then
+    run "$cutoff_case" 75 build --remote-exec "$coordinator" --remote-only CTheory
+    require_grep 'remote rxk:ATheory: failed (internal)' "$tmpdir/$cutoff_case.log"
+    require_no_file "$parent_log"
+    require_no_file "${parent_log%/*}/proof-trace.log"
+  elif [[ $retry == stopped ]]; then
     run "$cutoff_case" 75 build --remote-exec "$coordinator" --remote-only CTheory
     require_grep 'the deferred parent stopped at the deadline' "$tmpdir/$cutoff_case.log"
     cmp "$tmpdir/deferred-parent.log" "$project/.holbuild/logs/remote/$stopped_sha.log"
@@ -1311,9 +1326,11 @@ SH
   fi
   require_grep 'early cutoff reused 0 of [12] deferred theories' "$tmpdir/$cutoff_case.log"
   require_grep 'resubmitting' "$tmpdir/$cutoff_case.log"
-  key=$(action_field "$state/$first.batch" rxk:ATheory 2)
-  execution_sha=$(result_log_hash "$state/result-$key")
-  cmp "$remote_root/cas/$execution_sha" "$project/.holbuild/logs/current/rxk/ATheory/build.log"
+  if [[ $retry != hashless-failure ]]; then
+    key=$(action_field "$state/$first.batch" rxk:ATheory 2)
+    execution_sha=$(result_log_hash "$state/result-$key")
+    cmp "$remote_root/cas/$execution_sha" "$parent_log"
+  fi
   rm "$state/$deferred.events" "$state/$replacement.events"
 done
 
@@ -1780,15 +1797,22 @@ proof_batch=b$(($(find "$state" -maxdepth 1 -name '*.batch' | wc -l) + 1))
 run proof-json 1 --json build --remote-exec "$coordinator" --remote-only BTheory CTheory
 json_events proof-json $'node_finished ATheory\nnode_failed BTheory proof_failure b_thm\nerror'
 
-# The local fallback owns the JSON failure event if the remote batch is cancelled.
-write_action_theorem "$project" JsonFallback bool fallback_thm 'simp[]'
+# A fallback reports its own failure. If cancellation cannot launch, keep the remote diagnosis.
 proof_key=$(action_field "$state/$proof_batch.batch" rxp:BTheory 2)
 proof_sha=$(result_log_hash "$state/result-$proof_key")
-next_batch=b$(($(find "$state" -maxdepth 1 -name '*.batch' | wc -l) + 1))
-{
-  declare -f action_field record_action
-  printf 'state=%q\nbatch=%q\nproof_sha=%q\n' "$state" "$next_batch" "$proof_sha"
-  cat <<'SH'
+endings=(cancelled)
+if [[ $(uname -s) == Linux ]]; then
+  cc -shared -fPIC -Wall -Wextra -Werror \
+    "$SCRIPT_DIR/../../fixtures/fail_reattach_pipe.c" -ldl -o "$tmpdir/fail-reattach-pipe.so"
+  endings+=(cancel-launch-failed)
+fi
+for ending in "${endings[@]}"; do
+  write_action_theorem "$project" JsonFallback bool fallback_thm "simp[] (* $ending *)"
+  next_batch=b$(($(find "$state" -maxdepth 1 -name '*.batch' | wc -l) + 1))
+  {
+    declare -f action_field record_action
+    printf 'state=%q\nbatch=%q\nproof_sha=%q\nending=%q\n' "$state" "$next_batch" "$proof_sha" "$ending"
+    cat <<'SH'
 set -euo pipefail
 b_key=$(action_field "$state/$batch.batch" rxp:BTheory 2)
 sibling_key=$(action_field "$state/$batch.batch" rxp:JsonFallbackTheory 2)
@@ -1796,16 +1820,26 @@ test -n "$b_key" && test -n "$sibling_key"
 {
   record_action "$sibling_key" rxp:JsonFallbackTheory running null ""
   record_action "$b_key" rxp:BTheory failed '"proof"' "$proof_sha" '{"rebuilt":0}'
-  record_action "$sibling_key" rxp:JsonFallbackTheory cancelled null ""
-  printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
+  if [[ $ending == cancelled ]]; then
+    record_action "$sibling_key" rxp:JsonFallbackTheory cancelled null ""
+    printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
+  fi
 } > "$state/$batch.events"
 rm "$state/on-submit"
 SH
-} > "$state/on-submit"
-run proof-json-fallback 1 --json build --remote-exec "$coordinator" BTheory JsonFallbackTheory
-require_grep 'building locally' "$tmpdir/proof-json-fallback.log"
-require_grep_count 1 '"event":"node_failed".*"target":"BTheory"' "$tmpdir/proof-json-fallback.log"
-require_grep '"event":"node_failed".*"target":"BTheory".*"kind":"proof_failure".*"theorem":"b_thm"' "$tmpdir/proof-json-fallback.log"
+  } > "$state/on-submit"
+  if [[ $ending == cancelled ]]; then
+    run proof-json-fallback 1 --json build --remote-exec "$coordinator" BTheory JsonFallbackTheory
+    require_grep 'building locally' "$tmpdir/proof-json-fallback.log"
+  else
+    LD_PRELOAD="$tmpdir/fail-reattach-pipe.so" HOLBUILD_TEST_LIBCURL=libholbuild-test-no-such-curl.so \
+      run proof-json-fallback 1 --json build --remote-exec "$coordinator" BTheory JsonFallbackTheory
+    require_grep '"event":"error".*Too many open files' "$tmpdir/proof-json-fallback.log"
+    require_no_grep 'building locally' "$tmpdir/proof-json-fallback.log"
+  fi
+  require_grep_count 1 '"event":"node_failed".*"target":"BTheory"' "$tmpdir/proof-json-fallback.log"
+  require_grep '"event":"node_failed".*"target":"BTheory".*"kind":"proof_failure".*"theorem":"b_thm"' "$tmpdir/proof-json-fallback.log"
+done
 
 cp "$HOLBUILD_ROOT/tests/fixtures/UnterminatedOutputScript.sml" "$project/src/UnterminatedOutputScript.sml"
 run unterminated-json 1 --json build --remote-exec "$coordinator" --remote-only UnterminatedOutputTheory
@@ -2632,8 +2666,6 @@ done
 rm "$project/src/EvictionProofScript.sml"
 
 if [[ $(uname -s) == Linux ]]; then
-  cc -shared -fPIC -Wall -Wextra -Werror \
-    "$SCRIPT_DIR/../../fixtures/fail_reattach_pipe.c" -ldl -o "$tmpdir/fail-reattach-pipe.so"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   events="$state/b$((n + 1)).events"
   record_action "$key" rxf:BTheory done null "$first_sha" '{"rebuilt":1}' > "$events"
