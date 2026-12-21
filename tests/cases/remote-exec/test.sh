@@ -2351,7 +2351,7 @@ for stop in cancelled deadline; do
 done
 rm "$state/$batch.events"
 
-for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "late-observed cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "late-deadline cancelled deadline" "refused done refused" "evicted failed refused" "export-error done export-error" "prepare-error done prepare-error"; do
+for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "late-observed cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "late-deadline cancelled deadline" "refused done refused" "evicted failed refused" "export-error done export-error" "prepare-error done prepare-error" "marked-refused done refused" "marked-export-error done export-error"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   {
@@ -2359,6 +2359,8 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       record_action "$key" rxf:BTheory failed null "$first_sha" '{"rebuilt":1}' "$first_sha"
     elif [[ $name == late-deadline ]]; then
       record_action "$key" rxf:BTheory cancelled null ""
+    elif [[ $name == marked-refused ]]; then
+      record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}'
     else
       record_action "$key" rxf:BTheory "$first" null "$first_sha"
     fi
@@ -2401,7 +2403,8 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
   fi
   expected=0
   flags=(--force=theory)
-  if [[ $name == late-deadline ]]; then flags+=(--probes-may-follow); fi
+  if [[ $name == late-deadline || $name == marked-* ]]; then flags+=(--probes-may-follow); fi
+  if [[ $name != marked-export-error ]]; then flags+=(--remote-only); fi
   case $second in
     hashless|deadline) expected=75 ;;
     refused)
@@ -2418,8 +2421,9 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       expected=1
       ;;
   esac
+  if [[ $name == marked-* ]]; then expected=1; fi
   rm -f "$local_log"
-  HOLBUILD_ECHO_CHILD_LOGS=1 run "resubmitted-$name" "$expected" --json build --remote-exec "$coordinator" --remote-only "${flags[@]}" BTheory
+  HOLBUILD_ECHO_CHILD_LOGS=1 run "resubmitted-$name" "$expected" --json build --remote-exec "$coordinator" "${flags[@]}" BTheory
   rm "$state/b$((n + 1)).events" "$state/b$((n + 2)).events"
   require_grep "resubmitting" "$tmpdir/resubmitted-$name.log"
   if [[ $name == late-observed ]]; then
@@ -2443,10 +2447,21 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       ;;
     refused)
       rm "$state/refuse"
+      if [[ $name == marked-refused ]]; then
+        require_grep 'reported no log hash for required theory rxf:BTheory' "$tmpdir/resubmitted-$name.log"
+        require_no_file "$local_log"
+        continue
+      fi
       require_grep 'batch refused by the stub' "$tmpdir/resubmitted-$name.log"
       ;;
     export-error)
       rm "$tmpdir/cache-control/cas-put-status"
+      if [[ $name == marked-export-error ]]; then
+        require_grep 'has no probe-points block' "$tmpdir/resubmitted-$name.log"
+        require_no_grep 'building locally' "$tmpdir/resubmitted-$name.log"
+        cmp "$tmpdir/resubmitted-first.log" "$local_log"
+        continue
+      fi
       require_grep 'could not upload .*HTTP 403' "$tmpdir/resubmitted-$name.log"
       ;;
     prepare-error)

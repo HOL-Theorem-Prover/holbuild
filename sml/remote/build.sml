@@ -451,7 +451,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           HolbuildRemoteBuildRecovery.for_plan
             {url = url, build_options = build_options, tc = tc, project = project,
              plan = plan, keys = keys, toolchain_key = toolchain_key}
-        fun submit_refused reason = (restore_pending_logs (); record_pending (); fall_back reason)
+        fun recover_pending_logs () = restore_pending_logs {require_marked = false}
+        fun submit_refused reason =
+          (restore_pending_logs {require_marked = true}; record_pending (); fall_back reason)
         fun with_log_recovery recover run =
           run () handle Thread.Interrupt => raise Thread.Interrupt
                      | e => ((recover ()
@@ -681,7 +683,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                       else build_locally ())
                  end)
             | action_keys =>
-                (case with_log_recovery restore_pending_logs
+                (case with_log_recovery recover_pending_logs
                         (fn () => submit_batch (later_wave orelse not (null (!held_back))) batch) of
                      (HolbuildRemoteExec.Refused {reason, ...}, timing) =>
                        (HolbuildToolchain.append_timing timing; submit_refused reason)
@@ -717,7 +719,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             export_and_submit false (SOME settled) skip []
           end
         and export_and_submit defer settled skip forced =
-          case with_log_recovery restore_pending_logs (fn () =>
+          case with_log_recovery recover_pending_logs (fn () =>
                  HolbuildRemoteExec.Ok (export defer skip forced)
                  handle Base.Error reason => HolbuildRemoteExec.Refused {reason = reason, http_status = NONE}) of
               HolbuildRemoteExec.Ok batch => submit settled skip batch

@@ -116,11 +116,18 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
       in logs before (if null logs then () else
            (restore_logs logs; resubmitted_logs := []))
       end
-    fun restore_pending_logs () =
+    fun restore_pending_logs {require_marked} =
       case carried_logs () before resubmitted_logs := [] of
           [] => ()
-        | logs => HolbuildBuildExecScheduling.restore_finished_build_logs {require_marked = fn _ => false}
-                    build_options project plan keys (log_hashes (latest_logs logs))
+        | logs =>
+            let
+              val latest = latest_logs logs
+              val is_execution = executed_log latest
+            in
+              HolbuildBuildExecScheduling.restore_finished_build_logs
+                {require_marked = fn key => require_marked andalso is_execution key}
+                build_options project plan keys (log_hashes latest)
+            end
 
     fun retry_batch proof_failure reason {misfit, fast, batch_id, seen, logs} =
       if proof_failure orelse not (can_retry ()) then NONE
