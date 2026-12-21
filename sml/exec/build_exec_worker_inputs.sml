@@ -1159,8 +1159,11 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
               restore (fn dep => record true dep handle NeedsRemote => Array.update (pending, i, SOME item)) item
             val _ = Scheduling.transfer_all read_local indexed
             val misses = Array.foldr (fn (SOME item, rest) => item :: rest | (NONE, rest) => rest) [] pending
+            (* Required reads on a ring can fork their own replica probes. *)
+            val wide = not (null misses) andalso HolbuildRemoteCacheConfig.uses_libcurl () andalso
+              (case remote of SOME cache => HolbuildRemoteCache.fixed_single_node cache | NONE => false)
             val transfer =
-              if HolbuildRemoteCacheConfig.uses_libcurl ()
+              if wide
               then ProofSetup.parallel_all light_remote_miss_width
               else Scheduling.transfer_all
           in transfer (restore (record false)) misses end
