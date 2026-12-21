@@ -356,7 +356,11 @@ def create_app(coordinator: Coordinator, settings: Settings) -> FastAPI:
         return await batch_events(batch_id, scan_cursor=cursor)
 
     async def batch_events(batch_id: UUID, *, scan_cursor: int | None) -> StreamingResponse:
-        first = await coordinator.changes(batch_id, 0)
+        first = (
+            await coordinator.changes(batch_id, 0)
+            if scan_cursor is None
+            else await coordinator.changes(batch_id, 0, build_only=True)
+        )
         if first is None:
             raise HTTPException(404, f"no batch {batch_id}")
 

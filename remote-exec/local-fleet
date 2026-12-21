@@ -15,7 +15,7 @@ caller_exports=$(declare -px | grep -vE '^declare -[a-zA-Z]+ (SHELLOPTS|BASHOPTS
 
 usage() {
   cat <<'EOF'
-usage: local-fleet [--workers N] [--dir DIR] [--toolchain DIR]... [--keep] TREE -- COMMAND...
+usage: local-fleet [--workers N] [--dir DIR] [--toolchain DIR]... [--shared-worker-store] [--keep] TREE -- COMMAND...
 
 TREE      a holbuild checkout with bin/holbuild built
 --workers workers to start (default 4)
@@ -26,6 +26,8 @@ TREE      a holbuild checkout with bin/holbuild built
           use without building it; repeatable. Its hol/ tree is used in place (HOL
           bakes its absolute paths in) and never written; the entry's locks,
           last-used marker and analysers stay private to the fleet
+--shared-worker-store
+          share proof checkpoints and blobs between slots of the same test host
 --keep    keep the caches and database when done (logs and tables are always kept)
 
 COMMAND runs in its own process group with LOCAL_FLEET_URL (the coordinator),
@@ -43,12 +45,13 @@ Needs initdb, pg_ctl, createdb and psql on PATH, and uv.
 EOF
 }
 
-workers=4 dir= keep=0 toolchains=()
+workers=4 dir= keep=0 shared_worker_store=0 toolchains=()
 while (($#)); do
   case $1 in
     --workers) workers=${2:?--workers needs a number}; shift 2 ;;
     --dir) dir=${2:?--dir needs a directory}; shift 2 ;;
     --toolchain) toolchains+=("${2:?--toolchain needs a directory}"); shift 2 ;;
+    --shared-worker-store) shared_worker_store=1; shift ;;
     --keep) keep=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) usage >&2; exit 2 ;;
@@ -112,7 +115,7 @@ done
 for c in client-cache $(seq -f worker-cache-%g "$workers"); do
   mkdir -p "$dir/$c"
   ln -sfn "$dir/hol-toolchains" "$dir/$c/hol-toolchains"
-  if [[ $c == worker-cache-* ]]; then
+  if [[ $shared_worker_store == 1 && $c == worker-cache-* ]]; then
     # Workers advertise one host, so saved proof points and inline specs must be readable on all its slots.
     mkdir -p "$dir/worker-store/"{checkpoint-store,blobs}
     for shared in checkpoint-store blobs; do

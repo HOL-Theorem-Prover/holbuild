@@ -545,7 +545,7 @@ fun write_truncated_log src dst scan_bounds =
                 val tail_start = Position.max (total - limit, Position.min (trailer_start, total - half))
                 val room = limit - (total - tail_start)
                 val stop = Position.min (primary_end, tail_start)
-                val start = Position.max (0, stop - Position.min (room, half))
+                val start = Position.max (0, stop - room)
                 val head_end = Position.min (head, Position.min (start, room - (stop - start)))
               in
                 List.filter (fn (first, last) => first < last)

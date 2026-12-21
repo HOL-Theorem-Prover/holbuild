@@ -33,7 +33,7 @@ from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 from remote_exec.call_work import CallClaim
 from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, DepsHeapReport, Result, WorkerKind
 
-from . import records, sql
+from . import call_queries, records, sql
 from .build_scan import BuildScanProgress
 from .call_notifications import CallWaiter
 from .call_protocol import (
@@ -920,7 +920,7 @@ class Coordinator:
         return None if changed is None else changed[0]
 
     async def changes(
-        self, batch_id: UUID, since: int, held_before: Collection[str] = ()
+        self, batch_id: UUID, since: int, held_before: Collection[str] = (), *, build_only: bool = False
     ) -> tuple[BatchStatus, int] | None:
         """The batch with only the actions written by transactions numbered ``since`` or later, and the ``since``
         to pass next time; ``since`` 0 gives every action. Every ready build that single-flight holds back behind
@@ -937,7 +937,7 @@ class Coordinator:
                 (
                     await conn.execute(
                         sa.text(
-                            "SELECT state, failure, CAST(pg_snapshot_xmin(pg_current_snapshot()) AS text) AS xmin "
+                            "SELECT state, failure, check_mark, CAST(pg_snapshot_xmin(pg_current_snapshot()) AS text) AS xmin "
                             "FROM batches WHERE id = :id"
                         ),
                         {"id": batch_id},
@@ -949,6 +949,8 @@ class Coordinator:
             if batch_row is None:
                 return None
             batch = records.BatchSnapshot.model_validate(batch_row)
+            if build_only and batch.check_mark in (call_queries.ACTIVE, call_queries.COLLECTED):
+                return None
             rows = (await conn.execute(sql.CHANGED_ACTIONS, {"batch_id": batch_id, "since": str(since)})).mappings()
             actions = [ACTION_STATUS.validate_python(dict(row)) for row in rows]
             held: dict[str, records.HeldAction] = {}

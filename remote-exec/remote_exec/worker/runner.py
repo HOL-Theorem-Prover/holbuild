@@ -794,6 +794,10 @@ def _post_scan_frames(result: str, seq: int, lease: Lease, claim: Claim, memory:
             try:
                 status = lease.coordinator.build_frame(claim, seq, proof_source, kind, content, timeout)
             except COORDINATOR_ERRORS as error:
+                if os.path.exists(result) or memory.process.poll() is not None:
+                    print(f"build scan frame {seq} could not be posted ({error}); reporting the result",
+                          file=sys.stderr)
+                    return seq
                 delay = COMPLETE_RETRY_DELAYS[retry]
                 retry = min(retry + 1, len(COMPLETE_RETRY_DELAYS) - 1)
                 print(f"build scan frame {seq} could not be posted ({error}), retrying", file=sys.stderr)

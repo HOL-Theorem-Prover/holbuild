@@ -266,6 +266,7 @@ An ordinary build submitted with `--scan-failures SECONDS` uses the same
 failure scan and point kinds as an edit. Its client follows
 `GET /v1/batches/{batch_id}/follow?cursor=N`, beginning at zero. The
 ordinary action and terminal batch records retain their existing format.
+Call IDs use the call follow endpoint instead.
 Each additional `scan-frame` record carries the batch-wide `cursor`,
 `input_key`, `attempt_token`, attempt-local `seq` and `progress` object.
 `progress.source` contains the worker's exact `file` and `deps` digests.
@@ -286,7 +287,8 @@ completion of the same checkout and theory makes a registered point stale.
 A lost or unregistered later scan point cannot be replayed. The solver
 receives the same provenance as for a scanned edit.
 
-The terminal failed action and its log still provide the build verdict.
+The terminal failed action and its log still provide the build verdict,
+including when an unavailable frame endpoint prevented live delivery.
 Batches without the option use the ordinary `/events` stream and ordinary
 call admission.
 

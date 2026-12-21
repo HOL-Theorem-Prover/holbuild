@@ -140,6 +140,11 @@ while [ "$#" -gt 0 ]; do
   fi
   # HOLBUILD_FAKE_RENAME_AFTER: write the result's temporary file that many seconds before renaming it
   if [ "$1" = --result ]; then
+    if [ -n "$HOLBUILD_FAKE_SCAN_FRAME" ]; then
+      printf '%s' "$HOLBUILD_FAKE_SCAN_FRAME" > "$2.scan-0.tmp"
+      mv "$2.scan-0.tmp" "$2.scan-0"
+      sleep 0.2
+    fi
     printf '%s' "${{HOLBUILD_FAKE_RECORD:-{RECORD}}}" > "$2.tmp"
     [ -z "$HOLBUILD_FAKE_RENAME_AFTER" ] || sleep "$HOLBUILD_FAKE_RENAME_AFTER"
     mv "$2.tmp" "$2"
@@ -340,6 +345,31 @@ def run_default_action(tmp_path: Path, server: Server) -> bool:
         Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
         Protection(None, None), claim(), Phases(),
     )
+
+
+def test_scanning_build_reports_result_when_frame_endpoint_is_unavailable(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stage_release(tmp_path, server, "0.15.92")
+    server.specs[SPEC] += "option scan-failures=5\n"
+    server.build_frame_status = 503
+    record = RECORD.replace("status=built\n", "status=failed\nfailure=proof\n")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
+    monkeypatch.setenv("HOLBUILD_FAKE_SCAN_FRAME", f"edit-failure\t{'a' * 64}\t{'b' * 64}\t{{}}")
+    # Let an unbounded retry eventually escape so a regression fails instead of hanging the suite.
+    recovery = threading.Timer(15, lambda: setattr(server, "build_frame_status", 200))
+    recovery.start()
+    try:
+        run_one(
+            Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), replace(claim(), batch_id="scan-batch"), Phases(),
+        )
+        assert server.completed == [record]
+        assert server.build_frame_posts > 0 and server.build_frame_status == 503
+    finally:
+        recovery.cancel()
+        recovery.join()
 
 
 @contextlib.contextmanager

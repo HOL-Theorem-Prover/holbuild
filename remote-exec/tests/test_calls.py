@@ -2010,6 +2010,16 @@ async def test_quiet_follow_uses_the_keepalive_interval(
             assert await anext(stream) is None
 
 
+async def test_build_follow_rejects_call_ids_with_retained_frames(http, point) -> None:
+    call_id = await start_call(http, point.request("build-follow"))
+    attempt = await take_call(http, call_id)
+    (await send_frame(http, call_id, attempt, 0)).raise_for_status()
+    (await finish(http, call_id, attempt)).raise_for_status()
+    assert (await http.get(f"/v1/batches/{call_id}/follow", headers=CLIENT)).status_code == 404
+    (await collect(http, call_id, 1)).raise_for_status()
+    assert (await http.get(f"/v1/batches/{call_id}/follow", headers=CLIENT)).status_code == 404
+
+
 @pytest.mark.parametrize("previous_image", [False, True], ids=["expiry", "rollback-expiry"])
 async def test_invocation_retries_join_and_frames_survive_expired_and_replaced_attempts(
     http, replica, point, coordinator: Coordinator, previous_image: bool

@@ -1,4 +1,4 @@
-"""Run with remote-exec/local-fleet --workers 2 and a seeded HOL toolchain."""
+"""Run with local-fleet --workers 2 --shared-worker-store and a seeded HOL toolchain."""
 
 import hashlib
 import json
@@ -403,6 +403,11 @@ timing_row = "holbuild proof-execution\t1\t1\t1000000000000000000\t1000000000000
 timing_count = 400 * 1024
 source.write_text(
     source.read_text()
+    .replace("noise 640", "noise 160")
+    .replace(
+        'FAIL_TAC "first large-log failure"',
+        r'FAIL_TAC ("first large-log failure\n" ^ String.concat (List.tabulate (416, fn _ => chunk)))',
+    )
     + r"""
 val _ =
   let
@@ -444,6 +449,7 @@ uploaded = subprocess.check_output(
 )
 assert (24 << 20) < len(timing_row) * timing_count < (47 << 20)
 assert uploaded.count(timing_row.encode()) == timing_count
+assert b"holbuild failed theorem: first\n" in uploaded and b"first large-log failure" in uploaded
 assert b"holbuild proof-executions-v1\t" in uploaded and b"holbuild proof-executions-end\n" in uploaded
 assert b"holbuild probe-points:" in uploaded and b"holbuild probe-points-end" in uploaded
 assert len(uploaded) <= (64 << 20) + 512

@@ -1594,7 +1594,9 @@ posting the action result. The body contains `source` with exact file and
 dependency digests and `frame` with the existing call frame encoding.
 The coordinator validates the live build lease, retains the frame in the
 batch's cursor order and announces it to followers on every replica.
-Workers can retry a frame at the same sequence number.
+Workers can retry a frame at the same sequence number. If a frame post
+keeps failing when the driver finishes or writes its result, the worker
+reports the terminal result without waiting further for the progress stream.
 
 Opted-in clients use `/v1/batches/{batch_id}/follow?cursor=N` for ordinary
 action and batch records plus the retained scan frames. A point-ready
@@ -1627,8 +1629,9 @@ on `PATH`; password authentication, since other accounts can reach its port),
 that checkout's coordinator, the test suite's cache server
 (`tests/fixtures/remote_cache_server.py`, which takes only requests carrying a
 generated credential, for the same reason) and N workers, each with its own
-action cache root and a shared blob and checkpoint store for the common
-host. Their baked-releases root holds the checkout under its own version. An
+cache. With `--shared-worker-store`, the workers also share the common host's
+blob and checkpoint store, as needed for calls at running build scan points.
+Their baked-releases root holds the checkout under its own version. An
 action runs the checkout's holbuild when the client that submitted it is that
 checkout's `bin/holbuild`, as `holbuild` on the command's `PATH` is; a client of
 another version makes the workers fetch and build that release. The command runs in a process group of its own with `LOCAL_FLEET_URL`,

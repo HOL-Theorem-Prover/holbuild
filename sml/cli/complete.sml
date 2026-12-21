@@ -34,7 +34,7 @@ val build_cache_flags =
    "--emit-output-hashes", "--warn-unreachable", "--trknl", "--probes-may-follow", "--goal-differences"]
 val build_cache_valued =
   [("--proof-scope", Words ["root", "all"]), ("--tactic-timeout", Nothing), ("--heavy-tactic-timeout", Nothing),
-   ("--checkpoint-seconds", Nothing),
+   ("--checkpoint-seconds", Nothing), ("--scan-failures", Nothing),
    ("--tool-cache", Nothing), ("--scratch-input", Nothing)]
 
 val theory_run_flags = HolbuildCliOptions.theory_run_flags
@@ -93,7 +93,7 @@ fun command name : command =
     | "cache" => {flags = [], valued = [], operands = Nothing}
     | "exec-action" =>
         {flags = ["--share-heaps", "--share-deps-heap", "--sweep-only", "--last-host", "--answer-before-upload",
-                   "--cone-records", "--inline-log"],
+                   "--cone-records", "--inline-log", "--scan-frames"],
          valued = [("--cache-limit-gb", Nothing), ("--cache-reserve-gb", Nothing), ("--cache-min-free-gb", Nothing),
                    ("--result", Nothing), ("--spec-file", Nothing), ("--blob-file", Nothing), ("--ahead-parent", Nothing),
                    ("--ahead-wait-seconds", Nothing), ("--checkout", Nothing)],
