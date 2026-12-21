@@ -219,10 +219,20 @@ expect_failure "$tmpdir/standalone-fresh.log" "changed statement"
 require_no_grep 'from: failed-prefix checkpoint' "$tmpdir/standalone-fresh.log"
 [[ "$(parent_heap "$checkpoint")" = "$base" && ! -e "$spine" ]]
 
-write_standalone 'T /\ T' 'CONJ_TAC >> ALL_TAC >> FAIL_TAC "advance after fallback"'
+# Block hard-link creation and check that the advance still replaces the seed.
+seed_steps=$(step_count)
+mkdir "$spine"
+touch "$spine/blocker"
+write_standalone 'T /\ T' 'CONJ_TAC >> ALL_TAC >> FAIL_TAC "advance with blocked spine"'
+expect_failure "$tmpdir/standalone-blocked.log" "advance with blocked spine"
+[[ "$(parent_heap "$checkpoint")" = "$base" && "$(step_count)" -gt "$seed_steps" ]]
+rm "$spine/blocker"
+rmdir "$spine"
+
+write_standalone 'T /\ T' 'CONJ_TAC >> ALL_TAC >> ALL_TAC >> FAIL_TAC "advance after fallback"'
 expect_failure "$tmpdir/standalone-reseed.log" "advance after fallback"
 [[ "$(parent_heap "$checkpoint")" = "$spine" ]]
-write_standalone 'T /\ T' 'CONJ_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH'
+write_standalone 'T /\ T' 'CONJ_TAC >> ALL_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH'
 (cd "$project" && "$HOLBUILD_BIN" build "$target") >"$tmpdir/standalone-pass.log" 2>&1
 require_grep "from: failed-prefix checkpoint in standalone" "$tmpdir/standalone-pass.log"
 [[ ! -e "$checkpoint" && ! -e "$spine" ]]

@@ -1095,7 +1095,7 @@ fun remove_unused_failed_prefix_spine path =
    keep its inode under a second name and make the advance its child. The
    child's header must use that second name before we replace the original.
    Stage the heap and sidecars so the old .ok goes first and the new .ok last. *)
-fun advance_failed_prefix_checkpoint path ok_text marker {depth, retain_parent} =
+fun advance_failed_prefix_checkpoint path ok_text marker {sibling_depth, retain_parent} =
   let
     val new = path ^ ".new"
     val spine = failed_prefix_spine path
@@ -1113,12 +1113,14 @@ fun advance_failed_prefix_checkpoint path ok_text marker {depth, retain_parent} 
     (discard_new ();
      let val (meta_text, prefix_text) = failed_prefix_texts ()
          val meta_text = with_timeout_marker marker meta_text
-         val _ = if retain_parent then (remove spine; Posix.FileSys.link {old = path, new = spine}) else ()
+         val retained = retain_parent andalso
+           (remove spine; (Posix.FileSys.link {old = path, new = spine}; true) handle OS.SysErr _ => false)
+         val depth = if retained then sibling_depth + 1 else sibling_depth
      in
        save_checkpoint "failed_prefix" false new ok_text depth;
        (* save_checkpoint drops the checkpoint on an I/O failure; then no .ok. *)
        if exists (new ^ ".ok") then
-         ((if retain_parent then PolyML.SaveState.renameParent {child = new, newParent = spine} else ());
+         ((if retained then PolyML.SaveState.renameParent {child = new, newParent = spine} else ());
           HolbuildCheckpointSaveRuntime.write_text_atomically (new ^ ".meta") meta_text;
           HolbuildCheckpointSaveRuntime.write_text_atomically (new ^ ".prefix") prefix_text;
           install ())
@@ -1172,7 +1174,7 @@ fun save_failed_prefix_checkpoint e =
                      | _ => false)
               in
                 advance_failed_prefix_checkpoint failed_prefix_path failed_prefix_ok marker
-                  {depth = if retain_parent then depth else prefix_depth (depth - 1), retain_parent = retain_parent}
+                  {sibling_depth = prefix_depth (depth - 1), retain_parent = retain_parent}
               end
             fun save_repl depth =
               if kind = "termination" then

@@ -1072,6 +1072,7 @@ expect_exec_action u-advance 1 "status=failed" "failure=proof"
 resumed u-advance "failed-prefix checkpoint in u2" "standalone failed_prefix checkpoint"
 require_grep '^deps-heap=remote$' "$tmpdir/u-advance.result"
 standalone_spine=$(awk '$2 == "spine" { print }' "$standalone")
+standalone_first_leaf=$(awk '$2 == "leaf" { print $1 }' "$standalone")
 [[ "$standalone_spine" == "$standalone_seed spine "* ]] || {
   echo "u-advance did not share the original standalone heap as its only spine" >&2; exit 1; }
 [[ "$(grep -cx "$standalone_key" "$tmpdir/control/no-cache-gets")" -ge 1 ]] || {
@@ -1099,6 +1100,8 @@ expect_exec_action u-second 1 "status=failed" "failure=proof"
 resumed u-second "failed-prefix checkpoint in u2" "standalone failed_prefix checkpoint"
 [[ "$(restored_steps u-second)" == "$u_repeat_steps" ]]
 [[ "$(awk '$2 == "spine" { print }' "$standalone")" == "$standalone_spine" ]]
+standalone_second_leaf=$(awk '$2 == "leaf" { print $1 }' "$standalone")
+[[ -n "$standalone_second_leaf" && "$standalone_second_leaf" != "$standalone_first_leaf" ]]
 
 # A proof that timed out from a shared failed prefix is not resumed from it
 # again with the same inputs, on any worker; an edited proof still is.

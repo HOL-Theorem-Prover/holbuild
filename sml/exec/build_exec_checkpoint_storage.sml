@@ -106,8 +106,11 @@ fun theorem_checkpoints_for_deps_root base deps_key =
 fun declaration_checkpoints_for_deps_root base deps_key =
   Path.concat(base ^ ".decls", deps_key)
 
+fun remove_checkpoint_tree strict =
+  HolbuildCheckpointStore.remove_tree {restore_access = false, strict = strict}
+
 fun remove_theorem_checkpoints_for_deps base deps_key =
-  Base.remove_tree (theorem_checkpoints_for_deps_root base deps_key)
+  remove_checkpoint_tree false (theorem_checkpoints_for_deps_root base deps_key)
 
 fun remove_declaration_checkpoints_for_deps base deps_key =
   Base.remove_tree (declaration_checkpoints_for_deps_root base deps_key)
@@ -480,7 +483,7 @@ fun remove_deps_checkpoint_family base deps_key deps_loaded =
 
 fun remove_checkpoint_family base =
   with_unlinked_store_eviction (base_deps_loaded_paths base) (fn () =>
-    Base.remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"])
+    List.app (remove_checkpoint_tree false) [base ^ ".theorems", base ^ ".decls", base ^ ".deps"])
 
 fun contains_failed_prefix_ok path =
   if not (path_exists path) then false
@@ -592,10 +595,9 @@ fun checkpoint_family_artifact_roots base =
 
 fun remove_checkpoint_family_base_without_store_eviction strict base =
   let
-    val remove_tree = if strict then HolbuildRemoveTree.remove_strict else Base.remove_tree
     val remove_file = if strict then HolbuildRemoveTree.strict Base.remove_file else Base.remove_file
   in
-    List.app remove_tree (checkpoint_family_dirs base);
+    List.app (remove_checkpoint_tree strict) (checkpoint_family_dirs base);
     HolbuildCheckpointStore.remove_checkpoint_with remove_file base
   end
 

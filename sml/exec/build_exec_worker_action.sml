@@ -306,8 +306,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
           map (fn name => OS.Path.concat (dir, name))
               (HolbuildBuildPlan.list_dir dir handle HolbuildBuildPlan.Error _ => [])
       in
+        HolbuildCheckpointStore.remove_tree {restore_access = true, strict = strict} checkpoint_root;
         List.app (if strict then HolbuildRemoveTree.remove_untrusted_strict else HolbuildRemoveTree.remove_untrusted)
-          (checkpoint_root :: ahead_staging :: outline_staging :: outline_snapshot ::
+          (ahead_staging :: outline_staging :: outline_snapshot ::
            List.filter (fn path => not (List.exists (fn k => k = path) kept)) (entries root @ entries holbuild))
       end
     fun reset_build_dirs () =
