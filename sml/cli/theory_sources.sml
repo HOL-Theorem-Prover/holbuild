@@ -55,7 +55,7 @@ struct
 
   fun uncredentialed url = HolbuildRemoteCacheConfig.node_identity url = url
 
-  fun package roots pkg =
+  fun package (roots as {root, holdir}) pkg =
     let
       val provenance = HolbuildProject.package_provenance pkg
       val name = case Provenance.origin provenance of
@@ -65,8 +65,14 @@ struct
         if uncredentialed declared andalso uncredentialed retrieval
         then Git {name = name, git = retrieval, rev = rev}
         else Unsupported
-      val portable_root = (ignore (encode roots (HolbuildProject.package_root pkg)); true)
+      val package_root = HolbuildProject.package_root pkg
+      val portable_root = (ignore (encode roots package_root); true)
                           handle Invalid _ => false
+      fun portable_override () =
+        let val real = OS.FileSys.realPath
+            val physical = {root = real root, holdir = if holdir = "" then "" else real holdir}
+        in (ignore (encode physical (real package_root)); true) end
+        handle Invalid _ => false | OS.SysErr _ => false
     in
       if not portable_root orelse not (null (HolbuildProject.package_generators pkg)) then Unsupported
       else case Provenance.snapshot provenance of
@@ -74,6 +80,8 @@ struct
             (case Provenance.retrieval provenance of
                  Provenance.DeclaredGitRetrieval {git = retrieval} => git declared retrieval rev
                | Provenance.AlternateGitRetrieval {retrieval_git, ...} => git declared retrieval_git rev
+               | Provenance.TrustedPathRetrieval _ =>
+                   if uncredentialed declared andalso portable_override () then Local else Unsupported
                | _ => if uncredentialed declared then Local else Unsupported)
         | Provenance.ToolchainSnapshot {git, ...} => if uncredentialed git then Local else Unsupported
         | Provenance.WorkingTreeSnapshot => Local

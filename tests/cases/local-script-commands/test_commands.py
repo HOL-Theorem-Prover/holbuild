@@ -130,6 +130,11 @@ assert not context.exists()
 assert key == run(script, "cached", control=True, skip=True)
 assert (context / "result").read_text() == "staged bytes\n"
 
+long_output = "x" * 250
+Path("long-output.sml").write_text(Path("run.sml").read_text().replace('"result"', f'"{long_output}"'))
+run(["--script", "long-output.sml", "--support", "support.txt", "--output", long_output], "done")
+assert (context / long_output).read_text() == "staged bytes\n"
+
 held = tmp / "held"
 held.write_text(key + "\n")
 assert key == run([*script, "--held", str(held)], "held", control=False, root=tmp / "cold", skip=True)

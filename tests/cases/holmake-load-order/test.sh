@@ -94,12 +94,13 @@ from = "hol"
 path = "."
 manifest = "shims/holexamples.toml"
 TOML
+ln -s "$zdep" "$project/zdep-source"
 cat > "$project/.holconfig.toml" <<'TOML'
 [overrides.dep]
 path = "../dep"
 
 [overrides.zdep]
-path = "../zdep"
+path = "zdep-source"
 TOML
 cat > "$project/shims/holexamples.toml" <<'TOML'
 [holbuild]

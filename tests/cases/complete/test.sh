@@ -103,6 +103,12 @@ complete "$outside" run-theory-keys run-theory --input
 expect run-theory-keys --input-key
 complete "$outside" run-theory-control run-theory --control
 expect run-theory-control --control-fd
+complete "$outside" run-theory-cone-dir run-theory --cone-index-dir cones --write-cone-index --fo
+expect run-theory-cone-dir --force=theory
+complete "$outside" run-theory-cone-dir-joined run-theory --write-cone-index --cone-index-dir=cones --fo
+expect run-theory-cone-dir-joined --force=theory
+complete "$outside" run-theory-cone-path run-theory --write-cone-index cones --fo
+expect run-theory-cone-path --force=theory
 complete "$outside" run-theory-late-parent run-theory --late
 expect run-theory-late-parent --late-parent
 

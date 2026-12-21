@@ -126,6 +126,18 @@ fun select_command "call" words =
         else build
       end
       handle HolbuildCliOptions.Error _ => command "build")
+  | select_command "run-theory" words =
+      let
+        val selected as {flags, valued, operands} = command "run-theory"
+        val directory = List.exists (fn word => word = "--cone-index-dir" orelse
+                                     String.isPrefix "--cone-index-dir=" word) words
+      in
+        if directory then
+          {flags = "--write-cone-index" :: flags,
+           valued = List.filter (fn (name, _) => name <> "--write-cone-index") valued,
+           operands = operands}
+        else selected
+      end
   | select_command word _ =
       command (if List.exists (fn name => name = word) HolbuildNames.command_names
                then word else "build")

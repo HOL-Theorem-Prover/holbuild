@@ -82,7 +82,7 @@ fun copy_binary src dst =
 fun link_or_copy_file src dst =
   let
     val _ = ensure_parent dst
-    val tmp = temp_near dst
+    val tmp = temp_near (Path.concat (Path.dir dst, "object"))
     fun install () =
       ((if HolbuildActionSandbox.active () then copy_binary src tmp
         else (Posix.FileSys.link {old = src, new = tmp}

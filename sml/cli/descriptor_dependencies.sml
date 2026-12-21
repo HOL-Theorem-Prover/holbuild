@@ -54,7 +54,8 @@ struct
                                   ((source_file, hash) :: library_inputs))
       fun verify_source (key, logical, file, expected) =
         let
-          val stamp = Stat.regular_ident file
+          val started = Time.toNanoseconds (Time.now ())
+          val stamp = Option.mapPartial (Option.filter (not o Stat.racy_at started)) (Stat.regular_ident file)
           val actual = HolbuildFileUtil.hash_regular file
               handle IO.Io _ => missing key ("library input is unavailable: " ^ logical)
         in

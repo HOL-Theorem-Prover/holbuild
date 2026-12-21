@@ -155,10 +155,10 @@ array. Ordered text lists index the shared
 array, whose entries contain string indices. Decode a node's record key
 and ordered library keys before looking up source records. Use those
 records' source and extra input paths to stage the theory. Paths within
-the source root are relative to it. External paths are absolute.
-Sources supplied by the HOL toolchain have
-.B facts
-set to JSON null.
+the source root are relative to it. Paths within the HOL installation
+start with
+.BR $HOLDIR/ .
+Other external paths are absolute.
 The shared
 .B load_index
 contains the module and output-owner tables referenced by descriptors.
@@ -233,7 +233,9 @@ read a JSON slice of a plan with the same options and selectors. Supply
 .B config_environment
 and
 .B toolchain
-from the base plan. A plan whose machine fields contain non-UTF-8 bytes has
+from the base plan. Include
+.B plan_deps_key
+when writing a dependency table overlay. A plan whose machine fields contain non-UTF-8 bytes has
 .B slice_compatible
 set to false. Slice planning returns a typed fallback for such a plan.
 Supply the complete snapshot diff as

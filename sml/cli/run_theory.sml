@@ -776,7 +776,8 @@ local
               let
                 fun drop () = (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
                 fun retain () =
-                  if !Actions.discarded_deps_heap then () else Session.retain dependency_heap
+                  if !Actions.discarded_deps_heap orelse !verdict = AwaitingVerdict
+                  then () else Session.retain dependency_heap
                   handle IO.Io _ => () | OS.SysErr _ => ()
                        | Base.Error msg => Base.warn msg | HolbuildFileLock.Error msg => Base.warn msg
               in (retain () before drop ()) handle e => (drop (); raise e) end
