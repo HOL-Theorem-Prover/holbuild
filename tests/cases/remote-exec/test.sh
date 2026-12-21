@@ -2330,15 +2330,15 @@ rm "$state/$batch.events"
 # reported the action, marks it. Preserve the first log unless another
 # execution replaces it, including when that execution has no hash.
 stopped_b_sha=$(seed_worker_log "$tmpdir/stopped-target.log" "the partial log from B's stopped retry")
-for stop in cancelled deadline; do
+for stop in cancelled deadline disconnected; do
   failure=null
   expected=1
-  if [[ $stop == deadline ]]; then failure='"deadline"'; expected=75; fi
+  if [[ $stop != cancelled ]]; then failure='"deadline"'; expected=75; fi
   {
     record_action "$key" rxf:BTheory cancelled "$failure" "$stopped_b_sha"
     if [[ $stop == deadline ]]; then
       printf '%s\n' '{"type":"batch","state":"failed","failure":"deadline: still running after 12 h"}'
-    else
+    elif [[ $stop == cancelled ]]; then
       printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
     fi
   } > "$state/$batch.events"
@@ -2351,7 +2351,7 @@ for stop in cancelled deadline; do
 done
 rm "$state/$batch.events"
 
-for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "late-observed cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "late-deadline cancelled deadline" "refused done refused" "evicted failed refused" "export-error done export-error" "prepare-error done prepare-error" "marked-refused done refused" "marked-export-error done export-error"; do
+for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "late-observed cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "late-deadline cancelled deadline" "disconnected done disconnected" "refused done refused" "evicted failed refused" "export-error done export-error" "prepare-error done prepare-error" "marked-refused done refused" "marked-export-error done export-error"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   {
@@ -2377,11 +2377,11 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       cached) record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' ;;
       unlogged) record_action "$key" rxf:BTheory done null "" ;;
       hashless) record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}' ;;
-      deadline) record_action "$key" rxf:BTheory cancelled '"deadline"' "$stopped_b_sha" ;;
+      deadline|disconnected) record_action "$key" rxf:BTheory cancelled '"deadline"' "$stopped_b_sha" ;;
     esac
     if [[ $second == deadline ]]; then
       printf '%s\n' '{"type": "batch", "state": "failed", "failure": "deadline: still running after 12 h"}'
-    else
+    elif [[ $second != disconnected ]]; then
       printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
     fi
   } > "$state/b$((n + 2)).events"
@@ -2406,7 +2406,7 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
   if [[ $name == late-deadline || $name == marked-* ]]; then flags+=(--probes-may-follow); fi
   if [[ $name != marked-export-error ]]; then flags+=(--remote-only); fi
   case $second in
-    hashless|deadline) expected=75 ;;
+    hashless|deadline|disconnected) expected=75 ;;
     refused)
       printf 'touch %q\nrm %q\n' "$state/refuse" "$state/on-submit" > "$state/on-submit"
       expected=75
@@ -2423,6 +2423,7 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
   esac
   if [[ $name == marked-* ]]; then expected=1; fi
   rm -f "$local_log"
+  rm -f "$project/.holbuild/logs/remote/$stopped_b_sha.log"
   HOLBUILD_ECHO_CHILD_LOGS=1 run "resubmitted-$name" "$expected" --json build --remote-exec "$coordinator" "${flags[@]}" BTheory
   rm "$state/b$((n + 1)).events" "$state/b$((n + 2)).events"
   require_grep "resubmitting" "$tmpdir/resubmitted-$name.log"
@@ -2437,7 +2438,7 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       require_no_file "$local_log"
       continue
       ;;
-    deadline)
+    deadline|disconnected)
       require_grep "the partial log from B's stopped retry" "$tmpdir/resubmitted-$name.log"
       if [[ $name == late-deadline ]]; then
         cmp "$tmpdir/stopped-target.log" "$local_log"
@@ -2476,6 +2477,33 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
   fi
   if [[ $expected == 0 ]]; then remote_json "resubmitted-$name" "${marked:-}" ${marked:+"$local_log"}; fi
 done
+
+# A refused replacement must report the independent worker failure before
+# reporting the completed target's missing required log.
+write_action_theorem "$project" Side bool side_thm 'ACCEPT_TAC TRUTH'
+failed_side_sha=$(seed_worker_log "$tmpdir/failed-side.log" "the independent worker failure")
+n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+first_batch=b$((n + 1))
+{
+  record_action "$key" rxf:BTheory done null "" '{"rebuilt":1}'
+  record_action SIDE_KEY rxf:SideTheory failed '"memory"' "$failed_side_sha" '{"rebuilt":0}'
+  printf '{"type":"batch","state":"failed","failure":"resubmit: an action is still missing theory %s after 3 attempts"}\n' "$key"
+} > "$state/refused-with-failure.events"
+cat > "$state/on-submit" <<SH
+set -eu
+side_key=\$(awk '\$1 == "action" && \$5 == "rxf:SideTheory" { print \$2 }' "$state/$first_batch.batch")
+test -n "\$side_key"
+sed "s/SIDE_KEY/\$side_key/" "$state/refused-with-failure.events" > "$state/$first_batch.events"
+touch "$state/refuse"
+rm "$state/on-submit"
+SH
+run marked-refused-with-failure 1 --json build --remote-exec "$coordinator" --remote-only \
+  --force=theory --probes-may-follow BTheory SideTheory
+rm "$state/refuse" "$state/$first_batch.events" "$project/src/SideScript.sml"
+require_grep 'resubmitting' "$tmpdir/marked-refused-with-failure.log"
+require_grep 'reported no log hash for required theory rxf:BTheory' "$tmpdir/marked-refused-with-failure.log"
+require_grep_count 1 '"event":"node_failed".*"target":"SideTheory".*"kind":"memory"' "$tmpdir/marked-refused-with-failure.log"
+cmp "$tmpdir/failed-side.log" "$project/.holbuild/logs/current/rxf/SideTheory/build.log"
 
 # Two revoked attempts can upload their logs after their own streams ended.
 # The later upload should replace the first partial log after a cache hit.

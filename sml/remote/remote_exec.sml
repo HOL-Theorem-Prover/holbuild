@@ -33,8 +33,8 @@ datatype outcome = Done
                  | Cancelled of action_failure list * action_failure list
                    (* someone cancelled the batch: its stopped actions with a
                       worker log, and the actions that had failed before *)
-                 | Unfollowable of string (* the coordinator won't stream it; it may still run *)
-                 | Unreachable of string  (* the coordinator couldn't be asked *)
+                 | Unfollowable of string * action_failure list (* the coordinator won't stream it; it may still run *)
+                 | Unreachable of string * action_failure list  (* the coordinator couldn't be asked *)
 
 (* How many of a batch's actions are done, of how many, as its events last
    said. *)
@@ -548,6 +548,7 @@ fun follow report_events scan_sources accept_completion url batch_id (on_change 
               | SOME earlier => action ("cancelled after an attempt that failed (" ^ earlier ^ "); the log below may be that attempt's")
           end
       | stopped_action _ = NONE
+    fun stopped_actions () = ordered_actions stopped_action
     (* A line cut off by a dropped connection, perhaps with curl's error
        after it, is no event. *)
     fun complete line = Substring.isSuffix "}" (Substring.dropr Char.isSpace (Substring.full line))
@@ -705,7 +706,7 @@ fun follow report_events scan_sources accept_completion url batch_id (on_change 
             outcome :=
               SOME (case json_string_field "state" line of
                         SOME "done" => Done
-                      | SOME "cancelled" => Cancelled (ordered_actions stopped_action, failed_actions false)
+                      | SOME "cancelled" => Cancelled (stopped_actions (), failed_actions false)
                       | SOME state =>
                           Failed (state ^ (case json_string_field "failure" line of
                                                SOME failure => ": " ^ failure
@@ -746,16 +747,16 @@ fun follow report_events scan_sources accept_completion url batch_id (on_change 
         case !outcome of
             SOME outcome => outcome
           | NONE =>
-              if not broken then Unfollowable ("can't be followed (HTTP " ^ Int.toString status ^ "): " ^ text)
+              if not broken then Unfollowable ("can't be followed (HTTP " ^ Int.toString status ^ "): " ^ text, stopped_actions ())
               else if !changed then again 1 (retry_delays_seconds ())
               else
                 case delays of
-                    [] => Unreachable reason
+                    [] => Unreachable (reason, stopped_actions ())
                   | delay :: rest => again delay rest
       end
     val outcome = attach (retry_delays_seconds ())
       handle HolbuildSpawn.StreamLaunchFailed reason =>
-               Unreachable ("could not open the event stream for batch " ^ batch_id ^ ": " ^ reason)
+               Unreachable ("could not open the event stream for batch " ^ batch_id ^ ": " ^ reason, stopped_actions ())
            | e => (!command_follow (batch_id, followed_at, Time.now ()); raise e)
     val _ = !command_follow (batch_id, followed_at, Time.now ())
     val skipped = ordered_actions (fn (key, (state, reason, _, _)) =>

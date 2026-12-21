@@ -235,12 +235,12 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
                       (batch_deadline := String.isPrefix "failed: deadline:" reason;
                        stopped := SOME (batch ^ " " ^ reason, true))
                   | HolbuildRemoteExec.Cancelled _ => stopped := SOME (batch ^ " cancelled", false)
-                  | HolbuildRemoteExec.Unfollowable reason =>
+                  | HolbuildRemoteExec.Unfollowable (reason, _) =>
                       stopped := SOME (batch ^ " " ^ reason ^
                                        (if HolbuildRemoteExec.cancel url batch_id then ", cancelled the batch"
                                         else ""),
                                        true)
-                  | HolbuildRemoteExec.Unreachable reason =>
+                  | HolbuildRemoteExec.Unreachable (reason, _) =>
                       stopped := SOME (reason ^ "; " ^ batch ^ " is left running", true)
               end)
       end
