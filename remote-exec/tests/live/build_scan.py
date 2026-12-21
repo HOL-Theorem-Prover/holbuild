@@ -396,15 +396,45 @@ assert log.count("holbuild failure scan stopped: end_of_file") == 1, log[-10000:
 print("truncated scan log retains first diagnostic and plain-text continuation summary", flush=True)
 
 
+large_source = source.read_text()
+
+
+def marked_scan_log() -> bytes:
+    marked = holbuild("--json", "build", "--probes-may-follow", *remote_options, capture_output=True)
+    assert marked.returncode == 1, (marked.returncode, marked.stderr[-10000:])
+    events = [json.loads(line) for line in marked.stdout.splitlines()]
+    [verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
+    assert verdict["theorem"] == "first" and verdict["scan_stop"] == "end_of_file", verdict
+    assert [row["theorem"] for row in verdict["additional_failures"]] == ["second"], verdict
+    [batch_id] = {row["batch_id"] for row in events if row["event"] == "proof_failure"}
+    [sha] = [row["log_sha256"] for row in batch_status(batch_id)["actions"] if row["log_sha256"]]
+    uploaded = subprocess.check_output(
+        [
+            "curl",
+            "-q",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--config",
+            os.environ["HOLBUILD_REMOTE_CACHE_CURL_CONFIG"],
+            f"{cache_url}/cas/{sha}",
+        ],
+        timeout=30,
+    )
+    assert b"holbuild failed theorem: first\n" in uploaded and b"first large-log failure" in uploaded
+    assert b"holbuild proof-executions-v1\t" in uploaded and b"holbuild proof-executions-end\n" in uploaded
+    assert b"holbuild probe-points:" in uploaded and b"holbuild probe-points-end" in uploaded
+    assert len(uploaded) <= (64 << 20) + 512
+    return uploaded
+
+
 # A marked scan's timing footer can be larger than half of the ordinary
 # retained tail. Seed a large valid execution sidecar, as a long timed
 # script would produce, and check the actual uploaded log.
 timing_row = "holbuild proof-execution\t1\t1\t1000000000000000000\t1000000000000000001\t0\tfinished\n"
 timing_count = 400 * 1024
 source.write_text(
-    source.read_text()
-    .replace("noise 640", "noise 160")
-    .replace(
+    large_source.replace("noise 640", "noise 160").replace(
         'FAIL_TAC "first large-log failure"',
         r'FAIL_TAC ("first large-log failure\n" ^ String.concat (List.tabulate (416, fn _ => chunk)))',
     )
@@ -426,31 +456,21 @@ val _ =
   end;
 """
 )
-marked = holbuild("--json", "build", "--probes-may-follow", *remote_options, capture_output=True)
-assert marked.returncode == 1, (marked.returncode, marked.stderr[-10000:])
-events = [json.loads(line) for line in marked.stdout.splitlines()]
-[verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
-assert verdict["theorem"] == "first" and verdict["scan_stop"] == "end_of_file", verdict
-assert [row["theorem"] for row in verdict["additional_failures"]] == ["second"], verdict
-[batch_id] = {row["batch_id"] for row in events if row["event"] == "proof_failure"}
-[sha] = [row["log_sha256"] for row in batch_status(batch_id)["actions"] if row["log_sha256"]]
-uploaded = subprocess.check_output(
-    [
-        "curl",
-        "-q",
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--config",
-        os.environ["HOLBUILD_REMOTE_CACHE_CURL_CONFIG"],
-        f"{cache_url}/cas/{sha}",
-    ],
-    timeout=30,
-)
+uploaded = marked_scan_log()
 assert (24 << 20) < len(timing_row) * timing_count < (47 << 20)
 assert uploaded.count(timing_row.encode()) == timing_count
-assert b"holbuild failed theorem: first\n" in uploaded and b"first large-log failure" in uploaded
-assert b"holbuild proof-executions-v1\t" in uploaded and b"holbuild proof-executions-end\n" in uploaded
-assert b"holbuild probe-points:" in uploaded and b"holbuild probe-points-end" in uploaded
-assert len(uploaded) <= (64 << 20) + 512
 print("oversized marked scan retains its entire timing and probe footer", flush=True)
+
+
+# The first diagnostic ends in the last 24 MiB, but its header is in
+# the middle omitted by ordinary head/tail truncation.
+source.write_text(
+    large_source.replace("noise 640", "noise 352")
+    .replace("noise 1024", "noise 320")
+    .replace(
+        'FAIL_TAC "first large-log failure"',
+        r'FAIL_TAC ("first large-log failure\n" ^ String.concat (List.tabulate (480, fn _ => chunk)))',
+    )
+)
+marked_scan_log()
+print("long first diagnostic ending in the ordinary tail retains its header", flush=True)

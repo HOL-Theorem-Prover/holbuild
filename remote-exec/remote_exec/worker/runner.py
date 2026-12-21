@@ -770,7 +770,7 @@ def _start_action(
     return _StartedAction(process, memory, result, stepped, cooperate_dir)
 
 
-def _post_scan_frames(result: str, seq: int, lease: Lease, claim: Claim, memory: ActionMemory) -> int:
+def _post_scan_frames(result: str, seq: int, lease: Lease, claim: Claim, memory: ActionMemory) -> int | None:
     drain = lease.coordinator.drain
     while not lease.check() and memory.detail is None and drain.remaining() > 0:
         path = f"{result}.scan-{seq}"
@@ -797,7 +797,7 @@ def _post_scan_frames(result: str, seq: int, lease: Lease, claim: Claim, memory:
                 if os.path.exists(result) or memory.process.poll() is not None:
                     print(f"build scan frame {seq} could not be posted ({error}); reporting the result",
                           file=sys.stderr)
-                    return seq
+                    return None
                 delay = COMPLETE_RETRY_DELAYS[retry]
                 retry = min(retry + 1, len(COMPLETE_RETRY_DELAYS) - 1)
                 print(f"build scan frame {seq} could not be posted ({error}), retrying", file=sys.stderr)
@@ -805,9 +805,11 @@ def _post_scan_frames(result: str, seq: int, lease: Lease, claim: Claim, memory:
                 continue
             if status == 409:
                 lease.lose()
-                return seq
+                return None
             if status != 200:
-                raise RuntimeError(f"coordinator refused build scan frame: HTTP {status}")
+                print(f"coordinator refused build scan frame {seq}: HTTP {status}; abandoning progress",
+                      file=sys.stderr)
+                return None
             seq += 1
             break
     return seq
@@ -834,8 +836,7 @@ def _watch_action(
     withdrawal_started = False
     # Pending keeps the action lock and the coordinator's host hold until the upload ends.
     pending = told_published = False
-    scan_seq = 0
-    scan_frames = lease.spec_head is not None and lease.spec_head.scan_failures
+    scan_seq = 0 if lease.spec_head is not None and lease.spec_head.scan_failures else None
 
     try:
         while True:
@@ -850,7 +851,7 @@ def _watch_action(
             if published_outline and os.path.exists(outline_withdrawn):
                 withdrawal_started = True
                 threading.Thread(target=lease.withdraw_outline, args=(outline_report,), daemon=True).start()
-            if scan_frames and reported is None:
+            if scan_seq is not None and reported is None:
                 scan_seq = _post_scan_frames(result, scan_seq, lease, claim, memory)
             if process.poll() is not None or memory.detail is not None:
                 break
@@ -865,7 +866,7 @@ def _watch_action(
                     )
                     outline_report.start()
                 if (record := read_result(result)) is not None:
-                    if scan_frames:
+                    if scan_seq is not None:
                         scan_seq = _post_scan_frames(result, scan_seq, lease, claim, memory)
                     now = time.monotonic()
                     if cooperate_dir is None:
@@ -949,7 +950,7 @@ def _watch_action(
     if reported is not None:
         print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
         return reported
-    if scan_frames and not lost and not drained_out:
+    if scan_seq is not None and not lost and not drained_out:
         _post_scan_frames(result, scan_seq, lease, claim, memory)
     return _late_result(
         action, claim, drain, lease, report, lost=lost or (refusal is not None and lease.check()),

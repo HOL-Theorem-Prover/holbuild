@@ -533,25 +533,22 @@ fun write_truncated_log src dst scan_bounds =
     val limit = Position.fromInt log_upload_limit
     val head = Position.fromInt log_head_bytes
     val tail = total - Position.fromInt log_tail_bytes
-    val half = Position.fromInt (log_tail_bytes div 2)
-    val ordinary = [(0, head), (tail, total)]
     val ranges =
       case scan_bounds of
           SOME {primary_end, trailer_start} =>
-            if trailer_start >= tail andalso (primary_end <= head orelse primary_end >= total - half)
-            then ordinary
-            else
-              let
-                val tail_start = Position.max (total - limit, Position.min (trailer_start, total - half))
-                val room = limit - (total - tail_start)
-                val stop = Position.min (primary_end, tail_start)
-                val start = Position.max (0, stop - room)
-                val head_end = Position.min (head, Position.min (start, room - (stop - start)))
-              in
-                List.filter (fn (first, last) => first < last)
-                  [(0, head_end), (start, stop), (tail_start, total)]
-              end
-        | NONE => ordinary
+            let
+              (* Reserve the complete trailer if it fits, then retain as much
+                 of the primary log as possible. Any spare room extends the tail. *)
+              val trailer = Position.max (total - limit, trailer_start)
+              val room = limit - (total - trailer)
+              val stop = Position.min (primary_end, trailer)
+              val start = Position.max (0, stop - room)
+              val tail_start = trailer - (room - (stop - start))
+            in
+              List.filter (fn (first, last) => first < last)
+                [(start, stop), (tail_start, total)]
+            end
+        | NONE => [(0, head), (tail, total)]
     val fd = Posix.FileSys.openf (src, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
     val out = BinIO.openOut dst
       handle e => (Posix.IO.close fd; raise e)

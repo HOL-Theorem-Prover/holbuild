@@ -35,6 +35,7 @@ class Server:
     complete_status: int = 200
     build_frame_status: int = 200
     build_frame_posts: int = 0
+    build_frame_answering: Callable[[], None] | None = None
     disconnect_complete: bool = False
     unavailable: int = 0  # how many more completes answer 502, as a proxy does while the coordinator restarts
     cut_short: bool = False  # whether /cas/ answers close the connection before the body they announce is sent
@@ -123,6 +124,8 @@ def server() -> Iterator[Server]:
                 return self.reply(200, claimed if isinstance(claimed, str) else json.dumps(asdict(claimed)))
             if self.path.startswith("/v1/build-work/") and "/frames/" in self.path:
                 state.build_frame_posts += 1
+                if state.build_frame_answering is not None:
+                    state.build_frame_answering()
                 return self.reply(state.build_frame_status, '{"cursor": 1}')
             if self.path == "/v1/work/report":
                 state.reports.append(json.loads(body))

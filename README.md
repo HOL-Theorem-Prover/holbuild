@@ -394,9 +394,11 @@ with a block of them (the line `holbuild probe-points:`, the handles, the line
 and upload that log, and the client prints the handles from the logs of the
 targets that ran and of a failed proof; a marked target whose log or block is
 missing fails the build instead of building locally. A worker keeps the first
-16 MiB and last 48 MiB of a log over 64 MiB, redistributing that space for
-a failure scan to retain the first diagnostic and the scan and proof footer.
-The proof timing rows and probe handles share a 47 MiB footer limit. The worker fails the marked action if the
+16 MiB and last 48 MiB of a log over 64 MiB. For a failure scan it
+instead reserves the scan summary and proof footer, retains as much of the
+log ending at the first failure as fits, and uses any spare room for the
+final log tail. The proof timing rows and probe handles share a 47 MiB
+footer limit. The worker fails the marked action if the
 footer would exceed that limit. A marked build refuses
 `--no-checkpoint-saves`, `--skip-proof-steps`, the tracing kernel, `--attach`
 and `--detach`, a target that is not pure and a target outside the proof scope, and fails when the analysis of a theory's proofs is unavailable.

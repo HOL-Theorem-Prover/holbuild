@@ -347,16 +347,24 @@ def run_default_action(tmp_path: Path, server: Server) -> bool:
     )
 
 
+@pytest.mark.parametrize("status", [503, 404, 422])
 def test_scanning_build_reports_result_when_frame_endpoint_is_unavailable(
-    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
     stage_release(tmp_path, server, "0.15.92")
     server.specs[SPEC] += "option scan-failures=5\n"
-    server.build_frame_status = 503
+    server.build_frame_status = status
     record = RECORD.replace("status=built\n", "status=failed\nfailure=proof\n")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
     monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
     monkeypatch.setenv("HOLBUILD_FAKE_SCAN_FRAME", f"edit-failure\t{'a' * 64}\t{'b' * 64}\t{{}}")
+    monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "0.5")
+
+    def result_written() -> None:
+        args = logs[1].read_text().split()
+        wait_for_file(Path(args[args.index("--result") + 1]))
+
+    server.build_frame_answering = result_written
     # Let an unbounded retry eventually escape so a regression fails instead of hanging the suite.
     recovery = threading.Timer(15, lambda: setattr(server, "build_frame_status", 200))
     recovery.start()
@@ -366,7 +374,7 @@ def test_scanning_build_reports_result_when_frame_endpoint_is_unavailable(
             Protection(None, None), replace(claim(), batch_id="scan-batch"), Phases(),
         )
         assert server.completed == [record]
-        assert server.build_frame_posts > 0 and server.build_frame_status == 503
+        assert server.build_frame_posts == 1 and server.build_frame_status == status
     finally:
         recovery.cancel()
         recovery.join()

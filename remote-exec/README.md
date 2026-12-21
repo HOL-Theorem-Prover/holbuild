@@ -1594,9 +1594,10 @@ posting the action result. The body contains `source` with exact file and
 dependency digests and `frame` with the existing call frame encoding.
 The coordinator validates the live build lease, retains the frame in the
 batch's cursor order and announces it to followers on every replica.
-Workers can retry a frame at the same sequence number. If a frame post
-keeps failing when the driver finishes or writes its result, the worker
-reports the terminal result without waiting further for the progress stream.
+Workers can retry a frame at the same sequence number. The worker stops
+sending progress after a permanent frame refusal (a revoked lease still
+stops the action), or after a failed post when the driver has written its
+result or exited. The terminal result is reported independently of progress.
 
 Opted-in clients use `/v1/batches/{batch_id}/follow?cursor=N` for ordinary
 action and batch records plus the retained scan frames. A point-ready
