@@ -6,6 +6,7 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 
 # A theory loads its dependencies in the order Holmake does: sorted by
 # directory, then file name, HOL's directories first, then each package's
@@ -191,12 +192,12 @@ link_hol_toolchain_cache "$tmpdir/local"
 (cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json useTheory) > "$tmpdir/plan.json"
 python3 - "$tmpdir/plan.json" "$dep" <<'PYTEST'
 import hashlib
-import json
+from machine_plan import load_plan
 from pathlib import Path
 import sys
 
 plan, dep = map(Path, sys.argv[1:])
-graph = json.loads(plan.read_text())
+graph = load_plan(plan.read_text())
 nodes = {node["id"]: node for node in graph["nodes"]}
 records = {row["key"]: row for row in graph["records"]}
 
