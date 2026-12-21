@@ -72,10 +72,9 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     fun note_runs batch_logs (seen : (string, HolbuildRemoteBuildFollow.observed_action) Redblackmap.dict) =
       let
         fun keep_run (key, _) =
-          case Redblackmap.peek (seen, key) of
-              NONE => true
-            | SOME {state = "done", log = SOME _, ...} => false
-            | SOME _ => (HolbuildBuildExecTheoryCache.forget_remote_run key; false)
+          if Redblackmap.inDomain (seen, key) then
+            (HolbuildBuildExecTheoryCache.forget_remote_run key; false)
+          else true
       in
         runs := List.filter keep_run (!runs) @
                 List.mapPartial (fn (key, log) =>
@@ -84,6 +83,11 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
                         if observed = log then Option.map (fn sha => (key, sha)) log else NONE
                     | _ => NONE) batch_logs
       end
+    fun note_failed_runs node_with_input_key =
+      List.app (fn (key, _) => Option.app (fn node =>
+        if HolbuildBuildExecScheduling.requires_remote_log build_options project node
+             (HolbuildBuildExecScheduling.marked_node build_options project node)
+        then HolbuildBuildExecTheoryCache.note_remote_run key else ()) (node_with_input_key key)) (!runs)
     fun latest_logs logs =
       Redblackmap.listItems (List.foldl (fn ((key, log), table) => Redblackmap.insert (table, key, log))
         (Redblackmap.mkDict String.compare) logs)
@@ -165,6 +169,7 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
   in
     {collect_logs = collect_logs, has_carried_log = has_carried_log,
      restore_logs = restore_logs, restore_carried = restore_carried, restore_pending_logs = restore_pending_logs,
+     note_failed_runs = note_failed_runs,
      carry_to_deferred = carry_to_deferred,
      can_retry = can_retry, retry_batch = retry_batch, retry_restore = retry_restore}
   end

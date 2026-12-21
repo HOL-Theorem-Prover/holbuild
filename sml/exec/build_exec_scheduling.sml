@@ -1898,7 +1898,18 @@ fun fetch_completed_build_log {required, marked} project node key sha =
     Option.map (fn path => (finish_pending_remote_log key; retain_log_probes marked path)) downloaded
   end
 
-exception MissingMarkedLog of string
+exception RequiredMarkedLog of exn
+
+fun is_required_marked_log_error (RequiredMarkedLog _) = true
+  | is_required_marked_log_error _ = false
+
+fun check_marked_log marked restore =
+  if not marked then restore ()
+  else restore ()
+    handle e as Base.Error _ => raise RequiredMarkedLog e
+         | HolbuildRemoteCache.Unavailable reason => raise RequiredMarkedLog (Base.Error reason)
+         | e as OS.SysErr _ => raise RequiredMarkedLog e
+         | e as IO.Io _ => raise RequiredMarkedLog e
 
 fun attempt_log_restores restore items =
   let
@@ -1906,7 +1917,7 @@ fun attempt_log_restores restore items =
     val indexed = ListPair.zip (List.tabulate (length items, fn i => i), items)
     fun attempt item =
       (restore item, NONE)
-      handle e as MissingMarkedLog _ => (NONE, SOME e)
+      handle e as RequiredMarkedLog _ => (NONE, SOME e)
            | e as Base.Error _ => (NONE, SOME e)
            | e as HolbuildRemoteCache.Unavailable _ => (NONE, SOME e)
            | e as OS.SysErr _ => (NONE, SOME e)
@@ -1943,15 +1954,19 @@ fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_opt
         (* A marked target that passed has its handles in this log only. *)
         val marked = require_marked key andalso ProofSetup.probe_points_enabled policy
       in
-        case log of
+        check_marked_log marked (fn () => case log of
             NONE => (remove_current_build_log project node;
-                     if marked then raise MissingMarkedLog (missing_required_log node true) else NONE)
-          | SOME sha => fetch_completed_build_log {required = marked, marked = marked} project node key sha
+                     if marked then raise Base.Error (missing_required_log node true) else NONE)
+          | SOME sha => fetch_completed_build_log {required = marked, marked = marked} project node key sha)
       end
   in
     Base.detail_time_phase "build.remote_failure.finished_logs"
       (fn () => ignore (completed_log_restores (attempt_log_restores restore (List.mapPartial reported logs))))
   end
+
+fun requires_remote_log options project node marked =
+  marked orelse TheoryActions.force_node options project node orelse
+  ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
 
 (* Logs belong to this execution, not the cached theory entry. *)
 fun restore_remote_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs runs executed_log echo_once =
@@ -1961,17 +1976,16 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
       (Redblackmap.mkDict String.compare) logs
     fun marked node = executed_log (HolbuildBuildPlan.input_key_for keys node) andalso marked_node options project node
     (* A marked target served whole from a cache ran nothing and has no log. *)
-    fun required_log node =
-      TheoryActions.force_node options project node orelse ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
-      orelse marked node
+    fun required_log node = requires_remote_log options project node (marked node)
     fun restore node =
       let
         val traced = ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
-        val required = required_log node
+        val marked = marked node
+        val required = requires_remote_log options project node marked
         val key = HolbuildBuildPlan.input_key_for keys node
         val reported = Redblackmap.peek (log_table, key)
       in
-        case Option.join reported of
+        check_marked_log marked (fn () => case Option.join reported of
             NONE =>
               (if required orelse Option.isSome reported then remove_current_build_log project node else ();
                if required then
@@ -1982,8 +1996,8 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
                 val ran = if required andalso List.exists (fn run => run = (key, sha)) runs then SOME sha else NONE
               in
                 Option.map (fn path => (node, traced, path, ran))
-                  (fetch_completed_build_log {required = required, marked = required andalso marked node} project node key sha)
-              end
+                  (fetch_completed_build_log {required = required, marked = marked} project node key sha)
+              end)
       end
     (* Check all required logs before printing any trace: a missing one may
        send the whole build back to local execution. *)

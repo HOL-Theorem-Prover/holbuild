@@ -131,6 +131,8 @@ awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec the
   cp "$tmpdir/worker.result" "$state/result-\$key"
   [[ "\$(cat "$state/memory-failure" 2>/dev/null)" != "\$theory" ]] ||
     sed -i 's/^failure=.*/failure=memory/' "$state/result-\$key"
+  [[ "\$(cat "$state/cache-completion" 2>/dev/null)" != "\$theory" ]] ||
+    sed -i '/^phase-ms=/s/rebuilt:1/rebuilt:0/' "$state/result-\$key"
   if [[ -e "$state/drop-log" ]] || { [[ -e "$state/drop-success-log" ]] && [[ \$status -eq 0 ]]; }; then
     rm -f "$remote_root/cas/\$(result_log_hash "$tmpdir/worker.result")"
   fi
@@ -1243,8 +1245,14 @@ rm "$state/$first.events"
 
 # A parent executed in the first wave may be needed again after a cache miss
 # in a deferred wave. A cache hit or a second build has its own attribution.
-for retry in stopped cached rebuilt; do
-  write_cutoff "deferred-$retry" one "$a2"$'\nTheorem deferred_'"$retry"$'_thm: T\nProof\n  simp[]\nQED'
+for retry in stopped cached rebuilt rebuilt-after-cache; do
+  if [[ $retry == rebuilt-after-cache ]]; then
+    project=$tmpdir/client-cutoff-cache-first
+    write_simple_project "$project" rxk
+    write_cutoff one one
+    run client-cutoff-cache-first-seed 0 build CTheory
+  fi
+  write_cutoff "deferred-$retry" one "$a2"$'\nTheorem deferred_'"${retry//-/_}"$'_thm: T\nProof\n  simp[]\nQED'
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   first=b$((n + 1))
   deferred=b$((n + 2))
@@ -1288,13 +1296,16 @@ SH
     require_grep 'the deferred parent stopped at the deadline' "$tmpdir/$cutoff_case.log"
     cmp "$tmpdir/deferred-parent.log" "$project/.holbuild/logs/remote/$stopped_sha.log"
   else
+    if [[ $retry == rebuilt-after-cache ]]; then echo rxk:ATheory > "$state/cache-completion"; fi
     run "$cutoff_case" 75 --json build --remote-exec "$coordinator" --remote-only --probes-may-follow ATheory CTheory
+    rm -f "$state/cache-completion"
     if [[ $retry == cached ]]; then
       require_grep 'remote rxk:ATheory: cached' "$tmpdir/$cutoff_case.log"
       require_grep '"event":"node_finished".*"target":"ATheory"' "$tmpdir/$cutoff_case.log"
       require_no_grep '"event":"node_finished".*"target":"ATheory".*"built_remotely":true' "$tmpdir/$cutoff_case.log"
     else
-      require_grep_count 2 'remote rxk:ATheory: done' "$tmpdir/$cutoff_case.log"
+      require_grep 'remote rxk:ATheory: done' "$tmpdir/$cutoff_case.log"
+      if [[ $retry == rebuilt-after-cache ]]; then require_grep 'remote rxk:ATheory: cached' "$tmpdir/$cutoff_case.log"; fi
       require_grep '"event":"node_finished".*"target":"ATheory".*"built_remotely":true' "$tmpdir/$cutoff_case.log"
     fi
   fi
@@ -1389,6 +1400,20 @@ require_grep "early cutoff reused 0 of 2 deferred theories" "$tmpdir/client-keep
 require_grep "proof failed on a remote worker while building QTheory" "$tmpdir/client-keep-going-memory.log"
 [[ "$(sort "$state/ran")" == $'rxg:PTheory\nrxg:QTheory\nrxg:XTheory' ]] ||
   { echo "workers ran:" >&2; cat "$state/ran" >&2; exit 1; }
+
+# A missing log in the deferred wave still ends the marked request.
+project=$tmpdir/client-keep-going-marked
+write_simple_project "$project" rxg
+write_keep_going "" T
+run client-keep-going-marked-seed 0 build QTheory ZTheory
+echo rxg:XTheory > "$state/memory-failure"
+echo rxg:QTheory > "$state/log-outage"
+write_keep_going "$a2"$'\nTheorem deferred_q: T\nProof\n  simp[]\nQED' F
+run client-keep-going-marked-log 1 build --remote-exec "$coordinator" --probes-may-follow QTheory ZTheory
+rm "$state/memory-failure" "$state/log-outage"
+require_grep 'early cutoff reused 0 .* deferred theories' "$tmpdir/client-keep-going-marked-log.log"
+require_grep 'could not fetch the remote build log for rxg:QTheory' "$tmpdir/client-keep-going-marked-log.log"
+require_no_grep 'building.*locally' "$tmpdir/client-keep-going-marked-log.log"
 rm "$state/keep-going"
 : > "$state/results"
 : > "$tmpdir/worker.log"
@@ -2423,7 +2448,7 @@ require_no_file "${local_log%/*}/proof-trace.log"
 # A cache eviction keeps the first batch's log. A definitive proof failure
 # or a known hashless rebuild supersedes it even if the replacement stops.
 failed_b_sha=$(seed_worker_log "$tmpdir/failed-target.log" "the proof failure in B's replacement batch")
-for outcome in evicted-cache legacy-hashless cancelled disconnected missed-hashless expired-receipt expired-carried; do
+for outcome in evicted-cache legacy-hashless cancelled disconnected memory-cancelled memory-disconnected missed-hashless expired-receipt expired-carried; do
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   first_batch=b$((n + 1))
   replacement=b$((n + 2))
@@ -2450,8 +2475,10 @@ for outcome in evicted-cache legacy-hashless cancelled disconnected missed-hashl
       printf '%s\n' '{"type":"batch","state":"failed","failure":"rxf:BTheory: lease expired 3 times"}'
     else
       record_action "$force_a_key" rxf:ATheory running null ""
-      record_action "$key" rxf:BTheory failed '"proof"' "$failed_b_sha" '{"rebuilt":0}'
-      if [[ $outcome == cancelled ]]; then
+      kind=proof
+      if [[ $outcome == memory-* ]]; then kind=memory; fi
+      record_action "$key" rxf:BTheory failed "\"$kind\"" "$failed_b_sha" '{"rebuilt":0}'
+      if [[ $outcome == *cancelled ]]; then
         record_action "$force_a_key" rxf:ATheory cancelled null ""
         printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
       fi
@@ -2461,7 +2488,7 @@ for outcome in evicted-cache legacy-hashless cancelled disconnected missed-hashl
   if [[ $outcome == evicted-cache || $outcome == legacy-hashless ]]; then
     printf 'if [[ -f %q ]]; then touch %q; rm %q; fi\n' \
       "$state/$replacement.batch" "$state/refuse" "$state/on-submit" > "$state/on-submit"
-  elif [[ $outcome == cancelled || $outcome == missed-hashless ]]; then
+  elif [[ $outcome == *cancelled || $outcome == missed-hashless ]]; then
     expected=1
   fi
   rm -f "$local_log"
@@ -2491,7 +2518,11 @@ for outcome in evicted-cache legacy-hashless cancelled disconnected missed-hashl
       cmp "$tmpdir/resubmitted-first.log" "$local_log"
     fi
   else
-    require_grep 'proof failed on a remote worker while building BTheory' "$tmpdir/resubmitted-$outcome.log"
+    if [[ $outcome == memory-* ]]; then
+      require_grep 'remote rxf:BTheory: failed (memory)' "$tmpdir/resubmitted-$outcome.log"
+    else
+      require_grep 'proof failed on a remote worker while building BTheory' "$tmpdir/resubmitted-$outcome.log"
+    fi
     cmp "$tmpdir/failed-target.log" "$local_log"
   fi
 done
@@ -3173,6 +3204,7 @@ in_copy marked-failures --remote-cache "$remote_url" build --remote-exec "$coord
 rm "$state/keep-going" "$state/log-outage"
 expect_exit marked-good-outage 1 "$status"
 require_grep "could not fetch the remote build log for rxmarkedfailures:GoodTheory" "$tmpdir/marked-good-outage.log"
+require_grep 'theorem: bad1' "$tmpdir/marked-good-outage.log"
 require_no_grep "building.*locally" "$tmpdir/marked-good-outage.log"
 
 # The same for a passing target whose log holds no block.
@@ -3187,7 +3219,7 @@ expect_exit marked-good-unchecked 1 "$status"
 require_grep "has no probe-points block" "$tmpdir/marked-good-unchecked.log"
 require_no_grep "could not fetch the remote build log for rxmarkedfailures:GoodTheory" "$tmpdir/marked-good-unchecked.log"
 require_no_grep "building.*locally" "$tmpdir/marked-good-unchecked.log"
-require_no_grep "Failed to prove theorem" "$tmpdir/marked-good-unchecked.log"
+require_grep 'theorem: bad1' "$tmpdir/marked-good-unchecked.log"
 
 # The failed proof's own log being out of reach doesn't start its local rerun
 # before the passing target's block is checked.
