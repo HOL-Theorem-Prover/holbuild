@@ -535,7 +535,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                       NONE => (report_failed_log separate failure; NONE)
                     | SOME e => SOME (input_key, e)
                 val _ = restore_finished_logs false
-                val diagnosed = List.mapPartial report (HolbuildRemoteBuildFollow.definitive_failure_logs seen_logs)
+                val diagnosed = List.mapPartial report (HolbuildRemoteBuildFollow.worker_failure_logs seen_logs)
                 fun report_stop (log as {kind, theory, ...} : HolbuildRemoteExec.action_failure) =
                   (if kind = "cancelled" then ()
                    else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n");
@@ -798,7 +798,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             (HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "; its worker log:\n");
              Scheduling.report_batch_log project theory sha)) log_sha256
         fun show_interrupted (why, stopped) =
-          (List.app show (HolbuildRemoteBuildFollow.definitive_failure_logs seen @ stopped); (why, false))
+          (List.app show (HolbuildRemoteBuildFollow.worker_failure_logs seen @ stopped); (why, false))
         val (ended, failed) =
           case outcome of
               HolbuildRemoteExec.Done => ("finished", false)

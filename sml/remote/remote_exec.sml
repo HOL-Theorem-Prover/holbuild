@@ -23,10 +23,11 @@ type action_failure = {input_key : string, theory : string, kind : string, log_s
                        scan_log : scan_log option}
 val cache_evicted = "cache-evicted"
 
+fun lease_expired kind = kind = "lease expired" orelse String.isPrefix "lease expired " kind
+
 fun keeps_execution_log NONE = true
   | keeps_execution_log (SOME kind) =
-      kind = "deadline" orelse kind = cache_evicted orelse kind = "lease expired" orelse
-      String.isPrefix "lease expired " kind
+      kind = "deadline" orelse kind = cache_evicted orelse lease_expired kind
 
 datatype outcome = Done
                  | Failed of string * action_failure list

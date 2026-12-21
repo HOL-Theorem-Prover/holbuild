@@ -2554,7 +2554,8 @@ require_no_file "${local_log%/*}/proof-trace.log"
 # A cache eviction keeps the first batch's log. A definitive proof failure
 # or a known hashless rebuild supersedes it even if the replacement stops.
 failed_b_sha=$(seed_worker_log "$tmpdir/failed-target.log" $'holbuild failed theorem: b_thm\nholbuild failed tactic top input goal:\nF\nholbuild end failed tactic top input goal')
-for outcome in evicted-cache legacy-hashless cancelled disconnected json-cancelled json-disconnected memory-cancelled memory-disconnected missed-hashless expired-receipt expired-carried; do
+expired_attempt_sha=$(seed_worker_log "$tmpdir/expired-attempt.log" "the worker failure before lease expiry")
+for outcome in evicted-cache legacy-hashless cancelled disconnected json-cancelled json-disconnected memory-cancelled memory-disconnected missed-hashless expired-receipt expired-carried expired-cancelled expired-disconnected; do
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   first_batch=b$((n + 1))
   replacement=b$((n + 2))
@@ -2575,10 +2576,23 @@ for outcome in evicted-cache legacy-hashless cancelled disconnected json-cancell
       record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' missing
       printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
     elif [[ $outcome == expired-* ]]; then
-      receipt=
-      if [[ $outcome == expired-receipt ]]; then receipt=$later_b_sha; fi
-      record_action "$key" rxf:BTheory failed '"lease expired 3 times"' "" '{"rebuilt":1}' "$receipt"
-      printf '%s\n' '{"type":"batch","state":"failed","failure":"rxf:BTheory: lease expired 3 times"}'
+      receipt= worker_log=
+      case $outcome in
+        expired-receipt) receipt=$later_b_sha ;;
+        expired-cancelled|expired-disconnected)
+          worker_log=$expired_attempt_sha
+          record_action "$force_a_key" rxf:ATheory running null ""
+          ;;
+      esac
+      record_action "$key" rxf:BTheory failed '"lease expired 3 times"' "$worker_log" null "$receipt"
+      case $outcome in
+        expired-cancelled)
+          record_action "$force_a_key" rxf:ATheory cancelled null ""
+          printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
+          ;;
+        expired-disconnected) ;;
+        *) printf '%s\n' '{"type":"batch","state":"failed","failure":"rxf:BTheory: lease expired 3 times"}' ;;
+      esac
     else
       record_action "$force_a_key" rxf:ATheory running null ""
       kind=proof
@@ -2598,6 +2612,8 @@ for outcome in evicted-cache legacy-hashless cancelled disconnected json-cancell
     expected=1
   fi
   rm -f "$local_log"
+  failed_attempt_log=$project/.holbuild/logs/remote/$expired_attempt_sha.log
+  rm -f "$failed_attempt_log"
   if [[ $outcome == *-hashless ]]; then cp "$tmpdir/resubmitted-first.log" "$local_log"; fi
   output_options=()
   if [[ $outcome == json-* ]]; then output_options=(--json); fi
@@ -2624,6 +2640,10 @@ for outcome in evicted-cache legacy-hashless cancelled disconnected json-cancell
       cmp "$tmpdir/later-target.log" "$local_log"
     else
       cmp "$tmpdir/resubmitted-first.log" "$local_log"
+    fi
+    if [[ $outcome == expired-cancelled || $outcome == expired-disconnected ]]; then
+      require_grep 'the worker failure before lease expiry' "$tmpdir/resubmitted-$outcome.log"
+      cmp "$tmpdir/expired-attempt.log" "$failed_attempt_log"
     fi
   else
     if [[ $outcome == memory-* ]]; then
@@ -2674,11 +2694,16 @@ write_action_theorem "$project" EvictionProof bool eviction_proof 'FAIL_TAC "mix
 mixed_key=$(exec_action_client action-spec EvictionProofTheory | action_field - rxf:EvictionProofTheory 2)
 run eviction-proof-seed 1 build --remote-exec "$coordinator" --remote-only EvictionProofTheory
 mixed_sha=$(result_log_hash "$state/result-$mixed_key")
-for scenario in with-log without-log legacy-missing-blob; do
+outage_sha=$(seed_worker_log "$tmpdir/eviction-log-outage.log" "completed log which the cache cannot serve")
+for scenario in with-log without-log legacy-missing-blob unavailable-blob; do
   case $scenario in
     with-log) digest=$first_sha; previous=$digest ;;
     without-log) digest=; previous=missing ;;
     legacy-missing-blob) digest=$(printf '0%.0s' {1..64}); previous= ;;
+    unavailable-blob)
+      digest=$outage_sha; previous=$digest
+      echo 500 > "$tmpdir/cache-control/cas-get-status-$digest"
+      ;;
   esac
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   events="$state/b$((n + 1)).events"
@@ -2692,8 +2717,12 @@ for scenario in with-log without-log legacy-missing-blob; do
     --force=theory BTheory EvictionProofTheory
   rm "$events"
   if [[ $scenario == with-log ]]; then cmp "$tmpdir/resubmitted-first.log" "$local_log"; else require_no_file "$local_log"; fi
-  if [[ $scenario == legacy-missing-blob ]]; then
+  if [[ $scenario == legacy-missing-blob || $scenario == unavailable-blob ]]; then
     require_grep_count 1 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/mixed-eviction-$scenario.log"
+  fi
+  if [[ $scenario == unavailable-blob ]]; then
+    rm "$tmpdir/cache-control/cas-get-status-$digest"
+    require_grep '"event":"node_failed".*"target":"EvictionProofTheory".*"theorem":"eviction_proof"' "$tmpdir/mixed-eviction-$scenario.log"
   fi
   python3 - "$tmpdir/mixed-eviction-$scenario.log" <<'PY'
 import json

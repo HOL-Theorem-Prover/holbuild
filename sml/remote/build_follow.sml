@@ -9,10 +9,11 @@ type observed_action =
   {theory : string, state : string, log : string option, failure : string option,
    stopped_log : string option, cache_journal : string option}
 
-fun definitive_failure_logs (seen : (string, observed_action) Redblackmap.dict) =
+fun worker_failure_logs (seen : (string, observed_action) Redblackmap.dict) =
   List.mapPartial (fn (key, {theory, state = "failed", failure = SOME kind, log = SOME sha, ...}) =>
-    if HolbuildRemoteExec.keeps_execution_log (SOME kind) then NONE
-    else SOME {input_key = key, theory = theory, kind = kind, log_sha256 = SOME sha, scan_log = NONE}
+    if not (HolbuildRemoteExec.keeps_execution_log (SOME kind)) orelse HolbuildRemoteExec.lease_expired kind
+    then SOME {input_key = key, theory = theory, kind = kind, log_sha256 = SOME sha, scan_log = NONE}
+    else NONE
     | _ => NONE) (Redblackmap.listItems seen)
 
 fun progress_message {built, total} =
@@ -123,6 +124,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                       let
                         val output = Option.mapPartial (fn sha => HolbuildToolchain.time_phase "remote_exec.report"
                           (fn () => Option.map TheoryCache.RetainedLog (fetch_log sha))) log_sha256
+                          handle HolbuildRemoteCache.Unavailable _ => NONE
                       in
                         SOME (Base.BuildFailure (eviction_failure name (TheoryCache.captured_output_debug_artifacts output)))
                       end
