@@ -549,10 +549,10 @@ fun fetch_spec_blob_from remote {hash, dst} =
 
 (* The text of blob HASH, as fetch_spec_blob would leave it at DST: read
    once from the local cache when it holds it intact, without writing DST. *)
-fun fetch_spec_text_from remote {hash, dst} =
+fun fetch_spec_text_using fetch {hash, dst} =
   let
     val blob = HolbuildCache.blob_path (Cache.cache_root ()) hash
-    fun fetched () = (fetch_spec_blob_from remote {hash = hash, dst = dst}; Base.read_text dst)
+    fun fetched () = (fetch {hash = hash, dst = dst}; Base.read_text dst)
   in
     case SOME (Base.read_text blob) handle IO.Io _ => NONE of
         SOME text =>
@@ -561,6 +561,8 @@ fun fetch_spec_text_from remote {hash, dst} =
           else fetched ()
       | NONE => fetched ()
   end
+
+fun fetch_spec_text_from remote = fetch_spec_text_using (fetch_spec_blob_from remote)
 
 fun fetch_spec_blob remote = fetch_spec_blob_from (SOME remote)
 fun fetch_spec_text remote = fetch_spec_text_from (SOME remote)
@@ -869,6 +871,7 @@ fun remove_resident root (entry as (_, kind)) =
    LIGHT. *)
 fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scratch files (spec : spec_deps) direct mode =
   let
+    val light_remote_miss_width = 16
     val count_step = hydrate_step
     fun trace_step name f = if trace then HolbuildStatus.edit_check_timed name f else f ()
     fun hydrate_step name f = trace_step name (fn () => count_step name f)
@@ -996,13 +999,13 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
                            General.exnMessage e)
     (* Every dependency is tried, so a failure names each one missing, not
        just the first: the batch is then resubmitted once for all of them. *)
-    fun restorable_all f deps =
+    fun restorable_all run deps =
       let
         val missing = Array.array (length deps, NONE)
-        fun restore (i, dep) =
+        fun restore f (i, dep) =
           restorable f dep handle ActionFailed (InputMissing items, msg) => Array.update (missing, i, SOME (items, msg))
       in
-        Scheduling.transfer_all restore (ListPair.zip (List.tabulate (length deps, fn i => i), deps));
+        run restore (ListPair.zip (List.tabulate (length deps, fn i => i), deps));
         case List.mapPartial (fn x => x) (Array.foldr op:: [] missing) of
             [] => ()
           | found as (_, msg) :: rest =>
@@ -1048,7 +1051,7 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
         hydrate_count "hydinstn" (length stale);
         hydrate_step "hydinst" (fn () =>
           (List.app (restorable remove_old) stale;
-           restorable_all (install hint) stale))
+           restorable_all (fn restore => Scheduling.transfer_all (restore (install hint))) stale))
       end
     (* The dependencies whose .dat doesn't fit their parents', from the records. *)
     fun misfits () =
@@ -1079,28 +1082,32 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
         val unknown = ref false
         val hints = ref (Binarymap.mkDict String.compare)
         val hints_lock = Mutex.mutex ()
+        exception NeedsRemote
         fun remember key text reason =
           (Mutex.lock hints_lock;
            hints := Binarymap.insert (!hints, key, {text = text, reason = reason});
            Mutex.unlock hints_lock)
-        fun record {target, stem, key} = with_portable_entry cache key
+        fun record local_only {target, stem, key} = with_portable_entry cache key
           (let val origin = ref NONE
            in fn _ => fn check =>
           let
             val path = Base.in_root root stem
+            fun require_remote () = if local_only then raise NeedsRemote else ()
             (* The remote's manifest is read, not copied with its blobs, as
                checked_cache_entry would copy them. *)
             fun read_remote reason =
-              case HolbuildRemoteCache.required
+              (require_remote ();
+               case HolbuildRemoteCache.required
                      (fn () => Option.mapPartial (fn cache => HolbuildRemoteCache.get_action_using
                          (not o Manifest.retired_theory_manifest key) cache key) remote) of
                   SOME text => (origin := SOME reason; (text, SOME reason))
-                | NONE => raise Base.Error ("cache entry " ^ key ^ " not found")
+                | NONE => raise Base.Error ("cache entry " ^ key ^ " not found"))
             val (source_text, remote_reason) =
               case HolbuildCache.get_action cache key of
                   SOME text =>
                     if Manifest.retired_theory_manifest key text then
-                      (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Retired key text);
+                      (require_remote ();
+                       ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Retired key text);
                        read_remote LocalRetired)
                     else (text, NONE)
                 | NONE => read_remote (getOpt (!origin, LocalMiss))
@@ -1114,13 +1121,17 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
             val {sig_hash, sml_hash, parents, mldeps, ...} =
               Stats.timed Stats.Decode (fn () => Cache.cache_manifest_blobs_from_lines key (Cache.cache_manifest_lines source_text))
             val fetched = Base.in_root root (".holbuild/light-" ^ sml_hash)
+            fun fetch_sml request = (require_remote (); fetch_spec_blob_from remote request)
             (* A local manifest whose blob is gone is dropped, as the full
                restore drops it, so a retry finds the remote's entry. *)
             val sml_text =
-              fetch_spec_text_from remote {hash = sml_hash, dst = fetched} before Base.remove_file fetched
+              fetch_spec_text_using fetch_sml {hash = sml_hash, dst = fetched} before Base.remove_file fetched
               handle e as ActionFailed (InputMissing _, _) =>
                 (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key source_text); raise e)
-            val _ = check source_text (fn () => Stats.timed Stats.Decode (fn () => Cache.require_portable_theory_sml (path ^ ".sml") sml_text))
+            fun portable () =
+              Stats.timed Stats.Decode (fn () => Cache.require_portable_theory_sml (path ^ ".sml") sml_text)
+              handle e as Cache.NonportableTheorySml _ => (require_remote (); raise e)
+            val _ = check source_text portable
               handle e as Cache.NonportableTheorySml _ =>
                 (if isSome (!origin) then () else origin := SOME LocalRejected; raise e)
             val ui = [stem ^ ".sig"]
@@ -1139,6 +1150,24 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
                     Option.app (remember key source_text) remote_reason
                   end
           end end)
+        fun read_records restore indexed =
+          let
+            val pending = Array.array (length indexed, NONE)
+            (* Defer retirement and revalidation with the fetch so they see
+               the entry current when the remote pass starts. *)
+            fun read_local (item as (i, _)) =
+              restore (fn dep => record true dep handle NeedsRemote => Array.update (pending, i, SOME item)) item
+            val _ = Scheduling.transfer_all read_local indexed
+            val misses = Array.foldr (fn (SOME item, rest) => item :: rest | (NONE, rest) => rest) [] pending
+            (* Required reads on a ring can fork their own replica probes. *)
+            val wide = not (null misses) andalso HolbuildRemoteCacheConfig.uses_libcurl () andalso
+              (case remote of SOME cache => HolbuildRemoteCache.fixed_single_node cache | NONE => false)
+            val transfer =
+              if wide
+              then ProofSetup.parallel_all light_remote_miss_width
+              else Scheduling.transfer_all
+          in transfer (restore (record false)) misses end
+        fun walk_records () = restorable_all read_records stale
       in
         hydrate_count "hydlightn" (length stale);
         hydrate_step "hydforget" (fn () =>
@@ -1146,14 +1175,14 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
                       (restorable remove_old dep; Resident.forget resident (Base.in_root root stem)))
                    stale);
         if eager then
-          (hydrate_step "hydlight" (fn () => restorable_all record stale);
+          (hydrate_step "hydlight" walk_records;
            if !unknown then (NONE, !hints)
            else (SOME {records = fn () => records, hints = fn () => !hints} : light_hydration option, !hints))
         else
           let val walked = ref false
               val first_walk = ref trace
               fun read_records () =
-                Stats.phase cache_stats Stats.Walk (fn () => restorable_all record stale)
+                Stats.phase cache_stats Stats.Walk walk_records
               fun walk () =
                 (if !walked then () else
                    (if !first_walk then
