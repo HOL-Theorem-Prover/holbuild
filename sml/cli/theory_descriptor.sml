@@ -1,29 +1,32 @@
 structure HolbuildTheoryDescriptor : sig
   type t
+  type unresolved = {logical : string, input_key : string,
+    policy : HolbuildBuildExecProofSetup.checkpoint_policy, resolve : string option -> t}
   exception Invalid of string
   type load_index = {key : string, modules : (string * string) list, owners : (string * string) list}
-  val plan_load_index : string -> HolbuildBuildPlan.t -> load_index
+  val plan_load_index : {root : string, holdir : string} -> HolbuildBuildPlan.t -> load_index
   val load_index_key : t -> string
   val extra_output_paths : t -> string list
-  type description =
-    {root : string, checkout : string, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
-     exact_toolchain : string, heap_runtime : string, source_sha256 : string, install_dependencies_first : bool,
-     preload_order_lines : string list, dependency_timeouts : string, load_index_key : string,
-     policy : HolbuildBuildExecProofSetup.checkpoint_policy,
-     input_hash : string -> string, extra_output_path : string -> string, theory_ui : string, theory_uo : string,
-     script_uo : string, script_loads : HolbuildBuildExecBase.theory_load list}
+  val version : int
+  val encode_path : {root : string, holdir : string} -> string -> string option
+  val encode_output_path : {root : string, holdir : string} -> string -> string option
+  val is_toolchain_path : string -> bool
+  val resolve_path : {root : string, holdir : string option} -> string -> string
+  val load_index_text : load_index -> string
+  val dependency_context : t -> {toolchain_key : string, preloads : string list, plan_deps_key : string option}
   val rekey : {input_key : string, deps_key : string, source_sha256 : string} -> string -> string
-  val render : description -> string option
   val dependency_timeout_line : HolbuildBuildExecProofSetup.checkpoint_policy -> HolbuildBuildPlan.node -> string
   val dependency_timeout_key : string list -> string
   val dependency_timeouts : t -> string
   val run_contract : HolbuildBuildExecProofSetup.checkpoint_policy -> string
   val install_dependencies_first : HolbuildBuildPlan.t -> HolbuildBuildPlan.node -> bool
   val from_plan : {project : HolbuildProject.t, plan : HolbuildBuildPlan.t, tc : HolbuildToolchain.t,
-                   toolchain_key : string, load_index_key : string option, keys : (string, string) Binarymap.dict} ->
+                   toolchain_key : string, load_index_key : string, keys : (string, string) Binarymap.dict} ->
     {node : HolbuildBuildPlan.node, deps_key : string, preloads : string list, dependency_timeouts : string,
+     plan_deps_key : string option,
      policy : HolbuildBuildExecProofSetup.checkpoint_policy} -> string option
-  val read : string -> t
+  val read : string option -> string -> t
+  val read_unresolved : string -> unresolved
   val action : t -> HolbuildBuildExecBase.theory_action
   val checkout : t -> string
   val policy : t -> HolbuildBuildExecProofSetup.checkpoint_policy
@@ -47,13 +50,16 @@ struct
 
   exception Invalid of string
   exception Nonportable
-  val format = "holbuild-theory-descriptor-v1"
+  val version = 1
+  val format = "holbuild-theory-descriptor-v" ^ Int.toString version
+  fun bad field = raise Invalid ("invalid theory descriptor " ^ field)
   type load_index = {key : string, modules : (string * string) list, owners : (string * string) list}
 
   type description =
-    {root : string, checkout : string, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
+    {root : string, holdir : string, checkout : string, action : HolbuildBuildExecBase.theory_action, toolchain_key : string,
      exact_toolchain : string, heap_runtime : string, source_sha256 : string, install_dependencies_first : bool,
      preload_order_lines : string list, dependency_timeouts : string, load_index_key : string,
+     plan_deps_key : string option,
      policy : HolbuildBuildExecProofSetup.checkpoint_policy,
      input_hash : string -> string, extra_output_path : string -> string, theory_ui : string, theory_uo : string,
      script_uo : string, script_loads : Base.theory_load list}
@@ -61,9 +67,12 @@ struct
   type t =
     {action : Base.theory_action, checkout : string, toolchain_key : string, exact_toolchain : string, heap_runtime : string,
      source_sha256 : string, requires_files : bool, preloads : string list, dependency_timeouts : string, load_index_key : string,
-     policy : Proof.checkpoint_policy,
+     policy : Proof.checkpoint_policy, plan_deps_key : string option,
      input_digests : (string * string) list, destinations : (string * string) list,
      theory_ui : string, theory_uo : string, script_uo : string, script_loads : Base.theory_load list}
+
+  type unresolved = {logical : string, input_key : string, policy : Proof.checkpoint_policy,
+    resolve : string option -> t}
 
   fun run_contract_lines (Proof.CheckpointPolicy
         {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target, checkpoint_seconds,
@@ -92,7 +101,50 @@ struct
     path <> "" andalso Path.mkCanonical path = path andalso not (Path.isAbsolute path) andalso
     path <> "." andalso not (List.exists (fn arc => arc = "..") (#arcs (Path.fromString path)))
 
-  fun plan_load_index root plan : load_index =
+  val holdir_prefix = "$HOLDIR/"
+  val is_toolchain_path = String.isPrefix holdir_prefix
+
+  fun relative value = if portable value then value else bad "path"
+
+  fun physical_path path = OS.FileSys.fullPath path handle OS.SysErr _ => path
+
+  fun encode_path_with follow {root, holdir} =
+    let
+      val physical_holdir = physical_path holdir
+      fun beneath base path =
+        let val rel = Path.mkRelative {path = Path.mkCanonical path, relativeTo = base}
+        in if portable rel orelse rel = "." then SOME rel else NONE end
+      fun encode path =
+        case beneath holdir path of
+            SOME rel => SOME (holdir_prefix ^ rel)
+          | NONE =>
+              (case beneath physical_holdir (follow path) of
+                   SOME rel => SOME (holdir_prefix ^ rel)
+                 | NONE =>
+                     (case beneath root path of
+                          SOME rel => if is_toolchain_path rel then NONE else SOME rel
+                        | NONE => NONE))
+    in encode end
+
+  fun encode_path paths = encode_path_with physical_path paths
+  fun encode_output_path paths = encode_path_with (fn path => path) paths
+
+  fun resolve_path {root, holdir} value =
+    if is_toolchain_path value then
+      case holdir of
+          NONE => bad "path requires --holdir"
+        | SOME dir =>
+            let val rel = String.extract (value, size holdir_prefix, NONE)
+            in if rel = "." then dir else Base.in_root dir (relative rel) end
+    else if value = "." then root else Base.in_root root (relative value)
+
+  fun index_text modules owners =
+    let fun rows tag entries = String.concat (map (fn (name, row) => Record.line tag ["", name] ^ row) entries)
+    in "holbuild-plan-load-index-v1\n" ^ rows "M" modules ^ rows "S" owners end
+
+  fun load_index_text ({modules, owners, ...} : load_index) = index_text modules owners
+
+  fun plan_load_index (paths as {root, ...}) plan : load_index =
     let
       val nodes = Plan.universe_nodes plan
       val names = Binaryset.listItems (Binaryset.addList (Binaryset.empty String.compare, map Base.logical_name nodes))
@@ -101,21 +153,20 @@ struct
           (Record.check_text name, Record.line "L" ("" :: map Record.check_text
             [Base.root_relative root stem, Int.toString tier, package, dir, file])))
           (Cache.plan_load_stem plan name)
-      fun relative path = Path.mkRelative {path = path, relativeTo = root}
+      val encode = encode_path paths
+      val encode_output = encode_output_path paths
       fun owner (node, acc) =
         if HolbuildNames.is_theory_source (Plan.source_of node) then
           let
-            val script = relative (Base.source_file node)
-            val dir = relative (Plan.extra_output_path node ".")
-            val row = if portable script andalso (dir = "." orelse portable dir)
-                      then Record.line "O" ("" :: map Record.check_text [script, dir])
-                      else "X\n"
+            val row =
+              case (encode (Base.source_file node), encode_output (Plan.extra_output_path node ".")) of
+                  (SOME script, SOME dir) => Record.line "O" ("" :: map Record.check_text [script, dir])
+                | _ => "X\n"
           in Binarymap.insert (acc, Base.extra_output_owner_key (Base.extra_output_owner node), row) end
         else acc
       val modules = List.mapPartial entry names
       val owners = Binarymap.listItems (List.foldl owner (Binarymap.mkDict String.compare) nodes)
-      fun rows tag entries = String.concat (map (fn (name, row) => Record.line tag ["", name] ^ row) entries)
-      val key = Hash.string_sha256 ("holbuild-plan-load-index-v1\n" ^ rows "M" modules ^ rows "S" owners)
+      val key = Hash.string_sha256 (index_text modules owners)
     in {key = key, modules = modules, owners = owners} end
 
   fun install_dependencies_first plan node =
@@ -127,18 +178,24 @@ struct
   fun key_line input_key deps_key source_sha256 inputs_key timeouts load_index =
     Record.line "K" ["", input_key, deps_key, source_sha256, inputs_key, timeouts, load_index]
 
-  fun render ({root, checkout, action, toolchain_key, exact_toolchain, heap_runtime, source_sha256,
-               install_dependencies_first, preload_order_lines, dependency_timeouts, load_index_key, policy, input_hash, extra_output_path,
+  fun render ({root, holdir, checkout, action, toolchain_key, exact_toolchain, heap_runtime, source_sha256,
+               install_dependencies_first, preload_order_lines, dependency_timeouts, load_index_key, plan_deps_key, policy, input_hash, extra_output_path,
                theory_ui, theory_uo, script_uo, script_loads} : description) =
     let
       val {sig_path, sml_path, data_path} = #outputs action
       val checked = map Record.check_text
-      fun relative path =
-        let val path = Path.mkRelative {path = path, relativeTo = root}
-        in if portable path then path else raise Nonportable end
-      fun extra name = Record.parts [name, relative (extra_output_path name)]
+      val encode = encode_path {root = root, holdir = holdir}
+      val encode_output = encode_output_path {root = root, holdir = holdir}
+      fun relative encoder path =
+        case encoder path of
+            SOME value => if value = "." then raise Nonportable else value
+          | NONE => raise Nonportable
+      fun extra name =
+        if portable (Path.mkCanonical (Base.in_root (#script_dir action) name)) then
+          Record.parts [name, relative encode_output (extra_output_path name)]
+        else raise Nonportable
       fun input {path, from} =
-        if portable path then Record.parts [path, relative from, input_hash from]
+        if portable path then Record.parts [path, relative encode from, input_hash from]
         else raise Nonportable
       fun loads entries = Record.items (map Base.theory_load_key_line entries)
       val checkout_row =
@@ -149,14 +206,14 @@ struct
         [format ^ "\n", Record.line "T" ["", toolchain_key, exact_toolchain, heap_runtime],
          key_line (#input_key action) (#deps_key action) source_sha256 (getOpt (#inputs_key action, ""))
                   dependency_timeouts load_index_key,
-         checkout_row,
+         checkout_row, Record.line "G" ["", getOpt (plan_deps_key, "")],
          Record.line "N" ("" :: checked [#package action, #logical action, #relative_path action,
-                      relative (#source_file action), #source_name action, #script_dir action,
+                      relative encode (#source_file action), #source_name action, #script_dir action,
                       Proof.bool_text install_dependencies_first]),
          Record.line "P" ["", Record.items (run_contract_lines policy)],
          Record.line "L" ["", Record.items preload_order_lines, loads (#loads action), loads script_loads],
          Record.line "I" ["", Record.items (map input (#inputs action))],
-         Record.line "O" ("" :: checked [sig_path, sml_path, data_path, relative theory_ui, relative theory_uo, relative script_uo] @
+         Record.line "O" ("" :: checked ([sig_path, sml_path, data_path] @ map (relative encode_output) [theory_ui, theory_uo, script_uo]) @
                           [Record.items (map extra (#extra_outputs action))]),
          "E\n"])
     end handle Nonportable => NONE | Record.Unencodable _ => NONE
@@ -166,26 +223,21 @@ struct
       val root = Base.project_artifact_root project
       val exact_toolchain = Base.exact_toolchain_key tc
       val heap_runtime = Proof.heap_runtime_identity ()
-      fun describe {node, deps_key, preloads, dependency_timeouts, policy} =
-        case load_index_key of
-            NONE => NONE
-          | SOME key =>
-              if isSome (Base.cache_only_restriction node) then NONE
-              else
-                let val {theory_ui, theory_uo, script_uo, ...} = Base.theory_outputs node
-                in
-                  render {root = root, checkout = #root project,
-                          action = Actions.theory_action_from_planned_inputs root plan keys toolchain_key deps_key node,
-                          toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
-                          source_sha256 = Plan.source_hash plan node, install_dependencies_first = install_dependencies_first plan node,
-                          preload_order_lines = preloads, dependency_timeouts = dependency_timeouts, load_index_key = key, policy = policy,
-                          input_hash = Plan.snapshot_input_hash plan,
-                          extra_output_path = Plan.extra_output_path node, theory_ui = theory_ui, theory_uo = theory_uo,
-                          script_uo = script_uo, script_loads = Cache.theory_script_loads plan node (Base.root_relative root o Base.load_stem)}
-                end
+      fun describe {node, deps_key, preloads, dependency_timeouts, plan_deps_key, policy} =
+        let val {theory_ui, theory_uo, script_uo, ...} = Base.theory_outputs node
+        in
+          render {root = root, holdir = #holdir tc, checkout = #root project,
+                  action = Actions.theory_action_from_planned_inputs root plan keys toolchain_key deps_key node,
+                  toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
+                  source_sha256 = Plan.source_hash plan node, install_dependencies_first = install_dependencies_first plan node,
+                  preload_order_lines = preloads, dependency_timeouts = dependency_timeouts,
+                  load_index_key = load_index_key, plan_deps_key = plan_deps_key, policy = policy,
+                  input_hash = Plan.snapshot_input_hash plan,
+                  extra_output_path = Plan.extra_output_path node, theory_ui = theory_ui, theory_uo = theory_uo,
+                  script_uo = script_uo, script_loads = Cache.theory_script_loads plan node (Base.root_relative root o Base.load_stem)}
+        end
     in describe end
 
-  fun bad field = raise Invalid ("invalid theory descriptor " ^ field)
   fun rekey {input_key, deps_key, source_sha256} text =
     let
       val lines = String.fields (fn c => c = #"\n") text
@@ -204,7 +256,6 @@ struct
     end
 
   fun digest value = if Hash.valid_sha256 value then value else bad "digest"
-  fun relative value = if portable value then value else bad "path"
   fun basename value = if Path.file value = value then relative value else bad "name"
 
   fun read_policy lines =
@@ -235,13 +286,12 @@ struct
           | _ => bad "run contract"
     in if run_contract_lines policy = lines then policy else bad "run contract" end
 
-  fun read path : t =
+  fun read_unresolved path : unresolved =
     let
       val text = Base.read_text path
         handle IO.Io _ => raise Invalid "theory descriptor is unavailable"
              | OS.SysErr _ => raise Invalid "theory descriptor is unavailable"
       val root = OS.FileSys.getDir ()
-      fun absolute value = Base.in_root root (relative value)
       fun load line =
         let val (kind, suffix) = Substring.position " " (Substring.full line)
             val value = Substring.string (Substring.triml 1 suffix)
@@ -251,7 +301,7 @@ struct
              | "object" => Base.LoadObject (relative value)
              | _ => bad "load"
         end
-      fun input entry =
+      fun input absolute entry =
         case Record.split_parts entry of
             [path, from, hash] => ({path = relative path, from = absolute from}, digest hash)
           | _ => bad "input"
@@ -262,6 +312,11 @@ struct
               if path = "" orelse Path.isAbsolute path orelse Path.mkCanonical path <> path then bad "checkout"
               else (Path.mkAbsolute {path = path, relativeTo = root}, version :: toolchain :: keys :: rows)
           | rows => (root, rows)
+      val (plan_deps_key, rows) =
+        case rows of
+            version :: toolchain :: keys :: ["G", key] :: rest =>
+              (if key = "" then NONE else SOME (digest key), version :: toolchain :: keys :: rest)
+          | _ => (NONE, rows)
     in
       case rows of
           [[version], ["T", toolchain_key, exact_toolchain, heap_runtime],
@@ -272,34 +327,46 @@ struct
             let
               val _ = if version = format then () else bad "format"
               val script_dir = if script_dir = "" orelse script_dir = "." then script_dir else relative script_dir
-              fun output entry =
+              val logical = basename logical
+              val input_key = digest input_key
+              val policy = read_policy (split policy)
+              fun output absolute entry =
                 case Record.split_parts entry of
                     [name, dst] => (ignore (relative (Path.mkCanonical (Base.in_root script_dir name)));
                                     (name, absolute dst))
                   | _ => bad "extra output"
-              val inputs = map input (split inputs)
-              val destinations = map output (split extras)
-            in
-              {action = {input_key = digest input_key, deps_key = digest deps_key,
-                         inputs_key = if inputs_key = "" then NONE else SOME (digest inputs_key),
-                         package = basename package, logical = basename logical, relative_path = relative relative_path,
-                         source_file = absolute source_file, source_name = source_name, script_dir = script_dir,
-                         inputs = map #1 inputs, loads = map load (split loads),
-                         outputs = {sig_path = relative sig_path, sml_path = relative sml_path, data_path = relative data_path},
-                         extra_outputs = map #1 destinations},
-               checkout = checkout, toolchain_key = digest toolchain_key, exact_toolchain = digest exact_toolchain,
-               heap_runtime = digest heap_runtime, source_sha256 = digest source_sha256,
-               requires_files = (case install of "true" => true | "false" => false | _ => bad "dependency policy"),
-               preloads = split preloads, dependency_timeouts = digest dependency_timeouts, load_index_key = digest load_index_key,
-               policy = read_policy (split policy),
-               input_digests = map (fn ({from, ...}, hash) => (from, hash)) inputs,
-               destinations = destinations, theory_ui = absolute theory_ui, theory_uo = absolute theory_uo,
-               script_uo = absolute script_uo, script_loads = map load (split script_loads)}
+              fun resolve holdir : t =
+                let
+                  val absolute = resolve_path {root = root, holdir = Option.map HolbuildProject.absolute_from_cwd holdir}
+                  val inputs = map (input absolute) (split inputs)
+                  val destinations = map (output absolute) (split extras)
+                in
+                  {action = {input_key = input_key, deps_key = digest deps_key,
+                             inputs_key = if inputs_key = "" then NONE else SOME (digest inputs_key),
+                             package = basename package, logical = logical, relative_path = relative relative_path,
+                             source_file = absolute source_file, source_name = source_name, script_dir = script_dir,
+                             inputs = map #1 inputs, loads = map load (split loads),
+                             outputs = {sig_path = relative sig_path, sml_path = relative sml_path, data_path = relative data_path},
+                             extra_outputs = map #1 destinations},
+                   checkout = checkout, toolchain_key = digest toolchain_key, exact_toolchain = digest exact_toolchain,
+                   heap_runtime = digest heap_runtime, source_sha256 = digest source_sha256,
+                   requires_files = (case install of "true" => true | "false" => false | _ => bad "dependency policy"),
+                   preloads = split preloads, dependency_timeouts = digest dependency_timeouts, load_index_key = digest load_index_key,
+                   policy = policy, plan_deps_key = plan_deps_key,
+                   input_digests = map (fn ({from, ...}, hash) => (from, hash)) inputs,
+                   destinations = destinations, theory_ui = absolute theory_ui, theory_uo = absolute theory_uo,
+                   script_uo = absolute script_uo, script_loads = map load (split script_loads)}
+                end
+            in {logical = logical, input_key = input_key, policy = policy, resolve = resolve}
             end
         | _ => bad "rows"
     end
 
+  fun read holdir path = #resolve (read_unresolved path) holdir
+
   fun action (descriptor : t) = #action descriptor
+  fun dependency_context ({toolchain_key, preloads, plan_deps_key, ...} : t) =
+    {toolchain_key = toolchain_key, preloads = preloads, plan_deps_key = plan_deps_key}
   fun checkout (descriptor : t) = #checkout descriptor
   fun policy (descriptor : t) = #policy descriptor
   fun requires_files (descriptor : t) = #requires_files descriptor

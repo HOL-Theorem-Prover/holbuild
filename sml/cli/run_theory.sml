@@ -36,7 +36,7 @@ local
 
   datatype run_source =
       Full of {key : string, plan_file : string option, write_cone : string option,
-               descriptor : Descriptor.t option}
+               descriptor : Descriptor.unresolved option}
     | Saved of {descriptor : Descriptor.t, cone : string}
   type request = {target : string, source : run_source, control_fd : int option, late : string list,
                   tool_cache : string option, scratch : string list, session_checkpoints : string option,
@@ -45,7 +45,7 @@ local
   fun required name value =
     case value of SOME text => text | NONE => raise Options.Error ("run-theory requires " ^ name)
 
-  fun parse args : request =
+  fun parse holdir args : request =
     let
       val target = ref NONE
       val key = ref NONE
@@ -114,17 +114,13 @@ local
                         then () else raise Options.Error ("unreadable --probe-script " ^ HolbuildHash.quote filename)
               in Probe (point, script) end
           | _ => raise Options.Error "--probe-point and --probe-script must be used together"
-      val descriptor = Option.map Descriptor.read (!descriptor)
-        handle Descriptor.Invalid detail => raise Options.Error detail
+      val descriptor = Option.map Descriptor.read_unresolved (!descriptor)
       val (target, key) =
         case descriptor of
             NONE => (required "--target" (!target), digest "--input-key" (required "--input-key" (!key)))
-          | SOME descriptor =>
-              let val {logical, input_key, ...} = Descriptor.action descriptor
-              in
-                if getOpt (!target, logical) = logical andalso getOpt (!key, input_key) = input_key
-                then (logical, input_key) else raise Options.Error "theory descriptor target or input key changed"
-              end
+          | SOME {logical, input_key, ...} =>
+              if getOpt (!target, logical) = logical andalso getOpt (!key, input_key) = input_key
+              then (logical, input_key) else raise Options.Error "theory descriptor target or input key changed"
       val source =
         case (!cone_index, descriptor) of
             (NONE, _) => Full {key = key, plan_file = !plan_file, write_cone = !write_cone, descriptor = descriptor}
@@ -132,7 +128,7 @@ local
               if isSome (!plan_file) orelse isSome (!write_cone) orelse not (null (!late)) orelse
                  isSome (!probe_point) orelse not (null flags) orelse !checkpoint_target
               then raise Options.Error "--cone-index uses the policy in --descriptor"
-              else Saved {descriptor = descriptor, cone = cone}
+              else Saved {descriptor = #resolve descriptor holdir, cone = cone}
           | _ => raise Options.Error "--cone-index requires --descriptor"
       fun scratch_path path =
         let val path = OS.FileSys.fullPath path
@@ -143,9 +139,8 @@ local
       val scratch = map scratch_path (rev (!scratch))
       val checkpoint_target =
         case descriptor of
-            SOME planned =>
-              let val policy = Descriptor.policy planned
-              in Proof.checkpoint_target_enabled policy orelse Proof.probe_points_enabled policy end
+            SOME {policy, ...} =>
+              Proof.checkpoint_target_enabled policy orelse Proof.probe_points_enabled policy
           | NONE => !checkpoint_target orelse isSome (!session_checkpoints) orelse
                     List.exists (fn flag => flag = "--probes-may-follow") flags
     in
@@ -413,7 +408,7 @@ local
         let val index = Cone.read cone deps_key
         in Cone.check_timeouts index (Descriptor.dependency_timeouts descriptor); index end
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
-      val {load_stem, owner_declares, extra_output_dir} = Cone.resolver cone (Descriptor.load_index_key descriptor)
+      val {load_stem, owner_declares, extra_output_dir} = Cone.resolver cone holdir (Descriptor.load_index_key descriptor)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
       val scan = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
@@ -629,7 +624,7 @@ local
         end)
     end
 
-  fun execute_theory emit interrupted control (request : request) {key, write_cone, descriptor} tc start context options project plan toolchain_key keys =
+  fun execute_theory emit interrupted control (request : request) {key, write_cone, descriptor, discovery_holdir} tc start context options project plan toolchain_key keys =
     let
       val {target, late, tool_cache, scratch, operation, ...} = request
       fun check () = Control.check control
@@ -655,7 +650,10 @@ local
         if Position.fromInt offset <= OS.FileSys.fileSize (Base.source_file node) then ()
         else raise Options.Error "--first-changed-byte exceeds script size") (#first_changed request)
       val policy = Actions.checkpoint_policy_for_node options project node
-      val load_index = if isSome descriptor orelse isSome write_cone then SOME (Descriptor.plan_load_index root plan) else NONE
+      val load_index =
+        if isSome descriptor orelse isSome write_cone
+        then SOME (Descriptor.plan_load_index {root = root, holdir = discovery_holdir} plan)
+        else NONE
       val _ = Option.app (fn expected =>
         if Descriptor.run_contract (Descriptor.policy expected) = Descriptor.run_contract policy andalso
            #deps_key (Descriptor.action expected) = Proof.dependency_input_context_key toolchain_key plan keys node andalso
@@ -1481,7 +1479,7 @@ fun run interrupted holdir maxheap jobs args =
       (failed emit classification detail [] NONE; code)
     val code = (Wire.with_events event_fd (fn emit =>
       (let
-         val request = parse args
+         val request = parse holdir args
          val parsed as ({scan_failures, ...}, _) =
            HolbuildCliBuildOptions.split_flags (#flags request @ [#target request])
          val _ =
@@ -1505,6 +1503,7 @@ fun run interrupted holdir maxheap jobs args =
                  val check_control = if Control.present control then SOME check else NONE
                  val tc as {holdir, maxheap, kernel_variant} =
                    HolbuildCliMachinePlan.toolchain check_control holdir maxheap (#flags request)
+                 val descriptor = Option.map (fn {resolve, ...} => resolve (SOME holdir)) descriptor
                  (* Planning keeps the discovery path. Heaps and modules
                     use the physical installation across run roots. *)
                  val runtime_tc =
@@ -1515,7 +1514,8 @@ fun run interrupted holdir maxheap jobs args =
                    let
                      val toolchain_key = HolbuildRemoteBuild.action_toolchain_key tc toolchain
                      fun run () =
-                       execute_theory emit interrupted control request {key = key, write_cone = write_cone, descriptor = descriptor}
+                       execute_theory emit interrupted control request
+                         {key = key, write_cone = write_cone, descriptor = descriptor, discovery_holdir = holdir}
                          runtime_tc start context options project plan toolchain_key keys
                    in
                      result := (case #session_checkpoints request of
