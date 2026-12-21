@@ -1309,6 +1309,8 @@ async def test_edit_target_with_unknown_capability_after_restart(
     kind: str,
     evidence: str,
 ) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
     checkout = spec("checkout")
     point = await save_point(http, cache, "seed", checkout=checkout)
     worker = "source-worker" if kind == "ordinary" else "check-worker"
@@ -1318,6 +1320,7 @@ async def test_edit_target_with_unknown_capability_after_restart(
         assert lease.status_code == 200, lease.text
         assert (await finish(http, call_id, lease.json()["attempt_token"], "failed")).is_success
     restarted = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    restarted.clock = coordinator.clock
     await restarted.record_startup()
     async with httpx.AsyncClient(
         transport=Settled(create_app(restarted, restarted.settings), restarted),
