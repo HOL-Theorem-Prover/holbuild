@@ -1083,10 +1083,12 @@ fun failed_prefix_spine path = path ^ ".spine.save"
 fun remove_unused_failed_prefix_spine path =
   let
     val spine = failed_prefix_spine path
-    val exists = HolbuildCheckpointSaveRuntime.file_exists
+    fun absent file =
+      (ignore (Posix.FileSys.lstat file); false)
+      handle OS.SysErr (_, err) => err = SOME Posix.Error.noent
   in
-    if not (exists path) orelse
-       (exists spine andalso (PolyML.SaveState.showParent path <> SOME spine
+    if not (absent spine) andalso absent (path ^ ".new") andalso
+       (absent path orelse (PolyML.SaveState.showParent path <> SOME spine
          handle OS.SysErr _ => false | Fail _ => false))
     then HolbuildCheckpointSaveRuntime.remove_file spine else ()
   end
@@ -1114,7 +1116,8 @@ fun advance_failed_prefix_checkpoint path ok_text marker {sibling_depth, retain_
      let val (meta_text, prefix_text) = failed_prefix_texts ()
          val meta_text = with_timeout_marker marker meta_text
          val retained = retain_parent andalso
-           (remove spine; (Posix.FileSys.link {old = path, new = spine}; true) handle OS.SysErr _ => false)
+           (remove_unused_failed_prefix_spine path;
+            (Posix.FileSys.link {old = path, new = spine}; true) handle OS.SysErr _ => false)
          val depth = if retained then sibling_depth + 1 else sibling_depth
      in
        save_checkpoint "failed_prefix" false new ok_text depth;
