@@ -246,3 +246,111 @@ shutil.rmtree(project / ".holbuild")
 remote = check(scan(True))
 assert remote == local, (remote, local)
 print("local and fleet scans delivered matching failure reports and three ready points", flush=True)
+
+
+# An opted-in fast resubmission must discard reports from its unconfirmed
+# source when an edit lands between submission and the full plan.
+script = source.read_text().replace("Time.fromSeconds 12", "Time.fromSeconds 0")
+source.write_text(script.replace("first error", "stale first error"))
+replacement = root / "replacement.sml"
+replacement.write_text(script.replace("first error", "current first error"))
+gate = root / "plan-gate"
+os.mkfifo(gate)
+record = root / "race-command.json"
+env = {
+    **os.environ,
+    "HOLBUILD_TEST_RESUBMIT_PLAN_GATE": str(gate),
+    "HOLBUILD_COMMAND_RECORD": str(record),
+}
+with subprocess.Popen(
+    [
+        "sh",
+        "-c",
+        'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"',
+        "build",
+        "holbuild",
+        "--json",
+        "build",
+        "--probes-may-follow",
+        "--scan-failures",
+        "40",
+        "--remote-exec",
+        fleet,
+        "--remote-only",
+        "ATheory",
+    ],
+    cwd=project,
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+) as process:
+    try:
+        subprocess.run(
+            ["bash", "-c", 'exec 3>"$1"; cp "$2" "$3"', "gate", str(gate), str(replacement), str(source)],
+            check=True,
+            timeout=30,
+        )
+        output, error = process.communicate(timeout=120)
+        assert process.returncode == 1, (output, error)
+    finally:
+        if process.poll() is None:
+            process.kill()
+race = json.loads(record.read_text())["resubmit_shadow"]
+assert race["state"] == "declined" and race["reason"] == "an edit landed while the check ran", race
+failures = [row for line in output.splitlines() if (row := json.loads(line))["event"] == "proof_failure"]
+assert len(failures) == 3 and "current first error" in failures[0]["error"], failures
+assert not any("stale first error" in row["error"] for row in failures), failures
+print("fast-submission source race: only confirmed replacement reports emitted", flush=True)
+
+
+# A first terminal report has no continuation summary. A printed compiler-like
+# line in the tactic cannot override the actual failed termination diagnostic.
+source.write_text(r"""Theory A
+Ancestors bool
+Definition test_def:
+  test n = if n = 0 then 0 else test (n - 1)
+Termination
+  (fn g => (print "AScript.sml:2: error: unexpected output\n"; FAIL_TAC "first termination failure" g))
+End
+""")
+remote_options = ("--scan-failures", "40", "--remote-exec", fleet, "--remote-only", "ATheory")
+terminal = holbuild("--json", "build", *remote_options, capture_output=True)
+assert terminal.returncode == 1, terminal
+events = [json.loads(line) for line in terminal.stdout.splitlines()]
+[report] = [row for row in events if row["event"] == "proof_failure"]
+[verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
+[error] = [row for row in events if row["event"] == "error"]
+assert verdict["source_line"] == report["source_line"] == 6 and "scan_stop" not in verdict, events
+assert "Tactical.FAIL_TAC: first termination failure" in error["message"], error
+print("terminal first failure retains its actual diagnostic", flush=True)
+
+
+# Put the first diagnostic in the middle omitted by ordinary log truncation.
+# The scanned suffix is larger than the retained tail. The plain diagnostic
+# must report both failures and the stop reason exactly once.
+source.write_text(r"""Theory A
+Ancestors bool
+val chunk = String.concat (List.tabulate (64, fn _ =>
+              String.implode (List.tabulate (1023, fn _ => #"x")) ^ "\n"));
+fun noise 0 = () | noise n = (print chunk; noise (n - 1));
+val _ = noise 640;
+Theorem first:
+  T
+Proof
+  ALL_TAC >> FAIL_TAC "first large-log failure"
+QED
+val _ = noise 1024;
+Theorem second:
+  T
+Proof
+  ALL_TAC >> FAIL_TAC "second large-log failure"
+QED
+""")
+large = holbuild("build", *remote_options, capture_output=True)
+log = large.stderr + large.stdout
+assert large.returncode == 1, (large.returncode, log[-10000:])
+assert "theorem: first" in log and "first large-log failure" in log, log[-10000:]
+assert log.count("holbuild scanned failure:") == 1 and "second large-log failure" in log, log[-10000:]
+assert log.count("holbuild failure scan stopped: end_of_file") == 1, log[-10000:]
+print("truncated scan log retains first diagnostic and plain-text continuation summary", flush=True)

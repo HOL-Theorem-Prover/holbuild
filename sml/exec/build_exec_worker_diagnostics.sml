@@ -527,12 +527,20 @@ fun cone_hint_line bundle (deps : {key : string, stem : string, target : string}
       end
   end
 
-fun write_truncated_log src dst =
+fun write_truncated_log src dst primary_end =
   let
     val total = FS.fileSize src
-    val marker =
-      "\n... [holbuild: truncated " ^ Position.toString (total - Position.fromInt log_upload_limit) ^
-      " bytes of " ^ Position.toString total ^ "-byte build log] ...\n"
+    val head = Position.fromInt log_head_bytes
+    val tail = total - Position.fromInt log_tail_bytes
+    val half = Position.fromInt (log_tail_bytes div 2)
+    val ranges =
+      case primary_end of
+          SOME stop =>
+            if head < stop andalso stop < total - half then
+              [(0, head), (Position.max (head, stop - half), stop),
+               (Position.max (stop, total - half), total)]
+            else [(0, head), (tail, total)]
+        | NONE => [(0, head), (tail, total)]
     val fd = Posix.FileSys.openf (src, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
     val out = BinIO.openOut dst
       handle e => (Posix.IO.close fd; raise e)
@@ -543,11 +551,18 @@ fun write_truncated_log src dst =
             if Word8Vector.length chunk = 0 then ()
             else (BinIO.output (out, chunk); copy (n - Word8Vector.length chunk))
           end
+    fun write_ranges _ [] = ()
+      | write_ranges previous ((start, stop) :: rest) =
+          (if start > previous then
+             BinIO.output (out, Byte.stringToBytes
+               ("\n... [holbuild: truncated " ^ Position.toString (start - previous) ^
+                " bytes of " ^ Position.toString total ^ "-byte build log] ...\n"))
+           else ();
+           ignore (Posix.IO.lseek (fd, start, Posix.IO.SEEK_SET));
+           copy (Position.toInt (stop - start));
+           write_ranges stop rest)
   in
-    (copy log_head_bytes;
-     BinIO.output (out, Byte.stringToBytes marker);
-     ignore (Posix.IO.lseek (fd, total - Position.fromInt log_tail_bytes, Posix.IO.SEEK_SET));
-     copy log_tail_bytes;
+    (write_ranges 0 ranges;
      BinIO.closeOut out;
      Posix.IO.close fd)
     handle e => (BinIO.closeOut out handle _ => (); Posix.IO.close fd handle _ => (); raise e)

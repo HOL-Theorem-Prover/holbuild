@@ -41,6 +41,14 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
     fun with_ahead f = (Mutex.lock ahead_mutex; (f () before Mutex.unlock ahead_mutex)
                         handle e => (Mutex.unlock ahead_mutex; raise e))
     fun wait_for_plan_gate () = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_PLAN_GATE"
+    fun matching_fast_keys input_key plan keys =
+      case HolbuildBuildPlan.root_nodes plan of
+          [root] =>
+            if not (null (HolbuildBuildPlan.generated_source_owners plan)) then NONE
+            else
+              let val computed = keys ()
+              in if HolbuildBuildPlan.input_key_for computed root = input_key then SOME computed else NONE end
+        | _ => NONE
     fun plan_ahead input_key () =
       let
         val _ = wait_for_plan_gate ()
@@ -48,19 +56,9 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
           (planning_ahead := true; plan_build_with true before planning_ahead := false)
           handle e => (planning_ahead := false; raise e)
         fun settle () =
-          case HolbuildBuildPlan.root_nodes plan of
-              [root] =>
-                let val keys = keys ()
-                in
-                  if null (HolbuildBuildPlan.generated_source_owners plan) andalso
-                     HolbuildBuildPlan.input_key_for keys root = input_key
-                  then settled_ahead :=
-                         SOME (Scheduling.start_settled_check
-                                 (Scheduling.remote_restore_options true build_options) tc project plan
-                                 keys toolchain_key jobs [input_key] [])
-                  else ()
-                end
-            | _ => ()
+          Option.app (fn keys => settled_ahead := SOME (Scheduling.start_settled_check
+            (Scheduling.remote_restore_options true build_options) tc project plan
+            keys toolchain_key jobs [input_key] [])) (matching_fast_keys input_key plan keys)
       in
         with_ahead (fn () => if !plan_dropped then () else settle ());
         planned
@@ -84,12 +82,25 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
         val recording = TheoryActions.start_in_background
                           (fn () => HolbuildToolchain.time_phase "remote_exec.record_pending" record)
         val done = ref []
+        val scan_confirmed = ref false
         val {result, logs, seen, misfit} =
           (HolbuildRemoteExec.while_followed url batch_id (fn () =>
-             HolbuildRemoteBuildFollow.collect url batch_id
-               {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore,
-                scan_sources = if isSome (#scan_failures spec) then
-                  SOME (fn key => if key = #input_key ready then SOME (#script ready) else NONE) else NONE})
+             let
+               val scan_sources =
+                 if not (isSome (#scan_failures spec)) then NONE
+                 else
+                   let val (({plan, ...}, _, keys), _) = #wait planning ()
+                   in
+                     if isSome (matching_fast_keys (#input_key ready) plan keys) then
+                       (scan_confirmed := true;
+                        SOME (fn key => if key = #input_key ready then SOME (#script ready) else NONE))
+                     else NONE
+                   end
+             in
+               HolbuildRemoteBuildFollow.collect url batch_id
+                 {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore,
+                  scan_sources = scan_sources}
+             end)
            before ignore (#wait recording ()))
           handle e => (#stop recording (); #stop spans (); drop_ahead (#stop planning); raise e)
         val collected = {result = result, logs = logs, seen = seen, misfit = misfit, done = !done}
@@ -103,6 +114,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                    back to the record's content after another build saw
                    it changed: only a plan says what changed then. *)
                 if !Base.show_probe_handles orelse input_key <> #input_key ready orelse
+                   (isSome (#scan_failures spec) andalso not (!scan_confirmed)) orelse
                    not (HolbuildRemoteBuildFollow.is_proof_failure kind) orelse
                    not (#stamps_held ready) orelse
                    (HolbuildHash.file_sha256 (#script ready) handle _ => "") <> #hash ready

@@ -1082,6 +1082,10 @@ assert "holbuild goal 1 of 2:" not in scan_reports[-1]["goal_log"], scan_reports
 assert scan["handles"]
 assert scan_points == ["failed", "scan-failed", "scan-failed"], scan_points
 
+SCRIPT.write_bytes(scan_source + additional)
+scan_spec = action_specs("--probes-may-follow", "--scan-failures", "5", "--goal-differences", "BTheory")["editcheck:BTheory"]
+assert scan["registered"] == {"input_key": scan_spec.action, "spec_sha256": scan_spec.spec}
+
 ordinary_source = (scan_source + additional).replace(
     b'FAIL_TAC "first scanned failure"', b"(fn goal => (first_checked := true; simp[] goal))",
 ).replace(
@@ -1089,7 +1093,12 @@ ordinary_source = (scan_source + additional).replace(
     b'(fn goal => if !first_checked then FAIL_TAC "ordinary second failure" goal '
     b'else FAIL_TAC "reused diagnostic assumption" goal)',
 )
-ordinary_edit = edit(ordinary_source, b, "scan", previous=scan_source + additional)
+SCRIPT.write_bytes(ordinary_source)
+ordinary_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+SCRIPT.write_bytes(scan_source + additional)
+ordinary_edit = edit(ordinary_source, scan_spec, "scan", previous=scan_source + additional)
+assert ordinary_edit["registered"] == {"input_key": ordinary_spec.action, "spec_sha256": ordinary_spec.spec}
+SCRIPT.write_bytes(ORIGINAL)
 assert ordinary_edit["verdict"] == "failed" and "ordinary second failure" in ordinary_edit["detail"], ordinary_edit
 
 diagnostic = f'\nval _ = print "Cannot find file {scan_objects}/CTheory.ui\\n";\n'.encode()

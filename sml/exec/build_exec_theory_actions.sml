@@ -2148,7 +2148,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       scan_failed () orelse
       (Storage.file_exists script_active andalso not (Storage.file_exists probe_failure) andalso child_exited_with_error ())
     fun finish_scan_log () =
-      if not (scan_failed ()) then ()
+      if not (scan_failed () orelse (scan andalso Storage.file_exists scan_primary_log)) then ()
       else
         let
           val reason =
@@ -2157,7 +2157,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             else if isSome (Option.mapPartial (TheoryCache.death_signal o #status)
                          (Option.mapPartial (fn child => #outcome (!child)) (!running_child))) then "interrupted"
             else "ml_error"
-          val summary = SOME {reason = reason, failures = rev (!scan_rows)}
+          val summary = if scan_failed () then SOME {reason = reason, failures = rev (!scan_rows)} else NONE
           val out = TextIO.openAppend build_log
         in
           scan_summary := summary;

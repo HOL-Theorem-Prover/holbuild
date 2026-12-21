@@ -63,7 +63,7 @@ structure HolbuildStatus : sig
   val scan_summary_fields : scan_summary option -> string list
   val scan_summary_text : scan_summary option -> string
   val scan_log_text : Position.int -> scan_summary option -> string
-  val scan_log_summary : string -> string list -> (int * scan_summary) option
+  val scan_log_summary : string -> string list -> (int * scan_summary option) option
   val source_location_from_lines: string list -> {file: string, line: int} option
   val start_node: t -> node_identity -> unit
   val suppressing_failures: (unit -> 'a) -> 'a
@@ -500,10 +500,10 @@ fun scan_log_summary source lines =
           case Option.mapPartial Int.fromString (payload scan_prefix_marker line) of
               NONE => read rest
             | SOME bytes =>
-                (case first_some (payload scan_stop_marker) rest of
-                     NONE => NONE
-                   | SOME reason => SOME (bytes, {reason = reason,
-                       failures = map failure (List.mapPartial (payload scan_failure_marker) rest)}))
+                SOME (bytes,
+                  Option.map (fn reason => {reason = reason,
+                      failures = map failure (List.mapPartial (payload scan_failure_marker) rest)})
+                    (first_some (payload scan_stop_marker) rest))
   in
     let
       fun last [] found = found
