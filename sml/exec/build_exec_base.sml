@@ -80,11 +80,19 @@ fun copy_binary src dst =
   end
 
 fun link_or_copy_file src dst =
-  (ensure_parent dst;
-   remove_file dst;
-   if HolbuildActionSandbox.active () then copy_binary src dst
-   else Posix.FileSys.link {old = src, new = dst}
-   handle OS.SysErr _ => copy_binary src dst)
+  let
+    val _ = ensure_parent dst
+    val tmp = temp_near dst
+    fun install () =
+      ((if HolbuildActionSandbox.active () then copy_binary src tmp
+        else (Posix.FileSys.link {old = src, new = tmp}
+              handle OS.SysErr _ => copy_binary src tmp));
+       FS.rename {old = tmp, new = dst})
+  in
+    (* Renaming onto another link to the same inode can leave the temporary name. *)
+    (install () before remove_file tmp)
+    handle e => (remove_file tmp; raise e)
+  end
 
 val read_text = HolbuildFileUtil.read_text
 

@@ -180,6 +180,18 @@ assert (cold_cones / "plan-deps" / original_plan["plan_deps_key"]).read_bytes() 
 assert (cold_cones / "loads" / original_plan["load_index_key"]).is_dir()
 assert loaded_heap(cold) == loaded_heap(initial)
 
+if sys.platform.startswith("linux"):
+    remapped_parent = cold_root / ".holbuild/obj/src/.hol/objs/ParentTheory.dat"
+    assert remapped_parent.is_file()
+    trace = work / "restore-unlinks"
+    repeated = subprocess.run([
+        "strace", "-f", "-qq", "-e", "trace=unlink,unlinkat", "-e", "signal=none",
+        "-P", str(remapped_parent), "-o", str(trace),
+        *command(original, *cold_flags),
+    ], cwd=cold_root, capture_output=True, text=True, timeout=60)
+    assert repeated.returncode == 0, repeated
+    assert not trace.read_text(), trace.read_text()
+
 staged_library = cold_root / "src/LocalLib.sml"
 library_bytes = staged_library.read_bytes()
 try:
