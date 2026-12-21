@@ -2936,7 +2936,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         (* A plain rerun overwrote the log from the pipelined attempt. *)
         val _ =
           if reported orelse not (!HolbuildActionSandbox.child_completed) then () else
-          (Option.app (fn msg => append_to_log (build_log ()) ("holbuild: pipeline: building plain: " ^ msg)) (!fallback);
+          (Option.app (fn msg => append_to_log (build_log ()) ("holbuild: pipeline: building plain: " ^
+             (if isSome (!scan_log_bounds) then Diagnostics.result_detail msg else msg))) (!fallback);
            Option.app (fn (kind, msg) =>
              if isSome (!scan_log_bounds) andalso
                 (kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure) then ()

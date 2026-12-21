@@ -443,8 +443,8 @@ assert "Tactical.FAIL_TAC: first termination failure" in error["message"], error
 print("oversized marked terminal scan retains its exception", flush=True)
 
 
-def uploaded_scan_log(*options: str) -> bytes:
-    result = holbuild("--json", "build", *options, *remote_options, capture_output=True)
+def uploaded_scan_log(*options: str, target: str = "ATheory") -> bytes:
+    result = holbuild("--json", "build", *options, *remote_options[:-1], target, capture_output=True)
     assert result.returncode == 1, (result.returncode, result.stderr[-10000:])
     events = [json.loads(line) for line in result.stdout.splitlines()]
     [verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
@@ -486,6 +486,17 @@ source.write_text(
 )
 uploaded_scan_log()
 print("unmarked scan retains the first long diagnostic and summary", flush=True)
+
+# A non-root theory in a batch with speculative loading first runs
+# pipelined, then scans on the plain fallback. Retain its actual scan.
+consumer = project / "src/ConsumerScript.sml"
+consumer.write_text("Theory Consumer\nAncestors A\n")
+uploaded = uploaded_scan_log("--speculative-loading=2", target="ConsumerTheory")
+prefix = b"holbuild: pipeline: building plain: "
+[fallback] = [line for line in uploaded.splitlines() if line.startswith(prefix)]
+assert len(fallback) <= len(prefix) + 500, len(fallback)
+consumer.unlink()
+print("pipelined failure fallback retains the primary scan diagnostic", flush=True)
 
 
 # A marked scan's timing footer can be larger than half of the ordinary
