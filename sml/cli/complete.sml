@@ -62,6 +62,8 @@ fun command name : command =
                    ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),
                    ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing), ("--first-changed-byte", Nothing),
                    ("--descriptor", Nothing), ("--cone-index", Nothing), ("--write-cone-index", Nothing),
+                   ("--cone-index-dir", Nothing), ("--deps-output-key", Nothing),
+                   ("--load-index", Nothing), ("--plan-deps", Nothing),
                    ("--probe-point", Nothing), ("--probe-script", Nothing)], operands = Nothing}
     | "run-script" =>
         {flags = ["--streams", "--fetch-only"],

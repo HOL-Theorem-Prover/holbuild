@@ -13,6 +13,7 @@ structure HolbuildTheoryDescriptor : sig
   val is_toolchain_path : string -> bool
   val resolve_path : {root : string, holdir : string option} -> string -> string
   val load_index_text : load_index -> string
+  val read_load_index : string -> string -> load_index
   val dependency_context : t -> {toolchain_key : string, preloads : string list, plan_deps_key : string option}
   val rekey : {input_key : string, deps_key : string, source_sha256 : string} -> string -> string
   val dependency_timeout_line : HolbuildBuildExecProofSetup.checkpoint_policy -> HolbuildBuildPlan.node -> string
@@ -138,11 +139,37 @@ struct
             in if rel = "." then dir else Base.in_root dir (relative rel) end
     else if value = "." then root else Base.in_root root (relative value)
 
+  val load_index_format = "holbuild-plan-load-index-v1"
+
   fun index_text modules owners =
     let fun rows tag entries = String.concat (map (fn (name, row) => Record.line tag ["", name] ^ row) entries)
-    in "holbuild-plan-load-index-v1\n" ^ rows "M" modules ^ rows "S" owners end
+    in load_index_format ^ "\n" ^ rows "M" modules ^ rows "S" owners end
 
   fun load_index_text ({modules, owners, ...} : load_index) = index_text modules owners
+
+  fun read_load_index key path : load_index =
+    let
+      val text = HolbuildFileUtil.read_regular_text path
+      val _ = if Hash.string_sha256 text = key then () else bad "load index digest mismatch"
+      fun add name row (entries as (previous, _) :: _) =
+            if String.compare (previous, name) = LESS then (name, row) :: entries
+            else bad "load index names are not in order"
+        | add name row [] = [(name, row)]
+      fun parse [[""]] modules owners = {key = key, modules = rev modules, owners = rev owners}
+        | parse (["M", name] :: ["L", stem, tier, package, dir, file] :: rest) modules owners =
+            parse rest (add name (Record.line "L" ["", stem, tier, package, dir, file]) modules) owners
+        | parse (["S", name] :: ["O", script, dir] :: rest) modules owners =
+            parse rest modules (add name (Record.line "O" ["", script, dir]) owners)
+        | parse (["S", name] :: ["X"] :: rest) modules owners =
+            parse rest modules (add name "X\n" owners)
+        | parse _ _ _ = bad "load index rows"
+    in
+      case Record.lines_fields text of
+          [version] :: rows => if version = load_index_format then parse rows [] [] else bad "load index format"
+        | _ => bad "load index format"
+    end
+    handle IO.Io _ => bad "load index is unavailable"
+         | OS.SysErr _ => bad "load index is unavailable"
 
   fun plan_load_index (paths as {root, ...}) plan : load_index =
     let

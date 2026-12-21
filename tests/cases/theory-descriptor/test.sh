@@ -10,6 +10,31 @@ export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 tmp=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
 write_simple_project "$tmp/project" theory-descriptor
+write_simple_project "$tmp/git-input" git-input
+write_simple_project "$tmp/git-project" git-project
+printf '%s\n' fixture > "$tmp/git-input/src/value.txt"
+cat > "$tmp/git-project/src/GitScript.sml" <<'SML'
+Theory Git
+Ancestors bool
+
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["../.holbuild/src/git-input/src/value.txt"];
+val _ = TextIO.closeIn (TextIO.openIn "../.holbuild/src/git-input/src/value.txt");
+
+Theorem point: T /\ T
+Proof
+  conj_tac
+  >- simp[]
+  >- cheat
+QED
+SML
+git_rev=$(init_git_repo "$tmp/git-input")
+cat >> "$tmp/git-project/holproject.toml" <<TOML
+
+[dependencies.git-input]
+git = "$tmp/git-input"
+rev = "$git_rev"
+TOML
 link_hol_toolchain_cache "$tmp/cache"
 cd "$tmp/project"
 
@@ -88,8 +113,13 @@ def command(node, *args, cache_dir=cache):
     return [binary, "--cache-dir", str(cache_dir), *common, "--descriptor", str(descriptor), *args]
 
 
-def run_saved(node, *args, cone_path=None, cache_dir=cache, cwd=None):
-    result = subprocess.run(command(node, "--cone-index", str(cone_path or cone), *args, cache_dir=cache_dir),
+def run_saved(node, *args, cone_path=None, cone_receipt=None, cache_dir=cache, cwd=None):
+    if cone_receipt is None:
+        cone_flags = ["--cone-index", str(cone_path or cone)]
+    else:
+        cone_flags = ["--cone-index-dir", str(Path(cone_receipt["path"]).parent),
+                      "--deps-output-key", cone_receipt["deps_output_key"]]
+    result = subprocess.run(command(node, *cone_flags, *args, cache_dir=cache_dir),
                             text=True, capture_output=True, timeout=60, cwd=cwd or minimal)
     return result.returncode, [json.loads(line) for line in result.stdout.splitlines()], result.stderr
 
@@ -106,8 +136,8 @@ def plan(*flags, target="TargetTheory"):
     return next(node for node in plan_document(*flags)["nodes"] if node["id"] == target)
 
 
-def run_full(node, *args, expected=0):
-    result = subprocess.run(command(node, *args), capture_output=True, text=True, timeout=60)
+def run_full(node, *args, expected=0, cwd=None):
+    result = subprocess.run(command(node, *args), capture_output=True, text=True, timeout=60, cwd=cwd)
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == expected, (events, result.stderr)
     return events
@@ -123,7 +153,8 @@ def loaded_heap(events):
 
 original_text = source.read_text()
 handoff = work / "target.handoff"
-original_plan = plan_document("--plan-out", str(handoff))
+load_index = work / "load-index"
+original_plan = plan_document("--plan-out", str(handoff), "--load-index-out", str(load_index))
 original = next(node for node in original_plan["nodes"] if node["target"])
 cone_root = work / "cones"
 parent_descriptor = plan(target="ParentTheory")
@@ -177,11 +208,17 @@ delta = json.loads(subprocess.check_output([*base, "plan", "--json", "--base-sli
 assert delta["nodes"] == [edited], delta
 analysis_entry, = set((cache / "analysis").iterdir()) - analysis_before
 os.utime(analysis_entry, ns=(0, 0))
-code, warm, log = run_saved(edited, "--edit-base-sha", digest(original_text))
+load_dir = cone_root / "loads"
+load_dir.rename(work / "original-loads")
+code, events, log = run_saved(edited, "--load-index", str(handoff), cone_receipt=receipt)
+assert code == 3 and events[0]["reason"] == "invalid_cone" and not load_dir.exists(), (events, log)
+code, warm, log = run_saved(edited, "--edit-base-sha", digest(original_text), "--load-index", str(load_index),
+                            "--plan-deps", str(work / "missing-table"), cone_receipt=receipt)
 assert code == 0 and [event["type"] for event in warm] == ["deps_loaded", "verdict", "outputs"], (warm, log)
 assert warm[1]["resume_kind"] == "context", warm
 assert analysis_entry.stat().st_mtime_ns > 0
 assert not list(minimal.rglob("ParentTheory.dat"))
+assert not (minimal / ".holbuild/src").exists()
 manifest = cache / "actions" / edited["input_key"] / "manifest"
 warm_manifest = manifest.read_bytes()
 manifest.unlink()
@@ -637,5 +674,96 @@ for failing_tactic in (
     verdict, = [event for event in events if event["type"] == "verdict"]
     failed, = [point for point in verdict["probe_points"] if "\tkind=failed\t" in point]
     assert verdict["failure"] == "proof" and "\tstate=none\t" in failed, events
+
+# The stronger warm run can replace an otherwise identical manifest whose
+# valid .dat uses different whitespace.
+source.write_text(edited_text)
+(minimal / source).write_text(edited_text)
+manifest = cache / "actions" / edited["input_key"] / "manifest"
+previous = manifest.read_text()
+dat, = [line for line in previous.splitlines() if line.startswith("blob dat ")]
+old_blob = (cache / "blobs" / dat.split()[2]).read_bytes() + b"\n"
+old_hash = hashlib.sha256(old_blob).hexdigest()
+(cache / "blobs" / old_hash).write_bytes(old_blob)
+manifest.write_text(previous.replace(dat, f"blob dat {old_hash}"))
+strict = plan("--tactic-timeout", "1")
+assert strict["input_key"] == edited["input_key"]
+run_full(plan("--tactic-timeout", "1", target="ParentTheory"), "--tactic-timeout", "1", "--force=theory")
+certified = run_full(plan("--check-only", "--tactic-timeout", "1"), "--check-only",
+                     "--tactic-timeout", "1", "--write-cone-index", str(cone_root))
+code, events, log = run_saved(strict, cone_receipt=emitted_cone(certified))
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+promoted = manifest.read_text()
+assert "proof-timeout=1.0\n" in promoted and dat in promoted.splitlines(), promoted
+assert events[-1]["manifest_sha256"] == digest(promoted)
+
+git_project = work / "git-project"
+git_minimal = work / "git-minimal"
+git_source = Path("src/GitScript.sml")
+git_input = Path(".holbuild/src/git-input/src/value.txt")
+
+
+def stage_git_source(root):
+    (root / git_source).parent.mkdir(parents=True)
+    shutil.copyfile(git_project / git_source, root / git_source)
+
+
+stage_git_source(git_minimal)
+git_cones = work / "git-cones"
+git_table = work / "git-table"
+marks = ["--probes-may-follow"]
+git_plan = load_plan(subprocess.check_output(
+    [*base, "plan", "--json", *marks, "--plan-deps-out", str(git_table), "GitTheory"],
+    cwd=git_project))
+git_target = next(node for node in git_plan["nodes"] if node["target"])
+git_key = git_plan["plan_deps_key"]
+assert "\nG\x01" + git_key + "\n" in git_target["descriptor"]
+git_seed = run_full(git_target, *marks, "--write-cone-index", str(git_cones), cwd=git_project)
+git_receipt = emitted_cone(git_seed)
+git_options = {"cone_receipt": git_receipt, "cwd": git_minimal}
+fallback(git_target, "invalid_cone", **git_options)
+fallback(git_target, "invalid_cone", "--plan-deps", str(descriptor), **git_options)
+assert not (git_minimal / git_input).exists()
+code, events, log = run_saved(git_target, "--plan-deps", str(git_table), **git_options)
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+assert (git_minimal / git_input).is_file()
+
+git_table.unlink()
+git_again = work / "git-again"
+stage_git_source(git_again)
+code, events, log = run_saved(git_target, cone_receipt=git_receipt, cwd=git_again)
+assert code == 0 and events[-1]["type"] == "outputs" and (git_again / git_input).is_file(), (events, log)
+
+# A probe can use the already staged target with just the cone and its
+# saved state, even when the descriptor carries a Git table key.
+(git_cones / "plan-deps" / git_key).unlink()
+shutil.rmtree(git_cones / "loads")
+probe_root = work / "probe-minimal"
+stage_git_source(probe_root)
+staged = probe_root / git_input
+staged.parent.mkdir(parents=True)
+shutil.copyfile(git_project / git_input, staged)
+probe_options = {"cone_receipt": git_receipt, "cwd": probe_root}
+point, = [handle for event in git_seed if event["type"] == "verdict"
+          for handle in event["probe_points"] if "\tstate=saved" in handle]
+probe = work / "probe.sml"
+probe_flags = ["--probe-script", str(probe), "--plan-deps", str(git_table)]
+probe.write_text("val SOME _ = HolbuildProbePoints.saved_point ();\n")
+code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
+assert code == 0 and [e["type"] for e in events] == ["verdict"], (events, log)
+assert events[0]["ok"] and events[0]["resume_kind"] == "probe", events
+probe.write_text('val _ = raise Fail "saved probe failure";\n')
+code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
+assert code == 1 and [e["type"] for e in events] == ["verdict", "failed"], (events, log)
+assert events[0]["failure"] == events[1]["kind"] == "proof", events
+fields = dict(field.split("=", 1) for field in point.split("\t")[1:])
+stale = point.replace(f'deps={fields["deps"]}', "deps=" + "0" * 64)
+code, events, log = run_saved(git_target, "--probe-point", stale, *probe_flags, **probe_options)
+assert code == 4 and [e["kind"] for e in events] == ["rejected"], (events, log)
+generation = session / "checkpoint-store" / fields["family"] / (fields["point"] + "." + fields["gen"] + ".gen")
+generation.unlink()
+code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
+assert code == 3 and [e["kind"] for e in events] == ["unavailable"], (events, log)
+assert not staged.parent.parent.is_symlink()
 
 PY

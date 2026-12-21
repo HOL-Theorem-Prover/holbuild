@@ -274,7 +274,9 @@ fun command_text "build" =
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
     \  --scratch-input FILE (repeatable), --edit-base-sha SHA256, --scan-failures SECONDS.\n\
     \--scan-failures cannot be combined with --tool-cache-dir.\n\
-    \Use --descriptor FILE --cone-index DIR --holdir PATH for a saved run.\n\
+    \Use --descriptor FILE --cone-index-dir DIR --deps-output-key KEY --holdir PATH\n\
+    \for a saved run. --cone-index PATH selects the cone directly.\n\
+    \Use --load-index FILE or --plan-deps FILE to seed missing planner tables.\n\
     \Use --first-changed-byte N to count only proof steps reaching past the edit.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
     \Use --probe-point HANDLE --probe-script FILE to run a script at a saved point.\n\

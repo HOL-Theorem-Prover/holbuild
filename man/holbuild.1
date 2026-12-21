@@ -388,6 +388,34 @@ to resume with only the script and its declared inputs.
 .B incremental_fallback
 and exit status 3 ask the caller to retry with the full dependencies.
 .TP
+.BI \-\-cone\-index\-dir " DIR"
+Select a saved cone under
+.I DIR
+by the descriptor's dependency key and the
+.BI \-\-deps\-output\-key " KEY"
+reported by the full run's
+.B cone_index
+event. Supply
+.B \-\-descriptor
+and
+.BR \-\-holdir .
+This option is mutually exclusive with
+.BR \-\-cone\-index .
+.TP
+.BI \-\-load\-index " FILE"
+With
+.BR \-\-cone\-index\-dir ,
+verify the table written by
+.B plan \-\-load\-index\-out
+against the descriptor and publish it under the cone root when absent.
+.TP
+.BI \-\-plan\-deps " FILE"
+Seed a missing Git checkout recipe table with the file written by
+.BR "plan \-\-plan\-deps\-out" .
+The table must match the descriptor's key and is stored under the cone
+root for subsequent saved runs. Only saved builds that require Git
+sources use this table.
+.TP
 .BI \-\-first\-changed\-byte " N"
 Limit saved-state selection and report required proof time from accepted
 execution intervals ending after this byte. With no offset, all accepted
@@ -475,6 +503,11 @@ and
 must be used together. Run the script in a saved local proof state and
 stream its output to standard error. A mismatched generation is rejected
 before the script runs.
+With
+.B \-\-descriptor
+and
+.BR \-\-cone\-index\-dir ,
+the probe uses the saved state without planning or restoring dependencies.
 Edit and probe requests wait for the final outputs of any late parents
 before starting HOL.
 The

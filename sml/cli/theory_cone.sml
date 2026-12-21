@@ -8,6 +8,8 @@ structure HolbuildTheoryCone : sig
      policy : HolbuildBuildPlan.node -> HolbuildBuildExecProofSetup.checkpoint_policy} ->
     {path : string, deps_output_key : string}
   val read : string -> string -> t
+  val read_at : string -> {deps_key : string, deps_output_key : string} -> t
+  val write_load_index : string -> HolbuildTheoryDescriptor.load_index -> unit
   val check_timeouts : t -> string -> unit
   val deps_output_key : t -> string
   val parents_match : HolbuildToolchain.t -> t -> (string * string) list -> bool
@@ -43,6 +45,8 @@ struct
   fun member path table key = Path.concat (Path.concat(path, table), name key)
   fun digest value = size value = 40 andalso CharVector.all Char.isHexDigit value
   fun meta path = Path.concat (path, "keys")
+  fun cone_path directory deps_key deps_output_key =
+    Path.concat (directory, deps_key ^ "-" ^ deps_output_key)
 
   fun read path expected : t =
     case HolbuildKVCodec.lines (Base.read_text (meta path)) of
@@ -55,6 +59,13 @@ struct
          | OS.SysErr _ => raise Invalid "dependency cone is unavailable"
 
   fun deps_output_key (cone : t) = #deps_output_key cone
+
+  fun read_at directory {deps_key, deps_output_key = expected} =
+    let val cone = read (cone_path directory deps_key expected) deps_key
+    in
+      if deps_output_key cone = expected then cone
+      else raise Invalid "dependency cone output key does not match --deps-output-key"
+    end
 
   fun check_timeouts ({path, ...} : t) key =
     if Storage.file_exists (member path "timeouts" key) then ()
@@ -171,7 +182,7 @@ struct
         case Proof.render_deps_output_key deps (fn dep => Binarymap.peek (by_key, Plan.key dep)) of
             SOME key => key
           | NONE => raise Invalid "cannot index unverified dependency outputs"
-      val path = Path.concat (directory, deps_key ^ "-" ^ deps_output_key)
+      val path = cone_path directory deps_key deps_output_key
       fun certify_timeouts dir =
         let
           val key = Descriptor.dependency_timeout_key

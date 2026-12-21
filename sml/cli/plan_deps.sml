@@ -24,6 +24,8 @@ structure HolbuildPlanDeps : sig
   val write : destination -> t -> unit
   val write_delta : {key : string, base : string option, output : string} -> change list -> unit
   val read : {dir : string, key : string, delta : string option} -> t
+  val warm_checkouts : {dir : string, key : string, seed : string option} ->
+    HolbuildTheoryDescriptor.t -> checkout list
   val verified_closure : {root : string, holdir : string, descriptor : HolbuildTheoryDescriptor.t} -> t ->
     {target : entry, dependencies : entry list, git_deps : checkout list}
 end =
@@ -379,9 +381,9 @@ struct
         map (fn (_, change) => line "D" (change_fields change)) delta)
     in FileUtil.ensure_parent output; FileUtil.write_text_atomic output text end
 
-  fun read {dir, key, delta} : t =
+  fun read_table {path, key, delta} : t =
     let
-      val text = read_text (member dir key)
+      val text = read_text path
       val _ = if Hash.string_sha256 text = key then () else bad "base digest mismatch"
       val overrides = case delta of NONE => dict () | SOME path => read_delta key path
       fun apply (original as {key, source_hash, literal_ml_dependencies, ...} : change) =
@@ -429,6 +431,31 @@ struct
     in parse (rows format text) [] [] end
     handle Subscript => bad "node row" | HolbuildGitCache.Error _ => bad "checkout revision"
 
+  fun read {dir, key, delta} = read_table {path = member dir key, key = key, delta = delta}
+
+  fun action_key (action : Base.theory_action) =
+    String.concatWith "\000" [#package action, #relative_path action, #logical action]
+
+  fun checkout_recipes git_deps =
+    List.foldl (fn (recipe : checkout, acc) => add (#name recipe) recipe acc) (dict ()) git_deps
+
+  fun warm_checkouts {dir, key, seed} descriptor =
+    let
+      val path = member dir key
+      val needs_seed = not (FileUtil.path_exists path)
+      val table = read_table {path = if needs_seed then getOpt (seed, path) else path, key = key, delta = NONE}
+      val target_key = action_key (Descriptor.action descriptor)
+      val target = case List.find (fn {entry = {keys, ...}, ...} => #key keys = target_key) (#rows table) of
+          SOME {entry, portable = true, ...} => entry
+        | _ => bad "missing Git target"
+      val names = #checkouts target
+      val _ = if null names then bad "missing target checkout recipes" else ()
+      val recipes = map (lookup (checkout_recipes (#git_deps table))) names
+      val _ = if needs_seed then write (Store dir) table else ()
+    in recipes end
+    handle IO.Io _ => bad "cannot publish Git checkout recipes"
+         | OS.SysErr _ => bad "cannot publish Git checkout recipes"
+
   fun verified_closure {root, holdir, descriptor} ({key, rows, git_deps, ...} : t) =
     let
       val nodes = Vector.fromList rows
@@ -437,7 +464,7 @@ struct
       fun successors id = map (lookup ids) (#edges (entry id))
       val action = Descriptor.action descriptor
       val {toolchain_key, preloads, plan_deps_key} = Descriptor.dependency_context descriptor
-      val target_id = lookup ids (String.concatWith "\000" [#package action, #relative_path action, #logical action])
+      val target_id = lookup ids (action_key action)
       val target = entry target_id
       val resolve = Descriptor.resolve_path {root = root, holdir = SOME holdir}
       fun verify_path path = ignore (resolve path)
@@ -476,7 +503,7 @@ struct
         else bad "descriptor does not match the closure"
       val needed = List.foldl (fn ({checkouts, ...} : entry, set) => Binaryset.addList (set, checkouts))
         (Binaryset.empty String.compare) ordered
-      val recipes = List.foldl (fn (recipe : checkout, acc) => add (#name recipe) recipe acc) (dict ()) git_deps
+      val recipes = checkout_recipes git_deps
     in {target = target, dependencies = rev (tl ordered), git_deps = map (lookup recipes) (Binaryset.listItems needed)} end
     handle IO.Io _ => bad "library source unavailable"
          | OS.SysErr _ => bad "library source unavailable"
