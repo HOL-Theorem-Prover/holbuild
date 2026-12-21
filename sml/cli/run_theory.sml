@@ -1081,6 +1081,12 @@ local
             | final _ = NONE
         in Control.await control final end
       val deps_restored = ref false
+      val library_bindings = ref []
+      fun write_library path lines =
+        library_bindings := Base.LiveLibraryManifest.install check path lines :: !library_bindings
+      fun confirm_libraries () =
+        if List.all Base.LiveLibraryManifest.current (!library_bindings) then ()
+        else raise Cone.Invalid "library load manifest changed during theory execution"
       fun restore_deps () =
         if !deps_restored then ()
         else (List.app (fn dep =>
@@ -1089,8 +1095,8 @@ local
             case #kind (Plan.source_of dep) of
                 HolbuildSourceIndex.TheoryScript =>
                   if named_late dep then (await_final dep; restore false dep) else restore true dep
-              | HolbuildSourceIndex.Sig => lock_theory dep (fn () => Actions.build_sml_like plan dep ".ui")
-              | HolbuildSourceIndex.Sml => lock_theory dep (fn () => Actions.build_sml_like plan dep ".uo"))
+              | HolbuildSourceIndex.Sig => lock_theory dep (fn () => Actions.build_sml_like write_library plan dep ".ui")
+              | HolbuildSourceIndex.Sml => lock_theory dep (fn () => Actions.build_sml_like write_library plan dep ".uo"))
           deps;
           deps_restored := true;
           check ())
@@ -1103,7 +1109,8 @@ local
           val _ = check ()
           val {path, deps_output_key} = Cone.write directory
             {project = project, plan = plan, node = node, tc = tc, toolchain_key = toolchain_key, keys = keys,
-             load_index = valOf load_index, policy = Actions.checkpoint_policy_for_node options project}
+             load_index = valOf load_index, policy = Actions.checkpoint_policy_for_node options project,
+             confirm_libraries = confirm_libraries}
         in send "cone_index" [Status.json_string_field "path" path,
                               Status.json_string_field "deps_output_key" deps_output_key] end) write_cone
       val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter
@@ -1129,6 +1136,7 @@ local
       fun publish cached extra_path generated_metadata =
         let
           val _ = check ()
+          val _ = confirm_libraries ()
           val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
           val dat_parents = Actions.read_dat_parents data_path
           val _ = verify_parents cached node data_path
@@ -1317,6 +1325,7 @@ local
           fun proved record_verdict ({log, handles, executions, parents, failure, scan, ...} : Actions.verdict_event) =
             let
               val _ = check ()
+              val _ = confirm_libraries ()
               val _ = if !verified orelse (marked andalso not (isSome cached) andalso isSome failure) orelse
                          parents_match NONE parents then ()
                       else missing key ("parent outputs changed for " ^ target)
@@ -1575,6 +1584,7 @@ local
                   val phases = observed_phases false attempt_log
                   val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
                   val _ = if has_pending_parents then index_cone () else ()
+                  val _ = confirm_libraries ()
                   val rows = getOpt (Base.proof_execution_rows (Base.read_text attempt_log), [])
                   val _ = send_verdict record_locked_verdict phases [] rows NONE "" NONE
                   val export_started = Time.now ()
@@ -1659,6 +1669,7 @@ local
               | Cache.CacheRestored {proof_timeout, manifest_text} =>
                   (loaded (Proof.dependency_input_context_key toolchain_key plan keys node);
                    (proof_timeout, SOME (manifest_text, NONE)))
+          val _ = confirm_libraries ()
           val outputs = Option.map (fn (manifest, export_ms) => outputs manifest export_ms) published
           val _ = if isSome published then () else check ()
           val _ =
@@ -1700,6 +1711,8 @@ local
             Control.Cancelled => (send "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
           | Control.Closed => (send "abandoned" [Status.json_string_field "why" "control fd closed"]; 3)
           | LocalBuild.AheadAbandoned why => (send "abandoned" [Status.json_string_field "why" why]; 3)
+          | Cone.Invalid detail =>
+              (failed emit (if !verdict = PassingVerdict then "publish" else "infra") detail [] NONE; 3)
           | e =>
           let val (classified, detail) = classify e
               val failure = case !verdict of FailingVerdict cause => cause | _ => classified
@@ -1707,7 +1720,8 @@ local
               val missing = case failure of Failure.InputMissing keys => keys | _ => []
           in
             if !verdict = AwaitingVerdict andalso (code = 1 orelse code = 2) then
-              recorded_verdict record_locked_verdict (SOME failure) detail (#scan (Schedule.build_error_debug_artifacts e))
+              ((case operation of Build _ => confirm_libraries () | Probe _ => ());
+               recorded_verdict record_locked_verdict (SOME failure) detail (#scan (Schedule.build_error_debug_artifacts e)))
             else ();
             failed emit (kind failure) detail missing (!Diagnostics.memory_cause);
             code

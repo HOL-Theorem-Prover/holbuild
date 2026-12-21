@@ -2392,12 +2392,8 @@ fun has_signature_companion plan node =
                      #kind (HolbuildBuildPlan.source_of candidate) = HolbuildSourceIndex.Sig)
     (HolbuildBuildPlan.lookup plan (HolbuildBuildPlan.logical_name node))
 
-fun write_empty_ui_if_needed plan node =
-  if has_signature_companion plan node then ()
-  else Base.write_object_manifest (Base.one_with_suffix ".ui" (#objects (Base.source_artifacts node))) []
-
-fun write_sml_like_manifest plan node output_suffix place stem =
-  Base.write_object_manifest (place (Base.one_with_suffix output_suffix (#objects (Base.source_artifacts node))))
+fun write_sml_like_manifest write plan node output_suffix place stem =
+  write (place (Base.one_with_suffix output_suffix (#objects (Base.source_artifacts node))))
     (Base.sml_like_manifest_lines plan node stem)
 
 (* Whether ML node NODE's installed load manifests are what build_sml_like
@@ -2422,9 +2418,10 @@ fun sml_like_manifests_current plan node =
       | HolbuildSourceIndex.TheoryScript => true
   end
 
-fun build_sml_like plan node output_suffix =
-  (write_sml_like_manifest plan node output_suffix (fn path => path) (fn stem => stem);
-   if output_suffix = ".uo" then write_empty_ui_if_needed plan node else ())
+fun build_sml_like write plan node output_suffix =
+  (write_sml_like_manifest write plan node output_suffix (fn path => path) (fn stem => stem);
+   if output_suffix = ".uo" andalso not (has_signature_companion plan node)
+   then write (Base.one_with_suffix ".ui" (#objects (Base.source_artifacts node))) [] else ())
 
 fun trace_paths checkpoint_policy data_paths =
   if ProofSetup.trknl_enabled checkpoint_policy then

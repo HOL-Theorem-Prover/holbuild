@@ -911,7 +911,7 @@ fun build_node speculated dat_hash_cache options tc project base_context plan ke
            ProofSetup.no_checkpoint_policy project plan keys input_key toolchain_key node then
         HolbuildStatus.UpToDate
       else
-        (TheoryActions.build_sml_like plan node suffix;
+        (TheoryActions.build_sml_like Base.write_object_manifest plan node suffix;
          TheoryActions.write_metadata (#emit_output_hashes options) ProofSetup.no_checkpoint_policy
            (ProofSetup.tactic_timeout ProofSetup.no_checkpoint_policy) project plan keys input_key toolchain_key node;
          HolbuildStatus.Built)
@@ -1744,9 +1744,9 @@ fun build_outline project plan view base node =
     val place = outline_path (Base.project_artifact_root project) base
   in
     case #kind (HolbuildBuildPlan.source_of node) of
-        HolbuildSourceIndex.Sig => TheoryActions.write_sml_like_manifest plan node ".ui" place (view_stem view)
+        HolbuildSourceIndex.Sig => TheoryActions.write_sml_like_manifest Base.write_object_manifest plan node ".ui" place (view_stem view)
       | HolbuildSourceIndex.Sml =>
-          (TheoryActions.write_sml_like_manifest plan node ".uo" place (view_stem view);
+          (TheoryActions.write_sml_like_manifest Base.write_object_manifest plan node ".uo" place (view_stem view);
            case signature_companion plan node of
                NONE => Base.write_object_manifest (place (Base.one_with_suffix ".ui" (#objects (Base.source_artifacts node)))) []
              | SOME companion =>

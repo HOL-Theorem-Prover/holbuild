@@ -244,6 +244,40 @@ fun write_object_manifest path lines =
   (write_manifest path lines;
    write_manifest (hfs_remapped_path path) lines)
 
+structure LiveLibraryManifest : sig
+  type t
+  val install : (unit -> unit) -> string -> string list -> t
+  val current : t -> bool
+end =
+struct
+  type t = {path : string, text : string, generation : string}
+
+  fun generation_path path = path ^ ".generation"
+  fun read path = SOME (HolbuildFileUtil.read_regular_text path) handle IO.Io _ => NONE
+  fun matches path text =
+    read path = SOME text andalso read (hfs_remapped_path path) = SOME text
+
+  fun install check path lines =
+    HolbuildFileLock.with_exclusive_path_wait_checked check {path = path ^ ".manifest.lock"} (fn () =>
+      let
+        val text = manifest_text lines
+        val unchanged = matches path text
+        val generation_file = generation_path path
+        fun advance () =
+          let val generation = HolbuildTempPath.suffix ()
+          in write_text generation_file generation; generation end
+        val generation =
+          case if unchanged then read generation_file else NONE of
+              SOME generation => generation
+            | NONE => advance ()
+        val _ = if unchanged then () else write_object_manifest path lines
+      in {path = path, text = text, generation = generation} end)
+
+  (* Read the generation last: a differing writer advances it before touching either copy. *)
+  fun current ({path, text, generation} : t) =
+    matches path text andalso read (generation_path path) = SOME generation
+end
+
 (* The .hol/objs copy of PATH, a file a hydrate installs in the action root.
    A theory action's child writes only its write dirs, so the copy can be a
    link; a run action's child may write the whole root, so it gets a copy. *)

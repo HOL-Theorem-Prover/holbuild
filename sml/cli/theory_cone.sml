@@ -5,7 +5,8 @@ structure HolbuildTheoryCone : sig
     {project : HolbuildProject.t, plan : HolbuildBuildPlan.t, node : HolbuildBuildPlan.node,
      tc : HolbuildToolchain.t, toolchain_key : string, keys : (string, string) Binarymap.dict,
      load_index : HolbuildTheoryDescriptor.load_index,
-     policy : HolbuildBuildPlan.node -> HolbuildBuildExecProofSetup.checkpoint_policy} ->
+     policy : HolbuildBuildPlan.node -> HolbuildBuildExecProofSetup.checkpoint_policy,
+     confirm_libraries : unit -> unit} ->
     {path : string, deps_output_key : string}
   val publish : string -> {deps_key : string, deps_output_key : string, parents : (string * string) list,
                            timeouts : string option, confirm : unit -> unit} -> string
@@ -189,7 +190,7 @@ struct
         else publish_directory path populate)
     in path end
 
-  fun write directory {project, plan, node, tc, toolchain_key, keys, load_index, policy} =
+  fun write directory {project, plan, node, tc, toolchain_key, keys, load_index, policy, confirm_libraries} =
     let
       val deps_key = Proof.dependency_input_context_key toolchain_key plan keys node
       val deps = Plan.transitive_project_deps plan node
@@ -234,7 +235,8 @@ struct
         (List.app (fn dep =>
           if List.all matches (Actions.read_dat_parents (#data_path (Base.theory_outputs dep))) then ()
           else raise Invalid "dependency outputs have inconsistent parents") theories;
-         confirm_snapshot ())
+         confirm_snapshot ();
+         confirm_libraries ())
       val timeouts =
         if verified_timeouts then SOME (Descriptor.dependency_timeout_key
           (map (fn dep => Descriptor.dependency_timeout_line (policy dep) dep) theories)) else NONE

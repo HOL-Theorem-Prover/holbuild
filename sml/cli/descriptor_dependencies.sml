@@ -67,21 +67,9 @@ struct
             (case Stat.regular_ident file of SOME now => Stat.same_ident (before_read, now) | NONE => false)
         | same (_, NONE) = false
       fun write_library_manifest file lines =
-        let
-          val expected = Base.manifest_text lines
-          val _ = Base.write_object_manifest file lines
-          val started = Time.toNanoseconds (Time.now ())
-          fun record name =
-            let
-              val stamp = Option.mapPartial (Option.filter (not o Stat.racy_at started)) (Stat.regular_ident name)
-            in verified_manifests := ((name, stamp), expected) :: !verified_manifests end
-        in
-          record file;
-          record (Base.hfs_remapped_path file)
-        end
-      fun verify_library_manifest (stamp as (file, _), expected) =
-        if same stamp then ()
-        else if (HolbuildFileUtil.read_regular_text file = expected handle IO.Io _ => false) then ()
+        verified_manifests := Base.LiveLibraryManifest.install check file lines :: !verified_manifests
+      fun verify_library_manifest binding =
+        if Base.LiveLibraryManifest.current binding then ()
         else raise Cone.Invalid "library load manifest changed during descriptor execution"
       fun install (node as {keys, package, relative_path, logical, source_file, stem, kind, extra_outputs, ...} : Table.node) =
         let
