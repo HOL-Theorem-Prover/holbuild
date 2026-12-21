@@ -1751,7 +1751,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
             val _ = scan_log_bounds :=
               (if isSome (ProofSetup.scan_failures policy) andalso Checkpoints.file_exists primary andalso
                   Checkpoints.file_exists trailer
-               then Option.map (fn offset => {primary_end = Checkpoints.file_size primary, trailer_start = offset})
+               then Option.map (fn offset => {primary_end = if isSome scan then Checkpoints.file_size primary else offset,
+                                      trailer_start = offset})
                       (Position.fromString (Base.read_text trailer))
                else NONE)
             val (failure, text) =

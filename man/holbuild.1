@@ -1456,7 +1456,11 @@ The build refuses
 the tracing kernel, a target that is not pure and a target outside the proof scope.
 Handles print only for a marked build, after their states are stored; the build's log ends with them after a line
 .BR "holbuild probe\-points:" ,
-so a cut worker log keeps them (a worker keeps the first 16 MiB and last 48 MiB of a log over 64 MiB, and a block cut through is not complete, so a block of more than 48 MiB fails the build) and the client reads handles only from the last complete block, which the build always writes, between that line and
+so a cut worker log keeps them.
+For logs over 64 MiB the worker normally retains the first 16 MiB and last 48 MiB.
+For a failure scan it reserves the scan trailer and proof footer, retains as much of the log ending at the first failure as fits, and uses any spare room for the final log tail.
+Proof timing rows and probe handles share a 47 MiB footer limit; a marked action fails if the footer would exceed it.
+The client reads handles only from the last complete block, which the build always writes, between that line and
 .BR "holbuild probe\-points\-end" .
 A state that cannot be saved or stored fails the build, a save lost inside TRY included.
 A text that opens a structure has no hole; a hole runs the

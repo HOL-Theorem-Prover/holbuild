@@ -364,6 +364,7 @@ events = [json.loads(line) for line in terminal.stdout.splitlines()]
 assert verdict["source_line"] == report["source_line"] == 6 and "scan_stop" not in verdict, events
 assert "Tactical.FAIL_TAC: first termination failure" in error["message"], error
 print("terminal first failure retains its actual diagnostic", flush=True)
+terminal_source = source.read_text()
 
 
 # Put the first diagnostic in the middle omitted by ordinary log truncation.
@@ -397,6 +398,22 @@ print("truncated scan log retains first diagnostic and plain-text continuation s
 
 
 large_source = source.read_text()
+
+# A first report can precede the terminal exception printed by HOL.
+# The primary log alone exceeds the worker's upload budget.
+noise = large_source.split("Ancestors bool\n", 1)[1].split("Theorem first:", 1)[0]
+source.write_text(
+    terminal_source.replace("Definition test_def:", noise.replace("noise 640", "noise 1056") + "Definition test_def:")
+)
+terminal = holbuild("--json", "build", "--probes-may-follow", *remote_options, capture_output=True)
+assert terminal.returncode == 1, terminal
+events = [json.loads(line) for line in terminal.stdout.splitlines()]
+[report] = [row for row in events if row["event"] == "proof_failure"]
+[verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
+[error] = [row for row in events if row["event"] == "error"]
+assert verdict["source_line"] == report["source_line"] and "scan_stop" not in verdict, events
+assert "Tactical.FAIL_TAC: first termination failure" in error["message"], error
+print("oversized marked terminal scan retains its exception", flush=True)
 
 
 def marked_scan_log() -> bytes:
