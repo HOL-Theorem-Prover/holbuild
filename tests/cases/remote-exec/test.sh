@@ -2447,8 +2447,8 @@ require_no_file "${local_log%/*}/proof-trace.log"
 
 # A cache eviction keeps the first batch's log. A definitive proof failure
 # or a known hashless rebuild supersedes it even if the replacement stops.
-failed_b_sha=$(seed_worker_log "$tmpdir/failed-target.log" "the proof failure in B's replacement batch")
-for outcome in evicted-cache legacy-hashless cancelled disconnected memory-cancelled memory-disconnected missed-hashless expired-receipt expired-carried; do
+failed_b_sha=$(seed_worker_log "$tmpdir/failed-target.log" $'holbuild failed theorem: b_thm\nholbuild failed tactic top input goal:\nF\nholbuild end failed tactic top input goal')
+for outcome in evicted-cache legacy-hashless cancelled disconnected json-cancelled json-disconnected memory-cancelled memory-disconnected missed-hashless expired-receipt expired-carried; do
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   first_batch=b$((n + 1))
   replacement=b$((n + 2))
@@ -2493,7 +2493,9 @@ for outcome in evicted-cache legacy-hashless cancelled disconnected memory-cance
   fi
   rm -f "$local_log"
   if [[ $outcome == *-hashless ]]; then cp "$tmpdir/resubmitted-first.log" "$local_log"; fi
-  run "resubmitted-$outcome" "$expected" build --remote-exec "$coordinator" --remote-only --force=theory BTheory
+  output_options=()
+  if [[ $outcome == json-* ]]; then output_options=(--json); fi
+  run "resubmitted-$outcome" "$expected" "${output_options[@]}" build --remote-exec "$coordinator" --remote-only --force=theory BTheory
   rm "$state/$first_batch.events" "$state/$replacement.events"
   require_grep 'resubmitting' "$tmpdir/resubmitted-$outcome.log"
   if [[ $outcome == evicted-cache || $outcome == legacy-hashless ]]; then
@@ -2520,6 +2522,8 @@ for outcome in evicted-cache legacy-hashless cancelled disconnected memory-cance
   else
     if [[ $outcome == memory-* ]]; then
       require_grep 'remote rxf:BTheory: failed (memory)' "$tmpdir/resubmitted-$outcome.log"
+    elif [[ $outcome == json-* ]]; then
+      require_grep_count 1 '"event":"node_failed".*"target":"BTheory".*"kind":"proof_failure"' "$tmpdir/resubmitted-$outcome.log"
     else
       require_grep 'proof failed on a remote worker while building BTheory' "$tmpdir/resubmitted-$outcome.log"
     fi

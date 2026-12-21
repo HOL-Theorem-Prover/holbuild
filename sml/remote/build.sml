@@ -503,8 +503,13 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
               let
                 val separate = separate_failure_log retained_logs
                 fun report (failure as {input_key, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
-                  if Option.isSome (Option.mapPartial (fn sha => early (input_key, sha)) log_sha256)
-                  then () else report_failed_log separate failure
+                  case Option.mapPartial (fn sha => early (input_key, sha)) log_sha256 of
+                      NONE => report_failed_log separate failure
+                    | SOME e =>
+                        if HolbuildStatus.json_mode () then
+                          Option.app (fn node => HolbuildStatus.report_remote_failure
+                            (Base.status_identity node) (Scheduling.build_failure e)) (node_with_input_key input_key)
+                        else ()
               in
                 restore_finished_logs false;
                 List.app report (HolbuildRemoteBuildFollow.definitive_failure_logs seen_logs)
