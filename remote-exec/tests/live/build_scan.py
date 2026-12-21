@@ -271,7 +271,9 @@ print("attachment without the scan option retains the final continuation summary
 # An opted-in fast resubmission must discard reports from its unconfirmed
 # source when an edit lands between submission and the full plan.
 script = source.read_text().replace("Time.fromSeconds 12", "Time.fromSeconds 0")
-source.write_text(script.replace("first error", "stale first error"))
+source.write_text(
+    script.replace("first error", "stale first error").replace("Time.fromSeconds 0", "Time.fromSeconds 25")
+)
 replacement = root / "replacement.sml"
 replacement.write_text(script.replace("first error", "current first error"))
 gate = root / "plan-gate"
@@ -347,7 +349,9 @@ assert race["state"] == "declined" and race["reason"] == "an edit landed while t
 failures = [row for line in output.splitlines() if (row := json.loads(line))["event"] == "proof_failure"]
 assert len(failures) == 3 and "current first error" in failures[0]["error"], failures
 assert not any("stale first error" in row["error"] for row in failures), failures
-print("fast-submission source race: only confirmed replacement reports emitted", flush=True)
+[obsolete_batch, replacement_batch] = re.findall(r"holbuild: remote batch ([0-9a-f-]+)", output + error)
+assert obsolete_batch != replacement_batch and batch_status(obsolete_batch)["state"] == "cancelled"
+print("fast-submission source race: obsolete scan cancelled and only replacement reports emitted", flush=True)
 
 
 # Planning can fail after an accepted fast submission. Delay the worker's
@@ -439,10 +443,10 @@ assert "Tactical.FAIL_TAC: first termination failure" in error["message"], error
 print("oversized marked terminal scan retains its exception", flush=True)
 
 
-def marked_scan_log() -> bytes:
-    marked = holbuild("--json", "build", "--probes-may-follow", *remote_options, capture_output=True)
-    assert marked.returncode == 1, (marked.returncode, marked.stderr[-10000:])
-    events = [json.loads(line) for line in marked.stdout.splitlines()]
+def uploaded_scan_log(*options: str) -> bytes:
+    result = holbuild("--json", "build", *options, *remote_options, capture_output=True)
+    assert result.returncode == 1, (result.returncode, result.stderr[-10000:])
+    events = [json.loads(line) for line in result.stdout.splitlines()]
     [verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
     assert verdict["theorem"] == "first" and verdict["scan_stop"] == "end_of_file", verdict
     assert [row["theorem"] for row in verdict["additional_failures"]] == ["second"], verdict
@@ -462,10 +466,26 @@ def marked_scan_log() -> bytes:
         timeout=30,
     )
     assert b"holbuild failed theorem: first\n" in uploaded and b"first large-log failure" in uploaded
-    assert b"holbuild proof-executions-v1\t" in uploaded and b"holbuild proof-executions-end\n" in uploaded
-    assert b"holbuild probe-points:" in uploaded and b"holbuild probe-points-end" in uploaded
+    if "--probes-may-follow" in options:
+        assert b"holbuild proof-executions-v1\t" in uploaded and b"holbuild proof-executions-end\n" in uploaded
+        assert b"holbuild probe-points:" in uploaded and b"holbuild probe-points-end" in uploaded
     assert len(uploaded) <= (64 << 20) + 512
     return uploaded
+
+
+# An unmarked scan must retain its primary diagnostic even when a
+# single-line error would consume most of the upload as a duplicate.
+source.write_text(
+    large_source.replace("noise 640", "noise 160")
+    .replace("noise 1024", "noise 640")
+    .replace(
+        'FAIL_TAC "first large-log failure"',
+        r'FAIL_TAC (let val line = String.translate (fn #"\n" => "" | c => str c) chunk '
+        r'in "first large-log failure " ^ String.concat (List.tabulate (600, fn _ => line)) end)',
+    )
+)
+uploaded_scan_log()
+print("unmarked scan retains the first long diagnostic and summary", flush=True)
 
 
 # A marked scan's timing footer can be larger than half of the ordinary
@@ -496,7 +516,7 @@ val _ =
   end;
 """
 )
-uploaded = marked_scan_log()
+uploaded = uploaded_scan_log("--probes-may-follow")
 assert (24 << 20) < len(timing_row) * timing_count < (47 << 20)
 assert uploaded.count(timing_row.encode()) == timing_count
 print("oversized marked scan retains its entire timing and probe footer", flush=True)
@@ -512,7 +532,7 @@ source.write_text(
         r'FAIL_TAC ("first large-log failure\n" ^ String.concat (List.tabulate (480, fn _ => chunk)))',
     )
 )
-marked_scan_log()
+uploaded_scan_log("--probes-may-follow")
 print("long first diagnostic ending in the ordinary tail retains its header", flush=True)
 
 

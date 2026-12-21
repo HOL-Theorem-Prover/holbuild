@@ -998,8 +998,12 @@ def _late_result(
     record = read_result(action.result)
     if drained_out:
         unavailable = failed_record(spec, "unavailable", "the worker's drain deadline passed before exec-action finished")
-        log = next((line for line in (record or "").splitlines() if line.startswith("log=")), None)
-        return unavailable if log is None else f"{unavailable}{log}\n"
+        lines = (record or "").splitlines()
+        log = next((line for line in lines if line.startswith("log=")), None)
+        if log is None:
+            return unavailable
+        scan_log = next((line for line in lines if line.startswith("scan-log=")), None)
+        return f"{unavailable}{log}\n" + (f"{scan_log}\n" if scan_log is not None else "")
     if refusal is not None and not lost:
         failure = "unavailable"
         if record is not None:

@@ -97,7 +97,7 @@ if [ -n "$HOLBUILD_FAKE_PUBLISH" ]; then
   for arg in "$@"; do [ "$previous" != --result ] || result=$arg; previous=$arg; done
   sleep 120 &
   child=$!
-  trap 'sleep 0.1; kill -0 "$child" || exit 1; kill "$child"; wait "$child" || true; sleep 3; echo published > "$HOLBUILD_FAKE_LOG.published"; printf "%s" "{INTERRUPTED}" > "$result.tmp"; mv "$result.tmp" "$result"; exit 1' TERM
+  trap 'sleep 0.1; kill -0 "$child" || exit 1; kill "$child"; wait "$child" || true; sleep 3; echo published > "$HOLBUILD_FAKE_LOG.published"; printf "%s" "${{HOLBUILD_FAKE_TERM_RECORD:-{INTERRUPTED}}}" > "$result.tmp"; mv "$result.tmp" "$result"; exit 1' TERM
   echo ready > "$HOLBUILD_FAKE_LOG.ready"
   wait
 fi
@@ -694,14 +694,16 @@ def test_sigterm_kills_descendants_that_ignore_term_and_repeated_signals_do_not_
 
 
 @pytest.mark.parametrize("share_heaps", [False, True])
-@pytest.mark.parametrize("stop", ["drain", "lease-loss"])
+@pytest.mark.parametrize(("stop", "scan"), [("drain", False), ("lease-loss", False), ("drain", True)])
 def test_an_interrupted_action_publishes_its_checkpoints_and_reports_its_log(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, stop: str,
-    share_heaps: bool,
+    share_heaps: bool, scan: bool,
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_PUBLISH", "1")
+    scan_log = "scan-log=4 8\n" if scan else ""
+    monkeypatch.setenv("HOLBUILD_FAKE_TERM_RECORD", INTERRUPTED + scan_log)
     with running_worker(tmp_path, server, "0", *(["--share-heaps"] if share_heaps else [])) as process:
         wait_for_file(Path(f"{logs[1]}.ready"))
         if stop == "drain":
@@ -712,7 +714,7 @@ def test_an_interrupted_action_publishes_its_checkpoints_and_reports_its_log(
         if stop == "lease-loss":
             process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
-    assert server.completed == ([f"{DRAINED}{LOG}\n"] if stop == "drain" else [INTERRUPTED])
+    assert server.completed == ([f"{DRAINED}{LOG}\n{scan_log}"] if stop == "drain" else [INTERRUPTED])
 
 
 def test_the_result_is_reported_before_exec_action_exits_and_a_lost_lease_then_stops_nothing(
