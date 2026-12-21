@@ -1083,6 +1083,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         val _ = Inputs.verify_action_spec spec
         val _ =
           if isSome edit_request orelse not (isSome (#scan_failures spec)) then ()
+          else if isSome (#tool_cache spec) then
+            Inputs.reject_spec "scan-failures excludes a persistent tool cache for ordinary builds"
           else if not scan_frames orelse not (isSome result_file) then
             Inputs.reject_spec "scan-failures requires a worker that follows scan frames"
           else if #probe_points spec then

@@ -1170,6 +1170,27 @@ for script, seed, reason, evidence in (
 scan_specs = action_specs("--scan-failures", "5", "BTheory")
 assert "editcheck:BTheory" in scan_specs, scan_specs
 
+# A marked ordinary seed can carry a tool cache. The failed edit must
+# retain its seed's tools and report the scan rather than decline.
+SCRIPT.write_bytes(ORIGINAL)
+tool_seed = action_specs("--probes-may-follow", "--tool-cache", "scan-tools", "BTheory")["editcheck:BTheory"]
+build(tool_seed, "scan", expected=1)
+tool_reports = []
+tool_source = scan_source.replace(
+    b"val first_checked =",
+    b'val _ = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");\nval first_checked =',
+) + additional
+tool_scan = edit(tool_source, tool_seed, "scan", request_extra=b"scan_failures=5\n",
+                 on_failure=tool_reports.append)
+assert tool_scan["verdict"] == "failed" and tool_scan["scan_stop"] == "end_of_file", tool_scan
+assert [report["theorem"] for report in tool_reports] == ["edited", "another", "last"], tool_reports
+assert tool_scan["additional_failures"] == tool_reports[1:], tool_scan
+tool_spec = Seed(tool_scan["registered"]["input_key"], tool_scan["registered"]["spec_sha256"])
+assert b"option tool-cache=scan-tools" in (CAS / tool_spec.spec).read_bytes()
+tool_result = ROOT / "tool-scan-ordinary.result"
+build(tool_spec, "scan", expected=4, options=("--scan-frames", "--result", str(tool_result)))
+assert "detail=scan-failures excludes a persistent tool cache for ordinary builds" in tool_result.read_text()
+
 
 # The checked theorem's suffix timing survives in the next revision.
 # Preparation must still use the full timing of a later declaration.
