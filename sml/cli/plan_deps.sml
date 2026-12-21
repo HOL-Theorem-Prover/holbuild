@@ -118,12 +118,19 @@ struct
 
   fun from_plan {root, holdir, plan, source, timeout} =
     let
-      val encode = Descriptor.encode_path {root = root, holdir = holdir}
+      val paths = {root = root, holdir = holdir}
+      val encode = Descriptor.encode_path paths
+      val encode_output = Descriptor.encode_output_path paths
       val packages = Plan.analysis_packages (Plan.analysis_state plan)
+      fun generator_outputs package =
+        let val absolute = Project.abs_under (Project.package_root package)
+        in List.concat (map (map (Path.mkCanonical o absolute) o Project.generator_outputs)
+                           (Project.package_generators package)) end
+      val generated = Binaryset.addList (Binaryset.empty String.compare, List.concat (map generator_outputs packages))
       fun provenance package =
         let
           val info = Project.package_provenance package
-          val source_root = Provenance.source_root info
+          val source_root = Path.mkCanonical (Provenance.source_root info)
           fun git_source rev git =
             if portable_git git then (true, SOME {name = Path.file source_root, git = git, rev = rev})
             else (false, NONE)
@@ -141,7 +148,8 @@ struct
               | _ => (true, NONE)
         in
           {name = Project.package_name package, source_root = source_root,
-           package_root = Provenance.package_root info,
+           package_root = Path.mkCanonical (Provenance.package_root info),
+           extra_output_root = Option.map Path.mkCanonical (Project.package_extra_output_root package),
            generates = not (null (Project.package_generators package)), usable = usable, checkout = checkout}
         end
       val packages = map provenance packages
@@ -150,17 +158,17 @@ struct
           case checkout of NONE => acc | SOME recipe => Binarymap.insert (acc, #name recipe, recipe))
         (dict ()) packages)
       val portable = Array.array (length (Plan.selected_nodes plan), NONE)
-      val source_checkouts = List.filter (fn {usable, checkout, ...} => not usable orelse isSome checkout) packages
-      fun ownership root_of candidates preferred path =
+      val package_paths = List.concat (map (fn pkg =>
+        (#package_root pkg, pkg) :: (case #extra_output_root pkg of NONE => [] | SOME dir => [(dir, pkg)])) packages)
+      val checkout_paths = map (fn pkg => (#source_root pkg, pkg)) packages
+      fun ownership candidates preferred path =
         let
-          fun closest (pkg, (best, distance)) =
-            let val dir = root_of pkg
-            in if size dir > distance andalso String.isPrefix (dir ^ "/") path
-               then (SOME pkg, size dir) else (best, distance) end
-          fun prefer pkg = if root_of preferred = root_of pkg then preferred else pkg
-        in Option.map prefer (#1 (List.foldl closest (NONE, 0) candidates)) end
-      val input_owner = ownership #package_root packages
-      val checkout_owner = ownership #source_root source_checkouts
+          val path = Path.mkCanonical path
+          fun closest ((dir, pkg), (best, depth)) =
+            if (size dir > depth orelse (size dir = depth andalso preferred = #name pkg)) andalso
+               String.isPrefix (if dir = "/" then dir else dir ^ "/") path
+            then (SOME pkg, size dir) else (best, depth)
+        in #1 (List.foldl closest (NONE, 0) candidates) end
       fun node_checkout node = Array.sub (portable, Plan.plan_node_id plan node)
       fun row node =
         let
@@ -168,18 +176,19 @@ struct
           val src = Base.source_file node
           val {inputs, ...} = Actions.planned_theory_inputs plan node
           val outputs = Base.source_extra_output_declarations plan node
-          val paths = src :: map #from inputs @ map (Plan.extra_output_path node) outputs
-          val encoded = map encode paths
-          val source_file = getOpt (hd encoded, "")
           val pkg = lookup by_package (Plan.package node)
           val input_paths = map #from inputs
-          val used_packages = pkg :: List.mapPartial (input_owner pkg) input_paths
-          val used_checkouts = pkg :: List.mapPartial (checkout_owner pkg) (src :: input_paths)
+          val reads = src :: input_paths
+          val encoded = map encode reads @ map (encode_output o Plan.extra_output_path node) outputs
+          val source_file = getOpt (hd encoded, "")
+          val used_packages = pkg :: List.mapPartial (ownership package_paths (#name pkg)) reads
+          val used_checkouts = List.mapPartial (ownership checkout_paths (#name pkg)) reads
           val checkout_names = Plan.unique_strings (List.mapPartial (Option.map #name o #checkout) used_checkouts)
           val relative_path = Plan.relative_path node
           val theory = kind = "theory"
-          val allowed = List.all isSome encoded andalso List.all #usable used_checkouts andalso
+          val allowed = List.all isSome encoded andalso #usable pkg andalso List.all #usable used_checkouts andalso
             not (List.exists #generates used_packages) andalso
+            not (List.exists (fn path => Binaryset.member (generated, Path.mkCanonical path)) reads) andalso
             not (isSome (Base.cache_only_restriction node))
           val dependencies = Plan.direct_project_deps plan node
           val descriptor = allowed andalso List.all (isSome o node_checkout) dependencies

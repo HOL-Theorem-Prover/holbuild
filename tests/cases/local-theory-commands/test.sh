@@ -362,9 +362,14 @@ done
 (
   cd "$tmp/handoff"
   ln -s "$tmp/handoff-cache" cache-alias
+  ln -s "$managed_holdir/README.md" src/report.txt
   install_key=$(basename "$(dirname "$managed_holdir")")
   cat >> src/ParentScript.sml <<SML
 val _ = holbuild_extra_deps ["../cache-alias/hol-toolchains/$install_key/hol/README.md"];
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["report.txt"];
+val _ = let val out = TextIO.openOut "report.txt"
+        in TextIO.output (out, "project output"); TextIO.closeOut out end;
 SML
   "$HOLBUILD_BIN" --cache-dir "$PWD/cache-alias" plan --json --skip-checkpoints ParentTheory > "$tmp/tagged.json"
 )
@@ -376,6 +381,7 @@ import sys
 plan = load_plan(Path(sys.argv[1]).read_bytes())
 descriptor = next(node["descriptor"] for node in plan["nodes"] if node["id"] == "ParentTheory")
 assert "$HOLDIR/README.md" in descriptor
+assert "report.txt\x03src/report.txt\n" in descriptor
 Path(sys.argv[2]).write_text(descriptor)
 PY
 (
@@ -385,6 +391,8 @@ PY
 ) > "$tmp/tagged-events" ||
   { cat "$tmp/tagged-events" >&2; exit 1; }
 require_grep '"type":"outputs"' "$tmp/tagged-events"
+[[ ! -L "$tmp/handoff/src/report.txt" ]]
+require_grep '^project output$' "$tmp/handoff/src/report.txt"
 
 python3 - "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$tmp" "$managed_holdir" <<'PY'
 import fcntl

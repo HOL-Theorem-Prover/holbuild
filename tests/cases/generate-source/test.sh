@@ -135,7 +135,7 @@ fi
 # only by an unrelated generator in that dependency.
 dep_project=$tmpdir/generator-dependency
 consumer_project=$tmpdir/generator-consumer
-mkdir -p "$dep_project/src"
+mkdir -p "$dep_project/src" "$dep_project/shim/src"
 cat > "$dep_project/holproject.toml" <<TOML
 $(write_schema2_prelude)
 
@@ -149,6 +149,14 @@ members = ["src", "gen"]
 name = "unused-dependency-theory"
 command = ["dependency-tool-that-must-not-be-installed", "gen/UnusedScript.sml"]
 outputs = ["gen/UnusedScript.sml"]
+
+[[generate]]
+name = "shim-data"
+command = ["sh", "-c", "printf generated > shim/src/generated.txt"]
+outputs = ["shim/src/generated.txt"]
+
+[actions.DepTheory]
+extra_deps = ["shim/src/generated.txt"]
 TOML
 cat > "$dep_project/src/DepScript.sml" <<'SML'
 Theory Dep
@@ -156,13 +164,38 @@ Theorem dep_thm: T
 Proof ACCEPT_TAC TRUTH
 QED
 SML
+printf '%s\n' ordinary > "$dep_project/shim/src/ordinary.txt"
+for input in ordinary generated; do
+  name=${input^}Input
+  cat > "$dep_project/shim/src/${name}Script.sml" <<SML
+Theory $name
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["$input.txt"];
+SML
+done
 dep_rev=$(init_git_repo "$dep_project")
 write_simple_project "$consumer_project" generator-consumer
+mkdir "$consumer_project/shims"
+cat > "$consumer_project/shims/generator-shim.toml" <<'TOML'
+[holbuild]
+minimum_version = "0.10.0"
+
+[project]
+name = "generator-shim"
+
+[build]
+members = ["src"]
+TOML
 cat >> "$consumer_project/holproject.toml" <<TOML
 
 [dependencies.generator-dependency]
 git = "$dep_project"
 rev = "$dep_rev"
+
+[dependencies.generator-shim]
+from = "generator-dependency"
+path = "./shim"
+manifest = "shims/generator-shim.toml"
 TOML
 cat > "$consumer_project/src/ConsumerScript.sml" <<'SML'
 Theory Consumer
@@ -177,6 +210,19 @@ if find "$consumer_project/.holbuild/packages" -path '*/gen/UnusedScript.sml' -p
   echo "consumer build ran an unreachable generator from a dependency" >&2
   exit 1
 fi
+
+require_file "$consumer_project/.holbuild/src/generator-dependency/shim/src/generated.txt"
+(cd "$consumer_project" && "$HOLBUILD_BIN" plan --json OrdinaryInputTheory GeneratedInputTheory) > "$tmpdir/shim.json"
+PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}" python3 - "$tmpdir/shim.json" <<'PY'
+from machine_plan import load_plan
+from pathlib import Path
+import sys
+
+plan = load_plan(Path(sys.argv[1]).read_bytes())
+descriptors = {node["id"]: node["descriptor"] for node in plan["nodes"]}
+assert f'\nG\x01{plan["plan_deps_key"]}\n' in descriptors["OrdinaryInputTheory"]
+assert descriptors["GeneratedInputTheory"] is None
+PY
 
 data_project=$tmpdir/generated-data-project
 write_simple_project "$data_project" generated_data

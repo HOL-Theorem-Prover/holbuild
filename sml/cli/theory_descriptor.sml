@@ -9,6 +9,7 @@ structure HolbuildTheoryDescriptor : sig
   val extra_output_paths : t -> string list
   val version : int
   val encode_path : {root : string, holdir : string} -> string -> string option
+  val encode_output_path : {root : string, holdir : string} -> string -> string option
   val resolve_path : {root : string, holdir : string option} -> string -> string
   val load_index_text : load_index -> string
   val dependency_context : t -> {toolchain_key : string, preloads : string list, plan_deps_key : string option}
@@ -103,10 +104,11 @@ struct
 
   fun relative value = if portable value then value else bad "path"
 
-  fun encode_path {root, holdir} =
+  fun physical_path path = OS.FileSys.fullPath path handle OS.SysErr _ => path
+
+  fun encode_path_with follow {root, holdir} =
     let
-      fun physical path = OS.FileSys.fullPath path handle OS.SysErr _ => path
-      val physical_holdir = physical holdir
+      val physical_holdir = physical_path holdir
       fun beneath base path =
         let val rel = Path.mkRelative {path = Path.mkCanonical path, relativeTo = base}
         in if portable rel orelse rel = "." then SOME rel else NONE end
@@ -114,13 +116,16 @@ struct
         case beneath holdir path of
             SOME rel => SOME (holdir_prefix ^ rel)
           | NONE =>
-              (case beneath physical_holdir (physical path) of
+              (case beneath physical_holdir (follow path) of
                    SOME rel => SOME (holdir_prefix ^ rel)
                  | NONE =>
                      (case beneath root path of
                           SOME rel => if String.isPrefix holdir_prefix rel then NONE else SOME rel
                         | NONE => NONE))
     in encode end
+
+  fun encode_path paths = encode_path_with physical_path paths
+  fun encode_output_path paths = encode_path_with (fn path => path) paths
 
   fun resolve_path {root, holdir} value =
     if String.isPrefix holdir_prefix value then
@@ -147,11 +152,12 @@ struct
             [Base.root_relative root stem, Int.toString tier, package, dir, file])))
           (Cache.plan_load_stem plan name)
       val encode = encode_path paths
+      val encode_output = encode_output_path paths
       fun owner (node, acc) =
         if HolbuildNames.is_theory_source (Plan.source_of node) then
           let
             val row =
-              case (encode (Base.source_file node), encode (Plan.extra_output_path node ".")) of
+              case (encode (Base.source_file node), encode_output (Plan.extra_output_path node ".")) of
                   (SOME script, SOME dir) => Record.line "O" ("" :: map Record.check_text [script, dir])
                 | _ => "X\n"
           in Binarymap.insert (acc, Base.extra_output_owner_key (Base.extra_output_owner node), row) end
@@ -177,16 +183,17 @@ struct
       val {sig_path, sml_path, data_path} = #outputs action
       val checked = map Record.check_text
       val encode = encode_path {root = root, holdir = holdir}
-      fun relative path =
-        case encode path of
+      val encode_output = encode_output_path {root = root, holdir = holdir}
+      fun relative encoder path =
+        case encoder path of
             SOME value => if value = "." then raise Nonportable else value
           | NONE => raise Nonportable
       fun extra name =
         if portable (Path.mkCanonical (Base.in_root (#script_dir action) name)) then
-          Record.parts [name, relative (extra_output_path name)]
+          Record.parts [name, relative encode_output (extra_output_path name)]
         else raise Nonportable
       fun input {path, from} =
-        if portable path then Record.parts [path, relative from, input_hash from]
+        if portable path then Record.parts [path, relative encode from, input_hash from]
         else raise Nonportable
       fun loads entries = Record.items (map Base.theory_load_key_line entries)
       val checkout_row =
@@ -199,12 +206,12 @@ struct
                   dependency_timeouts load_index_key,
          checkout_row, Record.line "G" ["", getOpt (plan_deps_key, "")],
          Record.line "N" ("" :: checked [#package action, #logical action, #relative_path action,
-                      relative (#source_file action), #source_name action, #script_dir action,
+                      relative encode (#source_file action), #source_name action, #script_dir action,
                       Proof.bool_text install_dependencies_first]),
          Record.line "P" ["", Record.items (run_contract_lines policy)],
          Record.line "L" ["", Record.items preload_order_lines, loads (#loads action), loads script_loads],
          Record.line "I" ["", Record.items (map input (#inputs action))],
-         Record.line "O" ("" :: checked [sig_path, sml_path, data_path, relative theory_ui, relative theory_uo, relative script_uo] @
+         Record.line "O" ("" :: checked ([sig_path, sml_path, data_path] @ map (relative encode_output) [theory_ui, theory_uo, script_uo]) @
                           [Record.items (map extra (#extra_outputs action))]),
          "E\n"])
     end handle Nonportable => NONE | Record.Unencodable _ => NONE
