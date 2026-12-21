@@ -1303,9 +1303,8 @@ fun write_local_theory_manifests plan node generated_metadata =
     Base.write_object_manifest script_uo (script_loads @ [Base.source_file node])
   end
 
-fun remove_failed_cache_outputs keep_checkpoints project node =
+fun remove_failed_theory_output_files {sig_path, sml_path, data_path, script_uo, theory_ui, theory_uo} =
   let
-    val {sig_path, sml_path, data_path, script_uo, theory_ui, theory_uo} = Base.theory_outputs node
     val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
     (* Invalidate HOL load manifests before removing their targets.  If another
        reader observes the artifact directory while we discard a bad cache entry,
@@ -1321,9 +1320,12 @@ fun remove_failed_cache_outputs keep_checkpoints project node =
        sml_path, Base.hfs_remapped_path sml_path,
        trace_path, Base.hfs_remapped_path trace_path]
   in
-    List.app Base.remove_file (manifest_paths @ payload_paths);
-    if keep_checkpoints then () else Storage.remove_checkpoint_family (Storage.checkpoint_base project node)
+    List.app Base.remove_file (manifest_paths @ payload_paths)
   end
+
+fun remove_failed_cache_outputs keep_checkpoints project node =
+  (remove_failed_theory_output_files (Base.theory_outputs node);
+   if keep_checkpoints then () else Storage.remove_checkpoint_family (Storage.checkpoint_base project node))
 
 datatype theory_cache_restore = CacheMiss | CacheRestored of {proof_timeout : real option, manifest_text : string}
 
@@ -1407,6 +1409,35 @@ fun install_cache_entry {theory_blob, sml_text, object, refresh} input_key subje
     cache_trace ("cache hit: " ^ subject ^ " " ^ cache_key_role ^ "=" ^ input_key);
     {proof_timeout = proof_timeout, sml_text = text}
   end
+
+(* Restore a cache entry into a resolved action root. Install extras only
+   after checking the theory header, and publish manifests last. *)
+fun install_local_cache_entry root input_key subject entry
+    {outputs, extra_output_path, materialize_extras, verify, write_manifests} =
+  let
+    val copy = install_blob (HolbuildCache.fetch_blob root)
+    val staged = ref []
+    fun stage (name, hash) =
+      let
+        val path = extra_output_path name
+        val temp = Base.temp_near (Path.concat (Path.dir path, "extra-output"))
+        val _ = staged := (path, hash, temp) :: !staged
+      in copy hash temp end
+    fun install () =
+      List.app (fn (path, hash, temp) =>
+        if Base.existing_extra_output_hash path = SOME hash then ()
+        else Base.rename_replace {old = temp, new = path}) (rev (!staged))
+    fun clean () = List.app (Base.remove_file o #3) (!staged)
+    fun restore () =
+      install_cache_entry
+        {theory_blob = install_blob (HolbuildCache.restore_blob root),
+         sml_text = fn hash => fn dst => (copy hash dst; Base.read_text dst),
+         object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
+         refresh = fn () => HolbuildCache.touch_action root input_key}
+        input_key subject entry
+        {outputs = outputs, install_extra = stage,
+         write_manifests = fn generated => (verify (); materialize_extras install; write_manifests generated)}
+  in (restore () handle e => (clean (); raise e)) before clean () end
 
 fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project plan input_key requested_timeout require_trace node =
   let

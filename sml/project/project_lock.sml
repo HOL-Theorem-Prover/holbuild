@@ -6,6 +6,7 @@ structure HolbuildProjectLock : sig
   val with_lock: HolbuildProject.t -> string -> (unit -> 'a) -> 'a
   val with_machine_plan:
      HolbuildProject.t -> (unit -> 'a) -> ('a -> 'b) -> 'b
+  val with_exclusive_machine_run_at: string -> (unit -> unit) -> (unit -> 'a) -> 'a
   val with_machine_run_at: string -> (unit -> unit) -> (unit -> 'a) -> 'a
 end =
 struct
@@ -99,6 +100,11 @@ fun with_machine_run_at root check run =
     val _ = Lock.remove_obsolete_lock_dir "project" path
     val lock = Lock.acquire_shared_path_wait_checked check {path = path}
   in (run () before Lock.release lock) handle e => (Lock.release lock; raise e) end
+
+fun with_exclusive_machine_run_at root check run =
+  let val path = project_lock_path_at root
+      val _ = Lock.remove_obsolete_lock_dir "project" path
+  in Lock.with_exclusive_path_wait_checked check {path = path} run end
 
 fun with_machine_plan project prepare run =
   let

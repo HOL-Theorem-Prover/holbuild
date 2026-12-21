@@ -62,6 +62,9 @@ fun command name : command =
                    ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),
                    ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing), ("--first-changed-byte", Nothing),
                    ("--descriptor", Nothing), ("--cone-index", Nothing), ("--write-cone-index", Nothing),
+                   ("--cone-index-dir", Nothing), ("--deps-output-key", Nothing),
+                   ("--load-index", Nothing), ("--plan-deps", Nothing),
+                   ("--plan-deps-key", Nothing), ("--plan-deps-delta", Nothing),
                    ("--probe-point", Nothing), ("--probe-script", Nothing)], operands = Nothing}
     | "run-script" =>
         {flags = ["--streams", "--fetch-only"],
@@ -140,12 +143,17 @@ fun valued_option command_opt word =
    option that takes a value, and a --source-dir they give. *)
 fun scan words =
   let
+    val directory_mode = List.exists (fn word => word = "--cone-index-dir" orelse
+                            String.isPrefix "--cone-index-dir=" word) words
+    fun valued command word =
+      if directory_mode andalso word = "--write-cone-index" then NONE
+      else valued_option command word
     fun loop command pending source_dir [] = (command, pending, source_dir)
       | loop command (SOME option) source_dir (word :: rest) =
           loop command NONE (if option = "--source-dir" then SOME word else source_dir) rest
       | loop command NONE source_dir (word :: rest) =
           if String.isPrefix "-" word then
-            (case valued_option command word of
+            (case valued command word of
                  SOME _ => loop command (SOME word) source_dir rest
                | NONE =>
                    loop command NONE

@@ -26,6 +26,7 @@ local
   structure SavedPoint = HolbuildSavedPoint
   structure Descriptor = HolbuildTheoryDescriptor
   structure Cone = HolbuildTheoryCone
+  structure PlanDeps = HolbuildPlanDeps
   structure Session = HolbuildSessionCheckpoints
   structure Toolchain = HolbuildToolchain
   structure Path = OS.Path
@@ -34,10 +35,15 @@ local
 
   datatype operation = Build of string option | Probe of HolbuildCallRequest.point * string
 
+  datatype cone_source = ConePath of string
+    | ConeRoot of {directory : string, deps_output_key : string, load_index : string option, plan_deps : string option}
+
   datatype run_source =
       Full of {key : string, plan_file : string option, write_cone : string option,
                descriptor : Descriptor.unresolved option}
-    | Saved of {descriptor : Descriptor.t, cone : string}
+    | Saved of {descriptor : Descriptor.t, cone : cone_source}
+    | Cold of {descriptor : Descriptor.unresolved, directory : string, plan_deps_key : string,
+               plan_deps : string option, delta : string option, load_index : string option, write_cone : bool}
   type request = {target : string, source : run_source, control_fd : int option, late : string list,
                   tool_cache : string option, scratch : string list, session_checkpoints : string option,
                   checkpoint_target : bool, first_changed : int option, flags : string list, operation : operation}
@@ -53,6 +59,13 @@ local
       val write_cone = ref NONE
       val descriptor = ref NONE
       val cone_index = ref NONE
+      val cone_dir = ref NONE
+      val deps_output_key = ref NONE
+      val load_index = ref NONE
+      val plan_deps = ref NONE
+      val plan_deps_key = ref NONE
+      val plan_deps_delta = ref NONE
+      val write_directory_cone = ref false
       val control_fd = ref NONE
       val late = ref []
       val tool_cache = ref NONE
@@ -65,14 +78,24 @@ local
       val probe_script = ref NONE
       fun path name set = Options.read_operand (name ^ " requires a value") (fn text => set text)
       val (flags, args) = HolbuildCliMachinePlan.build_flags args
+      val directory_mode = List.exists (fn arg => arg = "--cone-index-dir" orelse
+                               String.isPrefix "--cone-index-dir=" arg) args
       fun option flags (name, value, raw) =
         case (name, value) of
             ("--target", _) => path name (fn text => (target := SOME text; flags))
           | ("--input-key", _) => path name (fn text => (key := SOME text; flags))
           | ("--plan", _) => path name (fn text => (plan_file := SOME text; flags))
+          | ("--write-cone-index", NONE) => if directory_mode then (write_directory_cone := true; Options.Consume flags)
+            else path name (fn text => (write_cone := SOME text; flags))
           | ("--write-cone-index", _) => path name (fn text => (write_cone := SOME text; flags))
           | ("--descriptor", _) => path name (fn text => (descriptor := SOME text; flags))
           | ("--cone-index", _) => path name (fn text => (cone_index := SOME text; flags))
+          | ("--cone-index-dir", _) => path name (fn text => (cone_dir := SOME text; flags))
+          | ("--deps-output-key", _) => path name (fn text => (deps_output_key := SOME text; flags))
+          | ("--load-index", _) => path name (fn text => (load_index := SOME text; flags))
+          | ("--plan-deps-key", _) => path name (fn text => (plan_deps_key := SOME text; flags))
+          | ("--plan-deps-delta", _) => path name (fn text => (plan_deps_delta := SOME text; flags))
+          | ("--plan-deps", _) => path name (fn text => (plan_deps := SOME text; flags))
           | ("--control-fd", _) => path name (fn text => (control_fd := SOME (Wire.parse_fd name text); flags))
           | ("--late-parent", _) => path name (fn text => (late := text :: !late; flags))
           | ("--tool-cache-dir", _) => path name (fn text => (tool_cache := SOME text; flags))
@@ -121,15 +144,45 @@ local
           | SOME {logical, input_key, ...} =>
               if getOpt (!target, logical) = logical andalso getOpt (!key, input_key) = input_key
               then (logical, input_key) else raise Options.Error "theory descriptor target or input key changed"
+      fun saved flag cone =
+        let val descriptor = required "--descriptor" descriptor
+        in
+          if isSome (!plan_file) orelse isSome (!write_cone) orelse !write_directory_cone orelse
+             isSome (!plan_deps_key) orelse isSome (!plan_deps_delta) orelse not (null (!late)) orelse
+             List.exists (fn flag => flag <> "--allow-cache-timeout-discrepancy") flags orelse !checkpoint_target
+          then raise Options.Error (flag ^ " uses the policy in --descriptor")
+          else Saved {descriptor = #resolve descriptor holdir, cone = cone}
+        end
       val source =
-        case (!cone_index, descriptor) of
-            (NONE, _) => Full {key = key, plan_file = !plan_file, write_cone = !write_cone, descriptor = descriptor}
-          | (SOME cone, SOME descriptor) =>
-              if isSome (!plan_file) orelse isSome (!write_cone) orelse not (null (!late)) orelse
-                 isSome (!probe_point) orelse not (null flags) orelse !checkpoint_target
-              then raise Options.Error "--cone-index uses the policy in --descriptor"
-              else Saved {descriptor = #resolve descriptor holdir, cone = cone}
-          | _ => raise Options.Error "--cone-index requires --descriptor"
+        case (!cone_index, !cone_dir) of
+            (SOME _, SOME _) => raise Options.Error "--cone-index and --cone-index-dir are mutually exclusive"
+          | (NONE, SOME directory) =>
+              if isSome (!plan_deps_key) then
+                let
+                  val descriptor = required "--descriptor" descriptor
+                  val _ = if isSome (!plan_file) orelse isSome (!write_cone) orelse isSome (!deps_output_key) orelse
+                             not (null (!late)) orelse !checkpoint_target orelse isSome (!probe_point) orelse
+                             List.exists (fn flag => flag <> "--force=theory" andalso
+                               flag <> "--allow-cache-timeout-discrepancy") flags
+                          then raise Options.Error "cold descriptor execution uses the policy in --descriptor"
+                          else ()
+                in
+                  Cold {descriptor = descriptor, directory = directory,
+                        plan_deps_key = digest "--plan-deps-key" (valOf (!plan_deps_key)),
+                        plan_deps = !plan_deps, delta = !plan_deps_delta, load_index = !load_index,
+                        write_cone = !write_directory_cone}
+                end
+              else saved "--cone-index-dir" (ConeRoot {directory = directory,
+                deps_output_key = digest "--deps-output-key" (required "--deps-output-key" (!deps_output_key)),
+                load_index = !load_index, plan_deps = !plan_deps})
+          | (legacy, NONE) =>
+              if isSome (!deps_output_key) orelse isSome (!load_index) orelse isSome (!plan_deps) orelse isSome (!plan_deps_key) orelse isSome (!plan_deps_delta)
+              then raise Options.Error "--deps-output-key, --load-index and --plan-deps options require --cone-index-dir"
+              else case legacy of
+                  SOME path =>
+                    if isSome (!probe_point) then raise Options.Error "--descriptor probes require --cone-index-dir"
+                    else saved "--cone-index" (ConePath path)
+                | NONE => Full {key = key, plan_file = !plan_file, write_cone = !write_cone, descriptor = descriptor}
       fun scratch_path path =
         let val path = OS.FileSys.fullPath path
         in
@@ -379,48 +432,105 @@ local
     | fallback_reason MissingState = "missing_saved_state"
     | fallback_reason MissingLoad = "missing_load"
 
-  fun execute_saved root emit interrupted control (request : request) holdir maxheap {descriptor, cone} =
+  fun run_probe {root, tc, action : Base.theory_action, modules, deps_ready, source_digest, parents_match,
+                 check, scratch, tool_cache, passed} (point : HolbuildCallRequest.point) script =
     let
-      val start = Time.now ()
-      val {input_key, deps_key, inputs_key, package, logical, relative_path, source_file,
-           source_name, script_dir, inputs, loads, outputs, extra_outputs} = Descriptor.action descriptor
+      fun unavailable msg = raise Failure.ActionFailed (Failure.ToolchainFailure, msg)
+      val _ = if isSome (#scan point) then unavailable "scan states are only for solver calls" else ()
+      val _ =
+        if not (deps_ready ()) orelse
+           #runtime point <> Proof.runtime_identity () orelse #deps point <> #deps_key action orelse
+           #file point <> source_digest ()
+        then raise Options.Error "the source, dependencies or runtime have changed since the probe point was saved"
+        else ()
+      fun run {chain, parents, source_name_key} =
+        let
+          val base = Toolchain.base_state tc
+          val base_id = Storage.file_id base
+          val has_base = List.exists (fn path => Storage.file_id path = base_id) chain orelse
+            (let val sha = HolbuildHash.file_sha256 base
+             in List.exists (fn path => Path.file path = sha) chain end)
+          val _ = if not has_base then raise Options.Error "the probe point has a different toolchain"
+                  else if source_name_key <> Actions.point_source_name_key action then
+                    raise Options.Error "the probe point has a different source name"
+                  else if not (parents_match parents) then
+                    raise Options.Error "parent outputs have changed since the probe point was saved"
+                  else ()
+          val boot = HolbuildTempPath.temporary "probe-script" ^ ".sml"
+          val ready = boot ^ ".ready"
+          val output = boot ^ ".log"
+          fun cleanup () = List.app Base.remove_file [boot, ready, output]
+          fun launch () =
+            let
+              val _ = Base.write_text boot
+                ("val _ = PolyML.SaveState.loadHierarchy " ^ Toolchain.sml_list chain ^ ";\n" ^
+                 "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
+                 Toolchain.sml_string (Actions.probe_run_inputs tc action) ^ " " ^
+                 Toolchain.sml_list (Actions.probe_plumbing ()) ^ " then () else Posix.Process.exit 0w4;\n" ^
+                 "val _ = Meta.loadPath := List.filter (fn dir => not (String.isSubstring \"/.holbuild/stage/\" (dir ^ \"/\"))) (!Meta.loadPath);\n" ^
+                 "val _ = TextIO.closeOut (TextIO.openOut " ^ Toolchain.sml_string ready ^ ");\n" ^
+                 "val _ = QUse.use " ^ Toolchain.sml_string script ^ ";\n" ^
+                 "val _ = if QUse.hadError () then OS.Process.exit OS.Process.failure else ();\n")
+              val argv = ["env"] @ Cache.theory_input_env {tools = tool_cache, scratch = scratch} @
+                [Base.statement_error_env ^ "=1"] @
+                Toolchain.theory_run_argv tc @ ["--noconfig", "--holstate", base, boot]
+              val log = TextIO.openOut output
+              fun stream text =
+                (HolbuildBoundedOutput.text (log, text); HolbuildStatus.message_stderr text;
+                 TextIO.flushOut TextIO.stdErr)
+              val status = (Toolchain.run_reserved_combined argv stream
+                handle e => (TextIO.closeOut log; raise e)) before TextIO.closeOut log
+            in
+              if OS.Process.isSuccess status andalso Storage.file_exists ready then
+                (passed (); 0)
+              else if Posix.Process.fromStatus status = Posix.Process.W_EXITSTATUS 0w4 andalso
+                      not (Storage.file_exists ready)
+              then raise Options.Error "the inputs or environment have changed since the probe point was saved"
+              else
+                let
+                  val (failure, detail) =
+                    Diagnostics.classify_run_failure (SOME status) root output [] "probe script failed"
+                in
+                  if failure = Failure.ProofFailure andalso not (Storage.file_exists ready) then
+                    unavailable "could not restore the saved probe point"
+                  else raise Failure.ActionFailed (failure, detail)
+                end
+            end
+        in
+          (launch () handle e => (cleanup (); raise e)) before cleanup ()
+        end
+    in
+      (SavedPoint.wait check point; SavedPoint.with_state check modules point run)
+      handle SavedPoint.Unavailable msg => unavailable msg
+    end
+
+  datatype dependency_view =
+      SavedCone of Cone.t
+    | RestoredCone of {resolver : Cone.resolver, snapshot : Cone.snapshot}
+
+  fun execute_descriptor_build root emit control (request : request)
+      {start, tc, descriptor, view, source, source_hash, action : Base.theory_action, check, edit_base} =
+    let
+      val {input_key, package, logical, relative_path, source_file, outputs, ...} = action
       val policy = Descriptor.policy descriptor
-      fun check () = (Control.check control; if !interrupted then raise Control.Cancelled else ())
-      val holdir = case holdir of
-          SOME path => (HolbuildHolSharedCache.require_ready_holdir check path
-            handle HolbuildHolSharedCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail))
-        | NONE => raise Options.Error "--cone-index requires --holdir"
-      val tc = {holdir = holdir, maxheap = maxheap,
-                kernel_variant = if Proof.trknl_enabled policy then Toolchain.TracingKernel else Toolchain.StandardKernel}
-      val _ = check ()
-      val _ = if Descriptor.requires_files descriptor
-              then raise IncrementalFallback (ChangedDependencies, "install_dependencies_first is set") else ()
-      val source = Base.read_text source_file
-        handle IO.Io _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
-             | OS.SysErr _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
-      val source_hash = HolbuildHash.string_sha256 source
-      val _ = Base.detail_time_phase "run-theory.descriptor.validate" (fn () =>
-        Descriptor.validate descriptor tc source_hash)
-        handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
       val offset = getOpt (#first_changed request, size source)
       val _ = if offset <= size source then () else raise Options.Error "--first-changed-byte exceeds script size"
-      val cone =
-        let val index = Cone.read cone deps_key
-        in Cone.check_timeouts index (Descriptor.dependency_timeouts descriptor); index end
+      val warm = case view of SavedCone _ => true | RestoredCone _ => false
+      val forced = List.exists (fn flag => flag = "--force=theory") (#flags request)
+      val relaxed = List.exists (fn flag => flag = "--allow-cache-timeout-discrepancy") (#flags request)
+      val {load_stem, owner_declares, extra_output_dir} =
+        (case view of
+             SavedCone cone => Cone.resolver cone (#holdir tc) (Descriptor.load_index_key descriptor)
+           | RestoredCone {resolver, ...} => resolver)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
-      val {load_stem, owner_declares, extra_output_dir} = Cone.resolver cone holdir (Descriptor.load_index_key descriptor)
-        handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
-      val _ = HolbuildDependencies.configure_analyser_for_holdir holdir
-      val scan = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
+      val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
+      fun scan () = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
         HolbuildTheorySpans.scan_cached_proof_ir source_file source source_hash)
-      val deps_output_key = Cone.deps_output_key cone
-      val action : Base.theory_action =
-        {input_key = input_key, deps_key = Descriptor.heap_key descriptor deps_output_key, inputs_key = inputs_key,
-         package = package, logical = logical, relative_path = relative_path, source_file = source_file,
-         source_name = source_name, script_dir = script_dir, inputs = inputs, loads = loads,
-         outputs = outputs, extra_outputs = extra_outputs}
+      val deps_output_key = case view of SavedCone cone => Cone.deps_output_key cone
+                                         | RestoredCone {snapshot, ...} => #deps_output_key snapshot
       val marked = Proof.probe_points_enabled policy
-      val parents_match = Cone.parents_match tc cone
+      val parents_match = case view of SavedCone cone => Cone.parents_match tc cone
+                                     | RestoredCone {snapshot, ...} => Cone.snapshot_parents_match tc snapshot
       val target = #logical action
       val stage = Actions.action_stage root action
       val stage_root = Storage.stage_root_at root input_key
@@ -444,7 +554,15 @@ local
       val export_start = ref NONE
       val validated = ref false
       val metrics = ref []
-      fun send kind fields = event emit kind fields
+      val event_lock = Mutex.mutex ()
+      fun locked f =
+        (Mutex.lock event_lock; (f () before Mutex.unlock event_lock)
+         handle e => (Mutex.unlock event_lock; raise e))
+      fun send kind fields = locked (fn () => event emit kind fields)
+      val notified = ref false
+      fun loaded () = locked (fn () =>
+        if !notified then () else
+          (event emit "deps_loaded" [Status.json_string_field "heap_key" (#deps_key action)]; notified := true))
       val finish_tools = Option.map (fn dir => prepare_tool_cache send control (Descriptor.tool_key descriptor (Path.file dir)) dir)
                                     (#tool_cache request)
       val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter
@@ -454,21 +572,21 @@ local
       fun validate selected {log, parents, declaration_path, passed} =
         let
           val _ = check ()
-          val _ = if Diagnostics.log_names_missing_file (fn _ => true) log then
+          val _ = if warm andalso Diagnostics.log_names_missing_file (fn _ => true) log then
             raise IncrementalFallback (MissingLoad, "a load needs dependency files") else ()
           val actual =
             case parents of
-                SOME actual => actual
+                SOME actual => SOME actual
               | NONE =>
                   if passed then missing_state "HOL did not report its parents"
-                  else Checked.recorded_parents (Checked.read_evidence declaration_path) []
-                       handle Base.Error _ => missing_state "HOL did not report its parents"
-                            | IO.Io _ => missing_state "HOL did not report its parents"
-                            | OS.SysErr _ => missing_state "HOL did not report its parents"
-                            | Option.Option => missing_state "HOL did not report its parents"
+                  else (SOME (Checked.recorded_parents (Checked.read_evidence declaration_path) [])
+                       handle Base.Error _ => NONE | IO.Io _ => NONE | OS.SysErr _ => NONE | Option.Option => NONE)
         in
-          if parents_match selected andalso parents_match actual then validated := true
-          else raise IncrementalFallback (InvalidCone, "saved or current HOL parents changed")
+          case actual of
+              SOME actual =>
+                if parents_match selected andalso parents_match actual then validated := true
+                else raise IncrementalFallback (InvalidCone, "saved or current HOL parents changed")
+            | NONE => if warm then missing_state "HOL did not report its parents" else ()
         end
       fun proved record_verdict ({log, executions, handles, failure, ...} : Actions.verdict_event) =
           let
@@ -485,6 +603,7 @@ local
                           handle Cone.Invalid detail => raise IncrementalFallback (ChangedDependencies, detail)
                                | Base.Error detail => raise IncrementalFallback (ChangedDependencies, detail))
           in
+            loaded ();
             send_verdict record_verdict (observed_phases true log) handles (String.tokens (fn c => c = #"\n") executions) failed detail NONE;
             if installs then (OS.FileSys.remove metadata_path
                               handle e => if HolbuildFileUtil.missing_entry e then () else raise e) else ();
@@ -497,16 +616,16 @@ local
         end handle Actions.DatParentHeaderError detail => publication detail
       val _ = Cache.publish_builds_remotely := false
       val _ = Base.mark_deps_loaded := true
-      val _ = Cache.scratch_input_paths := #scratch request
-      val _ = Cache.tool_cache_name := Option.map Path.file (#tool_cache request)
-      val _ = Base.tool_cache_dir := #tool_cache request
-      val _ = Base.report_missing_loads := true
-      val _ = Base.checked_load_wrappers := Base.RequireWrappers
-      val _ = Base.after_child_passed := (fn log =>
-        if Diagnostics.log_names_missing_file (fn _ => true) log then
-          publication "a dependency file was missing during theory export"
-        else ())
-      val _ = Base.before_fresh_preload := (fn () => missing_state "a cold load needs dependency files")
+      val _ = Base.report_missing_loads := warm
+      val _ = Base.checked_load_wrappers := (if warm then Base.RequireWrappers else
+                    if Proof.checkpoint_enabled policy then Base.InstallWrappers else Base.DefaultWrappers)
+      val _ = if warm then
+        (Base.after_child_passed := (fn log =>
+          if Diagnostics.log_names_missing_file (fn _ => true) log then
+            publication "a dependency file was missing during theory export"
+          else ());
+         Base.before_fresh_preload := (fn () => missing_state "a cold load needs dependency files"))
+        else ()
       val session = isSome (Base.session_checkpoints ())
       val checkout = checked_checkout session marked root
       val identity = {package = #package action, relative_path = #relative_path action}
@@ -521,7 +640,7 @@ local
         else HolbuildHash.string_sha256 (Shared.shared_heap_key tc root action ^ "\n" ^ Actions.probe_inputs tc action)
       fun run checkpoint_root =
         let
-          val checkpoints = LocalBuild.action_checkpoints_with (SOME (fn () => scan))
+          val checkpoints = LocalBuild.action_checkpoints_with (SOME scan)
             tc policy checkpoint_root action source
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
           val theorem_checkpoints = #theorem_checkpoints checkpoints
@@ -530,42 +649,85 @@ local
              start = start, carry_previous = true, source = source,
              declaration_ends = declaration_ends, theorem_checkpoints = theorem_checkpoints,
              heap_key = checked_key, policy = policy, parents_match = parents_match, deps_output_key = deps_output_key}
-          val observer = if marked orelse (session andalso saves) then SOME record else NONE
+          val observer = if marked orelse (session andalso saves)
+                         then SOME (fn evidence => if warm orelse !validated then record evidence else ())
+                         else NONE
+          val marker = Path.concat (stage, Base.deps_loaded_marker)
+          val _ = Base.remove_file marker
           fun execute resume parents =
-            (send "deps_loaded" [Status.json_string_field "heap_key" (#deps_key action)];
-             LocalBuild.run_theory_action_checkpoints check
-               (fn () => missing_state "saved state could not be resumed") observe observer
-               (SOME {edit = true, report_parents = true, time_steps = true,
-                      report = SOME proved, scan_report = NONE, point_ready = NONE, scan_log = NONE,
-                      replay_until = NONE, validate = SOME (validate parents)}) NONE NONE false policy
-               tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
-               {original_source = source, script_source = source, completion_checkout = checkout} checkpoints)
-          fun from_deps () =
-            case Session.with_restored_preload check (Session.preload tc cache checkpoint_root action session_key)
-                   context checkpoint_root action {update_store = saves, rejected = fn () => ()}
-                   (fn {heap, ...} =>
-                      (metrics := [("rstdepskb", Shared.file_kb heap)]; execute (SOME Actions.ReplayEdit) [])) of
+            let
+              fun run check =
+               LocalBuild.run_theory_action_checkpoints check
+                 (fn () => if warm then missing_state "saved state could not be resumed" else ()) observe observer
+                 (SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
+                        report = SOME proved, scan_report = NONE, point_ready = NONE, scan_log = NONE, replay_until = NONE,
+                        validate = SOME (validate parents)}) NONE NONE false policy
+                 tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
+                 {original_source = source, script_source = source, completion_checkout = checkout} checkpoints
+            in
+              if warm then (loaded (); run check)
+              else with_marker marker loaded (fn marker_check => run (fn () => (marker_check (); check ())))
+            end
+          val preload = not (forced orelse Proof.checks_only policy orelse Proof.trace_steps policy orelse
+                             Proof.trknl_enabled policy) andalso Proof.checkpoint_enabled policy
+          val dependency_heap = Session.preload tc cache checkpoint_root action session_key
+          fun from_deps resume =
+            case if warm orelse preload then
+                   Session.with_restored_preload check dependency_heap context checkpoint_root action
+                     {update_store = saves, rejected = fn () => ()}
+                     (fn {heap, ...} =>
+                        (metrics := [("rstdepskb", Shared.file_kb heap)]; execute (SOME Actions.ReplayEdit) []))
+                 else NONE of
                 SOME metadata => metadata
-              | NONE => missing_state "no usable saved dependency or script state"
-          fun resume NONE = from_deps ()
+              | NONE => if warm then missing_state "no usable saved dependency or script state" else execute resume []
+          fun resume NONE = from_deps (SOME Actions.ReplayEdit)
             | resume (SOME ({resume, modules = saved_modules, parents, ...} : Checked.edit_state)) =
                 SavedPoint.with_modules check modules (Actions.resume_chain resume) saved_modules
                   (fn () =>
                     (Option.app (fn heap => metrics := [("rstdepskb", Shared.file_kb heap)]) (Actions.resume_deps_heap resume);
                      execute (SOME resume) parents))
-                handle SavedPoint.Unavailable detail => missing_state detail
-          val base = case #operation request of Build base => getOpt (base, source_hash)
-                                              | Probe _ => raise Options.Error "cannot probe with a dependency cone"
+                handle SavedPoint.Unavailable detail =>
+                  if warm then missing_state detail else from_deps (SOME Actions.ReplayEdit)
+          val base = getOpt (edit_base, source_hash)
+          fun build () =
+            if Proof.checkpoint_enabled policy andalso (warm orelse isSome edit_base) then
+              Checked.with_slot checkpoint_cache checkout identity (fn slot =>
+                Checked.with_edit_resume slot base
+                  {action = action, source = source, first_changed = offset,
+                   deps_output_key = deps_output_key, heap_key = checked_key, declaration_ends = declaration_ends,
+                   requested_timeouts = Proof.proof_timeouts policy, theorem_checkpoints = theorem_checkpoints,
+                   parents_match = parents_match}
+                  resume)
+            else if warm then missing_state "checkpoint loading is disabled"
+            else from_deps (Option.map Actions.ResumeAtOrBefore (#first_changed request))
+          fun finish_capture () =
+            if !Actions.capture_deps_heap then
+              let
+                fun drop () = (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
+                fun retain () =
+                  if !Actions.discarded_deps_heap orelse not (!validated) then ()
+                  else Session.retain dependency_heap
+                  handle IO.Io _ => () | OS.SysErr _ => ()
+                       | Base.Error detail => Base.warn detail | HolbuildFileLock.Error detail => Base.warn detail
+              in (retain () before drop ()) handle e => (drop (); raise e) end
+            else ()
+          val _ = Actions.capture_deps_heap := (not warm andalso preload andalso Proof.saves_progress policy)
         in
-          if not (Proof.checkpoint_enabled policy) then missing_state "checkpoint loading is disabled"
-          else Checked.with_slot checkpoint_cache checkout identity (fn slot =>
-            Checked.with_edit_resume slot base
-              {action = action, source = source, first_changed = offset,
-               deps_output_key = deps_output_key, heap_key = checked_key, declaration_ends = declaration_ends,
-               requested_timeouts = Proof.proof_timeouts policy, theorem_checkpoints = theorem_checkpoints,
-               parents_match = parents_match}
-              resume)
+          (build () handle e => (finish_capture (); raise e)) before finish_capture ()
         end
+      fun valid_cached_parents path =
+        parents_match (map (fn {thy, hash} => (thy, hash)) (Actions.read_dat_parents path))
+      fun drop_rejected text =
+        let
+          val {dat_hash, ...} = Cache.cache_manifest_blobs_from_lines input_key (Cache.cache_manifest_lines text)
+          val stale = HolbuildCache.verify_blob cache dat_hash andalso
+            (not (valid_cached_parents (HolbuildCache.blob_path cache dat_hash))
+             handle Actions.DatParentHeaderError _ => true)
+        in
+          if stale orelse isSome (Cache.transient_stage_mldep_in_manifest text) then
+            ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected input_key text)
+          else ()
+        end handle Base.Error _ => ()
       fun build () =
         let
           val metadata = with_temporary_checkpoints root run
@@ -582,9 +744,49 @@ local
                   (fn () => Descriptor.install_extra_outputs descriptor stage)
                 val _ = Descriptor.install_manifests descriptor load_stem metadata
                 val extras = map (fn name => (name, Base.staged_extra_output_path stage name)) (#extra_outputs action)
+                val _ = if warm then () else Option.app drop_rejected (HolbuildCache.get_action cache input_key)
                 val manifest = publish_outputs input_key policy target source_file paths parents extras metadata
               in send "outputs" (output_fields start input_key paths verify_dat manifest (Option.map millis (!export_start))) end
         in 0 end
+      fun restore_target () =
+        let
+          val entry = Cache.checked_cache_entry relaxed
+            {root = cache, input_key = input_key, subject = target, expected_extra_outputs = SOME (#extra_outputs action),
+             requested_timeout = Proof.tactic_timeout policy, require_trace = Proof.trknl_enabled policy}
+          val paths = Actions.action_outputs root action
+          val trace = Base.drop_suffix ".dat" (#data_path paths) ^ ".tr.gz"
+          val _ = if isSome (#trace_hash (#blobs entry)) then () else
+                    List.app Base.remove_file [trace, Base.hfs_remapped_path trace]
+          val _ = Base.claim_extra_outputs_at root owner owner_declares extra_paths
+          val _ = Base.remove_file metadata_path
+          fun extra name =
+            case List.find (fn (decl, _) => decl = name) (ListPair.zip (#extra_outputs action, extra_paths)) of
+                SOME (_, path) => path
+              | NONE => raise Descriptor.Invalid "missing extra-output destination"
+          fun verify () =
+            if valid_cached_parents (#data_path paths) then ()
+            else raise Base.Error "cached theory parents differ from the verified cone"
+          val _ =
+            (Cache.install_local_cache_entry cache input_key target entry
+              {outputs = paths, extra_output_path = extra,
+               materialize_extras = Base.materialize_extra_outputs_at root owner extra_scope extra_paths,
+               verify = verify, write_manifests = Descriptor.install_manifests descriptor load_stem}
+             handle e => (Descriptor.remove_failed_outputs descriptor; raise e))
+        in SOME (paths, #manifest_text entry) end
+        handle Base.Error _ => NONE | Cache.NonportableTheorySml _ => NONE | Actions.DatParentHeaderError _ => NONE
+      fun record_locked_verdict locked_started () =
+        Actions.record_scan_verdict
+          (Actions.scan_family (Descriptor.checkout descriptor) {package = package, relative_path = relative_path}) locked_started
+      fun build_or_restore locked_started =
+        case if warm orelse forced orelse Proof.checks_only policy orelse isSome edit_base then NONE else restore_target () of
+            NONE => build ()
+          | SOME (paths, manifest) =>
+              (check ();
+               loaded ();
+               send_verdict (record_locked_verdict locked_started) [] [] [] NONE "" NONE;
+               Option.app (fn finish => finish ()) finish_tools;
+               send "outputs" (output_fields start input_key paths verify_dat manifest NONE);
+               0)
       fun report_failure locked_started e =
         (check ();
          case e of
@@ -597,12 +799,18 @@ local
                    case e of Actions.ScriptFailure detail => detail
                            | Failure.ActionFailed (_, detail) => detail
                            | _ => Schedule.build_error_message e
+                 val missing_output =
+                   case (e, #outcome (!(!observation))) of
+                       (Base.Error _, SOME {status, ...}) =>
+                         OS.Process.isSuccess status andalso
+                         not (List.all (Storage.file_exists o Base.staged_extra_output_path stage) (#extra_outputs action))
+                     | _ => false
                  val failure =
                    case !verdict of
-                       PassingVerdict => Failure.PublishFailure
+                       PassingVerdict => if missing_output then Failure.ScriptFailure else Failure.PublishFailure
                      | FailingVerdict cause => cause
                      | AwaitingVerdict =>
-                         if not (!validated) then missing_state detail
+                         if warm andalso not (!validated) then missing_state detail
                          else case e of
                              Actions.ScriptFailure _ => Failure.ScriptFailure
                            | _ => #1 (Diagnostics.classify_run_failure
@@ -619,10 +827,175 @@ local
       HolbuildFileLock.with_exclusive_path_wait_checked check {path = lock} (fn () =>
         let val locked_started = Time.toMicroseconds (Time.now ())
         in
-          ((build () handle e => report_failure locked_started e) before Base.remove_tree stage_root)
+          ((build_or_restore locked_started handle e => report_failure locked_started e) before Base.remove_tree stage_root)
           handle e => (Base.remove_tree stage_root; raise e)
         end)
     end
+
+  fun execute_descriptor root emit interrupted control (request : request) holdir maxheap {descriptor, cone} =
+    let
+      val start = Time.now ()
+      val {input_key, deps_key, inputs_key, package, logical, relative_path, source_file,
+           source_name, script_dir, inputs, loads, outputs, extra_outputs} = Descriptor.action descriptor
+      val policy = Descriptor.policy descriptor
+      fun check () = (Control.check control; if !interrupted then raise Control.Cancelled else ())
+      val holdir = case holdir of
+          SOME path => (#physical (HolbuildHolSharedCache.require_ready_holdir check path)
+            handle HolbuildHolSharedCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail))
+        | NONE => raise Options.Error "a saved descriptor run requires --holdir"
+      val tc = {holdir = holdir, maxheap = maxheap,
+                kernel_variant = if Proof.trknl_enabled policy then Toolchain.TracingKernel else Toolchain.StandardKernel}
+      val _ = check ()
+      val operation = #operation request
+      val _ =
+        case operation of Probe _ => ()
+        | Build _ => if Descriptor.requires_files descriptor
+                     then raise IncrementalFallback (ChangedDependencies, "install_dependencies_first is set")
+                     else ()
+      val index_key = Descriptor.load_index_key descriptor
+      val index =
+        (let
+           val index =
+             case cone of
+                 ConePath path => Cone.read path deps_key
+               | ConeRoot {directory, deps_output_key, load_index, ...} =>
+                   let
+                     val index = Cone.read_at directory {deps_key = deps_key, deps_output_key = deps_output_key}
+                     val _ = Option.app (Cone.write_load_index directory o Descriptor.read_load_index index_key) load_index
+                   in index end
+           val relaxed = List.exists (fn flag => flag = "--allow-cache-timeout-discrepancy") (#flags request)
+           val _ = if relaxed then () else Cone.check_timeouts index (Descriptor.dependency_timeouts descriptor)
+         in index end)
+        handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
+             | Descriptor.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
+      val _ =
+        case (operation, cone, #plan_deps_key (Descriptor.dependency_context descriptor)) of
+            (Build _, ConeRoot {directory, plan_deps, ...}, SOME key) =>
+              (List.app (fn {name, git, rev} =>
+                 (check (); ignore (HolbuildGitCache.materialize
+                   {name = name, git = git, rev = rev, artifact_root = root, shared = true})))
+                 (PlanDeps.warm_checkouts {dir = directory, key = key, seed = plan_deps} descriptor)
+               handle PlanDeps.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
+                    | HolbuildGitCache.Error detail => raise IncrementalFallback (InvalidCone, detail)
+                    | HolbuildOffline.Error detail => raise IncrementalFallback (InvalidCone, detail))
+          | _ => ()
+      val source = Base.read_text source_file
+        handle IO.Io _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
+             | OS.SysErr _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
+      val source_hash = HolbuildHash.string_sha256 source
+      val _ = Base.detail_time_phase "run-theory.descriptor.validate" (fn () =>
+        Descriptor.validate descriptor tc source_hash)
+        handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
+      val action : Base.theory_action =
+        {input_key = input_key, deps_key = Descriptor.heap_key descriptor (Cone.deps_output_key index),
+         inputs_key = inputs_key, package = package, logical = logical, relative_path = relative_path,
+         source_file = source_file, source_name = source_name, script_dir = script_dir, inputs = inputs,
+         loads = loads, outputs = outputs, extra_outputs = extra_outputs}
+      val {tool_cache, scratch, ...} = request
+      val _ = Cache.scratch_input_paths := scratch
+      val _ = Cache.tool_cache_name := Option.map Path.file tool_cache
+      val _ = Base.tool_cache_dir := tool_cache
+      fun probe point script =
+        let
+          val {send_verdict, ...} = verdict_reporter
+            {send = event emit, observation = ref (ref Cache.unstarted_child), metrics = ref [],
+             attempt_log = fn () => NONE, operation = operation, first_changed = NONE, verdict = ref AwaitingVerdict}
+          fun verdict cause detail = send_verdict (fn () => ()) [] [] [] cause detail NONE
+        in
+          run_probe {root = root, tc = tc, action = action, modules = SOME (Base.module_store tc),
+                     deps_ready = fn () => true, source_digest = fn () => source_hash,
+                     parents_match = Cone.parents_match tc index,
+                     check = check, tool_cache = tool_cache, scratch = scratch, passed = fn () => verdict NONE ""}
+            point script
+          handle Failure.ActionFailed (failure, detail) =>
+            let
+              val _ = check ()
+              val code = Failure.failure_exit_code failure
+              val classification = case failure of Failure.ToolchainFailure => "unavailable" | _ => kind failure
+              val _ = if code = 1 orelse code = 2 then verdict (SOME failure) detail else ()
+            in failed emit classification detail [] (!Diagnostics.memory_cause); code end
+        end
+    in
+      case operation of
+          Probe (point, script) => probe point script
+        | Build edit_base =>
+            execute_descriptor_build root emit control request
+              {start = start, tc = tc, descriptor = descriptor, view = SavedCone index, source = source,
+               source_hash = source_hash, action = action, check = check, edit_base = edit_base}
+    end
+
+  fun execute_cold root emit interrupted control (request : request) holdir maxheap
+      {descriptor, directory, plan_deps_key, plan_deps, delta, load_index, write_cone} =
+    let
+      val start = Time.now ()
+      fun check () = (Control.check control; if !interrupted then raise Control.Cancelled else ())
+      val {physical = holdir, discovery = discovery_holdir} = case holdir of
+          SOME path => (HolbuildHolSharedCache.require_ready_holdir check path
+            handle HolbuildHolSharedCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail))
+        | NONE => raise Options.Error "a cold descriptor run requires --holdir"
+      val descriptor = #resolve (descriptor : Descriptor.unresolved) (SOME discovery_holdir)
+        handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
+      val policy = Descriptor.policy descriptor
+      val tc = {holdir = holdir, maxheap = maxheap,
+                kernel_variant = if Proof.trknl_enabled policy then Toolchain.TracingKernel else Toolchain.StandardKernel}
+      val _ = case #plan_deps_key (Descriptor.dependency_context descriptor) of
+          SOME expected => if expected = plan_deps_key then () else
+            raise IncrementalFallback (InvalidDescriptor, "plan dependency key does not match descriptor")
+        | NONE => ()
+      fun materialize recipes =
+        List.app (fn {name, git, rev} =>
+          (check (); ignore (HolbuildGitCache.materialize
+            {name = name, git = git, rev = rev, artifact_root = root, shared = true}))) recipes
+      val {dependencies, ...} =
+        (PlanDeps.verified_closure {root = root, holdir = discovery_holdir, descriptor = descriptor, materialize = materialize}
+          (PlanDeps.read {dir = directory, key = plan_deps_key, seed = plan_deps, delta = delta}))
+        handle PlanDeps.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
+             | HolbuildGitCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail)
+             | HolbuildOffline.Error detail => raise IncrementalFallback (InvalidDescriptor, detail)
+      val original = Descriptor.action descriptor
+      val source = Base.read_text (#source_file original)
+        handle IO.Io _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
+             | OS.SysErr _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
+      val source_hash = HolbuildHash.string_sha256 source
+      val _ = Descriptor.validate descriptor tc source_hash
+        handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
+      val index_key = Descriptor.load_index_key descriptor
+      val resolver =
+        (Option.app (Cone.write_load_index directory o Descriptor.read_load_index index_key) load_index;
+         Cone.resolver_at directory discovery_holdir index_key)
+        handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
+             | Descriptor.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
+      val relaxed = List.exists (fn flag => flag = "--allow-cache-timeout-discrepancy") (#flags request)
+      val snapshot = HolbuildDescriptorDependencies.restore
+        {root = root, tc = tc, discovery_holdir = discovery_holdir, dependencies = dependencies, resolver = resolver,
+         allow_timeout_discrepancy = relaxed, check = check}
+      val {input_key, deps_key, inputs_key, package, logical, relative_path, source_file,
+           source_name, script_dir, inputs, loads, outputs, extra_outputs} = original
+      val action : Base.theory_action =
+        {input_key = input_key, deps_key = Descriptor.heap_key descriptor (#deps_output_key snapshot),
+         inputs_key = inputs_key, package = package, logical = logical, relative_path = relative_path,
+         source_file = source_file, source_name = source_name, script_dir = script_dir, inputs = inputs,
+         loads = loads, outputs = outputs, extra_outputs = extra_outputs}
+      val _ = check ()
+      val _ = if write_cone then
+          let val receipt = Cone.write_snapshot directory {deps_key = deps_key,
+                timeout_key = Descriptor.dependency_timeouts descriptor, snapshot = snapshot}
+          in event emit "cone_index" [Status.json_string_field "path" (#path receipt),
+                                      Status.json_string_field "deps_output_key" (#deps_output_key receipt)] end
+        else ()
+      val {tool_cache, scratch, ...} = request
+      val _ = Cache.scratch_input_paths := scratch
+      val _ = Cache.tool_cache_name := Option.map Path.file tool_cache
+      val _ = Base.tool_cache_dir := tool_cache
+      val edit_base = case #operation request of Build base => base | Probe _ => raise Options.Error "expected a theory build"
+    in
+      execute_descriptor_build root emit control request
+        {start = start, tc = tc, descriptor = descriptor, view = RestoredCone {resolver = resolver, snapshot = snapshot},
+         source = source, source_hash = source_hash, action = action, check = check, edit_base = edit_base}
+    end
+    handle Failure.ActionFailed (failure, detail) =>
+      (failed emit (kind failure) detail (case failure of Failure.InputMissing keys => keys | _ => []) NONE;
+       Failure.failure_exit_code failure)
 
   fun execute_theory emit interrupted control (request : request) {key, write_cone, descriptor, discovery_holdir} tc start context options project plan toolchain_key keys =
     let
@@ -883,78 +1256,18 @@ local
                         List.all (fn dep => Storage.cached_file_hash hashes (#data_path (Base.theory_outputs dep))
                                              = SOME hash) deps
         in List.all matches recorded end
-      fun run_probe (point : HolbuildCallRequest.point) script =
+      fun probe point script =
         let
           val heap_key = Proof.dependency_context_key project toolchain_key plan keys node
           val action = Actions.theory_action root plan keys toolchain_key heap_key node
-          fun unavailable msg = raise Failure.ActionFailed (Failure.ToolchainFailure, msg)
+          fun deps_ready () = not session orelse isSome (Proof.deps_output_key project toolchain_key plan node)
           fun check_probe () = (check (); if !interrupted then raise Control.Cancelled else ())
-          val _ = if isSome (#scan point) then unavailable "scan states are only for solver calls" else ()
-          val _ =
-            if (session andalso not (isSome (Proof.deps_output_key project toolchain_key plan node))) orelse
-               #runtime point <> Proof.runtime_identity () orelse #deps point <> heap_key orelse
-               #file point <> HolbuildHash.file_sha256 (#source_file action)
-            then raise Options.Error "the source, dependencies or runtime have changed since the probe point was saved"
-            else ()
-          fun run {chain, parents, source_name_key} =
-            let
-              val base = Toolchain.base_state tc
-              val base_id = Storage.file_id base
-              val has_base = List.exists (fn path => Storage.file_id path = base_id) chain orelse
-                (let val sha = HolbuildHash.file_sha256 base
-                 in List.exists (fn path => Path.file path = sha) chain end)
-              val _ = if not has_base then raise Options.Error "the probe point has a different toolchain"
-                      else if source_name_key <> Actions.point_source_name_key action then
-                        raise Options.Error "the probe point has a different source name"
-                      else if not (parents_match NONE parents) then
-                        raise Options.Error "parent outputs have changed since the probe point was saved"
-                      else ()
-              val boot = HolbuildTempPath.temporary "probe-script" ^ ".sml"
-              val ready = boot ^ ".ready"
-              val output = boot ^ ".log"
-              fun cleanup () = List.app Base.remove_file [boot, ready, output]
-              fun launch () =
-                let
-                  val _ = Base.write_text boot
-                    ("val _ = PolyML.SaveState.loadHierarchy " ^ Toolchain.sml_list chain ^ ";\n" ^
-                     "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
-                     Toolchain.sml_string (Actions.probe_run_inputs tc action) ^ " " ^
-                     Toolchain.sml_list (Actions.probe_plumbing ()) ^ " then () else Posix.Process.exit 0w4;\n" ^
-                     "val _ = Meta.loadPath := List.filter (fn dir => not (String.isSubstring \"/.holbuild/stage/\" (dir ^ \"/\"))) (!Meta.loadPath);\n" ^
-                     "val _ = TextIO.closeOut (TextIO.openOut " ^ Toolchain.sml_string ready ^ ");\n" ^
-                     "val _ = QUse.use " ^ Toolchain.sml_string script ^ ";\n" ^
-                     "val _ = if QUse.hadError () then OS.Process.exit OS.Process.failure else ();\n")
-                  val argv = ["env"] @ Cache.theory_input_env {tools = tool_cache, scratch = scratch} @
-                    [Base.statement_error_env ^ "=1"] @
-                    Toolchain.theory_run_argv tc @ ["--noconfig", "--holstate", base, boot]
-                  val log = TextIO.openOut output
-                  fun stream text =
-                    (HolbuildBoundedOutput.text (log, text); HolbuildStatus.message_stderr text;
-                     TextIO.flushOut TextIO.stdErr)
-                  val status = (Toolchain.run_reserved_combined argv stream
-                    handle e => (TextIO.closeOut log; raise e)) before TextIO.closeOut log
-                in
-                  if OS.Process.isSuccess status andalso Storage.file_exists ready then
-                    (send_verdict (fn () => ()) [] [] [] NONE "" NONE; 0)
-                  else if Posix.Process.fromStatus status = Posix.Process.W_EXITSTATUS 0w4 andalso
-                          not (Storage.file_exists ready)
-                  then raise Options.Error "the inputs or environment have changed since the probe point was saved"
-                  else
-                    let
-                      val (failure, detail) =
-                        Diagnostics.classify_run_failure (SOME status) root output [] "probe script failed"
-                    in
-                      if failure = Failure.ProofFailure andalso not (Storage.file_exists ready) then
-                        unavailable "could not restore the saved probe point"
-                      else raise Failure.ActionFailed (failure, detail)
-                    end
-                end
-            in
-              (launch () handle e => (cleanup (); raise e)) before cleanup ()
-            end
         in
-          (SavedPoint.wait check_probe point; SavedPoint.with_state check_probe session_modules point run)
-          handle SavedPoint.Unavailable msg => unavailable msg
+          run_probe {root = root, tc = tc, action = action, modules = session_modules, deps_ready = deps_ready,
+                     source_digest = fn () => HolbuildHash.file_sha256 (#source_file action),
+                     parents_match = parents_match NONE, check = check_probe, scratch = scratch,
+                     tool_cache = tool_cache, passed = fn () => send_verdict (fn () => ()) [] [] [] NONE "" NONE}
+            point script
         end
       fun plain edit_base cached replay checkpoint_root =
         let
@@ -1456,7 +1769,7 @@ local
          check ();
          case operation of
              Build edit_base => build edit_base
-           | Probe (point, script) => (restore_deps (); run_probe point script))
+           | Probe (point, script) => (restore_deps (); probe point script))
         handle e => report_failure e)
     end
 in
@@ -1539,13 +1852,27 @@ fun run interrupted holdir maxheap jobs args =
            in
              (case #source request of
                  Full full => execute_full full
+               | Cold cold =>
+                   let
+                     val _ = if isSome scan_failures then
+                               raise IncrementalFallback (InvalidDescriptor, "a failure scan requires a full theory run")
+                             else ()
+                     val root = OS.FileSys.getDir ()
+                     fun run () = execute_cold root emit interrupted control request holdir maxheap cold
+                   in
+                     HolbuildProjectLock.with_exclusive_machine_run_at root
+                       (fn () => (check (); if !interrupted then raise Control.Cancelled else ())) (fn () =>
+                       case #session_checkpoints request of
+                           SOME path => Base.with_session_checkpoints path run
+                         | NONE => run ())
+                   end
                | Saved saved =>
                    let
                      val _ = if isSome scan_failures then
                                raise IncrementalFallback (InvalidDescriptor, "a failure scan requires a full theory run")
                              else ()
                      val root = OS.FileSys.getDir ()
-                     fun resume () = execute_saved root emit interrupted control request holdir maxheap saved
+                     fun resume () = execute_descriptor root emit interrupted control request holdir maxheap saved
                    in
                      HolbuildProjectLock.with_machine_run_at root check (fn () =>
                        case #session_checkpoints request of

@@ -141,7 +141,7 @@ def plan(file):
         assert set(node) == {"key", "id", "stem", "input_key", "self_key", "deps_key", "run_contract",
                              "target", "edges", "pipeline", "reuse", "libraries", "preload_order_lines",
                              "descriptor"}
-        assert node["descriptor"].splitlines()[0] == "holbuild-theory-descriptor-v1"
+        assert node["descriptor"].splitlines()[0] == "holbuild-theory-descriptor-v2"
         assert set(node["reuse"]) == {"proof_timeout", "extra_outputs", "require_trace"}
         assert isinstance(node["pipeline"], bool) and isinstance(node["target"], bool)
         assert all(0 <= index < len(nodes) for index in node["edges"])

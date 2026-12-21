@@ -206,7 +206,8 @@ fun render_tables (outputs : table_outputs) git (encoding as {text = encode, ...
     val plan_deps =
       SOME (PlanDeps.from_plan {root = root, holdir = #holdir tc, plan = plan,
         source = fn node => Vector.sub (records, Plan.plan_node_id plan node),
-        timeout = Cache.timeout_text o Proof.tactic_timeout o node_policy})
+        timeout = Cache.timeout_text o Proof.tactic_timeout o node_policy,
+        trace = Proof.trknl_enabled o node_policy})
       handle HolbuildPlanRecord.Unencodable _ => NONE
     val descriptor =
       case (load_index, plan_deps) of
