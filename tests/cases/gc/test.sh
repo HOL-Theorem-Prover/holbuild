@@ -54,6 +54,14 @@ printf 'holbuild-cache-action-v2\nblob dat deadbeef\n' > "$cache/actions/old/man
 printf 'blob\n' > "$cache/blobs/deadbeef"
 printf 'module\n' > "$cache/theory-modules/deadbeef.pmo"
 
+# The original spine can be older than the loose failed prefix that uses it.
+loose_leaf="$project/.holbuild/checkpoints/pkg/src/loose_failed_prefix.save"
+touch "$loose_leaf" "$loose_leaf.spine.save"
+touch -t 200001010000 "$loose_leaf.spine.save"
+(cd "$project" && "$HOLBUILD_BIN" gc --clean-only --retention-days 1) > "$tmpdir/loose-prefix-gc.log" 2>&1
+require_file "$loose_leaf"
+require_file "$loose_leaf.spine.save"
+
 gc_log=$tmpdir/gc.log
 (cd "$project" && env -u HOLDIR -u HOLBUILD_HOLDIR HOLBUILD_CACHE="$tmpdir/ignored-cache" \
   "$HOLBUILD_BIN" --cache-dir "$cache" gc --retention-days 0) > "$gc_log" 2>&1

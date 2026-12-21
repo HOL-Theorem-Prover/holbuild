@@ -1108,6 +1108,12 @@ fun advance_failed_prefix_checkpoint path ok_text marker {sibling_depth, retain_
       List.app (fn suffix => (remove (new ^ suffix); remove (new ^ suffix ^ ".tmp"))) suffixes
     fun discard_attempt () =
       (discard_new (); if retain_parent then remove_unused_failed_prefix_spine path else ())
+    fun reparent () =
+      (PolyML.SaveState.renameParent {child = new, newParent = spine};
+       (* Poly/ML does not report every write failure in renameParent. *)
+       if PolyML.SaveState.showParent new = SOME spine then ()
+       else raise Fail "staged checkpoint has the wrong parent")
+      handle Fail message => raise OS.SysErr (message, NONE)
     fun install () =
       (remove (path ^ ".ok");
        List.app (fn suffix => OS.FileSys.rename {old = new ^ suffix, new = path ^ suffix}) suffixes)
@@ -1123,7 +1129,7 @@ fun advance_failed_prefix_checkpoint path ok_text marker {sibling_depth, retain_
        save_checkpoint "failed_prefix" false new ok_text depth;
        (* save_checkpoint drops the checkpoint on an I/O failure; then no .ok. *)
        if exists (new ^ ".ok") then
-         ((if retained then PolyML.SaveState.renameParent {child = new, newParent = spine} else ());
+         ((if retained then reparent () else ());
           HolbuildCheckpointSaveRuntime.write_text_atomically (new ^ ".meta") meta_text;
           HolbuildCheckpointSaveRuntime.write_text_atomically (new ^ ".prefix") prefix_text;
           install ())

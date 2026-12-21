@@ -533,7 +533,9 @@ fun remove_empty_dirs dir =
 (* A base names a file in its directory, never the directory or its parent. *)
 fun family_name name = name <> "" andalso name <> "." andalso name <> ".."
 
-val checkpoint_save_suffixes = HolbuildCheckpointStore.checkpoint_file_paths ""
+(* Match the companion spine before the bare .save suffix. *)
+val checkpoint_save_suffixes =
+  List.filter (fn suffix => suffix <> "") (HolbuildCheckpointStore.checkpoint_file_paths "") @ [""]
 
 fun checkpoint_save_artifact_base path =
   let
