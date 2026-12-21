@@ -2,11 +2,12 @@ structure HolbuildTheoryCone : sig
   type t
   exception Invalid of string
   val write : string ->
-    {project : HolbuildProject.t, plan : HolbuildBuildPlan.t, node : HolbuildBuildPlan.node,
+    {plan : HolbuildBuildPlan.t, node : HolbuildBuildPlan.node,
      tc : HolbuildToolchain.t, toolchain_key : string, keys : (string, string) Binarymap.dict,
      load_index : HolbuildTheoryDescriptor.load_index,
      policy : HolbuildBuildPlan.node -> HolbuildBuildExecProofSetup.checkpoint_policy,
-     confirm_libraries : unit -> unit} ->
+     observed : HolbuildBuildPlan.node -> {digest : string, parent : string option, exact_timeout : bool},
+     confirm_dependencies : unit -> unit} ->
     {path : string, deps_output_key : string}
   val publish : string -> {deps_key : string, deps_output_key : string, parents : (string * string) list,
                            timeouts : string option, confirm : unit -> unit} -> string
@@ -29,11 +30,9 @@ struct
   structure Base = HolbuildBuildExecBase
   structure Storage = HolbuildBuildExecCheckpointStorage
   structure Actions = HolbuildBuildExecTheoryActions
-  structure Cache = HolbuildBuildExecTheoryCache
   structure Proof = HolbuildBuildExecProofSetup
   structure Plan = HolbuildBuildPlan
   structure Record = HolbuildPlanRecord
-  structure Stat = HolbuildStatCache
   structure Path = OS.Path
   structure FS = OS.FileSys
 
@@ -190,40 +189,22 @@ struct
         else publish_directory path populate)
     in path end
 
-  fun write directory {project, plan, node, tc, toolchain_key, keys, load_index, policy, confirm_libraries} =
+  fun write directory {plan, node, tc, toolchain_key, keys, load_index, policy, observed, confirm_dependencies} =
     let
       val deps_key = Proof.dependency_input_context_key toolchain_key plan keys node
       val deps = Plan.transitive_project_deps plan node
       val theories = List.filter (HolbuildNames.is_theory_source o Plan.source_of) deps
-      fun output_paths dep =
-        map #2 (#2 (Proof.output_digest_parts (fn _ => true) toolchain_key plan dep))
-      val paths = map (Cache.metadata_path project) theories @ List.concat (map output_paths deps)
-      val snapshot = map (fn path => (path, Stat.regular_ident path)) paths
-      fun unchanged (path, before_read) =
-        case (before_read, Stat.regular_ident path) of
-            (SOME a, SOME b) => Stat.same_ident (a, b)
-          | (NONE, NONE) => true
-          | _ => false
-      fun confirm_snapshot () =
-        if List.all unchanged snapshot then ()
-        else raise Invalid "dependency outputs changed while indexing their cone"
-      fun satisfies dep =
-        let val text = Base.read_text (Cache.metadata_path project dep)
-        in Actions.metadata_input_key_matches (Plan.input_key_for keys dep) text andalso
-           Actions.metadata_timeout_satisfies false (policy dep) dep text end
-        handle IO.Io _ => false | OS.SysErr _ => false
-      val verified_timeouts = List.all satisfies theories
-      val digests = Proof.output_digests project toolchain_key plan deps
-      val by_key = List.foldl (fn ((dep, hash), acc) => Binarymap.insert (acc, Plan.key dep, hash))
-        (Binarymap.mkDict String.compare) digests
+      val _ = confirm_dependencies ()
+      val verified_timeouts = List.all (#exact_timeout o observed) theories
+      val digests = map (fn dep => (dep, #digest (observed dep))) deps
       val deps_output_key =
-        case Proof.render_deps_output_key deps (fn dep => Binarymap.peek (by_key, Plan.key dep)) of
+        case Proof.render_deps_output_key deps (SOME o #digest o observed) of
             SOME key => key
           | NONE => raise Invalid "cannot index unverified dependency outputs"
       fun parent dep =
-        let val {data_path, sml_path, ...} = Base.theory_outputs dep
-        in (Actions.theory_name_from_logical (Base.logical_name dep),
-            Storage.written_dat_hash data_path (Base.read_text sml_path)) end
+        (Actions.theory_name_from_logical (Base.logical_name dep),
+         case #parent (observed dep) of SOME hash => hash
+                                     | NONE => raise Invalid "cannot index unverified parent output")
       val parents = map parent theories
       val parent_index = List.foldl (fn ((name, hash), dict) => Binarymap.insert (dict, name, hash))
         (Binarymap.mkDict String.compare) parents
@@ -235,8 +216,7 @@ struct
         (List.app (fn dep =>
           if List.all matches (Actions.read_dat_parents (#data_path (Base.theory_outputs dep))) then ()
           else raise Invalid "dependency outputs have inconsistent parents") theories;
-         confirm_snapshot ();
-         confirm_libraries ())
+         confirm_dependencies ())
       val timeouts =
         if verified_timeouts then SOME (Descriptor.dependency_timeout_key
           (map (fn dep => Descriptor.dependency_timeout_line (policy dep) dep) theories)) else NONE

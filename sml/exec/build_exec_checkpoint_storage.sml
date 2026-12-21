@@ -171,6 +171,12 @@ fun same_state_ident path ident =
       SOME current => HolbuildStatCache.same_ident (current, ident)
     | NONE => false
 
+exception UnusableState of string
+
+fun state_parent path =
+  PolyML.SaveState.showParent path
+  handle Fail msg => raise UnusableState ("could not read checkpoint parent from " ^ path ^ ": " ^ msg)
+
 structure Attempt : sig
   type t
   val start : {persistent : bool, base : string, deps_key : string,
@@ -193,6 +199,31 @@ struct
   fun watch paths =
     map (fn path => (path, changed path)) (Base.unique_strings (List.filter (fn path => path <> "") paths))
 
+  fun changed_paths paths =
+    List.mapPartial (fn (path, changed) => if changed () then SOME path else NONE) paths
+
+  fun discard_contexts _ [] = ()
+    | discard_contexts roots changed =
+        let
+          fun add (path, index) =
+            if Posix.FileSys.ST.isDir (Posix.FileSys.lstat path) then List.foldl add index (list_children path)
+            else if Base.has_suffix ".save" path then
+              (case state_parent path of
+                   SOME recorded =>
+                     let val parent = canonical_path (Path.mkAbsolute {path = recorded, relativeTo = Path.dir path})
+                     in Binarymap.insert (index, parent, path :: getOpt (Binarymap.peek (index, parent), [])) end
+                 | NONE => index)
+            else index
+            handle OS.SysErr _ => index | UnusableState _ => index
+          val children = List.foldl add (Binarymap.mkDict String.compare) roots
+          fun visit (path, seen) =
+            if Binaryset.member (seen, path) then seen
+            else List.foldl visit (Binaryset.add (seen, path)) (getOpt (Binarymap.peek (children, path), []))
+        in
+          List.app Base.remove_checkpoint
+            (Binaryset.listItems (List.foldl visit (Binaryset.empty String.compare) (map canonical_path changed)))
+        end
+
   fun start {persistent, base, deps_key, theorems, declarations} : t =
     let
       val discard =
@@ -206,13 +237,13 @@ struct
             val prefixes = watch (map #failed_prefix_path theorems)
           in
             fn () =>
-              let val parent_changed = deps_changed ()
-              in
-                if parent_changed orelse List.exists (fn (_, changed) => changed ()) contexts
-                then remove_deps_checkpoint_descendants base deps_key
-                else List.app (fn (path, changed) => if changed () then Base.remove_checkpoint path else ()) prefixes;
-                if parent_changed then Base.remove_checkpoint deps_loaded else ()
-              end
+              if deps_changed () then
+                (remove_deps_checkpoint_descendants base deps_key; Base.remove_checkpoint deps_loaded)
+              else
+                (discard_contexts
+                   [theorem_checkpoints_for_deps_root base deps_key, declaration_checkpoints_for_deps_root base deps_key]
+                   (changed_paths contexts);
+                 List.app Base.remove_checkpoint (changed_paths prefixes))
           end
     in {accepted = ref false, discard = discard} end
 
@@ -238,12 +269,6 @@ fun matches_toolchain_binding scanned state path ident =
 fun bind_toolchain_state state path ident =
   let val (file, text) = toolchain_binding state path ident
   in HolbuildFileUtil.write_text_atomic file text end
-
-exception UnusableState of string
-
-fun state_parent path =
-  PolyML.SaveState.showParent path
-  handle Fail msg => raise UnusableState ("could not read checkpoint parent from " ^ path ^ ": " ^ msg)
 
 fun owned_parent {family, holdir} child parent =
   case state_parent child of

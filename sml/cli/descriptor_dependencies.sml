@@ -104,17 +104,9 @@ struct
                 end
         end
       fun snapshot node =
-        let
-          val described as (_, files) = parts node
-          val started = Time.toNanoseconds (Time.now ())
-          fun stamp (_, file, _) =
-            (file, Option.mapPartial (Option.filter (not o Stat.racy_at started)) (Stat.regular_ident file))
-          val stamps = map stamp files
-        in
-          case Proof.installed_output_digests root (fn _ => described) [node] of
-              [(_, digest)] => (node, stamps, digest)
-            | _ => raise Cone.Invalid "cannot verify dependency outputs"
-        end
+        case Proof.snapshot_installed_output root parts node of
+            SOME output => output
+          | NONE => raise Cone.Invalid "cannot verify dependency outputs"
       fun install (node as {keys, package, relative_path, logical, source_file, stem, kind, extra_outputs, ...} : Table.node) =
         let
           val key = #input_key keys
@@ -180,15 +172,12 @@ struct
         end
       val outputs = map install nodes
       fun node_key (node : Table.node) = #node_key (#keys node)
-      val by_key = List.foldl (fn ((node, _, digest), dict) => Binarymap.insert (dict, node_key node, digest))
+      val by_key = List.foldl (fn ({node, digest, ...}, dict) => Binarymap.insert (dict, node_key node, digest))
         (Binarymap.mkDict String.compare) outputs
       fun confirm () =
         let
-          val changed = List.mapPartial (fn (node, files, _) => if List.all same files then NONE else SOME node) outputs
-          val actual = Proof.installed_output_digests root parts changed
-          val _ = if length actual = length changed andalso
-                     List.all (fn (node, digest) => Binarymap.peek (by_key, node_key node) = SOME digest) actual
-                  then () else raise Cone.Invalid "dependency files changed during descriptor execution"
+          val _ = if Proof.installed_outputs_current root parts outputs then ()
+                  else raise Cone.Invalid "dependency files changed during descriptor execution"
         in
           List.app verify_library_manifest (!verified_manifests);
           List.app (fn (input, stamp) => if same stamp then () else ignore (verify_source input)) (!verified_inputs)

@@ -1012,9 +1012,16 @@ cat >> "$tmp/git-project/holproject.toml" <<TOML
 git = "file://$tmp/git-dep"
 rev = "$git_rev"
 TOML
-cd "$tmp/git-project"
-"$HOLBUILD_BIN" --cache-dir "$tmp/cache" plan --json --plan-deps-out "$tmp/git-deps" \
-    --load-index-out "$tmp/git-loads" GitDepTheory > "$tmp/git-plan"
+write_action_theorem "$tmp/git-project" Outside bool outside_true 'simp[]'
+cat >> "$tmp/git-project/src/OutsideScript.sml" <<'SML'
+
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["outside.txt"];
+SML
+mkdir "$tmp/git-artifacts"
+cd "$tmp/git-artifacts"
+"$HOLBUILD_BIN" --cache-dir "$tmp/cache" --source-dir ../git-project plan --json \
+    --plan-deps-out "$tmp/git-deps" --load-index-out "$tmp/git-loads" OutsideTheory GitDepTheory > "$tmp/git-plan"
 python3 - "$HOLBUILD_BIN" "$tmp" "$holdir" <<'PY'
 import json
 import shutil
@@ -1027,6 +1034,8 @@ from machine_plan import load_plan
 binary, directory, holdir = sys.argv[1:]
 work = Path(directory)
 graph = load_plan((work / "git-plan").read_text())
+outside = next(node for node in graph["nodes"] if node["id"] == "OutsideTheory")
+assert outside["descriptor"] is None, outside
 node = next(node for node in graph["nodes"] if node["id"] == "GitDepTheory")
 descriptor = work / "git-descriptor"
 descriptor.write_text(node["descriptor"])

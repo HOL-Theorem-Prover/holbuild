@@ -186,7 +186,7 @@ struct
           (String.tokens (fn c => c = #",") text)
       fun extra text =
         case Record.split_parts text of
-            [name, path] => (name, checked path)
+            [name, path] => (name, path)
           | _ => invalid "invalid extra output"
       fun library_input text =
         case Record.split_parts text of
@@ -331,6 +331,8 @@ struct
                               | Library _ => timeouts
         in (node :: deps, Proof.project_input_line node_key input_key :: lines, timeouts) end
       val (deps, lines, timeouts) = Plan.closure_fold (Vector.length nodes) (#edges o at) collect (#edges target) ([], [], [])
+      fun check_outputs (node : node) = List.app (ignore o checked o #2) (#extra_outputs node)
+      val _ = List.app check_outputs (#node target :: deps)
       fun source_paths (node : node) = #source_file node :: map #1 (#library_inputs node)
       val sources = List.concat (map source_paths (#node target :: deps))
       val target_inputs = map (fn {from, ...} => Path.mkRelative {path = from, relativeTo = root}) inputs

@@ -1024,13 +1024,47 @@ local
         if !notified then () else
           (event emit "deps_loaded" [Status.json_string_field "heap_key" heap_key]; notified := true))
       fun input_key n = Plan.input_key_for keys n
+      val observations = ref (Binarymap.mkDict String.compare)
+      val observed_parents = ref (Binarymap.mkDict String.compare)
+      val describe_outputs = Proof.output_digest_parts Storage.file_exists toolchain_key plan
+      val dependency_policy = Actions.checkpoint_policy_for_node options project
+      fun exact_timeout dep =
+        if not (isSome write_cone) then false
+        else
+          let val text = Base.read_text (Cache.metadata_path project dep)
+          in Actions.metadata_input_key_matches (input_key dep) text andalso
+             Actions.metadata_timeout_satisfies false (dependency_policy dep) dep text end
+          handle IO.Io _ => false | OS.SysErr _ => false
+      fun observe_output dep =
+        let
+          val output = case Proof.snapshot_installed_output root describe_outputs dep of
+                           SOME output => output
+                         | NONE => raise Cone.Invalid "cannot verify dependency outputs"
+          val parent =
+            if theory dep then
+              let val hash = Storage.hol_dat_hash (#data_path (Base.theory_outputs dep))
+                  val name = Actions.theory_name_from_logical (Base.logical_name dep)
+              in observed_parents := Binarymap.insert (!observed_parents, name,
+                   hash :: getOpt (Binarymap.peek (!observed_parents, name), []));
+                 SOME hash end
+            else NONE
+          val observed = {output = output, parent = parent, exact_timeout = theory dep andalso exact_timeout dep}
+        in observations := Binarymap.insert (!observations, Plan.key dep, observed) end
+      fun observed dep =
+        case Binarymap.peek (!observations, Plan.key dep) of
+            SOME {output = {digest, ...}, parent, exact_timeout} =>
+              {digest = digest, parent = parent, exact_timeout = exact_timeout}
+          | NONE => raise Cone.Invalid "dependency was not observed under its install lock"
+      fun observed_parent_matches (name, hash) =
+        List.all (fn expected => expected = hash) (getOpt (Binarymap.peek (!observed_parents, name), []))
       fun verify_parents cached n path =
         let
-          fun matches view {thy, hash} = List.all (fn actual => actual = hash) (Deps.parent_hashes view thy)
+          fun matches {thy, hash} =
+            observed_parent_matches (thy, hash) andalso
+            (case cached of NONE => true | SOME view => List.all (fn actual => actual = hash) (Deps.parent_hashes view thy))
           val resident = Actions.dat_parent_hashes_match (Storage.new_file_hash_cache ()) plan n path
         in
-          if resident andalso
-             (case cached of NONE => true | SOME view => List.all (matches view) (Actions.read_dat_parents path))
+          if resident andalso List.all matches (Actions.read_dat_parents path)
           then () else missing (input_key n) ("parent outputs changed for " ^ Base.logical_name n)
         end
       val allow_timeout_discrepancy = #allow_cache_timeout_discrepancy options
@@ -1039,11 +1073,11 @@ local
           (Proof.tactic_timeout policy) (Proof.trknl_enabled policy) n
       fun restore reuse_installed dep =
         lock_theory dep (fn () =>
-          if reuse_installed andalso LocalBuild.node_is_up_to_date options project plan keys toolchain_key dep then ()
+          (if reuse_installed andalso LocalBuild.node_is_up_to_date options project plan keys toolchain_key dep then ()
           else if isSome (Base.cache_only_restriction dep) then
             missing (input_key dep) ("dependency is not up to date and cannot be restored: " ^ Base.logical_name dep)
           else
-            let val dep_policy = Actions.checkpoint_policy_for_node options project dep
+            let val dep_policy = dependency_policy dep
             in
               (Base.remove_file (Cache.metadata_path project dep);
                case materialize dep dep_policy of
@@ -1055,7 +1089,8 @@ local
                          project plan keys (input_key dep) toolchain_key dep)))
               handle Cache.NonportableTheorySml msg => missing (input_key dep) msg
                    | Actions.DatParentHeaderError msg => missing (input_key dep) msg
-            end)
+            end;
+           observe_output dep))
       fun await_final dep =
         let
           val key = input_key dep
@@ -1066,9 +1101,13 @@ local
       val library_bindings = ref []
       fun write_library path lines =
         library_bindings := Base.LiveLibraryManifest.install check path lines :: !library_bindings
-      fun confirm_libraries () =
-        if List.all Base.LiveLibraryManifest.current (!library_bindings) then ()
-        else raise Cone.Invalid "library load manifest changed during theory execution"
+      fun confirm_dependencies () =
+        (if Proof.installed_outputs_current root describe_outputs (map (#output o #2) (Binarymap.listItems (!observations)))
+         then () else raise Cone.Invalid "dependency files changed during theory execution";
+         if List.all Base.LiveLibraryManifest.current (!library_bindings) then ()
+         else raise Cone.Invalid "library load manifest changed during theory execution")
+      fun restore_library dep extension =
+        lock_theory dep (fn () => (Actions.build_sml_like write_library plan dep extension; observe_output dep))
       fun restore_deps () =
         if !deps_restored then ()
         else (List.app (fn dep =>
@@ -1077,9 +1116,10 @@ local
             case #kind (Plan.source_of dep) of
                 HolbuildSourceIndex.TheoryScript =>
                   if named_late dep then (await_final dep; restore false dep) else restore true dep
-              | HolbuildSourceIndex.Sig => lock_theory dep (fn () => Actions.build_sml_like write_library plan dep ".ui")
-              | HolbuildSourceIndex.Sml => lock_theory dep (fn () => Actions.build_sml_like write_library plan dep ".uo"))
+              | HolbuildSourceIndex.Sig => restore_library dep ".ui"
+              | HolbuildSourceIndex.Sml => restore_library dep ".uo")
           deps;
+          confirm_dependencies ();
           deps_restored := true;
           check ())
       fun record_locked_verdict () =
@@ -1090,9 +1130,9 @@ local
         let
           val _ = check ()
           val {path, deps_output_key} = Cone.write directory
-            {project = project, plan = plan, node = node, tc = tc, toolchain_key = toolchain_key, keys = keys,
-             load_index = valOf load_index, policy = Actions.checkpoint_policy_for_node options project,
-             confirm_libraries = confirm_libraries}
+            {plan = plan, node = node, tc = tc, toolchain_key = toolchain_key, keys = keys,
+             load_index = valOf load_index, policy = dependency_policy,
+             observed = observed, confirm_dependencies = confirm_dependencies}
         in send "cone_index" [Status.json_string_field "path" path,
                               Status.json_string_field "deps_output_key" deps_output_key] end) write_cone
       val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter
@@ -1118,7 +1158,7 @@ local
       fun publish cached extra_path generated_metadata =
         let
           val _ = check ()
-          val _ = confirm_libraries ()
+          val _ = confirm_dependencies ()
           val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
           val dat_parents = Actions.read_dat_parents data_path
           val _ = verify_parents cached node data_path
@@ -1191,6 +1231,7 @@ local
                                       [] => false
                                     | actual => List.all (fn value => value = hash) actual)
                     | NONE =>
+                        observed_parent_matches (parent, hash) andalso
                         List.all (fn dep => Storage.cached_file_hash hashes (#data_path (Base.theory_outputs dep))
                                              = SOME hash) deps
         in List.all matches recorded end
@@ -1311,7 +1352,7 @@ local
           fun proved record_verdict ({log, handles, executions, parents, failure, scan, ...} : Actions.verdict_event) =
             let
               val _ = check ()
-              val _ = confirm_libraries ()
+              val _ = confirm_dependencies ()
               val parents_confirmed = !verified orelse parents_match NONE parents
               val _ =
                 if parents_confirmed then Storage.Attempt.confirm attempt
@@ -1342,7 +1383,7 @@ local
                          report_parents = retain_checkpoints orelse require_parent_match,
                          time_steps = true, report = proved, scan_report = SOME (send "proof_failure"),
                          point_ready = SOME (send "point_ready"), replay_until = NONE,
-                         probe_guard = SOME {confirm = fn () => (check (); confirm_libraries ()),
+                         probe_guard = SOME {confirm = fn () => (check (); confirm_dependencies ()),
                                              parents_match = saved_parents_match},
                          check_staged_inputs = NONE,
                          validate = Option.map validate cached}) NONE NONE false policy
@@ -1569,7 +1610,7 @@ local
                   val phases = observed_phases false attempt_log
                   val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
                   val _ = if has_pending_parents then index_cone () else ()
-                  val _ = confirm_libraries ()
+                  val _ = confirm_dependencies ()
                   val rows = getOpt (Base.proof_execution_rows (Base.read_text attempt_log), [])
                   val _ = send_verdict record_locked_verdict phases [] rows NONE "" NONE
                   val export_started = Time.now ()
@@ -1654,7 +1695,7 @@ local
               | Cache.CacheRestored {proof_timeout, manifest_text} =>
                   (loaded (Proof.dependency_input_context_key toolchain_key plan keys node);
                    (proof_timeout, SOME (manifest_text, NONE)))
-          val _ = confirm_libraries ()
+          val _ = confirm_dependencies ()
           val outputs = Option.map (fn (manifest, export_ms) => outputs manifest export_ms) published
           val _ = if isSome published then () else check ()
           val _ =
@@ -1705,7 +1746,7 @@ local
               val missing = case failure of Failure.InputMissing keys => keys | _ => []
           in
             if !verdict = AwaitingVerdict andalso (code = 1 orelse code = 2) then
-              ((case operation of Build _ => confirm_libraries () | Probe _ => ());
+              ((case operation of Build _ => confirm_dependencies () | Probe _ => ());
                recorded_verdict record_locked_verdict (SOME failure) detail (#scan (Schedule.build_error_debug_artifacts e)))
             else ();
             failed emit (kind failure) detail missing (!Diagnostics.memory_cause);

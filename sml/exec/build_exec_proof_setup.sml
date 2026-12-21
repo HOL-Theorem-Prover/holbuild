@@ -871,6 +871,39 @@ fun installed_output_digests root describe nodes =
   end
   handle _ => []
 
+fun snapshot_installed_output root describe node =
+  let
+    val described as (_, files) = describe node
+    val started = Time.toNanoseconds (Time.now ())
+    fun stamp (_, path, _) =
+      (path, Option.mapPartial
+        (Option.filter (not o HolbuildStatCache.racy_at started)) (HolbuildStatCache.regular_ident path))
+    val files = map stamp files
+  in
+    case installed_output_digests root (fn _ => described) [node] of
+        [(_, digest)] => SOME {node = node, files = files, digest = digest}
+      | _ => NONE
+  end
+
+fun installed_outputs_current root describe observations =
+  let
+    fun same (path, SOME old) =
+          (case HolbuildStatCache.regular_ident path of
+               SOME current => HolbuildStatCache.same_ident (old, current)
+             | NONE => false)
+      | same (_, NONE) = false
+    fun changed {node, files, digest} =
+      let val parts as (_, current) = describe node
+      in
+        if map #1 files = map #2 current andalso List.all same files
+        then NONE else SOME (parts, digest)
+      end
+    val changed = List.mapPartial changed observations
+    val actual = installed_output_digests root #1 changed
+  in
+    ListPair.allEq (fn ((_, expected), (_, digest)) => expected = digest) (changed, actual)
+  end
+
 fun output_digests project toolchain_key plan =
   installed_output_digests (Base.project_artifact_root project)
     (output_digest_parts Storage.file_exists toolchain_key plan)
