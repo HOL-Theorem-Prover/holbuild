@@ -1181,7 +1181,7 @@ done
 
 # A parent can execute in the first wave, then be needed again when a
 # deferred theory loses its parent entry. The stopped retry keeps its own log.
-write_cutoff deferred-deadline one "$a2"
+write_cutoff deferred-deadline one "$a2"$'\nTheorem deferred_deadline_thm: T\nProof\n  simp[]\nQED'
 n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
 first=b$((n + 1))
 deferred=b$((n + 2))
