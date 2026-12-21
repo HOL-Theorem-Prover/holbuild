@@ -1474,15 +1474,16 @@ def scripted_main(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, fresh: list[bool], claims: int | list[bool],
     *, unavailable: bool = False, calls: list[float] | None = None, clears: list[bool] | None = None,
     timeouts: list[float] | None = None, drain: bool = False, spells: bool = True, unknown: bool = False,
-    unknown_before: bool = False, args: tuple[str, ...] = (), exits: bool = False, reaper_busy: list[bool] | None = None,
+    unknown_before: bool = False, args: tuple[str, ...] = (), exits: bool = False,
+    reaper_finishes_on_claim: int | None = None,
     failed: bool = False, idle_exit: float = 0, empty_claim_seconds: float = 0, spilled: bool = False,
 ) -> list[str]:
     """Run ``cli.main`` with extra arguments ``args`` on ``claims`` claims (or, as a list, claims that find work
     or not), each run as an action that sets protection (with no answer, with ``unknown``; from an unknown state,
     with ``unknown_before``) and reports the cache ``unavailable`` or not (after a SIGTERM, with ``drain``), and
     return the claims, runs and protection calls in order. With ``exits``, the worker exits before the claims run
-    out; ``reaper_busy`` says whether exec-action's work after a result still runs, at each check (not, once it
-    runs out). With ``failed``, the claims that find no work fail instead. A burst worker exits after ``idle_exit``
+    out. With ``reaper_finishes_on_claim``, work after the first result stays busy until that numbered claim returns.
+    With ``failed``, the claims that find no work fail instead. A burst worker exits after ``idle_exit``
     seconds without work; each claim that finds none takes ``empty_claim_seconds`` and says the host is ``spilled``."""
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
@@ -1521,9 +1522,8 @@ def scripted_main(
             protection.on = None
         return refused or unavailable
 
-    if reaper_busy is not None:
-        busy = list(reaper_busy)
-        monkeypatch.setattr(runner.Reaper, "busy", lambda _self: bool(busy) and busy.pop(0))
+    if reaper_finishes_on_claim is not None:
+        monkeypatch.setattr(runner.Reaper, "busy", lambda _self: 0 < len(works) - len(left) < reaper_finishes_on_claim)
     monkeypatch.setattr(Coordinator, "claim", take)
     monkeypatch.setattr(runner, "run_one", run)
     with pytest.raises(KeyboardInterrupt) if not drain and not exits else contextlib.nullcontext():
@@ -1682,7 +1682,7 @@ def test_a_burst_worker_exits_only_once_exec_actions_work_after_its_result_is_do
     # Exiting would stop the cache cap's sweep and the module writer, so it waits for the next claim's.
     events = scripted_main(
         tmp_path, server, monkeypatch, [], [True, False, False, True], args=BURST_ARGS, exits=True,
-        reaper_busy=[True],
+        reaper_finishes_on_claim=3,
     )
     assert events == ["claim", "run", "on:True", "claim", "off", "claim"]
 
