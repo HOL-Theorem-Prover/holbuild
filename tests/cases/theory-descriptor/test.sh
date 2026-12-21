@@ -48,6 +48,9 @@ Libs LocalLib
 fun holbuild_extra_deps (_ : string list) = ();
 val _ = holbuild_extra_deps ["../data/value"];
 val true = LocalLib.used;
+val _ = case OS.Process.getEnv "HOLBUILD_TEST_DESCRIPTOR_CANCEL_FIFO" of
+    SOME path => TextIO.closeIn (TextIO.openIn path)
+  | NONE => ();
 val delayed_load = load;
 fun slow tac goal = (OS.Process.sleep (Time.fromMilliseconds 50); tac goal);
 val _ = TextIO.closeIn (TextIO.openIn "../data/value");
@@ -239,6 +242,41 @@ for path, changed, kind, detail in (
     assert detail in race_events[-1]["detail"], race_events
     assert not list((cold_root / ".holbuild/checkpoints").rglob("deps_loaded.save"))
 assert set(heap_store.glob("*/deps_loaded.save.modules")) == saved_preloads
+
+cancel_gate = work / "cancel-preload"
+os.mkfifo(cancel_gate)
+for use_session in (False, True):
+    cancel_command = command(original, *cold_flags, "--edit-base-sha", digest(original_text),
+                             "--control-fd", "0", "--tool-cache-dir", str(work / f"cancel-tools-{use_session}"))
+    if not use_session:
+        session_arg = cancel_command.index("--session-checkpoints")
+        del cancel_command[session_arg:session_arg + 2]
+    with subprocess.Popen(cancel_command, cwd=cold_root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True,
+                          env={**os.environ, "HOLBUILD_TEST_DESCRIPTOR_CANCEL_FIFO": str(cancel_gate)}) as proc:
+        try:
+            assert select.select([proc.stdout], [], [], 30)[0], "no tool cache request"
+            request = json.loads(proc.stdout.readline())
+            assert request["type"] == "tool_cache_need", request
+            staged_library.write_bytes(changed_library)
+            proc.stdin.write(json.dumps({"type": "tool_cache_ready", "key": request["key"], "found": False}) + "\n")
+            proc.stdin.flush()
+            assert select.select([proc.stdout], [], [], 30)[0], "no dependency heap loaded"
+            loaded = json.loads(proc.stdout.readline())
+            assert loaded["type"] == "deps_loaded", loaded
+            if not use_session:
+                heap, = (cold_root / ".holbuild/checkpoints").rglob("deps_loaded.save")
+                assert heap.with_suffix(".save.ok").is_file()
+            cancel_stdout, cancel_log = proc.communicate('{"type": "cancel"}\n', timeout=60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            staged_library.write_bytes(library_bytes)
+    cancel_events = [json.loads(line) for line in cancel_stdout.splitlines()]
+    assert proc.returncode == 3 and cancel_events == [{"type": "abandoned", "why": "cancelled"}], (cancel_events, cancel_log)
+    assert not list((cold_root / ".holbuild/checkpoints").rglob("deps_loaded.save"))
+    assert set(heap_store.glob("*/deps_loaded.save.modules")) == saved_preloads
 
 plain_table = work / "plain-deps"
 plain_plan = plan_document("--skip-proof-steps", "--plan-deps-out", str(plain_table))

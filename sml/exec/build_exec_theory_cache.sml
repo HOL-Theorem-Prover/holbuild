@@ -1144,7 +1144,7 @@ fun alias_theory_cache root {old_key, new_key, manifest} =
       (cutoff_fields root old_key (fn () => cutoff_binding manifest))
   end
 
-fun publish_cache_manifest outline root cache_key subject staged_sig {path = published_sml, text = sml_text}
+fun publish_cache_manifest outline allow_dat_promotion root cache_key subject staged_sig {path = published_sml, text = sml_text}
                            {path = staged_dat, parents = dat_parents} staged_trace staged_extras
                            cache_parents cache_mldeps proof_timeout =
   let
@@ -1201,7 +1201,7 @@ fun publish_cache_manifest outline root cache_key subject staged_sig {path = pub
           if old = manifest then keep_manifest old
           else if cache_entry_usable root cache_key old then
             if cache_manifest_outputs_equal cache_key old manifest then publish_same_outputs old
-            else if Manifest.stronger_but_for_dat cache_key manifest old then write_manifest manifest
+            else if allow_dat_promotion andalso Manifest.stronger_but_for_dat cache_key manifest old then write_manifest manifest
             else
               ((require_portable_cache_entry root cache_key old;
                 cache_conflict_warning cache_key manifest_path subject old manifest; NONE)
@@ -1214,14 +1214,14 @@ fun publish_cache_manifest outline root cache_key subject staged_sig {path = pub
 (* exec-action needs a local entry even if a sweep holds the publish lock. *)
 val publish_builds_remotely = ref true
 
-fun publish_theory_cache subject input_key proof_timeout staged_sig published_sml staged_dat
+fun publish_theory_cache_with_dat_promotion allow_dat_promotion subject input_key proof_timeout staged_sig published_sml staged_dat
                          staged_trace staged_extras {parents, mldeps} =
   let
     val root = cache_root ()
     val _ = HolbuildCache.ensure_layout root
     val cache_mldeps = List.filter (not o Manifest.transient_stage_mldep) mldeps
     fun publish () =
-      publish_cache_manifest false root input_key subject staged_sig published_sml staged_dat staged_trace
+      publish_cache_manifest false allow_dat_promotion root input_key subject staged_sig published_sml staged_dat staged_trace
                              staged_extras parents cache_mldeps proof_timeout
   in
     (if !publish_builds_remotely then
@@ -1231,13 +1231,15 @@ fun publish_theory_cache subject input_key proof_timeout staged_sig published_sm
     handle e => (Base.warn ("could not publish cache entry: " ^ General.exnMessage e); NONE)
   end
 
+val publish_theory_cache = publish_theory_cache_with_dat_promotion true
+
 fun publish_outline_cache input_key subject proof_timeout {sig_path, sml_path, data_path} {parents, mldeps} =
   let
     val root = cache_root ()
     val _ = HolbuildCache.ensure_layout root
   in
     HolbuildCache.with_action_publish_lock false root input_key
-      (fn () => publish_cache_manifest true root input_key subject sig_path
+      (fn () => publish_cache_manifest true true root input_key subject sig_path
         {path = sml_path, text = Base.read_text sml_path} {path = data_path, parents = []}
         NONE [] parents (List.filter (not o Manifest.transient_stage_mldep) mldeps) proof_timeout)
       (fn () => NONE)

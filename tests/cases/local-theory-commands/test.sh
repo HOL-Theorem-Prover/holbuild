@@ -2118,8 +2118,9 @@ val _ = export_theory ();
 """)
 nondet = {n["id"]: n["input_key"] for n in
           load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "NondetChildTheory"]))["nodes"]}
-assert run("NondetTheory", nondet["NondetTheory"])[-1]["type"] == "outputs"
-warm_plan = load_plan(subprocess.check_output([*base, "plan", "--json", "NondetChildTheory"]))
+strict_timeout = ["--tactic-timeout", "2.5"]
+assert run("NondetTheory", nondet["NondetTheory"], *strict_timeout)[-1]["type"] == "outputs"
+warm_plan = load_plan(subprocess.check_output([*base, "plan", "--json", *strict_timeout, "NondetChildTheory"]))
 warm_descriptor = temp / "nondet-warm-descriptor"
 warm_descriptor.write_text(next(node["descriptor"] for node in warm_plan["nodes"] if node["target"]))
 warm_cones = temp / "nondet-warm-cones"
@@ -2128,15 +2129,16 @@ warm_command = [
     *base, "run-theory", "--holdir", holdir, "--event-fd", "1", "--descriptor", str(warm_descriptor),
     "--session-checkpoints", str(warm_session),
 ]
-seeded = subprocess.run([*warm_command, "--write-cone-index", str(warm_cones)],
+seeded = subprocess.run([*warm_command, *strict_timeout, "--write-cone-index", str(warm_cones)],
                         check=True, capture_output=True, text=True, timeout=60)
 warm_cone = next(event["path"] for event in map(json.loads, seeded.stdout.splitlines())
                  if event["type"] == "cone_index")
 child_manifest = cache / "actions" / nondet["NondetChildTheory"] / "manifest"
 stale_child = child_manifest.read_bytes()
-rebuilt = subprocess.run([*base, "build", "--force", "NondetTheory"], capture_output=True, text=True, timeout=120)
+rebuilt = subprocess.run([*base, "build", *strict_timeout, "--force", "NondetTheory"],
+                         capture_output=True, text=True, timeout=120)
 assert rebuilt.returncode == 0, rebuilt
-replaced = run("NondetChildTheory", nondet["NondetChildTheory"])
+replaced = run("NondetChildTheory", nondet["NondetChildTheory"], "--tactic-timeout", "3")
 assert replaced[-1]["type"] == "outputs", replaced
 current_child = child_manifest.read_bytes()
 assert current_child != stale_child
@@ -2149,6 +2151,7 @@ warm = subprocess.run([*warm_command, "--cone-index", warm_cone], cwd=warm_root,
 warm_events = list(map(json.loads, warm.stdout.splitlines()))
 assert any(event["type"] == "verdict" and event["ok"] for event in warm_events), (warm_events, warm.stderr)
 assert child_manifest.read_bytes() == current_child, (warm_events, warm.stderr)
+assert warm.returncode == 3 and warm_events[-1]["kind"] == "publish", (warm_events, warm.stderr)
 
 # A forced run drops a resident built against since-rebuilt parents before it publishes.
 stale_child = child_manifest.read_bytes()

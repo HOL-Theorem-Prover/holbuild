@@ -364,8 +364,9 @@ local
           (List.filter (fn name => HolbuildCache.is_regular_entry (Path.concat (dir, name))) (files ()))))]
     end
 
-  fun publish_outputs key policy target source_file {sig_path, sml_path, data_path} parents extras metadata =
-    case Cache.publish_theory_cache (Cache.cache_warning_subject target source_file) key
+  fun publish_outputs allow_dat_promotion key policy target source_file {sig_path, sml_path, data_path} parents extras metadata =
+    case Cache.publish_theory_cache_with_dat_promotion allow_dat_promotion
+           (Cache.cache_warning_subject target source_file) key
            (Proof.tactic_timeout policy) sig_path {path = sml_path, text = Base.read_text sml_path}
            {path = data_path, parents = parents}
            (if Proof.trknl_enabled policy then SOME (Base.drop_suffix ".dat" data_path ^ ".tr.gz") else NONE)
@@ -616,7 +617,7 @@ local
       val verdict = ref AwaitingVerdict
       val export_start = ref NONE
       val validated = ref (not warm)
-      val rejected_dependencies = ref false
+      val dependencies_confirmed = ref false
       val metrics = ref []
       val finish_tools = Option.map (fn dir => prepare_tool_cache send control (Descriptor.tool_key descriptor (Path.file dir)) dir)
                                     (#tool_cache request)
@@ -646,9 +647,9 @@ local
       fun proved record_verdict ({log, executions, handles, failure, parents, ...} : Actions.verdict_event) =
           let
             val _ = check ()
-            val _ = (confirm ();
-                     if parents_match parents then () else missing input_key "HOL parents differ from the verified cone")
-                    handle e => (rejected_dependencies := true; raise e)
+            val _ = confirm ()
+            val _ = if parents_match parents then () else missing input_key "HOL parents differ from the verified cone"
+            val _ = dependencies_confirmed := true
             val (failed, detail) =
               case failure of
                   NONE => (NONE, "")
@@ -791,19 +792,25 @@ local
               let
                 fun drop () = (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
                 fun retain () =
-                  if !Actions.discarded_deps_heap orelse !verdict = AwaitingVerdict
+                  if !Actions.discarded_deps_heap orelse not (!dependencies_confirmed)
                   then () else Session.retain dependency_heap
                   handle IO.Io _ => () | OS.SysErr _ => ()
                        | Base.Error msg => Base.warn msg | HolbuildFileLock.Error msg => Base.warn msg
               in (retain () before drop ()) handle e => (drop (); raise e) end
             else ()
+          val deps_base = Actions.action_checkpoint_base checkpoint_root action
+          val deps_loaded = Storage.deps_loaded_path deps_base (#deps_key action)
+          fun heap_stamp () = (LocalBuild.file_stamp deps_loaded, Storage.state_ident (Base.checkpoint_ok_path deps_loaded))
+          val original_heap = if warm orelse session orelse not saves then NONE else SOME (heap_stamp ())
+          fun discard_unconfirmed_heap () =
+            case original_heap of
+                SOME stamp =>
+                  if not (!dependencies_confirmed) andalso heap_stamp () <> stamp
+                  then Storage.remove_deps_checkpoint_family deps_base (#deps_key action) deps_loaded
+                  else ()
+              | NONE => ()
           fun finish () =
-            (finish_capture ();
-             if !rejected_dependencies andalso not (warm orelse session) andalso saves then
-               let val base = Actions.action_checkpoint_base checkpoint_root action
-                   val deps = #deps_key action
-               in Storage.remove_deps_checkpoint_family base deps (Storage.deps_loaded_path base deps) end
-             else ())
+            (discard_unconfirmed_heap () handle e => (finish_capture (); raise e)) before finish_capture ()
           val _ = Actions.capture_deps_heap := (not warm andalso preload andalso Proof.saves_progress policy)
           val metadata = (build () handle e => (finish (); raise e)) before finish ()
           val _ = if not warm andalso saves then Proof.remove_failed_prefix_checkpoints theorem_checkpoints else ()
@@ -835,7 +842,7 @@ local
                 val _ = Descriptor.install_manifests descriptor load_stem metadata
                 val extras = map (fn name => (name, Base.staged_extra_output_path stage name)) (#extra_outputs action)
                 val _ = if warm then () else Option.app drop_rejected (HolbuildCache.get_action cache input_key)
-                val manifest = publish_outputs input_key policy target source_file paths parents extras metadata
+                val manifest = publish_outputs (not warm) input_key policy target source_file paths parents extras metadata
               in send "outputs" (output_fields start input_key paths verify_dat manifest (Option.map millis (!export_start))) end
         in 0 end
       fun restore_target () =
@@ -1105,7 +1112,7 @@ local
           val extras = map (fn name => (name, extra_path name))
                            (Base.source_extra_output_declarations plan node)
         in
-          publish_outputs key policy target (Base.source_file node)
+          publish_outputs true key policy target (Base.source_file node)
             {sig_path = sig_path, sml_path = sml_path, data_path = data_path} dat_parents extras generated_metadata
         end
       val expected_modules = ref NONE
