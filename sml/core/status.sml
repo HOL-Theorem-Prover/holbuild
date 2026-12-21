@@ -63,6 +63,7 @@ structure HolbuildStatus : sig
   val scan_summary_fields : scan_summary option -> string list
   val scan_summary_text : scan_summary option -> string
   val scan_log_text : Position.int -> scan_summary option -> string
+  val has_scan_log : string -> bool
   val scan_log_summary : string -> string -> (int * scan_summary option) option
   val source_location_from_lines: string list -> {file: string, line: int} option
   val start_node: t -> node_identity -> unit
@@ -487,9 +488,10 @@ fun scan_summary_text NONE = ""
 fun scan_log_text bytes summary =
   scan_prefix_marker ^ Position.toString bytes ^ "\n" ^ scan_summary_text summary
 
+fun has_scan_log text = String.isSubstring scan_prefix_marker text
+
 fun scan_log_summary source text =
-  if not (String.isSubstring scan_prefix_marker text) then NONE
-  else let
+  let
     fun payload prefix line =
       if String.isPrefix prefix line then SOME (String.extract (line, size prefix, NONE)) else NONE
     fun failure row =

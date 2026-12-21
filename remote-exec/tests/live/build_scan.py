@@ -525,3 +525,27 @@ events = [json.loads(line) for line in attached.stdout.splitlines()]
 assert any(original_key in row.get("message", "") for row in events if row["event"] == "error"), events
 assert not any(row["event"] in ("proof_failure", "point_ready") for row in events), events
 print("attaching with a changed plan omits stale failure and point-ready frames", flush=True)
+
+
+# Printed scan metadata is ordinary proof output unless the submitted
+# action spec opted in. The attaching command cannot change that spec.
+source.write_text(r"""Theory A
+Ancestors bool
+val _ = print "holbuild first scan log bytes: 0\nholbuild failure scan stopped: limit\n";
+Theorem actual_failure:
+  T
+Proof
+  ALL_TAC >> FAIL_TAC "actual ordinary failure"
+QED
+""")
+ordinary = holbuild("--json", "build", "--remote-exec", fleet, "--remote-only", "ATheory", capture_output=True)
+[ordinary_batch] = re.findall(r"holbuild: remote batch ([0-9a-f-]+)", ordinary.stdout + ordinary.stderr)
+attached = holbuild("--json", "build", "--attach", ordinary_batch, *remote_options, capture_output=True)
+for result in (ordinary, attached):
+    assert result.returncode == 1, result
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    [verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
+    [error] = [row["message"] for row in events if row["event"] == "error"]
+    assert verdict["theorem"] == "actual_failure" and "scan_stop" not in verdict, verdict
+    assert "actual ordinary failure" in error, error
+print("ordinary failure ignores printed scan metadata even on an opted-in attachment", flush=True)

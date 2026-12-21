@@ -291,7 +291,8 @@ receives the same provenance as for a scanned edit.
 The terminal failed action and its log still provide the build verdict,
 including when an unavailable frame endpoint prevented live delivery.
 An attachment without the scan option still reports the retained final
-failure and its continuation summary.
+failure and its continuation summary when the submitted action spec
+contains the scan option.
 Batches without the option use the ordinary `/events` stream and ordinary
 call admission.
 

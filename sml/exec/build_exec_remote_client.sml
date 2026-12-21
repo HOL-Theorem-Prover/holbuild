@@ -14,6 +14,9 @@ local
   structure TheoryCache = HolbuildBuildExecTheoryCache
 in
 
+val action_spec_header = "holbuild-action-spec-v1"
+val scan_option_prefix = "option scan-failures="
+
 type failure_spans = {source_text : string, boundaries : HolbuildTheoryCheckpoints.boundary list,
                       terminations : HolbuildTheoryCheckpoints.termination list}
 
@@ -92,7 +95,7 @@ fun retained_scan_prefix text bytes =
       end
   in translate 0 0 end
 
-fun remote_proof_error policy (action : Base.theory_action) log
+fun remote_proof_error policy scan_enabled (action : Base.theory_action) log
                        ({source_text, boundaries, terminations} : failure_spans) kind source_sha256 =
   let
     val heading =
@@ -107,8 +110,11 @@ fun remote_proof_error policy (action : Base.theory_action) log
                 statement_source_matches = fn () => HolbuildHash.string_sha256 source_text = source_sha256}
     val scan_log =
       let val text = Base.read_text log
-      in Option.map (fn (bytes, summary) => (text, bytes, summary))
-           (HolbuildStatus.scan_log_summary (#source_file action) text)
+      in
+        if HolbuildStatus.has_scan_log text andalso scan_enabled () then
+          Option.map (fn (bytes, summary) => (text, bytes, summary))
+            (HolbuildStatus.scan_log_summary (#source_file action) text)
+        else NONE
       end
   in
     case scan_log of
@@ -127,10 +133,41 @@ fun remote_proof_error policy (action : Base.theory_action) log
           end
   end
 
+(* The accepted action spec is evidence of the scan option even for an
+   attachment whose current command line has no budget. *)
+fun spec_scans log NONE = false
+  | spec_scans log (SOME sha) =
+      if not (HolbuildHash.valid_sha256 sha) then false
+      else
+        let
+          val path = Base.temp_near log
+          fun check line =
+            String.isPrefix scan_option_prefix line andalso
+            isSome (HolbuildTheoryCacheManifest.parse_nonnegative_finite_real_text
+                    (String.extract (line, size scan_option_prefix, NONE)))
+          fun read () =
+            case Scheduling.download_remote_log path sha of
+                NONE => false
+              | SOME _ =>
+                  HolbuildHash.file_sha256 path = sha andalso
+                  (case String.fields (fn c => c = #"\n") (Base.read_text path) of
+                       header :: lines => header = action_spec_header andalso List.exists check lines
+                     | [] => false)
+        in
+          (read () before Base.remove_file path)
+          handle e =>
+            (Base.remove_file path;
+             case e of Thread.Interrupt => raise e
+                     | HolbuildRemoteCache.Unavailable _ => false
+                     | Base.Error _ => false
+                     | OS.SysErr _ => false
+                     | _ => raise e)
+        end
+
 (* Diagnose from the worker log without running HOL. Save it where a local
    build would. A missing log, or a marked target's log without its handle
    block, yields NONE. *)
-fun remote_proof_failure (options : ProofSetup.build_options) tc project plan keys toolchain_key node spans {kind, log_sha256} =
+fun remote_proof_failure (options : ProofSetup.build_options) tc project plan keys toolchain_key node spans {kind, log_sha256, spec_sha256} =
   let
     fun diagnose node =
       case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_build_log project node log_sha256) of
@@ -140,6 +177,7 @@ fun remote_proof_failure (options : ProofSetup.build_options) tc project plan ke
             then NONE
             else
             SOME (remote_proof_error (TheoryActions.checkpoint_policy_for_node options project node)
+                    (fn () => spec_scans log spec_sha256)
                     (TheoryActions.theory_action (Base.project_artifact_root project) plan keys toolchain_key "" node) log
                     (case spans of
                          SOME spans => spans
@@ -154,7 +192,6 @@ fun remote_proof_failure (options : ProofSetup.build_options) tc project plan ke
    relative to an action root or the theory's stage root, never to this
    machine.  The README describes the formats. *)
 
-val action_spec_header = "holbuild-action-spec-v1"
 val action_batch_header = "holbuild-action-batch-v1"
 
 (* A file sent with a one-action batch, for its worker to take from the
@@ -385,7 +422,7 @@ fun bool_option name value = "option " ^ name ^ "=" ^ ProofSetup.bool_text value
 
 val goal_differences_option = bool_option "goal-differences" true
 fun scan_failure_options NONE = []
-  | scan_failure_options (SOME seconds) = ["option scan-failures=" ^ Real.toString seconds]
+  | scan_failure_options (SOME seconds) = [scan_option_prefix ^ Real.toString seconds]
 
 fun dependency_spec_lines_with spec_file root plan keys token deps =
   let
