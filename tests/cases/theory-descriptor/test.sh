@@ -80,8 +80,14 @@ signature LocalLib = sig val used : bool end
 SML
 mkdir data
 printf '%s\n' fixture > data/value
+printf '%s\n' library-input > data/library-value
 cat > src/LocalLib.sml <<'SML'
-structure LocalLib :> LocalLib = struct val _ = ParentTheory.parent_true; val used = true end
+structure LocalLib :> LocalLib = struct
+  fun holbuild_extra_deps (_ : string list) = ();
+  val _ = holbuild_extra_deps ["../data/library-value"];
+  val _ = ParentTheory.parent_true;
+  val used = true
+end
 SML
 mkdir -p src/generated
 printf '%s\n' 'structure OffGraph = struct end' > src/generated/OffGraph.sml
@@ -221,7 +227,7 @@ assert (cone / "parents/Parent").read_text() == parent["digest"]
 cone_stamp = (cone / "keys").stat().st_mtime_ns
 
 cold_root = work / "cold"
-for leaf in (source, Path("data/value"), Path("src/LocalLib.sig"), Path("src/LocalLib.sml")):
+for leaf in (source, Path("data/value"), Path("data/library-value"), Path("src/LocalLib.sig"), Path("src/LocalLib.sml")):
     dest = cold_root / leaf
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(leaf.read_bytes())
@@ -236,6 +242,14 @@ def run_cold(node, *args, expected=0, flags=cold_flags, cwd=cold_root, cache_dir
     assert result.returncode == expected, (events, result.stderr)
     return events
 
+
+library_input = cold_root / "data/library-value"
+library_input.write_text("changed library input\n")
+rejected = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
+                    "--write-cone-index", expected=3)
+assert rejected[-1]["reason"] == "invalid_descriptor", rejected
+assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
+library_input.write_bytes(Path("data/library-value").read_bytes())
 
 cold = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
                 "--write-cone-index", "--force=theory")
@@ -254,6 +268,21 @@ for file in (cold_root / ".holbuild/obj").rglob("*"):
         assert file.read_bytes().replace(bytes(cold_root), bytes(Path.cwd())) == expected.read_bytes(), file
 assert run_cold(original)[-1]["manifest_sha256"] == output["manifest_sha256"]
 assert not list((cold_root / ".holbuild/checkpoints").rglob("*.save"))
+
+missing_output = original_text + '\nfun holbuild_extra_outputs (_ : string list) = ();\nval _ = holbuild_extra_outputs ["unwritten.txt"];\n'
+source.write_text(missing_output)
+(cold_root / source).write_text(missing_output)
+missing_table = work / "missing-output-deps"
+missing_loads = work / "missing-output-loads"
+missing_plan = plan_document("--plan-deps-out", str(missing_table), "--load-index-out", str(missing_loads))
+missing_node = next(node for node in missing_plan["nodes"] if node["target"])
+missing_flags = ["--cone-index-dir", str(cold_cones), "--plan-deps-key", missing_plan["plan_deps_key"]]
+missing = run_cold(missing_node, "--plan-deps", str(missing_table), "--load-index", str(missing_loads),
+                   "--force=theory", "--session-checkpoints", str(work / "missing-output-session"),
+                   flags=missing_flags, expected=1)
+assert missing[-1]["kind"] == "proof" and "did not produce declared extra output" in missing[-1]["detail"], missing
+source.write_text(original_text)
+(cold_root / source).write_text(original_text)
 
 fresh_cache = work / "cold-cache"
 fresh_cache.mkdir()
@@ -589,6 +618,27 @@ code, events, log = run_saved(strict_marked, *probe_flags, "--allow-cache-timeou
 assert code == 0 and [event["type"] for event in events] == ["verdict"] and events[0]["ok"], (events, log)
 assert {path.name for path in timeouts.iterdir()} == certificates
 
+probe_fifo = work / "probe-cancel"
+os.mkfifo(probe_fifo)
+probe_ready = work / "probe-ready"
+relaxed_probe.write_text(f'val _ = TextIO.closeOut (TextIO.openOut "{probe_ready}");\n'
+                         f'val _ = TextIO.closeIn (TextIO.openIn "{probe_fifo}");\n')
+with subprocess.Popen(command(strict_marked, *probe_flags, "--allow-cache-timeout-discrepancy",
+                              "--cone-index-dir", str(cold_cones), "--deps-output-key", cold_receipt["deps_output_key"],
+                              "--control-fd", "0"), cwd=minimal, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+    try:
+        deadline = time.monotonic() + 30
+        while not probe_ready.is_file() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert probe_ready.is_file() and proc.poll() is None
+        stdout, stderr = proc.communicate('{"type": "cancel"}\n', timeout=30)
+        assert proc.returncode == 3 and [event["type"] for event in map(json.loads, stdout.splitlines())] == ["abandoned"], (stdout, stderr)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+
 failed_text = edited_text.replace("ACCEPT_TAC TRUTH", "NO_TAC")
 source.write_text(failed_text)
 (minimal / source).write_text(failed_text)
@@ -912,10 +962,8 @@ assert hol_cold[-1]["manifest_sha256"] == hol_full[-1]["manifest_sha256"]
 for file in (hol_cold_root / ".holbuild").rglob("*"):
     if file.is_file() and file.suffix in (".dat", ".sig", ".sml", ".ui", ".uo") and "/stage/" not in str(file):
         expected = hol_project / file.relative_to(hol_cold_root)
-        # The cold runner uses the canonical HOLDIR, while PlanHere keeps the
-        # toolchain cache symlink in its manifest paths.
         actual = file.read_bytes().replace(bytes(hol_cold_root), bytes(hol_project))
-        assert actual.replace(bytes(Path(holdir).resolve()), os.fsencode(holdir)) == expected.read_bytes(), file
+        assert actual == expected.read_bytes(), file
 
 git_project = work / "git-project"
 git_minimal = work / "git-minimal"

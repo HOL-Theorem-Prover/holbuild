@@ -1,6 +1,6 @@
 structure HolbuildDescriptorDependencies : sig
   val restore :
-    {root : string, tc : HolbuildToolchain.t, dependencies : HolbuildPlanDeps.entry list,
+    {root : string, tc : HolbuildToolchain.t, discovery_holdir : string, dependencies : HolbuildPlanDeps.entry list,
      resolver : HolbuildTheoryCone.resolver, allow_timeout_discrepancy : bool, check : unit -> unit} ->
     HolbuildTheoryCone.snapshot
 end =
@@ -15,12 +15,12 @@ struct
   structure PlanDeps = HolbuildPlanDeps
   structure Path = OS.Path
 
-  fun restore {root, tc, dependencies, resolver = {load_stem, owner_declares, extra_output_dir},
+  fun restore {root, tc, discovery_holdir, dependencies, resolver = {load_stem, owner_declares, extra_output_dir},
                allow_timeout_discrepancy, check} =
     let
       val holdir = #holdir (tc : HolbuildToolchain.t)
       val cache = HolbuildCache.cache_root ()
-      val path = Descriptor.resolve_path {root = root, holdir = SOME holdir}
+      val path = Descriptor.resolve_path {root = root, holdir = SOME discovery_holdir}
       val parents = ref (Binarymap.mkDict String.compare)
       val signatures = ref (Binarymap.mkDict String.compare)
       val exact_timeouts = ref true

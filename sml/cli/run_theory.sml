@@ -506,7 +506,7 @@ local
 
   datatype dependency_view =
       SavedCone of Cone.t
-    | RestoredCone of {directory : string, snapshot : Cone.snapshot}
+    | RestoredCone of {resolver : Cone.resolver, snapshot : Cone.snapshot}
 
   fun execute_descriptor_build root emit control (request : request)
       {start, tc, descriptor, view, source, source_hash, action : Base.theory_action, check, edit_base} =
@@ -521,7 +521,7 @@ local
       val {load_stem, owner_declares, extra_output_dir} =
         (case view of
              SavedCone cone => Cone.resolver cone (#holdir tc) (Descriptor.load_index_key descriptor)
-           | RestoredCone {directory, ...} => Cone.resolver_at directory (#holdir tc) (Descriptor.load_index_key descriptor))
+           | RestoredCone {resolver, ...} => resolver)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
       val scan = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
@@ -797,9 +797,15 @@ local
                    case e of Actions.ScriptFailure detail => detail
                            | Failure.ActionFailed (_, detail) => detail
                            | _ => Schedule.build_error_message e
+                 val missing_output =
+                   case (e, #outcome (!(!observation))) of
+                       (Base.Error _, SOME {status, ...}) =>
+                         OS.Process.isSuccess status andalso
+                         not (List.all (Storage.file_exists o Base.staged_extra_output_path stage) (#extra_outputs action))
+                     | _ => false
                  val failure =
                    case !verdict of
-                       PassingVerdict => Failure.PublishFailure
+                       PassingVerdict => if not warm andalso missing_output then Failure.ScriptFailure else Failure.PublishFailure
                      | FailingVerdict cause => cause
                      | AwaitingVerdict =>
                          if warm andalso not (!validated) then missing_state detail
@@ -901,6 +907,7 @@ local
             point script
           handle Failure.ActionFailed (failure, detail) =>
             let
+              val _ = check ()
               val code = Failure.failure_exit_code failure
               val classification = case failure of Failure.ToolchainFailure => "unavailable" | _ => kind failure
               val _ = if code = 1 orelse code = 2 then verdict (SOME failure) detail else ()
@@ -920,11 +927,12 @@ local
     let
       val start = Time.now ()
       fun check () = (Control.check control; if !interrupted then raise Control.Cancelled else ())
-      val holdir = case holdir of
-          SOME path => (HolbuildHolSharedCache.require_ready_holdir check path
-            handle HolbuildHolSharedCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail))
+      val discovery_holdir = case holdir of
+          SOME path => HolbuildProject.absolute_from_cwd path
         | NONE => raise Options.Error "a cold descriptor run requires --holdir"
-      val descriptor = #resolve (descriptor : Descriptor.unresolved) (SOME holdir)
+      val holdir = HolbuildHolSharedCache.require_ready_holdir check discovery_holdir
+        handle HolbuildHolSharedCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail)
+      val descriptor = #resolve (descriptor : Descriptor.unresolved) (SOME discovery_holdir)
         handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
       val policy = Descriptor.policy descriptor
       val tc = {holdir = holdir, maxheap = maxheap,
@@ -938,7 +946,7 @@ local
           (check (); ignore (HolbuildGitCache.materialize
             {name = name, git = git, rev = rev, artifact_root = root, shared = true}))) recipes
       val {dependencies, ...} =
-        (PlanDeps.verified_closure {root = root, holdir = holdir, descriptor = descriptor, materialize = materialize}
+        (PlanDeps.verified_closure {root = root, holdir = discovery_holdir, descriptor = descriptor, materialize = materialize}
           (PlanDeps.read {dir = directory, key = plan_deps_key, seed = plan_deps, delta = delta}))
         handle PlanDeps.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
              | HolbuildGitCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail)
@@ -953,12 +961,12 @@ local
       val index_key = Descriptor.load_index_key descriptor
       val resolver =
         (Option.app (Cone.write_load_index directory o Descriptor.read_load_index index_key) load_index;
-         Cone.resolver_at directory holdir index_key)
+         Cone.resolver_at directory discovery_holdir index_key)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
              | Descriptor.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val relaxed = List.exists (fn flag => flag = "--allow-cache-timeout-discrepancy") (#flags request)
       val snapshot = HolbuildDescriptorDependencies.restore
-        {root = root, tc = tc, dependencies = dependencies, resolver = resolver,
+        {root = root, tc = tc, discovery_holdir = discovery_holdir, dependencies = dependencies, resolver = resolver,
          allow_timeout_discrepancy = relaxed, check = check}
       val {input_key, deps_key, inputs_key, package, logical, relative_path, source_file,
            source_name, script_dir, inputs, loads, outputs, extra_outputs} = original
@@ -981,7 +989,7 @@ local
       val edit_base = case #operation request of Build base => base | Probe _ => raise Options.Error "expected a theory build"
     in
       execute_descriptor_build root emit control request
-        {start = start, tc = tc, descriptor = descriptor, view = RestoredCone {directory = directory, snapshot = snapshot},
+        {start = start, tc = tc, descriptor = descriptor, view = RestoredCone {resolver = resolver, snapshot = snapshot},
          source = source, source_hash = source_hash, action = action, check = check, edit_base = edit_base}
     end
     handle Failure.ActionFailed (failure, detail) =>
