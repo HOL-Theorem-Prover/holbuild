@@ -440,11 +440,12 @@ fun command_text "build" =
     \                     per checkout, so checkouts building the same theory\n\
     \                     keep their own.\n\
     \--answer-before-upload\n\
-    \                     With --share-heaps, a failed action that left a failed\n\
-    \                     prefix on the deps heap it restored puts it in the\n\
-    \                     host store and record, writes its result with\n\
-    \                     publication=pending, and only then uploads it. With\n\
-    \                     --result FILE, FILE.published then says ok or failed.\n\
+    \                     With --share-heaps, a failed action can write its\n\
+    \                     result with publication=pending before uploading a\n\
+    \                     saved checkpoint. It stages deps-backed checkpoints\n\
+    \                     on the host before the result and adds standalone\n\
+    \                     prefixes to the host store after upload.\n\
+    \                     With --result FILE, FILE.published says ok or failed.\n\
     \--cone-records       Keep and use the host's per-cone records of a light\n\
     \                     check's dependency cutoff. Only for a worker that\n\
     \                     holds CACHE/action-locks/legacy-manifests.lock while\n\

@@ -884,10 +884,11 @@ tries per checkout, so checkouts building the same theory keep their own.
 .B \-\-answer\-before\-upload
 With
 .BR \-\-share\-heaps ,
-a failed action that left a failed prefix on the deps-loaded heap it restored
-puts the prefix in the host store and record, writes its result with
-.BR publication=pending ,
-and only then uploads it.
+a failed action can write its result with
+.B publication=pending
+before uploading a saved checkpoint.
+It stages dependency heap-backed checkpoints in the host store before the
+result and adds standalone failed prefixes to the host store after upload.
 With
 .BR \-\-result " FILE" ,
 .I FILE.published

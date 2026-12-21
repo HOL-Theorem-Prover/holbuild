@@ -1959,9 +1959,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, ca
                         else if not (Option.isSome (!early_result)) andalso
                            Option.isSome (!Actions.captured_deps_heap) andalso !Actions.captured_deps_heap <> #heap restored
                         then Option.mapPartial stage_heap (Shared.stage_deps_heap ctx attempt)
-                        else if stage_prefix NONE = "staged" then
-                          publish_later (Shared.PublishStaged attempt) "staged" Diagnostics.PendingPrefix
-                        else NONE
+                        else
+                          case stage_prefix NONE of
+                              "staged" => publish_later (Shared.PublishStaged attempt) "staged" Diagnostics.PendingPrefix
+                            | "standalone" =>
+                                if isSome (!early_result) then NONE
+                                else publish_later Shared.PublishNow "pending-standalone" Diagnostics.PendingPrefix
+                            | _ => NONE
                       end)
             (* A load-ahead child is still behind the preload barrier.
                Restore using the dependency outputs before its join lets
