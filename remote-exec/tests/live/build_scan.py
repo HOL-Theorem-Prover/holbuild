@@ -412,16 +412,26 @@ val _ = noise 1024;
 Theorem second:
   T
 Proof
-  ALL_TAC >> FAIL_TAC "second large-log failure"
+  ALL_TAC >> FAIL_TAC "solver: error: second large-log failure"
 QED
 """)
-large = holbuild("build", *remote_options, capture_output=True)
+plain_record = root / "plain-scan.json"
+large = subprocess.run(
+    ["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "build", "holbuild", "build", *remote_options],
+    cwd=project,
+    env={**os.environ, "HOLBUILD_COMMAND_RECORD": str(plain_record)},
+    capture_output=True,
+    text=True,
+    timeout=120,
+)
 log = large.stderr + large.stdout
 assert large.returncode == 1, (large.returncode, log[-10000:])
 assert "theorem: first" in log and "first large-log failure" in log, log[-10000:]
 assert log.count("holbuild scanned failure:") == 1 and "second large-log failure" in log, log[-10000:]
 assert log.count("holbuild failure scan stopped: end_of_file") == 1, log[-10000:]
-print("truncated scan log retains first diagnostic and plain-text continuation summary", flush=True)
+[failure] = json.loads(plain_record.read_text())["failures"]
+assert failure["kind"] == "proof_failure" and failure["theorem"] == "first", failure
+print("truncated scan log retains first diagnostic, plain-text continuation summary and command record", flush=True)
 
 
 large_source = source.read_text()

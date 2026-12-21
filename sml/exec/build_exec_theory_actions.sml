@@ -1449,7 +1449,7 @@ type verdict_event =
    failure : string option, scan : HolbuildStatus.scan_summary option}
 type verdict_observer =
   {edit : bool, report_parents : bool, time_steps : bool, report : ((unit -> unit) -> verdict_event -> unit) option, scan_report : (string list -> unit) option,
-   point_ready : (string list -> unit) option,
+   point_ready : (string list -> unit) option, scan_log_limit : int option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
 
@@ -2158,7 +2158,12 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             else if isSome (Option.mapPartial (TheoryCache.death_signal o #status)
                          (Option.mapPartial (fn child => #outcome (!child)) (!running_child))) then "interrupted"
             else "ml_error"
-          val summary = if scan_failed () then SOME {reason = reason, failures = rev (!scan_rows)} else NONE
+          val summary = if scan_failed () then
+            let val summary = {reason = reason, failures = rev (!scan_rows), omitted = 0}
+            in SOME (case Option.mapPartial #scan_log_limit on_verdict of
+                         NONE => summary
+                       | SOME limit => HolbuildStatus.limit_scan_summary limit summary)
+            end else NONE
           val _ = Base.write_text (scan_log_trailer_offset stage) (Position.toString (Storage.file_size build_log))
           val out = TextIO.openAppend build_log
         in

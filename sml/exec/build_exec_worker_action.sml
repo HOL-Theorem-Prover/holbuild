@@ -2302,6 +2302,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 in
                   SOME {edit = false, report_parents = false, time_steps = false, report = NONE, validate = NONE,
                     scan_report = SOME (emit "edit-failure"),
+                    scan_log_limit = SOME (Base.fleet_scan_row_limit (#probe_points spec)),
                     point_ready = SOME (fn fields => emit "edit-point-ready" (Json.json_bool_field "local_spec" true :: fields))}
                 end
               else NONE
@@ -2310,7 +2311,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (case edit of NONE => scan_observer | SOME {emit, ...} =>
                   SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
-                   scan_report = SOME (emit "edit-failure" o Json.json_fields),
+                   scan_report = SOME (emit "edit-failure" o Json.json_fields), scan_log_limit = NONE,
                    point_ready =
                      if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
                      then SOME (report_point emit) else NONE})

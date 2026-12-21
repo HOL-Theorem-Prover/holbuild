@@ -346,6 +346,10 @@ val probe_metadata_limit = 16 * 1024 * 1024
 (* Worker uploads reserve space for this entire footer, including after a scan. *)
 val proof_log_footer_limit = 47 * 1024 * 1024
 
+(* Whole scan summary rows must leave room for the primary diagnostic and
+   for a marked action's proof footer even when the scan produces many failures. *)
+fun fleet_scan_row_limit marked = (if marked then 8 else 47) * 1024 * 1024
+
 val proof_log_footer_overflow = "the proof timing and probe points exceed the retained log tail"
 
 fun read_probe_sidecar_if_present path limit overflow =

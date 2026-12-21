@@ -161,14 +161,15 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                 case diagnose_proof node (#spans failure_spans node) kind sha scan_log of
                     NONE => ()
                   | SOME e =>
-                      let val msg = Scheduling.build_error_message e
+                      let val failure = Scheduling.build_failure e
+                          val msg = #message failure
                       in
                         Mutex.lock early_mutex;
                         early_diagnoses := Redblackmap.insert (!early_diagnoses, key, (sha, e));
                         Mutex.unlock early_mutex;
                         !HolbuildStatus.command_failure
                           (HolbuildBuildPlan.logical_name node,
-                           HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts);
+                           failure);
                         if HolbuildStatus.json_mode () then ()
                         else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n")
                       end
