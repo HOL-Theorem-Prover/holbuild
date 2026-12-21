@@ -243,30 +243,43 @@ for path, changed, kind, detail in (
     assert not list((cold_root / ".holbuild/checkpoints").rglob("deps_loaded.save"))
 assert set(heap_store.glob("*/deps_loaded.save.modules")) == saved_preloads
 
+def local_command(node, *args):
+    descriptor.write_text(node["descriptor"])
+    return [*base, "run-theory", "--holdir", holdir, "--event-fd", "1", "--descriptor", str(descriptor), *args]
+
+
+def release_tools(proc, change_library=False):
+    assert select.select([proc.stdout], [], [], 30)[0], "no tool cache request"
+    request = json.loads(proc.stdout.readline())
+    assert request["type"] == "tool_cache_need", request
+    if change_library:
+        staged_library.write_bytes(changed_library)
+    proc.stdin.write(json.dumps({"type": "tool_cache_ready", "key": request["key"], "found": False}) + "\n")
+    proc.stdin.flush()
+
+
 cancel_gate = work / "cancel-preload"
 os.mkfifo(cancel_gate)
-for use_session in (False, True):
-    cancel_command = command(original, *cold_flags, "--edit-base-sha", digest(original_text),
-                             "--control-fd", "0", "--tool-cache-dir", str(work / f"cancel-tools-{use_session}"))
-    if not use_session:
-        session_arg = cancel_command.index("--session-checkpoints")
-        del cancel_command[session_arg:session_arg + 2]
-    with subprocess.Popen(cancel_command, cwd=cold_root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+
+
+def cancel_after_preload(tools, *, use_session=False, shared_heap=None):
+    args = ["--edit-base-sha", digest(original_text), "--tool-cache-dir", str(tools), *cold_flags]
+    if use_session:
+        args.extend(["--session-checkpoints", str(session)])
+    with subprocess.Popen(local_command(original, *args, "--control-fd", "0"),
+                          cwd=cold_root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True,
                           env={**os.environ, "HOLBUILD_TEST_DESCRIPTOR_CANCEL_FIFO": str(cancel_gate)}) as proc:
         try:
-            assert select.select([proc.stdout], [], [], 30)[0], "no tool cache request"
-            request = json.loads(proc.stdout.readline())
-            assert request["type"] == "tool_cache_need", request
-            staged_library.write_bytes(changed_library)
-            proc.stdin.write(json.dumps({"type": "tool_cache_ready", "key": request["key"], "found": False}) + "\n")
-            proc.stdin.flush()
+            release_tools(proc, change_library=shared_heap is None)
             assert select.select([proc.stdout], [], [], 30)[0], "no dependency heap loaded"
             loaded = json.loads(proc.stdout.readline())
             assert loaded["type"] == "deps_loaded", loaded
             if not use_session:
                 heap, = (cold_root / ".holbuild/checkpoints").rglob("deps_loaded.save")
                 assert heap.with_suffix(".save.ok").is_file()
+                if shared_heap is not None:
+                    assert heap.samefile(shared_heap)
             cancel_stdout, cancel_log = proc.communicate('{"type": "cancel"}\n', timeout=60)
         finally:
             if proc.poll() is None:
@@ -276,7 +289,74 @@ for use_session in (False, True):
     cancel_events = [json.loads(line) for line in cancel_stdout.splitlines()]
     assert proc.returncode == 3 and cancel_events == [{"type": "abandoned", "why": "cancelled"}], (cancel_events, cancel_log)
     assert not list((cold_root / ".holbuild/checkpoints").rglob("deps_loaded.save"))
+
+
+for use_session in (False, True):
+    cancel_after_preload(work / f"cancel-tools-{use_session}", use_session=use_session)
     assert set(heap_store.glob("*/deps_loaded.save.modules")) == saved_preloads
+
+if Path(holdir, "tools-poly/poly/theory_modules.ML").is_file():
+    shared_tools = work / "cancel-restored-tools"
+    restore_flags = [
+        *cold_flags, "--edit-base-sha", digest(original_text), "--tool-cache-dir", str(shared_tools),
+    ]
+    seed = subprocess.run(local_command(original, *restore_flags, "--session-checkpoints", str(work / "restore-session")),
+                          cwd=cold_root, capture_output=True, text=True, timeout=60)
+    assert seed.returncode == 0, seed
+    entry, = set(heap_store.glob("*/deps_loaded.save.modules")) - saved_preloads
+    shared_heap = entry.with_suffix("")
+    cancel_after_preload(shared_tools, shared_heap=shared_heap)
+    assert entry.is_file() and shared_heap.is_file()
+    retry = subprocess.run(local_command(original, *restore_flags), cwd=cold_root,
+                           capture_output=True, text=True, timeout=60)
+    assert retry.returncode == 0, retry
+    retry_verdict, = [e for e in map(json.loads, retry.stdout.splitlines()) if e["type"] == "verdict"]
+    assert retry_verdict["timings"]["rstdepskb"] > 0, retry_verdict
+
+prefix_root = work / "rejected-prefix"
+shutil.copytree(cold_root / "src", prefix_root / "src")
+shutil.copytree(cold_root / "data", prefix_root / "data")
+# Report the actual HOL parents even when the check-only proof later fails.
+prefix_text = original_text[:original_text.index("Theorem first")] + r"""val _ = (!HolbuildRuntime.on_edit_script_failure) ();
+
+Theorem rejected_prefix: T /\ (T /\ T)
+Proof
+  CONJ_TAC >> FIRST [CONJ_TAC, ACCEPT_TAC TRUTH] >> NO_TAC
+QED
+"""
+source.write_text(prefix_text)
+(prefix_root / source).write_text(prefix_text)
+prefix_table = work / "check-only-deps"
+prefix_plan = plan_document("--check-only", "--plan-deps-out", str(prefix_table))
+prefix_node = next(node for node in prefix_plan["nodes"] if node["target"])
+source.write_text(original_text)
+prefix_run = local_command(prefix_node, "--cone-index-dir", str(cold_cones), "--plan-deps", str(prefix_table),
+                           "--plan-deps-key", prefix_plan["plan_deps_key"], "--tool-cache-dir", str(work / "prefix-tools"))
+prefix_library = prefix_root / "src/LocalLib.sml"
+with subprocess.Popen([*prefix_run, "--control-fd", "0"], cwd=prefix_root, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                      env={**os.environ, "HOLBUILD_CHECKPOINT_TIMING": "1"}) as proc:
+    try:
+        assert select.select([proc.stdout], [], [], 30)[0], "no tool cache request"
+        request = json.loads(proc.stdout.readline())
+        assert request["type"] == "tool_cache_need", request
+        prefix_library.write_bytes(changed_library)
+        response = json.dumps({"type": "tool_cache_ready", "key": request["key"], "found": False})
+        prefix_stdout, prefix_log = proc.communicate(response + "\n", timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+        prefix_library.write_bytes(library_bytes)
+prefix_events = [json.loads(line) for line in prefix_stdout.splitlines()]
+assert proc.returncode == 3 and "library input changed since planning" in prefix_events[-1]["detail"], (prefix_events, prefix_log)
+build_log, = (prefix_root / ".holbuild/logs/current").rglob("TargetTheory/build.log")
+assert "checkpoint kind=failed_prefix" in build_log.read_text()
+assert not list((prefix_root / ".holbuild/checkpoints").rglob("*_failed_prefix.save*"))
+retry = subprocess.run(prefix_run, cwd=prefix_root, capture_output=True, text=True, timeout=60)
+assert retry.returncode == 1, retry
+retry_verdict, = [e for e in map(json.loads, retry.stdout.splitlines()) if e["type"] == "verdict"]
+assert retry_verdict["failure"] == "proof" and retry_verdict["resume_kind"] != "failed_prefix", retry_verdict
 
 plain_table = work / "plain-deps"
 plain_plan = plan_document("--skip-proof-steps", "--plan-deps-out", str(plain_table))

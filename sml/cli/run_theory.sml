@@ -798,19 +798,37 @@ local
                        | Base.Error msg => Base.warn msg | HolbuildFileLock.Error msg => Base.warn msg
               in (retain () before drop ()) handle e => (drop (); raise e) end
             else ()
-          val deps_base = Actions.action_checkpoint_base checkpoint_root action
-          val deps_loaded = Storage.deps_loaded_path deps_base (#deps_key action)
-          fun heap_stamp () = (LocalBuild.file_stamp deps_loaded, Storage.state_ident (Base.checkpoint_ok_path deps_loaded))
-          val original_heap = if warm orelse session orelse not saves then NONE else SOME (heap_stamp ())
-          fun discard_unconfirmed_heap () =
-            case original_heap of
-                SOME stamp =>
-                  if not (!dependencies_confirmed) andalso heap_stamp () <> stamp
-                  then Storage.remove_deps_checkpoint_family deps_base (#deps_key action) deps_loaded
-                  else ()
-              | NONE => ()
+          val discard_unconfirmed =
+            if warm orelse session orelse not (saves andalso Proof.checkpoint_enabled policy) then fn () => ()
+            else
+              let
+                val deps = #deps_key action
+                val base = Actions.action_checkpoint_base checkpoint_root action
+                val deps_loaded = Storage.deps_loaded_path base deps
+                fun changed path =
+                  let
+                    val companions = List.filter (fn file => file <> path)
+                      (HolbuildCheckpointStore.checkpoint_file_paths path)
+                    fun stamp () = (LocalBuild.file_stamp path, map Storage.state_ident companions)
+                    val before_run = stamp ()
+                  in fn () => stamp () <> before_run end
+                fun watch paths =
+                  map (fn path => (path, changed path)) (Base.unique_strings (List.filter (fn path => path <> "") paths))
+                val deps_changed = changed deps_loaded
+                val contexts = watch (map #context_path theorem_checkpoints @
+                                      map #context_path (#declaration_checkpoints checkpoints))
+                val prefixes = watch (map #failed_prefix_path theorem_checkpoints)
+                fun discard () =
+                  let val parent_changed = deps_changed ()
+                  in
+                    if parent_changed orelse List.exists (fn (_, changed) => changed ()) contexts
+                    then Storage.remove_deps_checkpoint_descendants base deps
+                    else List.app (fn (path, changed) => if changed () then Base.remove_checkpoint path else ()) prefixes;
+                    if parent_changed then Base.remove_checkpoint deps_loaded else ()
+                  end
+              in fn () => if !dependencies_confirmed then () else discard () end
           fun finish () =
-            (discard_unconfirmed_heap () handle e => (finish_capture (); raise e)) before finish_capture ()
+            (discard_unconfirmed () handle e => (finish_capture (); raise e)) before finish_capture ()
           val _ = Actions.capture_deps_heap := (not warm andalso preload andalso Proof.saves_progress policy)
           val metadata = (build () handle e => (finish (); raise e)) before finish ()
           val _ = if not warm andalso saves then Proof.remove_failed_prefix_checkpoints theorem_checkpoints else ()
