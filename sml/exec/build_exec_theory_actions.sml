@@ -91,6 +91,7 @@ fun action_checkpoint_base checkpoint_root (action : Base.theory_action) =
   Storage.checkpoint_base_in checkpoint_root (#package action) (#relative_path action)
 
 fun first_scan_failure_log stage = Path.concat (stage, "holbuild-failure-scan/first.log")
+fun scan_log_trailer_offset stage = Path.concat (stage, "holbuild-failure-scan/trailer-offset")
 
 fun action_outputs root ({outputs = {sig_path, sml_path, data_path}, ...} : Base.theory_action) =
   {sig_path = Base.in_root root sig_path, sml_path = Base.in_root root sml_path,
@@ -2158,6 +2159,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                          (Option.mapPartial (fn child => #outcome (!child)) (!running_child))) then "interrupted"
             else "ml_error"
           val summary = if scan_failed () then SOME {reason = reason, failures = rev (!scan_rows)} else NONE
+          val _ = Base.write_text (scan_log_trailer_offset stage) (Position.toString (Storage.file_size build_log))
           val out = TextIO.openAppend build_log
         in
           scan_summary := summary;

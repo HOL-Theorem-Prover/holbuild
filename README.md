@@ -394,8 +394,9 @@ with a block of them (the line `holbuild probe-points:`, the handles, the line
 and upload that log, and the client prints the handles from the logs of the
 targets that ran and of a failed proof; a marked target whose log or block is
 missing fails the build instead of building locally. A worker keeps the first
-16 MiB and last 48 MiB of a log over 64 MiB. The proof timing rows and probe
-handles share a 47 MiB footer limit. The worker fails the marked action if the
+16 MiB and last 48 MiB of a log over 64 MiB, redistributing that space for
+a failure scan to retain the first diagnostic and the scan and proof footer.
+The proof timing rows and probe handles share a 47 MiB footer limit. The worker fails the marked action if the
 footer would exceed that limit. A marked build refuses
 `--no-checkpoint-saves`, `--skip-proof-steps`, the tracing kernel, `--attach`
 and `--detach`, a target that is not pure and a target outside the proof scope, and fails when the analysis of a theory's proofs is unavailable.
@@ -2854,13 +2855,16 @@ The next such build first computes from the record alone the action
 it would send, checking the record's files and directories with `stat` as the
 plan record does, hashing the script, and analysing it again when its hash
 moved. When it can, this fast path uploads the action's spec, script and
-scratch inputs and sends its batch before planning, and follows it at once.
+scratch inputs and sends its batch before planning. It follows the batch
+at once unless failure scanning is enabled, when it first checks the full plan
+against the submitted inputs before streaming scan events.
 Up to four of those files of at most 64 KiB each also ride inline in the
 batch, and the worker takes them from the coordinator instead of the remote
 cache. A coordinator that refuses the batch with a client error, as an older
 one does, gets the batch sent again without them, once. A coordinator too busy
 to take it (429) gets no second send: the build takes the full path.
-For an unmarked build, when the theory's proof fails there and the batch built nothing else, the
+For an unmarked build without failure scanning, when the theory's proof fails
+there and the batch built nothing else, the
 build reports the failure from the record alone, as a local build would,
 without planning or restoring anything; it plans as usual when
 `.holbuild/command-sources` doesn't know the theory yet. The plan, and the

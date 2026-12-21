@@ -482,10 +482,10 @@ fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms
      (case log_inline of SOME hex => ["log-inline=" ^ hex] | NONE => []) @
      (case outputs of SOME json => ["outputs=" ^ json] | NONE => []))
 
-(* A fleet action's build.log goes to the cache whole up to this size.  A
-   longer one goes as its first log_head_bytes, a line saying how much was
-   cut, and its last log_tail_bytes: a multi-GB log is refused by the cache,
-   and a client restores every action log it is given. *)
+(* A fleet action's build.log goes to the cache whole up to this size. A
+   longer one keeps its head and tail, with truncation markers between
+   retained ranges. Scans also reserve space for the primary diagnostic
+   and the scan summary and proof footer. *)
 val log_upload_limit = 64 * 1024 * 1024
 val log_head_bytes = 16 * 1024 * 1024
 val log_tail_bytes = log_upload_limit - log_head_bytes
@@ -527,20 +527,31 @@ fun cone_hint_line bundle (deps : {key : string, stem : string, target : string}
       end
   end
 
-fun write_truncated_log src dst primary_end =
+fun write_truncated_log src dst scan_bounds =
   let
     val total = FS.fileSize src
+    val limit = Position.fromInt log_upload_limit
     val head = Position.fromInt log_head_bytes
     val tail = total - Position.fromInt log_tail_bytes
     val half = Position.fromInt (log_tail_bytes div 2)
+    val ordinary = [(0, head), (tail, total)]
     val ranges =
-      case primary_end of
-          SOME stop =>
-            if head < stop andalso stop < total - half then
-              [(0, head), (Position.max (head, stop - half), stop),
-               (Position.max (stop, total - half), total)]
-            else [(0, head), (tail, total)]
-        | NONE => [(0, head), (tail, total)]
+      case scan_bounds of
+          SOME {primary_end, trailer_start} =>
+            if trailer_start >= tail andalso (primary_end <= head orelse primary_end >= total - half)
+            then ordinary
+            else
+              let
+                val tail_start = Position.max (total - limit, Position.min (trailer_start, total - half))
+                val room = limit - (total - tail_start)
+                val stop = Position.min (primary_end, tail_start)
+                val start = Position.max (0, stop - Position.min (room, half))
+                val head_end = Position.min (head, Position.min (start, room - (stop - start)))
+              in
+                List.filter (fn (first, last) => first < last)
+                  [(0, head_end), (start, stop), (tail_start, total)]
+              end
+        | NONE => ordinary
     val fd = Posix.FileSys.openf (src, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
     val out = BinIO.openOut dst
       handle e => (Posix.IO.close fd; raise e)

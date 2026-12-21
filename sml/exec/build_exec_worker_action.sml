@@ -516,7 +516,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 (Cache.scratch_input_paths := map stage inputs;
                  phases := ("scratchcopyn", LargeInt.fromInt (!copied)) :: !phases))
       end
-    val scan_primary_end = ref NONE
+    val scan_log_bounds = ref NONE
     val run_log = ref NONE
     val run_stream_log = ref NONE
     datatype cone_diagnostic = ConeJournal of string | ConeHints of (int -> int * string option)
@@ -540,7 +540,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
           | HolbuildCacheBackend.Conflict msg => log_failed msg
           | HolbuildCacheBackend.Skipped => log_failed "the cache skipped it"
       end
-    fun upload_log_from capped primary_end path =
+    fun upload_log_from capped scan_bounds path =
       (if not (Checkpoints.file_exists path) then NONE
        else if capped orelse OS.FileSys.fileSize path <= Position.fromInt Diagnostics.log_upload_limit then publish_log path
        else
@@ -548,7 +548,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
             link in its place. *)
          let val upload = Base.temp_near (OS.Path.concat (cache, "action-log"))
          in
-           (Diagnostics.write_truncated_log path upload primary_end; publish_log upload) before Base.remove_file upload
+           (Diagnostics.write_truncated_log path upload scan_bounds; publish_log upload) before Base.remove_file upload
            handle e => (Base.remove_file upload; raise e)
          end)
       handle HolbuildRemoteCache.Unavailable msg => (log_unavailable := SOME msg; log_failed msg)
@@ -608,7 +608,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         let val path = build_log ()
         in
           append_cone_diagnostics path;
-          upload_log_from false (!scan_primary_end) path
+          upload_log_from false (!scan_log_bounds) path
         end
       else NONE
     fun dependency_file (spec : Inputs.action_spec) name =
@@ -1747,9 +1747,13 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         fun validated_child_failure scan status log_path msg =
           let
             val primary = Actions.first_scan_failure_log stage
-            val _ = scan_primary_end :=
-              (if isSome (ProofSetup.scan_failures policy) andalso Checkpoints.file_exists primary
-               then SOME (Checkpoints.file_size primary) else NONE)
+            val trailer = Actions.scan_log_trailer_offset stage
+            val _ = scan_log_bounds :=
+              (if isSome (ProofSetup.scan_failures policy) andalso Checkpoints.file_exists primary andalso
+                  Checkpoints.file_exists trailer
+               then Option.map (fn offset => {primary_end = Checkpoints.file_size primary, trailer_start = offset})
+                      (Position.fromString (Base.read_text trailer))
+               else NONE)
             val (failure, text) =
               if isSome scan
               then (Inputs.ProofFailure, msg)

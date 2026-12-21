@@ -84,24 +84,28 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
         val done = ref []
         val scan_confirmed = ref false
         val {result, logs, seen, misfit} =
-          (HolbuildRemoteExec.while_followed url batch_id (fn () =>
-             let
-               val scan_sources =
-                 if not (isSome (#scan_failures spec)) then NONE
-                 else
-                   let val (({plan, ...}, _, keys), _) = #wait planning ()
-                   in
-                     if isSome (matching_fast_keys (#input_key ready) plan keys) then
-                       (scan_confirmed := true;
-                        SOME (fn key => if key = #input_key ready then SOME (#script ready) else NONE))
-                     else NONE
-                   end
-             in
+          (let
+             val scan_sources =
+               if not (isSome (#scan_failures spec)) then NONE
+               else
+                 (let val (({plan, ...}, _, keys), _) = #wait planning ()
+                  in
+                    if isSome (matching_fast_keys (#input_key ready) plan keys) then
+                      (scan_confirmed := true;
+                       SOME (fn key => if key = #input_key ready then SOME (#script ready) else NONE))
+                    else NONE
+                  end
+                  handle Thread.Interrupt => raise Thread.Interrupt
+                       | e => (HolbuildResubmit.note_decline "planning failed";
+                               ignore (HolbuildRemoteExec.cancel url batch_id);
+                               HolbuildRemoteExec.unregister (); raise e))
+           in
+             HolbuildRemoteExec.while_followed url batch_id (fn () =>
                HolbuildRemoteBuildFollow.collect url batch_id
                  {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore,
-                  scan_sources = scan_sources}
-             end)
-           before ignore (#wait recording ()))
+                  scan_sources = scan_sources})
+             before ignore (#wait recording ())
+           end)
           handle e => (#stop recording (); #stop spans (); drop_ahead (#stop planning); raise e)
         val collected = {result = result, logs = logs, seen = seen, misfit = misfit, done = !done}
         (* Matching recorded inputs let a terminal proof failure report before planning. *)

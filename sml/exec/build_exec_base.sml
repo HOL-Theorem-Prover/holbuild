@@ -343,7 +343,7 @@ val proof_executions_file = "executions"
 val probe_failed_file = "failed"
 val probe_metadata_limit = 16 * 1024 * 1024
 
-(* Worker uploads retain the last 48 MiB, including this entire footer. *)
+(* Worker uploads reserve space for this entire footer, including after a scan. *)
 val proof_log_footer_limit = 47 * 1024 * 1024
 
 val proof_log_footer_overflow = "the proof timing and probe points exceed the retained log tail"

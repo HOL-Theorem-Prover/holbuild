@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -256,52 +257,91 @@ replacement = root / "replacement.sml"
 replacement.write_text(script.replace("first error", "current first error"))
 gate = root / "plan-gate"
 os.mkfifo(gate)
-record = root / "race-command.json"
-env = {
-    **os.environ,
-    "HOLBUILD_TEST_RESUBMIT_PLAN_GATE": str(gate),
-    "HOLBUILD_COMMAND_RECORD": str(record),
-}
-with subprocess.Popen(
-    [
-        "sh",
-        "-c",
-        'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"',
-        "build",
-        "holbuild",
-        "--json",
-        "build",
-        "--probes-may-follow",
-        "--scan-failures",
-        "40",
-        "--remote-exec",
-        fleet,
-        "--remote-only",
-        "ATheory",
-    ],
-    cwd=project,
-    env=env,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    text=True,
-) as process:
-    try:
-        subprocess.run(
-            ["bash", "-c", 'exec 3>"$1"; cp "$2" "$3"', "gate", str(gate), str(replacement), str(source)],
-            check=True,
-            timeout=30,
+
+
+def gated_build(record: Path, change: list[str]) -> tuple[str, str]:
+    env = {
+        **os.environ,
+        "HOLBUILD_TEST_RESUBMIT_PLAN_GATE": str(gate),
+        "HOLBUILD_COMMAND_RECORD": str(record),
+    }
+    with subprocess.Popen(
+        [
+            "sh",
+            "-c",
+            'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"',
+            "build",
+            "holbuild",
+            "--json",
+            "build",
+            "--probes-may-follow",
+            "--scan-failures",
+            "40",
+            "--remote-exec",
+            fleet,
+            "--remote-only",
+            "ATheory",
+        ],
+        cwd=project,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as process:
+        try:
+            subprocess.run(
+                ["bash", "-c", 'exec 3>"$1"; shift; "$@"', "gate", str(gate), *change],
+                check=True,
+                timeout=30,
+            )
+            output, error = process.communicate(timeout=120)
+            assert process.returncode == 1, (output, error)
+            return output, error
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def batch_status(batch_id: str) -> dict:
+    return json.loads(
+        subprocess.check_output(
+            [
+                "curl",
+                "-q",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--config",
+                os.environ["HOLBUILD_REMOTE_EXEC_CURL_CONFIG"],
+                f"{fleet}/v1/batches/{batch_id}",
+            ],
+            text=True,
+            timeout=5,
         )
-        output, error = process.communicate(timeout=120)
-        assert process.returncode == 1, (output, error)
-    finally:
-        if process.poll() is None:
-            process.kill()
+    )
+
+
+record = root / "race-command.json"
+output, error = gated_build(record, ["cp", str(replacement), str(source)])
 race = json.loads(record.read_text())["resubmit_shadow"]
 assert race["state"] == "declined" and race["reason"] == "an edit landed while the check ran", race
 failures = [row for line in output.splitlines() if (row := json.loads(line))["event"] == "proof_failure"]
 assert len(failures) == 3 and "current first error" in failures[0]["error"], failures
 assert not any("stale first error" in row["error"] for row in failures), failures
 print("fast-submission source race: only confirmed replacement reports emitted", flush=True)
+
+
+# Planning can fail after an accepted fast submission. Delay the worker's
+# first proof so a leaked batch would still be running at the assertion.
+source.write_text(script.replace("Theorem first:", "val _ = OS.Process.sleep (Time.fromSeconds 25);\nTheorem first:"))
+record = root / "failed-plan-command.json"
+output, error = gated_build(record, ["rm", str(source)])
+[batch_id] = re.findall(r"holbuild: remote batch ([0-9a-f-]+)", output + error)
+assert json.loads(record.read_text())["resubmit_shadow"]["reason"] == "planning failed", (output, error)
+assert not any(json.loads(line)["event"] == "proof_failure" for line in output.splitlines()), output
+status = batch_status(batch_id)
+assert status["state"] == "cancelled", status
+print("planning failure cancels the already submitted fast batch", flush=True)
 
 
 # A first terminal report has no continuation summary. A printed compiler-like
@@ -354,3 +394,57 @@ assert "theorem: first" in log and "first large-log failure" in log, log[-10000:
 assert log.count("holbuild scanned failure:") == 1 and "second large-log failure" in log, log[-10000:]
 assert log.count("holbuild failure scan stopped: end_of_file") == 1, log[-10000:]
 print("truncated scan log retains first diagnostic and plain-text continuation summary", flush=True)
+
+
+# A marked scan's timing footer can be larger than half of the ordinary
+# retained tail. Seed a large valid execution sidecar, as a long timed
+# script would produce, and check the actual uploaded log.
+timing_row = "holbuild proof-execution\t1\t1\t1000000000000000000\t1000000000000000001\t0\tfinished\n"
+timing_count = 400 * 1024
+source.write_text(
+    source.read_text()
+    + r"""
+val _ =
+  let
+    val config = TextIO.openIn ".holbuild/probe-points"
+    val lines = String.tokens (fn c => c = #"\n") (TextIO.inputAll config)
+    val _ = TextIO.closeIn config
+    val prefix = "points_dir="
+    val dir = String.extract (valOf (List.find (String.isPrefix prefix) lines), size prefix, NONE)
+    val out = TextIO.openAppend (OS.Path.concat (dir, "executions"))
+    val row = "holbuild proof-execution\t1\t1\t1000000000000000000\t1000000000000000001\t0\tfinished\n"
+    val chunk = String.concat (List.tabulate (1024, fn _ => row))
+    fun rows 0 = () | rows n = (TextIO.output (out, chunk); rows (n - 1))
+  in
+    rows 400;
+    TextIO.closeOut out
+  end;
+"""
+)
+marked = holbuild("--json", "build", "--probes-may-follow", *remote_options, capture_output=True)
+assert marked.returncode == 1, (marked.returncode, marked.stderr[-10000:])
+events = [json.loads(line) for line in marked.stdout.splitlines()]
+[verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
+assert verdict["theorem"] == "first" and verdict["scan_stop"] == "end_of_file", verdict
+assert [row["theorem"] for row in verdict["additional_failures"]] == ["second"], verdict
+[batch_id] = {row["batch_id"] for row in events if row["event"] == "proof_failure"}
+[sha] = [row["log_sha256"] for row in batch_status(batch_id)["actions"] if row["log_sha256"]]
+uploaded = subprocess.check_output(
+    [
+        "curl",
+        "-q",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--config",
+        os.environ["HOLBUILD_REMOTE_CACHE_CURL_CONFIG"],
+        f"{cache_url}/cas/{sha}",
+    ],
+    timeout=30,
+)
+assert (24 << 20) < len(timing_row) * timing_count < (47 << 20)
+assert uploaded.count(timing_row.encode()) == timing_count
+assert b"holbuild proof-executions-v1\t" in uploaded and b"holbuild proof-executions-end\n" in uploaded
+assert b"holbuild probe-points:" in uploaded and b"holbuild probe-points-end" in uploaded
+assert len(uploaded) <= (64 << 20) + 512
+print("oversized marked scan retains its entire timing and probe footer", flush=True)
