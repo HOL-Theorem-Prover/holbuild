@@ -7,12 +7,16 @@ import signal
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from queue import Queue
+from threading import Lock
 from time import monotonic, sleep
 from uuid import uuid4
 
-from remote_exec.call_work import CallClaim, ClaimTrace
+from pydantic import TypeAdapter
+
+from remote_exec.call_work import CallClaim, ClaimTrace, PreparationReceipt, PreparationUpdate
 from remote_exec.worker.client import Coordinator
 from remote_exec.worker.preparation import PreparationQueue, PreparationSource
 from remote_exec.worker.preparation_trace import now_us
@@ -20,21 +24,41 @@ from remote_exec.worker.releases import Releases
 from remote_exec.worker.telemetry import check_preparation_env
 
 
-class Receipts(Coordinator):
-    def __init__(self, remote):
-        super().__init__(remote, "test-worker")
-        self.results = Queue()
+@dataclass(frozen=True)
+class _TerminalReport:
+    call_id: str
+    token: str
+    body: str
+    receipt: PreparationReceipt
 
-    def report_preparation(self, call_id, token, update, *, remaining=None):
-        receipt = json.loads(update)["preparation"]
-        if receipt["state"] in ("stopped", "finished"):
-            self.results.put((call_id, receipt))
+
+class Receipts(Coordinator):
+    def __init__(self, remote: str) -> None:
+        super().__init__(remote, "test-worker")
+        self._results: Queue[_TerminalReport] = Queue()
+        self._preparation_update = TypeAdapter(PreparationUpdate)
+        self._terminal_attempts: set[tuple[str, str]] = set()
+        self._receipt_lock = Lock()
+
+    def report_preparation(
+        self, call_id: str, token: str, update: str, *, remaining: float | None = None
+    ) -> bool:
+        receipt = self._preparation_update.validate_json(update).preparation
+        attempt = (call_id, token)
+        with self._receipt_lock:
+            if attempt in self._terminal_attempts:
+                return False
+            if receipt.state in ("stopped", "finished"):
+                self._terminal_attempts.add(attempt)
+                self._results.put(_TerminalReport(call_id, token, update, receipt))
         return True
 
-    def stopped(self, call, reason):
-        call_id, receipt = self.results.get(timeout=10)
-        assert call_id == str(call.call_id) and receipt["reason"] == reason, receipt
-        assert receipt["retained"] == [], receipt
+    def stopped(self, call: CallClaim, reason: str) -> _TerminalReport:
+        report = self._results.get(timeout=10)
+        assert (report.call_id, report.token) == (str(call.call_id), str(call.attempt_token)), report
+        assert report.receipt.state == "stopped" and report.receipt.reason == reason, report
+        assert report.receipt.retained == [], report
+        return report
 
 
 def exercise(binary, remote, project, cache, checkout, offer):
@@ -153,7 +177,8 @@ def exercise(binary, remote, project, cache, checkout, offer):
                 "preparation lease",
             )
             queue.begin(edit())
-            coordinator.stopped(first, "newer_request")
+            report = coordinator.stopped(first, "newer_request")
+            assert not coordinator.report_preparation(report.call_id, report.token, report.body)
             assert index.read_bytes() == checked
 
             foreground = start()
