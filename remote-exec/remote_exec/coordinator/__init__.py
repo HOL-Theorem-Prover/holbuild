@@ -4236,7 +4236,7 @@ class Coordinator:
             action = await self._completion_action(conn, batch_id, input_key, result, built=built)
             completion = _Completion(action)
             if not gave_back:
-                await self._store_result(conn, batch_id, input_key, result)
+                await self._store_result(conn, batch_id, action, result)
             await self._apply_result(conn, batch_id, completion, result, leased, gave_back=gave_back)
             if result.proof_source is not None:
                 await self.calls.record_source(
@@ -4302,10 +4302,15 @@ class Coordinator:
         return action
 
     @staticmethod
-    async def _store_result(conn: AsyncConnection, batch_id: UUID, input_key: str, result: Result) -> None:
+    async def _store_result(
+        conn: AsyncConnection, batch_id: UUID, action: records.CompletingAction, result: Result
+    ) -> None:
         # A failure without a log, such as an interruption, keeps the log an earlier attempt left, the only
         # evidence of why that one failed. A declined claim ran nothing, so it leaves the last attempt's record,
         # which the retry rules read, as it was.
+        timings = result.timings
+        if action.action_class == "build" and result.status in ("built", "cached"):
+            timings = {"rebuilt": int(result.status == "built"), **(timings or {})}
         await conn.execute(
             sql.COMPLETE_ACTION,
             {
@@ -4313,13 +4318,13 @@ class Coordinator:
                 "log": result.log_sha256,
                 "failure": result.failure,
                 "detail": result.detail,
-                "timings": json.dumps(result.timings) if result.timings is not None else None,
+                "timings": json.dumps(timings) if timings is not None else None,
                 "log_inline": result.log_inline,
                 "deps_heap": result.deps_heap,
                 "heap_key": result.heap_key,
                 "outputs": json.dumps(asdict(result.outputs)) if result.outputs is not None else None,
                 "batch_id": batch_id,
-                "input_key": input_key,
+                "input_key": action.input_key,
             },
         )
 

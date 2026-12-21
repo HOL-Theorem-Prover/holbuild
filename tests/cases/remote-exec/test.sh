@@ -1236,44 +1236,61 @@ require_grep 'the deferred parent stopped at the deadline' "$tmpdir/client-cutof
 cmp "$tmpdir/deferred-parent.log" "$project/.holbuild/logs/current/rxk/ATheory/build.log"
 rm "$state/$first.events"
 
-# A parent can execute in the first wave, then be needed again when a
-# deferred theory loses its parent entry. The stopped retry keeps its own log.
-write_cutoff deferred-deadline one "$a2"$'\nTheorem deferred_deadline_thm: T\nProof\n  simp[]\nQED'
-n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
-first=b$((n + 1))
-deferred=b$((n + 2))
-replacement=b$((n + 3))
-{
-  declare -f action_field record_action
-  printf 'state=%q\nfirst=%q\ndeferred=%q\nreplacement=%q\nstopped_sha=%q\n' \
-    "$state" "$first" "$deferred" "$replacement" "$stopped_sha"
-  cat <<'SH'
+# A parent executed in the first wave may be needed again after a cache miss
+# in a deferred wave. Its log survives a retry that stops or is cached.
+for retry in stopped cached; do
+  write_cutoff "deferred-$retry" one "$a2"$'\nTheorem deferred_'"$retry"$'_thm: T\nProof\n  simp[]\nQED'
+  n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+  first=b$((n + 1))
+  deferred=b$((n + 2))
+  replacement=b$((n + 3))
+  {
+    declare -f action_field record_action
+    printf 'state=%q\nfirst=%q\ndeferred=%q\nreplacement=%q\nstopped_sha=%q\nretry=%q\n' \
+      "$state" "$first" "$deferred" "$replacement" "$stopped_sha" "$retry"
+    cat <<'SH'
 set -euo pipefail
 key=$(action_field "$state/$first.batch" rxk:ATheory 2)
 test -n "$key"
 if [[ -f $state/$replacement.batch ]]; then
   test "$(action_field "$state/$replacement.batch" rxk:ATheory 2)" = "$key"
   {
-    record_action "$key" rxk:ATheory cancelled '"deadline"' "$stopped_sha"
+    if [[ $retry == cached ]]; then
+      record_action "$key" rxk:ATheory done null "" '{"rebuilt":0}'
+      key=$(action_field "$state/$replacement.batch" rxk:CTheory 2)
+      test -n "$key"
+      record_action "$key" rxk:BTheory cancelled '"deadline"' ""
+    else
+      record_action "$key" rxk:ATheory cancelled '"deadline"' "$stopped_sha"
+    fi
     printf '%s\n' '{"type":"batch","state":"failed","failure":"deadline: still running after 12 h"}'
   } > "$state/$replacement.events"
   rm "$state/on-submit"
 elif [[ -f $state/$deferred.batch ]]; then
-  test -n "$(action_field "$state/$deferred.batch" rxk:BTheory 2)"
+  test -n "$(action_field "$state/$deferred.batch" rxk:CTheory 2)"
   printf '{"type":"batch","state":"failed","failure":"resubmit: an action is still missing theory %s after 3 attempts"}\n' \
     "$key" > "$state/$deferred.events"
 fi
 SH
-} > "$state/on-submit"
-run client-cutoff-deadline 75 build --remote-exec "$coordinator" --remote-only CTheory
-require_grep 'early cutoff reused 0 of 2 deferred theories' "$tmpdir/client-cutoff-deadline.log"
-require_grep 'resubmitting' "$tmpdir/client-cutoff-deadline.log"
-require_grep 'the deferred parent stopped at the deadline' "$tmpdir/client-cutoff-deadline.log"
-key=$(action_field "$state/$first.batch" rxk:ATheory 2)
-execution_sha=$(result_log_hash "$state/result-$key")
-cmp "$remote_root/cas/$execution_sha" "$project/.holbuild/logs/current/rxk/ATheory/build.log"
-cmp "$tmpdir/deferred-parent.log" "$project/.holbuild/logs/remote/$stopped_sha.log"
-rm "$state/$deferred.events" "$state/$replacement.events"
+  } > "$state/on-submit"
+  cutoff_case="client-cutoff-deadline-$retry"
+  if [[ $retry == cached ]]; then
+    run "$cutoff_case" 75 --json build --remote-exec "$coordinator" --remote-only --probes-may-follow ATheory CTheory
+    require_grep 'remote rxk:ATheory: cached' "$tmpdir/$cutoff_case.log"
+    require_grep '"event":"node_finished".*"target":"ATheory"' "$tmpdir/$cutoff_case.log"
+    require_no_grep '"event":"node_finished".*"target":"ATheory".*"built_remotely":true' "$tmpdir/$cutoff_case.log"
+  else
+    run "$cutoff_case" 75 build --remote-exec "$coordinator" --remote-only CTheory
+    require_grep 'the deferred parent stopped at the deadline' "$tmpdir/$cutoff_case.log"
+    cmp "$tmpdir/deferred-parent.log" "$project/.holbuild/logs/remote/$stopped_sha.log"
+  fi
+  require_grep 'early cutoff reused 0 of [12] deferred theories' "$tmpdir/$cutoff_case.log"
+  require_grep 'resubmitting' "$tmpdir/$cutoff_case.log"
+  key=$(action_field "$state/$first.batch" rxk:ATheory 2)
+  execution_sha=$(result_log_hash "$state/result-$key")
+  cmp "$remote_root/cas/$execution_sha" "$project/.holbuild/logs/current/rxk/ATheory/build.log"
+  rm "$state/$deferred.events" "$state/$replacement.events"
+done
 
 # A marked parent can have its log restored again when the next wave settles.
 project=$tmpdir/client-cutoff-echo

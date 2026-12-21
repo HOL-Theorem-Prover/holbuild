@@ -3608,13 +3608,15 @@ async def test_a_final_failure_without_a_log_gives_its_detail_in_the_batch_failu
 
 
 @pytest.mark.parametrize("parent_status", ["built", "cached"])
+@pytest.mark.parametrize("has_marker", [False, True])
 async def test_missing_parent_in_the_batch_is_requeued(
-    http: httpx.AsyncClient, cache: FakeCache, parent_status: str,
+    http: httpx.AsyncClient, cache: FakeCache, parent_status: str, has_marker: bool,
 ) -> None:
     batch_id = await submit(http, ["a", "b"], [("b", "a")])
     parent = await claim_named(http, "a")
     cache.keys.add(ac_key("a"))
-    parent_result = result("a", parent_status, phase_ms=f"rebuilt:{int(parent_status == 'built')}")
+    fields = {"phase_ms": f"rebuilt:{int(parent_status == 'built')}"} if has_marker else {}
+    parent_result = result("a", parent_status, **fields)
     assert (await complete(http, parent, parent_result)).status_code == 200
     token = await claim_named(http, "b")
 
@@ -3671,7 +3673,7 @@ async def test_requeuing_a_hashless_rebuild_supersedes_the_previous_log(
     batch_id = await submit(http, ["a", "b"], [("b", "a")])
     miss = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
     for built in (result("a", "built", phase_ms="rebuilt:1"),
-                  result("a", "built", phase_ms="rebuilt:1", detail="log upload failed")):
+                  result("a", "built", detail="log upload failed")):
         parent = await claim_named(http, "a")
         cache.keys.add(ac_key("a"))
         assert (await complete(http, parent, built)).status_code == 200
@@ -4334,7 +4336,8 @@ async def test_batch_status_shows_each_actions_phase_timings_and_memory_peaks(ht
     response = await http.get(f"/v1/batches/{batch_id}", headers=CLIENT)
     timings = {a["theory"].removeprefix("pkg:"): a["timings"] for a in response.json()["actions"]}
     assert timings == {
-        "a": {"hydrate": 812, "hol": 1500, "wall": 10, "peak-rss-mb": 900, "anon-cap-mb": 24288, "peak-anon-mb": 1100},
+        "a": {"hydrate": 812, "hol": 1500, "wall": 10, "peak-rss-mb": 900, "anon-cap-mb": 24288, "peak-anon-mb": 1100,
+              "rebuilt": 1},
         "b": None,
     }
 
