@@ -71,6 +71,7 @@ from .models import (
     MAX_LEASE_HOSTS,
     PEER_PROOF_RECEIPT,
     RAN_FAILURES,
+    SCANNED_ACTION_STATUS,
     ActionStatus,
     AheadRead,
     BatchStatus,
@@ -952,7 +953,10 @@ class Coordinator:
             if build_only and batch.check_mark in (call_queries.ACTIVE, call_queries.COLLECTED):
                 return None
             rows = (await conn.execute(sql.CHANGED_ACTIONS, {"batch_id": batch_id, "since": str(since)})).mappings()
-            actions = [ACTION_STATUS.validate_python(dict(row)) for row in rows]
+            actions = [
+                (SCANNED_ACTION_STATUS if row["scan_log"] is not None else ACTION_STATUS).validate_python(dict(row))
+                for row in rows
+            ]
             held: dict[str, records.HeldAction] = {}
             rows = (await conn.execute(sql.HELD_READY_ACTIONS, {"batch_id": batch_id})).mappings()
             for row in rows:
@@ -963,7 +967,10 @@ class Coordinator:
                 rows = (
                     await conn.execute(sql.ACTIONS_OF_KEYS, {"batch_id": batch_id, "keys": sorted(unchanged)})
                 ).mappings()
-                actions.extend(ACTION_STATUS.validate_python(dict(row)) for row in rows)
+                actions.extend(
+                    (SCANNED_ACTION_STATUS if row["scan_log"] is not None else ACTION_STATUS).validate_python(dict(row))
+                    for row in rows
+                )
                 actions.sort(key=lambda action: (action.theory, action.input_key))
             actions = [
                 replace(action, held_by=hold.held_by, held_since=hold.held_since)
@@ -4136,6 +4143,7 @@ class Coordinator:
             sql.KEEP_REVOKED_LOG,
             {
                 "log": result.log_sha256,
+                "scan_log": json.dumps(asdict(result.scan_log)) if result.scan_log is not None else None,
                 "timings": json.dumps(result.timings) if result.timings is not None else None,
                 "deps_heap": result.deps_heap,
                 "heap_key": result.heap_key,
@@ -4314,6 +4322,7 @@ class Coordinator:
             {
                 "failed": result.status == "failed",
                 "log": result.log_sha256,
+                "scan_log": json.dumps(asdict(result.scan_log)) if result.scan_log is not None else None,
                 "failure": result.failure,
                 "detail": result.detail,
                 "timings": json.dumps(result.timings) if result.timings is not None else None,

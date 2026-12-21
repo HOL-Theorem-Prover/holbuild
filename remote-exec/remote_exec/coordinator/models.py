@@ -15,7 +15,7 @@ from .records import ClaimReading, MemoryRetry
 
 from remote_exec.cache import cache_nodes
 from remote_exec.call_work import ClaimTrace
-from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, ProofSource, TheoryOutputs, WorkerKind
+from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, ProofSource, ScanLog, TheoryOutputs, WorkerKind
 
 
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
@@ -182,7 +182,18 @@ class PeerResult:
     proof_receipt: ProofSourceReceipt | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class ScannedActionStatus(ActionStatus):
+    scan_log: Json[ScanLog]
+
+
+@dataclass(frozen=True, kw_only=True)
+class ScannedMarkedActionStatus(MarkedActionStatus):
+    scan_log: Json[ScanLog]
+
+
 ACTION_STATUS = TypeAdapter(MarkedActionStatus | ActionStatus)
+SCANNED_ACTION_STATUS = TypeAdapter(ScannedMarkedActionStatus | ScannedActionStatus)
 
 
 @dataclass(frozen=True)

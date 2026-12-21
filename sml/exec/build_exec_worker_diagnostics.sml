@@ -434,7 +434,7 @@ datatype pending_publication = PendingPrefix | PendingDeps
 
 (* For failures without a log, detail= is the client's only diagnostic. *)
 fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms, phases, peak, log, log_inline, log_error,
-                                          fallback, pending, proof, proof_attempt, toolchain_exact, heap_key, deps_heap, outputs} =
+                                          fallback, pending, proof, proof_attempt, toolchain_exact, heap_key, deps_heap, outputs, scan_log} =
   KV.render
     ([HolbuildBuildExecRemoteClient.action_result_header,
       "spec=" ^ spec_sha256,
@@ -473,6 +473,10 @@ fun result_text (spec_sha256, input_key) {status, failure, memory_cause, wall_ms
      ["wall-ms=" ^ LargeInt.toString wall_ms] @
      (if null phases then [] else ["phase-ms=" ^ phases_text "," ":" phases]) @
      (case log of SOME (sha, bytes) => ["log=" ^ sha ^ " " ^ bytes] | NONE => []) @
+     (case scan_log of
+          SOME {primary_end, trailer_start} =>
+            ["scan-log=" ^ Position.toString primary_end ^ " " ^ Position.toString trailer_start]
+        | NONE => []) @
      (case proof of
           SOME (source, deps) => ["proof-attempt=" ^ proof_attempt, "proof-source=" ^ source ^ " " ^ deps]
         | NONE => []) @
@@ -549,6 +553,26 @@ fun write_truncated_log src dst scan_bounds =
                 [(start, stop), (tail_start, total)]
             end
         | NONE => [(0, head), (tail, total)]
+    fun marker previous start =
+      if start > previous then
+        "\n... [holbuild: truncated " ^ Position.toString (start - previous) ^
+        " bytes of " ^ Position.toString total ^ "-byte build log] ...\n"
+      else ""
+    fun retained original =
+      let
+        fun locate _ _ [] = NONE
+          | locate previous written ((start, stop) :: rest) =
+              let val at = written + Position.fromInt (size (marker previous start))
+              in
+                if original < start then NONE
+                else if original <= stop then SOME (at + original - start)
+                else locate stop (at + stop - start) rest
+              end
+      in locate 0 0 ranges end
+    val scan_log =
+      Option.mapPartial (fn {primary_end, trailer_start} =>
+        Option.map (fn trailer => {primary_end = Option.getOpt (retained primary_end, 0), trailer_start = trailer})
+          (retained trailer_start)) scan_bounds
     val fd = Posix.FileSys.openf (src, Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
     val out = BinIO.openOut dst
       handle e => (Posix.IO.close fd; raise e)
@@ -561,18 +585,15 @@ fun write_truncated_log src dst scan_bounds =
           end
     fun write_ranges _ [] = ()
       | write_ranges previous ((start, stop) :: rest) =
-          (if start > previous then
-             BinIO.output (out, Byte.stringToBytes
-               ("\n... [holbuild: truncated " ^ Position.toString (start - previous) ^
-                " bytes of " ^ Position.toString total ^ "-byte build log] ...\n"))
-           else ();
+          (BinIO.output (out, Byte.stringToBytes (marker previous start));
            ignore (Posix.IO.lseek (fd, start, Posix.IO.SEEK_SET));
            copy (Position.toInt (stop - start));
            write_ranges stop rest)
   in
     (write_ranges 0 ranges;
      BinIO.closeOut out;
-     Posix.IO.close fd)
+     Posix.IO.close fd;
+     scan_log)
     handle e => (BinIO.closeOut out handle _ => (); Posix.IO.close fd handle _ => (); raise e)
   end
 

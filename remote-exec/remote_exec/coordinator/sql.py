@@ -83,7 +83,7 @@ ACTION_COLUMNS = f"""input_key, spec_sha256, theory, state, tier, attempts, inte
        display_timings ->> (display_timings ->> 'proof_lease') AS proof_source,
        {_toolchain_exact_sql} AS toolchain_exact,
        display_timings ->> 'deps_heap' AS deps_heap, display_timings ->> 'heap_key' AS heap_key,
-       display_timings ->> 'outputs' AS outputs,
+       display_timings ->> 'outputs' AS outputs, display_timings ->> 'scan_log' AS scan_log,
        CASE WHEN last_failure = 'memory' AND state IN ('waiting', 'ready', 'running')
             THEN display_timings ->> 'memory_retry' END AS memory_retry"""
 CHANGED_ACTIONS = sa.text(f"""
@@ -715,7 +715,7 @@ FINISH_PEERS = (
     .values(
         state="done", log_sha256=_peer.log, last_failure=None, failure_detail=None, display_log=None, timings=sa.null(),
         display_timings=sa.func.coalesce(r.action_display_timings, _empty_display)
-        .op("-")(postgresql.array(["proof_attempt", "proof_lease", "deps_heap", "heap_key", "outputs"], type_=r.string))
+        .op("-")(postgresql.array(["proof_attempt", "proof_lease", "deps_heap", "heap_key", "outputs", "scan_log"], type_=r.string))
         .op("||")(sa.func.jsonb_strip_nulls(sa.func.jsonb_build_object(
             "proof_attempt", _peer.proof_attempt, "heap_key", _peer.heap_key,
             "outputs", sa.cast(_peer.outputs, postgresql.JSONB()),
@@ -730,9 +730,10 @@ UPDATE actions SET
     log_sha256 = CASE WHEN CAST(:failed AS boolean) THEN COALESCE(:log, log_sha256) ELSE :log END,
     last_failure = :failure, failure_detail = :detail,
     timings = CAST(CAST(:timings AS text) AS jsonb), finished_at = now(), display_log = :log_inline,
-    display_timings = (coalesce(display_timings, '{}'::jsonb) - 'heap_key' - 'outputs') || jsonb_strip_nulls(
-        jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text),
-                           'outputs', CAST(:outputs AS jsonb)))
+    display_timings = (coalesce(CASE WHEN CAST(:failed AS boolean) AND :log IS NULL THEN display_timings
+                                     ELSE display_timings - 'scan_log' END, '{}'::jsonb) - 'heap_key' - 'outputs')
+        || jsonb_strip_nulls(jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text),
+                                                'outputs', CAST(:outputs AS jsonb), 'scan_log', CAST(:scan_log AS jsonb)))
 WHERE batch_id = :batch_id AND input_key = :input_key
 """)
 
@@ -740,11 +741,12 @@ KEEP_REVOKED_LOG = sa.text("""
 UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256),
     display_log = CASE WHEN :log IS NULL THEN display_log END,
     timings = CASE WHEN state = 'cancelled' THEN CAST(CAST(:timings AS text) AS jsonb) ELSE timings END,
-    display_timings = CASE WHEN state = 'cancelled' THEN
-        (coalesce(CASE WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' END, '{}'::jsonb)
+    display_timings = coalesce(CASE WHEN state = 'cancelled' THEN
+        (coalesce(CASE WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' - 'scan_log' END, '{}'::jsonb)
             - 'heap_key')
         || jsonb_strip_nulls(jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text)))
-        WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' END
+        WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' - 'scan_log' END, '{}'::jsonb)
+        || jsonb_strip_nulls(jsonb_build_object('scan_log', CAST(:scan_log AS jsonb)))
 WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec
 """)
 

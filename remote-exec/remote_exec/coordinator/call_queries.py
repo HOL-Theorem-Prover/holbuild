@@ -363,19 +363,23 @@ LOCK_BUILD_SCAN_BATCH = (
     )
     .with_for_update(of=r.batches, key_share=True)
 )
+# Keep the action lookup keyed even when the planner underestimates running actions.
+_scan_action = (
+    sa.select(_build_scan["source"].label("source"), r.action_state)
+    .where(r.action_batch == r.attempt_batch, r.action_key == r.attempt_key)
+    .correlate(r.attempts)
+    .offset(0)
+    .lateral()
+)
 LOCK_BUILD_SCAN_ATTEMPT = (
-    sa.select(r.attempt_key, _build_scan["source"].label("source"))
-    .select_from(
-        r.leases.join(r.attempts, r.attempt_token == r.lease_token).join(
-            r.actions, (r.action_batch == r.attempt_batch) & (r.action_key == r.attempt_key)
-        )
-    )
+    sa.select(r.attempt_key, _scan_action.c.source)
+    .select_from(r.leases.join(r.attempts, r.attempt_token == r.lease_token).join(_scan_action, sa.true()))
     .where(
         r.lease_batch == _id,
         r.lease_token == _token,
         r.lease_expiry > sa.func.now(),
         r.attempt_class == "build",
-        r.action_state == "running",
+        _scan_action.c.state == "running",
     )
     .with_for_update(of=r.leases)
 )

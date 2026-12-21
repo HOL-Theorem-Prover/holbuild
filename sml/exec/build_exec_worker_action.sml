@@ -517,6 +517,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                  phases := ("scratchcopyn", LargeInt.fromInt (!copied)) :: !phases))
       end
     val scan_log_bounds = ref NONE
+    val uploaded_scan_log = ref NONE
     val run_log = ref NONE
     val run_stream_log = ref NONE
     datatype cone_diagnostic = ConeJournal of string | ConeHints of (int -> int * string option)
@@ -541,16 +542,24 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
           | HolbuildCacheBackend.Skipped => log_failed "the cache skipped it"
       end
     fun upload_log_from capped scan_bounds path =
-      (if not (Checkpoints.file_exists path) then NONE
-       else if capped orelse OS.FileSys.fileSize path <= Position.fromInt Diagnostics.log_upload_limit then publish_log path
-       else
-         (* Staged outside the root, where the child could have put a
-            link in its place. *)
-         let val upload = Base.temp_near (OS.Path.concat (cache, "action-log"))
-         in
-           (Diagnostics.write_truncated_log path upload scan_bounds; publish_log upload) before Base.remove_file upload
-           handle e => (Base.remove_file upload; raise e)
-         end)
+      let
+        val _ = uploaded_scan_log := NONE
+        fun publish path bounds =
+          let val log = publish_log path
+          in if isSome log then uploaded_scan_log := bounds else (); log end
+      in
+        if not (Checkpoints.file_exists path) then NONE
+        else if capped orelse OS.FileSys.fileSize path <= Position.fromInt Diagnostics.log_upload_limit then
+          publish path scan_bounds
+        else
+          (* Staged outside the root, where the child could have put a
+             link in its place. *)
+          let val upload = Base.temp_near (OS.Path.concat (cache, "action-log"))
+          in
+            (publish upload (Diagnostics.write_truncated_log path upload scan_bounds)) before Base.remove_file upload
+            handle e => (Base.remove_file upload; raise e)
+          end
+      end
       handle HolbuildRemoteCache.Unavailable msg => (log_unavailable := SOME msg; log_failed msg)
            | e => log_failed (General.exnMessage e)
     fun log_failure_kind () =
@@ -728,7 +737,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
              fallback = !fallback, pending = pending,
              proof = proof, toolchain_exact = toolchain_exact,
              proof_attempt = attempt_id, heap_key = !result_heap_key,
-             deps_heap = !launched_deps_heap, outputs = if isSome failure then NONE else !outputs}
+             deps_heap = !launched_deps_heap, outputs = if isSome failure then NONE else !outputs,
+             scan_log = if isSome log andalso isSome failure then !uploaded_scan_log else NONE}
       in
         (case failure of
              SOME (_, msg) => HolbuildStatus.message_stderr ("holbuild: exec-action failed: " ^ msg ^ "\n")
@@ -1999,7 +2009,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 fun report snapshot =
                   let
                     val capped = Checkpoints.file_size log > Position.fromInt Diagnostics.log_upload_limit
-                    val _ = if capped then Diagnostics.write_truncated_log log snapshot NONE else Base.copy_binary log snapshot
+                    val _ = if capped then ignore (Diagnostics.write_truncated_log log snapshot NONE) else Base.copy_binary log snapshot
                     val _ = append_to_log snapshot ("holbuild: exec-action failed: " ^ msg)
                     val _ = append_cone_diagnostics snapshot
                   in

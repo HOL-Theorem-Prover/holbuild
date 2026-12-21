@@ -111,7 +111,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
         (* Matching recorded inputs let a terminal proof failure report before planning. *)
         val _ =
           case result of
-              (HolbuildRemoteExec.Failed (reason, [{input_key, kind, log_sha256 = SOME sha, ...}]),
+              (HolbuildRemoteExec.Failed (reason, [{input_key, kind, log_sha256 = SOME sha, scan_log, ...}]),
                progress as {built = 0, ...}) =>
                 (* A source the cone check rehashed may differ from
                    what .holbuild/command-sources holds, as when it went
@@ -128,7 +128,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                     val error =
                       HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
                         WorkerInputs.spec_proof_failure project spec (#script ready) (fn () => #1 (#wait spans ()))
-                          {kind = kind, log_sha256 = sha})
+                          {kind = kind, log_sha256 = sha, scan_log = scan_log})
                       handle Thread.Interrupt => raise Thread.Interrupt | _ => NONE
                     val package = #package spec
                     val path = #path (#source spec)

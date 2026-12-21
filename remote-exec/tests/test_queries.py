@@ -679,7 +679,7 @@ STATEMENTS = [
     Statement(r.INSERT_BATCH_ACTIONS, batch_action_params, 2_000),
     Statement(r.INSERT_BATCH_EDGES, batch_edge_params, 2_000),
     # changes
-    Statement("SELECT state, failure, CAST(pg_snapshot_xmin", lambda f: {"id": f.fresh}, 100),
+    Statement("SELECT state, failure, check_mark, CAST(pg_snapshot_xmin", lambda f: {"id": f.fresh}, 100),
     # claims of run actions
     Statement(
         "SELECT EXISTS (SELECT 1 FROM actions WHERE state = 'ready' AND class = 'run'",
@@ -709,7 +709,7 @@ STATEMENTS = [
     Statement("DELETE FROM leases WHERE attempt_token = :token RETURNING input_key", lambda f: {"token": f.token}, 100),
     Statement(
         sql.KEEP_REVOKED_LOG,
-        lambda f: {**lease(f), "log": "b" * 64, "spec": "s", "timings": None, "deps_heap": None, "heap_key": None},
+        lambda f: {**lease(f), "log": "b" * 64, "spec": "s", "scan_log": None, "timings": None, "deps_heap": None, "heap_key": None},
         10_000,
     ),
     Statement(
@@ -721,7 +721,7 @@ STATEMENTS = [
     Statement(
         sql.COMPLETE_ACTION,
         lambda f: {**lease(f), "failed": False, "log": "log", "failure": None, "detail": None, "timings": json.dumps({"total": 1.0}),
-                   "log_inline": None, "deps_heap": "remote", "heap_key": "d" * 64, "outputs": None},
+                   "log_inline": None, "scan_log": None, "deps_heap": "remote", "heap_key": "d" * 64, "outputs": None},
         10_000,
     ),
     Statement("UPDATE actions SET tier = 'high'", lease, 10_000),

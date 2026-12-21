@@ -17,8 +17,10 @@ datatype attempt = Ok of string | Refused of {reason : string, http_status : int
 
 (* A final action failure and its worker log, when one was uploaded.  THEORY
    is the action's `package:theory`, as the coordinator names it. *)
+type scan_log = {primary_end : int, trailer_start : int}
+
 type action_failure = {input_key : string, theory : string, kind : string, log_sha256 : string option,
-                       spec_sha256 : string option}
+                       scan_log : scan_log option}
 
 datatype outcome = Done
                  | Failed of string * action_failure list
@@ -440,7 +442,7 @@ fun keep_inline_log sha hex =
 
 (* Follows a batch's event stream until the batch finishes, printing state
    changes and new memory retries, and passing on_change the input key, the
-   new state, last failure, log hash, failure detail and failed spec hash, if any, of each.
+   new state, last failure, log hash, failure detail and retained scan log boundaries, if any, of each.
    A failed action's log its event carries (log_inline) goes into the local
    blob store first, so a report of the failure needn't fetch it.  A stream
    that breaks (the connection drops,
@@ -453,7 +455,7 @@ fun keep_inline_log sha hex =
    on a quiet stream, so a proxy doesn't close a healthy one for being
    idle.  The coordinator ends a batch at its deadline, so this ends too.  A failed
    batch comes with the action whose proof failed, when one did. *)
-fun follow_with_scan report_events scan_sources url batch_id (on_change : string * string * string option * string option * string option * string option -> unit)
+fun follow_with_scan report_events scan_sources url batch_id (on_change : string * string * string option * string option * string option * scan_log option -> unit)
     : outcome * progress =
   let
     val followed_at = Time.now ()
@@ -482,16 +484,16 @@ fun follow_with_scan report_events scan_sources url batch_id (on_change : string
       end
     (* An action the deadline stopped failed with its batch. *)
     fun failed_actions include_deadline =
-      ordered_actions (fn (key, (state, kind, log, spec)) =>
+      ordered_actions (fn (key, (state, kind, log, scan_log)) =>
         if state = "failed" orelse (include_deadline andalso state = "cancelled" andalso kind = SOME "deadline") then
-          SOME {input_key = key, theory = name key, kind = Option.getOpt (kind, "internal"), log_sha256 = log, spec_sha256 = spec}
+          SOME {input_key = key, theory = name key, kind = Option.getOpt (kind, "internal"), log_sha256 = log, scan_log = scan_log}
         else NONE)
     (* An action stopped by a cancel, or by the batch deadline before a cancel
        ended the batch, with the log its worker uploaded as it stopped it:
        what it printed up to then.  After an earlier attempt failed, the log
        may be that attempt's, if the stopped one uploaded none. *)
-    fun stopped_action (key, ("cancelled", kind, log as SOME _, spec)) =
-          let fun action kind = SOME {input_key = key, theory = name key, kind = kind, log_sha256 = log, spec_sha256 = spec}
+    fun stopped_action (key, ("cancelled", kind, log as SOME _, scan_log)) =
+          let fun action kind = SOME {input_key = key, theory = name key, kind = kind, log_sha256 = log, scan_log = scan_log}
           in
             case kind of
                 NONE => action "cancelled"
@@ -562,8 +564,16 @@ fun follow_with_scan report_events scan_sources url batch_id (on_change : string
               val log = json_string_field "log_sha256" line
               val previous = Binarymap.peek (!states, key)
               val state_changed = Option.map (fn (_, (s, _, _, _), _) => s) previous <> SOME state
-              val spec = if state = "failed" orelse state = "cancelled" then json_string_field "spec_sha256" line else NONE
-              val status = (state, failure, log, spec)
+              val scan_log =
+                if state <> "failed" andalso state <> "cancelled" then NONE
+                else case (json_int_field "primary_end" line, json_int_field "trailer_start" line) of
+                    (SOME primary, SOME trailer) =>
+                      if primary >= 0 andalso primary <= trailer then
+                        (SOME {primary_end = LargeInt.toInt primary, trailer_start = LargeInt.toInt trailer}
+                         handle Overflow => NONE)
+                      else NONE
+                  | _ => NONE
+              val status = (state, failure, log, scan_log)
               val detail = json_string_field "failure_detail" line
               val attempts = json_int_field "attempts" line
               val _ = if state = "running" orelse Option.getOpt (attempts, 0) > 0
@@ -595,7 +605,7 @@ fun follow_with_scan report_events scan_sources url batch_id (on_change : string
                  (case (state, log, json_string_field "log_inline" line) of
                       ("failed", SOME sha, SOME hex) => keep_inline_log sha hex
                     | _ => ());
-                 on_change (key, state, failure, log, detail, spec));
+                 on_change (key, state, failure, log, detail, scan_log));
               let
                 val heap_line = (state, Option.getOpt (json_string_field "deps_heap" line, "unknown"))
                 val last = Binarymap.peek (!heap_lines, key)

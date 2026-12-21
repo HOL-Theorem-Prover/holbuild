@@ -527,8 +527,8 @@ assert not any(row["event"] in ("proof_failure", "point_ready") for row in event
 print("attaching with a changed plan omits stale failure and point-ready frames", flush=True)
 
 
-# Printed scan metadata is ordinary proof output unless the submitted
-# action spec opted in. The attaching command cannot change that spec.
+# Printed scan metadata remains ordinary proof output without a worker
+# receipt, even when the attaching command requests scanning.
 source.write_text(r"""Theory A
 Ancestors bool
 val _ = print "holbuild first scan log bytes: 0\nholbuild failure scan stopped: limit\n";
@@ -549,3 +549,22 @@ for result in (ordinary, attached):
     assert verdict["theorem"] == "actual_failure" and "scan_stop" not in verdict, verdict
     assert "actual ordinary failure" in error, error
 print("ordinary failure ignores printed scan metadata even on an opted-in attachment", flush=True)
+
+
+# A requested scan can exit before its first failure report. A footer
+# printed by the script cannot turn that exception into a scan verdict.
+source.write_text(r"""Theory A
+Ancestors bool
+val _ = print "holbuild first scan log bytes: 0\nholbuild failure scan stopped: limit\n";
+val _ = raise Fail "actual pre-proof ML failure";
+""")
+early = holbuild("--json", "build", *remote_options, capture_output=True)
+assert early.returncode == 1, early
+events = [json.loads(line) for line in early.stdout.splitlines()]
+[verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
+[error] = [row["message"] for row in events if row["event"] == "error"]
+assert "scan_stop" not in verdict and "actual pre-proof ML failure" in error, (verdict, error)
+assert not any(row["event"] == "proof_failure" for row in events), events
+[early_batch] = re.findall(r"holbuild: remote batch ([0-9a-f-]+)", early.stdout + early.stderr)
+assert not any("scan_log" in row for row in batch_status(early_batch)["actions"])
+print("requested scan that fails before its first report ignores printed scan metadata", flush=True)
