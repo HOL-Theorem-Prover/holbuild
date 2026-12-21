@@ -178,7 +178,7 @@ struct
       val package_paths = List.concat (map (fn pkg =>
         (#package_root pkg, pkg) :: (case #extra_output_root pkg of NONE => [] | SOME dir => [(dir, pkg)])) packages)
       val checkout_paths = map (fn pkg => (#source_root pkg, pkg)) packages
-      val physical_checkout_paths = map (fn (dir, pkg) => (physical dir, pkg)) checkout_paths
+      val materialization_paths = checkout_paths @ map (fn (dir, pkg) => (physical dir, pkg)) checkout_paths
       fun within dir path = dir = path orelse String.isPrefix (if dir = "/" then dir else dir ^ "/") path
       fun owners candidates path =
         let
@@ -194,9 +194,11 @@ struct
               SOME pkg => SOME pkg
             | NONE => Option.map #1 (List.getItem matches)
         end
-      fun materialization_owners path = owners checkout_paths path @ owners physical_checkout_paths path
-      val checkout_mounts = Binaryset.addList (Binaryset.empty String.compare,
-        List.mapPartial (fn (dir, pkg) => if isSome (#checkout pkg) then SOME dir else NONE) checkout_paths)
+      fun materialization_owners path = owners materialization_paths path
+      val mount_paths = List.mapPartial (fn (dir, pkg) =>
+        if isSome (#checkout pkg) then SOME dir else NONE) checkout_paths
+      val checkout_mounts = Binaryset.addList (Binaryset.empty String.compare, mount_paths)
+      val checkout_parents = Binaryset.addList (Binaryset.empty String.compare, map Path.dir mount_paths)
       val shared_checkout_dirs = map (fn (_, {git, rev, ...}) =>
         physical (HolbuildGitCache.checkout_path {git = git, rev = rev})) git_deps
       val shared_checkouts = Binaryset.addList (Binaryset.empty String.compare, shared_checkout_dirs)
@@ -216,32 +218,35 @@ struct
           val resolved = OS.FileSys.fullPath path
           val toolchain = Option.getOpt (Option.map Descriptor.is_toolchain_path encoded, false)
           fun record hidden path paths = if hidden then paths else path :: paths
-          (* Resolve each link's target before its remaining path, preserving
-             where '..' actually traverses after links. A managed checkout
-             mount's target prefix is supplied by checkout materialization. *)
           fun exposed_checkout hidden path = not hidden andalso Binaryset.member (shared_checkouts, path)
-          fun walk _ _ dir [] state = (dir, state)
-            | walk seen hidden dir (arc :: rest) (hops, nonportable) =
-                if arc = "" orelse arc = "." then walk seen hidden dir rest (hops, nonportable)
-                else if arc = ".." then walk seen hidden (Path.dir dir) rest
+          (* Follow symlink targets first so '..' uses the resolved directory.
+             Keep a linked mount parent's lexical path for its immediate child. *)
+          fun walk _ _ _ dir [] state = (dir, state)
+            | walk seen hidden mount_parent dir (arc :: rest) (hops, nonportable) =
+                if arc = "" orelse arc = "." then walk seen hidden mount_parent dir rest (hops, nonportable)
+                else if arc = ".." then walk seen hidden NONE (Path.dir dir) rest
                   (record hidden dir hops, nonportable orelse exposed_checkout hidden dir)
                 else
                   let val here = Path.concat (dir, arc)
                   in
                     case read_link here of
-                        NONE => walk seen hidden here rest (hops, nonportable orelse exposed_checkout hidden here)
+                        NONE => walk seen hidden NONE here rest (hops, nonportable orelse exposed_checkout hidden here)
                       | SOME target =>
                           if Binaryset.member (seen, here) then raise LinkCycle
                           else
                             let
                               val {isAbs, arcs, ...} = Path.fromString target
-                              val mount = Binaryset.member (checkout_mounts, here)
+                              val mount_path = case mount_parent of NONE => here | SOME parent => Path.concat (parent, arc)
+                              val mount = Binaryset.member (checkout_mounts, mount_path)
                               val host = within here root orelse (toolchain andalso within here holdir)
                               val nonportable = nonportable orelse (isAbs andalso not (hidden orelse mount orelse host))
                               val (next, (visited, nonportable)) =
-                                walk (Binaryset.add (seen, here)) (hidden orelse mount orelse host)
+                                walk (Binaryset.add (seen, here)) (hidden orelse mount orelse host) NONE
                                   (if isAbs then "/" else dir) arcs (record hidden here hops, nonportable)
-                            in walk seen hidden next rest (record (hidden orelse host) next visited, nonportable) end
+                              val mount_parent = if Binaryset.member (checkout_parents, here) then SOME here else NONE
+                            in
+                              walk seen hidden mount_parent next rest (record (hidden orelse host) next visited, nonportable)
+                            end
                   end
           fun known hop =
             within hop root orelse within hop holdir orelse
@@ -252,7 +257,7 @@ struct
           else
             let
               val (final, (hops, nonportable)) =
-                walk (Binaryset.empty String.compare) false "/" (#arcs (Path.fromString path)) ([], false)
+                walk (Binaryset.empty String.compare) false NONE "/" (#arcs (Path.fromString path)) ([], false)
               val route = path :: final :: hops
             in (route, final = resolved andalso (toolchain orelse (not nonportable andalso List.all known route))) end
         end handle OS.SysErr _ => ([], false) | LinkCycle => ([], false)

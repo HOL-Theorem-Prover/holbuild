@@ -376,6 +376,16 @@ assert descriptors["RelativeCacheAliasTheory"] is None, "relative alias bypasses
 assert descriptors["RoundTripAliasTheory"] is None, "cache alias hides an out-of-root override"
 PYTEST
 
+link_hol_toolchain_cache "$dep/cache"
+(cd "$project" && HOLBUILD_CACHE=$dep/cache "$HOLBUILD_BIN" plan --json RetrievedTheory OverrideAliasTheory) \
+  > "$store/override-cache.json"
+
+mv "$project/.holbuild/src" "$project/.holbuild/checkouts"
+ln -s checkouts "$project/.holbuild/src"
+ln -sf ../.holbuild/checkouts/retrieved/src/input.txt "$project/src/RelativeCacheAlias.txt"
+(cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json \
+  RetrievedTheory CheckoutAliasTheory RelativeCacheAliasTheory) > "$store/symlinked-mount.json"
+
 cat >> "$project/holproject.toml" <<'TOML'
 
 [[generate]]
@@ -384,12 +394,22 @@ command = ["false"]
 outputs = ["src/UnusedScript.sml"]
 TOML
 (cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json RetrievedTheory) > "$store/generator.json"
-python3 - "$store/generator.json" <<'PYTEST'
+python3 - "$store" <<'PYTEST'
 from machine_plan import load_plan
 from pathlib import Path
 import sys
 
-plan = load_plan(Path(sys.argv[1]).read_bytes())
-node = next(node for node in plan["nodes"] if node["id"] == "RetrievedTheory")
-assert f'\nG\x01{plan["plan_deps_key"]}\n' in node["descriptor"]
+store = Path(sys.argv[1])
+missing = []
+for layout, requested, excluded in (
+    ("generator", ("RetrievedTheory",), ()),
+    ("override-cache", ("RetrievedTheory",), ("OverrideAliasTheory",)),
+    ("symlinked-mount", ("RetrievedTheory", "CheckoutAliasTheory"), ("RelativeCacheAliasTheory",)),
+):
+    plan = load_plan((store / f"{layout}.json").read_bytes())
+    descriptors = {node["id"]: node["descriptor"] for node in plan["nodes"]}
+    checkout_row = f'\nG\x01{plan["plan_deps_key"]}\n'
+    missing.extend(f"{layout}/{target}" for target in requested if checkout_row not in (descriptors[target] or ""))
+    assert all(descriptors[target] is None for target in excluded), layout
+assert not missing, missing
 PYTEST
