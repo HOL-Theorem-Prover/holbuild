@@ -305,6 +305,10 @@ missing = run_cold(missing_node, "--plan-deps", str(missing_table), "--load-inde
                    "--force=theory", "--session-checkpoints", str(work / "missing-output-session"),
                    flags=missing_flags, expected=1)
 assert missing[-1]["kind"] == "proof" and "did not produce declared extra output" in missing[-1]["detail"], missing
+code, events, log = run_saved(missing_node, "--session-checkpoints", str(work / "missing-output-session"),
+                              "--load-index", str(missing_loads), cone_receipt=cold_receipt, cwd=cold_root)
+assert code == 1 and events[-2]["type"] == "verdict" and events[-2]["ok"], (events, log)
+assert events[-1]["kind"] == "proof" and "did not produce declared extra output" in events[-1]["detail"], events
 source.write_text(original_text)
 (cold_root / source).write_text(original_text)
 

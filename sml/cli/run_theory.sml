@@ -807,7 +807,7 @@ local
                      | _ => false
                  val failure =
                    case !verdict of
-                       PassingVerdict => if not warm andalso missing_output then Failure.ScriptFailure else Failure.PublishFailure
+                       PassingVerdict => if missing_output then Failure.ScriptFailure else Failure.PublishFailure
                      | FailingVerdict cause => cause
                      | AwaitingVerdict =>
                          if warm andalso not (!validated) then missing_state detail
