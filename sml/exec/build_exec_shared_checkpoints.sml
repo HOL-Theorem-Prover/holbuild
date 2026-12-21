@@ -1411,7 +1411,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
       (Base.warn ("the cache lost blob " ^ sha ^ " of shared entry " ^ key);
        stale := key :: !stale; missing := sha :: !missing)
     val no_files = {heap = NONE, files = []}
-    fun wipe () = (stop (); Base.remove_tree checkpoint_root)
+    fun wipe () = (stop (); CheckpointStorage.remove_checkpoint_tree false checkpoint_root)
     fun place heap (sha, dst) =
       if keep (dst, sha) then (Stats.local_hits Stats.Blob 1; add_restore_step "rsthitn" 1)
       else place_shared_blob remote store heap {sha = sha, dst = dst, save = true}
@@ -1919,7 +1919,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
        | e => (Base.warn ("shared checkpoint restore failed: " ^ General.exnMessage e);
                shared_heap_line "lookup" (#theory ctx) (#heap_key ctx)
                  (case e of HolbuildRemoteCache.Unavailable _ => "unavailable" | _ => "error");
-               stop (); Base.remove_tree (#checkpoint_root ctx); nothing_restored)
+               stop (); CheckpointStorage.remove_checkpoint_tree false (#checkpoint_root ctx); nothing_restored)
 
 val restore_shared_checkpoints = restore_shared_checkpoints_with_preload (fn _ => false) (fn () => ()) NONE
 
