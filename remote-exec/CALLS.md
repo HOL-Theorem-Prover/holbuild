@@ -172,7 +172,7 @@ the reason and ends the hold without leasing work.
 
 The `preparation` object reports `state`, `worker_seconds`, `reason` and
 `retained`. Its state is `none`, `queued`, `running`, `finished` or
-`stopped`. The worker offers preparation with holbuild 0.15.91 and later
+`stopped`. The worker offers preparation with holbuild 0.15.92 and later
 drivers, which participate in the shared memory handoff. A preparation that
 exceeds the worker's process-tree anonymous memory cap stops with reason
 `memory_cap`. The worker also stops preparation at the request's wall deadline

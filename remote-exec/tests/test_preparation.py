@@ -386,9 +386,11 @@ def test_ordinary_preclaim_rechecks_when_the_preparation_disappears_between_samp
     assert after_release and time.monotonic() - began < 0.1
 
 
+@pytest.mark.parametrize("version", ["0.15.90", "0.15.91"])
 def test_legacy_driver_has_no_preparation_to_wait_for(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
+    version: str,
 ) -> None:
     h = preparation_host
     monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
@@ -398,7 +400,7 @@ def test_legacy_driver_has_no_preparation_to_wait_for(
     loop.start(h.releases)
     wait_for_file(h.started)
     began = time.monotonic()
-    with legacy_preparation_wait("0.15.90", str(h.memory.dir), loop.coordinator.drain):
+    with legacy_preparation_wait(version, str(h.memory.dir), loop.coordinator.drain):
         assert time.monotonic() - began < 0.1
         assert h.lease_free()
         assert h.terminal(claim)["reason"] == "memory"

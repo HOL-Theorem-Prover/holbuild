@@ -20,7 +20,7 @@ from remote_exec.worker.telemetry import HostReport, HostTelemetry
 from worker_host import GIB, Host
 from worker_server import Server
 
-VERSION = "0.15.91"
+VERSION = "0.15.92"
 SOURCE = "1" * 64
 SAVED = "2" * 64
 

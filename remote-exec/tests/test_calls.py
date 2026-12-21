@@ -2887,6 +2887,7 @@ def set_up_edit_tail(monkeypatch: pytest.MonkeyPatch, tail: Path, claim: CallCla
         ("0.15.89", "true", False, False, ""),
         ("0.15.90", "true", True, False, ""),
         ("0.15.91", "true", True, False, ""),
+        ("0.15.92", "true", True, False, ""),
         ("0.15.89", "", False, True, ""),
         ("0.15.89", "true", False, True, ""),
         ("0.15.90", "", True, True, ""),
@@ -2947,7 +2948,7 @@ async def test_edit_worker_reserves_memory_before_relaying_result(
     stop_tail = tmp_path / "stop-tail"
     action_lock = tmp_path / "action.lock"
     monkeypatch.setenv("HOLBUILD_REMOTE_EDIT_PREPARATION", "1")
-    monkeypatch.setenv("HOLBUILD_TEST_CALL_PREPARATION", "1" if version == "0.15.91" else "")
+    monkeypatch.setenv("HOLBUILD_TEST_CALL_PREPARATION", "1" if version == "0.15.92" else "")
     if handoff:
         set_up_edit_tail(monkeypatch, tail, claim, digest, handoff)
     if version != "0.15.78":
