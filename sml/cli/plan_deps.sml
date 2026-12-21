@@ -197,6 +197,9 @@ struct
       fun materialization_owners path = owners checkout_paths path @ owners physical_checkout_paths path
       val checkout_mounts = Binaryset.addList (Binaryset.empty String.compare,
         List.mapPartial (fn (dir, pkg) => if isSome (#checkout pkg) then SOME dir else NONE) checkout_paths)
+      val shared_checkout_dirs = map (fn (_, {git, rev, ...}) =>
+        physical (HolbuildGitCache.checkout_path {git = git, rev = rev})) git_deps
+      val shared_checkouts = Binaryset.addList (Binaryset.empty String.compare, shared_checkout_dirs)
       val links = ref (dict ())
       fun read_link path =
         case Binarymap.peek (!links, path) of
@@ -216,15 +219,17 @@ struct
           (* Resolve each link's target before its remaining path, preserving
              where '..' actually traverses after links. A managed checkout
              mount's target prefix is supplied by checkout materialization. *)
+          fun exposed_checkout hidden path = not hidden andalso Binaryset.member (shared_checkouts, path)
           fun walk _ _ dir [] state = (dir, state)
-            | walk seen hidden dir (arc :: rest) (hops, absolute_link) =
-                if arc = "" orelse arc = "." then walk seen hidden dir rest (hops, absolute_link)
-                else if arc = ".." then walk seen hidden (Path.dir dir) rest (record hidden dir hops, absolute_link)
+            | walk seen hidden dir (arc :: rest) (hops, nonportable) =
+                if arc = "" orelse arc = "." then walk seen hidden dir rest (hops, nonportable)
+                else if arc = ".." then walk seen hidden (Path.dir dir) rest
+                  (record hidden dir hops, nonportable orelse exposed_checkout hidden dir)
                 else
                   let val here = Path.concat (dir, arc)
                   in
                     case read_link here of
-                        NONE => walk seen hidden here rest (hops, absolute_link)
+                        NONE => walk seen hidden here rest (hops, nonportable orelse exposed_checkout hidden here)
                       | SOME target =>
                           if Binaryset.member (seen, here) then raise LinkCycle
                           else
@@ -232,23 +237,24 @@ struct
                               val {isAbs, arcs, ...} = Path.fromString target
                               val mount = Binaryset.member (checkout_mounts, here)
                               val host = within here root orelse (toolchain andalso within here holdir)
-                              val absolute_link = absolute_link orelse (isAbs andalso not (hidden orelse mount orelse host))
-                              val (next, (visited, absolute_link)) =
+                              val nonportable = nonportable orelse (isAbs andalso not (hidden orelse mount orelse host))
+                              val (next, (visited, nonportable)) =
                                 walk (Binaryset.add (seen, here)) (hidden orelse mount orelse host)
-                                  (if isAbs then "/" else dir) arcs (record hidden here hops, absolute_link)
-                            in walk seen hidden next rest (record (hidden orelse host) next visited, absolute_link) end
+                                  (if isAbs then "/" else dir) arcs (record hidden here hops, nonportable)
+                            in walk seen hidden next rest (record (hidden orelse host) next visited, nonportable) end
                   end
           fun known hop =
             within hop root orelse within hop holdir orelse
             not (null (materialization_owners hop)) orelse isSome (encode hop)
         in
-          if path = resolved then ([path], true)
+          if path = resolved then
+            ([path], toolchain orelse not (List.exists (fn dir => within dir path) shared_checkout_dirs))
           else
             let
-              val (final, (hops, absolute_link)) =
+              val (final, (hops, nonportable)) =
                 walk (Binaryset.empty String.compare) false "/" (#arcs (Path.fromString path)) ([], false)
               val route = path :: final :: hops
-            in (route, final = resolved andalso (toolchain orelse (not absolute_link andalso List.all known route))) end
+            in (route, final = resolved andalso (toolchain orelse (not nonportable andalso List.all known route))) end
         end handle OS.SysErr _ => ([], false) | LinkCycle => ([], false)
       fun node_checkout node = Array.sub (portable, Plan.plan_node_id plan node)
       fun row node =
