@@ -423,6 +423,22 @@ local
       val _ = OS.FileSys.mkDir temporary
     in (run temporary before Base.remove_tree temporary) handle e => (Base.remove_tree temporary; raise e) end
 
+  fun with_checkpoint_attempt attempt capture retain run =
+    let
+      val _ = Actions.capture_deps_heap := capture
+      fun release () = (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
+      fun retain_confirmed () =
+        if Storage.Attempt.confirmed attempt andalso not (!Actions.discarded_deps_heap) then retain () else ()
+        handle IO.Io _ => () | OS.SysErr _ => ()
+             | Base.Error msg => Base.warn msg | HolbuildFileLock.Error msg => Base.warn msg
+      fun finish () =
+        if capture then
+          let val _ = retain_confirmed () handle e => (release (); raise e)
+          in release () end
+        else ()
+      val result = Storage.Attempt.run attempt run handle e => (finish (); raise e)
+    in result before finish () end
+
   datatype incremental_reason = InvalidDescriptor | InvalidCone | ChangedDependencies | MissingState | MissingLoad
 
   exception IncrementalFallback of incremental_reason * string
@@ -619,7 +635,6 @@ local
       val verdict = ref AwaitingVerdict
       val export_start = ref NONE
       val validated = ref (not warm)
-      val dependencies_confirmed = ref false
       val metrics = ref []
       val finish_tools = Option.map (fn dir => prepare_tool_cache send control (Descriptor.tool_key descriptor (Path.file dir)) dir)
                                     (#tool_cache request)
@@ -646,12 +661,12 @@ local
           if parents_match selected andalso parents_match actual then validated := true
           else raise IncrementalFallback (InvalidCone, "saved or current HOL parents changed")
         end
-      fun proved record_verdict ({log, executions, handles, failure, parents, ...} : Actions.verdict_event) =
+      fun proved attempt record_verdict ({log, executions, handles, failure, parents, ...} : Actions.verdict_event) =
           let
             val _ = check ()
             val _ = confirm ()
             val _ = if parents_match parents then () else missing input_key "HOL parents differ from the verified cone"
-            val _ = dependencies_confirmed := true
+            val _ = Storage.Attempt.confirm attempt
             val (failed, detail) =
               case failure of
                   NONE => (NONE, "")
@@ -731,11 +746,19 @@ local
           val checkpoints = LocalBuild.action_checkpoints_with (SOME scan) tc policy checkpoint_root action source
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
           val theorem_checkpoints = #theorem_checkpoints checkpoints
-          val record = record_checked
-            {checkpoint_cache = checkpoint_cache, checkout = checkout, identity = identity, action = action, tc = tc,
-             start = start, carry_previous = true, source = source,
-             declaration_ends = declaration_ends, theorem_checkpoints = theorem_checkpoints,
-             heap_key = checked_key, policy = policy, parents_match = parents_match, deps_output_key = deps_output_key}
+          val attempt = Storage.Attempt.start
+            {persistent = not (warm orelse session) andalso saves andalso Proof.checkpoint_enabled policy,
+             base = Actions.action_checkpoint_base checkpoint_root action, deps_key = #deps_key action,
+             theorems = theorem_checkpoints, declarations = #declaration_checkpoints checkpoints}
+          fun record evidence =
+            if Storage.Attempt.confirmed attempt then
+              record_checked
+                {checkpoint_cache = checkpoint_cache, checkout = checkout, identity = identity, action = action, tc = tc,
+                 start = start, carry_previous = true, source = source,
+                 declaration_ends = declaration_ends, theorem_checkpoints = theorem_checkpoints,
+                 heap_key = checked_key, policy = policy, parents_match = parents_match, deps_output_key = deps_output_key}
+                evidence
+            else ()
           val observer = if marked orelse (session andalso saves) then SOME record else NONE
           val marker = Path.concat (stage, Base.deps_loaded_marker)
           val _ = Base.remove_file marker
@@ -750,7 +773,7 @@ local
                  (fn () => if warm then missing_state "saved state could not be resumed" else ())
                  observe observer
                  (SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
-                        report = proved, scan_report = NONE, point_ready = SOME (send "point_ready"), replay_until = NONE,
+                        report = proved attempt, scan_report = NONE, point_ready = SOME (send "point_ready"), replay_until = NONE,
                         check_staged_inputs = SOME check_staged_inputs,
                         validate = if warm then SOME (validate parents) else NONE})
                  NONE NONE false policy tc root (Descriptor.checkout descriptor) checkpoint_root context
@@ -789,50 +812,8 @@ local
                    parents_match = parents_match} resume)
             else if warm then missing_state "checkpoint loading is disabled"
             else from_deps (Option.map Actions.ResumeAtOrBefore (#first_changed request))
-          fun finish_capture () =
-            if !Actions.capture_deps_heap then
-              let
-                fun drop () = (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
-                fun retain () =
-                  if !Actions.discarded_deps_heap orelse not (!dependencies_confirmed)
-                  then () else Session.retain dependency_heap
-                  handle IO.Io _ => () | OS.SysErr _ => ()
-                       | Base.Error msg => Base.warn msg | HolbuildFileLock.Error msg => Base.warn msg
-              in (retain () before drop ()) handle e => (drop (); raise e) end
-            else ()
-          val discard_unconfirmed =
-            if warm orelse session orelse not (saves andalso Proof.checkpoint_enabled policy) then fn () => ()
-            else
-              let
-                val deps = #deps_key action
-                val base = Actions.action_checkpoint_base checkpoint_root action
-                val deps_loaded = Storage.deps_loaded_path base deps
-                fun changed path =
-                  let
-                    val companions = List.filter (fn file => file <> path)
-                      (HolbuildCheckpointStore.checkpoint_file_paths path)
-                    fun stamp () = (LocalBuild.file_stamp path, map Storage.state_ident companions)
-                    val before_run = stamp ()
-                  in fn () => stamp () <> before_run end
-                fun watch paths =
-                  map (fn path => (path, changed path)) (Base.unique_strings (List.filter (fn path => path <> "") paths))
-                val deps_changed = changed deps_loaded
-                val contexts = watch (map #context_path theorem_checkpoints @
-                                      map #context_path (#declaration_checkpoints checkpoints))
-                val prefixes = watch (map #failed_prefix_path theorem_checkpoints)
-                fun discard () =
-                  let val parent_changed = deps_changed ()
-                  in
-                    if parent_changed orelse List.exists (fn (_, changed) => changed ()) contexts
-                    then Storage.remove_deps_checkpoint_descendants base deps
-                    else List.app (fn (path, changed) => if changed () then Base.remove_checkpoint path else ()) prefixes;
-                    if parent_changed then Base.remove_checkpoint deps_loaded else ()
-                  end
-              in fn () => if !dependencies_confirmed then () else discard () end
-          fun finish () =
-            (discard_unconfirmed () handle e => (finish_capture (); raise e)) before finish_capture ()
-          val _ = Actions.capture_deps_heap := (not warm andalso preload andalso Proof.saves_progress policy)
-          val metadata = (build () handle e => (finish (); raise e)) before finish ()
+          val capture = not warm andalso preload andalso Proof.saves_progress policy
+          val metadata = with_checkpoint_attempt attempt capture (fn () => Session.retain dependency_heap) build
           val _ = if not warm andalso saves then Proof.remove_failed_prefix_checkpoints theorem_checkpoints else ()
         in metadata end
       fun probe point script =
@@ -1270,22 +1251,25 @@ local
           val identity = {package = #package action, relative_path = #relative_path action}
           val preload_key = if shared_preload then worker_key else NONE
           val saves = Proof.checkpoint_saves_enabled policy
+          val retain_checkpoints = saves andalso Proof.checkpoint_enabled policy
+          val require_parent_match = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request)
+          val attempt = Storage.Attempt.start
+            {persistent = not (session orelse replay) andalso retain_checkpoints,
+             base = Actions.action_checkpoint_base checkpoint_root action, deps_key = #deps_key action,
+             theorems = #theorem_checkpoints checkpoints, declarations = #declaration_checkpoints checkpoints}
           fun preload_at directory = Session.preload tc cache directory action
-          fun retain_preload () =
-            if !Actions.capture_deps_heap andalso not (!Actions.discarded_deps_heap)
-            then Option.app (Session.retain o preload_at checkpoint_root) preload_key else ()
-            handle IO.Io _ => () | OS.SysErr _ => ()
-                 | Base.Error msg => Base.warn msg
-                 | HolbuildFileLock.Error msg => Base.warn msg
+          fun retain_preload () = Option.app (Session.retain o preload_at checkpoint_root) preload_key
           fun record evidence =
-            Option.app (fn deps_key =>
-              record_checked
-                {checkpoint_cache = checkpoint_cache, checkout = checkout, identity = identity,
-                 action = action, tc = tc, start = start, carry_previous = not replay, source = source,
-                 declaration_ends = declaration_ends, theorem_checkpoints = #theorem_checkpoints checkpoints,
-                 heap_key = valOf checked_key, policy = policy,
-                 parents_match = fn parents => parents_match (if !deps_restored then NONE else cached) parents,
-                 deps_output_key = deps_key} evidence) deps_output_key
+            if Storage.Attempt.confirmed attempt then
+              Option.app (fn deps_key =>
+                record_checked
+                  {checkpoint_cache = checkpoint_cache, checkout = checkout, identity = identity,
+                   action = action, tc = tc, start = start, carry_previous = not replay, source = source,
+                   declaration_ends = declaration_ends, theorem_checkpoints = #theorem_checkpoints checkpoints,
+                   heap_key = valOf checked_key, policy = policy,
+                   parents_match = fn parents => parents_match (if !deps_restored then NONE else cached) parents,
+                   deps_output_key = deps_key} evidence) deps_output_key
+            else ()
           val observer =
             if marked orelse (session andalso Proof.checkpoint_enabled policy andalso saves) then SOME record else NONE
           val export_start = ref NONE
@@ -1326,9 +1310,12 @@ local
             let
               val _ = check ()
               val _ = confirm_libraries ()
-              val _ = if !verified orelse (marked andalso not (isSome cached) andalso isSome failure) orelse
-                         parents_match NONE parents then ()
-                      else missing key ("parent outputs changed for " ^ target)
+              val parents_confirmed = !verified orelse parents_match NONE parents
+              val _ =
+                if parents_confirmed then Storage.Attempt.confirm attempt
+                else if require_parent_match andalso not (marked andalso not (isSome cached) andalso isSome failure)
+                then missing key ("parent outputs changed for " ^ target)
+                else ()
               val _ = loaded heap_key
               val (failed, detail) =
                 case failure of
@@ -1350,7 +1337,7 @@ local
                 LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
                   require_restored observe observer
                   (SOME {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
-                         report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
+                         report_parents = retain_checkpoints orelse require_parent_match,
                          time_steps = true, report = proved, scan_report = SOME (send "proof_failure"),
                          point_ready = SOME (send "point_ready"), replay_until = NONE,
                          check_staged_inputs = NONE,
@@ -1390,16 +1377,9 @@ local
                   handle SavedPoint.Unavailable _ =>
                     (count "rstmodrejn" 1; execute (SOME Actions.ReplayEdit))
                 end
-          val _ = Actions.capture_deps_heap := (isSome preload_key andalso Proof.saves_progress policy)
-          fun release_capture () =
-            if !Actions.capture_deps_heap then
-              (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
-            else ()
-          fun finish_capture () =
-            (retain_preload () handle e => (release_capture (); raise e)) before release_capture ()
           fun reset_load_policy () =
             (Base.report_missing_loads := false; Base.checked_load_wrappers := Base.DefaultWrappers)
-          val metadata =
+          fun run () =
             (Base.report_missing_loads := isSome cached;
              Base.checked_load_wrappers :=
                (if isSome cached then Base.RequireWrappers
@@ -1422,14 +1402,15 @@ local
                | (SOME _, NONE) => execute (SOME Actions.ReplayEdit)
                | (NONE, _) => execute (Option.map Actions.ResumeAtOrBefore (#first_changed request)))
              before reset_load_policy ())
+            handle e => (reset_load_policy (); raise e)
+          val capture = isSome preload_key andalso Proof.saves_progress policy
+          val metadata =
+            with_checkpoint_attempt attempt capture retain_preload run
             handle e =>
-              (reset_load_policy ();
-               finish_capture ();
-               case e of
+              (case e of
                    RestoreDependencies _ => raise e
                  | _ => (if !verified then () else require_restored ();
                          raise script_failure e))
-          val _ = finish_capture ()
           val _ = if Proof.checkpoint_saves_enabled policy
                   then Proof.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ()
           val _ = finish_aux ()

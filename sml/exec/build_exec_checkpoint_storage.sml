@@ -149,6 +149,12 @@ fun file_id path =
   in SOME (Posix.FileSys.ST.dev st, Posix.FileSys.ST.ino st) end
   handle OS.SysErr _ => NONE
 
+(* Linking a heap changes ctime without replacing it. *)
+fun file_stamp path =
+  let val st = Posix.FileSys.stat path
+  in SOME (Posix.FileSys.ST.dev st, Posix.FileSys.ST.ino st, Posix.FileSys.ST.mtime st) end
+  handle OS.SysErr _ => NONE
+
 fun share_store cache = Path.concat(cache, "checkpoint-store")
 
 fun state_toolchain base = FS.fullPath (Path.dir (Path.dir base))
@@ -164,6 +170,61 @@ fun same_state_ident path ident =
   case state_ident path of
       SOME current => HolbuildStatCache.same_ident (current, ident)
     | NONE => false
+
+structure Attempt : sig
+  type t
+  val start : {persistent : bool, base : string, deps_key : string,
+               theorems : HolbuildTheoryCheckpoints.checkpoint list,
+               declarations : HolbuildTheoryCheckpoints.declaration_checkpoint list} -> t
+  val confirm : t -> unit
+  val confirmed : t -> bool
+  val run : t -> (unit -> 'a) -> 'a
+end =
+struct
+  type t = {accepted : bool ref, discard : unit -> unit}
+
+  fun changed path =
+    let
+      val companions = List.filter (fn file => file <> path) (HolbuildCheckpointStore.checkpoint_file_paths path)
+      fun stamp () = (file_stamp path, map state_ident companions)
+      val before_run = stamp ()
+    in fn () => stamp () <> before_run end
+
+  fun watch paths =
+    map (fn path => (path, changed path)) (Base.unique_strings (List.filter (fn path => path <> "") paths))
+
+  fun start {persistent, base, deps_key, theorems, declarations} : t =
+    let
+      val discard =
+        if not persistent then fn () => ()
+        else
+          let
+            val deps_loaded = deps_loaded_path base deps_key
+            val deps_changed = changed deps_loaded
+            val contexts = watch (map #context_path (theorems : HolbuildTheoryCheckpoints.checkpoint list) @
+                                  map #context_path (declarations : HolbuildTheoryCheckpoints.declaration_checkpoint list))
+            val prefixes = watch (map #failed_prefix_path theorems)
+          in
+            fn () =>
+              let val parent_changed = deps_changed ()
+              in
+                if parent_changed orelse List.exists (fn (_, changed) => changed ()) contexts
+                then remove_deps_checkpoint_descendants base deps_key
+                else List.app (fn (path, changed) => if changed () then Base.remove_checkpoint path else ()) prefixes;
+                if parent_changed then Base.remove_checkpoint deps_loaded else ()
+              end
+          end
+    in {accepted = ref false, discard = discard} end
+
+  fun confirm ({accepted, ...} : t) = accepted := true
+  fun confirmed ({accepted, ...} : t) = !accepted
+
+  fun run (attempt as {discard, ...} : t) execute =
+    let
+      fun finish () = if confirmed attempt then () else discard ()
+      val result = execute () handle e => (finish (); raise e)
+    in result before finish () end
+end
 
 fun toolchain_binding state path ident =
   (state ^ ".toolchain", HolbuildKVCodec.render [String.toString path, HolbuildStatCache.ident_text ident])

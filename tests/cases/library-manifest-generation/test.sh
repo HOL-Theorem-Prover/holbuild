@@ -20,6 +20,10 @@ Theory First
 Ancestors bool
 Libs Binding
 
+val _ = case OS.Process.getEnv "HOLBUILD_TEST_EXPECT_LIBRARY" of
+    NONE => ()
+  | SOME name => if Binding.name = name then () else raise Fail "unexpected library on retry";
+
 val _ = case OS.Process.getEnv "HOLBUILD_TEST_LOAD_READY" of
     NONE => ()
   | SOME path =>
@@ -37,7 +41,9 @@ QED
 SML
 write_action_theorem "$tmp/a" Equal "bool" equal_true "simp[]"
 write_action_theorem "$tmp/b" Different "bool" different_true "simp[]"
-sed 's/Theory First/Theory Race/; s/Theorem first:/Theorem race:/' "$tmp/a/src/FirstScript.sml" > "$tmp/a/src/RaceScript.sml"
+for target in Race FullForced FullCapture; do
+  sed "s/Theory First/Theory $target/" "$tmp/a/src/FirstScript.sml" > "$tmp/a/src/${target}Script.sml"
+done
 for source in "$tmp/a/src/EqualScript.sml" "$tmp/b/src/DifferentScript.sml"; do
   sed '/^Ancestors bool/a\
 Libs Binding
@@ -60,7 +66,8 @@ binary, holdir = sys.argv[1:]
 root = Path.cwd()
 base = [binary, "--cache-dir", str(root / "cache"), "--holdir", holdir]
 plans = {}
-for checkout, target in (("a", "First"), ("a", "Race"), ("a", "Equal"), ("b", "Different")):
+targets = [("a", name) for name in ("First", "Race", "FullForced", "FullCapture", "Equal")]
+for checkout, target in [*targets, ("b", "Different")]:
     doc = load_plan(subprocess.check_output([
         *base, "--source-dir", checkout, "plan", "--json", "--plan-deps-out", target + ".deps",
         "--load-index-out", target + ".loads", target + "Theory",
@@ -70,8 +77,10 @@ for checkout, target in (("a", "First"), ("a", "Race"), ("a", "Equal"), ("b", "D
     plans[target] = doc["plan_deps_key"]
 
 
-def command(checkout, target, portable):
-    flags = ["run-theory", "--event-fd", "1", "--descriptor", target + ".descriptor", "--force=theory"]
+def command(checkout, target, portable, force=True):
+    flags = ["run-theory", "--event-fd", "1", "--descriptor", target + ".descriptor"]
+    if force:
+        flags.append("--force=theory")
     if portable:
         return [*base, *flags, "--cone-index-dir", "cones", "--plan-deps-key", plans[target],
                 "--plan-deps", target + ".deps", "--load-index", target + ".loads"]
@@ -83,31 +92,48 @@ def install(checkout, target, portable):
     assert run.returncode == 0, (run.stdout, run.stderr)
 
 
+def ready_reply(proc, kind, key):
+    reply = json.dumps({"type": kind, "key": key, "found": False}) + "\n"
+    proc.stdin.write(reply.encode())
+
+
 manifest = root / ".holbuild/obj/src/Binding.uo"
 remapped = manifest.parent / ".hol/objs" / manifest.name
 ready, release = root / "loaded", root / "release"
 os.mkfifo(ready)
 os.mkfifo(release)
-for change in (False, True):
+tool_cache = ["--tool-cache-dir", str(root / "tools")]
+shared_store = root / "cache/checkpoint-store"
+for target, portable, force in (("First", True, True), ("Race", True, True),
+                                ("FullForced", False, True), ("FullCapture", False, False)):
+    change = target != "First"
+    run = [*command("a", target, portable, force), *tool_cache]
+    stored_before = set(shared_store.glob("probe-deps-*/deps_loaded.save"))
     # Separate targets share the artifact root. Hold the first child before loading,
     # then let it read the live library while the other binding is installed.
     with subprocess.Popen([
-        *command("a", "Race" if change else "First", True), "--tool-cache-dir", str(root / "tools"), "--control-fd", "0",
-    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        *run, "--control-fd", "0",
+    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         env={**os.environ, "HOLBUILD_TEST_LOAD_READY": str(ready), "HOLBUILD_TEST_LOAD_RELEASE": str(release)}) as proc:
         ready_fd = os.open(ready, os.O_RDWR | os.O_NONBLOCK)
         release_fd = os.open(release, os.O_RDWR | os.O_NONBLOCK)
         try:
-            assert select.select([proc.stdout], [], [], 30)[0], "no tool-cache request"
-            request = json.loads(proc.stdout.readline())
+            while True:
+                assert select.select([proc.stdout], [], [], 30)[0], "no tool-cache request"
+                request = json.loads(proc.stdout.readline())
+                if request["type"] != "module_need":
+                    break
+                ready_reply(proc, "module_ready", request["key"])
             assert request["type"] == "tool_cache_need", request
             binding_a = manifest.read_bytes()
             assert remapped.read_bytes() == binding_a
             install("b" if change else "a", "Different" if change else "Equal", False)
-            proc.stdin.write(json.dumps({"type": "tool_cache_ready", "key": request["key"], "found": False}) + "\n")
-            proc.stdin.flush()
+            ready_reply(proc, "tool_cache_ready", request["key"])
             assert select.select([ready_fd], [], [], 30)[0], "first child did not load its library"
             assert os.read(ready_fd, 4096) == (b"b\n" if change else b"a\n")
+            checkpoints = root / ".holbuild/checkpoints/manifest-generation/src"
+            heaps = list(checkpoints.glob(f"{target}Script.sml.tools-*.deps/*/deps_loaded.save"))
+            assert len(heaps) == 1 and Path(str(heaps[0]) + ".ok").is_file(), heaps
             if change:
                 install("a", "Equal", True)
             assert manifest.read_bytes() == remapped.read_bytes() == binding_a
@@ -124,6 +150,12 @@ for change in (False, True):
         assert proc.returncode == 3 and events[-1]["kind"] == "infra", (events, stderr)
         assert "library load manifest changed" in events[-1]["detail"], events
         assert all(event["type"] not in ("verdict", "outputs") for event in events), events
+        assert not any(heap.exists() or Path(str(heap) + ".ok").exists() for heap in heaps), heaps
+        assert set(shared_store.glob("probe-deps-*/deps_loaded.save")) == stored_before
+        retry = subprocess.run(run, env={**os.environ, "HOLBUILD_TEST_EXPECT_LIBRARY": "a"},
+                               text=True, capture_output=True, timeout=60)
+        assert retry.returncode == 0, (retry.stdout, retry.stderr)
+        assert json.loads(retry.stdout.splitlines()[-1])["type"] == "outputs", retry.stdout
     else:
         assert proc.returncode == 0 and events[-1]["type"] == "outputs", (events, stderr)
 PY

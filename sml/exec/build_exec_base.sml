@@ -1292,6 +1292,13 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
     val failure_report = Option.map (fn path => edit_parent_event path ^ "; " ^ phase_mark_expression "holscriptend") edit_parents
     val failure_event = if isSome edit_parents then edit_failure_event ^ "; " else ""
     val pending_failure = if isSome edit_parents then "(!HolbuildRuntime.on_edit_exception) e; " else ""
+    (* A batch proof error can exit without unwinding the script loader. *)
+    val report_at_exit =
+      case edit_parents of
+          NONE => []
+        | SOME path =>
+            ["val _ = OS.Process.atExit (fn () => if OS.FileSys.access (" ^
+             HolbuildToolchain.sml_string path ^ ", []) then () else " ^ edit_parent_event path ^ ");"]
     val scan_interrupt =
       if scan then "(case e of Interrupt => (!HolbuildRuntime.on_scan_interrupt) () | _ => ()); "
       else ""
@@ -1310,7 +1317,7 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
      "val _ = HolbuildRuntime.on_edit_script_failure := (fn () => (" ^ getOpt (failure_report, "()") ^ "));",
-     "val HolbuildQUseFailOnError = ref false;"] @
+     "val HolbuildQUseFailOnError = ref false;"] @ report_at_exit @
     ["val _ = Listener.remove_listener Theory.delta_hook \"holbuild verdict\";"] @
     (if !mark_deps_loaded then
        ["val _ = TextIO.closeOut (TextIO.openOut " ^ HolbuildToolchain.sml_string deps_loaded_marker ^ ");"]

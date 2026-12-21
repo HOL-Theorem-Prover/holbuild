@@ -393,19 +393,12 @@ fun local_heap_key tc heap_context (action : Base.theory_action) =
 fun host_heap_location store heap =
   {store = store, heap = heap, stored = TheoryActions.store_path store heap "deps_loaded.save"}
 
-(* An inode can be reused after a discard. Use mtime as well, since ctime
-   changes when other worktrees link the heap. *)
-fun file_stamp path =
-  let val st = Posix.FileSys.stat path
-  in SOME (Posix.FileSys.ST.dev st, Posix.FileSys.ST.ino st, Posix.FileSys.ST.mtime st) end
-  handle OS.SysErr _ => NONE
-
 fun stamp_id stamp = Option.map (fn (dev, ino, _) => (dev, ino)) stamp
 
 (* A run that never touched the heap may have started from an older runtime. *)
 fun publish_local_heap {store, heap, stored} deps_key deps_loaded prior placed =
   let
-    val now = file_stamp deps_loaded
+    val now = Checkpoints.file_stamp deps_loaded
   in
     if now = prior orelse stamp_id now = Checkpoints.file_id stored then ()
     else if ProofSetup.deps_checkpoint_exists deps_loaded deps_key then
@@ -579,7 +572,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
        before Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE))
       handle e => (Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE); raise e)
     val deps_loaded = Checkpoints.deps_loaded_path (TheoryActions.action_checkpoint_base checkpoint_root action) (#deps_key action)
-    val prior = file_stamp deps_loaded
+    val prior = Checkpoints.file_stamp deps_loaded
     (* Also after a failure: a stored heap HOL couldn't resume from was
        replaced here by a fresh one, which the store takes in its place. *)
     fun publish_heap () =
