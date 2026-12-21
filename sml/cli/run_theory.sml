@@ -137,7 +137,7 @@ local
         let val descriptor = required "--descriptor" descriptor
         in
           if isSome (!plan_file) orelse isSome (!write_cone) orelse not (null (!late)) orelse
-             not (null flags) orelse !checkpoint_target
+             List.exists (fn flag => flag <> "--allow-cache-timeout-discrepancy") flags orelse !checkpoint_target
           then raise Options.Error (flag ^ " uses the policy in --descriptor")
           else Saved {descriptor = #resolve descriptor holdir, cone = cone}
         end
@@ -722,7 +722,8 @@ local
                      val index = Cone.read_at directory {deps_key = deps_key, deps_output_key = deps_output_key}
                      val _ = Option.app (Cone.write_load_index directory o Descriptor.read_load_index index_key) load_index
                    in index end
-           val _ = Cone.check_timeouts index (Descriptor.dependency_timeouts descriptor)
+           val relaxed = List.exists (fn flag => flag = "--allow-cache-timeout-discrepancy") (#flags request)
+           val _ = if relaxed then () else Cone.check_timeouts index (Descriptor.dependency_timeouts descriptor)
          in index end)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
              | Descriptor.Invalid detail => raise IncrementalFallback (InvalidCone, detail)

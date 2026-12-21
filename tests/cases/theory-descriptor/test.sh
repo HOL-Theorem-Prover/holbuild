@@ -731,7 +731,11 @@ assert (git_minimal / git_input).is_file()
 git_table.unlink()
 git_again = work / "git-again"
 stage_git_source(git_again)
-code, events, log = run_saved(git_target, cone_receipt=git_receipt, cwd=git_again)
+certificate, = (Path(git_receipt["path"]) / "timeouts").iterdir()
+certificate.unlink()
+allow_timeout_discrepancy = "--allow-cache-timeout-discrepancy"
+fallback(git_target, "invalid_cone", cone_receipt=git_receipt, cwd=git_again)
+code, events, log = run_saved(git_target, allow_timeout_discrepancy, cone_receipt=git_receipt, cwd=git_again)
 assert code == 0 and events[-1]["type"] == "outputs" and (git_again / git_input).is_file(), (events, log)
 
 # A probe can use the already staged target with just the cone and its
@@ -749,6 +753,8 @@ point, = [handle for event in git_seed if event["type"] == "verdict"
 probe = work / "probe.sml"
 probe_flags = ["--probe-script", str(probe), "--plan-deps", str(git_table)]
 probe.write_text("val SOME _ = HolbuildProbePoints.saved_point ();\n")
+fallback(git_target, "invalid_cone", "--probe-point", point, *probe_flags, **probe_options)
+probe_flags.append(allow_timeout_discrepancy)
 code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
 assert code == 0 and [e["type"] for e in events] == ["verdict"], (events, log)
 assert events[0]["ok"] and events[0]["resume_kind"] == "probe", events
@@ -757,9 +763,10 @@ code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, 
 assert code == 1 and [e["type"] for e in events] == ["verdict", "failed"], (events, log)
 assert events[0]["failure"] == events[1]["kind"] == "proof", events
 fields = dict(field.split("=", 1) for field in point.split("\t")[1:])
-stale = point.replace(f'deps={fields["deps"]}', "deps=" + "0" * 64)
-code, events, log = run_saved(git_target, "--probe-point", stale, *probe_flags, **probe_options)
-assert code == 4 and [e["kind"] for e in events] == ["rejected"], (events, log)
+for field in ("deps", "file", "runtime"):
+    stale = point.replace(f"{field}={fields[field]}", f"{field}=" + "0" * len(fields[field]))
+    code, events, log = run_saved(git_target, "--probe-point", stale, *probe_flags, **probe_options)
+    assert code == 4 and [e["kind"] for e in events] == ["rejected"], (events, log)
 generation = session / "checkpoint-store" / fields["family"] / (fields["point"] + "." + fields["gen"] + ".gen")
 generation.unlink()
 code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
