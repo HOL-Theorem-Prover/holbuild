@@ -33,7 +33,8 @@ from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
 from remote_exec.call_work import CallClaim
 from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, DepsHeapReport, Result, WorkerKind
 
-from . import records, sql
+from . import call_queries, records, sql
+from .build_scan import BuildScanProgress
 from .call_notifications import CallWaiter
 from .call_protocol import (
     CallError,
@@ -70,6 +71,7 @@ from .models import (
     MAX_LEASE_HOSTS,
     PEER_PROOF_RECEIPT,
     RAN_FAILURES,
+    SCANNED_ACTION_STATUS,
     ActionStatus,
     AheadRead,
     BatchStatus,
@@ -116,6 +118,7 @@ from .spans import TURNAROUND_SECONDS
 from .summary import CheckSummary, summarize
 
 __all__ = [
+    "BuildScanProgress",
     "ActionStatus",
     "CallClaim",
     "CallError",
@@ -918,7 +921,7 @@ class Coordinator:
         return None if changed is None else changed[0]
 
     async def changes(
-        self, batch_id: UUID, since: int, held_before: Collection[str] = ()
+        self, batch_id: UUID, since: int, held_before: Collection[str] = (), *, build_only: bool = False
     ) -> tuple[BatchStatus, int] | None:
         """The batch with only the actions written by transactions numbered ``since`` or later, and the ``since``
         to pass next time; ``since`` 0 gives every action. Every ready build that single-flight holds back behind
@@ -935,7 +938,7 @@ class Coordinator:
                 (
                     await conn.execute(
                         sa.text(
-                            "SELECT state, failure, CAST(pg_snapshot_xmin(pg_current_snapshot()) AS text) AS xmin "
+                            "SELECT state, failure, check_mark, CAST(pg_snapshot_xmin(pg_current_snapshot()) AS text) AS xmin "
                             "FROM batches WHERE id = :id"
                         ),
                         {"id": batch_id},
@@ -947,8 +950,13 @@ class Coordinator:
             if batch_row is None:
                 return None
             batch = records.BatchSnapshot.model_validate(batch_row)
+            if build_only and batch.check_mark in (call_queries.ACTIVE, call_queries.COLLECTED):
+                return None
             rows = (await conn.execute(sql.CHANGED_ACTIONS, {"batch_id": batch_id, "since": str(since)})).mappings()
-            actions = [ACTION_STATUS.validate_python(dict(row)) for row in rows]
+            actions = [
+                (SCANNED_ACTION_STATUS if row["scan_log"] is not None else ACTION_STATUS).validate_python(dict(row))
+                for row in rows
+            ]
             held: dict[str, records.HeldAction] = {}
             rows = (await conn.execute(sql.HELD_READY_ACTIONS, {"batch_id": batch_id})).mappings()
             for row in rows:
@@ -959,7 +967,10 @@ class Coordinator:
                 rows = (
                     await conn.execute(sql.ACTIONS_OF_KEYS, {"batch_id": batch_id, "keys": sorted(unchanged)})
                 ).mappings()
-                actions.extend(ACTION_STATUS.validate_python(dict(row)) for row in rows)
+                actions.extend(
+                    (SCANNED_ACTION_STATUS if row["scan_log"] is not None else ACTION_STATUS).validate_python(dict(row))
+                    for row in rows
+                )
                 actions.sort(key=lambda action: (action.theory, action.input_key))
             actions = [
                 replace(action, held_by=hold.held_by, held_since=hold.held_since)
@@ -4132,6 +4143,7 @@ class Coordinator:
             sql.KEEP_REVOKED_LOG,
             {
                 "log": result.log_sha256,
+                "scan_log": json.dumps(asdict(result.scan_log)) if result.scan_log is not None else None,
                 "timings": json.dumps(result.timings) if result.timings is not None else None,
                 "deps_heap": result.deps_heap,
                 "heap_key": result.heap_key,
@@ -4310,6 +4322,7 @@ class Coordinator:
             {
                 "failed": result.status == "failed",
                 "log": result.log_sha256,
+                "scan_log": json.dumps(asdict(result.scan_log)) if result.scan_log is not None else None,
                 "failure": result.failure,
                 "detail": result.detail,
                 "timings": json.dumps(result.timings) if result.timings is not None else None,

@@ -163,7 +163,7 @@ fun command_text "build" =
     \  --proof-scope root|all (default: root)\n\
     \  --tactic-timeout SECONDS\n\
     \  --scan-failures SECONDS\n\
-    \      Continue a failed local proof check for diagnostics within SECONDS\n\
+    \      Continue a failed proof check for diagnostics within SECONDS\n\
     \      of its first failure. The build still fails and exports no theory.\n\
     \      Cannot be combined with --tool-cache.\n\
     \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\
@@ -393,7 +393,7 @@ fun command_text "build" =
     \  holbuild --remote-cache URL [GLOBAL OPTIONS] exec-action SPEC-SHA256\n\
     \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\
     \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host] [--checkout ID]\n\
-    \      [--answer-before-upload] [--cone-records] [--inline-log]\n\
+    \      [--answer-before-upload] [--cone-records] [--inline-log] [--scan-frames]\n\
     \      [--result FILE] [--spec-file FILE] [--blob-file FILE ...]\n\
     \      [--ahead-parent INPUT_KEY:SPEC-SHA256 ... [--ahead-wait-seconds N]]\n\
     \  holbuild [GLOBAL OPTIONS] exec-action --sweep-only\n\
@@ -458,6 +458,7 @@ fun command_text "build" =
     \--inline-log         A proof, tactic-timeout, script or timeout failure\n\
     \                     whose log is at most 64 KiB also carries the log, as\n\
     \                     hex, in its result record (log-inline=).\n\
+    \--scan-frames        Write running failure scan frames beside --result.\n\
     \--ahead-parent INPUT_KEY:SPEC-SHA256\n\
     \                     Load ahead of this parent, a dependency of the theory\n\
     \                     that another worker is still building from SPEC-SHA256:\n\

@@ -1,5 +1,5 @@
 structure HolbuildStatus : sig
-  type scan_summary = {reason : string, failures : string list}
+  type scan_summary = {reason : string, failures : string list, omitted : int}
   type debug_artifacts = {log : string option, scan : scan_summary option}
   type failure = {message : string, artifacts : debug_artifacts,
                   confirmed : {kind : string, source_file : string option} option}
@@ -60,8 +60,11 @@ structure HolbuildStatus : sig
   val set_waiting_for_memory: string option -> unit
   val skip: t -> node_identity -> string -> unit
   val scan_failure_fields : string -> string list
+  val limit_scan_summary : int -> scan_summary -> scan_summary
   val scan_summary_fields : scan_summary option -> string list
   val scan_summary_text : scan_summary option -> string
+  val scan_log_text : Position.int -> scan_summary option -> string
+  val scan_log_summary : string -> string -> scan_summary option option
   val source_location_from_lines: string list -> {file: string, line: int} option
   val start_node: t -> node_identity -> unit
   val suppressing_failures: (unit -> 'a) -> 'a
@@ -79,7 +82,7 @@ struct
 datatype outcome = Built | UpToDate | Restored | RestoredRemote
 
 val command_outcome = ref (fn (_ : outcome) => ())
-type scan_summary = {reason : string, failures : string list}
+type scan_summary = {reason : string, failures : string list, omitted : int}
 type debug_artifacts = {log : string option, scan : scan_summary option}
 type failure = {message : string, artifacts : debug_artifacts,
                 confirmed : {kind : string, source_file : string option} option}
@@ -363,7 +366,9 @@ fun without_source_excerpts detail =
   end
 
 val scan_failure_marker = "holbuild scanned failure: "
+val scan_omitted_marker = "holbuild scanned failures omitted: "
 val scan_stop_marker = "holbuild failure scan stopped: "
+val scan_prefix_marker = "holbuild first scan log bytes: "
 
 fun classify_failure ({scan, ...} : debug_artifacts) message =
   if isSome scan then "proof_failure"
@@ -467,19 +472,61 @@ fun scan_failure_fields row =
       | _ => []
   end
 
+(* Preserve whole records and leave the actual reason and omission count intact. *)
+fun limit_scan_summary limit ({reason, failures, omitted} : scan_summary) =
+  let
+    fun keep _ kept [] = {reason = reason, failures = rev kept, omitted = omitted}
+      | keep room kept (remaining as row :: rest) =
+          let val bytes = size scan_failure_marker + size row + 1
+          in
+            if bytes <= room then keep (room - bytes) (row :: kept) rest
+            else {reason = reason, failures = rev kept, omitted = omitted + length remaining}
+          end
+  in keep limit [] failures end
+
 fun scan_summary_fields NONE = []
-  | scan_summary_fields (SOME ({reason, failures} : scan_summary)) =
+  | scan_summary_fields (SOME ({reason, failures, omitted} : scan_summary)) =
       let
         val records = List.mapPartial (fn row =>
           case scan_failure_fields row of [] => NONE | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")) failures
       in
         [json_string_field "scan_stop" reason,
-         "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"]
+         "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"] @
+        (if omitted = 0 then [] else [json_int_field "additional_failures_omitted" omitted])
       end
 
 fun scan_summary_text NONE = ""
-  | scan_summary_text (SOME ({reason, failures} : scan_summary)) =
-      String.concat (map (fn row => scan_failure_marker ^ row ^ "\n") failures) ^ scan_stop_marker ^ reason ^ "\n"
+  | scan_summary_text (SOME ({reason, failures, omitted} : scan_summary)) =
+      String.concat (map (fn row => scan_failure_marker ^ row ^ "\n") failures) ^
+      (if omitted = 0 then "" else scan_omitted_marker ^ Int.toString omitted ^ "\n") ^
+      scan_stop_marker ^ reason ^ "\n"
+
+fun scan_log_text bytes summary =
+  scan_prefix_marker ^ Position.toString bytes ^ "\n" ^ scan_summary_text summary
+
+fun scan_log_summary source text =
+  let
+    fun payload prefix line =
+      if String.isPrefix prefix line then SOME (String.extract (line, size prefix, NONE)) else NONE
+    fun failure row =
+      case String.fields (fn c => c = #"\t") row of
+          _ :: fields => String.concatWith "\t" (String.toString source :: fields)
+        | [] => row
+    fun read rows omitted [] = NONE
+      | read rows omitted (line :: rest) =
+          case payload scan_stop_marker line of
+              SOME reason => SOME {reason = reason, failures = rev rows, omitted = omitted}
+            | NONE =>
+                (case payload scan_omitted_marker line of
+                     SOME count => Option.mapPartial (fn n => read rows n rest) (Int.fromString count)
+                   | NONE => Option.mapPartial (fn row => read (failure row :: rows) omitted rest)
+                               (payload scan_failure_marker line))
+  in
+    case String.fields (fn c => c = #"\n") text of
+        "" :: line :: rest =>
+          if String.isPrefix scan_prefix_marker line then SOME (read [] 0 rest) else NONE
+      | _ => NONE
+  end
 
 fun json_failure_fields _ ({confirmed = SOME {kind, source_file}, ...} : failure) =
       [json_string_field "kind" kind] @

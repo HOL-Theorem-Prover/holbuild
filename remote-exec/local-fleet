@@ -15,7 +15,7 @@ caller_exports=$(declare -px | grep -vE '^declare -[a-zA-Z]+ (SHELLOPTS|BASHOPTS
 
 usage() {
   cat <<'EOF'
-usage: local-fleet [--workers N] [--dir DIR] [--toolchain DIR]... [--keep] TREE -- COMMAND...
+usage: local-fleet [--workers N] [--dir DIR] [--toolchain DIR]... [--shared-worker-store] [--keep] TREE -- COMMAND...
 
 TREE      a holbuild checkout with bin/holbuild built
 --workers workers to start (default 4)
@@ -26,6 +26,8 @@ TREE      a holbuild checkout with bin/holbuild built
           use without building it; repeatable. Its hol/ tree is used in place (HOL
           bakes its absolute paths in) and never written; the entry's locks,
           last-used marker and analysers stay private to the fleet
+--shared-worker-store
+          share proof checkpoints and blobs between slots of the same test host
 --keep    keep the caches and database when done (logs and tables are always kept)
 
 COMMAND runs in its own process group with LOCAL_FLEET_URL (the coordinator),
@@ -43,12 +45,13 @@ Needs initdb, pg_ctl, createdb and psql on PATH, and uv.
 EOF
 }
 
-workers=4 dir= keep=0 toolchains=()
+workers=4 dir= keep=0 shared_worker_store=0 toolchains=()
 while (($#)); do
   case $1 in
     --workers) workers=${2:?--workers needs a number}; shift 2 ;;
     --dir) dir=${2:?--dir needs a directory}; shift 2 ;;
     --toolchain) toolchains+=("${2:?--toolchain needs a directory}"); shift 2 ;;
+    --shared-worker-store) shared_worker_store=1; shift ;;
     --keep) keep=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) usage >&2; exit 2 ;;
@@ -98,7 +101,7 @@ chmod 700 "$dir"
 # Checked again now that only its owner can write it. Creating logs/ claims the directory: of two runs
 # given the same one, only the first gets it.
 if [[ -n $(ls -A "$dir") ]] || ! mkdir "$dir/logs" 2>/dev/null; then not_empty; fi
-mkdir -p "$dir"/{home,remote,baked,releases,cooperate,client-cache,hol-toolchains,tables,tmp}
+mkdir -p "$dir"/{home,remote,baked,releases,cooperate,client-cache,hol-toolchains,worker-store,tables,tmp}
 ln -sfn "$tree" "$dir/baked/v$version"
 for t in "${toolchains[@]}"; do
   t=$(realpath "$t")
@@ -112,6 +115,13 @@ done
 for c in client-cache $(seq -f worker-cache-%g "$workers"); do
   mkdir -p "$dir/$c"
   ln -sfn "$dir/hol-toolchains" "$dir/$c/hol-toolchains"
+  if [[ $shared_worker_store == 1 && $c == worker-cache-* ]]; then
+    # Workers advertise one host, so saved proof points and inline specs must be readable on all its slots.
+    mkdir -p "$dir/worker-store/"{checkpoint-store,blobs}
+    for shared in checkpoint-store blobs; do
+      ln -sfn "$dir/worker-store/$shared" "$dir/$c/$shared"
+    done
+  fi
 done
 if [[ -n $budget_mb ]]; then echo $((budget_mb * 1024 * 1024)) > "$dir/cooperate/budget"; fi
 
@@ -179,7 +189,7 @@ stop() {
     fi
   fi
   if ((!keep)); then
-    rm -rf "$dir"/{home,remote,worker-cache-*,client-cache,hol-toolchains,releases,tmp}
+    rm -rf "$dir"/{home,remote,worker-cache-*,client-cache,hol-toolchains,worker-store,releases,tmp}
     ((keep_pg)) || rm -rf "$dir/pg"
   fi
   echo "local-fleet: logs and tables in $dir" >&2

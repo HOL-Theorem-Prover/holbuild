@@ -770,7 +770,7 @@ Sweep the worker cache only, as
 .B \-\-sweep\-only
 below says, and run no action.
 .TP
-.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-answer\-before\-upload\fR] [\fB\-\-cone\-records\fR] [\fB\-\-inline\-log\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-blob\-file \fIFILE\fR ...] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
+.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-answer\-before\-upload\fR] [\fB\-\-cone\-records\fR] [\fB\-\-inline\-log\fR] [\fB\-\-scan\-frames\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-blob\-file \fIFILE\fR ...] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
 Run the action specification stored in the remote cache as
 .I SPEC\-SHA256
 (see
@@ -917,6 +917,12 @@ holbuild release that knows the flag.
 .TP
 .BI \-\-result " FILE"
 Where to write the result record (default: standard output).
+.TP
+.B \-\-scan\-frames
+For fleet workers running an opted-in failure scan, write each progress
+frame atomically beside the result file for the worker to forward while
+the action runs. Requires
+.BR \-\-result .
 .TP
 .BI \-\-spec\-file " FILE"
 Take the spec from
@@ -1412,12 +1418,15 @@ and conflicts with
 .BR \-\-skip\-proof\-steps .
 .TP
 .BI \-\-scan\-failures " SECONDS"
-For local builds and
+For builds and
 .BR run\-theory ,
 continue checking after an ordinary theorem proof failure for up to
 .I SECONDS
 from the first failure. Report further failures with the names of earlier
 failed theorems assumed during the scan. A failed scan exports no theory.
+Fleet builds with
+.B \-\-json
+report failure and ready-point events while the action runs.
 This option cannot be combined with
 .B \-\-tool\-cache
 or
@@ -1460,7 +1469,14 @@ The build refuses
 the tracing kernel, a target that is not pure and a target outside the proof scope.
 Handles print only for a marked build, after their states are stored; the build's log ends with them after a line
 .BR "holbuild probe\-points:" ,
-so a cut worker log keeps them (a worker keeps the first 16 MiB and last 48 MiB of a log over 64 MiB, and a block cut through is not complete, so a block of more than 48 MiB fails the build) and the client reads handles only from the last complete block, which the build always writes, between that line and
+so a cut worker log keeps them.
+For logs over 64 MiB the worker normally retains the first 16 MiB and last 48 MiB.
+For a failure scan it reserves the scan trailer and proof footer, retains as much of the log ending at the first failure as fits, and uses any spare room for the final log tail.
+The retained scan summary keeps whole additional-failure rows up to 8 MiB on marked builds and 47 MiB otherwise, reduced to reserve the first diagnostic, preserving the stop reason and reporting
+.B additional_failures_omitted
+in JSON if rows were omitted. Live failure and ready-point events are unaffected.
+Proof timing rows and probe handles share a 47 MiB footer limit; a marked action fails if the footer would exceed it.
+The client reads handles only from the last complete block, which the build always writes, between that line and
 .BR "holbuild probe\-points\-end" .
 A state that cannot be saved or stored fails the build, a save lost inside TRY included.
 A text that opens a structure has no hole; a hole runs the

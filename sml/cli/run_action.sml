@@ -216,7 +216,7 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
                     (if priority = 0 then [] else ["priority=" ^ Int.toString priority]) @
                     (if streams then [] else ["join=true"]) @
                     (case preferred_host of SOME host => ["preferred_host=" ^ host] | NONE => [])
-        fun on_change (key, state, failure, log, _) = states := Redblackmap.insert (!states, key, (state, failure, log))
+        fun on_change (key, state, failure, log, _, _) = states := Redblackmap.insert (!states, key, (state, failure, log))
       in
         (* A run never runs here, so an unreachable coordinator is waited for. *)
         case HolbuildRemoteExec.submit_with_query true url query (#maxheap tc) NONE NONE batch of

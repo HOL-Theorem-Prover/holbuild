@@ -461,7 +461,7 @@ sig
     {action : Base.theory_action, deps_output_key : string, handles : string list,
      continuations : (int * string) list} -> state list
   val with_slot : string -> string option -> {package : string, relative_path : string} -> (slot -> 'a) -> 'a
-  val inputs : {edit_goal_differences : bool option} -> string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
+  val inputs : {edit_goal_differences : bool option, edit_scan_failures : real option option} -> string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
   val edit_dependencies : slot -> {input_key : string, source_hash : string} -> HolbuildDependencies.t option
   val state_modules : state -> TheoryActions.module_reference list
   val context_modules_available : string -> string -> state -> bool
@@ -529,7 +529,7 @@ struct
       CheckpointStorage.with_store_family_lease indexes family (fn () => f {store = store, path = path})
     end
 
-  fun inputs {edit_goal_differences} spec_text (spec : WorkerInputs.action_spec) deps : inputs =
+  fun inputs {edit_goal_differences, edit_scan_failures} spec_text (spec : WorkerInputs.action_spec) deps : inputs =
     let
       val (header, _) = WorkerInputs.split_spec_text "action-text" spec_text
       val lines = KV.lines header
@@ -544,6 +544,12 @@ struct
       val (body, option_lines) = split (String.isPrefix "option ") (tl source_and_body)
       val options = List.filter (fn line => not (String.isPrefix "option scratch-input=" line orelse
                                                 String.isPrefix "option source-load-timing=" line)) option_lines
+      val options =
+        case edit_scan_failures of
+            NONE => options
+          | SOME seconds =>
+              List.filter (not o String.isPrefix "option scan-failures=") options @
+              Remote.scan_failure_options seconds
       val options =
         case edit_goal_differences of
             NONE => options
@@ -1072,7 +1078,7 @@ struct
           else Option.mapPartial (fn previous => with_record_paths store prior (fn paths =>
             if List.all CheckpointStorage.file_exists paths then
               (write_index path generation
-                 (SOME (inputs {edit_goal_differences = NONE} spec_text spec (#deps previous))) prior;
+                 (SOME (inputs {edit_goal_differences = NONE, edit_scan_failures = NONE} spec_text spec (#deps previous))) prior;
                SOME prior)
             else NONE)) (#inputs prior)))
     in

@@ -43,7 +43,7 @@ from remote_exec.coordinator import call_queries as calls
 from remote_exec.coordinator import calls as call_service
 from remote_exec.coordinator import records as r
 from remote_exec.coordinator import sql
-from remote_exec.coordinator.locality import edit_key
+from remote_exec.coordinator.locality import edit_key, theory_key
 from remote_exec.formats import parse_batch
 
 # The shape of a gate batch: its actions, the first ROOTS of which have no parents, and each later one up to FAN
@@ -679,7 +679,7 @@ STATEMENTS = [
     Statement(r.INSERT_BATCH_ACTIONS, batch_action_params, 2_000),
     Statement(r.INSERT_BATCH_EDGES, batch_edge_params, 2_000),
     # changes
-    Statement("SELECT state, failure, CAST(pg_snapshot_xmin", lambda f: {"id": f.fresh}, 100),
+    Statement("SELECT state, failure, check_mark, CAST(pg_snapshot_xmin", lambda f: {"id": f.fresh}, 100),
     # claims of run actions
     Statement(
         "SELECT EXISTS (SELECT 1 FROM actions WHERE state = 'ready' AND class = 'run'",
@@ -709,7 +709,7 @@ STATEMENTS = [
     Statement("DELETE FROM leases WHERE attempt_token = :token RETURNING input_key", lambda f: {"token": f.token}, 100),
     Statement(
         sql.KEEP_REVOKED_LOG,
-        lambda f: {**lease(f), "log": "b" * 64, "spec": "s", "timings": None, "deps_heap": None, "heap_key": None},
+        lambda f: {**lease(f), "log": "b" * 64, "spec": "s", "scan_log": None, "timings": None, "deps_heap": None, "heap_key": None},
         10_000,
     ),
     Statement(
@@ -721,7 +721,7 @@ STATEMENTS = [
     Statement(
         sql.COMPLETE_ACTION,
         lambda f: {**lease(f), "failed": False, "log": "log", "failure": None, "detail": None, "timings": json.dumps({"total": 1.0}),
-                   "log_inline": None, "deps_heap": "remote", "heap_key": "d" * 64, "outputs": None},
+                   "log_inline": None, "scan_log": None, "deps_heap": "remote", "heap_key": "d" * 64, "outputs": None},
         10_000,
     ),
     Statement("UPDATE actions SET tier = 'high'", lease, 10_000),
@@ -849,8 +849,16 @@ STATEMENTS = [
     Statement(calls.EDIT_METRICS, lambda f: {}, 2 * (FINISHED_BATCHES + 30)),
     Statement(calls.END_EDIT_BUILD,
               lambda f: {"call_id": LEASED_CALL, "build_key": EDITED_ACTION, "end_state": "done"}, 8),
+    Statement(calls.LOCK_BUILD_SCAN_BATCH, lambda f: {"call_id": f.fresh}, 8),
+    Statement(calls.LOCK_BUILD_SCAN_ATTEMPT, lambda f: {"call_id": f.fresh, "token": f.token}, 12),
+    Statement(calls.STORE_BUILD_SCAN, lambda f: {
+        "call_id": f.fresh, "token": ANCHOR_TOKEN, "action": key(0),
+        "source": CALL_SOURCE, "ready": json.dumps([f"{SCAN_POINT}.{SCAN_GENERATION}"]),
+    }, 8),
+    Statement(calls.BUILD_FRAME_CURSOR, lambda f: {"call_id": f.fresh, "token": ANCHOR_TOKEN, "seq": 0}, 12),
+    Statement(calls.BUILD_PAGE, lambda f: {"call_id": f.fresh, "cursor": 0}, 20),
     Statement(calls.FIND_ANCHOR, lambda f: {"token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE,
-                                          "scan": False, "checkout": None, "generation": None}, 12),
+                                          "scan": False, "checkout": None, "point": None, "generation": None}, 12),
     Statement(calls.FIND_EDIT_ANCHOR,
               lambda f: {"token": EDIT_TOKEN, "action": EDITED_ACTION, "source": CALL_SOURCE, "checkout": REQUEST_SHA,
                          "scan": False, "point": None, "generation": None}, 16),
@@ -903,6 +911,41 @@ STATEMENTS = [
 async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool) -> int:
     """Rows ``statement`` handles on ``fleet``, in a transaction rolled back after it."""
     async with fleet.engine.begin() as connection:
+        if statement.statement is calls.LOCK_BUILD_SCAN_ATTEMPT:
+            await connection.execute(
+                r.attempts.insert().values(
+                    attempt_token=fleet.token, batch_id=fleet.fresh, action_key=fleet.arrival.keys("running")[0],
+                    spec_sha256=REQUEST_SHA, **{"class": "build"}, host="saver", worker="source",
+                    tiers=["standard"], leased_at=now(),
+                )
+            )
+        if statement.statement in (calls.BUILD_FRAME_CURSOR, calls.BUILD_PAGE):
+            await connection.execute(calls.APPEND_FRAME, {
+                "call_id": fleet.fresh, "token": ANCHOR_TOKEN, "seq": 0, "cursor": 1, "content": b"progress",
+            })
+        if statement.statement is calls.FIND_ANCHOR and statement.parameters(fleet)["scan"]:
+            await connection.execute(
+                r.batches.update().where(r.batch_id == fleet.fresh).values(
+                    checkout=REQUEST_SHA,
+                )
+            )
+            await connection.execute(
+                r.attempts.update().where(r.attempt_token == ANCHOR_TOKEN).values(
+                    locality_key=theory_key("pkg:t0", REQUEST_SHA), outcome="proof", leased_at=now(),
+                )
+            )
+            await connection.execute(calls.STORE_BUILD_SCAN, {
+                "call_id": fleet.fresh, "token": ANCHOR_TOKEN, "action": key(0),
+                "source": CALL_SOURCE, "ready": json.dumps([f"{SCAN_POINT}.{SCAN_GENERATION}"]),
+            })
+            await connection.execute(
+                r.attempts.update().where(r.attempt_token == EDIT_TOKEN).values(
+                    locality_key=edit_key("pkg:t0", "other checkout"),
+                )
+            )
+            await seed_edit_history(connection)
+            await connection.execute(sa.text("ANALYZE attempts"))
+            await connection.execute(sa.text("ANALYZE action_events"))
         if statement.statement is calls.FIND_EDIT_ANCHOR:
             await seed_edit_history(connection)
             await connection.execute(sa.text("ANALYZE attempts"))
@@ -1229,6 +1272,20 @@ async def test_ready_edit_scan_anchor_handles_few_rows_of_a_busy_fleet(fleet: Fl
             "scan": True, "point": SCAN_POINT, "generation": SCAN_GENERATION,
         },
         16,
+    )
+    rows = await rows_handled(fleet, statement, nested_loops=nested_loops)
+    assert 0 < rows <= statement.budget, f"{statement.name}: {rows} rows handled, budget {statement.budget}"
+
+
+@pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
+async def test_ready_build_scan_anchor_handles_few_rows_of_a_busy_fleet(fleet: Fleet, nested_loops: bool) -> None:
+    statement = Statement(
+        calls.FIND_ANCHOR,
+        lambda f: {
+            "token": ANCHOR_TOKEN, "action": key(0), "source": CALL_SOURCE, "checkout": REQUEST_SHA,
+            "scan": True, "point": SCAN_POINT, "generation": SCAN_GENERATION,
+        },
+        32,
     )
     rows = await rows_handled(fleet, statement, nested_loops=nested_loops)
     assert 0 < rows <= statement.budget, f"{statement.name}: {rows} rows handled, budget {statement.budget}"

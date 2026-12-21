@@ -64,26 +64,52 @@ fun start_remote_failure_spans options tc project plan keys toolchain_key batch_
     {spans = fn node => (drain (); Binarymap.peek (!spans, HolbuildBuildPlan.key node)), drain = drain, stop = stop}
   end
 
-fun remote_proof_error policy (action : Base.theory_action) log
+fun remote_proof_error policy scan_log (action : Base.theory_action) log
                        ({source_text, boundaries, terminations} : failure_spans) kind source_sha256 =
   let
     val heading =
       (if kind = "tactic-timeout" then "tactic timed out" else "proof failed") ^
       " on a remote worker while building " ^ #logical action
     val output = SOME (TheoryCache.RetainedLog log)
+    fun detail proof_reported primary_log =
+      heading ^ "\n" ^
+      TheoryActions.failure_detail policy action source_text boundaries terminations
+        output {message = "hol run failed while building theory script", primary_log = primary_log,
+                proof_reported = proof_reported,
+                statement_source_matches = fn () => HolbuildHash.string_sha256 source_text = source_sha256}
   in
-    TheoryCache.error_with_captured_output
-      (heading ^ "\n" ^
-       TheoryActions.failure_detail policy action source_text boundaries terminations
-         output {message = "hol run failed while building theory script", primary_log = NONE, proof_reported = false,
-                 statement_source_matches = fn () => HolbuildHash.string_sha256 source_text = source_sha256})
-      output
+    case scan_log of
+        NONE => TheoryCache.error_with_captured_output (detail false NONE) output
+      | SOME {primary_end, trailer_start} =>
+          let
+            val text = Base.read_text log
+            val summary =
+              if primary_end < 0 orelse trailer_start < primary_end orelse trailer_start >= size text then
+                raise Base.Error "invalid retained scan log boundaries"
+              else case HolbuildStatus.scan_log_summary (#source_file action) (String.extract (text, trailer_start, NONE)) of
+                       SOME summary => summary
+                     | NONE => raise Base.Error "retained scan log has no trailer at its recorded offset"
+          in
+            case summary of
+                NONE => TheoryCache.error_with_captured_output (detail true NONE) output
+              | SOME _ =>
+                  let
+                    val primary = Base.temp_near log
+                    val _ = Base.write_text primary (String.substring (text, 0, primary_end))
+                    val message = (detail true (SOME primary) handle e => (Base.remove_file primary; raise e))
+                    val _ = Base.remove_file primary
+                    val message = message ^ (if HolbuildStatus.json_mode () then "" else HolbuildStatus.scan_summary_text summary)
+                  in
+                    Base.BuildFailure (HolbuildStatus.inferred_failure message
+                      {log = #log (TheoryCache.captured_output_debug_artifacts output), scan = summary})
+                  end
+          end
   end
 
 (* Diagnose from the worker log without running HOL. Save it where a local
    build would. A missing log, or a marked target's log without its handle
    block, yields NONE. *)
-fun remote_proof_failure (options : ProofSetup.build_options) tc project plan keys toolchain_key node spans {kind, log_sha256} =
+fun remote_proof_failure (options : ProofSetup.build_options) tc project plan keys toolchain_key node spans {kind, log_sha256, scan_log} =
   let
     fun diagnose node =
       case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_build_log project node log_sha256) of
@@ -93,6 +119,7 @@ fun remote_proof_failure (options : ProofSetup.build_options) tc project plan ke
             then NONE
             else
             SOME (remote_proof_error (TheoryActions.checkpoint_policy_for_node options project node)
+                    scan_log
                     (TheoryActions.theory_action (Base.project_artifact_root project) plan keys toolchain_key "" node) log
                     (case spans of
                          SOME spans => spans
@@ -337,6 +364,8 @@ fun theory_load_spec_line token (Base.LoadTheory name) = "load theory " ^ token 
 fun bool_option name value = "option " ^ name ^ "=" ^ ProofSetup.bool_text value
 
 val goal_differences_option = bool_option "goal-differences" true
+fun scan_failure_options NONE = []
+  | scan_failure_options (SOME seconds) = ["option scan-failures=" ^ Real.toString seconds]
 
 fun dependency_spec_lines_with spec_file root plan keys token deps =
   let
@@ -456,6 +485,7 @@ fun action_spec_parts spec_file bundle {root, plan, keys, deps_key, runtime, too
        (if pipeline then [bool_option "pipeline" true] else []) @
        (if install_dependencies_first then [bool_option "install-dependencies-first" true] else []) @
        (case !TheoryCache.tool_cache_name of SOME name => ["option tool-cache=" ^ name] | NONE => []) @
+       scan_failure_options (ProofSetup.scan_failures policy) @
        (if ProofSetup.goal_differences policy then [goal_differences_option] else []),
      timing = if Base.timing_source_loads () then [bool_option "source-load-timing" true] else [],
      files = map #from (#inputs action) @ library_files @ #files deps}

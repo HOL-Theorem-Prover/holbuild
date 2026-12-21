@@ -12,13 +12,13 @@ fun batch_running (HolbuildRemoteExec.Unfollowable _, _) = true
   | batch_running (HolbuildRemoteExec.Unreachable _, _) = true
   | batch_running _ = false
 
-fun collect url batch_id {on_done, note_failure, on_failure} =
+fun collect url batch_id {on_done, note_failure, on_failure, scan_sources} =
   let
     val logs = ref []
     (* Cancellation can omit the log from an earlier attempt. *)
     val seen = ref []
     val misfit = ref false
-    fun on_change (key, state, failure, log, detail) =
+    fun on_change (key, state, failure, log, detail, scan_log) =
       (logs := List.filter (fn (k, _) => k <> key) (!logs);
        if state = "cancelled" then ()
        else seen := (key, log) :: List.filter (fn (k, _) => k <> key) (!seen);
@@ -28,9 +28,11 @@ fun collect url batch_id {on_done, note_failure, on_failure} =
          if Option.isSome (HolbuildStatus.find_substring "does not match its parents" text)
          then misfit := true else ()) detail;
        case (state, failure, log) of
-           ("failed", SOME kind, SOME sha) => on_failure (key, kind, sha)
+           ("failed", SOME kind, SOME sha) => on_failure (key, kind, sha, scan_log)
          | _ => ())
-    val result = HolbuildToolchain.time_phase "remote_exec.follow" (fn () => HolbuildRemoteExec.follow url batch_id on_change)
+    val follow = case scan_sources of NONE => HolbuildRemoteExec.follow
+                 | SOME sources => HolbuildRemoteExec.follow_scanning sources
+    val result = HolbuildToolchain.time_phase "remote_exec.follow" (fn () => follow url batch_id on_change)
   in
     {result = result, logs = rev (!logs), seen = !seen, misfit = !misfit}
   end
@@ -47,9 +49,9 @@ fun is_proof_failure kind = kind = "proof" orelse kind = "tactic-timeout"
 fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, node_with_input_key,
               prefetch_keys, deferred, record_pending, remote_only, record_proof_verdict, build_theory_locally} =
   let
-    fun diagnose_proof node spans kind sha =
+    fun diagnose_proof node spans kind sha scan_log =
       HolbuildBuildExecRemoteClient.remote_proof_failure build_options tc project plan keys toolchain_key node
-        spans {kind = kind, log_sha256 = sha}
+        spans {kind = kind, log_sha256 = sha, scan_log = scan_log}
     fun worker_failure name kind = name ^ " failed on a remote worker: " ^ kind
     val missing_log = "could not fetch the failed theory's build log"
     fun warn_log detail = Base.warn ("remote execution: " ^ missing_log ^ detail)
@@ -57,7 +59,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
       let
         val _ = HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ reason ^ "\n")
         val needs_local = ref false
-        fun diagnose ({input_key, kind, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
+        fun diagnose ({input_key, kind, log_sha256, scan_log, ...} : HolbuildRemoteExec.action_failure) =
           case node_with_input_key input_key of
               NONE => (NONE, input_key, Base.Error ("failed remote action " ^ input_key ^ ": " ^ kind), false)
             | SOME node =>
@@ -70,7 +72,7 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                         SOME _ => previous
                       | NONE =>
                           Option.mapPartial (fn sha => HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
-                            if is_proof then diagnose_proof node (spans node) kind sha
+                            if is_proof then diagnose_proof node (spans node) kind sha scan_log
                             else Option.map (fn path => TheoryCache.error_with_captured_output
                                        (worker_failure name kind) (SOME (TheoryCache.RetainedLog path)))
                                    (Scheduling.fetch_remote_build_log project node sha))) log_sha256
@@ -152,21 +154,22 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
           handle e => (stop (); Option.app (fn {settled, ...} => ignore (settled ())) settled; raise e)
         val early_diagnoses = ref (Redblackmap.mkDict String.compare)
         val early_mutex = Mutex.mutex ()
-        fun diagnose_early (key, kind, sha) =
+        fun diagnose_early (key, kind, sha, scan_log) =
           case node_with_input_key key of
               NONE => ()
             | SOME node =>
-                case diagnose_proof node (#spans failure_spans node) kind sha of
+                case diagnose_proof node (#spans failure_spans node) kind sha scan_log of
                     NONE => ()
                   | SOME e =>
-                      let val msg = Scheduling.build_error_message e
+                      let val failure = Scheduling.build_failure e
+                          val msg = #message failure
                       in
                         Mutex.lock early_mutex;
                         early_diagnoses := Redblackmap.insert (!early_diagnoses, key, (sha, e));
                         Mutex.unlock early_mutex;
                         !HolbuildStatus.command_failure
                           (HolbuildBuildPlan.logical_name node,
-                           HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts);
+                           failure);
                         if HolbuildStatus.json_mode () then ()
                         else HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n")
                       end
@@ -197,17 +200,18 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                (HolbuildToolchain.phase_line_milliseconds
                   {name = "remote_exec.first_failure", status = "ok",
                    ms = Time.toMilliseconds (Time.- (Time.now (), follow_start)), fields = []}))
-        fun queue_failure (key, kind, sha) =
+        fun queue_failure (key, kind, sha, scan_log) =
           if is_proof_failure kind andalso not (!Base.show_probe_handles) andalso
              not (Redblackset.member (!early_queued, key))
-          then (early_queued := Redblackset.add (!early_queued, key); #add early_pool (key, kind, sha))
+          then (early_queued := Redblackset.add (!early_queued, key); #add early_pool (key, kind, sha, scan_log))
           else ()
       in
         let
           val {result, logs, seen, misfit} =
             collect url batch_id
               {on_done = note_done build_options node_with_input_key add, note_failure = note_first_failure,
-               on_failure = queue_failure}
+               on_failure = queue_failure,
+               scan_sources = if isSome (#scan_failures build_options) then SOME (Option.map Base.source_file o node_with_input_key) else NONE}
           val settled = HolbuildToolchain.time_phase "remote_exec.settled" stop_all
         in
           HolbuildToolchain.time_phase "remote_exec.report" (#drain early_pool);

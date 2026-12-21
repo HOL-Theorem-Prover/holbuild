@@ -20,7 +20,7 @@ from uuid import UUID
 
 from remote_exec.call_work import CallClaim, ClaimTrace, FinishOutcome, FrameKind, PreparationUpdate
 from remote_exec.call_work import JsonValue as _JSON
-from remote_exec.formats import AheadParent, DepsHeapReport, FormatError, InlineBlob, WorkerKind
+from remote_exec.formats import AheadParent, DepsHeapReport, FormatError, InlineBlob, ProofSource, WorkerKind
 from remote_exec.membership import REFRESH_SECONDS, Membership
 from remote_exec.memory_shadow import StartSample
 
@@ -178,6 +178,12 @@ class _ProxyHTTPHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler)
 class _CallFrame:
     kind: FrameKind
     content: str
+
+
+@dataclass(frozen=True)
+class _BuildScanFrame:
+    source: ProofSource
+    frame: _CallFrame
 
 
 @dataclass(frozen=True)
@@ -386,7 +392,7 @@ class Coordinator:
     def _post_json(
         self,
         path: str,
-        body: _WorkerReport | _HostReport | _Published | _CallFrame | _CallFinish | _PinQuery,
+        body: _WorkerReport | _HostReport | _Published | _CallFrame | _BuildScanFrame | _CallFinish | _PinQuery,
         timeout: float,
     ) -> _Reply:
         return self._post(path, json.dumps(body, default=vars).encode(), "application/json", timeout)
@@ -464,6 +470,32 @@ class Coordinator:
                 return True
             case _:
                 raise FormatError("invalid call frame acknowledgement")
+
+    def build_frame(
+        self,
+        claim: Claim,
+        seq: int,
+        source: ProofSource,
+        kind: FrameKind,
+        content: bytes,
+        timeout: float,
+    ) -> int:
+        if claim.batch_id is None:
+            raise FormatError("scanning build claim has no batch")
+        reply = self._post_json(
+            f"/v1/build-work/{claim.batch_id}/{claim.attempt_token}/frames/{seq}",
+            _BuildScanFrame(source, _CallFrame(kind, b64encode(content).decode("ascii"))),
+            timeout,
+        )
+        if 400 <= reply.status < 500 and reply.status != 429:
+            return reply.status
+        if reply.status != 200:
+            raise RuntimeError(f"build frame answered HTTP {reply.status}")
+        match reply.body:
+            case {"cursor": int(cursor)} if type(cursor) is int and cursor > 0:
+                return reply.status
+            case _:
+                raise FormatError("invalid build frame acknowledgement")
 
     def report_preparation(self, call_id: str, token: str, update: str, *, remaining: float | None = None) -> bool:
         reply = self._post(

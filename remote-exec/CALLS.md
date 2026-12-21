@@ -288,6 +288,44 @@ can run independently. If a matching build already holds the lease, the
 edit request declines with `build_in_flight`. If the edit lease ends
 without publication, a waiting ordinary build can claim the action.
 
+## Calls during a scanning build
+
+An ordinary build submitted with `--scan-failures SECONDS` uses the same
+failure scan and point kinds as an edit. Its client follows
+`GET /v1/batches/{batch_id}/follow?cursor=N`, beginning at zero. The
+ordinary action and terminal batch records retain their existing format.
+Call IDs use the call follow endpoint instead.
+Each additional `scan-frame` record carries the batch-wide `cursor`,
+`input_key`, `attempt_token`, attempt-local `seq` and `progress` object.
+`progress.source` contains the worker's exact `file` and `deps` digests.
+`progress.frame` has the call frame's `kind` and base64 `content`.
+The kinds are `edit-failure` and `edit-point-ready` with the JSON
+payloads described above. The build client emits `proof_failure` and
+`point_ready` JSON events for input keys in its confirmed plan. It advances
+the cursor past unmatched frames without emitting them. Reconnect using
+the greatest received cursor. The stream retains frames until the batch is collected
+by retention.
+
+A ready frame records the exact point and generation before it is visible
+to the follower. Submit the handle with the matching checkout, file and
+dependencies in the normal call request. The coordinator can admit both
+the first failed point and later scan points before the build completes.
+It pins the source attempt and offers the call only to the saving host.
+An unrelated checkout or a newer edit verdict, build attempt or peer
+completion of the same checkout and theory makes a registered point stale.
+A lost or unregistered later scan point cannot be replayed. The solver
+receives the same provenance as for a scanned edit.
+
+The terminal failed action and its log still provide the build verdict,
+including when an unavailable frame endpoint prevented live delivery.
+An attachment without the scan option still reports the retained final
+failure and its continuation summary. The worker's result records the
+retained primary diagnostic boundary and scan trailer offset, which
+the coordinator returns with that log. Only such a receipt authorizes
+scan-summary decoding.
+Batches without the option use the ordinary `/events` stream and ordinary
+call admission.
+
 ## Worker operations
 
 Use the call-work endpoints for a call lease. The ordinary heartbeat and
