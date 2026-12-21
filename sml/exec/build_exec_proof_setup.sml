@@ -682,7 +682,14 @@ fun parallel_all width work items =
                   SOME (j, _) => if j < i then () else failure := SOME (i, e)
                 | NONE => failure := SOME (i, e))
           fun run (i, item) = if after_failure i then () else work item handle e => note i e
-          val {add, drain, stop} = background_pool (HolbuildCacheRequestStats.inherit_scope ()) width run
+          val stats = HolbuildCacheRequestStats.inherit_scope ()
+          val required = HolbuildRemoteCache.reads_required ()
+          val revalidating = HolbuildRemoteCache.reads_revalidate ()
+          fun with_scope enabled apply f = if enabled then apply f else f ()
+          fun wrap worker = stats (fn () =>
+            with_scope required HolbuildRemoteCache.required (fn () =>
+              with_scope revalidating HolbuildRemoteCache.revalidating worker))
+          val {add, drain, stop} = background_pool wrap width run
         in
           (List.app add (ListPair.zip (List.tabulate (length items, fn i => i), items)); drain ())
           handle e => (stop (); raise e);

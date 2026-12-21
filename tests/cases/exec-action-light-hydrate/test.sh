@@ -914,6 +914,7 @@ touch -d @946684800 "${marks[0]}"
 rm -f "$worker_cache/action-manifest-stats"
 cone_check cone-hit hit
 exec_action_phases cone-walk | grep -qx 'cachewalkmanifestlocaln:[1-9][0-9]*'
+require_no_grep '^phase-ms=.*cachewalkpeak:' "$tmpdir/cone-walk.result"
 require_no_grep '^phase-ms=.*cachewalk' "$tmpdir/cone-hit.result"
 (( $(stat -c %Y "${marks[0]}") > 946684800 )) || { echo "a record hit did not refresh its bundle mark" >&2; exit 1; }
 unrelated_key=$(printf 'unrelated manifest' | sha256sum | cut -d ' ' -f1)
