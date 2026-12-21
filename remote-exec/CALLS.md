@@ -227,7 +227,10 @@ An empty list or string denotes absent handles or goal output. Older drivers
 omit these fields. The verdict anchors calls to its revision and
 checkout as soon as the frame arrives. The coordinator holds those calls
 until the edited spec and probe points are installed in the edit host's
-cache, then offers them there while the worker publishes the remote copies.
+cache, then offers them only on that host. Saved probe states from failed
+edits stay on the saving host. If the host evicts a saved generation, a
+call to that generation returns `unavailable`. The worker still copies
+the edited spec to the remote cache so it can read it after local eviction.
 The pending deadline is 60 seconds. A local installation failure
 returns HTTP 409 with `probe_publication_failed` on submission, or an
 `unavailable` tail with optional `detail` for a queued call. A newer edit
