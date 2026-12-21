@@ -106,12 +106,10 @@ fun remote_proof_error policy (action : Base.theory_action) log
                 proof_reported = proof_reported,
                 statement_source_matches = fn () => HolbuildHash.string_sha256 source_text = source_sha256}
     val scan_log =
-      if isSome (ProofSetup.scan_failures policy) then
-        let val text = Base.read_text log
-        in Option.map (fn (bytes, summary) => (text, bytes, summary))
-             (HolbuildStatus.scan_log_summary (#source_file action) (String.fields (fn c => c = #"\n") text))
-        end
-      else NONE
+      let val text = Base.read_text log
+      in Option.map (fn (bytes, summary) => (text, bytes, summary))
+           (HolbuildStatus.scan_log_summary (#source_file action) text)
+      end
   in
     case scan_log of
         NONE => TheoryCache.error_with_captured_output (detail false NONE) output

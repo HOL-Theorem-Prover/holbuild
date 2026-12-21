@@ -1507,7 +1507,10 @@ holbuild build --skip-checkpoints MyTheory
   `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
   to scan when a pipelined attempt fails. Fleet builds with the option
   receive live failure and point-ready events through the batch follow
-  stream. Builds and sessions reject combinations with `--tool-cache` and
+  stream. Ordinary shared-checkpoint publication retains eligible states saved
+  before the first failure was assumed. The attached final verdict comes from
+  the retained scan log even if the client omits the scan option.
+  Builds and sessions reject combinations with `--tool-cache` and
   `--tool-cache-dir` to keep the scan from writing to a persistent tool cache.
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
   `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them

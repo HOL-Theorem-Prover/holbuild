@@ -2347,7 +2347,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 (finish_deps_heap_phases ();
                  Actions.set_attached_child NONE;
                  tools_first := (fn () => ());
-                 (if isSome (ProofSetup.scan_failures policy) then () else
+                 (* Only the checked edit keeps its prefix host-local. A
+                    build's ordinary saves precede its diagnostic continuation. *)
+                 (if isSome edit_scan_failures then () else
                  (deferred := (fn () =>
                    (publish_shared true (if isSome (!early_result) then Shared.PublishEarly else Shared.PublishNow);
                     publish_failed_tools ()));
@@ -2358,7 +2360,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                          (publish_failed_tools (); if !cancelled then NONE else pending));
                  (case e of
                       Inputs.ActionFailed (Inputs.AheadAbandoned, _) => ()
-                    | _ => if outlined orelse ProofSetup.checks_only policy orelse Option.isSome (!light_records) then ()
+                    | _ => if outlined orelse ProofSetup.checks_only policy orelse Option.isSome (!light_records) orelse
+                              isSome (ProofSetup.scan_failures policy) then ()
                            else set_write_modules ())));
                  raise e)
           in

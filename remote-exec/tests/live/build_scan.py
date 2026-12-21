@@ -249,6 +249,25 @@ assert remote == local, (remote, local)
 print("local and fleet scans delivered matching failure reports and three ready points", flush=True)
 
 
+def attach_without_scan(batch_id: str) -> tuple[dict, str]:
+    attached = holbuild(
+        "--json", "build", "--attach", batch_id, "--remote-exec", fleet, "--remote-only", "ATheory", capture_output=True
+    )
+    assert attached.returncode == 1, attached
+    events = [json.loads(line) for line in attached.stdout.splitlines()]
+    [verdict] = [row["failure"] for row in events if row["event"] == "node_failed"]
+    [error] = [row["message"] for row in events if row["event"] == "error"]
+    return verdict, error
+
+
+original_events = json.loads((root / "fleet-events.json").read_text())
+[original_batch] = {row["batch_id"] for row in original_events if row["event"] == "proof_failure"}
+verdict, _ = attach_without_scan(original_batch)
+assert verdict["theorem"] == "first" and verdict["scan_stop"] == "end_of_file", verdict
+assert [row["theorem"] for row in verdict["additional_failures"]] == ["second", "third"], verdict
+print("attachment without the scan option retains the final continuation summary", flush=True)
+
+
 # An opted-in fast resubmission must discard reports from its unconfirmed
 # source when an edit lands between submission and the full plan.
 script = source.read_text().replace("Time.fromSeconds 12", "Time.fromSeconds 0")
@@ -365,6 +384,10 @@ assert verdict["source_line"] == report["source_line"] == 6 and "scan_stop" not 
 assert "Tactical.FAIL_TAC: first termination failure" in error["message"], error
 print("terminal first failure retains its actual diagnostic", flush=True)
 terminal_source = source.read_text()
+verdict, message = attach_without_scan(report["batch_id"])
+assert verdict["source_line"] == report["source_line"] and "scan_stop" not in verdict, verdict
+assert "Tactical.FAIL_TAC: first termination failure" in message, message
+print("attachment without the scan option retains the terminal failure", flush=True)
 
 
 # Put the first diagnostic in the middle omitted by ordinary log truncation.
@@ -495,10 +518,7 @@ print("long first diagnostic ending in the ordinary tail retains its header", fl
 
 # Attaching after the source changes still reports the old batch's failure,
 # but cannot publish that revision's failure or ready-point events.
-original_events = json.loads((root / "fleet-events.json").read_text())
-[(original_batch, original_key)] = {
-    (row["batch_id"], row["input_key"]) for row in original_events if row["event"] == "proof_failure"
-}
+[original_key] = {row["input_key"] for row in original_events if row["event"] == "proof_failure"}
 attached = holbuild("--json", "build", "--attach", original_batch, *remote_options, capture_output=True)
 assert attached.returncode == 1, (attached.returncode, attached.stderr[-10000:])
 events = [json.loads(line) for line in attached.stdout.splitlines()]
