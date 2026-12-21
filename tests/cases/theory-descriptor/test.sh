@@ -384,6 +384,11 @@ before_relaxed = manifest.read_bytes()
 relaxed_cold = run_cold(strict_node, *strict_args, "--allow-cache-timeout-discrepancy", flags=strict_flags)
 assert emitted_cone(relaxed_cold)["deps_output_key"] == cold_receipt["deps_output_key"]
 assert {path.name for path in timeouts.iterdir()} == certificates
+fallback(strict_node, "invalid_cone", cone_receipt=cold_receipt)
+code, events, log = run_saved(strict_node, "--allow-cache-timeout-discrepancy",
+                              "--session-checkpoints", str(work / "relaxed-session"), cone_receipt=cold_receipt)
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+assert {path.name for path in timeouts.iterdir()} == certificates
 manifest.write_bytes(before_relaxed)
 
 
@@ -561,6 +566,28 @@ with events_path.open("w") as sink, subprocess.Popen(
             raise
 events = [json.loads(line) for line in events_path.read_text().splitlines()]
 assert proc.returncode == 1 and [e["type"] for e in events] == ["deps_loaded", "verdict", "failed"], (events, log)
+
+# A saved point can resume against the dependency receipt from the relaxed
+# cold run, but that receipt must never certify the stricter timeout.
+marked_table = work / "strict-marked-deps"
+strict_marked_plan = plan_document("--probes-may-follow", "--tactic-timeout", "1",
+                                   "--plan-deps-out", str(marked_table))
+strict_marked = next(node for node in strict_marked_plan["nodes"] if node["target"])
+marked_flags = ["--cone-index-dir", str(cold_cones), "--plan-deps-key", strict_marked_plan["plan_deps_key"]]
+(cold_root / source).write_text(marked_failure)
+marked_cold = run_cold(strict_marked, "--plan-deps", str(marked_table), "--write-cone-index",
+                       "--force=theory", "--allow-cache-timeout-discrepancy", flags=marked_flags, expected=1)
+assert emitted_cone(marked_cold) == cold_receipt
+point = next(handle for event in marked_cold if event["type"] == "verdict"
+             for handle in event["probe_points"] if "\tstate=saved" in handle)
+relaxed_probe = work / "relaxed-probe.sml"
+relaxed_probe.write_text("val SOME _ = HolbuildProbePoints.saved_point ();\n")
+probe_flags = ["--probe-point", point, "--probe-script", str(relaxed_probe)]
+fallback(strict_marked, "invalid_cone", *probe_flags, cone_receipt=cold_receipt)
+code, events, log = run_saved(strict_marked, *probe_flags, "--allow-cache-timeout-discrepancy",
+                              cone_receipt=cold_receipt)
+assert code == 0 and [event["type"] for event in events] == ["verdict"] and events[0]["ok"], (events, log)
+assert {path.name for path in timeouts.iterdir()} == certificates
 
 failed_text = edited_text.replace("ACCEPT_TAC TRUTH", "NO_TAC")
 source.write_text(failed_text)
