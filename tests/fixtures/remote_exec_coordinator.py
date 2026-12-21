@@ -208,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
         batch = state / f"{parts[3]}.batch" if len(parts) == 5 and parts[4] == "events" else None
         if batch is None or not batch.exists():
             return self.answer(404, {"detail": "no such batch"})
-        if (state / "down").exists() or (state / "ended").exists():
+        if (state / "down").exists() or (state / "ended").exists() or batch.with_suffix(".events-unavailable").exists():
             return self.answer(503, {"detail": "restarting"})
         restarting = state / "restarting"
         if restarting.exists() and int(restarting.read_text()) > 0:
@@ -322,6 +322,9 @@ class Handler(BaseHTTPRequestHandler):
                 if event["state"] == "done" and result.exists() and not cancelled:
                     record = dict(line.split("=", 1) for line in result.read_text().splitlines()[1:])
                     event["log_sha256"] = record["log"].split()[0] if "log" in record else None
+                    missing_log = state / "missing-log-hash"
+                    if missing_log.exists() and missing_log.read_text().strip() == fields[4]:
+                        event["log_sha256"] = None
                 if result.exists():
                     recorded = dict(line.split("=", 1) for line in result.read_text().splitlines()[1:] if "=" in line)
                     for line_name, event_name in (("heap-key", "heap_key"), ("deps-heap", "deps_heap")):

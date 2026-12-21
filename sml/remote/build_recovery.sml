@@ -27,6 +27,10 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     (* (input_key, log) of each action whose latest state in a batch was done
        with its own log; a later batch's other state revokes it. *)
     val runs = ref ([] : (string * string) list)
+    val echoed_logs = ref (Redblackmap.mkDict String.compare)
+    fun echo_once (key, sha) =
+      Redblackmap.peek (!echoed_logs, key) <> SOME sha andalso
+      (echoed_logs := Redblackmap.insert (!echoed_logs, key, sha); true)
     (* An expired dependency cone can take one retry per layer. *)
     fun can_retry () = length (!attempts) < 32
     fun force missing =
@@ -54,14 +58,17 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
         | SOME (batch_id, seen) =>
             let
               val carried = !resubmitted_logs
-              val executions = Redblackset.addList (Redblackset.empty String.compare,
-                List.mapPartial (fn (key, Execution _) => SOME key | _ => NONE) carried)
+              val executed = executed_log carried
               val _ = resubmitted_from := NONE
               fun late (key, sha) =
-                if Redblackset.member (executions, key) orelse
-                   Option.map #log (Redblackmap.peek (seen, key)) = SOME (SOME sha)
+                if executed key orelse
+                   (case Redblackmap.peek (seen, key) of
+                        NONE => false
+                      | SOME {log, cache_journal, ...} => log = SOME sha orelse cache_journal = SOME sha)
                 then NONE else SOME (key, Late sha)
-            in carried @ List.mapPartial late (HolbuildRemoteExec.late_logs url batch_id) end
+              val observed = List.mapPartial (fn (key, {stopped_log, ...}) =>
+                Option.map (fn sha => (key, sha)) stopped_log) (Redblackmap.listItems seen)
+            in carried @ List.mapPartial late (observed @ HolbuildRemoteExec.late_logs url batch_id) end
     fun note_runs batch_logs (seen : (string, HolbuildRemoteBuildFollow.observed_action) Redblackmap.dict) =
       runs := List.filter (fn (key, _) => not (Redblackmap.inDomain (seen, key))) (!runs) @
               List.mapPartial (fn (key, log) =>
@@ -84,12 +91,14 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
         latest_logs (earlier @ map (fn (key, hash) => (key, Execution hash)) batch_logs)
         before resubmitted_logs := []
       end
+    fun restore_logs logs =
+      HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key
+        (log_hashes logs) (!runs) (executed_log logs) echo_once
+
     fun restore_carried () =
       let val logs = carried_logs ()
       in logs before (if null logs then () else
-           (HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key
-              (log_hashes logs) (!runs) (executed_log logs);
-            resubmitted_logs := []))
+           (restore_logs logs; resubmitted_logs := []))
       end
     fun restore_pending_logs () =
       case carried_logs () before resubmitted_logs := [] of
@@ -147,9 +156,8 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
         end
   in
     {collect_logs = collect_logs, has_carried_log = has_carried_log,
-     restore_carried = restore_carried, restore_pending_logs = restore_pending_logs,
+     restore_logs = restore_logs, restore_carried = restore_carried, restore_pending_logs = restore_pending_logs,
      carry_to_deferred = carry_to_deferred,
-     runs = fn () => !runs,
      can_retry = can_retry, retry_batch = retry_batch, retry_restore = retry_restore}
   end
 

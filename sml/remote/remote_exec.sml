@@ -426,7 +426,11 @@ fun keep_inline_log sha hex =
 type action_change =
   {key : string, theory : string, state : string, failure : string option, log : string option,
    detail : string option, rebuilt : LargeInt.int option, previous_execution_log : string option option,
+   cache_journal : string option,
    warn_missing_log : unit -> unit}
+
+fun cancelled_log failure log =
+  if String.isPrefix "skipped because of " (Option.getOpt (failure, "")) then NONE else log
 
 fun action_log_metadata read_rebuilt line =
   let
@@ -505,18 +509,17 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
        ended the batch, with the log its worker uploaded as it stopped it:
        what it printed up to then.  After an earlier attempt failed, the log
        may be that attempt's, if the stopped one uploaded none. *)
-    fun stopped_action (key, ("cancelled", kind, log as SOME _)) =
-          let fun action kind = SOME {input_key = key, theory = name key, kind = kind, log_sha256 = log}
+    fun stopped_action (key, ("cancelled", failure, log)) =
+          let fun action kind = Option.map (fn sha =>
+                {input_key = key, theory = name key, kind = kind, log_sha256 = SOME sha}) (cancelled_log failure log)
           in
-            case kind of
+            case failure of
                 NONE => action "cancelled"
               | SOME "deadline" =>
                   action (if Binaryset.member (!retried, key)
                           then "stopped at the batch deadline after an earlier attempt failed; the log below may be that attempt's"
                           else "stopped at the batch deadline")
-              | SOME earlier =>
-                  if String.isPrefix "skipped because of " earlier then NONE
-                  else action ("cancelled after an attempt that failed (" ^ earlier ^ "); the log below may be that attempt's")
+              | SOME earlier => action ("cancelled after an attempt that failed (" ^ earlier ^ "); the log below may be that attempt's")
           end
       | stopped_action _ = NONE
     (* A line cut off by a dropped connection, perhaps with curl's error
@@ -540,15 +543,22 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
                 then action_log_metadata (done orelse evicted) line else (NONE, NONE)
               val reported_state = if done andalso rebuilt = SOME 0 then SOME "cached" else raw_state
               val state = Option.getOpt (reported_state, "")
-              val log = if evicted andalso rebuilt = SOME 0 then NONE else json_string_field "log_sha256" line
+              val previous = Binarymap.peek (!states, key)
+              val raw_log = json_string_field "log_sha256" line
+              val cache_journal =
+                if state = "cached" then raw_log
+                else Option.mapPartial (fn (_, _, {cache_journal, ...}) => cache_journal) previous
+              val log = if (evicted andalso rebuilt = SOME 0) orelse
+                           (state = "cancelled" andalso raw_log = cache_journal)
+                        then NONE else raw_log
               val previous_execution_log =
                 if evicted andalso rebuilt = SOME 1 andalso log = NONE andalso receipt = NONE then SOME NONE
                 else receipt
-              val previous = Binarymap.peek (!states, key)
               val state_changed = Option.map (fn (_, (s, _, _), _) => s) previous <> SOME state
               val status = (state, failure, log)
               val detail = json_string_field "failure_detail" line
-              val metadata = (detail, rebuilt, previous_execution_log)
+              val metadata = {detail = detail, rebuilt = rebuilt, previous_execution_log = previous_execution_log,
+                              cache_journal = cache_journal}
               val action_changed =
                 Option.map (fn (_, status, metadata) => (status, metadata)) previous <> SOME (status, metadata)
               val attempts = json_int_field "attempts" line
@@ -584,6 +594,7 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
                     | _ => ());
                  on_change {key = key, theory = action_name, state = state, failure = failure, log = log,
                             detail = detail, rebuilt = rebuilt, previous_execution_log = previous_execution_log,
+                            cache_journal = cache_journal,
                             warn_missing_log = fn () => if report_events then warn_missing_log key else ()});
               let
                 val heap_line = (state, Option.getOpt (json_string_field "deps_heap" line, "unknown"))
@@ -835,7 +846,8 @@ fun late_logs url batch_id =
   let
     fun late line =
       if json_string_field "state" line = SOME "cancelled" then
-        case (json_string_field "input_key" line, json_string_field "log_sha256" line) of
+        case (json_string_field "input_key" line,
+              cancelled_log (json_string_field "last_failure" line) (json_string_field "log_sha256" line)) of
             (SOME key, SOME sha) => SOME (key, sha)
           | _ => NONE
       else NONE

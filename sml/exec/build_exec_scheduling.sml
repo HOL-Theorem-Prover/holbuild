@@ -1942,7 +1942,7 @@ fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_opt
   end
 
 (* Logs belong to this execution, not the cached theory entry. *)
-fun restore_remote_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs runs executed_log =
+fun restore_remote_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs runs executed_log echo_once =
   let
     val log_table = List.foldl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
@@ -1951,7 +1951,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
     (* A marked target served whole from a cache ran nothing and has no log. *)
     fun required_log node =
       TheoryActions.force_node options project node orelse ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
-      orelse (marked node andalso Option.isSome (Option.join (Redblackmap.peek (log_table, HolbuildBuildPlan.input_key_for keys node))))
+      orelse marked node
     fun restore node =
       let
         val traced = ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
@@ -1969,7 +1969,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
                else NONE)
           | SOME sha =>
               let
-                val ran = required andalso List.exists (fn run => run = (key, sha)) runs
+                val ran = if required andalso List.exists (fn run => run = (key, sha)) runs then SOME sha else NONE
               in
                 Option.map (fn path => (node, traced, path, ran))
                   (fetch_completed_build_log {required = required, marked = required andalso marked node} project node key sha)
@@ -1994,11 +1994,12 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
     fun note_run (node, _, path, ran) =
       let val key = HolbuildBuildPlan.input_key_for keys node
       in
-        if ran then
-          (TheoryCache.note_remote_run key;
-           if HolbuildStatus.json_mode () andalso TheoryCache.echo_child_logs ()
-           then HolbuildStatus.message_stdout (Base.echoed_log (Base.read_text path)) else ())
-        else TheoryCache.forget_remote_run key
+        case ran of
+            SOME sha =>
+              (TheoryCache.note_remote_run key;
+               if HolbuildStatus.json_mode () andalso TheoryCache.echo_child_logs () andalso echo_once (key, sha)
+               then HolbuildStatus.message_stdout (Base.echoed_log (Base.read_text path)) else ())
+          | NONE => TheoryCache.forget_remote_run key
       end
     fun report (node, traced, path, _) =
       if not traced then ()

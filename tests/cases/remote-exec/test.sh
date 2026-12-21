@@ -689,6 +689,11 @@ run passed-log-outage 1 build --remote-exec "$coordinator" --probes-may-follow B
 rm "$state/log-outage"
 require_grep "could not fetch the remote build log" "$tmpdir/passed-log-outage.log"
 require_no_grep "building.*locally" "$tmpdir/passed-log-outage.log"
+write_theories passed-log-hashless
+echo rx:BTheory > "$state/missing-log-hash"
+run passed-log-hashless 1 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
+rm "$state/missing-log-hash"
+require_grep 'reported no log hash for required theory rx:BTheory' "$tmpdir/passed-log-hashless.log"
 write_theories cut
 
 # With --remote-only, a HOL toolchain that no cache holds is an error (exit
@@ -1246,6 +1251,26 @@ execution_sha=$(result_log_hash "$state/result-$key")
 cmp "$remote_root/cas/$execution_sha" "$project/.holbuild/logs/current/rxk/ATheory/build.log"
 cmp "$tmpdir/deferred-parent.log" "$project/.holbuild/logs/remote/$stopped_sha.log"
 rm "$state/$deferred.events" "$state/$replacement.events"
+
+# A marked parent can have its log restored again when the next wave settles.
+project=$tmpdir/client-cutoff-echo
+write_simple_project "$project" rxd
+write_cutoff one one
+run client-cutoff-echo-seed 0 build CTheory
+write_cutoff two one
+HOLBUILD_ECHO_CHILD_LOGS=1 run client-cutoff-echo 0 --json build --remote-exec "$coordinator" \
+  --remote-only --probes-may-follow ATheory CTheory
+require_grep 'deferred theories' "$tmpdir/client-cutoff-echo.log"
+python3 - "$tmpdir/client-cutoff-echo.log" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.startswith("{")]
+echoes = [event for event in events if event["event"] == "message" and event["stream"] == "stdout"
+          and '<<HOL message: Created theory "A">>' in event["message"]]
+assert len(echoes) == 1, len(echoes)
+PY
 
 # A theory is cut off only once everything it depends on has settled: X <- V
 # <- W <- Y, with a proof edit to X and a statement edit to W.  V is reused;
@@ -2042,6 +2067,17 @@ for completion in hashless replaced cached legacy-peer attached-cache missed-has
   fi
 done
 
+# A legacy requeue can carry a cache journal through to a stopped snapshot.
+{
+  record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}'
+  record_action "$key" rxf:BTheory waiting null "$cone_sha"
+  record_action "$key" rxf:BTheory cancelled null "$cone_sha"
+  printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
+} > "$state/$batch.events"
+rm -f "$local_log"
+run stopped-cache-journal 1 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
+require_no_file "$local_log"
+
 # One missing required log, or cancellation, must still account for a
 # completed ancestor. Neither path prints a proof trace.
 force_a_key=$(action_field "$state/$(batch_ids force-seed).batch" rxf:ATheory 2)
@@ -2105,6 +2141,19 @@ for case in "done done" "cancelled cancelled" "cancelled-requeue cancelled" "can
     require_no_grep 'the worker log for A' "$tmpdir/finished-logs-$scenario.log"
   fi
 done
+{
+  record_action "$force_a_key" rxf:ATheory done null "$force_a_sha" '{"rebuilt":1}'
+  record_action "$force_a_key" rxf:ATheory cancelled '"deadline"' "$stopped_a_sha" null "$force_a_sha"
+  record_action "$key" rxf:BTheory failed '"proof"' ""
+  printf '%s\n' '{"type":"batch","state":"failed","failure":"deadline: still running after 12 h"}'
+} > "$state/$batch.events"
+rm -f "$force_a_log" "$stopped_a_log"
+run finished-logs-mixed-proof 75 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
+require_grep "the partial log from A's stopped retry" "$tmpdir/finished-logs-mixed-proof.log"
+require_grep "child log: $stopped_a_log" "$tmpdir/finished-logs-mixed-proof.log"
+cmp "$tmpdir/finished-ancestor.log" "$force_a_log"
+cmp "$tmpdir/stopped-ancestor.log" "$stopped_a_log"
+
 for outcome in done disconnected; do
   {
     record_action "$force_a_key" rxf:ATheory done null "$force_a_sha" '{"rebuilt":1}'
@@ -2148,7 +2197,7 @@ for stop in cancelled deadline; do
 done
 rm "$state/$batch.events"
 
-for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "late-deadline cancelled deadline" "refused done refused" "evicted failed refused" "export-error done export-error" "prepare-error done prepare-error"; do
+for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "late-observed cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "late-deadline cancelled deadline" "refused done refused" "evicted failed refused" "export-error done export-error" "prepare-error done prepare-error"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   {
@@ -2192,6 +2241,9 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
     } > "$state/revoked-retry.events"
     printf 'if [[ -f %q ]]; then mv %q %q; rm %q; fi\n' \
       "$state/b$((n + 2)).batch" "$state/revoked-retry.events" "$state/b$((n + 1)).events" "$state/on-submit" > "$state/on-submit"
+  elif [[ $name == late-observed ]]; then
+    printf 'if [[ -f %q ]]; then touch %q; rm %q; fi\n' \
+      "$state/b$((n + 2)).batch" "$state/b$((n + 1)).events-unavailable" "$state/on-submit" > "$state/on-submit"
   fi
   expected=0
   flags=(--force=theory)
@@ -2216,6 +2268,10 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
   HOLBUILD_ECHO_CHILD_LOGS=1 run "resubmitted-$name" "$expected" --json build --remote-exec "$coordinator" --remote-only "${flags[@]}" BTheory
   rm "$state/b$((n + 1)).events" "$state/b$((n + 2)).events"
   require_grep "resubmitting" "$tmpdir/resubmitted-$name.log"
+  if [[ $name == late-observed ]]; then
+    require_grep 'could not read the logs of remote batch .*HTTP 503' "$tmpdir/resubmitted-$name.log"
+    rm "$state/b$((n + 1)).events-unavailable"
+  fi
   case $second in
     hashless)
       require_grep_count 1 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/resubmitted-$name.log"

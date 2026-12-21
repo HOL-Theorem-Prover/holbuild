@@ -5,7 +5,9 @@ structure Base = HolbuildBuildExecBase
 structure Scheduling = HolbuildBuildExecScheduling
 structure TheoryCache = HolbuildBuildExecTheoryCache
 
-type observed_action = {state : string, log : string option, failure : string option}
+type observed_action =
+  {state : string, log : string option, failure : string option,
+   stopped_log : string option, cache_journal : string option}
 
 fun progress_message {built, total} =
   if total = 0 then "the coordinator reported no theories"
@@ -21,7 +23,8 @@ fun collect url batch_id {on_done, note_failure, on_failure, has_carried_log} =
     val names = ref (Redblackmap.mkDict String.compare)
     val seen = ref (Redblackmap.mkDict String.compare : (string, observed_action) Redblackmap.dict)
     val misfit = ref false
-    fun on_change ({key, theory, state, failure, log, detail, rebuilt, previous_execution_log, warn_missing_log} :
+    fun on_change ({key, theory, state, failure, log, detail, rebuilt, previous_execution_log, cache_journal,
+                    warn_missing_log} :
                    HolbuildRemoteExec.action_change) =
       let
         fun remember hash =
@@ -40,7 +43,9 @@ fun collect url batch_id {on_done, note_failure, on_failure, has_carried_log} =
           if state = "cancelled" then Option.mapPartial #log (Redblackmap.peek (!seen, key))
           else log
       in
-        seen := Redblackmap.insert (!seen, key, {state = state, log = seen_log, failure = failure});
+        seen := Redblackmap.insert (!seen, key,
+          {state = state, log = seen_log, failure = failure, cache_journal = cache_journal,
+           stopped_log = if state = "cancelled" then HolbuildRemoteExec.cancelled_log failure log else NONE});
         (case state of
              "done" => (if rebuilt = SOME 1 andalso log = NONE then Scheduling.finish_pending_remote_log key else ();
                         on_done (key, HolbuildStatus.Built);
@@ -100,8 +105,9 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                 let
                   val name = HolbuildBuildPlan.logical_name node
                   val is_proof = is_proof_failure kind
+                  val separated = separate failure
                   val fetch_log =
-                    if separate failure then Scheduling.fetch_remote_batch_log project
+                    if separated then Scheduling.fetch_remote_batch_log project
                     else Scheduling.fetch_remote_build_log project node
                   val previous = if is_proof then Option.mapPartial (fn sha => early (input_key, sha)) log_sha256 else NONE
                   val error =
@@ -117,8 +123,10 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                       | NONE =>
                           Option.mapPartial (fn sha => HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
                             if is_proof then diagnose_proof node (spans node) kind sha
-                            else Option.map (fn path => TheoryCache.error_with_captured_output
-                                       (worker_failure name kind) (SOME (TheoryCache.RetainedLog path)))
+                            else Option.map (fn path =>
+                              let val message = worker_failure name kind ^
+                                    (if separated then "\n" ^ TheoryCache.child_log_detail path else "")
+                              in TheoryCache.error_with_captured_output message (SOME (TheoryCache.RetainedLog path)) end)
                                    (fetch_log sha))) log_sha256
                   fun without_log () =
                     let val e = Base.Error (missing_log ^ ": " ^ name ^ " (" ^ kind ^ ")")
