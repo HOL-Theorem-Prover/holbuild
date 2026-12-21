@@ -1554,6 +1554,13 @@ coordinator that uses the table, so that its rollback image already knows
 downgrade to `0022` using the migration image. The downgrade drops the table
 and any rows in it.
 
+Migration `0024` builds a covering index for unfinished actions by batch and a
+separate index for ready and running actions. It creates both concurrently
+before dropping the indexes they replace. Running coordinators can still
+serve requests during the swap. Before starting a coordinator image whose
+migration code predates `0024`, run `alembic downgrade 0023` with the new image
+to restore the previous indexes.
+
 [Proof calls over HTTP](CALLS.md) documents the versioned call protocol.
 
 ### Rolling out edit-check goal differences

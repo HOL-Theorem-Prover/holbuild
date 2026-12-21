@@ -31,11 +31,11 @@ import pytest_asyncio
 import sqlalchemy as sa
 from conftest import single_action_statistics, upgrade
 from helpers import (
-    FakeCache, SqlParameter, ac_key, batch_text, complete, explain, gate_dag, input_key, lease_tokens, result, spec,
-    sql_listener,
+    ExplainResult, FakeCache, SqlParameter, ac_key, batch_text, complete, explain, gate_dag, input_key, lease_tokens,
+    result, spec, sql_listener,
 )
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from remote_exec import coordinator as coordinator_module
 from remote_exec.coordinator import Coordinator
@@ -249,6 +249,14 @@ async def seed_edit_history(connection: sa.ext.asyncio.AsyncConnection) -> None:
     )
 
 
+async def insert_finished_batches(connection: AsyncConnection) -> None:
+    await connection.execute(sa.text(
+        "INSERT INTO batches (id, state, profile, created_at) "
+        "SELECT gen_random_uuid(), (ARRAY['done', 'failed', 'cancelled'])[1 + i % 3], 'default', "
+        "now() - make_interval(secs => i * 10) FROM generate_series(1, :n) i"
+    ), {"n": FINISHED_BATCHES})
+
+
 async def seed(engine: AsyncEngine) -> Fleet:
     """Finished builds of other sources, analyzed while nothing ran; since then a batch has been running, and a gate batch arrives
     with 400 of its actions running and some claimed ahead; a last transaction changes a few of its actions.
@@ -276,14 +284,7 @@ async def seed(engine: AsyncEngine) -> Fleet:
             sa.text("UPDATE batches SET created_at = now() - interval '30 days' WHERE id = :id"), {"id": old}
         )
         # The finished batches retention keeps, among which statements find the running ones.
-        await connection.execute(
-            sa.text(
-                "INSERT INTO batches (id, state, profile, created_at) "
-                "SELECT gen_random_uuid(), (ARRAY['done', 'failed', 'cancelled'])[1 + i % 3], 'default', "
-                "now() - make_interval(secs => i * 10) FROM generate_series(1, :n) i"
-            ),
-            {"n": FINISHED_BATCHES},
-        )
+        await insert_finished_batches(connection)
         await connection.execute(
             sa.text(
                 "INSERT INTO peak_hints (package, theory, profile, peak_rss_mb, updated_at) "
@@ -506,6 +507,7 @@ class Statement:
     statement: sa.Executable | str
     parameters: Callable[[Fleet], Mapping[str, SqlParameter]]
     budget: int
+    buffer_budget: int | None = None
 
     @property
     def name(self) -> str:
@@ -648,10 +650,10 @@ STATEMENTS = [
         lambda f: {"batch_id": f.fresh, "keys": [(key, "s") for key in f.arrival.keys("running")]},
         26_000,
     ),
-    Statement(sql.FINISH_IF_DONE, lambda f: {"id": f.fresh}, 14_000),
+    Statement(sql.FINISH_IF_DONE, lambda f: {"id": f.fresh}, 4, 20),
     Statement(sql.LOCK_BUILT, lambda f: {"batch_id": f.fresh, "key": f.arrival.keys("running")[0]}, 400),
-    Statement(sql.FIRST_UNFINISHED, lambda f: {"id": f.fresh}, 14_000),
-    Statement(sql.FINISHED_RUNNING, lambda f: {"call_batch_mark": calls.ACTIVE}, 27_000),
+    Statement(sql.FIRST_UNFINISHED, lambda f: {"id": f.fresh}, 4, 20),
+    Statement(sql.FINISHED_RUNNING, lambda f: {"call_batch_mark": calls.ACTIVE}, 30, 40),
     Statement(
         sql.PEAK_COVERED, lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000}, 100
     ),
@@ -663,14 +665,18 @@ STATEMENTS = [
     Statement(
         sql.RAISE_PEAK, lambda f: {"package": "pkg", "theory": "t0", "profile": "default", "peak": 2000}, 100
     ),
-    Statement(sql.COUNT_UNFINISHED, lambda f: dict(count_params(f, f.outlined()), call_batch_mark=calls.ACTIVE), 93_000),
+    Statement(
+        sql.COUNT_UNFINISHED,
+        lambda f: dict(count_params(f, f.outlined()), call_batch_mark=calls.ACTIVE),
+        25_000, 12_000,
+    ),
     Statement(
         sql.COUNT_UNFINISHED,
         lambda f: dict(count_params(f, f.outlined_plain(), held=True), call_batch_mark=calls.ACTIVE),
-        93_000,
+        28_000, 12_000,
     ),
-    Statement(sql.COUNT_ACTIVE, lambda f: count_params(f, f.outlined()), 18_000),
-    Statement(sql.COUNT_ACTIVE, lambda f: count_params(f, f.outlined_plain(), held=True), 18_000),
+    Statement(sql.COUNT_ACTIVE, lambda f: count_params(f, f.outlined()), 7_500, 4_000),
+    Statement(sql.COUNT_ACTIVE, lambda f: count_params(f, f.outlined_plain(), held=True), 11_000, 4_000),
     Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 480.0}, 960),
     Statement(sql.BURST_DEMAND, lambda f: {"now": now(), "hold": 1800.0}, 7_200),
     # submit
@@ -900,8 +906,7 @@ STATEMENTS = [
 ]
 
 
-async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool) -> int:
-    """Rows ``statement`` handles on ``fleet``, in a transaction rolled back after it."""
+async def check_statement_budget(fleet: Fleet, statement: Statement, *, nested_loops: bool) -> None:
     async with fleet.engine.begin() as connection:
         if statement.statement is calls.FIND_EDIT_ANCHOR:
             await seed_edit_history(connection)
@@ -911,9 +916,19 @@ async def rows_handled(fleet: Fleet, statement: Statement, *, nested_loops: bool
         if nested_loops:
             await connection.execute(sa.text("SET LOCAL enable_hashjoin = off"))
             await connection.execute(sa.text("SET LOCAL enable_mergejoin = off"))
-        result = await explain(connection, statement.executable(), statement.parameters(fleet))
+        result = await explain(
+            connection, statement.executable(), statement.parameters(fleet), buffers=statement.buffer_budget is not None,
+        )
         await connection.rollback()
-    return round(result.plan.rows_handled())
+    rows = round(result.plan.rows_handled())
+    assert 0 < rows <= statement.budget, f"{statement.name}: {rows} rows handled, budget {statement.budget}"
+    if statement.buffer_budget is not None:
+        check_buffers(result, statement.buffer_budget)
+
+
+def check_buffers(result: ExplainResult, budget: int) -> None:
+    buffers = result.plan.hit_blocks + result.plan.read_blocks
+    assert buffers <= budget, f"{buffers} shared buffers, budget {budget}: {result}"
 
 
 AHEAD_CANDIDATE_ORDER = (2353, 2545, 2592, 2688, 2880, 3360, 3553, 4752)
@@ -1101,12 +1116,19 @@ async def test_completion_queries_probe_fresh_batches_by_key(coordinator: Coordi
     peer_states = ["done"] * ACTIONS
     peer_states[last] = "waiting"
     follower = Arrival(peer_states, ["no"] * ACTIONS, [0] * ACTIONS)
-    source, peer, other = uuid4(), uuid4(), uuid4()
+    source, peer, other, finished, call = (uuid4() for _ in range(5))
     async with single_action_statistics(coordinator):
         async with coordinator.engine.begin() as conn:
+            await insert_finished_batches(conn)
+            await conn.exec_driver_sql("ANALYZE batches")
             await insert(conn, source, parents, arrival)
             await insert(conn, peer, [[]] * ACTIONS, follower)
-            await insert(conn, other, [[]] * ACTIONS, follower, "other")
+            await insert(conn, other, [[]] * ACTIONS, follower, "other", priority=1)
+            await insert(conn, finished, [[]] * ACTIONS, Arrival(["done"] * ACTIONS, ["no"] * ACTIONS, [0] * ACTIONS),
+                         "finished")
+            await insert(conn, call, [[], [], []], Arrival(["ready", "running", "waiting"], ["no"] * 3, [0] * 3),
+                         "call", priority=1)
+            await conn.execute(r.batches.update().where(r.batch_id == call).values(check_mark=calls.ACTIVE))
             await conn.exec_driver_sql("SET LOCAL statement_timeout = '10s'")
             if nested_loops:
                 await conn.exec_driver_sql("SET LOCAL enable_hashjoin = off")
@@ -1125,13 +1147,49 @@ async def test_completion_queries_probe_fresh_batches_by_key(coordinator: Coordi
             }
             unfinished = await explain(conn, sql.FIRST_UNFINISHED, {"id": peer}, buffers=True)
             assert unfinished.plan.rows_handled() <= 2, unfinished
-            assert unfinished.plan.hit_blocks + unfinished.plan.read_blocks < 30, unfinished
+            check_buffers(unfinished, 20)
             assert await conn.scalar(sql.FIRST_UNFINISHED, {"id": peer}) == key(last)
             params = {"batch_id": source, "input_key": key(last), "spec_sha256": "s"}
             peers = await explain(conn, sql.PEERS, params, buffers=True)
             assert peers.plan.rows_handled() < 60, peers
             assert peers.plan.hit_blocks + peers.plan.read_blocks < 100, peers
             assert (await conn.execute(sql.PEERS, params)).scalars().all() == [peer]
+
+            will_finish = await explain(conn, sql.FINISHED_RUNNING, {"call_batch_mark": calls.ACTIVE}, buffers=True)
+            assert will_finish.plan.rows_handled() <= 24, will_finish
+            check_buffers(will_finish, 40)
+            assert (await conn.scalars(sql.FINISHED_RUNNING)).all() == [finished]
+            finish_params = {"id": peer}
+            still_running = await explain(conn, sql.FINISH_IF_DONE, finish_params, buffers=True)
+            assert still_running.plan.rows_handled() <= 4, still_running
+            check_buffers(still_running, 20)
+            assert await conn.scalar(sa.select(r.batch_state).where(r.batch_id == peer)) == "running"
+            no_unfinished = await explain(conn, sql.FIRST_UNFINISHED, {"id": finished}, buffers=True)
+            assert no_unfinished.plan.rows_handled() == 0, no_unfinished
+            check_buffers(no_unfinished, 20)
+            ended = await explain(conn, sql.FINISH_IF_DONE, {"id": finished}, buffers=True)
+            assert ended.plan.rows_handled() <= ACTIONS + 5, ended
+            check_buffers(ended, 12_000)
+            assert await conn.scalar(sa.select(r.batch_state).where(r.batch_id == finished)) == "done"
+
+            counts: dict[str, SqlParameter] = {
+                "outlined": [], "check_batches": [source], "check_keys": [key(1)], "held": [True],
+            }
+            active = await explain(conn, sql.COUNT_ACTIVE, counts, buffers=True)
+            assert active.plan.rows_handled() <= 45_000, active
+            check_buffers(active, 2_000)
+            unfinished_counts = await explain(conn, sql.COUNT_UNFINISHED, {
+                **counts, "call_batch_mark": calls.ACTIVE,
+            }, buffers=True)
+            assert unfinished_counts.plan.rows_handled() <= 45_000, unfinished_counts
+            check_buffers(unfinished_counts, 3_500)
+            result_rows = (await conn.execute(sql.COUNT_UNFINISHED, counts)).mappings()
+            prioritized = {
+                (count.state, count.tier, count.action_class, count.n)
+                for count in map(r.CountedActions.model_validate, result_rows)
+                if count.prioritized
+            }
+            assert prioritized == {("waiting", "standard", "build", 1), ("running", "standard", "build", 1)}
 
 
 @pytest.fixture
@@ -1216,8 +1274,7 @@ def test_every_statement_has_a_budget() -> None:
 async def test_each_statement_handles_few_rows_of_a_busy_fleet(
     fleet: Fleet, statement: Statement, nested_loops: bool
 ) -> None:
-    rows = await rows_handled(fleet, statement, nested_loops=nested_loops)
-    assert 0 < rows <= statement.budget, f"{statement.name}: {rows} rows handled, budget {statement.budget}"
+    await check_statement_budget(fleet, statement, nested_loops=nested_loops)
 
 
 @pytest.mark.parametrize("nested_loops", [False, True], ids=["default", "nested-loops"])
@@ -1230,8 +1287,7 @@ async def test_ready_edit_scan_anchor_handles_few_rows_of_a_busy_fleet(fleet: Fl
         },
         16,
     )
-    rows = await rows_handled(fleet, statement, nested_loops=nested_loops)
-    assert 0 < rows <= statement.budget, f"{statement.name}: {rows} rows handled, budget {statement.budget}"
+    await check_statement_budget(fleet, statement, nested_loops=nested_loops)
 
 
 async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:

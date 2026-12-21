@@ -781,7 +781,7 @@ JOIN actions a ON a.batch_id = (SELECT CAST(:batch_id AS uuid)) AND a.input_key 
 ORDER BY a.input_key FOR UPDATE OF a
 """)
 
-# A batch's first unfinished action, in the order of actions_batch_unfinished; see FINISH_IF_DONE.
+# A batch's first unfinished action, in the order of actions_unfinished_by_batch; see FINISH_IF_DONE.
 FIRST_UNFINISHED = sa.text(
     "SELECT input_key FROM actions WHERE batch_id = :id AND state IN ('waiting', 'ready', 'running') "
     "ORDER BY input_key LIMIT 1"
@@ -840,7 +840,7 @@ RAISE_PEAK = sa.text(
 )
 
 # End a running batch that has no unfinished action left: done, or failed with its failed builds. Run after every
-# completion, so the check is one entry of actions_batch_unfinished however many actions the batch finished. It looks
+# completion, so the check is one entry of actions_unfinished_by_batch however many actions the batch finished. It looks
 # for the batch's first unfinished action in the index's order rather than for any: with no order asked for, the
 # database scans the table for one whenever unfinished actions look common, and reads every row a batch near its end
 # finished. A batch the deadline failed (``fail_overdue``) waits for its workers' logs, not for this.
@@ -856,7 +856,7 @@ FINISH_IF_DONE = sa.text(
 
 # The unfinished actions by state, tier and class, for the queue counts, and only the ready and running ones, which
 # are all burst demand needs: the scale check runs every sweep, and waiting actions can outnumber the others many
-# times over. Literal states, so the partial index actions_unfinished serves both.
+# times over. Literal states match the predicates of actions_unfinished_by_batch and actions_active.
 # Both also count the running actions claimed ahead that wait for a parent (WAITING_AHEAD), as state ``ahead``, for
 # burst_demand: they hold a worker but no burst worker should start for them alone. Not those that published their
 # outline or start on their parents' outlines: they work while their parents finish.
@@ -878,20 +878,47 @@ OBSERVED_CHECKS = (
     "FROM tracked CROSS JOIN LATERAL (SELECT a.tier FROM actions a WHERE a.batch_id = tracked.batch_id "
     "AND a.input_key = tracked.input_key AND a.state = 'ready' OFFSET 0) a"
 )
+_work_by_batch = (
+    sa.select(r.action_batch, r.action_state, r.action_tier, r.action_class.label("action_class"),
+              sa.func.count().label("n"))
+    .where(r.action_state.in_(sa.bindparam(
+        "unfinished_states", ("waiting", "ready", "running"), expanding=True, literal_execute=True,
+    )))
+    .group_by(r.action_batch, r.action_state, r.action_tier, r.action_class)
+    .subquery("work")
+)
+# Probe batch attributes once per subtotal. OFFSET 0 also avoids hashing retained batches under skewed statistics.
+_call_batch_mark = sa.bindparam("call_batch_mark", CALL_BATCH_MARK, type_=r.string)
+_batch_priority = (
+    sa.select((r.batches.c.priority > sa.literal(0, literal_execute=True)).label("prioritized"))
+    .where(
+        r.batch_id == _work_by_batch.c.batch_id,
+        sa.or_(
+            r.batch_mark.is_distinct_from(_call_batch_mark),
+            _work_by_batch.c.state == sa.literal("running", literal_execute=True),
+        ),
+    )
+    .correlate(_work_by_batch)
+    .offset(sa.literal(0, literal_execute=True))
+    .lateral("batch")
+)
+_work_groups = (_work_by_batch.c.state, _work_by_batch.c.tier, _work_by_batch.c.action_class, _batch_priority.c.prioritized)
+_unfinished_totals = (
+    sa.select(*_work_groups, sa.cast(sa.func.sum(_work_by_batch.c.n), sa.BigInteger).label("n"))
+    .select_from(_work_by_batch.join(_batch_priority, sa.true()))
+    .group_by(*_work_groups)
+    .compile(dialect=postgresql.dialect(paramstyle="named"), compile_kwargs={"render_postcompile": True})
+)
 COUNT_UNFINISHED = sa.text(
     TRACKED_CHECKS
     + "SELECT counts.*, NULL::uuid AS batch_id, NULL::text AS input_key FROM ("
-    "SELECT a.state, a.tier, a.class AS action_class, b.priority > 0 AS prioritized, count(*) AS n FROM actions a "
-    "JOIN batches b ON b.id = a.batch_id "
-    "WHERE a.state IN ('waiting', 'ready', 'running') "
-    "AND (b.check_mark IS DISTINCT FROM :call_batch_mark OR a.state = 'running') "
-    "GROUP BY a.state, a.tier, a.class, b.priority > 0 "
+    f"{_unfinished_totals} "
     "UNION ALL SELECT 'ahead', a.tier, a.class, b.priority > 0, count(*) FROM actions a "
     f"JOIN batches b ON b.id = a.batch_id WHERE {WAITING_AHEAD.format(w='a')} "
     "GROUP BY a.tier, a.class, b.priority > 0 "
     f"UNION ALL {COUNT_CLAIMABLE}) counts "
     + OBSERVED_CHECKS
-).bindparams(call_batch_mark=CALL_BATCH_MARK)
+).bindparams(_call_batch_mark)
 COUNT_ACTIVE = sa.text(
     TRACKED_CHECKS
     + "SELECT counts.*, NULL::uuid AS batch_id, NULL::text AS input_key FROM ("
