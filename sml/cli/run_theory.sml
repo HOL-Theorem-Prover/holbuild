@@ -748,7 +748,7 @@ local
                  (fn () => if warm then missing_state "saved state could not be resumed" else ())
                  observe observer
                  (SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
-                        report = proved, scan_report = NONE, point_ready = SOME (send "point_ready"),
+                        report = proved, scan_report = NONE, point_ready = SOME (send "point_ready"), replay_until = NONE,
                         check_staged_inputs = SOME check_staged_inputs,
                         validate = if warm then SOME (validate parents) else NONE})
                  NONE NONE false policy tc root (Descriptor.checkout descriptor) checkpoint_root context
@@ -1290,7 +1290,7 @@ local
                 then () else need_dependencies ()
               val _ = if passed then prepare_export parents else ()
             in Deps.refresh view; verified := true end
-          fun proved record_verdict ({log, handles, executions, parents, failure, scan} : Actions.verdict_event) =
+          fun proved record_verdict ({log, handles, executions, parents, failure, scan, ...} : Actions.verdict_event) =
             let
               val _ = check ()
               val _ = if !verified orelse (marked andalso not (isSome cached) andalso isSome failure) orelse
@@ -1319,7 +1319,7 @@ local
                   (SOME {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
                          report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
                          time_steps = true, report = proved, scan_report = SOME (send "proof_failure"),
-                         point_ready = SOME (send "point_ready"),
+                         point_ready = SOME (send "point_ready"), replay_until = NONE,
                          check_staged_inputs = NONE,
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root (#root project) directory context resume action

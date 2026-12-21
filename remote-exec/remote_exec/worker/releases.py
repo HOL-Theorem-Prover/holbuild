@@ -191,12 +191,14 @@ class Releases:
                 self._wait(_PREPARE_POLL_SECONDS)
 
     def read_spec(
-        self, spec_sha256: str, inline: Sequence[InlineBlob] = (), *, local_cache: str | None = None
+        self, spec_sha256: str, inline: Sequence[InlineBlob] = (), *, local_cache: str | None = None, local_only: bool = False
     ) -> SpecHead:
         """Take the spec from verified inline files, the same-host cache, or the remote cache."""
         spec = next((bytes.fromhex(blob.hex) for blob in inline if blob.sha256 == spec_sha256), None)
         if spec is None and local_cache is not None:
             spec = _local_spec(local_cache, spec_sha256)
+        if spec is None and local_only:
+            raise MissingSpec(f"spec {spec_sha256} is no longer in the host cache")
         if spec is None:
             spec = self._fetch_spec(spec_sha256)
         if spec is None:
@@ -260,7 +262,7 @@ class Releases:
             raise CacheUnavailable(unavailable)
         return None
 
-    def holbuild(self, version: str) -> str:
+    def holbuild(self, version: str, *, installed_only: bool = False) -> str:
         """Raise Unreleased for versions the worker cannot obtain or run."""
         if not RELEASE.fullmatch(version):
             raise Unreleased(f"holbuild {version!r} is not a release version")
@@ -271,13 +273,17 @@ class Releases:
             raise Unreleased(f"holbuild {version} is older than this worker's minimum release {floor}")
         baked = os.path.join(self.baked_root, f"v{version}", "bin", "holbuild")
         if os.path.isfile(baked) and os.access(baked, os.X_OK):
-            self._check_sandbox(baked, version)
+            if not installed_only:
+                self._check_sandbox(baked, version)
             return baked
         directory = os.path.join(self.root, f"v{version}")
         executable = os.path.join(directory, "bin", "holbuild")
         if os.path.exists(os.path.join(directory, COMPLETE)):
-            self._check_sandbox(executable, version)
+            if not installed_only:
+                self._check_sandbox(executable, version)
             return executable
+        if installed_only:
+            raise Unreleased(f"holbuild {version} is no longer installed")
         os.makedirs(self.root, exist_ok=True)
         with open(os.path.join(self.root, f"v{version}.lock"), "a") as lock:
             self._lock(lock.fileno())

@@ -34,7 +34,7 @@ depends_on = ["remote_exec.formats"]
 
 [[interfaces]]
 from = ["remote_exec.call_work"]
-expose = ["CALL_DETAIL_LIMIT", "CallClaim", "ClaimTrace", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
+expose = ["CALL_DETAIL_LIMIT", "CallClaim", "ClaimTrace", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue", "PreparationReceipt", "PreparationState", "PreparationUpdate", "PreparedState"]
 
 [[modules]]
 path = "remote_exec.membership"

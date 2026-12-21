@@ -8,7 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from remote_exec.call_work import EditDecline
+from remote_exec.call_work import EditDecline, PreparationUpdate
 
 from . import call_queries as q
 from .call_protocol import (
@@ -21,6 +21,7 @@ from .call_protocol import (
     EditPublication,
     EditStatistics,
     Outcome,
+    SavedStateId,
 )
 
 __all__ = ["StoredEditReceipt", "CallAnchor", "EditScan", "CallControl", "CallStatus"]
@@ -35,6 +36,7 @@ class StoredEditReceipt(BaseModel):
     prepare: bool
     statistics: EditStatistics
     proof_deps: str | None = None
+    used_state: SavedStateId | None = None
 
 
 class CallAnchor(BaseModel):
@@ -77,6 +79,7 @@ class CallControl(BaseModel):
     edit_seed: CallAnchor | None = None
     edit_receipt: StoredEditReceipt | None = None
     edit_build: EditBuild | None = None
+    preparation: PreparationUpdate | None = None
     publication: EditPublication | None = None
     probe_source: UUID | None = None
     probes_ready: bool = False
