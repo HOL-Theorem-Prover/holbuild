@@ -2198,7 +2198,7 @@ cmp "$tmpdir/later-target.log" "$local_log"
 # A cache eviction keeps the first batch's log. A definitive proof failure
 # or a known hashless rebuild supersedes it even if the replacement stops.
 failed_b_sha=$(seed_worker_log "$tmpdir/failed-target.log" "the proof failure in B's replacement batch")
-for outcome in evicted-cache cancelled disconnected missed-hashless; do
+for outcome in evicted-cache cancelled disconnected missed-hashless expired-receipt expired-carried; do
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   first_batch=b$((n + 1))
   replacement=b$((n + 2))
@@ -2214,6 +2214,11 @@ for outcome in evicted-cache cancelled disconnected missed-hashless; do
     elif [[ $outcome == missed-hashless ]]; then
       record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}' missing
       printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
+    elif [[ $outcome == expired-* ]]; then
+      receipt=
+      if [[ $outcome == expired-receipt ]]; then receipt=$later_b_sha; fi
+      record_action "$key" rxf:BTheory failed '"lease expired 3 times"' "" '{"rebuilt":1}' "$receipt"
+      printf '%s\n' '{"type":"batch","state":"failed","failure":"rxf:BTheory: lease expired 3 times"}'
     else
       record_action "$force_a_key" rxf:ATheory running null ""
       record_action "$key" rxf:BTheory failed '"proof"' "$failed_b_sha" '{"rebuilt":0}'
@@ -2244,6 +2249,13 @@ for outcome in evicted-cache cancelled disconnected missed-hashless; do
     require_grep 'remote rxf:BTheory: cached' "$tmpdir/resubmitted-$outcome.log"
     require_grep_count 1 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/resubmitted-$outcome.log"
     require_no_file "$local_log"
+  elif [[ $outcome == expired-* ]]; then
+    require_grep 'lease expired 3 times' "$tmpdir/resubmitted-$outcome.log"
+    if [[ $outcome == expired-receipt ]]; then
+      cmp "$tmpdir/later-target.log" "$local_log"
+    else
+      cmp "$tmpdir/resubmitted-first.log" "$local_log"
+    fi
   else
     require_grep 'proof failed on a remote worker while building BTheory' "$tmpdir/resubmitted-$outcome.log"
     cmp "$tmpdir/failed-target.log" "$local_log"

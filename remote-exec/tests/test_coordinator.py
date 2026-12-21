@@ -3694,6 +3694,30 @@ async def test_requeuing_a_hashless_rebuild_supersedes_the_previous_log(
     assert parent_state["previous_execution_log_missing"] is True
 
 
+async def test_requeued_parent_with_expired_leases_preserves_execution_receipt(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator,
+) -> None:
+    batch_id = await submit(http, ["a", "b"], [("b", "a")])
+    parent = await claim_named(http, "a")
+    cache.keys.add(ac_key("a"))
+    assert (await complete(http, parent, result("a", "built", phase_ms="rebuilt:1"))).status_code == 200
+    child = await claim_named(http, "b")
+    cache.keys.discard(ac_key("a"))
+    miss = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
+    assert (await complete(http, child, miss)).status_code == 200
+
+    for _ in range(2):
+        await claim_named(http, "a")
+        await backdate_leases(coordinator.engine)
+        await coordinator.sweep()
+
+    [action, _] = (await batch(http, batch_id))["actions"]
+    assert (action["state"], action["last_failure"]) == ("failed", "lease expired 3 times")
+    assert action["log_sha256"] is None
+    assert action["timings"]["rebuilt"] == 1
+    assert action["previous_execution_log_sha256"] == "a" * 64
+
+
 async def test_a_parent_missing_again_once_requeued_costs_the_next_child_no_attempt(
     http: httpx.AsyncClient, cache: FakeCache, remote_exec_engine: Any
 ) -> None:

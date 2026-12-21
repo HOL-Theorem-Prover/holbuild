@@ -48,9 +48,10 @@ fun collect url batch_id {on_done, note_failure, on_failure, has_carried_log} =
                         else remember_previous ())
            | "cached" => (on_done (key, HolbuildStatus.Restored); remember_previous ())
            | "failed" => (note_failure ();
-                          if Option.isSome failure then
+                          if not (HolbuildRemoteExec.keeps_execution_log failure) then
                             (logs := #1 (Redblackmap.remove (!logs, key)) handle Redblackmap.NotFound => ())
-                          else if previous_execution_log = NONE andalso rebuilt <> SOME 0 andalso Option.isSome log
+                          else if failure = NONE andalso previous_execution_log = NONE andalso
+                                  rebuilt <> SOME 0 andalso Option.isSome log
                           then remember log
                           else remember_previous ())
            | _ => remember_previous ());

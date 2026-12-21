@@ -117,7 +117,8 @@ cat > "$tmpdir/batch-failed.json" <<'JSON'
   {"theory":"after","input_key":"after","state":"failed","last_failure":"tactic-timeout","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
   {"theory":"failed-without-log","input_key":"failed-without-log","state":"failed","last_failure":"proof","timings":{"rebuilt":0},"log_sha256":null},
   {"theory":"before","input_key":"before","state":"done","timings":{"rebuilt":0},"log_sha256":null,"previous_execution_log_missing":true},
-  {"theory":"evicted","input_key":"evicted","state":"failed","last_failure":null,"timings":{"rebuilt":0},"log_sha256":null,"previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}
+  {"theory":"evicted","input_key":"evicted","state":"failed","last_failure":null,"timings":{"rebuilt":0},"log_sha256":null,"previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+  {"theory":"expired","input_key":"expired","state":"failed","last_failure":"lease expired 3 times","timings":{"rebuilt":1},"log_sha256":null,"previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}
 ]}
 JSON
 PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
@@ -130,6 +131,7 @@ require_no_grep '^before@before' "$tmpdir/failed.tsv"
 require_no_grep '^failed-without-log@failed-without-log' "$tmpdir/failed.tsv"
 require_grep '^timings unavailable: failed-without-log@failed-without-log' "$tmpdir/failed-coverage.log"
 require_grep $'^evicted@evicted\tslow_success\t' "$tmpdir/failed.tsv"
+require_grep $'^expired@expired\tslow_success\t' "$tmpdir/failed.tsv"
 
 cat > "$tmpdir/batch-cancelled.json" <<'JSON'
 {"state":"cancelled","actions":[

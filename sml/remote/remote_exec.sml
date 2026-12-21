@@ -20,6 +20,11 @@ datatype attempt = Ok of string | Refused of {reason : string, http_status : int
 type action_failure = {input_key : string, theory : string, kind : string, log_sha256 : string option}
 val cache_evicted = "cache-evicted"
 
+fun keeps_execution_log NONE = true
+  | keeps_execution_log (SOME kind) =
+      kind = "deadline" orelse kind = cache_evicted orelse kind = "lease expired" orelse
+      String.isPrefix "lease expired " kind
+
 datatype outcome = Done
                  | Failed of string * action_failure list
                  | Cancelled of action_failure list * action_failure list

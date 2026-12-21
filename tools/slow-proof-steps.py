@@ -76,9 +76,12 @@ class SavedAction:
         if self.state == "done" and self.rebuilt is None:
             return self.previous_execution_log
         if self.state == "failed":
-            if self.last_failure not in (None, "deadline", "cache-evicted"):
+            failure = self.last_failure
+            if failure is not None:
+                if failure in ("deadline", "cache-evicted", "lease expired") or failure.startswith("lease expired "):
+                    return self.previous_execution_log
                 return LogAvailability.MISSING
-            if self.last_failure is None and self.previous_execution_log is not LogAvailability.UNKNOWN:
+            if self.previous_execution_log is not LogAvailability.UNKNOWN:
                 return self.previous_execution_log
         return LogAvailability.MISSING if self.rebuilt == 1 else LogAvailability.UNKNOWN
 

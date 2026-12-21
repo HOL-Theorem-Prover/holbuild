@@ -67,11 +67,9 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
     fun collect_logs batch_logs seen =
       let
         val _ = note_runs batch_logs seen
-        (* Deadline and cache eviction end the action without superseding its last execution. *)
         fun superseded (key, _) =
           case Redblackmap.peek (seen, key) of
-              SOME {state = "failed", failure = SOME kind, ...} =>
-                kind <> "deadline" andalso kind <> HolbuildRemoteExec.cache_evicted
+              SOME {state = "failed", failure, ...} => not (HolbuildRemoteExec.keeps_execution_log failure)
             | _ => false
         val earlier = List.filter (not o superseded) (carried_logs ())
       in
