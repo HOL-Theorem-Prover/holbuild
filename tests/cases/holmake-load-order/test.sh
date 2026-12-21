@@ -287,6 +287,11 @@ done < <(grep '^action ' "$tmpdir/batch.txt")
 git_dep=$tmpdir/git-dependency
 write_simple_project "$git_dep" retrieved
 write_action_theorem "$git_dep" Retrieved bool retrieved_true 'simp[]'
+printf '%s\n' fixture > "$git_dep/src/input.txt"
+cat >> "$git_dep/src/RetrievedScript.sml" <<'SML'
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["input.txt"];
+SML
 rev=$(init_git_repo "$git_dep")
 cat >> "$project/holproject.toml" <<TOML
 
@@ -331,3 +336,21 @@ mv "$store/deps" "$store/plan-deps/$key"
   PLAN_TEST_ROOT="$project" PLAN_TEST_HOLDIR="$HOLDIR" PLAN_TEST_STORE="$store" PLAN_TEST_KEY="$key" \
     poly -q --error-exit < "$SCRIPT_DIR/verify-plan-deps.sml"
 )
+
+cat >> "$project/holproject.toml" <<'TOML'
+
+[[generate]]
+name = "unused"
+command = ["false"]
+outputs = ["src/UnusedScript.sml"]
+TOML
+(cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json RetrievedTheory) > "$store/generator.json"
+python3 - "$store/generator.json" <<'PYTEST'
+from machine_plan import load_plan
+from pathlib import Path
+import sys
+
+plan = load_plan(Path(sys.argv[1]).read_bytes())
+node = next(node for node in plan["nodes"] if node["id"] == "RetrievedTheory")
+assert f'\nG\x01{plan["plan_deps_key"]}\n' in node["descriptor"]
+PYTEST

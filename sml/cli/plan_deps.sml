@@ -141,7 +141,8 @@ struct
               | _ => (true, NONE)
         in
           {name = Project.package_name package, source_root = source_root,
-           usable = usable andalso null (Project.package_generators package), checkout = checkout}
+           package_root = Provenance.package_root info,
+           generates = not (null (Project.package_generators package)), usable = usable, checkout = checkout}
         end
       val packages = map provenance packages
       val by_package = List.foldl (fn (pkg, acc) => Binarymap.insert (acc, #name pkg, pkg)) (dict ()) packages
@@ -150,8 +151,16 @@ struct
         (dict ()) packages)
       val portable = Array.array (length (Plan.selected_nodes plan), NONE)
       val source_checkouts = List.filter (fn {usable, checkout, ...} => not usable orelse isSome checkout) packages
-      fun file_packages path =
-        List.filter (fn {source_root, ...} => String.isPrefix (source_root ^ "/") path) source_checkouts
+      fun ownership root_of candidates preferred path =
+        let
+          fun closest (pkg, (best, distance)) =
+            let val dir = root_of pkg
+            in if size dir > distance andalso String.isPrefix (dir ^ "/") path
+               then (SOME pkg, size dir) else (best, distance) end
+          fun prefer pkg = if root_of preferred = root_of pkg then preferred else pkg
+        in Option.map prefer (#1 (List.foldl closest (NONE, 0) candidates)) end
+      val input_owner = ownership #package_root packages
+      val checkout_owner = ownership #source_root source_checkouts
       fun node_checkout node = Array.sub (portable, Plan.plan_node_id plan node)
       fun row node =
         let
@@ -163,11 +172,14 @@ struct
           val encoded = map encode paths
           val source_file = getOpt (hd encoded, "")
           val pkg = lookup by_package (Plan.package node)
-          val used_packages = pkg :: List.concat (map (file_packages o #from) inputs)
-          val checkout_names = Plan.unique_strings (List.mapPartial (Option.map #name o #checkout) used_packages)
+          val input_paths = map #from inputs
+          val used_packages = pkg :: List.mapPartial (input_owner pkg) input_paths
+          val used_checkouts = pkg :: List.mapPartial (checkout_owner pkg) (src :: input_paths)
+          val checkout_names = Plan.unique_strings (List.mapPartial (Option.map #name o #checkout) used_checkouts)
           val relative_path = Plan.relative_path node
           val theory = kind = "theory"
-          val allowed = List.all isSome encoded andalso List.all #usable used_packages andalso
+          val allowed = List.all isSome encoded andalso List.all #usable used_checkouts andalso
+            not (List.exists #generates used_packages) andalso
             not (isSome (Base.cache_only_restriction node))
           val dependencies = Plan.direct_project_deps plan node
           val descriptor = allowed andalso List.all (isSome o node_checkout) dependencies

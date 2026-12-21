@@ -117,12 +117,15 @@ def plan(file):
     graph = decode_plan(wire)
     assert set(graph) == {"api_version", "type", "minimum_version", "toolchain", "request",
                           "nodes", "records", "entry_sources", "guards", "load_index", "pipeline_switch", "config_environment",
-                          "slice_compatible"}
+                          "slice_compatible", "load_index_key", "plan_deps_key"}
     assert graph["api_version"] == 3 and graph["type"] == "plan" and graph["slice_compatible"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", graph["minimum_version"])
+    for name in ("load_index_key", "plan_deps_key"):
+        assert re.fullmatch(r"[0-9a-f]{64}", graph[name])
     toolchain = graph["toolchain"]
     assert set(toolchain) == {"git", "rev", "kernel", "theory_key", "exact_key", "base_state", "heap_runtime",
-                              "analysis_key", "theories"}
+                              "analysis_key", "theories", "install_key"}
+    assert toolchain["install_key"] == Path(sys.argv[2]).parent.name
     assert toolchain["theories"] == theories
     for name in ("theory_key", "exact_key", "base_state", "analysis_key"):
         assert re.fullmatch(r"[0-9a-f]{64}", toolchain[name])
@@ -353,6 +356,35 @@ cmp ".holbuild/dep/local-theory-commands/src/ParentScript.sml.key" \
 for ext in dat sig sml; do
   cmp ".holbuild/obj/src/ParentTheory.$ext" "$tmp/handoff/.holbuild/obj/src/ParentTheory.$ext"
 done
+
+# A toolchain input through a cache alias inside the project needs the
+# selected toolchain even when run-theory has no explicit --holdir.
+(
+  cd "$tmp/handoff"
+  ln -s "$tmp/handoff-cache" cache-alias
+  install_key=$(basename "$(dirname "$managed_holdir")")
+  cat >> src/ParentScript.sml <<SML
+val _ = holbuild_extra_deps ["../cache-alias/hol-toolchains/$install_key/hol/README.md"];
+SML
+  "$HOLBUILD_BIN" --cache-dir "$PWD/cache-alias" plan --json --skip-checkpoints ParentTheory > "$tmp/tagged.json"
+)
+python3 - "$tmp/tagged.json" "$tmp/tagged.descriptor" <<'PY'
+from machine_plan import load_plan
+from pathlib import Path
+import sys
+
+plan = load_plan(Path(sys.argv[1]).read_bytes())
+descriptor = next(node["descriptor"] for node in plan["nodes"] if node["id"] == "ParentTheory")
+assert "$HOLDIR/README.md" in descriptor
+Path(sys.argv[2]).write_text(descriptor)
+PY
+(
+  cd "$tmp/handoff"
+  "$HOLBUILD_BIN" --cache-dir "$PWD/cache-alias" run-theory --skip-checkpoints \
+    --descriptor "$tmp/tagged.descriptor" --event-fd 1
+) > "$tmp/tagged-events" ||
+  { cat "$tmp/tagged-events" >&2; exit 1; }
+require_grep '"type":"outputs"' "$tmp/tagged-events"
 
 python3 - "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$tmp" "$managed_holdir" <<'PY'
 import fcntl
