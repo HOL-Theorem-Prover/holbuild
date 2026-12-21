@@ -1,5 +1,6 @@
 """Drive an edit through the worker's lease bridge and check the cache reads."""
 
+import fcntl
 import json
 import os
 import shutil
@@ -180,7 +181,7 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
          check_failed_point_timing=False, goal_differences=False, on_registered=lambda: None, request_extra=b"",
          on_failure=None, on_point=None, on_prepare=None, prepare=True, *, check_hydrate_retry=False,
-         check_release_order=False, claim_order=None):
+         check_release_order=False, claim_order=None, cache_min_free_gb=0):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -212,7 +213,8 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
         if trace_timing:
             env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(identifier)
             env["HOLBUILD_REMOTE_EDIT_EXEC_START_US"] = str(time_ns() // 1000)
-        argv = [BINARY, "--remote-cache", REMOTE, "exec-call", seed.spec, str(LEASE), "--cache-limit-gb", "100"]
+        argv = [BINARY, "--remote-cache", REMOTE, "exec-call", seed.spec, str(LEASE), "--cache-limit-gb", "100",
+                "--cache-min-free-gb", str(cache_min_free_gb)]
         with (work / "output").open("w+") as output, subprocess.Popen(
             ["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "exec-call", *argv],
             cwd=work, env=env, stdout=output, stderr=output,
@@ -1321,3 +1323,28 @@ def exercise_scan_replay_without_save_wait():
 
 
 exercise_scan_replay_without_save_wait()
+
+
+def check_edit_cache_sweep(seed: Seed) -> None:
+    cache = "edit-cache-sweep"
+    build(seed, cache, expected=1)
+    locks = ROOT / cache / "locks"
+    stamp = locks / "worker-cache-cap-v3.state"
+    for name, floor, hold_lock in (("free", 1, False), ("held", 1, True), ("disabled", 0, False)):
+        stamp.unlink(missing_ok=True)
+        with (locks / "gc.lock").open("a") as lock:
+            if hold_lock:
+                fcntl.lockf(lock, fcntl.LOCK_EX)
+
+            def check_verdict(_) -> None:
+                assert stamp.exists() == (floor == 0), f"{name}: unexpected pre-verdict cache sweep"
+                if hold_lock:
+                    fcntl.lockf(lock, fcntl.LOCK_UN)
+
+            source = below + f"\n(* sweep {name} *)\n".encode()
+            result = edit(source, seed, cache, on_verdict=check_verdict, prepare=False, cache_min_free_gb=floor)
+        assert result["verdict"] == "failed", result
+        assert stamp.is_file(), f"{name}: the edit did not measure the cache"
+
+
+check_edit_cache_sweep(b)

@@ -561,7 +561,15 @@ fun cache_sweep strict label {cache, private_root, checkpoint_root, pinned_modul
      remeasure = remeasure, evict = evict,
      lock_path = lock_path, locked = locked, wait_for_lock = wait_for_lock}
   end
+fun meets_worker_floor min_free_bytes {bytes : LargeInt.int, inodes : LargeInt.int option} =
+  bytes >= min_free_bytes andalso (case inodes of SOME n => n >= 65536 | NONE => true)
 in
+fun worker_disk_floor_met {cache, min_free_bytes} =
+  min_free_bytes > 0 andalso
+  (case HolbuildCacheTransfer.disk_free cache of
+       SOME free => meets_worker_floor min_free_bytes free
+     | NONE => false)
+
 (* Reuse a recent scan while the cache fits its limit. Background refresh
    starts at half the stamp's lifetime and skips a held lock. A stamp that
    handled the disk floor prevents repeat scans for space held outside the
@@ -588,8 +596,8 @@ fun enforce_worker_cache_cap {pinned_module_stores, evict_checkpoints, include_c
       else
         case HolbuildCacheTransfer.disk_free cache of
             NONE => 0
-          | SOME {bytes = free, inodes} =>
-              if free >= min_free_bytes andalso (case inodes of SOME n => n >= 65536 | NONE => true) then 0
+          | SOME (disk as {bytes = free, ...}) =>
+              if meets_worker_floor min_free_bytes disk then 0
               else
                 let val buffer = Checkpoints.gb_to_bytes 8
                 in LargeInt.max (buffer, min_free_bytes + buffer - free) end

@@ -3057,7 +3057,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
       end
     fun run_locked () =
       let
-        val _ = phase "cap" (fn () => sweep checkpoint_root false)
+        (* The post-result refresh handles the byte cap when the edit has disk headroom. *)
+        val _ =
+          if isSome edit andalso HolbuildCacheMaintenance.worker_disk_floor_met
+               {cache = cache, min_free_bytes = #min_free_bytes cache_cap} then ()
+          else phase "cap" (fn () => sweep checkpoint_root false)
         val (status, normal_failure) = attempt ()
         val (failure, pending) =
           (if isSome edit then
