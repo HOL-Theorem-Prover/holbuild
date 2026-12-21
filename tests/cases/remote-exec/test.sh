@@ -1179,6 +1179,48 @@ for t in B C; do
     { echo "${t}Theory's reused entry was not published again" >&2; exit 1; }
 done
 
+# A parent can execute in the first wave, then be needed again when a
+# deferred theory loses its parent entry. The stopped retry keeps its own log.
+write_cutoff deferred-deadline one "$a2"
+n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
+first=b$((n + 1))
+deferred=b$((n + 2))
+replacement=b$((n + 3))
+printf 'the deferred parent stopped at the deadline\n' > "$tmpdir/deferred-parent.log"
+stopped_sha=$(sha256sum < "$tmpdir/deferred-parent.log" | cut -d' ' -f1)
+cp "$tmpdir/deferred-parent.log" "$remote_root/cas/$stopped_sha"
+{
+  declare -f action_field record_action
+  printf 'state=%q\nfirst=%q\ndeferred=%q\nreplacement=%q\nstopped_sha=%q\n' \
+    "$state" "$first" "$deferred" "$replacement" "$stopped_sha"
+  cat <<'SH'
+set -euo pipefail
+key=$(action_field "$state/$first.batch" rxk:ATheory 2)
+test -n "$key"
+if [[ -f $state/$replacement.batch ]]; then
+  test "$(action_field "$state/$replacement.batch" rxk:ATheory 2)" = "$key"
+  {
+    record_action "$key" rxk:ATheory cancelled '"deadline"' "$stopped_sha"
+    printf '%s\n' '{"type":"batch","state":"failed","failure":"deadline: still running after 12 h"}'
+  } > "$state/$replacement.events"
+  rm "$state/on-submit"
+elif [[ -f $state/$deferred.batch ]]; then
+  test -n "$(action_field "$state/$deferred.batch" rxk:BTheory 2)"
+  printf '{"type":"batch","state":"failed","failure":"resubmit: an action is still missing theory %s after 3 attempts"}\n' \
+    "$key" > "$state/$deferred.events"
+fi
+SH
+} > "$state/on-submit"
+run client-cutoff-deadline 75 build --remote-exec "$coordinator" --remote-only CTheory
+require_grep 'early cutoff reused 0 of 2 deferred theories' "$tmpdir/client-cutoff-deadline.log"
+require_grep 'resubmitting' "$tmpdir/client-cutoff-deadline.log"
+require_grep 'the deferred parent stopped at the deadline' "$tmpdir/client-cutoff-deadline.log"
+key=$(action_field "$state/$first.batch" rxk:ATheory 2)
+execution_sha=$(result_log_hash "$state/result-$key")
+cmp "$remote_root/cas/$execution_sha" "$project/.holbuild/logs/current/rxk/ATheory/build.log"
+cmp "$tmpdir/deferred-parent.log" "$project/.holbuild/logs/remote/$stopped_sha.log"
+rm "$state/$deferred.events" "$state/$replacement.events"
+
 # A theory is cut off only once everything it depends on has settled: X <- V
 # <- W <- Y, with a proof edit to X and a statement edit to W.  V is reused;
 # Y, whose own inputs are unchanged, builds on a worker against the new W.
@@ -2126,6 +2168,8 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       "$state/b$((n + 2)).batch" "$state/revoked-retry.events" "$state/b$((n + 1)).events" "$state/on-submit" > "$state/on-submit"
   fi
   expected=0
+  flags=(--force=theory)
+  if [[ $name == late-deadline ]]; then flags+=(--probes-may-follow); fi
   case $second in
     hashless|deadline) expected=75 ;;
     refused)
@@ -2143,7 +2187,7 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       ;;
   esac
   rm -f "$local_log"
-  HOLBUILD_ECHO_CHILD_LOGS=1 run "resubmitted-$name" "$expected" --json build --remote-exec "$coordinator" --remote-only --force=theory BTheory
+  HOLBUILD_ECHO_CHILD_LOGS=1 run "resubmitted-$name" "$expected" --json build --remote-exec "$coordinator" --remote-only "${flags[@]}" BTheory
   rm "$state/b$((n + 1)).events" "$state/b$((n + 2)).events"
   require_grep "resubmitting" "$tmpdir/resubmitted-$name.log"
   case $second in

@@ -2849,6 +2849,8 @@ Completed actions' build logs are fetched into
 restore an earlier execution log. Its cone journal stays in the batch record.
 A restored log with proof trace records also writes `proof-trace.log` there
 and prints a trace summary and its log path.
+Completed execution logs remain available when early cutoff defers theories
+to a later batch. Partial logs from stopped attempts do not require a probe block.
 A forced or traced build falls back locally if its required log cannot be
 returned; with `--remote-only` it fails with status 75. It never reports
 success with an old or absent log. The client restores the

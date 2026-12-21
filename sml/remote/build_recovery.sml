@@ -11,6 +11,12 @@ fun log_hash (Execution hash) = hash
 
 fun log_hashes logs = map (fn (key, log) => (key, log_hash log)) logs
 
+fun executions logs = List.filter (fn (_, Execution _) => true | _ => false) logs
+
+fun executed_log logs =
+  let val keys = Redblackset.addList (Redblackset.empty String.compare, map #1 (executions logs))
+  in fn key => Redblackset.member (keys, key) end
+
 fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
   let
     val attempts = ref ([] : missing_input list list)
@@ -36,6 +42,8 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
       (RemoteClient.forget_remote_ledger ();
        RemoteClient.drop_local_cache_entries forced;
        resubmitted_logs := logs)
+
+    fun carry_to_deferred logs = resubmitted_logs := executions logs
 
     fun has_carried_log key =
       List.exists (fn (carried_key, log) => carried_key = key andalso Option.isSome (log_hash log)) (!resubmitted_logs)
@@ -80,13 +88,13 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
       let val logs = carried_logs ()
       in logs before (if null logs then () else
            (HolbuildBuildExecScheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key
-              (log_hashes logs) (!runs);
+              (log_hashes logs) (!runs) (executed_log logs);
             resubmitted_logs := []))
       end
     fun restore_pending_logs () =
       case carried_logs () before resubmitted_logs := [] of
           [] => ()
-        | logs => HolbuildBuildExecScheduling.restore_finished_build_logs {require_marked = false}
+        | logs => HolbuildBuildExecScheduling.restore_finished_build_logs {require_marked = fn _ => false}
                     build_options project plan keys (log_hashes (latest_logs logs))
 
     fun retry_batch proof_failure reason {misfit, fast, batch_id, seen, logs} =
@@ -140,6 +148,7 @@ fun for_plan {url, build_options, tc, project, plan, keys, toolchain_key} =
   in
     {collect_logs = collect_logs, has_carried_log = has_carried_log,
      restore_carried = restore_carried, restore_pending_logs = restore_pending_logs,
+     carry_to_deferred = carry_to_deferred,
      runs = fn () => !runs,
      can_retry = can_retry, retry_batch = retry_batch, retry_restore = retry_restore}
   end

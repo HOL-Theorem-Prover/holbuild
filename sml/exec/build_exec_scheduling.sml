@@ -1930,7 +1930,7 @@ fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_opt
         val policy = TheoryActions.checkpoint_policy_for_node options project node
         val _ = if ProofSetup.trace_steps policy then Base.remove_file (proof_trace_log_path project node) else ()
         (* A marked target that passed has its handles in this log only. *)
-        val marked = require_marked andalso ProofSetup.probe_points_enabled policy
+        val marked = require_marked key andalso ProofSetup.probe_points_enabled policy
       in
         case log of
             NONE => (Base.remove_file (build_log_path project node); NONE)
@@ -1942,12 +1942,12 @@ fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_opt
   end
 
 (* Logs belong to this execution, not the cached theory entry. *)
-fun restore_remote_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs runs =
+fun restore_remote_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs runs executed_log =
   let
     val log_table = List.foldl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
       (Redblackmap.mkDict String.compare) logs
-    fun marked node = marked_node options project node
+    fun marked node = executed_log (HolbuildBuildPlan.input_key_for keys node) andalso marked_node options project node
     (* A marked target served whole from a cache ran nothing and has no log. *)
     fun required_log node =
       TheoryActions.force_node options project node orelse ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
