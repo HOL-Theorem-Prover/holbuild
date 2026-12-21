@@ -1343,8 +1343,7 @@ async def test_ready_build_scan_anchor_handles_few_rows_of_a_busy_fleet(fleet: F
         },
         32,
     )
-    rows = await rows_handled(fleet, statement, nested_loops=nested_loops)
-    assert 0 < rows <= statement.budget, f"{statement.name}: {rows} rows handled, budget {statement.budget}"
+    await check_statement_budget(fleet, statement, nested_loops=nested_loops)
 
 
 async def seed_observation_week(engine: AsyncEngine, until: datetime) -> None:
