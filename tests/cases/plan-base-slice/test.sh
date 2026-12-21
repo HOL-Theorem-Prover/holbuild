@@ -239,17 +239,18 @@ def comment(text):
 def check_cumulative_dependencies():
     output = work / "plan-deps"
     index_output = work / "load-index"
-    full = load_plan(cli([*planner, "--plan-deps-out", str(output), "--load-index-out", str(index_output)]))
-    for path, key in [(output, "plan_deps_key"), (index_output, "load_index_key")]:
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == full[key]
-    assert (cache / "hol-toolchains" / full["toolchain"]["install_key"] / "hol").is_dir()
-
     original_lib = Path(lib).read_text()
     original_left = Path(left).read_text()
     first = work / "first.delta"
     cumulative = work / "cumulative.delta"
     all_at_once = work / "one.delta"
     try:
+        Path(left).write_text(original_left + '\nval _ = Theory.add_ML_dependency "LocalLib";\n')
+        full = load_plan(cli([*planner, "--plan-deps-out", str(output), "--load-index-out", str(index_output)]))
+        for path, key in [(output, "plan_deps_key"), (index_output, "load_index_key")]:
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == full[key]
+        assert (cache / "hol-toolchains" / full["toolchain"]["install_key"] / "hol").is_dir()
+
         Path(lib).write_text(comment(original_lib))
         delta, _ = incremental(full, edited(lib), table_flags=("--plan-deps-delta-out", str(first)))
         for key in ("plan_deps_key", "load_index_key"):
@@ -261,7 +262,7 @@ def check_cumulative_dependencies():
             records=[updated.get(row["key"], row) for row in full["records"]],
             nodes=[base_nodes.get(node["key"], node) for node in full["nodes"]],
         )
-        Path(left).write_text(comment(original_left))
+        Path(left).write_text(original_left + '\nval _ = Theory.add_ML_dependency "Local\\\n  \\Lib2";\n')
         second, _ = incremental(
             intermediate, edited(left),
             table_flags=("--plan-deps-delta-out", str(cumulative), "--base-plan-deps-delta", str(first)),

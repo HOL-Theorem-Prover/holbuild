@@ -306,6 +306,8 @@ Libs permLib
 
 fun holbuild_extra_outputs (_ : string list) = ();
 val _ = holbuild_extra_outputs ["portable.out"];
+val _ = Theory.add_ML_dependency "perm\
+  \Lib";
 SML
 store=$tmpdir/plan-tables
 mkdir -p "$store/plan-deps"

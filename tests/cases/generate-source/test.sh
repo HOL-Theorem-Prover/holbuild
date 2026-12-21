@@ -165,7 +165,8 @@ Proof ACCEPT_TAC TRUTH
 QED
 SML
 printf '%s\n' ordinary > "$dep_project/shim/src/ordinary.txt"
-for input in ordinary generated; do
+ln -s generated.txt "$dep_project/shim/src/linked.txt"
+for input in ordinary generated linked; do
   name=${input^}Input
   cat > "$dep_project/shim/src/${name}Script.sml" <<SML
 Theory $name
@@ -173,6 +174,10 @@ fun holbuild_extra_deps (_ : string list) = ();
 val _ = holbuild_extra_deps ["$input.txt"];
 SML
 done
+mkdir "$dep_project/shim/src/nested"
+cat > "$dep_project/shim/src/nested/DiscoveredScript.sml" <<'SML'
+Theory Discovered
+SML
 dep_rev=$(init_git_repo "$dep_project")
 write_simple_project "$consumer_project" generator-consumer
 mkdir "$consumer_project/shims"
@@ -186,6 +191,21 @@ name = "generator-shim"
 [build]
 members = ["src"]
 TOML
+cat > "$consumer_project/shims/nested.toml" <<'TOML'
+[holbuild]
+minimum_version = "0.10.0"
+
+[project]
+name = "nested"
+
+[build]
+members = ["gen"]
+
+[[generate]]
+name = "unused"
+command = ["false"]
+outputs = ["gen/NestedUnusedScript.sml"]
+TOML
 cat >> "$consumer_project/holproject.toml" <<TOML
 
 [dependencies.generator-dependency]
@@ -196,6 +216,11 @@ rev = "$dep_rev"
 from = "generator-dependency"
 path = "./shim"
 manifest = "shims/generator-shim.toml"
+
+[dependencies.nested]
+from = "generator-dependency"
+path = "./shim/src/nested"
+manifest = "shims/nested.toml"
 TOML
 cat > "$consumer_project/src/ConsumerScript.sml" <<'SML'
 Theory Consumer
@@ -212,7 +237,7 @@ if find "$consumer_project/.holbuild/packages" -path '*/gen/UnusedScript.sml' -p
 fi
 
 require_file "$consumer_project/.holbuild/src/generator-dependency/shim/src/generated.txt"
-(cd "$consumer_project" && "$HOLBUILD_BIN" plan --json OrdinaryInputTheory GeneratedInputTheory) > "$tmpdir/shim.json"
+(cd "$consumer_project" && "$HOLBUILD_BIN" plan --json OrdinaryInputTheory GeneratedInputTheory LinkedInputTheory DiscoveredTheory) > "$tmpdir/shim.json"
 PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}" python3 - "$tmpdir/shim.json" <<'PY'
 from machine_plan import load_plan
 from pathlib import Path
@@ -221,7 +246,9 @@ import sys
 plan = load_plan(Path(sys.argv[1]).read_bytes())
 descriptors = {node["id"]: node["descriptor"] for node in plan["nodes"]}
 assert f'\nG\x01{plan["plan_deps_key"]}\n' in descriptors["OrdinaryInputTheory"]
+assert f'\nG\x01{plan["plan_deps_key"]}\n' in descriptors["DiscoveredTheory"]
 assert descriptors["GeneratedInputTheory"] is None
+assert descriptors["LinkedInputTheory"] is None
 PY
 
 data_project=$tmpdir/generated-data-project

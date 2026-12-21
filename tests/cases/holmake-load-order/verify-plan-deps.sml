@@ -19,3 +19,4 @@ val () = require "postorder across signatures, theories and libraries"
   (mixed = ["permLib.sig", "sortingScript.sml", "permLib.sml"])
 val () = require "extra output in the verified target" (List.exists (String.isSuffix "/portable.out") (#paths target))
 val () = require "checkout for the selected Git dependency" (map #name git_deps = ["retrieved"])
+val () = require "literal dependency with an SML string gap" (#literal_ml_dependencies (#keys target) = SOME ["permLib"])

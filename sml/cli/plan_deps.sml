@@ -14,6 +14,7 @@ structure HolbuildPlanDeps : sig
   type t
   val public_git : string -> string
   val portable_git : string -> bool
+  val literal_ml_dependencies : string -> string list
   val empty : unit -> t
   val from_plan : {root : string, holdir : string, plan : HolbuildBuildPlan.t,
                    source : HolbuildBuildPlan.node -> HolbuildMachinePlanRecords.source,
@@ -86,9 +87,22 @@ struct
 
   fun checkout_row ({name, git, rev} : checkout) = line "G" (map Record.check_text [name, git, rev])
 
+  fun literal_ml_dependencies text =
+    Plan.unique_strings (List.mapPartial String.fromString (Local.literal_ml_dependencies text))
+
+  fun literal_field name = "\"" ^ String.toString name ^ "\""
+
+  fun read_literal field =
+    let val text = Substring.trimr 1 (Substring.triml 1 (Substring.full field))
+    in
+      case String.fromString (Substring.string text) of
+          SOME name => if literal_field name = field then name else bad "literal ML dependency"
+        | NONE => bad "literal ML dependency"
+    end
+
   fun change_fields ({key, input_key, self_input_key, source_hash, literal_ml_dependencies} : change) =
     [Record.check_text key, input_key, self_input_key, getOpt (source_hash, ""),
-     Bool.toString (isSome literal_ml_dependencies), items (getOpt (literal_ml_dependencies, []))]
+     Bool.toString (isSome literal_ml_dependencies), items (map literal_field (getOpt (literal_ml_dependencies, [])))]
 
   fun template_deps deps =
     Record.items (map (fn Plan.ExternalAction name => parts [name]
@@ -126,7 +140,12 @@ struct
         let val absolute = Project.abs_under (Project.package_root package)
         in List.concat (map (map (Path.mkCanonical o absolute) o Project.generator_outputs)
                            (Project.package_generators package)) end
-      val generated = Binaryset.addList (Binaryset.empty String.compare, List.concat (map generator_outputs packages))
+      fun physical path = OS.FileSys.fullPath path handle OS.SysErr _ => path
+      val generated_paths = List.concat (map generator_outputs packages)
+      val generated = Binaryset.addList (Binaryset.empty String.compare, generated_paths @ map physical generated_paths)
+      fun generated_input path =
+        not (Binaryset.isEmpty generated) andalso
+        (Binaryset.member (generated, Path.mkCanonical path) orelse Binaryset.member (generated, physical path))
       fun provenance package =
         let
           val info = Project.package_provenance package
@@ -181,14 +200,14 @@ struct
           val reads = src :: input_paths
           val encoded = map encode reads @ map (encode_output o Plan.extra_output_path node) outputs
           val source_file = getOpt (hd encoded, "")
-          val used_packages = pkg :: List.mapPartial (ownership package_paths (#name pkg)) reads
+          val used_packages = pkg :: List.mapPartial (ownership package_paths (#name pkg)) input_paths
           val used_checkouts = List.mapPartial (ownership checkout_paths (#name pkg)) reads
           val checkout_names = Plan.unique_strings (List.mapPartial (Option.map #name o #checkout) used_checkouts)
           val relative_path = Plan.relative_path node
           val theory = kind = "theory"
           val allowed = List.all isSome encoded andalso #usable pkg andalso List.all #usable used_checkouts andalso
             not (List.exists #generates used_packages) andalso
-            not (List.exists (fn path => Binaryset.member (generated, Path.mkCanonical path)) reads) andalso
+            not (List.exists generated_input reads) andalso
             not (isSome (Base.cache_only_restriction node))
           val dependencies = Plan.direct_project_deps plan node
           val descriptor = allowed andalso List.all (isSome o node_checkout) dependencies
@@ -198,7 +217,7 @@ struct
           fun literals () =
             let val text = FileUtil.read_regular_text src
             in
-              if Hash.string_sha256 text = source_hash then Local.literal_ml_dependencies text
+              if Hash.string_sha256 text = source_hash then literal_ml_dependencies text
               else bad ("source changed while reading " ^ Hash.quote src)
             end
           val keys = {key = key, input_key = input_key, self_input_key = self_input_key,
@@ -247,7 +266,7 @@ struct
   fun parse_change [key, input, self, source, has_literals, literals] : change =
         {key = key, input_key = digest input, self_input_key = digest self,
          source_hash = Option.map digest (optional source),
-         literal_ml_dependencies = if bool has_literals then SOME (split literals) else NONE}
+         literal_ml_dependencies = if bool has_literals then SOME (map read_literal (split literals)) else NONE}
     | parse_change _ = bad "key row"
 
   fun rows format text =

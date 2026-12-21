@@ -480,7 +480,7 @@ fun refresh_sources tc paths records entry_sources =
         val path = #path (source_file old)
         val after_edit = dependency_facts current
         val _ = if #dependencies old = after_edit then () else fallback "dependency_facts_changed" path
-        val literals = Option.map LocalBuild.literal_ml_dependencies source_text
+        val literals = Option.map PlanDeps.literal_ml_dependencies source_text
       in (Binarymap.insert (acc, path, (source_hash, literals)), pending) end
   in
     #1 (List.foldl record (Binarymap.mkDict String.compare, Deps.analyse_inputs other) fresh)
