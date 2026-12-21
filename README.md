@@ -1467,9 +1467,11 @@ python3 tools/slow-proof-steps.py .holbuild/logs/current/mypackage/MyTheory/buil
 For a remote build, save its finished batch status and collect its original
 worker logs from the cache. Repeat `--batch` in submission order for a build
 that submitted several batches or for retries you want to combine. A cache
-hit or a cancelled attempt can point to an earlier execution log. A failed
-execution contributes its own log when available. A newer completed execution
-supersedes the same key's prior rows even if the new log is unavailable:
+hit, cancelled attempt, or lease expiry can point to an earlier execution log.
+A stopped attempt's partial log fills in only when there is no execution record
+for the same key, including in earlier batches. A failed execution contributes
+its own log when available. A newer completed execution supersedes the same key's
+prior rows even if the new log is unavailable:
 
 ```sh
 curl --fail https://exec.example.org/v1/batches/BATCH_ID > batch.json

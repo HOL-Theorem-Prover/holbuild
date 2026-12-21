@@ -20,6 +20,11 @@ class LogAvailability(Enum):
     MISSING = auto()
 
 
+@dataclass(frozen=True)
+class StoppedLog:
+    digest: str
+
+
 def optional_text(value: JsonValue, field: str) -> str | None:
     if value is None or isinstance(value, str):
         return value
@@ -66,10 +71,20 @@ class SavedAction:
         return cls(theory, input_key, optional_text(state, "state"), optional_text(last_failure, "last_failure"),
                    rebuilt, optional_text(log_sha256, "log_sha256"), history)
 
-    def execution_log(self) -> str | LogAvailability:
-        if self.rebuilt == 0 and (self.state == "done" or (self.state == "failed" and self.last_failure is None)):
+    def is_stopped(self) -> bool:
+        if self.state == "cancelled":
+            return True
+        failure = self.last_failure
+        return self.state == "failed" and failure is not None and (
+            failure in ("deadline", "lease expired") or failure.startswith("lease expired ")
+        )
+
+    def execution_log(self) -> str | LogAvailability | StoppedLog:
+        if self.is_stopped():
+            if self.previous_execution_log is LogAvailability.UNKNOWN and self.log_sha256 is not None:
+                return StoppedLog(self.log_sha256)
             return self.previous_execution_log
-        if self.state == "cancelled" and self.previous_execution_log is not LogAvailability.UNKNOWN:
+        if self.rebuilt == 0 and (self.state == "done" or (self.state == "failed" and self.last_failure is None)):
             return self.previous_execution_log
         if self.log_sha256 is not None:
             return self.log_sha256
@@ -78,7 +93,7 @@ class SavedAction:
         if self.state == "failed":
             failure = self.last_failure
             if failure is not None:
-                if failure in ("deadline", "cache-evicted", "lease expired") or failure.startswith("lease expired "):
+                if failure == "cache-evicted":
                     return self.previous_execution_log
                 return LogAvailability.MISSING
             if self.previous_execution_log is not LogAvailability.UNKNOWN:
@@ -134,28 +149,33 @@ def saved_actions(path: Path) -> list[SavedAction]:
 
 
 def read_batches(paths: list[Path], cache_url: str, curl_config: Path | None) -> list[Execution]:
-    logs: dict[tuple[str, str], str | None] = {}
+    logs: dict[tuple[str, str], str | LogAvailability | StoppedLog] = {}
     for path in paths:
         for action in saved_actions(path):
             key = (action.theory, action.input_key)
             log = action.execution_log()
             if log is LogAvailability.UNKNOWN:
-                logs.setdefault(key, None)
+                logs.setdefault(key, log)
+            elif isinstance(log, StoppedLog):
+                previous = logs.get(key, LogAvailability.UNKNOWN)
+                if previous is LogAvailability.UNKNOWN or isinstance(previous, StoppedLog):
+                    logs[key] = log
             else:
-                logs[key] = None if log is LogAvailability.MISSING else log
+                logs[key] = log
     return fetch_batch_logs(logs, cache_url, curl_config)
 
 
 def fetch_batch_logs(
-    logs: dict[tuple[str, str], str | None], cache_url: str, curl_config: Path | None,
+    logs: dict[tuple[str, str], str | LogAvailability | StoppedLog], cache_url: str, curl_config: Path | None,
 ) -> list[Execution]:
     results = []
     with tempfile.TemporaryDirectory(prefix="holbuild-step-logs-") as tmp:
         log_path = Path(tmp) / "build.log"
-        for (name, key), sha in logs.items():
-            if sha is None:
+        for (name, key), log in logs.items():
+            if isinstance(log, LogAvailability):
                 results.append(Execution(f"{name}@{key}", False, []))
                 continue
+            sha = log.digest if isinstance(log, StoppedLog) else log
             if re.fullmatch(r"[0-9a-f]{64}", sha) is None:
                 raise ValueError(f"{name}: invalid log_sha256")
             command = ["curl", "--fail", "--silent", "--show-error", "--max-time", "60"]
