@@ -124,9 +124,16 @@ fun for_plan {url, tc, project, plan, keys, toolchain_key, jobs, build_options, 
                           Option.mapPartial (fn sha => HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
                             if is_proof then diagnose_proof node (spans node) kind sha
                             else Option.map (fn path =>
-                              let val message = worker_failure name kind ^
-                                    (if separated then "\n" ^ TheoryCache.child_log_detail path else "")
-                              in TheoryCache.error_with_captured_output message (SOME (TheoryCache.RetainedLog path)) end)
+                              let
+                                val message = worker_failure name kind
+                                val output = SOME (TheoryCache.RetainedLog path)
+                              in
+                                if separated then Base.BuildFailure
+                                  {message = message ^ "\n" ^ TheoryCache.child_log_detail path,
+                                   artifacts = TheoryCache.captured_output_debug_artifacts output,
+                                   confirmed = SOME {kind = kind, source_file = NONE}}
+                                else TheoryCache.error_with_captured_output message output
+                              end)
                                    (fetch_log sha))) log_sha256
                   fun without_log () =
                     let val e = Base.Error (missing_log ^ ": " ^ name ^ " (" ^ kind ^ ")")

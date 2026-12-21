@@ -707,11 +707,16 @@ require_grep 'remote rx:CTheory: failed (memory)' "$tmpdir/failed-batch-hashless
 require_grep 'reported no log hash for required theory rx:BTheory' "$tmpdir/failed-batch-hashless.log"
 require_no_grep 'building.*locally' "$tmpdir/failed-batch-hashless.log"
 require_grep 'c_thm' "$project/.holbuild/logs/current/rx/CTheory/build.log"
-write_theories failed-batch-hashless-remote-only
-run failed-batch-hashless-remote-only 1 --json build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory CTheory
+for mode in fallback remote-only; do
+  failure_case="failed-batch-hashless-$mode"
+  flags=()
+  if [[ $mode == remote-only ]]; then flags+=(--remote-only); fi
+  write_theories "$failure_case"
+  run "$failure_case" 1 --json build --remote-exec "$coordinator" "${flags[@]}" --probes-may-follow BTheory CTheory
+  require_grep '"event":"node_failed".*"target":"CTheory".*"kind":"memory"' "$tmpdir/$failure_case.log"
+  require_grep 'reported no log hash for required theory rx:BTheory' "$tmpdir/$failure_case.log"
+done
 rm "$state/missing-log-hash" "$state/memory-failure" "$state/keep-going" "$project/src/CScript.sml"
-require_grep '"event":"node_failed".*"target":"CTheory"' "$tmpdir/failed-batch-hashless-remote-only.log"
-require_grep 'reported no log hash for required theory rx:BTheory' "$tmpdir/failed-batch-hashless-remote-only.log"
 write_theories cut
 
 # With --remote-only, a HOL toolchain that no cache holds is an error (exit
@@ -2173,9 +2178,14 @@ done
   printf '%s\n' '{"type":"batch","state":"failed","failure":"deadline: still running after 12 h"}'
 } > "$state/$batch.events"
 rm -f "$force_a_log" "$stopped_a_log"
-run finished-logs-mixed-proof 75 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
+mixed_status=0
+(cd "$project" && HOLBUILD_COMMAND_RECORD=$tmpdir/mixed-proof-record.json exec env HOLBUILD_COMMAND_RECORD_PID=$BASHPID \
+   "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" build --remote-exec "$coordinator" \
+   --remote-only --attach "$batch" BTheory) > "$tmpdir/finished-logs-mixed-proof.log" 2>&1 || mixed_status=$?
+expect_exit finished-logs-mixed-proof 75 "$mixed_status"
 require_grep "the partial log from A's stopped retry" "$tmpdir/finished-logs-mixed-proof.log"
 require_grep "child log: $stopped_a_log" "$tmpdir/finished-logs-mixed-proof.log"
+require_grep '"theory":"ATheory","kind":"deadline","error":' "$tmpdir/mixed-proof-record.json"
 cmp "$tmpdir/finished-ancestor.log" "$force_a_log"
 cmp "$tmpdir/stopped-ancestor.log" "$stopped_a_log"
 

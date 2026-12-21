@@ -540,7 +540,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                           restore_finished_logs true
                           handle Scheduling.MissingMarkedLog reason =>
                             (List.app (report_failed_log separate) failures;
-                             if proof_failure orelse remote_only then List.app report_failed_theory failures else ();
+                             List.app report_failed_theory failures;
                              raise Base.Error reason)
                         fun deferred_errors () =
                           if not build_deferred then []
