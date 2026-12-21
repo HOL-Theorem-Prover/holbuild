@@ -193,51 +193,40 @@ struct
     let
       val root = Base.project_artifact_root project
       val roots = {root = root, holdir = #holdir tc}
-      fun add (pkg, acc) = Binarymap.insert (acc, HolbuildProject.package_name pkg, Sources.package pkg)
+      fun add (pkg, acc) = Binarymap.insert (acc, HolbuildProject.package_name pkg, Sources.package roots pkg)
       val packages = List.foldl add (Binarymap.mkDict String.compare)
         (Plan.analysis_packages (Plan.analysis_state plan))
-      val needs_packages = List.exists (fn (_, Sources.Local) => false | _ => true) (Binarymap.listItems packages)
-      val empty = (true, Binarymap.mkDict String.compare)
-      val packages_by_node =
-        if not needs_packages then Vector.fromList []
-        else
-          let
-            val all = Plan.selected_nodes plan
-            val rows = Array.array (length all, empty)
-            val id = Plan.plan_node_id plan
-            fun merge ((ok1, left), (ok2, right)) =
-              (ok1 andalso ok2, List.foldl (fn ((key, dep), git) => Binarymap.insert (git, key, dep))
-                left (Binarymap.listItems right))
-            fun node dep =
-              let
-                val own =
-                  case Binarymap.peek (packages, Base.package dep) of
-                      SOME Sources.Unsupported => (false, #2 empty)
-                    | SOME (Sources.Git (info as {name, ...})) =>
-                        (true, Binarymap.insert (#2 empty, name, info))
-                    | _ => empty
-                val inherited = List.foldl (fn (parent, acc) => merge (acc, Array.sub (rows, id parent)))
-                  own (Plan.direct_project_deps plan dep)
-              in Array.update (rows, id dep, inherited) end
-            val _ = List.app node all
-          in Array.vector rows end
-      fun package_set node =
-        if needs_packages then Vector.sub (packages_by_node, Plan.plan_node_id plan node) else empty
+      val git = List.mapPartial (fn (_, Sources.Git dep) => SOME dep | _ => NONE) (Binarymap.listItems packages)
+      val all = Plan.selected_nodes plan
+      val supported = Array.array (length all, true)
+      val id = Plan.plan_node_id plan
+      fun portable_path path = (ignore (Sources.encode roots path); true) handle Sources.Invalid _ => false
+      fun own_sources node =
+        case Binarymap.peek (packages, Base.package node) of
+            SOME Sources.Unsupported => false
+          | _ =>
+              #kind (Plan.source_of node) = HolbuildSourceIndex.TheoryScript orelse
+              List.all (portable_path o #from) (#inputs (Actions.planned_theory_inputs plan node))
+      fun mark node = Array.update (supported, id node,
+        own_sources node andalso List.all (fn dep => Array.sub (supported, id dep))
+          (Plan.direct_project_deps plan node))
+      val _ = List.app mark all
       val exact_toolchain = Base.exact_toolchain_key tc
       val heap_runtime = Proof.heap_runtime_identity ()
       fun describe {node, deps_key, preloads, dependency_timeouts, policy} =
         case load_index_key of
             NONE => NONE
           | SOME key =>
-              if isSome (Base.cache_only_restriction node) then NONE
+              if isSome (Base.cache_only_restriction node) orelse not (Array.sub (supported, id node)) then NONE
               else
                 let
                   val {theory_ui, theory_uo, script_uo, ...} = Base.theory_outputs node
-                  val (supported, git) = package_set node
+                  val action = Actions.theory_action_from_planned_inputs root plan keys toolchain_key deps_key node
+                  val source_paths = map (fn path => Path.mkRelative {path = path, relativeTo = root})
+                    (#source_file action :: map #from (#inputs action))
+                  val git = Sources.required source_paths git
                 in
-                  if not supported then NONE
-                  else render {roots = roots, checkout = #root project, git_deps = map #2 (Binarymap.listItems git),
-                          action = Actions.theory_action_from_planned_inputs root plan keys toolchain_key deps_key node,
+                  render {roots = roots, checkout = #root project, git_deps = git, action = action,
                           toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
                           source_sha256 = Plan.source_hash plan node, install_dependencies_first = install_dependencies_first plan node,
                           preload_order_lines = preloads, dependency_timeouts = dependency_timeouts, load_index_key = key, policy = policy,

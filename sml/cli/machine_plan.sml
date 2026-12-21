@@ -90,6 +90,10 @@ fun config_environment_key names =
       case OS.Process.getEnv name of NONE => [name, "unset"] | SOME value => [name, "set", value]
   in HolbuildHash.string_sha256 (Plan.canonical_fields (List.concat (map binding names))) end
 
+fun dependency_table_keys ({key, kind, facts, input_key, self_input_key, ...} : Records.source) =
+  {node_key = key, input_key = input_key, self_input_key = self_input_key,
+   source_sha256 = if kind = "theory" then NONE else Option.map (#sha256 o #file) facts}
+
 fun render_tables {load_index_out, plan_deps_out} (encoding as {text = encode, ...} : Records.encoding)
                   tc project options plan theory_key keys entry_plan =
   let
@@ -187,9 +191,7 @@ fun render_tables {load_index_out, plan_deps_out} (encoding as {text = encode, .
       end
     val records = Vector.fromList (map record all)
     val node_policy = Actions.checkpoint_policy_for_node options project
-    fun node_keys node =
-      let val {key, input_key, self_input_key, ...} = Vector.sub (records, Plan.plan_node_id plan node)
-      in {node_key = key, input_key = input_key, self_input_key = self_input_key} end
+    fun node_keys node = dependency_table_keys (Vector.sub (records, Plan.plan_node_id plan node))
     val plan_deps_key = HolbuildPlanDeps.write_plan plan_deps_out
       {project = project, plan = plan, tc = tc, policy = node_policy, keys = node_keys}
       handle HolbuildPlanDeps.Invalid detail => raise Options.Error detail
@@ -631,7 +633,7 @@ fun incremental {previous, delta_out} holdir flags request jobs path =
       refresh_nodes jobs theory_key boundary libraries updated rows nodes)
     fun changed (old : Records.source, (new : Records.source, _)) =
       if #input_key old = #input_key new andalso #self_input_key old = #self_input_key new then NONE
-      else SOME {node_key = #key new, input_key = #input_key new, self_input_key = #self_input_key new}
+      else SOME (dependency_table_keys new)
     val _ = Option.app (fn dest =>
       case plan_deps_key of
           NONE => invalid "missing plan_deps_key"

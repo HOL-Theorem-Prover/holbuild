@@ -1,12 +1,13 @@
 structure HolbuildPlanDeps : sig
   exception Invalid of string
   type t
-  type keys = {node_key : string, input_key : string, self_input_key : string}
+  type keys = {node_key : string, input_key : string, self_input_key : string, source_sha256 : string option}
   datatype kind =
       Theory of {timeout : real option, require_trace : bool, cache_only : bool}
     | Library of {signature_only : bool, sig_ui : string option}
   type node = {keys : keys, package : string, relative_path : string, logical : string,
-               source_file : string, stem : string, extra_outputs : (string * string) list, kind : kind,
+               source_file : string, stem : string, extra_outputs : (string * string) list,
+               library_inputs : (string * string) list, kind : kind,
                order : HolbuildBuildPlan.load_order, external_loads : HolbuildBuildExecBase.theory_load list}
   val write_plan : string option ->
     {project : HolbuildProject.t, plan : HolbuildBuildPlan.t, tc : HolbuildToolchain.t,
@@ -15,7 +16,7 @@ structure HolbuildPlanDeps : sig
   val write_delta : string ->
     {base_key : string, previous : string option, changed : keys list} -> unit
   val load : {directory : string, key : string, file : string option, delta : string option} -> t
-  val verified_closure : t -> HolbuildTheoryDescriptor.t ->
+  val verified_closure : t -> string -> HolbuildTheoryDescriptor.t ->
     {nodes : node list, git_deps : HolbuildTheorySources.git_dep list, ordered_loads : node -> HolbuildBuildExecBase.theory_load list}
 end =
 struct
@@ -34,12 +35,13 @@ struct
   val plan_format = "holbuild-plan-deps-v1"
   val delta_format = "holbuild-plan-deps-delta-v1"
 
-  type keys = {node_key : string, input_key : string, self_input_key : string}
+  type keys = {node_key : string, input_key : string, self_input_key : string, source_sha256 : string option}
   datatype kind =
       Theory of {timeout : real option, require_trace : bool, cache_only : bool}
     | Library of {signature_only : bool, sig_ui : string option}
   type node = {keys : keys, package : string, relative_path : string, logical : string,
-               source_file : string, stem : string, extra_outputs : (string * string) list, kind : kind,
+               source_file : string, stem : string, extra_outputs : (string * string) list,
+               library_inputs : (string * string) list, kind : kind,
                order : HolbuildBuildPlan.load_order, external_loads : HolbuildBuildExecBase.theory_load list}
   type t = {nodes : {node : node, edges : int list, preload_edges : int list} vector,
             positions : (string, int) Binarymap.dict, git : (string, Sources.git_dep) Binarymap.dict}
@@ -77,7 +79,7 @@ struct
       val path = Record.check_text o off_root roots
       val packages = Plan.analysis_packages (Plan.analysis_state plan)
       fun git (pkg, found) =
-        case Sources.package pkg of
+        case Sources.package roots pkg of
             Sources.Git (dep as {name, ...}) => Binarymap.insert (found, name, dep)
           | _ => found
       val git_deps = List.foldl git (Binarymap.mkDict String.compare) packages
@@ -94,7 +96,7 @@ struct
         in Record.parts (Int.toString tier :: (if dir = default then [] else [dir])) end
       fun node n =
         let
-          val {node_key, input_key, self_input_key} = keys n
+          val {node_key, input_key, self_input_key, source_sha256} = keys n
           val edges = edge_ids (Plan.direct_project_deps plan n)
           val preload_edges = edge_ids (Base.project_preload_deps plan n)
           val extras = ListPair.map (fn (name, target) => Record.parts [name, path target])
@@ -110,15 +112,21 @@ struct
           val common = [Record.check_text node_key, input_key, edge_text edges,
                         if preload_edges = edges then "=" else edge_text preload_edges,
                         stem, source_ref, Record.items extras, load_order n, external n]
+          fun library_fields () =
+            let
+              val {inputs, ...} = Actions.planned_theory_inputs plan n
+              fun input {from, ...} = Record.parts [path from, Plan.snapshot_input_hash plan from]
+              val source_hash = case source_sha256 of SOME hash => hash | NONE => invalid "library source digest is unavailable"
+            in common @ [self_input_key, source_hash, Record.items (map input inputs)] end
         in
           case #kind (Plan.source_of n) of
               HolbuildSourceIndex.TheoryScript =>
                 let val p = policy n
                 in row "T" (common @ [Cache.timeout_text (Proof.tactic_timeout p),
                      Record.bool_text (Proof.trknl_enabled p), Record.bool_text (isSome (Base.cache_only_restriction n))]) end
-            | HolbuildSourceIndex.Sig => row "S" (common @ [self_input_key])
+            | HolbuildSourceIndex.Sig => row "S" (library_fields ())
             | HolbuildSourceIndex.Sml =>
-                row "M" (common @ [self_input_key, Record.bool_text (Actions.has_signature_companion plan n)])
+                row "M" (library_fields () @ [Record.bool_text (Actions.has_signature_companion plan n)])
         end
       val body = String.concat (map (row "G" o Sources.git_fields o #2) (Binarymap.listItems git_deps) @ map node nodes)
       val (key, text) = encode_table plan_format body
@@ -146,8 +154,10 @@ struct
 
   fun delta_rows path key =
     let
-      fun insert [node_key, input, self] map =
-            Binarymap.insert (map, node_key, {node_key = node_key, input_key = digest input, self_input_key = digest self})
+      fun insert [node_key, input, self, source] map =
+            Binarymap.insert (map, node_key,
+              {node_key = node_key, input_key = digest input, self_input_key = digest self,
+               source_sha256 = if source = "" then NONE else SOME (digest source)})
         | insert _ _ = invalid "invalid delta record"
       fun parse (["B", base] :: rest) =
             if base = key then fold rest (Binarymap.mkDict String.compare) else invalid "delta belongs to another base table"
@@ -161,8 +171,8 @@ struct
     let
       val base = case previous of NONE => Binarymap.mkDict String.compare | SOME old => delta_rows old base_key
       val rows = List.foldl (fn (entry as {node_key, ...} : keys, map) => Binarymap.insert (map, node_key, entry)) base changed
-      fun render (_, {node_key, input_key, self_input_key} : keys) =
-        Record.line "" [Record.check_text node_key, input_key, self_input_key]
+      fun render (_, {node_key, input_key, self_input_key, source_sha256} : keys) =
+        Record.line "" [Record.check_text node_key, input_key, self_input_key, getOpt (source_sha256, "")]
       val body = Record.line "" ["B", base_key] ^ String.concat (map render (Binarymap.listItems rows))
     in File.write_text_atomic path (#2 (encode_table delta_format body)) end
 
@@ -176,13 +186,19 @@ struct
         case Record.split_parts text of
             [name, path] => (name, checked path)
           | _ => invalid "invalid extra output"
+      fun library_input text =
+        case Record.split_parts text of
+            [path, sha256] => (path, digest sha256)
+          | _ => invalid "invalid library input"
+      fun library_inputs text = map library_input (Record.split_items text)
       fun metadata stem "T" [timeout, trace, restricted] =
-            ("", Theory {timeout = (case HolbuildTheoryCacheManifest.parse_timeout_text timeout of
+            ("", NONE, [], Theory {timeout = (case HolbuildTheoryCacheManifest.parse_timeout_text timeout of
                                        SOME value => value | NONE => invalid "invalid dependency timeout"),
                          require_trace = Record.parse_bool trace, cache_only = Record.parse_bool restricted})
-        | metadata _ "S" [self] = (digest self, Library {signature_only = true, sig_ui = NONE})
-        | metadata stem "M" [self, sig_companion] =
-            (digest self, Library {signature_only = false,
+        | metadata _ "S" [self, source, inputs] =
+            (digest self, SOME (digest source), library_inputs inputs, Library {signature_only = true, sig_ui = NONE})
+        | metadata stem "M" [self, source, inputs, sig_companion] =
+            (digest self, SOME (digest source), library_inputs inputs, Library {signature_only = false,
                sig_ui = if Record.parse_bool sig_companion then SOME (stem ^ ".ui") else NONE})
         | metadata _ _ _ = invalid "invalid node metadata"
       fun load_order pkg relative logical text =
@@ -211,17 +227,18 @@ struct
                     [pkg, rel, name] => (basename pkg, checked rel, basename name)
                   | _ => invalid "invalid node identity"
               val stem = artifact_path stem
-              val (self, kind) = metadata stem tag fields
+              val (self, source_sha256, library_inputs, kind) = metadata stem tag fields
               val keys =
                 case Binarymap.peek (updates, key) of
                     SOME updated => updated
-                  | NONE => {node_key = key, input_key = digest input, self_input_key = self}
+                  | NONE => {node_key = key, input_key = digest input, self_input_key = self, source_sha256 = source_sha256}
               val ds = edges id deps
               val node = {keys = keys, package = pkg, relative_path = relative, logical = logical,
                           source_file = if source = "" then relative
                                         else if String.isPrefix ":" source then String.extract (source, 1, NONE) ^ relative
                                         else source,
-                          stem = stem, extra_outputs = map extra (Record.split_items extras), kind = kind,
+                          stem = stem, extra_outputs = map extra (Record.split_items extras),
+                          library_inputs = library_inputs, kind = kind,
                           order = load_order pkg relative logical order,
                           external_loads = map external_load (Record.split_items external)}
               val _ = if isSome (Binarymap.peek (positions, key)) then invalid "duplicate node" else ()
@@ -256,9 +273,9 @@ struct
     handle Record.Error detail => invalid detail
          | Sources.Invalid detail => invalid detail
 
-  fun verified_closure ({nodes, positions, git} : t) descriptor =
+  fun verified_closure ({nodes, positions, git} : t) root descriptor =
     let
-      val {package, logical, relative_path, input_key, ...} = HolbuildTheoryDescriptor.action descriptor
+      val {package, logical, relative_path, input_key, inputs, ...} = HolbuildTheoryDescriptor.action descriptor
       val key = package ^ "\000" ^ relative_path ^ "\000" ^ logical
       val target =
         case Binarymap.peek (positions, key) of SOME id => Vector.sub (nodes, id)
@@ -274,13 +291,10 @@ struct
                               | Library _ => timeouts
         in (node :: deps, Proof.project_input_line node_key input_key :: lines, timeouts) end
       val (deps, lines, timeouts) = Plan.closure_fold (Vector.length nodes) (#edges o at) collect (#edges target) ([], [], [])
-      fun checkout (path, names) =
-        case #arcs (Path.fromString path) of
-            ".holbuild" :: "src" :: name :: _ => Binaryset.add (names, name)
-          | _ => names
-      val checkouts = List.foldl (fn (node, names) => checkout (#source_file node, names))
-        (Binaryset.empty String.compare) (#node target :: deps)
-      val git_deps = List.mapPartial (fn name => Binarymap.peek (git, name)) (Binaryset.listItems checkouts)
+      fun source_paths (node : node) = #source_file node :: map #1 (#library_inputs node)
+      val sources = List.concat (map source_paths (#node target :: deps))
+      val target_inputs = map (fn {from, ...} => Path.mkRelative {path = from, relativeTo = root}) inputs
+      val git_deps = Sources.required (target_inputs @ sources) (map #2 (Binarymap.listItems git))
       fun ordered encode (node : node) edges =
         let
           fun project id =

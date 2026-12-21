@@ -2143,4 +2143,34 @@ code, events, details = streamed("NondetChildTheory", nondet["NondetChildTheory"
 assert code == 0 and events[-1]["type"] == "outputs", (events, details)
 assert events[-1]["manifest_sha256"] == hashlib.sha256(child_manifest.read_bytes()).hexdigest()
 assert child_manifest.read_bytes() != stale_child
+
+deps_table = temp / "nondet-plan-deps"
+loads_table = temp / "nondet-load-index"
+nondet_plan = load_plan(subprocess.check_output([
+    *base, "plan", "--json", *flags, "--plan-deps-out", str(deps_table),
+    "--load-index-out", str(loads_table), "NondetChildTheory",
+]))
+nondet_descriptor = temp / "nondet-descriptor"
+nondet_descriptor.write_text(next(node["descriptor"] for node in nondet_plan["nodes"] if node["target"]))
+cold_root = temp / "nondet-cold"
+(cold_root / "src").mkdir(parents=True)
+(cold_root / "src/NondetChildScript.sml").write_bytes(Path("src/NondetChildScript.sml").read_bytes())
+parent_manifest = cache / "actions" / nondet["NondetTheory"] / "manifest"
+for cold_flags in ([], ["--force=theory"]):
+    stale_child = child_manifest.read_bytes()
+    stale_parent = parent_manifest.read_bytes()
+    # The cold worker sees the replacement published to the cache, never local build outputs.
+    parent_manifest.unlink()
+    rebuilt = subprocess.run([*base, "build", "--force", "NondetTheory"],
+                             check=True, capture_output=True, timeout=120)
+    assert parent_manifest.read_bytes() != stale_parent, rebuilt
+    result = subprocess.run([
+        *base, "run-theory", "--holdir", holdir, "--event-fd", "1", "--descriptor", str(nondet_descriptor),
+        "--cone-index-dir", str(temp / "nondet-cones"), "--plan-deps-key", nondet_plan["plan_deps_key"],
+        "--plan-deps", str(deps_table), "--load-index", str(loads_table), *cold_flags,
+    ], cwd=cold_root, capture_output=True, text=True, timeout=60)
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert result.returncode == 0 and events[-1]["type"] == "outputs", (events, result.stderr)
+    assert events[-1]["manifest_sha256"] == hashlib.sha256(child_manifest.read_bytes()).hexdigest()
+    assert child_manifest.read_bytes() != stale_child
 PY

@@ -531,11 +531,18 @@ local
               let
                 val table = Base.detail_time_phase "run-theory.plan-deps.read" (fn () =>
                   HolbuildPlanDeps.load {directory = directory, key = key, file = deps_file, delta = delta})
-                val result = Base.detail_time_phase "run-theory.plan-deps.verify" (fn () =>
-                  HolbuildPlanDeps.verified_closure table descriptor)
-                val _ = HolbuildTheorySources.materialize root (#git_deps result)
-              in SOME result end
-      val _ = HolbuildTheorySources.materialize root (Descriptor.git_deps descriptor)
+              in SOME (Base.detail_time_phase "run-theory.plan-deps.verify" (fn () =>
+                   HolbuildPlanDeps.verified_closure table root descriptor)) end
+      val git_deps =
+        case closure of
+            SOME restored => #git_deps restored
+          | NONE =>
+              if is_probe then []
+              else
+                let val paths = map (fn path => Path.mkRelative {path = path, relativeTo = root})
+                                  (source_file :: map #from inputs)
+                in HolbuildTheorySources.required paths (Descriptor.git_deps descriptor) end
+      val _ = HolbuildTheorySources.materialize root git_deps
         handle HolbuildTheorySources.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
       val source = Base.read_text source_file
         handle IO.Io _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
@@ -677,6 +684,23 @@ local
       val context = Cache.toolchain_base_context tc
       val saves = Proof.checkpoint_saves_enabled policy
       val cache = HolbuildCache.cache_root ()
+      fun valid_cached_parents path =
+        parents_match (map (fn {thy, hash} => (thy, hash)) (Actions.read_dat_parents path))
+      fun drop_rejected text =
+        let
+          val {dat_hash, ...} = Cache.cache_manifest_blobs_from_lines input_key (Cache.cache_manifest_lines text)
+          val stale = HolbuildCache.verify_blob cache dat_hash andalso
+            (not (valid_cached_parents (HolbuildCache.blob_path cache dat_hash))
+             handle Actions.DatParentHeaderError _ => true)
+        in
+          if stale orelse isSome (Cache.transient_stage_mldep_in_manifest text) then
+            ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected input_key text)
+          else ()
+        end handle Base.Error _ => ()
+      fun record_locked_verdict started () =
+        if is_probe then ()
+        else Actions.record_scan_verdict
+          (Actions.scan_family (Descriptor.checkout descriptor) identity) started
       val session_key = session_heap_key tc action
       val checked_key =
         if session then session_key
@@ -787,6 +811,7 @@ local
                   (fn () => Descriptor.install_extra_outputs descriptor stage)
                 val _ = Descriptor.install_manifests descriptor load_stem metadata
                 val extras = map (fn name => (name, Base.staged_extra_output_path stage name)) (#extra_outputs action)
+                val _ = Option.app drop_rejected (HolbuildCache.get_action cache input_key)
                 val manifest = publish_outputs input_key policy target source_file paths parents extras metadata
               in send "outputs" (output_fields start input_key paths verify_dat manifest (Option.map millis (!export_start))) end
         in 0 end
@@ -797,7 +822,7 @@ local
              requested_timeout = Proof.tactic_timeout policy, require_trace = Proof.trknl_enabled policy}
           val paths = Actions.action_outputs root action
           fun verify () =
-            if parents_match (map (fn {thy, hash} => (thy, hash)) (Actions.read_dat_parents (#data_path paths)))
+            if valid_cached_parents (#data_path paths)
             then () else raise Base.Error "cached theory parents differ from the verified cone"
           fun destination name =
             case List.find (fn (decl, _) => decl = name) (ListPair.zip (extra_outputs, extra_paths)) of
@@ -811,7 +836,7 @@ local
              write_manifests = Descriptor.install_manifests descriptor load_stem}
         in SOME (paths, #manifest_text entry) end
         handle Base.Error _ => NONE | Cache.NonportableTheorySml _ => NONE | Actions.DatParentHeaderError _ => NONE
-      fun build_or_restore () =
+      fun build_or_restore record_verdict =
         case if warm orelse forced orelse Proof.checks_only policy orelse
                 (case #operation request of Build NONE => false | _ => true)
              then NONE else restore_target () of
@@ -819,11 +844,11 @@ local
           | SOME (paths, manifest) =>
               (check (); confirm ();
                send "deps_loaded" [Status.json_string_field "heap_key" deps_key];
-               send_verdict (fn () => ()) [] [] [] NONE "" NONE;
+               send_verdict record_verdict [] [] [] NONE "" NONE;
                Option.app (fn finish => finish ()) finish_tools;
                send "outputs" (output_fields start input_key paths verify_dat manifest NONE);
                0)
-      fun report_failure locked_started e =
+      fun report_failure record_verdict e =
         (check ();
          case e of
              Wire.EventOutput _ => raise e
@@ -854,20 +879,17 @@ local
                                      (Option.map #status (#outcome (!(!observation)))) root log [] detail)
                  val code = Failure.failure_exit_code failure
                  val _ = if !verdict = AwaitingVerdict andalso (code = 1 orelse code = 2)
-                         then recorded_verdict
-                           (fn () => Actions.record_scan_verdict
-                             (Actions.scan_family (Descriptor.checkout descriptor) {package = package, relative_path = relative_path}) locked_started)
-                           (SOME failure) detail NONE else ()
+                         then recorded_verdict record_verdict (SOME failure) detail NONE else ()
                  val classification =
                    if is_probe andalso failure = Failure.ToolchainFailure then "unavailable" else kind failure
                in failed emit classification detail [] (!Diagnostics.memory_cause); code end)
       val lock = metadata_path ^ ".run.lock"
     in
       HolbuildFileLock.with_exclusive_path_wait_checked check {path = lock} (fn () =>
-        let val locked_started = Time.toMicroseconds (Time.now ())
+        let val record_verdict = record_locked_verdict (Time.toMicroseconds (Time.now ()))
         in
-          (((case #operation request of Build _ => build_or_restore () | Probe (point, script) => probe point script)
-             handle e => report_failure locked_started e) before Base.remove_tree stage_root)
+          (((case #operation request of Build _ => build_or_restore record_verdict | Probe (point, script) => probe point script)
+             handle e => report_failure record_verdict e) before Base.remove_tree stage_root)
           handle e => (Base.remove_tree stage_root; raise e)
         end)
     end

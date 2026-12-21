@@ -213,6 +213,8 @@ def extra_inputs(name):
 
 for node in nodes.values():
     assert not Path(node["stem"]).is_absolute() and ".." not in Path(node["stem"]).parts, node
+for theory in ("depTheory", "zdepTheory", "useTheory"):
+    assert nodes[theory]["descriptor"] is None, nodes[theory]
 for entry, path in (
     (sources("depTheory")[0], dep / "a/depScript.sml"),
     (extra_inputs("depTheory")[0], dep / "a/message.txt"),

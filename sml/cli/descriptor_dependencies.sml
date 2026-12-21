@@ -27,6 +27,7 @@ struct
       val path = Sources.resolve roots
       val restored = ref (Binarymap.mkDict String.compare)
       val exact_timeouts = ref true
+      val verified_inputs = ref []
       fun missing key detail = raise Failure.ActionFailed (Failure.InputMissing ["theory " ^ key], detail)
       fun parent_matches (name, hash) =
         case Binarymap.peek (!restored, name) of
@@ -43,6 +44,23 @@ struct
         in {sig_path = stem ^ ".sig", sml_path = stem ^ ".sml", data_path = stem ^ ".dat"} end
       fun scoped (owner, outputs, stem) =
         Base.materialize_extra_outputs_at root owner (Cone.extra_scope root extra_output_dir owner stem) outputs
+      fun library_inputs ({keys, logical, source_file, library_inputs, kind, ...} : Table.node) =
+        case kind of
+            Table.Theory _ => []
+          | Table.Library _ =>
+              (case #source_sha256 keys of
+                   NONE => raise Table.Invalid "missing library source digest"
+                 | SOME hash => map (fn (file, digest) => (#input_key keys, logical, path file, digest))
+                                  ((source_file, hash) :: library_inputs))
+      fun verify_source (key, logical, file, expected) =
+        let
+          val stamp = Stat.regular_ident file
+          val actual = HolbuildFileUtil.hash_regular file
+              handle IO.Io _ => missing key ("library input is unavailable: " ^ logical)
+        in
+          if actual = expected then (file, stamp)
+          else missing key ("library input changed since planning: " ^ logical)
+        end
       fun install (node as {keys, package, relative_path, logical, source_file, stem, kind, extra_outputs, ...} : Table.node) =
         let
           val key = #input_key keys
@@ -52,8 +70,8 @@ struct
           fun run () =
             case kind of
                 Table.Library {signature_only, sig_ui} =>
-                  (if Storage.file_exists source then ()
-                   else missing key ("library source is unavailable: " ^ logical);
+                  (List.app (fn input => verified_inputs := (input, verify_source input) :: !verified_inputs)
+                     (library_inputs node);
                    Base.write_object_manifest (manifest ^ (if signature_only then ".ui" else ".uo"))
                      (loads node () @ [source]);
                    if signature_only orelse isSome sig_ui then () else Base.write_object_manifest (manifest ^ ".ui") [])
@@ -139,16 +157,24 @@ struct
                 end
         end
       fun node_key (node : Table.node) = #node_key (#keys node)
-      val files = List.concat (map (map #2 o #2 o parts) nodes)
-      val stamps = map (fn file => (file, Stat.regular_ident file)) files
+      fun stamps node = map (fn (_, file, _) => (file, Stat.regular_ident file)) (#2 (parts node))
+      val outputs = map (fn node => (node, stamps node)) nodes
       fun same (file, SOME before_read) =
             (case Stat.regular_ident file of SOME now => Stat.same_ident (before_read, now) | NONE => false)
         | same (_, NONE) = false
-      fun confirm () =
-        if List.all same stamps then () else raise Cone.Invalid "dependency files changed during descriptor execution"
       val digests = Proof.installed_output_digests root parts nodes
       val by_key = List.foldl (fn ((node, digest), dict) => Binarymap.insert (dict, node_key node, digest))
         (Binarymap.mkDict String.compare) digests
+      fun confirm () =
+        let
+          val changed = List.mapPartial (fn (node, files) => if List.all same files then NONE else SOME node) outputs
+          val actual = Proof.installed_output_digests root parts changed
+          val _ = if length actual = length changed andalso
+                     List.all (fn (node, digest) => Binarymap.peek (by_key, node_key node) = SOME digest) actual
+                  then () else raise Cone.Invalid "dependency files changed during descriptor execution"
+        in
+          List.app (fn (input, stamp) => if same stamp then () else ignore (verify_source input)) (!verified_inputs)
+        end
       val output_key =
         case Proof.deps_output_key_for node_key nodes (fn node => Binarymap.peek (by_key, node_key node)) of
             SOME key => key

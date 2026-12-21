@@ -6,7 +6,8 @@ structure HolbuildTheorySources : sig
   val portable : string -> bool
   val encode : roots -> string -> string
   val resolve : roots -> string -> string
-  val package : HolbuildProject.package -> package
+  val package : roots -> HolbuildProject.package -> package
+  val required : string list -> git_dep list -> git_dep list
   val git_fields : git_dep -> string list
   val git_dep : string list -> git_dep
   val materialize : string -> git_dep list -> unit
@@ -54,7 +55,7 @@ struct
 
   fun uncredentialed url = HolbuildRemoteCacheConfig.node_identity url = url
 
-  fun package pkg =
+  fun package roots pkg =
     let
       val provenance = HolbuildProject.package_provenance pkg
       val name = case Provenance.origin provenance of
@@ -64,8 +65,10 @@ struct
         if uncredentialed declared andalso uncredentialed retrieval
         then Git {name = name, git = retrieval, rev = rev}
         else Unsupported
+      val portable_root = (ignore (encode roots (HolbuildProject.package_root pkg)); true)
+                          handle Invalid _ => false
     in
-      if not (null (HolbuildProject.package_generators pkg)) then Unsupported
+      if not portable_root orelse not (null (HolbuildProject.package_generators pkg)) then Unsupported
       else case Provenance.snapshot provenance of
           Provenance.GitSnapshot {git = declared, rev} =>
             (case Provenance.retrieval provenance of
@@ -75,6 +78,17 @@ struct
         | Provenance.ToolchainSnapshot {git, ...} => if uncredentialed git then Local else Unsupported
         | Provenance.WorkingTreeSnapshot => Local
     end
+
+  fun required paths deps =
+    let
+      fun add (path, names) =
+        case #arcs (Path.fromString path) of
+            ".holbuild" :: "src" :: name :: _ => Binaryset.add (names, name)
+          | _ => names
+      val names = List.foldl add (Binaryset.empty String.compare) paths
+      fun keep (dep as {name, ...} : git_dep, found) =
+        if Binaryset.member (names, name) then Binarymap.insert (found, name, dep) else found
+    in map #2 (Binarymap.listItems (List.foldl keep (Binarymap.mkDict String.compare) deps)) end
 
   fun git_fields ({name, git, rev} : git_dep) = map Record.check_text [name, git, rev]
 

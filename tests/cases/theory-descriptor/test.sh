@@ -180,6 +180,19 @@ assert (cold_cones / "plan-deps" / original_plan["plan_deps_key"]).read_bytes() 
 assert (cold_cones / "loads" / original_plan["load_index_key"]).is_dir()
 assert loaded_heap(cold) == loaded_heap(initial)
 
+staged_library = cold_root / "src/LocalLib.sml"
+library_bytes = staged_library.read_bytes()
+try:
+    staged_library.write_bytes(b"(* Staged after planning. *)\n" + library_bytes)
+    rejected = subprocess.run(command(original, *cold_flags, "--force=theory"), cwd=cold_root,
+                              capture_output=True, text=True, timeout=60)
+    rejected_events = [json.loads(line) for line in rejected.stdout.splitlines()]
+    assert rejected.returncode == 3 and rejected_events[-1]["type"] == "failed", (rejected_events, rejected.stderr)
+    assert "library input changed since planning" in rejected_events[-1]["detail"], rejected_events
+    assert all(event["type"] != "verdict" for event in rejected_events), rejected_events
+finally:
+    staged_library.write_bytes(library_bytes)
+
 plain_table = work / "plain-deps"
 plain_plan = plan_document("--skip-proof-steps", "--plan-deps-out", str(plain_table))
 without_steps = next(node for node in plain_plan["nodes"] if node["target"])
@@ -661,12 +674,13 @@ takeover_node = plan()
 receipt_path = work / "takeover-events"
 
 
-def pause_export(node, compete):
+def pause_export(node, compete, *flags, cwd=None):
     release.unlink(missing_ok=True)
     ready = release.with_suffix(".ready")
     ready.unlink(missing_ok=True)
     with receipt_path.open("w") as sink, subprocess.Popen(
-        command(node, "--cone-index", str(takeover_cone)), stdout=sink, stderr=subprocess.PIPE, text=True,
+        command(node, *(flags or ("--cone-index", str(takeover_cone)))), cwd=cwd,
+        stdout=sink, stderr=subprocess.PIPE, text=True,
         env={**os.environ, "HOLBUILD_TEST_TAKEOVER_EXPORT_RELEASE": str(release)},
     ) as proc:
         try:
@@ -686,6 +700,30 @@ def pause_export(node, compete):
                 proc.communicate()
                 raise
     return proc.returncode, [json.loads(line) for line in receipt_path.read_text().splitlines()], log
+
+
+def reinstall_dependency_files():
+    parent_dat = cold_root / ".holbuild/obj/src/ParentTheory.dat"
+    (work / "parent-link").hardlink_to(parent_dat)
+    manifest = cold_root / ".holbuild/obj/src/LocalLib.uo"
+    replacement = manifest.with_suffix(".new")
+    shutil.copyfile(manifest, replacement)
+    replacement.replace(manifest)
+
+
+race_deps = work / "race-deps"
+race_loads = work / "race-loads"
+source.write_text(automatic_export)
+race_plan = plan_document("--plan-deps-out", str(race_deps), "--load-index-out", str(race_loads))
+source.write_text(takeover_text)
+race_target = next(node for node in race_plan["nodes"] if node["target"])
+(cold_root / source).write_text(automatic_export)
+code, events, log = pause_export(
+    race_target, reinstall_dependency_files, "--cone-index-dir", str(cold_cones),
+    "--plan-deps-key", race_plan["plan_deps_key"], "--plan-deps", str(race_deps),
+    "--load-index", str(race_loads), "--force=theory", cwd=cold_root,
+)
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
 
 
 def ordinary_build():
