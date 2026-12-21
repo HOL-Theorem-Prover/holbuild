@@ -1059,6 +1059,7 @@ expect_exec_action u-seed 1 "status=failed" "failure=proof"
 standalone=$(standalone_entry)
 [[ -n "$standalone" ]] || { echo "u-seed published no standalone failed prefix" >&2; exit 1; }
 standalone_key=${standalone##*/}
+standalone_seed=$(awk '$2 == "leaf" { print $1 }' "$standalone")
 cp "$standalone" "$tmpdir/control/ac-stale-$standalone_key"
 cp "$standalone" "$tmpdir/control/ac-stale-next-$standalone_key"
 rm -f "$tmpdir/control/no-cache-gets"
@@ -1070,6 +1071,9 @@ worker u-advance "$shared_url" "$shared" "$spec_u" --share-heaps
 expect_exec_action u-advance 1 "status=failed" "failure=proof"
 resumed u-advance "failed-prefix checkpoint in u2" "standalone failed_prefix checkpoint"
 require_grep '^deps-heap=remote$' "$tmpdir/u-advance.result"
+standalone_spine=$(awk '$2 == "spine" { print }' "$standalone")
+[[ "$standalone_spine" == "$standalone_seed spine "* ]] || {
+  echo "u-advance did not share the original standalone heap as its only spine" >&2; exit 1; }
 [[ "$(grep -cx "$standalone_key" "$tmpdir/control/no-cache-gets")" -ge 1 ]] || {
   echo "u-advance did not revalidate the standalone failed-prefix manifest" >&2; exit 1; }
 
@@ -1086,6 +1090,15 @@ u_repeat_steps=$(restored_steps u-repeat)
 }
 [[ "$(grep -cx "$standalone_key" "$tmpdir/control/no-cache-gets")" -ge 2 ]] || {
   echo "u-repeat did not revalidate the advanced standalone failed-prefix manifest" >&2; exit 1; }
+
+write_u 'ALL_TAC >> ALL_TAC >> FAIL_TAC "standalone second advance"'
+export_u second VTheory
+forget_local
+worker u-second "$shared_url" "$shared" "$spec_u" --share-heaps
+expect_exec_action u-second 1 "status=failed" "failure=proof"
+resumed u-second "failed-prefix checkpoint in u2" "standalone failed_prefix checkpoint"
+[[ "$(restored_steps u-second)" == "$u_repeat_steps" ]]
+[[ "$(awk '$2 == "spine" { print }' "$standalone")" == "$standalone_spine" ]]
 
 # A proof that timed out from a shared failed prefix is not resumed from it
 # again with the same inputs, on any worker; an edited proof still is.

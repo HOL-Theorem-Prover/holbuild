@@ -1078,29 +1078,34 @@ fun mark_failed_prefix_timeout path marker =
       HolbuildCheckpointSaveRuntime.warn_checkpoint_failure "failed_prefix" path e
     else raise e
 
-(* A resumed proof runs in the heap it loaded from path, the last state in
-   Poly's hierarchy, at depth.  Saving at depth - 1 writes the new heap as a
-   child of that heap's parent, which stays as it is, and replaces the loaded
-   heap in the hierarchy.  Poly read the loaded heap whole, so the process no
-   longer needs its file.
+fun failed_prefix_spine path = path ^ ".spine.save"
 
-   The new checkpoint is written under a temporary name and renamed into place
-   once complete, so a process killed mid-save leaves the old one intact; only
-   the few renames that install it can leave neither.  Renaming the heap is
-   safe here: a heap's header names only its parent, and this failing process
-   saves no child under it.  Renames also replace the old directory entries
-   rather than writing into the old files, which may be links into a shared
-   store (see HolbuildCheckpointSaveRuntime.begin_replacement).  The old .ok
-   goes first and the new .ok last, so the files are never resumed as a mixed
-   set. *)
-fun advance_failed_prefix_checkpoint path ok_text marker depth =
+fun remove_unused_failed_prefix_spine path =
+  let
+    val spine = failed_prefix_spine path
+    val exists = HolbuildCheckpointSaveRuntime.file_exists
+  in
+    if not (exists path) orelse
+       (exists spine andalso (PolyML.SaveState.showParent path <> SOME spine
+         handle OS.SysErr _ => false | Fail _ => false))
+    then HolbuildCheckpointSaveRuntime.remove_file spine else ()
+  end
+
+(* Replace the resumed heap with a sibling. For a direct standalone prefix,
+   keep its inode under a second name and make the advance its child. The
+   child's header must use that second name before we replace the original.
+   Stage the heap and sidecars so the old .ok goes first and the new .ok last. *)
+fun advance_failed_prefix_checkpoint path ok_text marker {depth, retain_parent} =
   let
     val new = path ^ ".new"
+    val spine = failed_prefix_spine path
     val suffixes = ["", ".meta", ".prefix", ".ok"]
     fun exists file = OS.FileSys.access (file, []) handle OS.SysErr _ => false
     fun remove file = OS.FileSys.remove file handle OS.SysErr _ => ()
     fun discard_new () =
       List.app (fn suffix => (remove (new ^ suffix); remove (new ^ suffix ^ ".tmp"))) suffixes
+    fun discard_attempt () =
+      (discard_new (); if retain_parent then remove_unused_failed_prefix_spine path else ())
     fun install () =
       (remove (path ^ ".ok");
        List.app (fn suffix => OS.FileSys.rename {old = new ^ suffix, new = path ^ suffix}) suffixes)
@@ -1108,17 +1113,19 @@ fun advance_failed_prefix_checkpoint path ok_text marker depth =
     (discard_new ();
      let val (meta_text, prefix_text) = failed_prefix_texts ()
          val meta_text = with_timeout_marker marker meta_text
+         val _ = if retain_parent then (remove spine; Posix.FileSys.link {old = path, new = spine}) else ()
      in
        save_checkpoint "failed_prefix" false new ok_text depth;
        (* save_checkpoint drops the checkpoint on an I/O failure; then no .ok. *)
        if exists (new ^ ".ok") then
-         (HolbuildCheckpointSaveRuntime.write_text_atomically (new ^ ".meta") meta_text;
+         ((if retain_parent then PolyML.SaveState.renameParent {child = new, newParent = spine} else ());
+          HolbuildCheckpointSaveRuntime.write_text_atomically (new ^ ".meta") meta_text;
           HolbuildCheckpointSaveRuntime.write_text_atomically (new ^ ".prefix") prefix_text;
           install ())
-       else discard_new ()
+       else discard_attempt ()
      end)
     handle e =>
-      (discard_new ();
+      (discard_attempt ();
        if HolbuildCheckpointSaveRuntime.checkpoint_io_failure e then
          HolbuildCheckpointSaveRuntime.warn_checkpoint_failure "failed_prefix" new e
        else raise e)
@@ -1126,6 +1133,7 @@ fun advance_failed_prefix_checkpoint path ok_text marker depth =
 
 fun discard_failed_prefix path =
   (HolbuildCheckpointSaveRuntime.discard_checkpoint path;
+   remove_unused_failed_prefix_spine path;
    List.app (fn suffix => OS.FileSys.remove (path ^ suffix) handle OS.SysErr _ => ())
        [".meta", ".prefix"])
 
@@ -1153,7 +1161,19 @@ fun save_failed_prefix_checkpoint e =
             fun keep_or_discard () =
               if !failed_prefix_resume_active_ref then Option.app (mark_failed_prefix_timeout failed_prefix_path) marker
               else discard_failed_prefix failed_prefix_path
-            fun prefix_depth depth = getOpt (HolbuildProbePoints.standalone_failed_prefix_depth (), depth)
+            val standalone_depth = HolbuildProbePoints.standalone_failed_prefix_depth ()
+            fun prefix_depth depth = getOpt (standalone_depth, depth)
+            fun advance () =
+              let
+                val retain_parent = not (isSome standalone_depth) andalso
+                  (case rev (PolyML.SaveState.showHierarchy ()) of
+                       loaded :: parent :: _ =>
+                         loaded = failed_prefix_path andalso OS.Path.file parent = "hol.state"
+                     | _ => false)
+              in
+                advance_failed_prefix_checkpoint failed_prefix_path failed_prefix_ok marker
+                  {depth = if retain_parent then depth else prefix_depth (depth - 1), retain_parent = retain_parent}
+              end
             fun save_repl depth =
               if kind = "termination" then
                 Option.app (fn path => save_checkpoint "termination_repl" false path (Int.toString start) depth)
@@ -1168,7 +1188,7 @@ fun save_failed_prefix_checkpoint e =
               (case !failed_prefix_resumed_step_count_ref of
                    SOME resumed =>
                      (if !successful_step_count_ref > resumed then
-                        advance_failed_prefix_checkpoint failed_prefix_path failed_prefix_ok marker (prefix_depth (depth - 1))
+                        advance ()
                       else keep_or_discard ();
                       save_repl (depth - 1))
                  | NONE => ())
@@ -1179,6 +1199,7 @@ fun save_failed_prefix_checkpoint e =
                 val share = !share_failed_prefix_ref
                 val _ = share_failed_prefix_ref := false
                 val _ = save_checkpoint "failed_prefix" share failed_prefix_path failed_prefix_ok (prefix_depth depth)
+                val _ = remove_unused_failed_prefix_spine failed_prefix_path
               in
                 ((write_text_file (failed_prefix_path ^ ".meta") (with_timeout_marker marker meta_text);
                   write_text_file (failed_prefix_path ^ ".prefix") prefix_text)

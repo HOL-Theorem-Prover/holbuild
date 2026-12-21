@@ -21,9 +21,12 @@ val replacement_suffixes =
 
 fun checkpoint_file_paths path =
   map (fn suffix => path ^ suffix)
-      ([".ok.tmp", ".tmp", ".ok.bak", ".bak", ".ok", ".meta", ".prefix", ".steps"] @ replacement_suffixes @ [""])
+      ([".ok.tmp", ".tmp", ".ok.bak", ".bak", ".ok", ".meta", ".prefix", ".steps"] @ replacement_suffixes @ ["", ".spine.save"])
 
-fun remove_checkpoint_with remove_file path = List.app remove_file (checkpoint_file_paths path)
+fun remove_checkpoint_with remove_file path =
+  List.app (fn file =>
+    if file = path ^ ".spine.save" andalso HolbuildFileUtil.path_exists path then ()
+    else remove_file file) (checkpoint_file_paths path)
 
 val remove_checkpoint = remove_checkpoint_with remove_file
 

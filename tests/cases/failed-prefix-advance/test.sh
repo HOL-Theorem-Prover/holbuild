@@ -19,6 +19,7 @@ project=$tmpdir/project
 counter=$tmpdir/step-count.txt
 write_simple_project "$project" failed-prefix-advance
 touch "$counter"
+target=ATheory
 
 # The seed fails inside the inner CONJ_TAC branch, so the first resume has to
 # restore the goals the other branches still hold.  The theorem before makes
@@ -50,7 +51,7 @@ count() { wc -c < "$counter" | tr -d ' '; }
 
 expect_failure() {
   local log=$1 message=$2
-  if (cd "$project" && "$HOLBUILD_BIN" build ATheory) >"$log" 2>&1; then
+  if (cd "$project" && "$HOLBUILD_BIN" build "$target") >"$log" 2>&1; then
     cat "$log" >&2
     echo "expected the build to fail with $message" >&2
     exit 1
@@ -155,3 +156,73 @@ expect_count 4 "fixed"
 # Every new checkpoint was a sibling of the one it replaced: their parent,
 # the earlier theorem's context, is the file it was.
 [[ "$(sha256sum "$context")" = "$context_sum" ]] || { echo "the checkpoints' parent heap changed" >&2; exit 1; }
+
+# A dependency saves its first failed prefix directly on hol.state.
+project=$tmpdir/standalone
+write_simple_project "$project" standalone-prefix
+target=BTheory
+cat > "$project/src/BScript.sml" <<'SML'
+Theory B
+Ancestors A
+Theorem b:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+write_standalone() {
+  cat > "$project/src/AScript.sml" <<SML
+Theory A
+Ancestors bool
+Theorem standalone:
+  $1
+Proof
+  $2
+QED
+SML
+}
+parent_heap() {
+  TEST_SAVED_HEAP=$1 poly -q --error-exit <<'SML'
+val _ = print (getOpt (PolyML.SaveState.showParent
+  (valOf (OS.Process.getEnv "TEST_SAVED_HEAP")), "") ^ "\n");
+SML
+}
+
+proof=ALL_TAC
+write_standalone T "$proof >> FAIL_TAC \"standalone seed\""
+expect_failure "$tmpdir/standalone-seed.log" "standalone seed"
+checkpoint=$(find "$project/.holbuild/checkpoints" -name 'standalone_failed_prefix.save' -print -quit)
+require_file "$checkpoint"
+base=$(parent_heap "$checkpoint")
+[[ "${base##*/}" = hol.state ]]
+seed_sum=$(sha256sum < "$checkpoint")
+seed_steps=$(step_count)
+# An interrupted first advance can leave a link beside the direct seed.
+spine=$checkpoint.spine.save
+ln "$checkpoint" "$spine"
+for advance in first second; do
+  proof="$proof >> ALL_TAC"
+  write_standalone T "$proof >> FAIL_TAC \"standalone $advance\""
+  expect_failure "$tmpdir/standalone-$advance.log" "standalone $advance"
+  require_grep "restoring proof-ir prefix with $seed_steps successful leaf steps" "$tmpdir/standalone-$advance.log"
+  next_steps=$(step_count)
+  (( next_steps > seed_steps ))
+  seed_steps=$next_steps
+  [[ "$(parent_heap "$checkpoint")" = "$spine" ]] || {
+    echo "standalone $advance did not save on the retained spine" >&2; exit 1; }
+  [[ "$(parent_heap "$spine")" = "$base" && "$(sha256sum < "$spine")" = "$seed_sum" ]]
+done
+
+# An edit before the saved proof must start from the base and retire the spine.
+write_standalone 'T /\ T' 'CONJ_TAC >> FAIL_TAC "changed statement"'
+expect_failure "$tmpdir/standalone-fresh.log" "changed statement"
+require_no_grep 'from: failed-prefix checkpoint' "$tmpdir/standalone-fresh.log"
+[[ "$(parent_heap "$checkpoint")" = "$base" && ! -e "$spine" ]]
+
+write_standalone 'T /\ T' 'CONJ_TAC >> ALL_TAC >> FAIL_TAC "advance after fallback"'
+expect_failure "$tmpdir/standalone-reseed.log" "advance after fallback"
+[[ "$(parent_heap "$checkpoint")" = "$spine" ]]
+write_standalone 'T /\ T' 'CONJ_TAC >> ALL_TAC >> ACCEPT_TAC TRUTH'
+(cd "$project" && "$HOLBUILD_BIN" build "$target") >"$tmpdir/standalone-pass.log" 2>&1
+require_grep "from: failed-prefix checkpoint in standalone" "$tmpdir/standalone-pass.log"
+[[ ! -e "$checkpoint" && ! -e "$spine" ]]
