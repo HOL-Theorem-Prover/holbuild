@@ -694,6 +694,19 @@ echo rx:BTheory > "$state/missing-log-hash"
 run passed-log-hashless 1 build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory
 rm "$state/missing-log-hash"
 require_grep 'reported no log hash for required theory rx:BTheory' "$tmpdir/passed-log-hashless.log"
+
+# An independent worker failure cannot turn a marked execution without
+# a log into an ordinary local fallback.
+write_theories failed-batch-hashless
+write_action_theorem "$project" C bool c_thm 'NO_TAC'
+echo rx:BTheory > "$state/missing-log-hash"
+echo rx:CTheory > "$state/memory-failure"
+: > "$state/keep-going"
+run failed-batch-hashless 1 build --remote-exec "$coordinator" --probes-may-follow BTheory CTheory
+rm "$state/missing-log-hash" "$state/memory-failure" "$state/keep-going" "$project/src/CScript.sml"
+require_grep 'remote rx:CTheory: failed (memory)' "$tmpdir/failed-batch-hashless.log"
+require_grep 'reported no log hash for required theory rx:BTheory' "$tmpdir/failed-batch-hashless.log"
+require_no_grep 'building.*locally' "$tmpdir/failed-batch-hashless.log"
 write_theories cut
 
 # With --remote-only, a HOL toolchain that no cache holds is an error (exit

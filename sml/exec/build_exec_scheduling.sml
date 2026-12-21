@@ -1914,6 +1914,10 @@ fun completed_log_restores (results : ('a option * exn option) list) =
       e :: _ => raise e
     | [] => List.mapPartial #1 results
 
+fun missing_required_log node reported =
+  Base.Error ((if reported then "remote batch reported no log hash for required theory "
+               else "remote batch did not execute the required theory ") ^ build_log_theory node)
+
 (* A passing theory's log can still report a proof step that needed a retry. *)
 fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_options) project plan keys logs =
   let
@@ -1933,7 +1937,8 @@ fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_opt
         val marked = require_marked key andalso ProofSetup.probe_points_enabled policy
       in
         case log of
-            NONE => (Base.remove_file (build_log_path project node); NONE)
+            NONE => (Base.remove_file (build_log_path project node);
+                     if marked then raise missing_required_log node true else NONE)
           | SOME sha => fetch_completed_build_log {required = marked, marked = marked} project node key sha
       end
   in
@@ -1963,9 +1968,7 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
             NONE =>
               (if required orelse Option.isSome reported then Base.remove_file (build_log_path project node) else ();
                if required then
-                 raise Base.Error
-                   ((if Option.isSome reported then "remote batch reported no log hash for required theory "
-                     else "remote batch did not execute the required theory ") ^ build_log_theory node)
+                 raise missing_required_log node (Option.isSome reported)
                else NONE)
           | SOME sha =>
               let
