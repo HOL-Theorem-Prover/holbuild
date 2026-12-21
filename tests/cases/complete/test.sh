@@ -107,6 +107,10 @@ complete "$outside" run-theory-control run-theory --control
 expect run-theory-control --control-fd
 complete "$outside" run-theory-late-parent run-theory --late
 expect run-theory-late-parent --late-parent
+complete "$outside" run-theory-deps run-theory --plan-deps
+expect run-theory-deps --plan-deps --plan-deps-delta --plan-deps-key
+complete "$outside" run-theory-cold-cone run-theory --cone-index-dir cones --write-cone-index --plan-deps
+expect run-theory-cold-cone --plan-deps --plan-deps-delta --plan-deps-key
 
 complete "$outside" call-target-option call --dry
 expect call-target-option --dry-run

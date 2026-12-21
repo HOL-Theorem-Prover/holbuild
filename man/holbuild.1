@@ -200,7 +200,7 @@ identify its immutable tables. Use
 and
 .BI \-\-plan\-deps\-out " FILE"
 to write them as opaque files. The dependency table carries checkout
-recipes, library load metadata, and source digests.
+recipes, theory restore metadata, library load metadata, and source digests.
 For a script run, repeat
 .BI \-\-context " NAME" ,
 .BI \-\-load " MODULE" ,
@@ -375,7 +375,12 @@ It supplies the theory and input key. For a full run, supply the same
 build flags as the plan.
 .TP
 .BI \-\-write\-cone\-index " DIR"
-Index the verified dependency outputs during a full run. The
+Index the verified dependency outputs during a full run. With
+.B \-\-cone\-index\-dir
+and
+.B \-\-plan\-deps\-key ,
+use this flag without a directory operand to index the cold run's dependency
+snapshot. The
 .B cone_index
 event names the published index.
 .TP
@@ -404,6 +409,21 @@ This option is mutually exclusive with
 Saved builds and probes require the cone's proof timeout certificate unless
 .B \-\-allow\-cache\-timeout\-discrepancy
 is set.
+Alternatively supply
+.BI \-\-plan\-deps\-key " KEY"
+instead of
+.B \-\-deps\-output\-key
+for a cold descriptor run that restores its dependencies from the local cache
+and serializes writes to the run root with the exclusive project lock.
+.TP
+.BI \-\-plan\-deps\-key " KEY"
+Select the immutable dependency table under the cone root for cold execution.
+The key must match the descriptor's Git dependency table key when present.
+.TP
+.BI \-\-plan\-deps\-delta " FILE"
+Apply a dependency overlay emitted by
+.BR "plan \-\-plan\-deps\-delta\-out"
+to the selected base table during cold execution.
 .TP
 .BI \-\-load\-index " FILE"
 With
@@ -413,11 +433,10 @@ verify the table written by
 against the descriptor and publish it under the cone root when absent.
 .TP
 .BI \-\-plan\-deps " FILE"
-Seed a missing Git checkout recipe table with the file written by
+Seed a missing dependency table with the file written by
 .BR "plan \-\-plan\-deps\-out" .
-The table must match the descriptor's key and is stored under the cone
-root for subsequent saved runs. Only saved builds that require Git
-sources use this table.
+The table must match the selected plan dependency key and is stored under the
+cone root. Saved builds use it when they need Git sources.
 .TP
 .BI \-\-first\-changed\-byte " N"
 Limit saved-state selection and report required proof time from accepted

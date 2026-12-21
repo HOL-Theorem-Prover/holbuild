@@ -51,7 +51,7 @@ struct
 
   exception Invalid of string
   exception Nonportable
-  val version = 1
+  val version = 2
   val format = "holbuild-theory-descriptor-v" ^ Int.toString version
   fun bad field = raise Invalid ("invalid theory descriptor " ^ field)
   type load_index = {key : string, modules : (string * string) list, owners : (string * string) list}

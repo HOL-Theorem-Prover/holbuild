@@ -1404,6 +1404,35 @@ fun install_cache_entry {theory_blob, sml_text, object, refresh} input_key subje
     {proof_timeout = proof_timeout, sml_text = text}
   end
 
+(* Restore a cache entry into a resolved action root. Install extras only
+   after checking the theory header, and publish manifests last. *)
+fun install_local_cache_entry root input_key subject entry
+    {outputs, extra_output_path, materialize_extras, verify, write_manifests} =
+  let
+    val copy = install_blob (HolbuildCache.fetch_blob root)
+    val staged = ref []
+    fun stage (name, hash) =
+      let
+        val path = extra_output_path name
+        val temp = Base.temp_near (Path.concat (Path.dir path, "extra-output"))
+        val _ = staged := (path, hash, temp) :: !staged
+      in copy hash temp end
+    fun install () =
+      List.app (fn (path, hash, temp) =>
+        if Base.existing_extra_output_hash path = SOME hash then ()
+        else Base.rename_replace {old = temp, new = path}) (rev (!staged))
+    fun clean () = List.app (Base.remove_file o #3) (!staged)
+    fun restore () =
+      install_cache_entry
+        {theory_blob = install_blob (HolbuildCache.restore_blob root),
+         sml_text = fn hash => fn dst => (copy hash dst; Base.read_text dst),
+         object = fn path => Base.link_or_copy_file path (Base.hfs_remapped_path path),
+         refresh = fn () => HolbuildCache.touch_action root input_key}
+        input_key subject entry
+        {outputs = outputs, install_extra = stage,
+         write_manifests = fn generated => (verify (); materialize_extras install; write_manifests generated)}
+  in (restore () handle e => (clean (); raise e)) before clean () end
+
 fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project plan input_key requested_timeout require_trace node =
   let
     val root = cache_root ()
