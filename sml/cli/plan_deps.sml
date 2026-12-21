@@ -35,6 +35,7 @@ struct
   exception Invalid of string
   val plan_format = "holbuild-plan-deps-v1"
   val delta_format = "holbuild-plan-deps-delta-v1"
+  val git_format = "holbuild-plan-deps-git-v1"
 
   type keys = {node_key : string, input_key : string, self_input_key : string, source_sha256 : string option}
   datatype kind =
@@ -254,22 +255,34 @@ struct
                                       else invalid "delta contains an unknown node") (Binarymap.listItems updates)
     in table end
 
+  fun table_path directory key = Path.concat (Path.concat (directory, "plan-deps"), digest key)
+
+  fun git_prefix body =
+    let
+      fun remainder text =
+        if Substring.isPrefix "G\001" text then
+          remainder (Substring.triml 1 (#2 (Substring.position "\n" text)))
+        else text
+      val rest = remainder (Substring.full body)
+    in String.substring (body, 0, size body - Substring.size rest) end
+
   fun load_using decode {directory, key, file} =
     let
-      val path = Path.concat (Path.concat (directory, "plan-deps"), digest key)
-      fun read path = let val (text, body) = read_table path plan_format (SOME key)
-                      in (text, decode body) end
-    in
-      case file of
-          NONE => #2 (read path)
-        | SOME supplied =>
-            let
-              val (text, table) = read supplied
-              val _ = Base.ensure_parent path
-              val _ = HolbuildFileLock.with_exclusive_path_wait {path = path ^ ".lock"} (fn () =>
-                if HolbuildCache.is_regular_entry path then () else File.write_text_atomic path text)
-            in table end
-    end
+      val path = table_path directory key
+      val git_path = path ^ ".git"
+      val (text, body) = read_table (getOpt (file, path)) plan_format (SOME key)
+      val result = decode body
+      val needs_git = String.isPrefix "G\001" body andalso not (HolbuildCache.is_regular_entry git_path)
+      val _ =
+        if isSome file orelse needs_git then
+          (Base.ensure_parent path;
+           HolbuildFileLock.with_exclusive_path_wait {path = path ^ ".lock"} (fn () =>
+             (if HolbuildCache.is_regular_entry path then () else File.write_text_atomic path text;
+              if needs_git andalso not (HolbuildCache.is_regular_entry git_path) then
+                File.write_text_atomic git_path (#2 (encode_table git_format (key ^ "\n" ^ git_prefix body)))
+              else ())))
+        else ()
+    in result end
     handle Record.Error detail => invalid detail
          | Sources.Invalid detail => invalid detail
 
@@ -282,17 +295,23 @@ struct
 
   fun load_git_deps {directory, key, file} =
     let
-      val path = Path.concat (Path.concat (directory, "plan-deps"), digest key)
-      fun parse_git rest acc =
-        if Substring.isPrefix "G\001" rest then
-          let
-            val (line, tail) = Substring.position "\n" rest
-            val dep = Sources.git_dep (Record.fields_on #"\001" (Substring.string (Substring.triml 2 line)))
-          in parse_git (Substring.triml 1 tail) (dep :: acc) end
-        else rev acc
-      val seed = if HolbuildCache.is_regular_entry path then NONE else file
-    in load_using (fn body => parse_git (Substring.full body) [])
-         {directory = directory, key = key, file = seed} end
+      val path = table_path directory key
+      val git_path = path ^ ".git"
+      val _ =
+        if HolbuildCache.is_regular_entry git_path then ()
+        else load_using (fn _ => ()) {directory = directory, key = key,
+          file = if HolbuildCache.is_regular_entry path then NONE else file}
+      val (_, body) = read_table git_path git_format NONE
+      fun rows [[""]] = []
+        | rows (("G" :: fields) :: rest) = Sources.git_dep fields :: rows rest
+        | rows _ = invalid "invalid Git dependency record"
+    in
+      case Record.lines_fields body of
+          [base] :: rest => if base = key then rows rest else invalid "Git dependencies belong to another table"
+        | _ => invalid "missing Git dependency table key"
+    end
+    handle Record.Error detail => invalid detail
+         | Sources.Invalid detail => invalid detail
 
   fun verified_closure ({nodes, positions, git} : t) root descriptor =
     let

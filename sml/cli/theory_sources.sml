@@ -5,6 +5,7 @@ structure HolbuildTheorySources : sig
   datatype package = Local | Git of git_dep | Unsupported
   val portable : string -> bool
   val encode : roots -> string -> string
+  val bind : string -> string -> string -> string
   val resolve : roots -> string -> string
   val package : roots -> HolbuildProject.package -> package
   val required : string list -> git_dep list -> git_dep list
@@ -41,17 +42,20 @@ struct
       else raise Invalid "source path is outside the run root and HOL installation"
     end
 
-  fun resolve ({root, holdir} : roots) path =
+  fun bind root path =
     let
-      val (base, rel) =
-        if String.isPrefix tag path then
-          if holdir <> "" then (holdir, String.extract (path, size tag, NONE))
-          else raise Invalid "a toolchain-relative path requires --holdir"
-        else (root, path)
+      val tagged = String.isPrefix tag path
+      val rel = if tagged then String.extract (path, size tag, NONE) else path
+      val _ = if portable rel then () else raise Invalid "invalid portable theory path"
+      fun absolute base = Path.mkCanonical (Path.concat (base, rel))
     in
-      if portable rel then Path.mkCanonical (Path.concat (base, rel))
-      else raise Invalid "invalid portable theory path"
+      if tagged then
+        fn holdir => if holdir = "" then raise Invalid "a toolchain-relative path requires --holdir"
+                     else absolute holdir
+      else let val local_path = absolute root in fn _ => local_path end
     end
+
+  fun resolve ({root, holdir} : roots) path = bind root path holdir
 
   fun uncredentialed url = HolbuildRemoteCacheConfig.node_identity url = url
 

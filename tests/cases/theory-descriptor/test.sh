@@ -213,8 +213,17 @@ heap_store = cache / "checkpoint-store"
 saved_preloads = set(heap_store.glob("*/deps_loaded.save.modules"))
 changed_library = library_bytes.replace(b"used = true", b"used = true andalso true")
 assert changed_library != library_bytes
+other_library = work / "other-snapshot/src/LocalLib.sml"
+other_library.parent.mkdir(parents=True)
+other_library.write_bytes(changed_library)
+manifest = cold_root / ".holbuild/obj/src/.hol/objs/LocalLib.uo"
+other_manifest = manifest.read_bytes().replace(bytes(staged_library), bytes(other_library))
+assert bytes(other_library) in other_manifest
 for path, changed, kind, detail in (
     (staged_library, changed_library, "infra", "library input changed since planning"),
+    (staged_library, b"structure LocalLib = struct val used = missing_definition end\n",
+     "infra", "library input changed since planning"),
+    (manifest, other_manifest, "infra", "library load manifest changed"),
     (cold_root / "data/value", b"changed during staging\n", "invalid_descriptor", "declared extra input changed"),
 ):
     before = path.read_bytes()
@@ -228,7 +237,9 @@ for path, changed, kind, detail in (
             assert select.select([proc.stdout], [], [], 30)[0], "no tool cache request"
             request = json.loads(proc.stdout.readline())
             assert request["type"] == "tool_cache_need", request
-            path.write_bytes(changed)
+            replacement = path.with_suffix(".replacement")
+            replacement.write_bytes(changed)
+            replacement.replace(path)
             response = json.dumps({"type": "tool_cache_ready", "key": request["key"], "found": False})
             race_stdout, race_log = proc.communicate(response + "\n", timeout=60)
         finally:
@@ -989,4 +1000,60 @@ for failing_tactic in (
     failed, = [point for point in verdict["probe_points"] if "\tkind=failed\t" in point]
     assert verdict["failure"] == "proof" and "\tstate=none\t" in failed, events
 
+PY
+
+write_simple_project "$tmp/git-dep" dep
+write_action_theorem "$tmp/git-dep" GitDep bool git_true 'simp[]'
+git_rev=$(init_git_repo "$tmp/git-dep")
+write_simple_project "$tmp/git-project" consumer
+cat >> "$tmp/git-project/holproject.toml" <<TOML
+
+[dependencies.dep]
+git = "file://$tmp/git-dep"
+rev = "$git_rev"
+TOML
+cd "$tmp/git-project"
+"$HOLBUILD_BIN" --cache-dir "$tmp/cache" plan --json --plan-deps-out "$tmp/git-deps" \
+    --load-index-out "$tmp/git-loads" GitDepTheory > "$tmp/git-plan"
+python3 - "$HOLBUILD_BIN" "$tmp" "$holdir" <<'PY'
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from machine_plan import load_plan
+
+binary, directory, holdir = sys.argv[1:]
+work = Path(directory)
+graph = load_plan((work / "git-plan").read_text())
+node = next(node for node in graph["nodes"] if node["id"] == "GitDepTheory")
+descriptor = work / "git-descriptor"
+descriptor.write_text(node["descriptor"])
+key = graph["plan_deps_key"]
+base = [binary, "--cache-dir", str(work / "cache"), "run-theory", "--holdir", holdir,
+        "--event-fd", "1", "--descriptor", str(descriptor), "--load-index", str(work / "git-loads")]
+root = work / "git-run"
+root.mkdir()
+cones = root / "cones"
+
+def run(directory, *flags, expected=0):
+    result = subprocess.run([*base, "--cone-index-dir", str(directory), *flags],
+                            cwd=root, capture_output=True, text=True, timeout=60)
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert result.returncode == expected, (events, result.stderr)
+    return events
+
+events = run(cones, "--plan-deps-key", key, "--plan-deps", str(work / "git-deps"),
+             "--force=theory", "--write-cone-index")
+assert (root / ".holbuild/src/dep/src/GitDepScript.sml").is_file()
+cone, = [event for event in events if event["type"] == "cone_index"]
+warm = ["--deps-output-key", cone["deps_output_key"]]
+seeded = root / "seeded-cones"
+shutil.copytree(cone["path"], seeded / Path(cone["path"]).name)
+assert run(seeded, *warm, expected=3)[-1]["reason"] == "invalid_cone"
+assert run(seeded, *warm, "--plan-deps", str(work / "git-deps"), expected=3)[-1]["reason"] == "missing_saved_state"
+for directory in (cones, seeded):
+    (directory / "plan-deps" / key).unlink()
+    assert run(directory, *warm, expected=3)[-1]["reason"] == "missing_saved_state"
 PY

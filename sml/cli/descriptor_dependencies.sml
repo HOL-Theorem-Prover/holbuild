@@ -28,6 +28,7 @@ struct
       val restored = ref (Binarymap.mkDict String.compare)
       val exact_timeouts = ref true
       val verified_inputs = ref []
+      val verified_manifests = ref []
       fun missing key detail = raise Failure.ActionFailed (Failure.InputMissing ["theory " ^ key], detail)
       fun parent_matches (name, hash) =
         case Binarymap.peek (!restored, name) of
@@ -62,6 +63,26 @@ struct
           if actual = expected then (file, stamp)
           else missing key ("library input changed since planning: " ^ logical)
         end
+      fun same (file, SOME before_read) =
+            (case Stat.regular_ident file of SOME now => Stat.same_ident (before_read, now) | NONE => false)
+        | same (_, NONE) = false
+      fun write_library_manifest file lines =
+        let
+          val expected = Base.manifest_text lines
+          val _ = Base.write_object_manifest file lines
+          val started = Time.toNanoseconds (Time.now ())
+          fun record name =
+            let
+              val stamp = Option.mapPartial (Option.filter (not o Stat.racy_at started)) (Stat.regular_ident name)
+            in verified_manifests := ((name, stamp), expected) :: !verified_manifests end
+        in
+          record file;
+          record (Base.hfs_remapped_path file)
+        end
+      fun verify_library_manifest (stamp as (file, _), expected) =
+        if same stamp then ()
+        else if (HolbuildFileUtil.read_regular_text file = expected handle IO.Io _ => false) then ()
+        else raise Cone.Invalid "library load manifest changed during descriptor execution"
       fun install (node as {keys, package, relative_path, logical, source_file, stem, kind, extra_outputs, ...} : Table.node) =
         let
           val key = #input_key keys
@@ -73,9 +94,9 @@ struct
                 Table.Library {signature_only, sig_ui} =>
                   (List.app (fn input => verified_inputs := (input, verify_source input) :: !verified_inputs)
                      (library_inputs node);
-                   Base.write_object_manifest (manifest ^ (if signature_only then ".ui" else ".uo"))
+                   write_library_manifest (manifest ^ (if signature_only then ".ui" else ".uo"))
                      (loads node () @ [source]);
-                   if signature_only orelse isSome sig_ui then () else Base.write_object_manifest (manifest ^ ".ui") [])
+                   if signature_only orelse isSome sig_ui then () else write_library_manifest (manifest ^ ".ui") [])
               | Table.Theory {timeout, require_trace, cache_only} =>
                   let
                     val _ = if cache_only then missing key ("dependency cannot be restored: " ^ logical) else ()
@@ -160,9 +181,6 @@ struct
       fun node_key (node : Table.node) = #node_key (#keys node)
       fun stamps node = map (fn (_, file, _) => (file, Stat.regular_ident file)) (#2 (parts node))
       val outputs = map (fn node => (node, stamps node)) nodes
-      fun same (file, SOME before_read) =
-            (case Stat.regular_ident file of SOME now => Stat.same_ident (before_read, now) | NONE => false)
-        | same (_, NONE) = false
       val digests = Proof.installed_output_digests root parts nodes
       val by_key = List.foldl (fn ((node, digest), dict) => Binarymap.insert (dict, node_key node, digest))
         (Binarymap.mkDict String.compare) digests
@@ -174,6 +192,7 @@ struct
                      List.all (fn (node, digest) => Binarymap.peek (by_key, node_key node) = SOME digest) actual
                   then () else raise Cone.Invalid "dependency files changed during descriptor execution"
         in
+          List.app verify_library_manifest (!verified_manifests);
           List.app (fn (input, stamp) => if same stamp then () else ignore (verify_source input)) (!verified_inputs)
         end
       val output_key =

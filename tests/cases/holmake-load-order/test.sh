@@ -234,9 +234,14 @@ for theory, script in (("countcharsTheory", "examples/countchars/countcharsScrip
 assert {file["path"] for file in sources("useTheory")} == {
     "src/top/useScript.sml", "src/b/aLib.sml",
 }
+(plan.parent / "sorting.descriptor").write_text(nodes["sortingTheory"]["descriptor"])
 PYTEST
 (cd "$project" && HOLBUILD_CACHE=$tmpdir/local HOLBUILD_PIPELINE=off "$HOLBUILD_BIN" build useTheory) > "$tmpdir/local.log" 2>&1 ||
   { cat "$tmpdir/local.log" >&2; exit 1; }
+
+(cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" run-theory --event-fd 1 \
+   --descriptor "$tmpdir/sorting.descriptor") > "$tmpdir/sorting.run"
+require_grep '"type":"outputs"' "$tmpdir/sorting.run"
 
 # The object manifests: the script's direct loads, and the generated
 # theory's parents (HOL drops the ones that are ancestors of others, here

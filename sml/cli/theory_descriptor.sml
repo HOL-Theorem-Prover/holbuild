@@ -26,7 +26,10 @@ structure HolbuildTheoryDescriptor : sig
                    toolchain_key : string, load_index_key : string option, plan_deps_key : string, keys : (string, string) Binarymap.dict} ->
     {node : HolbuildBuildPlan.node, deps_key : string, preloads : string list, dependency_timeouts : string,
      policy : HolbuildBuildExecProofSetup.checkpoint_policy} -> string option
-  val read : HolbuildTheorySources.roots -> string -> t
+  type binding =
+    {logical : string, input_key : string, deps_key : string,
+     policy : HolbuildBuildExecProofSetup.checkpoint_policy, resolve : string -> t}
+  val read : string -> string -> binding
   val git_plan_deps_key : t -> string option
   val verify_dependencies : t -> string list -> string list -> string list -> unit
   val action : t -> HolbuildBuildExecBase.theory_action
@@ -289,12 +292,16 @@ struct
           | _ => bad "run contract"
     in if run_contract_lines policy = lines then policy else bad "run contract" end
 
-  fun read (roots as {root, ...} : Sources.roots) path : t =
+  type binding =
+    {logical : string, input_key : string, deps_key : string,
+     policy : HolbuildBuildExecProofSetup.checkpoint_policy, resolve : string -> t}
+
+  fun read root path : binding =
     let
       val text = Base.read_text path
         handle IO.Io _ => raise Invalid "theory descriptor is unavailable"
              | OS.SysErr _ => raise Invalid "theory descriptor is unavailable"
-      val absolute = Sources.resolve roots
+      val absolute = Sources.bind root
       fun load line =
         let val (kind, suffix) = Substring.position " " (Substring.full line)
             val value = Substring.string (Substring.triml 1 suffix)
@@ -306,7 +313,7 @@ struct
         end
       fun input entry =
         case Record.split_parts entry of
-            [path, from, hash] => ({path = relative path, from = absolute from}, digest hash)
+            [path, from, hash] => (relative path, absolute from, digest hash)
           | _ => bad "input"
       val split = Record.split_items
       val (checkout, rows) =
@@ -332,23 +339,37 @@ struct
                   | _ => bad "extra output"
               val inputs = map input (split inputs)
               val destinations = map output (split extras)
+              val (logical, package, relative_path) = (basename logical, basename package, relative relative_path)
+              val (input_key, deps_key) = (digest input_key, digest deps_key)
+              val inputs_key = if inputs_key = "" then NONE else SOME (digest inputs_key)
+              val git_plan_deps_key = if git_key = "" then NONE else SOME (digest git_key)
+              val (toolchain_key, exact_toolchain, heap_runtime) =
+                (digest toolchain_key, digest exact_toolchain, digest heap_runtime)
+              val (source_sha256, dependency_timeouts, load_index_key) =
+                (digest source_sha256, digest dependency_timeouts, digest load_index_key)
+              val requires_files = case install of "true" => true | "false" => false | _ => bad "dependency policy"
+              val policy = read_policy (split policy)
+              val (loads, script_loads) = (map load (split loads), map load (split script_loads))
+              val outputs = {sig_path = relative sig_path, sml_path = relative sml_path, data_path = relative data_path}
+              val source_file = absolute source_file
+              val (theory_ui, theory_uo, script_uo) = (absolute theory_ui, absolute theory_uo, absolute script_uo)
+              fun resolve holdir : t =
+                {action = {input_key = input_key, deps_key = deps_key, inputs_key = inputs_key,
+                           package = package, logical = logical, relative_path = relative_path,
+                           source_file = source_file holdir, source_name = source_name, script_dir = script_dir,
+                           inputs = map (fn (path, from, _) => {path = path, from = from holdir}) inputs,
+                           loads = loads, outputs = outputs, extra_outputs = map #1 destinations},
+                 checkout = checkout, git_plan_deps_key = git_plan_deps_key,
+                 toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
+                 source_sha256 = source_sha256, requires_files = requires_files, preloads = split preloads,
+                 dependency_timeouts = dependency_timeouts, load_index_key = load_index_key,
+                 policy = policy, input_digests = map #3 inputs,
+                 destinations = map (fn (name, bind) => (name, bind holdir)) destinations,
+                 theory_ui = theory_ui holdir, theory_uo = theory_uo holdir,
+                 script_uo = script_uo holdir, script_loads = script_loads}
+                handle Sources.Invalid detail => raise Invalid detail
             in
-              {action = {input_key = digest input_key, deps_key = digest deps_key,
-                         inputs_key = if inputs_key = "" then NONE else SOME (digest inputs_key),
-                         package = basename package, logical = basename logical, relative_path = relative relative_path,
-                         source_file = absolute source_file, source_name = source_name, script_dir = script_dir,
-                         inputs = map #1 inputs, loads = map load (split loads),
-                         outputs = {sig_path = relative sig_path, sml_path = relative sml_path, data_path = relative data_path},
-                         extra_outputs = map #1 destinations},
-               checkout = checkout, git_plan_deps_key = if git_key = "" then NONE else SOME (digest git_key),
-               toolchain_key = digest toolchain_key, exact_toolchain = digest exact_toolchain,
-               heap_runtime = digest heap_runtime, source_sha256 = digest source_sha256,
-               requires_files = (case install of "true" => true | "false" => false | _ => bad "dependency policy"),
-               preloads = split preloads, dependency_timeouts = digest dependency_timeouts, load_index_key = digest load_index_key,
-               policy = read_policy (split policy),
-               input_digests = map #2 inputs,
-               destinations = destinations, theory_ui = absolute theory_ui, theory_uo = absolute theory_uo,
-               script_uo = absolute script_uo, script_loads = map load (split script_loads)}
+              {logical = logical, input_key = input_key, deps_key = deps_key, policy = policy, resolve = resolve}
             end
         | _ => bad "rows"
     end handle Sources.Invalid detail => raise Invalid detail
