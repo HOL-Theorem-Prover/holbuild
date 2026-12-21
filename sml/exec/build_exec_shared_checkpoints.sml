@@ -608,10 +608,17 @@ struct
         SavedModules text => unpack module_reference (decode text)
       | NewModules refs => refs
 
-  fun index_lines ({path, ...} : slot) =
+  val index_header = "holbuild-checked-theory-v1"
+
+  fun index_lines read_text ({path, ...} : slot) =
     if CheckpointStorage.file_exists path then
-      SOME (Substring.tokens (fn c => c = #"\n") (Substring.full (Base.read_text path)))
+      SOME (Substring.tokens (fn c => c = #"\n") (Substring.full (read_text path)))
     else NONE
+
+  fun past_inputs text =
+    String.isPrefix (index_header ^ "\n") text andalso
+    List.exists (fn start => String.isSubstring start text)
+      ["\ncontext ", "\ncontext-id ", "\nfailed-step ", "\nfailed-point ", "\nhole ", "\ndeclaration "]
 
   fun index_rows lines key =
     let val prefix = key ^ " "
@@ -682,7 +689,7 @@ struct
               contexts = kind "context" (timed_state Context),
               points = kind "failed-step" (timed_state FailedStep) @ kind "failed-point" (timed_state FailedPoint) @
                        kind "hole" (state Hole)} : record
-      end) (index_lines slot)
+      end) (index_lines Base.read_text slot)
 
   fun with_record_family ({store, path} : slot) family f =
     CheckpointStorage.with_store_family_lease store family (fn () =>
@@ -701,7 +708,7 @@ struct
       if field lines "input-key" = SOME input_key andalso field lines "source" = SOME source_hash andalso
          isSome (field lines "spec-deps") then
         with_record_family slot (required lines "family") (fn () => dependency_facts lines)
-      else NONE) (index_lines slot)
+      else NONE) (index_lines (Base.read_prefix past_inputs) slot)
 
   fun with_record_paths store ({family, preload_family, contexts, points, ...} : record) f =
     let
@@ -817,8 +824,9 @@ struct
                            Bool.toString finished, Bool.toString kept]
       val untimed = List.mapPartial (fn (d : declaration) =>
         if #timing_complete d then NONE else SOME (Int.toString (#start d))) declarations
+      (* The dependency reader stops at the first state or declaration row. *)
       val index =
-        KV.render (["holbuild-checked-theory-v1", "run=" ^ generation, "input-key=" ^ input_key,
+        KV.render ([index_header, "run=" ^ generation, "input-key=" ^ input_key,
                     "attempt=" ^ attempt, "source=" ^ source_hash, "family=" ^ family,
                     "deps_key=" ^ deps_key, "deps_output_key=" ^ deps_output_key,
                     "prefix_complete=" ^ Bool.toString prefix_complete, "untimed=" ^ String.concatWith "," untimed] @
