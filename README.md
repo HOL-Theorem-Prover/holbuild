@@ -2845,8 +2845,10 @@ whose proof policy enables tracing to the workers even if it is cached.
 The worker executes its proof steps without theorem-checkpoint replay.
 
 Completed actions' build logs are fetched into
-`.holbuild/logs/current/<package>/<theory>/build.log`. Traced theories also
-write `proof-trace.log` there and print a trace summary and its log path.
+`.holbuild/logs/current/<package>/<theory>/build.log`. A worker cache hit can
+restore an earlier execution log. Its cone journal stays in the batch record.
+A restored log with proof trace records also writes `proof-trace.log` there
+and prints a trace summary and its log path.
 A forced or traced build falls back locally if its required log cannot be
 returned; with `--remote-only` it fails with status 75. It never reports
 success with an old or absent log. The client restores the

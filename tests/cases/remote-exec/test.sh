@@ -2080,12 +2080,14 @@ for stop in cancelled deadline; do
 done
 rm "$state/$batch.events"
 
-for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "refused done refused" "evicted failed refused" "export-error done export-error" "prepare-error done prepare-error"; do
+for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done cached" "late cancelled omitted" "cancelled-requeue done omitted" "revoked-retry done cached" "hashless done hashless" "deadline done deadline" "late-deadline cancelled deadline" "refused done refused" "evicted failed refused" "export-error done export-error" "prepare-error done prepare-error"; do
   read -r name first second marked <<< "$case"
   n=$(find "$state" -maxdepth 1 -name '*.batch' | wc -l)
   {
     if [[ $name == evicted ]]; then
       record_action "$key" rxf:BTheory failed null "$first_sha" '{"rebuilt":1}' "$first_sha"
+    elif [[ $name == late-deadline ]]; then
+      record_action "$key" rxf:BTheory cancelled null ""
     else
       record_action "$key" rxf:BTheory "$first" null "$first_sha"
     fi
@@ -2110,10 +2112,14 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
     fi
   } > "$state/b$((n + 2)).events"
-  if [[ $name == revoked-retry ]]; then
+  if [[ $name == revoked-retry || $name == late-deadline ]]; then
     # The old batch's replay changes once the replacement batch is accepted.
     {
-      record_action "$key" rxf:BTheory cancelled null "$stopped_b_sha" null "$first_sha"
+      if [[ $name == revoked-retry ]]; then
+        record_action "$key" rxf:BTheory cancelled null "$stopped_b_sha" null "$first_sha"
+      else
+        record_action "$key" rxf:BTheory cancelled null "$first_sha"
+      fi
       tail -n 1 "$state/b$((n + 1)).events"
     } > "$state/revoked-retry.events"
     printf 'if [[ -f %q ]]; then mv %q %q; rm %q; fi\n' \
@@ -2149,6 +2155,10 @@ for case in "carried done omitted BTheory" "unlogged done unlogged" "cutoff done
       ;;
     deadline)
       require_grep "the partial log from B's stopped retry" "$tmpdir/resubmitted-$name.log"
+      if [[ $name == late-deadline ]]; then
+        cmp "$tmpdir/stopped-target.log" "$local_log"
+        continue
+      fi
       cmp "$tmpdir/stopped-target.log" "$project/.holbuild/logs/remote/$stopped_b_sha.log"
       ;;
     refused)
