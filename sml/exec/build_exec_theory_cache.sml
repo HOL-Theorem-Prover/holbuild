@@ -1299,9 +1299,8 @@ fun write_local_theory_manifests plan node generated_metadata =
     Base.write_object_manifest script_uo (script_loads @ [Base.source_file node])
   end
 
-fun remove_failed_cache_outputs keep_checkpoints project node =
+fun remove_failed_theory_output_files {sig_path, sml_path, data_path, script_uo, theory_ui, theory_uo} =
   let
-    val {sig_path, sml_path, data_path, script_uo, theory_ui, theory_uo} = Base.theory_outputs node
     val trace_path = Base.drop_suffix ".dat" data_path ^ ".tr.gz"
     (* Invalidate HOL load manifests before removing their targets.  If another
        reader observes the artifact directory while we discard a bad cache entry,
@@ -1317,9 +1316,12 @@ fun remove_failed_cache_outputs keep_checkpoints project node =
        sml_path, Base.hfs_remapped_path sml_path,
        trace_path, Base.hfs_remapped_path trace_path]
   in
-    List.app Base.remove_file (manifest_paths @ payload_paths);
-    if keep_checkpoints then () else Storage.remove_checkpoint_family (Storage.checkpoint_base project node)
+    List.app Base.remove_file (manifest_paths @ payload_paths)
   end
+
+fun remove_failed_cache_outputs keep_checkpoints project node =
+  (remove_failed_theory_output_files (Base.theory_outputs node);
+   if keep_checkpoints then () else Storage.remove_checkpoint_family (Storage.checkpoint_base project node))
 
 datatype theory_cache_restore = CacheMiss | CacheRestored of {proof_timeout : real option, manifest_text : string}
 

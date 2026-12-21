@@ -524,7 +524,7 @@ local
            | RestoredCone {resolver, ...} => resolver)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
-      val scan = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
+      fun scan () = Base.detail_time_phase "run-theory.descriptor.analysis" (fn () =>
         HolbuildTheorySpans.scan_cached_proof_ir source_file source source_hash)
       val deps_output_key = case view of SavedCone cone => Cone.deps_output_key cone
                                          | RestoredCone {snapshot, ...} => #deps_output_key snapshot
@@ -640,7 +640,7 @@ local
         else HolbuildHash.string_sha256 (Shared.shared_heap_key tc root action ^ "\n" ^ Actions.probe_inputs tc action)
       fun run checkpoint_root =
         let
-          val checkpoints = LocalBuild.action_checkpoints_with (SOME (fn () => scan))
+          val checkpoints = LocalBuild.action_checkpoints_with (SOME scan)
             tc policy checkpoint_root action source
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
           val theorem_checkpoints = #theorem_checkpoints checkpoints
@@ -766,10 +766,12 @@ local
           fun verify () =
             if valid_cached_parents (#data_path paths) then ()
             else raise Base.Error "cached theory parents differ from the verified cone"
-          val _ = Cache.install_local_cache_entry cache input_key target entry
+          val _ =
+            (Cache.install_local_cache_entry cache input_key target entry
               {outputs = paths, extra_output_path = extra,
                materialize_extras = Base.materialize_extra_outputs_at root owner extra_scope extra_paths,
                verify = verify, write_manifests = Descriptor.install_manifests descriptor load_stem}
+             handle e => (Descriptor.remove_failed_outputs descriptor; raise e))
         in SOME (paths, #manifest_text entry) end
         handle Base.Error _ => NONE | Cache.NonportableTheorySml _ => NONE | Actions.DatParentHeaderError _ => NONE
       fun record_locked_verdict locked_started () =

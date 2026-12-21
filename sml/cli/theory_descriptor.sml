@@ -35,6 +35,7 @@ structure HolbuildTheoryDescriptor : sig
   val validate : t -> HolbuildToolchain.t -> string -> unit
   val heap_key : t -> string -> string
   val tool_key : t -> string -> string
+  val remove_failed_outputs : t -> unit
   val install_extra_outputs : t -> string -> unit
   val install_manifests : t -> (string -> (string * HolbuildBuildPlan.load_order) option) ->
     {parents : string list, mldeps : string list} -> unit
@@ -420,6 +421,15 @@ struct
 
   fun tool_key (descriptor : t) name =
     HolbuildActionAuxKeys.tool_cache_key (#toolchain_key descriptor) (#deps_key (#action descriptor)) name
+
+  fun remove_failed_outputs (descriptor : t) =
+    let
+      val {sig_path, sml_path, data_path} = Actions.action_outputs (OS.FileSys.getDir ()) (#action descriptor)
+    in
+      Cache.remove_failed_theory_output_files
+        {sig_path = sig_path, sml_path = sml_path, data_path = data_path,
+         script_uo = #script_uo descriptor, theory_ui = #theory_ui descriptor, theory_uo = #theory_uo descriptor}
+    end
 
   fun install_extra_outputs (descriptor : t) stage =
     List.app (fn (name, dst) => Base.install_staged_extra_output (Base.staged_extra_output_path stage name) dst)

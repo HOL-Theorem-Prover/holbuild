@@ -114,6 +114,8 @@ val true = LocalLib.used;
 val _ = case OS.Process.getEnv "HOLBUILD_TEST_COLD_CANCEL_FIFO" of
     SOME path => TextIO.closeIn (TextIO.openIn path)
   | NONE => ();
+val _ = if OS.Process.getEnv "HOLBUILD_TEST_FAIL_COLD_REBUILD" = SOME "1"
+        then raise Fail "forced cold rebuild failure" else ();
 val delayed_load = load;
 fun slow tac goal = (OS.Process.sleep (Time.fromMilliseconds 50); tac goal);
 val _ = TextIO.closeIn (TextIO.openIn "../data/value");
@@ -239,9 +241,9 @@ cold_cones = work / "cold-cones"
 cold_flags = ["--cone-index-dir", str(cold_cones), "--plan-deps-key", original_plan["plan_deps_key"]]
 
 
-def run_cold(node, *args, expected=0, flags=cold_flags, cwd=cold_root, cache_dir=cache, run_holdir=holdir):
+def run_cold(node, *args, expected=0, flags=cold_flags, cwd=cold_root, cache_dir=cache, run_holdir=holdir, env=None):
     result = subprocess.run(command(node, *flags, *args, cache_dir=cache_dir, run_holdir=run_holdir),
-                            cwd=cwd, capture_output=True, text=True, timeout=60)
+                            cwd=cwd, capture_output=True, text=True, timeout=60, env=env)
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == expected, (events, result.stderr)
     return events
@@ -301,17 +303,42 @@ fresh_cache.mkdir()
 (fresh_cache / "hol-toolchains").symlink_to(cache / "hol-toolchains", target_is_directory=True)
 for directory in ("actions", "blobs", "toolchain-trust"):
     shutil.copytree(cache / directory, fresh_cache / directory)
+partial_root = work / "partial-target"
+shutil.copytree(cold_root / "src", partial_root / "src")
+shutil.copytree(cold_root / "data", partial_root / "data")
+partial_session = work / "partial-session"
+hit_timing = work / "cache-hit-timing"
+hit_timing.touch()
+timing_env = {**os.environ, "HOLBUILD_TIMING_LOG": str(hit_timing), "HOLBUILD_TIMING_DETAIL": "1"}
+hit = run_cold(original, "--session-checkpoints", str(partial_session), cwd=partial_root,
+               cache_dir=fresh_cache, env=timing_env)
+assert hit[-1]["manifest_sha256"] == output["manifest_sha256"], hit
+assert "name=run-theory.descriptor.analysis\t" not in hit_timing.read_text()
+
 fresh_session = work / "cold-session"
 captured = run_cold(original, "--session-checkpoints", str(fresh_session),
                     "--edit-base-sha", digest(original_text), "--first-changed-byte", "0",
-                    cache_dir=fresh_cache)
+                    cache_dir=fresh_cache, env=timing_env)
 assert captured[-1]["manifest_sha256"] == output["manifest_sha256"]
+assert "name=run-theory.descriptor.analysis\t" in hit_timing.read_text()
 assert list((fresh_cache / "checkpoint-store").glob("probe-deps-*/deps_loaded.save"))
 assert list(fresh_session.glob("checkpoint-store/checked-index.lease/*/current"))
 code, events, log = run_saved(original, "--session-checkpoints", str(fresh_session),
                               "--first-changed-byte", "0", cone_receipt=cold_receipt,
                               cache_dir=fresh_cache, cwd=cold_root)
 assert code == 0 and events[-1]["manifest_sha256"] == output["manifest_sha256"], (events, log)
+
+# An install can fail after writing Theory.sml and Theory.dat. A failed
+# fallback must not leave either those files or the previous load manifests.
+target_files = list((partial_root / ".holbuild/obj").rglob("TargetTheory.*"))
+target_files += list((partial_root / ".holbuild/obj").rglob("TargetScript.uo"))
+assert {".sig", ".sml", ".dat", ".ui", ".uo"} <= {path.suffix for path in target_files}, target_files
+(fresh_cache / "blobs" / output["cutoff"]["sig_sha256"]).unlink()
+failed_restore = run_cold(original, "--session-checkpoints", str(partial_session), cwd=partial_root,
+                          cache_dir=fresh_cache, expected=1,
+                          env={**os.environ, "HOLBUILD_TEST_FAIL_COLD_REBUILD": "1"})
+assert failed_restore[-1]["kind"] == "proof", failed_restore
+assert not any(path.exists() for path in target_files), target_files
 
 
 edited_text = original_text.replace("Theorem last: T\nProof\n  slow (simp[])",
