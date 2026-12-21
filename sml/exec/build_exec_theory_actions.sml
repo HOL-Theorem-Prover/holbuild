@@ -1449,8 +1449,10 @@ type verdict_event =
    failure : string option, scan : HolbuildStatus.scan_summary option,
    replay_timing_path : string, resumed_declaration : int option}
 type verdict_observer =
-  {edit : bool, report_parents : bool, time_steps : bool, report : (unit -> unit) -> verdict_event -> unit, scan_report : (string list -> unit) option,
+  {edit : bool, report_parents : bool, time_steps : bool, report : ((unit -> unit) -> verdict_event -> unit) option, scan_report : (string list -> unit) option,
    point_ready : (string list -> unit) option, replay_until : int option,
+   scan_log : {row_limit : (Position.int -> Position.int -> int) option,
+               ready : {primary_end : Position.int, trailer_start : Position.int} option -> unit} option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
 
@@ -1461,13 +1463,15 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       {original_source, script_source = source_text, completion_checkout} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
+    val retained_scan = Option.mapPartial #scan_log on_verdict
+    val _ = Option.app (fn {ready, ...} => ready NONE) retained_scan
     val speculative = Option.isSome speculative_log
     val input_key = #input_key action
     val logical = #logical action
     val source_file = #source_file action
     val stage_root = Storage.stage_root_at root input_key
     val stage = action_stage root action
-    val verdict_ready = Option.map (fn _ => Path.concat (stage, "holbuild-verdict-ready")) on_verdict
+    val verdict_ready = Option.map (fn _ => Path.concat (stage, "holbuild-verdict-ready")) (Option.mapPartial #report on_verdict)
     val editing = Option.map #edit on_verdict = SOME true
     val edit_parents =
       if Option.map #report_parents on_verdict = SOME true
@@ -2156,7 +2160,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       scan_failed () orelse
       (Storage.file_exists script_active andalso not (Storage.file_exists probe_failure) andalso child_exited_with_error ())
     fun finish_scan_log () =
-      if not (scan_failed ()) then ()
+      if not (scan_failed () orelse (scan andalso Storage.file_exists scan_primary_log)) then ()
       else
         let
           val reason =
@@ -2165,13 +2169,45 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             else if isSome (Option.mapPartial (TheoryCache.death_signal o #status)
                          (Option.mapPartial (fn child => #outcome (!child)) (!running_child))) then "interrupted"
             else "ml_error"
-          val summary = SOME {reason = reason, failures = rev (!scan_rows)}
+          val trailer_start = Storage.file_size build_log
+          val primary_bytes = Storage.file_size scan_primary_log
+          fun diagnostic_bytes () =
+            let
+              val path = Path.concat (scan_dir, "diagnostic-start")
+              val start = if Storage.file_exists path then Position.fromString (Base.read_text path) else NONE
+            in case start of
+                   SOME offset => if offset >= 0 andalso offset <= primary_bytes then primary_bytes - offset else primary_bytes
+                 | NONE => primary_bytes
+            end
+          fun footer_bytes () =
+            if not marked then 0
+            else case !prepared_probe_footer of
+                     SOME (footer, _, _) => Position.fromInt (size footer)
+                   | NONE =>
+                       let
+                         val executions = Storage.file_size execution_path
+                         (* Resolving rollbacks can add one byte per execution row;
+                            resolving a reported failure also removes its longer edit row. *)
+                         val expansion = executions div Position.fromInt (size "holbuild proof-execution\t")
+                         val markers = size (Base.proof_execution_block probe_attempt "" ^ Base.probe_block [])
+                       in Position.min (Position.fromInt Base.proof_log_footer_limit,
+                            Storage.file_size handles_path + executions + expansion + Position.fromInt markers)
+                       end
+          val summary = if scan_failed () then
+            let val summary = {reason = reason, failures = rev (!scan_rows), omitted = 0}
+            in SOME (case Option.mapPartial #row_limit retained_scan of
+                         NONE => summary
+                       | SOME limit => HolbuildStatus.limit_scan_summary (limit (diagnostic_bytes ()) (footer_bytes ())) summary)
+            end else NONE
           val out = TextIO.openAppend build_log
         in
           scan_summary := summary;
-          (HolbuildBoundedOutput.text (out, "\n" ^ HolbuildStatus.scan_summary_text summary) before TextIO.closeOut out)
+          (HolbuildBoundedOutput.text (out, "\n" ^ HolbuildStatus.scan_log_text primary_bytes summary) before TextIO.closeOut out)
             handle e => (TextIO.closeOut out handle _ => (); raise e);
-          refresh_current_log ()
+          Option.app (fn {ready, ...} => ready (SOME
+            {primary_end = if isSome summary then primary_bytes else trailer_start, trailer_start = trailer_start})) retained_scan;
+          refresh_current_log ();
+          test_pause "HOLBUILD_TEST_SCAN_TRAILER_PAUSE"
         end
     fun run_child () =
       case attached of
@@ -2203,8 +2239,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               (SOME (Storage.current_build_log log_dir))
               failure_message
           in
-            case (verdict_ready, on_verdict) of
-                (SOME ready, SOME {report, ...}) =>
+            case (verdict_ready, Option.mapPartial #report on_verdict) of
+                (SOME ready, SOME report) =>
                   let
                     val failure_ready =
                       if editing then SOME (Path.concat (stage, "holbuild-edit-failure-ready")) else NONE
@@ -2254,7 +2290,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                 not (isSome (TheoryCache.hol_exit_line TheoryCache.hol_signal_marker msg))
              then TheoryCache.script_error_excerpt stage
              else NONE
-           fun report_failure ({report, ...} : verdict_observer, path) =
+           fun report_failure (report, path) =
              let
                val detail = failure_message_text (describe_failure script_error msg)
                val (handles, executions) = failure_footer NONE
@@ -2267,7 +2303,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
          in
            (if !passed orelse invalid_state orelse invalid_resume orelse isSome invalid_prefix then ()
             else if !failed_reported then () else validate_attempt false edit_parents);
-           (case (on_verdict, edit_parents) of
+           (case (Option.mapPartial #report on_verdict, edit_parents) of
                 (SOME observer, SOME path) =>
                   if not (!passed orelse !failed_reported orelse invalid_state orelse invalid_resume) andalso
                      (checked orelse not editing) andalso Storage.file_exists path then report_failure (observer, path)

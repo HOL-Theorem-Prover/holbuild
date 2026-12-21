@@ -82,7 +82,7 @@ fun drive maxheap (limit, floor, preparation) spec_digest attempt =
         val admit_ms = Time.toMilliseconds (Time.- (Time.now (), began))
         val _ = if not admitted then () else ignore (HolbuildBuildExecWorkerAction.exec_action
           {spec_sha256 = spec_digest, spec_file = SOME "spec", blob_files = [], result_file = NONE,
-           inline_log = false, cache_cap = {limit_bytes = limit_bytes, reserve_bytes = limit_bytes div 10, min_free_bytes = floor},
+           inline_log = false, scan_frames = false, cache_cap = {limit_bytes = limit_bytes, reserve_bytes = limit_bytes div 10, min_free_bytes = floor},
            share_heaps = true, deps_heap_only = false, toolchain = fn _ => toolchain (check channel),
            ahead_parents = [], pipeline = false, last_host = false, checkout = checkout,
            answer_before_upload = false, cone_records = true,

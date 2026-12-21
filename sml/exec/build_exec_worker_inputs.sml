@@ -71,7 +71,7 @@ type action_spec =
    outputs : {sig_path : string, sml_path : string, data_path : string},
    extra_outputs : string list,
    proof_steps : bool, tactic_timeout : real option,
-   heavy_tactic_timeout : real option option,
+   heavy_tactic_timeout : real option option, scan_failures : real option,
    theorem_checkpoints : bool, checkpoint_target : bool, skip_checkpoints : bool, promote_preload : bool,
    check_only : bool, no_checkpoint_saves : bool, probe_points : bool, goal_differences : bool,
    checkpoint_seconds : real, force : bool, trace_steps : bool,
@@ -244,6 +244,10 @@ fun parse_action_spec bundle text : action_spec =
      proof_steps = required_bool "proof-steps",
      tactic_timeout = tactic_timeout,
      heavy_tactic_timeout = heavy_tactic_timeout,
+     scan_failures = Option.map (fn text =>
+       case HolbuildTheoryCacheManifest.parse_nonnegative_finite_real_text text of
+           SOME seconds => seconds
+         | NONE => reject_spec "malformed option scan-failures") (find_option "scan-failures"),
      theorem_checkpoints = optional_bool "theorem-checkpoints" true,
      checkpoint_target = optional_bool "checkpoint-target" false,
      skip_checkpoints = optional_bool "skip-checkpoints" false,
@@ -325,6 +329,7 @@ fun verify_action_spec_for fleet (spec : action_spec) =
     check (#runtime spec = ProofSetup.runtime_identity ()) "spec is for different holbuild runtime sources";
     check (#kernel (#toolchain spec) = "stdknl") "spec is for a tracing kernel";
     check (not (#trace_steps spec) orelse #proof_steps spec) "trace-steps requires proof-steps";
+    check (not (isSome (#scan_failures spec)) orelse #proof_steps spec) "scan-failures requires proof-steps";
     check (not (#goal_differences spec) orelse #proof_steps spec) "goal-differences requires proof-steps";
     check (not (#probe_points spec) orelse (#proof_steps spec andalso not (#no_checkpoint_saves spec)))
       "probes-may-follow requires proof-steps and checkpoint saves";
@@ -460,7 +465,7 @@ fun spec_theory_action root (spec : action_spec) {deps_key, loads} : Base.theory
 fun spec_policy (spec : action_spec) =
   let val timeout = Actions.effective_tactic_timeout (#proof_steps spec) (#tactic_timeout spec)
   in
-  ProofSetup.CheckpointPolicy {scan_failures = NONE, checkpoint = not (#skip_checkpoints spec),
+  ProofSetup.CheckpointPolicy {scan_failures = #scan_failures spec, checkpoint = not (#skip_checkpoints spec),
                     theorem_checkpoints = not (#skip_checkpoints spec) andalso #theorem_checkpoints spec,
                     checkpoint_saves = not (#no_checkpoint_saves spec),
                     checkpoint_target = #checkpoint_target spec andalso not (#check_only spec),
@@ -491,14 +496,15 @@ fun spec_failure_spans spec source_file = Remote.action_failure_spans (spec_poli
 
 (* As remote_proof_failure, from the theory's action SPEC alone, with no
    plan, for its script at SOURCE_FILE here and its SPANS. *)
-fun spec_proof_failure project (spec : action_spec) source_file spans {kind, log_sha256} =
+fun spec_proof_failure project (spec : action_spec) source_file spans {kind, log_sha256, scan_log} =
   let
     val log_dir = Checkpoints.current_log_dir (Base.project_artifact_root project) (#package spec) (#logical spec)
     fun diagnose () =
       case Base.detail_time_phase "build.remote_failure.log" (fn () => Scheduling.fetch_remote_build_log_in log_dir log_sha256) of
           NONE => NONE
         | SOME log =>
-            SOME (Remote.remote_proof_error (spec_policy spec) (spec_action_here spec source_file) log
+            SOME (Remote.remote_proof_error (spec_policy spec) scan_log
+                    (spec_action_here spec source_file) log
                     (spans ()) kind (#sha256 (#source spec)))
   in
     Base.detail_time_phase "build.remote_failure.report" (fn () => diagnose () handle Base.Error _ => NONE)

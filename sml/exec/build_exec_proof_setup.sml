@@ -534,17 +534,6 @@ fun proof_timeouts_satisfy (requested : proof_timeouts) (saved : proof_timeouts)
   TheoryCache.timeout_satisfies (#normal requested) (#normal saved) andalso
   TheoryCache.timeout_satisfies (#heavy requested) (#heavy saved)
 fun scan_failures (CheckpointPolicy {scan_failures, ...}) = scan_failures
-fun with_scan_failures seconds
-    (CheckpointPolicy {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target,
-      checkpoint_seconds, proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps,
-      repl_on_failure, trknl, promote_preload, check_only, probe_points, goal_differences, ...}) =
-  CheckpointPolicy {checkpoint = checkpoint, theorem_checkpoints = theorem_checkpoints,
-    checkpoint_saves = checkpoint_saves, checkpoint_target = checkpoint_target,
-    checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps, tactic_timeout = tactic_timeout,
-    heavy_tactic_timeout = heavy_tactic_timeout, scan_failures = seconds, trace_steps = trace_steps,
-    repl_on_failure = repl_on_failure, trknl = trknl, promote_preload = promote_preload,
-    check_only = check_only, probe_points = probe_points, goal_differences = goal_differences}
-
 fun without_probes
     (CheckpointPolicy {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_target,
       checkpoint_seconds, proof_steps, tactic_timeout, heavy_tactic_timeout, trace_steps,

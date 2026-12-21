@@ -1142,8 +1142,12 @@ so the next rebuild starts from the later failure; one that fails at the
 restored step leaves the checkpoint alone. The resumed process runs in the heap
 it loaded from that checkpoint, so the new heap is saved one level up Poly's
 hierarchy, as a child of the loaded heap's parent: it replaces the loaded heap
-in the hierarchy and leaves the parent as it is. Poly read the loaded heap
-whole, so its file can go. The new checkpoint's files are written under a
+in the hierarchy and leaves the parent as it is. A standalone failed prefix
+directly on `hol.state` is retained at a companion path when a hard link can
+be made. The first advance saves a child pointing at that original prefix and
+later advances replace only the child. With an explicit probe depth or an
+unavailable hard link the advance uses the ordinary sibling save.
+The new checkpoint's files are written under a
 temporary name and renamed into place once all of them are complete, so a
 process killed mid-save leaves the old checkpoint usable; only the few renames
 that install the new one can leave neither. A heap's header names

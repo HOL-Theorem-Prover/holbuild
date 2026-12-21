@@ -117,24 +117,7 @@ fun configure _ {url = NONE, build_record = NONE} = NONE
                    | NONE => raise Error "the coordinator curl config must be a regular file of header lines")
       in SOME {url = coordinator, headers = headers} end
 
-fun base64 text =
-  let
-    fun digit c =
-      if c >= #"A" andalso c <= #"Z" then ord c - ord #"A"
-      else if c >= #"a" andalso c <= #"z" then ord c - ord #"a" + 26
-      else if Char.isDigit c then ord c - ord #"0" + 52
-      else case c of #"+" => 62 | #"/" => 63 | _ => raise Error "invalid Base64 in a call frame"
-    val n = size text
-    val padding = if String.isSuffix "==" text then 2 else if String.isSuffix "=" text then 1 else 0
-    fun at i = digit (String.sub (text, i))
-    fun octet i =
-      let val start = 4 * (i div 3) + i mod 3
-          val scale = case i mod 3 of 0 => 4 | 1 => 16 | _ => 64
-      in chr ((at start * scale + at (start + 1) div (64 div scale)) mod 256) end
-  in
-    if n mod 4 <> 0 then raise Error "invalid Base64 length in a call frame"
-    else CharVector.tabulate (3 * (n div 4) - padding, octet)
-  end
+val base64 = HTTP.decode_base64 Error
 
 fun uuid text =
   case String.fields (fn c => c = #"-") text of

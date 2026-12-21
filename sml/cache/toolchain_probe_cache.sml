@@ -1,5 +1,6 @@
 structure HolbuildToolchainProbeCache : sig
   val resolve_executable: string -> string option
+  val disable_poly_version_writes: unit -> unit
   val poly_version: string -> (unit -> string) -> string
   val exact_key: {path: string, inputs: string list} -> (unit -> string) -> string
 end =
@@ -47,6 +48,9 @@ fun write path rows =
 fun cache_or_miss f = SOME (f ())
   handle Miss => NONE | OS.SysErr _ => NONE | IO.Io _ => NONE | HolbuildCacheConfig.Error _ => NONE
 
+val write_poly_version = ref true
+fun disable_poly_version_writes () = write_poly_version := false
+
 fun poly_version executable probe =
   let
     val scan = Time.toNanoseconds (Time.now ())
@@ -80,7 +84,11 @@ fun poly_version executable probe =
     if Witness.allowed () then
       case cache_or_miss cached of
           SOME version => version
-        | NONE => let val version = probe () in record version; version end
+        | NONE =>
+            let
+              val version = probe ()
+              val _ = if !write_poly_version then record version else ()
+            in version end
     else probe ()
   end
 

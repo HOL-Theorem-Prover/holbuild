@@ -114,6 +114,8 @@ fun context_kernel holdir args =
 
 fun context kernel_variant =
   let
+    val _ = if HolbuildOffline.enabled ()
+            then HolbuildToolchainProbeCache.disable_poly_version_writes () else ()
     val project = load ()
     val resolution = {kernel_variant = kernel_variant}
     val _ = HolbuildProjectGraph.resolve

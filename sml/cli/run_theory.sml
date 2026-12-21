@@ -541,8 +541,8 @@ local
              LocalBuild.run_theory_action_checkpoints check
                (fn () => missing_state "saved state could not be resumed") observe observer
                (SOME {edit = true, report_parents = true, time_steps = true,
-                      report = proved, scan_report = NONE, point_ready = NONE, replay_until = NONE,
-                      validate = SOME (validate parents)}) NONE NONE false policy
+                      report = SOME proved, scan_report = NONE, point_ready = NONE, scan_log = NONE,
+                      replay_until = NONE, validate = SOME (validate parents)}) NONE NONE false policy
                tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
                {original_source = source, script_source = source, completion_checkout = checkout} checkpoints)
           fun from_deps () =
@@ -1083,8 +1083,8 @@ local
                   require_restored observe observer
                   (SOME {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
                          report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
-                         time_steps = true, report = proved, scan_report = SOME (send "proof_failure"),
-                         point_ready = SOME (send "point_ready"), replay_until = NONE,
+                         time_steps = true, report = SOME proved, scan_report = SOME (send "proof_failure"),
+                         point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root (#root project) directory context resume action
                   {original_source = source, script_source = source, completion_checkout = checkout} selected)
