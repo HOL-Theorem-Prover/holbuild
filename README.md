@@ -1474,8 +1474,13 @@ python3 tools/slow-proof-steps.py .holbuild/logs/current/mypackage/MyTheory/buil
 ```
 
 For a remote build, save its finished batch status and collect its original
-worker logs from the cache. Repeat `--batch` for a build that submitted several
-batches or for retries whose successful branches you want to combine:
+worker logs from the cache. Repeat `--batch` in submission order for a build
+that submitted several batches or for retries you want to combine. A cache
+hit, cancelled attempt, or lease expiry can point to an earlier execution log.
+A stopped attempt's partial log fills in only when there is no execution record
+for the same key, including in earlier batches. A failed execution contributes
+its own log when available. A newer completed execution supersedes the same key's
+prior rows even if the new log is unavailable:
 
 ```sh
 curl --fail https://exec.example.org/v1/batches/BATCH_ID > batch.json
@@ -2852,8 +2857,12 @@ whose proof policy enables tracing to the workers even if it is cached.
 The worker executes its proof steps without theorem-checkpoint replay.
 
 Completed actions' build logs are fetched into
-`.holbuild/logs/current/<package>/<theory>/build.log`. Traced theories also
-write `proof-trace.log` there and print a trace summary and its log path.
+`.holbuild/logs/current/<package>/<theory>/build.log`. A worker cache hit can
+restore an earlier execution log. Its cone journal stays in the batch record.
+A restored log with proof trace records also writes `proof-trace.log` there
+and prints a trace summary and its log path.
+Completed execution logs remain available when early cutoff defers theories
+to a later batch. Partial logs from stopped attempts do not require a probe block.
 A forced or traced build falls back locally if its required log cannot be
 returned; with `--remote-only` it fails with status 75. It never reports
 success with an old or absent log. The client restores the
@@ -3158,7 +3167,9 @@ Automatic GC keeps the default 7-day retention, skips a GC another process is
 running (or a project another holbuild is modifying), prints one line on
 stderr only when it removed something, prints nothing under `--quiet` or
 `--json`, and turns a failure into a warning without changing the command's
-exit status. `build --dry-run`, `--watch`, `check`, `run`,
+exit status. Automatic project GC keeps the per-theory logs under
+`.holbuild/logs/current` so they remain available after the build.
+`build --dry-run`, `--watch`, `check`, `run`,
 `repl` and fleet workers never run it. Change the thresholds or turn it off in
 `.holconfig.toml`'s `[gc]` (see Local configuration), or set
 `HOLBUILD_AUTO_GC=0`.
