@@ -232,11 +232,16 @@ class _Attempt:
                 return "cancelled"
             case [b"memory-refused"]:
                 return "memory_refused"
-            case [b"failed", detail]:
-                self.detail = detail[:CALL_DETAIL_LIMIT].decode(errors="replace").replace("\x00", "\ufffd") or None
-                return "failed"
+            case [b"failed", detail] if detail:
+                return self.fail(detail.decode(errors="replace"))
+            case [b"refused", name]:
+                return self.fail(f"the replay stopped at the failed proof of {name.decode(errors='replace')}")
             case _:
-                return "failed"
+                return self.fail(f"the call driver ended with status {status.decode(errors='replace')}")
+
+    def fail(self, detail: str) -> FinishOutcome:
+        self.detail = detail.replace("\x00", "\ufffd")[:CALL_DETAIL_LIMIT]
+        return "failed"
 
     def finish(self, outcome: FinishOutcome) -> None:
         deadline = time.monotonic() + self.claim.lease_s

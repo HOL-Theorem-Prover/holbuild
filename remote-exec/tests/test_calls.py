@@ -53,7 +53,7 @@ from helpers import (
 )
 
 from remote_exec.app import create_app
-from remote_exec.call_work import CallClaim, FrameKind, JsonValue
+from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FrameKind, JsonValue
 from remote_exec.coordinator import Coordinator, call_queries, records
 from remote_exec.coordinator.call_notifications import ReadyEdit
 from remote_exec.worker.call_pins import CallPins
@@ -2593,6 +2593,15 @@ with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
     if "invocation=wrapper-failure\\n" in request:
         emit("status", b'failed HOL exited before the solver finished\\nwrapper: could not start "HOL"\\n' + b'x' * 10000)
         sys.exit(1)
+    if "invocation=refused-replay" in request:
+        name = b"long\\0" + b"x" * 10000 if "invocation=refused-replay-long\\n" in request else b"ev_step_ok_initial_fmp"
+        emit("replay-us", b"12856433")
+        emit("refused", name)
+        emit("status", b"refused " + name)
+        sys.exit(0)
+    if "invocation=limit-status\\n" in request:
+        emit("status", b"limit")
+        sys.exit(0)
     if "invocation=lost-lease\\n" in request:
         def stopped(*_):
             emit("status", b"cancelled")
@@ -2678,15 +2687,27 @@ async def worker_claim(
     return claim
 
 
-async def test_worker_relays_failed_wrapper_detail_to_client(
+@pytest.mark.parametrize(
+    ("invocation", "detail"),
+    [
+        ("wrapper-failure", 'HOL exited before the solver finished\nwrapper: could not start "HOL"\n' + "x" * 10000),
+        ("refused-replay", "the replay stopped at the failed proof of ev_step_ok_initial_fmp"),
+        ("refused-replay-long", "the replay stopped at the failed proof of long\ufffd" + "x" * 10000),
+        ("limit-status", "the call driver ended with status limit"),
+    ],
+    ids=["wrapper-failure", "refused", "refused-long", "other-status"],
+)
+async def test_worker_relays_the_drivers_failure_detail_to_client(
     http: httpx.AsyncClient,
     replica: httpx.AsyncClient,
     point: Point,
     proof_call_driver: Releases,
     server: Server,
     tmp_path: Path,
+    invocation: str,
+    detail: str,
 ) -> None:
-    claim = await worker_claim(http, server, point.request("wrapper-failure"))
+    claim = await worker_claim(http, server, point.request(invocation))
     finish_path = f"{attempt_path(str(claim.call_id), str(claim.attempt_token))}/finish"
     oversized = await http.post(finish_path, json={"outcome": "failed", "detail": "x" * 8193}, headers=WORKER)
     assert oversized.status_code == 422
@@ -2704,11 +2725,9 @@ async def test_worker_relays_failed_wrapper_detail_to_client(
             Phases(),
             time.monotonic(),
         )
-        [tail] = await follow(http, str(claim.call_id))
+        *_, tail = await follow(http, str(claim.call_id))
         assert tail["state"] == tail["outcome"] == "failed"
-        assert tail["cursor"] == 0
-        expected = 'HOL exited before the solver finished\nwrapper: could not start "HOL"\n' + "x" * 10000
-        assert tail["detail"] == expected[:8192]
+        assert tail["detail"] == detail[:CALL_DETAIL_LIMIT]
         assert (await follow(replica, str(claim.call_id)))[-1] == tail
         path = f"/v1/calls/{claim.call_id}/follow"
         assert (await http.get(path)).status_code == 401
