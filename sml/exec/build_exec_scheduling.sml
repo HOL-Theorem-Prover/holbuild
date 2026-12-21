@@ -1812,6 +1812,10 @@ fun build_log_path project node = Checkpoints.current_build_log (current_log_dir
 
 fun proof_trace_log_path project node = Checkpoints.current_proof_trace_log (current_log_dir project node)
 
+fun remove_current_build_log project node =
+  (Base.remove_file (build_log_path project node);
+   Base.remove_file (proof_trace_log_path project node))
+
 fun fetch_remote_build_log_in dir sha =
   fetch_remote_log (Checkpoints.current_build_log dir) (SOME (Checkpoints.current_proof_trace_log dir)) sha
 
@@ -1883,7 +1887,7 @@ fun fetch_completed_build_log {required, marked} project node key sha =
     fun failed e =
       (Base.warn missing; finish_pending_remote_log key; if required then raise e else NONE)
     val downloaded =
-      (case download_remote_log log NONE sha of
+      (case download_remote_log log (SOME (proof_trace_log_path project node)) sha of
            path as SOME _ => path
          | NONE => raise Base.Error missing)
       handle e as HolbuildRemoteCache.Unavailable _ => failed e
@@ -1894,13 +1898,16 @@ fun fetch_completed_build_log {required, marked} project node key sha =
     Option.map (fn path => (finish_pending_remote_log key; retain_log_probes marked path)) downloaded
   end
 
+exception MissingMarkedLog of string
+
 fun attempt_log_restores restore items =
   let
     val results = Array.array (length items, (NONE, NONE))
     val indexed = ListPair.zip (List.tabulate (length items, fn i => i), items)
     fun attempt item =
       (restore item, NONE)
-      handle e as Base.Error _ => (NONE, SOME e)
+      handle e as MissingMarkedLog _ => (NONE, SOME e)
+           | e as Base.Error _ => (NONE, SOME e)
            | e as HolbuildRemoteCache.Unavailable _ => (NONE, SOME e)
            | e as OS.SysErr _ => (NONE, SOME e)
            | e as IO.Io _ => (NONE, SOME e)
@@ -1915,8 +1922,8 @@ fun completed_log_restores (results : ('a option * exn option) list) =
     | [] => List.mapPartial #1 results
 
 fun missing_required_log node reported =
-  Base.Error ((if reported then "remote batch reported no log hash for required theory "
-               else "remote batch did not execute the required theory ") ^ build_log_theory node)
+  (if reported then "remote batch reported no log hash for required theory "
+   else "remote batch did not execute the required theory ") ^ build_log_theory node
 
 (* A passing theory's log can still report a proof step that needed a retry. *)
 fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_options) project plan keys logs =
@@ -1937,8 +1944,8 @@ fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_opt
         val marked = require_marked key andalso ProofSetup.probe_points_enabled policy
       in
         case log of
-            NONE => (Base.remove_file (build_log_path project node);
-                     if marked then raise missing_required_log node true else NONE)
+            NONE => (remove_current_build_log project node;
+                     if marked then raise MissingMarkedLog (missing_required_log node true) else NONE)
           | SOME sha => fetch_completed_build_log {required = marked, marked = marked} project node key sha
       end
   in
@@ -1966,9 +1973,9 @@ fun restore_remote_build_logs (options : ProofSetup.build_options) tc project pl
       in
         case Option.join reported of
             NONE =>
-              (if required orelse Option.isSome reported then Base.remove_file (build_log_path project node) else ();
+              (if required orelse Option.isSome reported then remove_current_build_log project node else ();
                if required then
-                 raise missing_required_log node (Option.isSome reported)
+                 raise Base.Error (missing_required_log node (Option.isSome reported))
                else NONE)
           | SOME sha =>
               let

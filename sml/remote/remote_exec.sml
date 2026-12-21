@@ -549,7 +549,7 @@ fun follow report_events accept_completion url batch_id (on_change : action_chan
                 if state = "cached" then raw_log
                 else Option.mapPartial (fn (_, _, {cache_journal, ...}) => cache_journal) previous
               val log = if (evicted andalso rebuilt = SOME 0) orelse
-                           (state = "cancelled" andalso raw_log = cache_journal)
+                           ((state = "cancelled" orelse state = "failed") andalso raw_log = cache_journal)
                         then NONE else raw_log
               val previous_execution_log =
                 if evicted andalso rebuilt = SOME 1 andalso log = NONE andalso receipt = NONE then SOME NONE

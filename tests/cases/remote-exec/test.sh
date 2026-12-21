@@ -703,10 +703,15 @@ echo rx:BTheory > "$state/missing-log-hash"
 echo rx:CTheory > "$state/memory-failure"
 : > "$state/keep-going"
 run failed-batch-hashless 1 build --remote-exec "$coordinator" --probes-may-follow BTheory CTheory
-rm "$state/missing-log-hash" "$state/memory-failure" "$state/keep-going" "$project/src/CScript.sml"
 require_grep 'remote rx:CTheory: failed (memory)' "$tmpdir/failed-batch-hashless.log"
 require_grep 'reported no log hash for required theory rx:BTheory' "$tmpdir/failed-batch-hashless.log"
 require_no_grep 'building.*locally' "$tmpdir/failed-batch-hashless.log"
+require_grep 'c_thm' "$project/.holbuild/logs/current/rx/CTheory/build.log"
+write_theories failed-batch-hashless-remote-only
+run failed-batch-hashless-remote-only 1 --json build --remote-exec "$coordinator" --remote-only --probes-may-follow BTheory CTheory
+rm "$state/missing-log-hash" "$state/memory-failure" "$state/keep-going" "$project/src/CScript.sml"
+require_grep '"event":"node_failed".*"target":"CTheory"' "$tmpdir/failed-batch-hashless-remote-only.log"
+require_grep 'reported no log hash for required theory rx:BTheory' "$tmpdir/failed-batch-hashless-remote-only.log"
 write_theories cut
 
 # With --remote-only, a HOL toolchain that no cache holds is an error (exit
@@ -2045,6 +2050,7 @@ for completion in hashless replaced cached legacy-peer attached-cache missed-has
     printf '%s\n' '{"type": "batch", "state": "done", "failure": null}'
   } > "$state/$batch.events"
   printf 'log from an earlier build\n' > "$local_log"
+  printf 'trace from an earlier build\n' > "${local_log%/*}/proof-trace.log"
   if [[ $completion == attached-cache ]]; then
     # A restore into an existing theory directory leaves the current root's
     # mtime unchanged. Force automatic GC to run after the restore.
@@ -2055,6 +2061,7 @@ for completion in hashless replaced cached legacy-peer attached-cache missed-has
     printf '1\n' > "$project/.holbuild/gc.state"
   fi
   run "execution-log-$completion" 0 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
+  require_no_file "${local_log%/*}/proof-trace.log"
   case $completion in
     hashless|replaced)
       require_grep 'could not fetch the remote build log for rxf:BTheory' "$tmpdir/execution-log-$completion.log"
@@ -2080,16 +2087,21 @@ for completion in hashless replaced cached legacy-peer attached-cache missed-has
   fi
 done
 
-# A legacy requeue can carry a cache journal through to a stopped snapshot.
-{
-  record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}'
-  record_action "$key" rxf:BTheory waiting null "$cone_sha"
-  record_action "$key" rxf:BTheory cancelled null "$cone_sha"
-  printf '%s\n' '{"type":"batch","state":"cancelled","failure":null}'
-} > "$state/$batch.events"
-rm -f "$local_log"
-run stopped-cache-journal 1 build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
-require_no_file "$local_log"
+# A legacy requeue can carry a cache journal through cancellation or lease expiry.
+for state_name in cancelled failed; do
+  failure=null
+  expected=1
+  if [[ $state_name == failed ]]; then failure='"lease expired 3 times"'; expected=75; fi
+  {
+    record_action "$key" rxf:BTheory done null "$cone_sha" '{"rebuilt":0}'
+    record_action "$key" rxf:BTheory waiting null "$cone_sha"
+    record_action "$key" rxf:BTheory "$state_name" "$failure" "$cone_sha"
+    printf '{"type":"batch","state":"%s","failure":%s}\n' "$state_name" "$failure"
+  } > "$state/$batch.events"
+  rm -f "$local_log"
+  run "$state_name-cache-journal" "$expected" build --remote-exec "$coordinator" --remote-only --attach "$batch" BTheory
+  require_no_file "$local_log"
+done
 
 # One missing required log, or cancellation, must still account for a
 # completed ancestor. Neither path prints a proof trace.
@@ -2359,11 +2371,13 @@ done
     "$state/$replacement.events" "$state/on-submit"
 } > "$state/on-submit"
 rm -f "$local_log"
+printf 'trace from an earlier build\n' > "${local_log%/*}/proof-trace.log"
 run resubmitted-later-revocation 1 build --remote-exec "$coordinator" --remote-only --force=theory BTheory
 rm "$state/$first_batch.events" "$state/$replacement.events" "$state/$final_batch.events"
 require_grep_count 2 'resubmitting' "$tmpdir/resubmitted-later-revocation.log"
 require_grep 'remote rxf:BTheory: cached' "$tmpdir/resubmitted-later-revocation.log"
 cmp "$tmpdir/later-target.log" "$local_log"
+require_no_file "${local_log%/*}/proof-trace.log"
 
 # A cache eviction keeps the first batch's log. A definitive proof failure
 # or a known hashless rebuild supersedes it even if the replacement stops.

@@ -536,6 +536,12 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                         val _ = if build_deferred then () else restore_after_failures settled skip
                         val _ = HolbuildHolSharedCache.local_build_needed := false
                         val separate = separate_failure_log retained_logs
+                        fun restore_finished () =
+                          restore_finished_logs true
+                          handle Scheduling.MissingMarkedLog reason =>
+                            (List.app (report_failed_log separate) failures;
+                             if proof_failure orelse remote_only then List.app report_failed_theory failures else ();
+                             raise Base.Error reason)
                         fun deferred_errors () =
                           if not build_deferred then []
                           else
@@ -555,9 +561,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                       in
                         if proof_failure then
                           proof_failed reason failures separate (#spans failure_spans) early
-                            (fn () => restore_finished_logs true) deferred_errors
+                            restore_finished deferred_errors
                         else
-                          (restore_finished_logs true;
+                          (restore_finished ();
                            List.app (report_failed_log separate) failures;
                            List.app (fn (_, e) => HolbuildStatus.message_stderr
                                        ("holbuild: remote execution: " ^ Scheduling.build_error_message e ^ "\n"))
