@@ -11,6 +11,7 @@ struct
    reapable is polled, in 1ms steps. *)
 
 datatype stderr = Inherit | Merge | Discard
+exception StreamLaunchFailed of string
 
 type result = {status : Posix.Process.exit_status, output : string}
 
@@ -185,6 +186,7 @@ val run = run_with_blocked_signals []
 fun run_lines request on_line =
   let
     val (read_fd, pid) = launch [] request
+      handle OS.SysErr (reason, _) => raise StreamLaunchFailed reason
   in
     case pid of
         NONE => (Posix.IO.close read_fd; Posix.Process.W_EXITSTATUS 0w127)

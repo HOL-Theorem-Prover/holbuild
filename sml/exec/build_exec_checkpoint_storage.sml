@@ -498,14 +498,16 @@ fun retention_cutoff days =
   if days < 0 then raise Base.Error "retention days must be non-negative"
   else Time.-(Time.now(), Time.fromSeconds (IntInf.fromInt (days * 86400)))
 
-fun remove_stale_children cutoff dir =
+fun remove_stale_paths cutoff paths =
   List.foldl
     (fn (path, removed) =>
         if (Time.<(FS.modTime path, cutoff) handle OS.SysErr _ => false)
         then (Base.remove_tree path; removed + 1)
         else removed)
     0
-    (children dir)
+    paths
+
+fun remove_stale_children cutoff dir = remove_stale_paths cutoff (children dir)
 
 fun env_bool name default =
   case OS.Process.getEnv name of
@@ -977,14 +979,20 @@ type project_gc_counts =
 
 (* One full project collection; the caller holds the project lock. Work done
    while it runs counts towards the next automatic GC. *)
-fun collect_project project days max_checkpoints_gb : project_gc_counts =
+fun collect_project project days max_checkpoints_gb {keep_current_logs} : project_gc_counts =
   let
     val _ = Base.write_text (gc_state_path project) "0\n"
     val cutoff = retention_cutoff days
     val checkpoint_dir = project_state_dir project "checkpoints"
     val checkpoint_bytes_initial = total_checkpoint_bytes (collect_checkpoint_families checkpoint_dir)
     val stage = remove_stale_children cutoff (project_state_dir project "stage")
-    val logs = remove_stale_children cutoff (project_state_dir project "logs")
+    val log_dir = project_state_dir project "logs"
+    (* A new build.log in an existing theory directory leaves the current
+       root's mtime unchanged. Automatic GC must retain that build's logs. *)
+    val logs =
+      if keep_current_logs then
+        remove_stale_paths cutoff (List.filter (fn path => OS.Path.file path <> "current") (children log_dir))
+      else remove_stale_children cutoff log_dir
     (* Specs left by action-spec, run-action --export-only, an interrupted
        remote build, or a holbuild that kept every spec it uploaded. *)
     val action_specs =
@@ -1013,7 +1021,8 @@ fun project_gc_text ({stage, logs, action_specs, run_specs, checkpoints, checkpo
   " " ^ checkpoint_eviction_text eviction
 
 fun clean_project project days max_checkpoints_gb =
-  print ("project clean: " ^ project_gc_text (collect_project project days max_checkpoints_gb) ^ "\n")
+  print ("project clean: " ^ project_gc_text
+    (collect_project project days max_checkpoints_gb {keep_current_logs = false}) ^ "\n")
 
 fun file_exists path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
 

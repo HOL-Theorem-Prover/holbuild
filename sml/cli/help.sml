@@ -86,6 +86,8 @@ fun show_version_json () =
     val fields =
       [json_string_field "release" HolbuildVersion.version,
        json_int_field "api_version" 1,
+       json_int_field "machine_plan" HolbuildMachinePlanRecords.version,
+       json_int_field "theory_descriptor" HolbuildTheoryDescriptor.version,
        json_int_field "theory_handoff" HolbuildTheoryHandoff.version,
        json_string_field "runtime" (HolbuildBuildExecProofSetup.runtime_identity ()),
        json_string_field "manifest" HolbuildTheoryCacheManifest.header,
@@ -252,7 +254,10 @@ fun command_text "build" =
     \--stage, plan only the project dependencies of those inputs. For toolchain\n\
     \contexts use hol:NAME or hol:*. --stage requires the single context hol:bool.\n\
     \--plan-out FILE writes an opaque handoff for the selected theories.\n\
+    \--load-index-out FILE and --plan-deps-out FILE write opaque planner tables.\n\
     \--base-slice FILE reads a prior plan slice and reports a delta or typed fallback.\n\
+    \--plan-deps-delta-out FILE writes a cumulative overlay for a base slice.\n\
+    \--base-plan-deps-delta FILE carries forward the prior overlay.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-theory" =

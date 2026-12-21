@@ -388,11 +388,20 @@ val _ =
        (Checked.with_slot cache (SOME "check-only") identity (fn slot =>
           Checked.with_record slot (fn record => not (null (#contexts record)))) = SOME true);
      OS.Process.exit OS.Process.success);
-val _ = assert "the worker recorded script dependency facts"
-  (Checked.with_slot cache (SOME "kept") identity (fn slot =>
-     Option.map (List.exists (fn name => name = "boolTheory") o #holdep_mentions)
-       (Checked.edit_dependencies slot
-         {input_key = #input_key spec, source_hash = HolbuildHash.string_sha256 original})) = SOME true);
+val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
+  let
+    val input_key = #input_key spec
+    val source_hash = HolbuildHash.string_sha256 original
+    val dependencies = Checked.edit_dependencies slot
+  in
+    assert "the worker recorded script dependency facts"
+      (Option.map (List.exists (fn name => name = "boolTheory") o #holdep_mentions)
+         (dependencies {input_key = input_key, source_hash = source_hash}) = SOME true);
+    assert "a different action cannot reuse dependency facts"
+      (dependencies {input_key = "wrong", source_hash = source_hash} = NONE);
+    assert "a different source cannot reuse dependency facts"
+      (dependencies {input_key = input_key, source_hash = "wrong"} = NONE)
+  end);
 val recorded_inputs = ref (NONE : Checked.inputs option);
 val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
   valOf (Checked.with_record slot (fn record =>

@@ -283,6 +283,10 @@ class Result:
         if self.outputs is not None and self.status == "failed":
             raise FormatError("failed actions carry no theory outputs")
 
+    @property
+    def execution_log_sha256(self) -> str | None:
+        return None if self.status == "cached" else self.log_sha256
+
 
 def sanitize_detail(text: str) -> str:
     """``text`` as a result record's ``detail``: one line of printable ASCII, every other character a space,

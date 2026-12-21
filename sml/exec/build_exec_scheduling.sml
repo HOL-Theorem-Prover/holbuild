@@ -1777,35 +1777,49 @@ fun print_probe_logs () =
 
 (* A failure's log its batch event carried (log_inline) is in the local
    blob store already. *)
-fun download_remote_log log log_sha256 =
-  (Base.ensure_parent log;
-   Base.remove_file log;
-   (if HolbuildHash.valid_sha256 log_sha256 andalso
-       HolbuildCache.fetch_blob (HolbuildCache.cache_root ()) {hash = log_sha256, dst = log} = HolbuildCacheBackend.Hit
-    then SOME log
-    else
-      case HolbuildRemoteCacheConfig.url () of
-          NONE => NONE
-        | SOME url =>
-            case HolbuildRemoteCache.required (fn () =>
-                   HolbuildRemoteCache.fetch_unlisted_blob (HolbuildRemoteCache.remote url)
-                     {hash = log_sha256, dst = log}) of
-                HolbuildCacheBackend.Hit => SOME log
-              | _ => (Base.remove_file log; NONE))
-   handle e => (Base.remove_file log; raise e))
+fun download_remote_log log trace log_sha256 =
+  if HolbuildCache.is_regular_entry log andalso
+     (HolbuildFileUtil.hash_regular log = log_sha256 handle IO.Io _ => false)
+  then SOME log
+  else
+    (Base.ensure_parent log;
+     Base.remove_file log;
+     Option.app Base.remove_file trace;
+     (if HolbuildHash.valid_sha256 log_sha256 andalso
+         HolbuildCache.fetch_blob (HolbuildCache.cache_root ()) {hash = log_sha256, dst = log} = HolbuildCacheBackend.Hit
+      then SOME log
+      else
+        case HolbuildRemoteCacheConfig.url () of
+            NONE => NONE
+          | SOME url =>
+              case HolbuildRemoteCache.required (fn () =>
+                     HolbuildRemoteCache.fetch_unlisted_blob (HolbuildRemoteCache.remote url)
+                       {hash = log_sha256, dst = log}) of
+                  HolbuildCacheBackend.Hit => SOME log
+                | _ => (Base.remove_file log; NONE))
+     handle e => (Base.remove_file log; raise e))
 
-fun fetch_log required log log_sha256 =
-  Option.map (fn path => (if required orelse !Base.show_probe_handles then hold_probe_log required path else (); path))
-    (download_remote_log log log_sha256)
+fun retain_log_probes required path =
+  (if required orelse !Base.show_probe_handles then hold_probe_log required path else (); path)
 
-fun fetch_build_log required project node log_sha256 =
-  fetch_log required
-    (Checkpoints.current_build_log
-      (Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)))
-    log_sha256
+fun fetch_remote_log log trace log_sha256 =
+  Option.map (retain_log_probes false) (download_remote_log log trace log_sha256)
 
-val fetch_remote_log = fetch_log false
-val fetch_remote_build_log = fetch_build_log false
+fun current_log_dir project node =
+  Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)
+
+fun build_log_path project node = Checkpoints.current_build_log (current_log_dir project node)
+
+fun proof_trace_log_path project node = Checkpoints.current_proof_trace_log (current_log_dir project node)
+
+fun remove_current_build_log project node =
+  (Base.remove_file (build_log_path project node);
+   Base.remove_file (proof_trace_log_path project node))
+
+fun fetch_remote_build_log_in dir sha =
+  fetch_remote_log (Checkpoints.current_build_log dir) (SOME (Checkpoints.current_proof_trace_log dir)) sha
+
+fun fetch_remote_build_log project node = fetch_remote_build_log_in (current_log_dir project node)
 
 (* Name an unassigned batch log by its validated hash, leaving theory logs alone. *)
 fun fetch_remote_batch_log project log_sha256 =
@@ -1814,7 +1828,7 @@ fun fetch_remote_batch_log project log_sha256 =
   else
     fetch_remote_log
       (OS.Path.concat(OS.Path.concat(Base.project_artifact_root project, ".holbuild/logs/remote"), log_sha256 ^ ".log"))
-      log_sha256
+      NONE log_sha256
 
 fun report_batch_log project theory log_sha256 =
   let
@@ -1832,8 +1846,98 @@ fun report_batch_log project theory log_sha256 =
 fun marked_node options project node =
   ProofSetup.probe_points_enabled (TheoryActions.checkpoint_policy_for_node options project node)
 
+fun build_log_theory node = Base.package node ^ ":" ^ Base.logical_name node
+
+local
+  val empty = Redblackmap.mkDict String.compare : (string, string) Redblackmap.dict
+  val pending = ref (SOME empty)
+  val mutex = Mutex.mutex ()
+  fun with_pending f =
+    (Mutex.lock mutex; (f () before Mutex.unlock mutex)
+     handle e => (Mutex.unlock mutex; raise e))
+in
+  fun clear_pending_remote_logs () =
+    with_pending (fn () => pending := Option.map (fn _ => empty) (!pending))
+
+  fun finish_pending_remote_log key =
+    with_pending (fn () => pending := Option.map
+      (fn logs => #1 (Redblackmap.remove (logs, key)) handle Redblackmap.NotFound => logs) (!pending))
+
+  fun accept_remote_completion (key, theory, sha) =
+    with_pending (fn () =>
+      case !pending of
+          NONE => false
+        | SOME logs =>
+            (Option.app (fn _ => pending := SOME (Redblackmap.insert (logs, key, theory))) sha; true))
+
+  (* Close the tracker with the snapshot, and release its mutex before printing. *)
+  fun warn_interrupted_remote_logs () =
+    let val logs = with_pending (fn () => !pending before pending := NONE)
+    in
+      Option.app (Redblackmap.app (fn (_, theory) =>
+        Base.warn ("could not fetch the remote build log for " ^ theory ^ " (interrupted before log recovery finished)")))
+        logs
+    end
+end
+
+fun fetch_completed_build_log {required, marked} project node key sha =
+  let
+    val log = build_log_path project node
+    val missing = "could not fetch the remote build log for " ^ build_log_theory node
+    fun failed e =
+      (Base.warn missing; finish_pending_remote_log key; if required then raise e else NONE)
+    val downloaded =
+      (case download_remote_log log (SOME (proof_trace_log_path project node)) sha of
+           path as SOME _ => path
+         | NONE => raise Base.Error missing)
+      handle e as HolbuildRemoteCache.Unavailable _ => failed e
+           | e as Base.Error _ => failed e
+           | e as OS.SysErr _ => failed e
+           | e as IO.Io _ => failed e
+  in
+    Option.map (fn path => (finish_pending_remote_log key; retain_log_probes marked path)) downloaded
+  end
+
+exception RequiredMarkedLog of exn
+
+fun is_required_marked_log_error (RequiredMarkedLog _) = true
+  | is_required_marked_log_error _ = false
+
+fun check_marked_log marked restore =
+  if not marked then restore ()
+  else restore ()
+    handle e as Base.Error _ => raise RequiredMarkedLog e
+         | HolbuildRemoteCache.Unavailable reason => raise RequiredMarkedLog (Base.Error reason)
+         | e as OS.SysErr _ => raise RequiredMarkedLog e
+         | e as IO.Io _ => raise RequiredMarkedLog e
+
+fun attempt_log_restores restore items =
+  let
+    val results = Array.array (length items, (NONE, NONE))
+    val indexed = ListPair.zip (List.tabulate (length items, fn i => i), items)
+    fun attempt item =
+      (restore item, NONE)
+      handle e as RequiredMarkedLog _ => (NONE, SOME e)
+           | e as Base.Error _ => (NONE, SOME e)
+           | e as HolbuildRemoteCache.Unavailable _ => (NONE, SOME e)
+           | e as OS.SysErr _ => (NONE, SOME e)
+           | e as IO.Io _ => (NONE, SOME e)
+  in
+    ProofSetup.parallel_all remote_probe_width (fn (i, item) => Array.update (results, i, attempt item)) indexed;
+    Array.foldr op:: [] results
+  end
+
+fun completed_log_restores (results : ('a option * exn option) list) =
+  case List.mapPartial #2 results of
+      e :: _ => raise e
+    | [] => List.mapPartial #1 results
+
+fun missing_required_log node reported =
+  (if reported then "remote batch reported no log hash for required theory "
+   else "remote batch did not execute the required theory ") ^ build_log_theory node
+
 (* A passing theory's log can still report a proof step that needed a retry. *)
-fun restore_finished_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs =
+fun restore_finished_build_logs {require_marked} (options : ProofSetup.build_options) project plan keys logs =
   let
     val theories = List.filter
       (fn node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript)
@@ -1841,108 +1945,98 @@ fun restore_finished_build_logs (options : ProofSetup.build_options) tc project 
     val nodes = List.foldl
       (fn (node, table) => Redblackmap.insert (table, HolbuildBuildPlan.input_key_for keys node, node))
       (Redblackmap.mkDict String.compare) theories
-    (* A marked target that passed has its handles in this log only. *)
-    fun require node sha =
-      case fetch_build_log true project node sha of
-          SOME _ => ()
-        | NONE => raise Base.Error ("could not fetch the remote build log for " ^ Base.package node ^ ":" ^ Base.logical_name node)
-    fun restore (key, SOME sha) =
-          (case Redblackmap.peek (nodes, key) of
-               SOME node =>
-                 if marked_node options project node then require node sha
-                 else ((ignore (fetch_remote_build_log project node sha))
-                       handle Thread.Interrupt => raise Thread.Interrupt
-                            | _ => ())
-             | NONE => ())
-      | restore (_, NONE) = ()
+    fun reported (key, sha) =
+      Option.map (fn node => (node, key, sha)) (Redblackmap.peek (nodes, key))
+    fun restore (node, key, log) =
+      let
+        val policy = TheoryActions.checkpoint_policy_for_node options project node
+        val _ = if ProofSetup.trace_steps policy then Base.remove_file (proof_trace_log_path project node) else ()
+        (* A marked target that passed has its handles in this log only. *)
+        val marked = require_marked key andalso ProofSetup.probe_points_enabled policy
+      in
+        check_marked_log marked (fn () => case log of
+            NONE => (remove_current_build_log project node;
+                     if marked then raise Base.Error (missing_required_log node true) else NONE)
+          | SOME sha => fetch_completed_build_log {required = marked, marked = marked} project node key sha)
+      end
   in
     Base.detail_time_phase "build.remote_failure.finished_logs"
-      (fn () => ProofSetup.parallel_all remote_probe_width restore logs)
+      (fn () => ignore (completed_log_restores (attempt_log_restores restore (List.mapPartial reported logs))))
   end
 
+fun requires_remote_log options project node marked =
+  marked orelse TheoryActions.force_node options project node orelse
+  ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
+
 (* Logs belong to this execution, not the cached theory entry. *)
-fun restore_remote_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs runs =
+fun restore_remote_build_logs (options : ProofSetup.build_options) tc project plan keys toolchain_key logs runs executed_log echo_once =
   let
     val log_table = List.foldl
       (fn ((key, sha), table) => Redblackmap.insert (table, key, sha))
       (Redblackmap.mkDict String.compare) logs
-    fun marked node = marked_node options project node
+    fun marked node = executed_log (HolbuildBuildPlan.input_key_for keys node) andalso marked_node options project node
     (* A marked target served whole from a cache ran nothing and has no log. *)
-    fun required_log node =
-      TheoryActions.force_node options project node orelse ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
-      orelse (marked node andalso Option.isSome (Option.join (Redblackmap.peek (log_table, HolbuildBuildPlan.input_key_for keys node))))
+    fun required_log node = requires_remote_log options project node (marked node)
     fun restore node =
       let
         val traced = ProofSetup.trace_steps (TheoryActions.checkpoint_policy_for_node options project node)
-        val required = required_log node
+        val marked = marked node
+        val required = requires_remote_log options project node marked
         val key = HolbuildBuildPlan.input_key_for keys node
         val reported = Redblackmap.peek (log_table, key)
-        val reported_sha = Option.join reported
-        val log =
-          Option.mapPartial (fetch_build_log (marked node) project node) reported_sha
-          handle e as HolbuildRemoteCache.Unavailable _ => if required then raise e else NONE
-        val reason =
-          (if Option.isSome reported then "could not fetch the remote build log for "
-           else "remote batch did not execute the required theory ") ^ Base.package node ^ ":" ^ Base.logical_name node
       in
-        case log of
+        check_marked_log marked (fn () => case Option.join reported of
             NONE =>
-              if required then raise Base.Error reason
-              else (if Option.isSome reported_sha then Base.warn reason else (); NONE)
-          | SOME path =>
+              (if required orelse Option.isSome reported then remove_current_build_log project node else ();
+               if required then
+                 raise Base.Error (missing_required_log node (Option.isSome reported))
+               else NONE)
+          | SOME sha =>
               let
-                val ran = required andalso
-                  (case reported_sha of
-                       SOME sha => List.exists (fn run => run = (key, sha)) runs
-                     | NONE => false)
+                val ran = if required andalso List.exists (fn run => run = (key, sha)) runs then SOME sha else NONE
               in
-                SOME (node, traced, path, ran)
-              end
+                Option.map (fn path => (node, traced, path, ran))
+                  (fetch_completed_build_log {required = required, marked = marked} project node key sha)
+              end)
       end
     (* Check all required logs before printing any trace: a missing one may
        send the whole build back to local execution. *)
     val theories = List.filter
       (fn node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript)
       (HolbuildBuildPlan.selected_nodes plan)
-    (* Clear every required target first, even if an earlier log is missing. *)
-    val _ = List.app (fn node =>
-      if required_log node then
-        let val dir = Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node)
-        in Base.remove_file (Checkpoints.current_build_log dir); Base.remove_file (Checkpoints.current_proof_trace_log dir) end
-      else ()) theories
-    (* Fetch required logs first so an optional outage cannot put the transport into cooldown. *)
-    fun restore_all nodes =
-      let
-        val results = Array.array (length nodes, NONE)
-        val indexed = ListPair.zip (List.tabulate (length nodes, fn i => i), nodes)
-      in
-        ProofSetup.parallel_all remote_probe_width (fn (i, node) => Array.update (results, i, restore node)) indexed;
-        Array.foldr (fn (SOME r, acc) => r :: acc | (NONE, acc) => acc) [] results
-      end
+    (* A retry must only publish traces from logs validated in this restore. *)
+    val required_theories = List.filter required_log theories
+    val _ = List.app (Base.remove_file o proof_trace_log_path project) required_theories
+    (* Fetch required logs first so an optional outage cannot put the transport into cooldown.
+       Retain failures until both passes have accounted for their logs. *)
     fun optional_log node =
       not (required_log node) andalso
       Redblackmap.inDomain (log_table, HolbuildBuildPlan.input_key_for keys node)
-    val restored = restore_all (List.filter required_log theories)
-    val restored = restored @ restore_all (List.filter optional_log theories)
+    val required_results = attempt_log_restores restore required_theories
+    val optional_results = attempt_log_restores restore (List.filter optional_log theories)
+    val restored = completed_log_restores (required_results @ optional_results)
     fun note_run (node, _, path, ran) =
       let val key = HolbuildBuildPlan.input_key_for keys node
       in
-        if ran then
-          (TheoryCache.note_remote_run key;
-           if HolbuildStatus.json_mode () andalso TheoryCache.echo_child_logs ()
-           then HolbuildStatus.message_stdout (Base.echoed_log (Base.read_text path)) else ())
-        else TheoryCache.forget_remote_run key
+        case ran of
+            SOME sha =>
+              (TheoryCache.note_remote_run key;
+               if HolbuildStatus.json_mode () andalso TheoryCache.echo_child_logs () andalso echo_once (key, sha)
+               then HolbuildStatus.message_stdout (Base.echoed_log (Base.read_text path)) else ())
+          | NONE => TheoryCache.forget_remote_run key
       end
     fun report (node, traced, path, _) =
       if not traced then ()
       else
-        let val trace = Checkpoints.current_proof_trace_log
-                          (Checkpoints.current_log_dir (Base.project_artifact_root project) (Base.package node) (Base.logical_name node))
-        in
-          ignore (TheoryCache.preserve_log path trace);
-          Option.app HolbuildStatus.message_stdout (HolbuildTheoryDiagnostics.summarize_trace_steps path);
-          HolbuildStatus.message_stdout ("proof step trace log: " ^ trace ^ "\n")
-        end
+        case HolbuildTheoryDiagnostics.summarize_trace_steps path of
+            NONE => ()
+          | SOME summary =>
+              let val trace = proof_trace_log_path project node
+              in
+                ignore (TheoryCache.preserve_log path trace);
+                HolbuildStatus.message_stdout summary;
+                HolbuildStatus.message_stdout ("proof step trace log: " ^ trace ^ "\n")
+              end
   in
     List.app note_run restored;
     List.app report restored

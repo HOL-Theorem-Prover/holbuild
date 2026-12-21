@@ -43,7 +43,9 @@ failed batch as cancelled with an earlier attempt's failure and log, as when its
 result came after the batch failed; a later read of the ended batch gets the new log.  Holding
 `streamed`, it streams the new log on the cancelled action, as when the result came before the
 stream's last read.  STATE/<id>.events, when it exists, is batch
-<id>'s recorded event stream: it is sent as it is, without running RUN.  When RUN
+<id>'s recorded event stream: it is sent as it is, without running RUN.
+STATE/<id>.hang holds that stream open and sends STATE/<id>.late-events when it appears.
+When RUN
 fails having written what it found missing to `missing` (which is removed), as
 "theory <input key>" or "blob <sha256>", and on a second line the others it found missing,
 comma-separated, the batch fails for resubmission naming them, as the coordinator does, and its
@@ -206,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
         batch = state / f"{parts[3]}.batch" if len(parts) == 5 and parts[4] == "events" else None
         if batch is None or not batch.exists():
             return self.answer(404, {"detail": "no such batch"})
-        if (state / "down").exists() or (state / "ended").exists():
+        if (state / "down").exists() or (state / "ended").exists() or batch.with_suffix(".events-unavailable").exists():
             return self.answer(503, {"detail": "restarting"})
         restarting = state / "restarting"
         if restarting.exists() and int(restarting.read_text()) > 0:
@@ -214,20 +216,26 @@ class Handler(BaseHTTPRequestHandler):
             rotate_token()
             return self.answer(503, {"detail": "restarting"})
         recorded = state / f"{parts[3]}.events"
-        if recorded.exists():
+        has_recording = recorded.exists()
+        hang = state / (f"{parts[3]}.hang" if has_recording else "hang")
+        if has_recording or hang.exists():
             self.start_stream()
-            self.wfile.write(recorded.read_bytes())
-            return
-        if (state / "hang").exists():
-            self.start_stream()
-            action = next(line.split() for line in batch.read_text().splitlines() if line.startswith("action "))
-            running = {"type": "action", "input_key": action[1], "theory": action[4], "state": "running",
-                       "tier": "standard", "attempts": 1, "last_failure": None, "log_sha256": None}
-            self.wfile.write((json.dumps(running) + "\n").encode())
+            if has_recording:
+                self.wfile.write(recorded.read_bytes())
+            else:
+                action = next(line.split() for line in batch.read_text().splitlines() if line.startswith("action "))
+                running = {"type": "action", "input_key": action[1], "theory": action[4], "state": "running",
+                           "tier": "standard", "attempts": 1, "last_failure": None, "log_sha256": None}
+                self.wfile.write((json.dumps(running) + "\n").encode())
             self.wfile.flush()
+            late = state / f"{parts[3]}.late-events" if has_recording else None
             for _ in range(600):
-                if not (state / "hang").exists():
+                if not hang.exists():
                     break
+                if late is not None and late.exists():
+                    self.wfile.write(late.read_bytes())
+                    self.wfile.flush()
+                    late = None
                 time.sleep(0.1)
             return
         replay = state / "replay"
@@ -314,6 +322,9 @@ class Handler(BaseHTTPRequestHandler):
                 if event["state"] == "done" and result.exists() and not cancelled:
                     record = dict(line.split("=", 1) for line in result.read_text().splitlines()[1:])
                     event["log_sha256"] = record["log"].split()[0] if "log" in record else None
+                    missing_log = state / "missing-log-hash"
+                    if missing_log.exists() and missing_log.read_text().strip() == fields[4]:
+                        event["log_sha256"] = None
                 if result.exists():
                     recorded = dict(line.split("=", 1) for line in result.read_text().splitlines()[1:] if "=" in line)
                     for line_name, event_name in (("heap-key", "heap_key"), ("deps-heap", "deps_heap")):

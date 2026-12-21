@@ -3860,6 +3860,7 @@ class Coordinator:
                             "of_batch": batch_id,
                             "keys": list(queued),
                             "logs": [peer.log_sha256 for peer in queued.values()],
+                            "timings": [json.dumps({"rebuilt": int(not peer.cached)}) for peer in queued.values()],
                             "proof_attempts": [peer.proof_attempt for peer in queued.values()],
                             "heap_keys": [peer.heap_key for peer in queued.values()],
                             "outputs": [
@@ -4142,7 +4143,7 @@ class Coordinator:
         kept = await conn.execute(
             sql.KEEP_REVOKED_LOG,
             {
-                "log": result.log_sha256,
+                "log": result.execution_log_sha256,
                 "scan_log": json.dumps(asdict(result.scan_log)) if result.scan_log is not None else None,
                 "timings": json.dumps(result.timings) if result.timings is not None else None,
                 "deps_heap": result.deps_heap,
@@ -4247,7 +4248,7 @@ class Coordinator:
             action = await self._completion_action(conn, batch_id, input_key, result, built=built)
             completion = _Completion(action)
             if not gave_back:
-                await self._store_result(conn, batch_id, input_key, result)
+                await self._store_result(conn, batch_id, action, result)
             await self._apply_result(conn, batch_id, completion, result, leased, gave_back=gave_back)
             if result.proof_source is not None:
                 await self.calls.record_source(
@@ -4313,10 +4314,15 @@ class Coordinator:
         return action
 
     @staticmethod
-    async def _store_result(conn: AsyncConnection, batch_id: UUID, input_key: str, result: Result) -> None:
+    async def _store_result(
+        conn: AsyncConnection, batch_id: UUID, action: records.CompletingAction, result: Result
+    ) -> None:
         # A failure without a log, such as an interruption, keeps the log an earlier attempt left, the only
         # evidence of why that one failed. A declined claim ran nothing, so it leaves the last attempt's record,
         # which the retry rules read, as it was.
+        timings = result.timings
+        if action.action_class == "build" and result.status in ("built", "cached"):
+            timings = {"rebuilt": int(result.status == "built"), **(timings or {})}
         await conn.execute(
             sql.COMPLETE_ACTION,
             {
@@ -4325,13 +4331,13 @@ class Coordinator:
                 "scan_log": json.dumps(asdict(result.scan_log)) if result.scan_log is not None else None,
                 "failure": result.failure,
                 "detail": result.detail,
-                "timings": json.dumps(result.timings) if result.timings is not None else None,
+                "timings": json.dumps(timings) if timings is not None else None,
                 "log_inline": result.log_inline,
                 "deps_heap": result.deps_heap,
                 "heap_key": result.heap_key,
                 "outputs": json.dumps(asdict(result.outputs)) if result.outputs is not None else None,
                 "batch_id": batch_id,
-                "input_key": input_key,
+                "input_key": action.input_key,
             },
         )
 
@@ -4570,7 +4576,13 @@ class Coordinator:
         # held the worker's request through up to a dozen batch locks, which the copies' releases also take.
         for peer in peers:
             self.peers_done.setdefault(peer.batch_id, {})[action.input_key] = PeerResult(
-                result.log_sha256, result.proof_attempt, result.heap_key, peer.ahead_batch, result.outputs, receipt
+                result.execution_log_sha256,
+                result.proof_attempt,
+                result.heap_key,
+                peer.ahead_batch,
+                result.outputs,
+                receipt,
+                cached=result.status == "cached",
             )
             self.request_release(peer.batch_id)
 
@@ -5755,11 +5767,8 @@ class Coordinator:
         """Send a done action back to waiting, to be built again. In a batch that loads ahead, the actions claimed
         ahead of it lose their leases and wait, without the attempt counting (REVOKE_AHEAD)."""
         requeued = await conn.execute(
-            sa.text(
-                "UPDATE actions SET state = 'waiting', ready_at = NULL, display_timings = display_timings - 'proof_attempt' "
-                "WHERE batch_id = :batch_id AND input_key = :input_key AND state = 'done'"
-            ),
-            {"batch_id": batch_id, "input_key": input_key},
+            sql.REQUEUE_PARENT,
+            {"of_batch": batch_id, "parent_key": input_key},
         )
         if requeued.rowcount:
             await records.queue_changes(conn, batch_id, "requeued", [records.QueueChange(input_key, "waiting")])
@@ -5998,7 +6007,8 @@ class Coordinator:
 
     async def _fail_evicted_parent(self, conn: AsyncConnection, batch_id: UUID, input_key: str, failure: str) -> None:
         """Fail a batch whose evicted parent used all its attempts."""
-        await self._set_state(conn, batch_id, input_key, "failed")
+        await conn.execute(sql.FAIL_EVICTED_PARENT, {"of_batch": batch_id, "parent_key": input_key})
+        self._queue_effects.get().terminal.add((batch_id, input_key))
         await records.queue_changes(conn, batch_id, "cache_lost", [records.QueueChange(input_key, "failed")])
         await self._end_batch(conn, batch_id, "failed", failure)
 

@@ -123,13 +123,17 @@ fun dispatch_with_options identity_context call_record
 fun is_broken_pipe (IO.Io {cause = OS.SysErr (msg, _), ...}) = msg = "Broken pipe"
   | is_broken_pipe _ = false
 
+fun exit_interrupted cancel =
+  (interrupted := true;
+   HolbuildToolchain.cleanup_active_children ();
+   ((cancel () handle OS.SysErr (reason, _) => HolbuildBuildExecBase.warn ("could not cancel the remote batch: " ^ reason))
+    handle IO.Io _ => ());
+   (HolbuildBuildExecScheduling.warn_interrupted_remote_logs () handle IO.Io _ => ());
+   (err "interrupted" handle IO.Io _ => OS.Process.exit (RunCall.unsafeCast (!interrupted_status))))
+
 fun install_signal_handlers () =
   let
-    fun handler _ =
-      (interrupted := true;
-       HolbuildToolchain.cleanup_active_children ();
-       HolbuildRemoteExec.cancel_followed ();
-       err "interrupted")
+    fun handler _ = exit_interrupted HolbuildRemoteExec.cancel_followed
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE handler)
     val _ = Signal.signal (Posix.Signal.term, Signal.SIG_HANDLE handler)
   in
@@ -207,7 +211,7 @@ fun main raw_args =
      dispatch_with_options identity_context call_record options args;
      HolbuildCommandSummary.exit_code := 0
    end)
-  handle Thread.Interrupt => (interrupted := true; HolbuildToolchain.cleanup_active_children (); err "interrupted")
+  handle Thread.Interrupt => exit_interrupted (fn () => ())
        | HolbuildOffline.Error msg => err msg
        | HolbuildCliCancelBatch.RequestFailed msg =>
            exit_error 75 (HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts)

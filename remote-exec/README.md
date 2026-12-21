@@ -689,15 +689,18 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   spec (a forced, traced or untimed copy of a plain build) is not held: that
   build can't finish it. When that build succeeds, the coordinator marks the
   waiting and ready copies of the action with its spec in other running
-  batches done, with its log, and releases their children; once it fails or
-  its lease expires, they are claimable again and waiting claims are woken. A
+  batches done, with its execution log if it has one, and releases their children. Build completions
+  carry `timings.rebuilt=1` for an execution and `timings.rebuilt=0` for a cache hit.
+  The coordinator supplies the marker from the result status when a worker omits it.
+  Cache-hit diagnostics stay on the reporting action until requeue or terminal eviction clears them.
+  If the build fails or its lease expires, the copies become claimable and waiting claims are woken. A
   build claim locks its key and spec until it commits and rechecks for a live
   lease, so two batches claiming one key and spec at the same moment lease it
   once.
   A heartbeat or completion with an expired token is refused, and the
   completion is dropped. A batch that ends (cancelled, or failed for good)
   revokes its leases: their heartbeats are refused at once, and for a lease's
-  length a completion still records the stopped action's log and any checked
+  length a completion still records the stopped action's execution log and any checked
   file and dependency digests supplied for its proof point. The action keeps
   its terminal status. Since a worker may run an action twice after a network
   partition, nothing depends on exactly-once execution: a second run finds the
@@ -1205,12 +1208,14 @@ remain unmarked regardless of the parameter.
         "attempts": 1,
         "interruptions": 0,
         "last_failure": "<failure class>|null",
-        "log_sha256": "<sha256 of the last build log a run uploaded, in /cas/; a failure without a log keeps the earlier one>|null",
+        "log_sha256": "<sha256 of the current build log or cache-hit diagnostic, in /cas/; requeue and terminal eviction clear a completed action's digest; a logless failure may retain the digest of an earlier failed attempt>|null",
+        "previous_execution_log_sha256": "<sha256 of the last execution log retained after requeue or terminal eviction, in /cas/>|null",
+        "previous_execution_log_missing": "<true when the last retained execution reported no log, false otherwise>",
         "failure_detail": "<the last result's detail: why it failed without a log, or why one that didn't fail has no log or built plain after its pipelined attempt failed; after lease expiries in a row (last_failure \"lease expired\", or \"lease expired N times\" once it fails), the workers that held it>|null",
         "last_claimed_at": "<ISO 8601 timestamp>|null",
         "finished_at": "<ISO 8601 timestamp>|null",
         "worker": "<worker name>|null",
-        "timings": {"<phase>": <ms>, ..., "wall": <ms>, "peak-rss-mb": <MiB>, "anon-cap-mb": <MiB>, "peak-anon-mb": <MiB>}|null,
+        "timings": {"<phase>": <ms>, ..., "wall": <ms>, "rebuilt": <0 or 1>, "peak-rss-mb": <MiB>, "anon-cap-mb": <MiB>, "peak-anon-mb": <MiB>}|null,
         "log_inline": "<lowercase hex of the log>|null",
         "deps_heap": "remote|staged|local|cold|unknown|null",
         "heap_key": "<sha256>|null",

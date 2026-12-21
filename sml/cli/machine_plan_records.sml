@@ -1,4 +1,5 @@
 structure HolbuildMachinePlanRecords : sig
+  exception Invalid of string
   type file = {path : string, sha256 : string}
   type facts = {file : file, dependencies : string list list}
   type source =
@@ -11,7 +12,8 @@ structure HolbuildMachinePlanRecords : sig
      run_contract : string, target : bool, edges : int list, pipeline : bool,
      proof_timeout : real option, extra_outputs : string list, require_trace : bool}
   type toolchain =
-    {git : string, rev : string, exact_key : string, theory_key : string, runtime : string, analysis_key : string}
+    {git : string, rev : string, exact_key : string, theory_key : string, runtime : string, analysis_key : string,
+     install_key : string option}
   datatype change = Modified of string | Added of string | Deleted of string
   type ancestor = {key : string, input_key : string, edges : string list option}
   type guard = {path : string, reason : string}
@@ -19,7 +21,8 @@ structure HolbuildMachinePlanRecords : sig
     {minimum_version : string, request : string list, toolchain : toolchain, pipeline_switch : bool,
      slice_compatible : bool, config_environment : {names : string list, key : string}, changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
-     boundary : ancestor list, libraries : (string * string) list}
+     boundary : ancestor list, libraries : (string * string) list,
+     load_index_key : string option, plan_deps_key : string option}
   val version : int
   type encoding = {text : string -> string, texts : string list -> string, descriptor : string -> string}
   val inline : unit -> encoding
@@ -89,6 +92,7 @@ struct
        fn () => [field "strings" (strings ()), field "lists" (lists ())])
     end
 
+  exception Invalid of string
   type file = {path : string, sha256 : string}
   type facts = {file : file, dependencies : string list list}
   type source =
@@ -101,7 +105,8 @@ struct
      run_contract : string, target : bool, edges : int list, pipeline : bool,
      proof_timeout : real option, extra_outputs : string list, require_trace : bool}
   type toolchain =
-    {git : string, rev : string, exact_key : string, theory_key : string, runtime : string, analysis_key : string}
+    {git : string, rev : string, exact_key : string, theory_key : string, runtime : string, analysis_key : string,
+     install_key : string option}
   datatype change = Modified of string | Added of string | Deleted of string
   type ancestor = {key : string, input_key : string, edges : string list option}
   type guard = {path : string, reason : string}
@@ -109,7 +114,8 @@ struct
     {minimum_version : string, request : string list, toolchain : toolchain, pipeline_switch : bool,
      slice_compatible : bool, config_environment : {names : string list, key : string}, changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
-     boundary : ancestor list, libraries : (string * string) list}
+     boundary : ancestor list, libraries : (string * string) list,
+     load_index_key : string option, plan_deps_key : string option}
 
   fun file encode ({path, sha256} : file) = Out.object [str encode "path" path, str encode "sha256" sha256]
   fun facts ({text, texts, ...} : encoding) ({file = input, dependencies} : facts) =
@@ -156,13 +162,15 @@ struct
 
   fun library_line key = "lib " ^ key
 
-  fun bad message = raise HolbuildCliOptions.Error ("invalid base slice: " ^ message)
+  fun bad message = raise Invalid message
 
-  fun member (JSON.OBJECT pairs) key =
-        (case List.find (fn (name, _) => name = key) pairs of
-             SOME (_, item) => item
-           | NONE => bad ("missing " ^ key))
-    | member _ key = bad ("expected object with " ^ key)
+  fun find (JSON.OBJECT pairs) key = Option.map #2 (List.find (fn (name, _) => name = key) pairs)
+    | find _ key = bad ("expected object with " ^ key)
+
+  fun member item key =
+    case find item key of
+        SOME value => value
+      | NONE => bad ("missing " ^ key)
 
   fun text (JSON.STRING s) = s
     | text _ = bad "expected string"
@@ -300,6 +308,7 @@ struct
       val get = member json
       val _ = if integer (get "api_version") = version then () else bad "unsupported api_version"
       val tc = member (get "toolchain")
+      fun optional_key item name = Option.mapPartial (optional digest) (find item name)
       val env = member (get "config_environment")
       val records = map parse_source (array (get "records"))
       val boundary = array (get "boundary")
@@ -308,13 +317,14 @@ struct
       {minimum_version = text (get "minimum_version"), request = texts (get "request"),
        toolchain = {git = text (tc "git"), rev = text (tc "rev"), exact_key = digest (tc "exact_key"),
                     theory_key = digest (tc "theory_key"), runtime = digest (tc "heap_runtime"),
-                    analysis_key = digest (tc "analysis_key")},
+                    analysis_key = digest (tc "analysis_key"), install_key = optional_key (get "toolchain") "install_key"},
        pipeline_switch = boolean (get "pipeline_switch"),
        slice_compatible = boolean (get "slice_compatible"),
        config_environment = {names = texts (env "names"), key = digest (env "key")},
        changes = map parse_change (array (get "changes")), guards = map parse_guard (array (get "guards")),
        entry_sources = map parse_facts (array (get "entry_sources")),
        records = records, nodes = map parse_theory (array (get "nodes")),
-       boundary = map (parse_ancestor source_keys) boundary, libraries = map parse_library (array (get "libraries"))}
+       boundary = map (parse_ancestor source_keys) boundary, libraries = map parse_library (array (get "libraries")),
+       load_index_key = optional_key json "load_index_key", plan_deps_key = optional_key json "plan_deps_key"}
     end
 end
