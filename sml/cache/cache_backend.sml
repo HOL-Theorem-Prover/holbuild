@@ -88,6 +88,10 @@ sig
   val copy_binary : string -> string -> unit
   val link_or_copy : {src : string, dst : string} -> unit
   val restore_blob : t -> {hash : string, dst : string} -> HolbuildCacheBackend.fetch_result
+  (* Runs INSTALL only with a verified temporary copy for every request.
+     The callback consumes each copy by passing its request to PLACE. *)
+  val with_staged_blobs : t -> {hash : string, dst : string} list ->
+    (({hash : string, dst : string} -> unit) -> 'a) -> 'a option
   val verify_blob : t -> string -> bool
   (* Return the hashes whose resident blobs pass content verification. *)
   val verified_blobs : t -> string list -> string list

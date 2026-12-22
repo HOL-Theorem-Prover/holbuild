@@ -11,6 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -52,6 +53,15 @@ class Sweep:
     generation: Path
     active: Path
     evictable: Path
+
+    def stage_pressure(self) -> None:
+        self.evictable.mkdir(parents=True)
+        manifest = self.evictable / "manifest"
+        manifest.touch()
+        os.utime(manifest, (1, 1))
+        for directory in (self.generation.parent, self.evictable):
+            with (directory / "sweep-pressure").open("wb") as pressure:
+                pressure.truncate(2 * 1024**3)
 
     def run(self) -> None:
         subprocess.run(
@@ -178,7 +188,7 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
         run = subprocess.run(
             ["sh", "-c", 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"', "build",
              binary, "build", "--probes-may-follow", *options, "PassingTheory"],
-            cwd=project, env=env, capture_output=True, text=True, timeout=90,
+            cwd=project, env=env, capture_output=True, text=True, timeout=90, check=False,
         )
         assert run.returncode == 0, run.stdout + run.stderr
         return run.stdout
@@ -186,7 +196,7 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
     def call(selector: str, expected: bytes) -> list[bytes]:
         request.write_text(f"holbuild-call-request-v1\ninvocation={uuid4()}\n{common}{selector}")
         run = subprocess.run([binary, "call", "--request", request, "--results", results],
-                             cwd=project, env=env, capture_output=True, timeout=30)
+                             cwd=project, env=env, capture_output=True, timeout=30, check=False)
         if expected == b"parse-error":
             assert run.returncode != 0 and b"requires a source span" in run.stderr, run.stderr
             return []
@@ -322,6 +332,47 @@ def check_waiting_reservation(root: Path, args: argparse.Namespace, call: Callab
     assert recorded == sorted(recorded, key=lambda row: row["at_us"]), recorded
 
 
+def check_input_cache(
+    cache: Path, remote: Path, data: str, worker: CallCoordinator, tactic: bytes, call: Callable[[str], None],
+) -> None:
+    cached = cache / "blobs" / data
+    original = remote / "cas" / data
+    hidden = original.with_suffix(".hidden")
+
+    def use(arguments: str) -> None:
+        call(arguments)
+        assert worker.outcome == "done" and worker.frames == [("candidate", tactic)], worker.detail
+
+    def use_cached(arguments: str) -> None:
+        assert cached.read_bytes() == b"call input"
+        original.rename(hidden)
+        try:
+            use(arguments)
+        finally:
+            hidden.rename(original)
+
+    use_cached("find")
+    cached.unlink()
+    cached.write_bytes(b"corrupt")
+    use("find")
+    assert cached.read_bytes() == b"call input"
+
+    with TemporaryDirectory(prefix="holbuild-call-inputs-", dir=cache.parent) as path:
+        with patch.dict(os.environ, TMPDIR=path):
+            cached.unlink()
+            use("write-input")
+            assert cached.read_bytes() == b"call input"
+
+    scratch = Path("/dev/shm")
+    if scratch.is_dir() and os.access(scratch, os.W_OK) and scratch.stat().st_dev != cache.stat().st_dev:
+        with TemporaryDirectory(prefix="holbuild-call-inputs-", dir=scratch) as path:
+            with patch.dict(os.environ, TMPDIR=path):
+                cached.unlink()
+                use("write-input")
+                use_cached("write-input")
+    assert cached.read_bytes() == b"call input"
+
+
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
     retained_spec: str, passing_spec: str,
@@ -339,7 +390,7 @@ def main(
     data = put_blob(remote / "cas", b"call input")
     worker = CallCoordinator(url)
     releases = Releases(str(root / "releases"), "", url, None, baked_root=str(baked), drain=worker.drain)
-    worker_args = argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=0, cache_min_free_gb=0)
+    worker_args = argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=4, cache_min_free_gb=0)
 
     def call(
         pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None, lease_s: int = 60,
@@ -377,16 +428,11 @@ def main(
         check_waiting_reservation(root, worker_args,
                                   lambda: check_default_timing(worker, lambda: call(pins, point, "find"), tactic))
         assert generation.is_file()
+        check_input_cache(cache, remote, data, worker, tactic, lambda arguments: call(pins, point, arguments))
+        worker_args.cache_limit_gb = 0
         # Subsequent calls must use this worker's saved copy.
         published.unlink()
-        with (generation.parent / "sweep-pressure").open("wb") as pressure:
-            pressure.truncate(2 * 1024**3)
-        evictable.mkdir(parents=True)
-        manifest = evictable / "manifest"
-        manifest.touch()
-        os.utime(manifest, (1, 1))
-        with (evictable / "sweep-pressure").open("wb") as pressure:
-            pressure.truncate(2 * 1024**3)
+        sweep.stage_pressure()
         worker.sweep = sweep
         call(pins, unrelated, "find")
         assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]

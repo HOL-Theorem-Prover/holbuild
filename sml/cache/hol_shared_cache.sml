@@ -1175,7 +1175,7 @@ fun require_ready_holdir check path =
     val _ = if size key = 64 andalso CharVector.all Char.isHexDigit key andalso
                FS.fullPath (holdir_for_key key) = holdir then () else unavailable ()
     val ready = require_ready_key_using (hold_usage_lease_checking check) key unavailable
-  in if FS.fullPath ready = holdir then holdir else unavailable () end
+  in if FS.fullPath ready = holdir then {physical = holdir, discovery = ready} else unavailable () end
   handle OS.SysErr _ => die "HOL toolchain is not ready in this cache"
 
 fun with_toolchain_lock k f =

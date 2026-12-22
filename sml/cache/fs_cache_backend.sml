@@ -520,7 +520,7 @@ fun read_binary path =
      handle e => (BinIO.closeIn input; raise e)
   end
 
-fun write_binary path bytes =
+fun write_binary_using install path bytes =
   let
     val _ = ensure_parent path
     val tmp = temp_near path
@@ -530,16 +530,19 @@ fun write_binary path bytes =
   in
     (HolbuildBoundedOutput.binary (output, bytes);
      BinIO.closeOut output;
-     rename_replace {old = tmp, new = path})
+     install {old = tmp, new = path})
     handle e => (close_output (); remove_file tmp; raise e)
   end
 
-(* dst is a local filesystem path where the caller wants the blob materialized. *)
-fun fetch_blob cache {hash, dst} =
+local
+exception BlobMismatch
+
+fun fetch_blob_using install cache {hash, dst} =
   let
     val blob = blob_path cache hash
     fun hit () = (Stats.local_hits Stats.Blob 1; HolbuildCacheBackend.Hit)
-    fun mismatch () = (remove_file dst; HolbuildCacheBackend.Corrupt ("cache blob SHA256 mismatch: " ^ hash))
+    fun checked_install (paths as {old, ...}) =
+      if file_hash_matches old hash then Stats.timed Stats.Place (fn () => install paths) else raise BlobMismatch
   in
     if not (path_exists blob) then HolbuildCacheBackend.Miss
     else if FS.fileSize blob < memory_copy_limit () then
@@ -547,16 +550,45 @@ fun fetch_blob cache {hash, dst} =
       let val bytes = read_binary blob
       in
         if Stats.timed Stats.Hash (fn () => HolbuildHash.string_sha256 (Byte.bytesToString bytes)) = hash
-        then (Stats.timed Stats.Place (fn () => write_binary dst bytes); hit ())
-        else mismatch ()
+        then (Stats.timed Stats.Place (fn () => write_binary_using install dst bytes); hit ())
+        else raise BlobMismatch
       end
     else
-      (* Hashing the copy alone checks the cached blob as well. *)
-      (Stats.timed Stats.Place (fn () => link_or_copy {src = blob, dst = dst});
-       if file_hash_matches dst hash then hit () else mismatch ())
+      (copy_binary_using (Stats.timed Stats.Place) checked_install blob dst; hit ())
   end
-  handle Error msg => HolbuildCacheBackend.Corrupt msg
+  handle BlobMismatch => raise BlobMismatch
+       | Error msg => HolbuildCacheBackend.Corrupt msg
        | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
+
+in
+fun fetch_blob cache (request as {hash, dst}) =
+  fetch_blob_using rename_replace cache request
+  handle BlobMismatch =>
+    (remove_file dst; HolbuildCacheBackend.Corrupt ("cache blob SHA256 mismatch: " ^ hash))
+
+fun with_staged_blobs cache requests install =
+  let
+    val staged = ref []
+    fun stage request =
+      let fun keep {old, ...} = staged := (request, old) :: !staged
+      in fetch_blob_using keep cache request = HolbuildCacheBackend.Hit
+         handle BlobMismatch => false
+      end
+    fun place (request as {dst, ...}) =
+      let
+        fun move [] = raise Error ("no staged copy for " ^ dst)
+          | move ((pending, path) :: rest) =
+              if pending = request then
+                (Stats.timed Stats.Place (fn () => rename_replace {old = path, new = dst}); rest)
+              else (pending, path) :: move rest
+      in staged := move (!staged) end
+    fun clean () = List.app (remove_file o #2) (!staged)
+    fun run () =
+      if List.all stage requests then (staged := rev (!staged); SOME (install place)) else NONE
+  in
+    (run () before clean ()) handle e => (clean (); raise e)
+  end
+end
 
 fun restore_blob cache (request as {hash, dst}) =
   let

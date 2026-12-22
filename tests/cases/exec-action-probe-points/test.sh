@@ -291,6 +291,9 @@ struct
       fun found () = emit {checked = false, text = "ACCEPT_TAC TRUTH"}
     in case arguments of
         "find" => found ()
+      | "write-input" =>
+          let val output = TextIO.openOut "files/input.save"
+          in TextIO.output (output, "changed"); TextIO.closeOut output; found () end
       | "wait" => (found (); OS.Process.sleep (Time.fromSeconds 30))
       | "exit" => (TextIO.output (TextIO.stdErr, "fixture child failed\n");
                    TextIO.flushOut TextIO.stdErr; OS.Process.exit OS.Process.failure)

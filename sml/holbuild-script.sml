@@ -213,6 +213,7 @@ use "sml/cli/project_context.sml";
 use "sml/cli/library_warnings.sml";
 use "sml/cli/theory_cone.sml";
 use "sml/cli/plan_deps.sml";
+use "sml/cli/descriptor_dependencies.sml";
 use "sml/cli/machine_plan.sml";
 use "sml/cli/build.sml";
 use "sml/cli/theory_control.sml";

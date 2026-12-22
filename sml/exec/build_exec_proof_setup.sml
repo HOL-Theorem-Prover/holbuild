@@ -867,15 +867,17 @@ fun remember_output_digests project toolchain_key plan nodes =
     digests
   end
 
-fun render_deps_output_key deps digest =
+fun deps_output_key_for key_of deps digest =
   let
-    fun line dep = Option.map (fn hash => HolbuildBuildPlan.key dep ^ " " ^ hash) (digest dep)
+    fun line dep = Option.map (fn hash => key_of dep ^ " " ^ hash) (digest dep)
     val lines = map line deps
   in
     if List.all Option.isSome lines then
       SOME (HolbuildToolchain.hash_text (KV.render ("holbuild-deps-output-v1" :: map valOf lines)))
     else NONE
   end
+
+fun render_deps_output_key deps digest = deps_output_key_for HolbuildBuildPlan.key deps digest
 
 fun deps_output_key_with fresh plan node =
   let

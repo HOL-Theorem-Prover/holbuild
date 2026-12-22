@@ -534,24 +534,53 @@ fun action_failed failure msg = ActionFailed (classify_failure failure msg)
    names is evicted on its own when least recently used
    (local_cache_families).  The spec names each blob, so its read is
    required (HolbuildRemoteCache.required). *)
-fun fetch_spec_blob_from remote {hash, dst} =
+local
+fun stage_spec_blob local_fetch keep remote (request as {hash, dst}) =
   let
     val cache = Cache.cache_root ()
     fun missing () = raise ActionFailed (InputMissing ["blob " ^ hash], "blob " ^ hash ^ " is not in the cache")
     fun fetch_remote remote =
       case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_unlisted_blob remote {hash = hash, dst = dst}) of
           HolbuildCacheBackend.Hit =>
-            (case HolbuildCache.publish_blob cache {hash = hash, src = dst} of
+            (case keep cache {hash = hash, src = dst} of
                  HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep blob " ^ hash ^ ": " ^ msg)
                | _ => ())
         | HolbuildCacheBackend.Miss => missing ()
         | HolbuildCacheBackend.Corrupt msg => raise action_failed InternalFailure ("cannot fetch blob " ^ hash ^ ": " ^ msg)
   in
-    Base.ensure_parent dst;
-    case HolbuildCache.fetch_blob cache {hash = hash, dst = dst} of
+    case local_fetch cache request of
         HolbuildCacheBackend.Hit => HolbuildCache.touch (HolbuildCache.blob_path cache hash)
       | _ => (case remote of SOME cache => fetch_remote cache | NONE => missing ())
   end
+
+fun keep_verified_call_blob cache {hash, src} =
+  let
+    val tmp = HolbuildTempPath.near (HolbuildCache.blob_path cache hash) ".tmp"
+    fun copy () =
+      Stats.timed Stats.Hash (fn () =>
+        HolbuildFileUtil.checked_regular_sha256 (fn () => ()) {source = src, copy_to = SOME tmp}) = hash
+    fun keep () =
+      (Base.ensure_parent tmp;
+       if copy () then
+         HolbuildFSCacheBackend.consume_verified_blob (HolbuildCache.filesystem_cache cache) {hash = hash, src = tmp}
+       else HolbuildCacheBackend.Conflict ("copied blob SHA256 mismatch: " ^ hash))
+    fun remove () = Base.remove_file tmp
+  in
+    (keep () before remove ()) handle e => (remove (); raise e)
+  end
+  handle e as OS.SysErr _ => HolbuildCacheBackend.Conflict (General.exnMessage e)
+       | e as IO.Io _ => HolbuildCacheBackend.Conflict (General.exnMessage e)
+
+in
+
+fun fetch_spec_blob_from remote (request as {dst, ...}) =
+  (Base.ensure_parent dst;
+   stage_spec_blob HolbuildCache.fetch_blob HolbuildCache.publish_blob remote request)
+
+fun restore_spec_blob remote request =
+  stage_spec_blob HolbuildCache.restore_blob keep_verified_call_blob (SOME remote) request
+
+end
 
 (* The text of blob HASH, as fetch_spec_blob would leave it at DST: read
    once from the local cache when it holds it intact, without writing DST. *)
@@ -601,20 +630,20 @@ fun with_portable_entry cache key restore =
            handle Cache.NonportableTheorySml msg => raise missing msg
   end
 
-fun restore_spec_theory_from preferred remote {files, named} resolver
+exception NeedsRemote
+
+fun restore_spec_theory_from local_only preferred remote {files, named} resolver
                               {key, subject, stem, extra_outputs, requested_timeout} =
   let
     val cache = Cache.cache_root ()
-    fun restore revalidate check =
+    val stem_path = Base.in_root files stem
+    val outputs = {sig_path = stem_path ^ ".sig", sml_path = stem_path ^ ".sml", data_path = stem_path ^ ".dat"}
+    fun extra_dst decl =
+      if escapes decl then raise Base.Error ("cache entry " ^ key ^ " has an extra output outside the action root: " ^ decl)
+      else Base.in_root files (Base.normalize_path (String.concatWith "/" [".holbuild/action-extra", key, decl]))
+    fun install entry check fetch_blob fetch_text =
       let
-        val hint = if revalidate then NONE else Option.mapPartial (fn cache => Option.map (fn text => (cache, text)) preferred) remote
-        val entry =
-          Cache.checked_cache_entry_with hint false
-            {root = cache, input_key = key, subject = subject,
-             expected_extra_outputs = extra_outputs,
-             requested_timeout = requested_timeout, require_trace = false}
         val manifest_text = #manifest_text entry
-        val stem_path = Base.in_root files stem
         val written = ref {parents = [] : string list, mldeps = [] : string list}
         fun write_manifests metadata =
           let val {ui, uo} = theory_interfaces named resolver stem metadata
@@ -627,20 +656,16 @@ fun restore_spec_theory_from preferred remote {files, named} resolver
         val {sml_text, ...} =
           check manifest_text (fn () =>
             Cache.install_cache_entry
-            {theory_blob = fn hash => fn dst => fetch_spec_blob_from remote {hash = hash, dst = dst},
-             sml_text = fn hash => fn dst => fetch_spec_text_from remote {hash = hash, dst = dst},
+            {theory_blob = fn hash => fn dst => fetch_blob {hash = hash, dst = dst},
+             sml_text = fn hash => fn dst => fetch_text {hash = hash, dst = dst},
              object = fn path => Stats.timed Stats.Place (fn () => Base.place_root_object path),
              (* The fetches refreshed every blob the entry names. *)
              refresh = fn () => HolbuildCache.touch (HolbuildCache.action_manifest cache key)}
             key subject entry
-            {outputs = {sig_path = stem_path ^ ".sig", sml_path = stem_path ^ ".sml", data_path = stem_path ^ ".dat"},
+            {outputs = outputs,
              (* Apart from the sources, so a restored output never replaces an
                 input the action fetched by its hash; the build reads none. *)
-             install_extra = fn (decl, hash) =>
-               if escapes decl then raise Base.Error ("cache entry " ^ key ^ " has an extra output outside the action root: " ^ decl)
-               else
-                 let val path = String.concatWith "/" [".holbuild/action-extra", key, decl]
-                 in fetch_spec_blob_from remote {hash = hash, dst = Base.in_root files (Base.normalize_path path)} end,
+             install_extra = fn (decl, hash) => fetch_blob {hash = hash, dst = extra_dst decl},
              write_manifests = write_manifests}
             handle e as ActionFailed (InputMissing _, _) =>
               (ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.BlobMissing key manifest_text);
@@ -650,11 +675,47 @@ fun restore_spec_theory_from preferred remote {files, named} resolver
         {manifest_text = manifest_text, metadata = !written,
          sig_hash = sig_hash, sml_hash = sml_hash, sml_text = sml_text}
       end
+    fun restore revalidate check =
+      let
+        val hint = if revalidate then NONE else Option.mapPartial (fn cache => Option.map (fn text => (cache, text)) preferred) remote
+        val entry =
+          Cache.checked_cache_entry_with hint false
+            {root = cache, input_key = key, subject = subject,
+             expected_extra_outputs = extra_outputs,
+             requested_timeout = requested_timeout, require_trace = false}
+      in install entry check (fetch_spec_blob_from remote) (fetch_spec_text_from remote) end
+    fun restore_local () =
+      let
+        fun defer _ = raise NeedsRemote
+        val text =
+          case HolbuildCache.get_action cache key of
+              SOME text => if Manifest.retired_theory_manifest key text then raise NeedsRemote else text
+            | NONE => raise NeedsRemote
+        val entry = Cache.validated_cache_entry false
+          {input_key = key, expected_extra_outputs = extra_outputs,
+           requested_timeout = requested_timeout, require_trace = false} text
+          handle Base.Error _ => raise NeedsRemote
+        val {dat_hash, sig_hash, sml_hash, trace_hash, extra_hashes, ...} = #blobs entry
+        val sml_text = fetch_spec_text_using defer {hash = sml_hash, dst = #sml_path outputs}
+        val blobs = [{hash = dat_hash, dst = #data_path outputs}, {hash = sig_hash, dst = #sig_path outputs}] @
+          (case trace_hash of NONE => [] | SOME hash => [{hash = hash, dst = stem_path ^ ".tr.gz"}]) @
+          (map (fn (decl, hash) => {hash = hash, dst = extra_dst decl}) extra_hashes
+           handle Base.Error _ => raise NeedsRemote)
+        fun check _ f = f () handle Cache.NonportableTheorySml _ => raise NeedsRemote
+        fun install_staged place =
+          install entry check
+            (fn request => (place request; HolbuildCache.touch (HolbuildCache.blob_path cache (#hash request))))
+            (fn _ => sml_text)
+      in
+        case HolbuildFSCacheBackend.with_staged_blobs (HolbuildFSCacheBackend.filesystem cache) blobs install_staged of
+            SOME result => result
+          | NONE => raise NeedsRemote
+      end
   in
-    with_portable_entry cache key restore
+    if local_only then restore_local () else with_portable_entry cache key restore
   end
 
-fun restore_spec_theory_using preferred remote = restore_spec_theory_from preferred (SOME remote)
+fun restore_spec_theory_using preferred remote = restore_spec_theory_from false preferred (SOME remote)
 
 val restore_spec_theory_in = restore_spec_theory_using NONE
 
@@ -878,6 +939,7 @@ fun remove_resident root (entry as (_, kind)) =
 fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scratch files (spec : spec_deps) direct mode =
   let
     val light_remote_miss_width = 16
+    val install_remote_miss_width = 16
     val count_step = hydrate_step
     fun trace_step name f = if trace then HolbuildStatus.edit_check_timed name f else f ()
     fun hydrate_step name f = trace_step name (fn () => count_step name f)
@@ -976,12 +1038,12 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
     fun remove_old {stem, ...} =
       let val path = Base.in_root root stem
       in Option.app (fn entry => remove_resident root (path, entry)) (Resident.find resident path) end
-    fun install hint {target, stem, key} =
+    fun install hint local_only {target, stem, key} =
       let
         val path = Base.in_root root stem
         val _ = Base.ensure_parent path
         val {manifest_text = source_text, metadata = metadata as {parents, mldeps}, sig_hash, sml_hash, sml_text} =
-          restore_spec_theory_from (hint key) remote {files = root, named = root} resolver
+          restore_spec_theory_from local_only (hint key) remote {files = root, named = root} resolver
             {key = key, subject = target, stem = stem, extra_outputs = NONE, requested_timeout = NONE}
         val hashes =
           [sig_hash, sml_hash, manifest_hash [stem ^ ".sig"], manifest_hash (uo_lines stem metadata)]
@@ -1018,6 +1080,18 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
               raise ActionFailed (InputMissing (List.concat (map #1 found)),
                                   if null rest then msg else msg ^ " (and " ^ Int.toString (length rest) ^ " more)")
       end
+    fun restore_local_then_remote width work restore indexed =
+      let
+        val pending = Array.array (length indexed, NONE)
+        fun read_local (item as (i, _)) =
+          restore (fn dep => work true dep handle NeedsRemote => Array.update (pending, i, SOME item)) item
+        val _ = Scheduling.transfer_all read_local indexed
+        val misses = Array.foldr (fn (SOME item, rest) => item :: rest | (NONE, rest) => rest) [] pending
+        (* Required reads on a ring can fork their own replica probes. *)
+        val wide = not (null misses) andalso HolbuildRemoteCacheConfig.uses_libcurl () andalso
+          (case remote of SOME cache => HolbuildRemoteCache.fixed_single_node cache | NONE => false)
+        val transfer = if wide then ProofSetup.parallel_all width else Scheduling.transfer_all
+      in transfer (restore (work false)) misses end
     fun stale_deps () =
       hydrate_step "hydcheck" (fn () =>
         let
@@ -1057,7 +1131,7 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
         hydrate_count "hydinstn" (length stale);
         hydrate_step "hydinst" (fn () =>
           (List.app (restorable remove_old) stale;
-           restorable_all (fn restore => Scheduling.transfer_all (restore (install hint))) stale))
+           restorable_all (restore_local_then_remote install_remote_miss_width (install hint)) stale))
       end
     (* The dependencies whose .dat doesn't fit their parents', from the records. *)
     fun misfits () =
@@ -1088,7 +1162,6 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
         val unknown = ref false
         val hints = ref (Binarymap.mkDict String.compare)
         val hints_lock = Mutex.mutex ()
-        exception NeedsRemote
         fun remember key text reason =
           (Mutex.lock hints_lock;
            hints := Binarymap.insert (!hints, key, {text = text, reason = reason});
@@ -1156,24 +1229,7 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
                     Option.app (remember key source_text) remote_reason
                   end
           end end)
-        fun read_records restore indexed =
-          let
-            val pending = Array.array (length indexed, NONE)
-            (* Defer retirement and revalidation with the fetch so they see
-               the entry current when the remote pass starts. *)
-            fun read_local (item as (i, _)) =
-              restore (fn dep => record true dep handle NeedsRemote => Array.update (pending, i, SOME item)) item
-            val _ = Scheduling.transfer_all read_local indexed
-            val misses = Array.foldr (fn (SOME item, rest) => item :: rest | (NONE, rest) => rest) [] pending
-            (* Required reads on a ring can fork their own replica probes. *)
-            val wide = not (null misses) andalso HolbuildRemoteCacheConfig.uses_libcurl () andalso
-              (case remote of SOME cache => HolbuildRemoteCache.fixed_single_node cache | NONE => false)
-            val transfer =
-              if wide
-              then ProofSetup.parallel_all light_remote_miss_width
-              else Scheduling.transfer_all
-          in transfer (restore (record false)) misses end
-        fun walk_records () = restorable_all read_records stale
+        fun walk_records () = restorable_all (restore_local_then_remote light_remote_miss_width record) stale
       in
         hydrate_count "hydlightn" (length stale);
         hydrate_step "hydforget" (fn () =>

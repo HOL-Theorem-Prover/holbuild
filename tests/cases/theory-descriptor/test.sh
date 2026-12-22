@@ -10,14 +10,90 @@ export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 tmp=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
 write_simple_project "$tmp/project" theory-descriptor
+write_simple_project "$tmp/hol-source" hol-source
+mkdir -p "$tmp/hol-source/shims"
+cat >> "$tmp/hol-source/holproject.toml" <<'TOML'
+
+[dependencies.holexamples]
+from = "hol"
+path = "."
+manifest = "shims/holexamples.toml"
+
+[actions.HolSourceTheory]
+loads = ["HolAlias"]
+TOML
+cat > "$tmp/hol-source/shims/holexamples.toml" <<'TOML'
+[holbuild]
+minimum_version = "0.10.0"
+
+[project]
+name = "holexamples"
+
+[build]
+members = ["examples/countchars"]
+TOML
+cat > "$tmp/hol-source/src/HolSourceScript.sml" <<'SML'
+Theory HolSource
+Ancestors countchars
+Libs sortingLib
+
+Theorem truth: T
+Proof
+  simp[]
+QED
+SML
+write_simple_project "$tmp/git-input" git-input
+write_simple_project "$tmp/git-project" git-project
+printf '%s\n' fixture > "$tmp/git-input/src/value.txt"
+cat > "$tmp/git-project/src/GitScript.sml" <<'SML'
+Theory Git
+Ancestors bool
+
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["../.holbuild/src/git-input/src/value.txt"];
+val _ = TextIO.closeIn (TextIO.openIn "../.holbuild/src/git-input/src/value.txt");
+
+Theorem point: T /\ T
+Proof
+  conj_tac
+  >- simp[]
+  >- cheat
+QED
+SML
+git_rev=$(init_git_repo "$tmp/git-input")
+cat >> "$tmp/git-project/holproject.toml" <<TOML
+
+[dependencies.git-input]
+git = "$tmp/git-input"
+rev = "$git_rev"
+TOML
 link_hol_toolchain_cache "$tmp/cache"
 cd "$tmp/project"
 
 write_action_theorem "$PWD" Parent "bool" parent_true "simp[]"
+cat >> src/ParentScript.sml <<'SML'
+
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["parent.txt"];
+val _ = let val out = TextIO.openOut "parent.txt"
+        in TextIO.output (out, "parent output\n"); TextIO.closeOut out end;
+SML
+cat > src/LocalLib.sig <<'SML'
+signature LocalLib = sig val used : bool end
+SML
 mkdir data
 printf '%s\n' fixture > data/value
+printf '%s\n' library-input > data/library-value
+mkdir -p src/library-dir src/library-glob
+printf '%s\n' directory-member > src/library-dir/seed
+printf '%s\n' glob-member > src/library-glob/seed.txt
 cat > src/LocalLib.sml <<'SML'
-structure LocalLib = struct val used = true end
+structure LocalLib :> LocalLib = struct
+  fun holbuild_extra_deps (_ : string list) = ();
+  val _ = holbuild_extra_deps ["../data/library-value", "library-dir", "library-glob/*.txt"];
+  val _ = ParentTheory.parent_true;
+  val used = true
+end
 SML
 mkdir -p src/generated
 printf '%s\n' 'structure OffGraph = struct end' > src/generated/OffGraph.sml
@@ -38,6 +114,11 @@ Libs LocalLib
 fun holbuild_extra_deps (_ : string list) = ();
 val _ = holbuild_extra_deps ["../data/value"];
 val true = LocalLib.used;
+val _ = case OS.Process.getEnv "HOLBUILD_TEST_COLD_CANCEL_FIFO" of
+    SOME path => TextIO.closeIn (TextIO.openIn path)
+  | NONE => ();
+val _ = if OS.Process.getEnv "HOLBUILD_TEST_FAIL_COLD_REBUILD" = SOME "1"
+        then raise Fail "forced cold rebuild failure" else ();
 val delayed_load = load;
 fun slow tac goal = (OS.Process.sleep (Time.fromMilliseconds 50); tac goal);
 val _ = TextIO.closeIn (TextIO.openIn "../data/value");
@@ -63,11 +144,13 @@ SML
 holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol)
 "$HOLBUILD_BIN" --cache-dir "$tmp/cache" build ParentTheory
 python3 - "$HOLBUILD_BIN" "$tmp" "$holdir" <<'PY'
+import fcntl
 import hashlib
 import json
 from machine_plan import load_plan
 import os
 import shutil
+import select
 import subprocess
 import sys
 import time
@@ -80,16 +163,21 @@ descriptor = work / "descriptor"
 session = work / "session"
 source = Path("src/TargetScript.sml")
 base = [binary, "--cache-dir", str(cache)]
-common = ["run-theory", "--holdir", holdir, "--event-fd", "1", "--session-checkpoints", str(session)]
+common = ["run-theory", "--event-fd", "1", "--session-checkpoints", str(session)]
 
 
-def command(node, *args, cache_dir=cache):
+def command(node, *args, cache_dir=cache, run_holdir=holdir):
     descriptor.write_text(node["descriptor"])
-    return [binary, "--cache-dir", str(cache_dir), *common, "--descriptor", str(descriptor), *args]
+    return [binary, "--cache-dir", str(cache_dir), *common, "--holdir", run_holdir, "--descriptor", str(descriptor), *args]
 
 
-def run_saved(node, *args, cone_path=None, cache_dir=cache, cwd=None):
-    result = subprocess.run(command(node, "--cone-index", str(cone_path or cone), *args, cache_dir=cache_dir),
+def run_saved(node, *args, cone_path=None, cone_receipt=None, cache_dir=cache, cwd=None):
+    if cone_receipt is None:
+        cone_flags = ["--cone-index", str(cone_path or cone)]
+    else:
+        cone_flags = ["--cone-index-dir", str(Path(cone_receipt["path"]).parent),
+                      "--deps-output-key", cone_receipt["deps_output_key"]]
+    result = subprocess.run(command(node, *cone_flags, *args, cache_dir=cache_dir),
                             text=True, capture_output=True, timeout=60, cwd=cwd or minimal)
     return result.returncode, [json.loads(line) for line in result.stdout.splitlines()], result.stderr
 
@@ -106,8 +194,8 @@ def plan(*flags, target="TargetTheory"):
     return next(node for node in plan_document(*flags)["nodes"] if node["id"] == target)
 
 
-def run_full(node, *args, expected=0):
-    result = subprocess.run(command(node, *args), capture_output=True, text=True, timeout=60)
+def run_full(node, *args, expected=0, cwd=None):
+    result = subprocess.run(command(node, *args), capture_output=True, text=True, timeout=60, cwd=cwd)
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == expected, (events, result.stderr)
     return events
@@ -123,7 +211,10 @@ def loaded_heap(events):
 
 original_text = source.read_text()
 handoff = work / "target.handoff"
-original_plan = plan_document("--plan-out", str(handoff))
+load_index = work / "load-index"
+deps_file = work / "plan-deps"
+original_plan = plan_document("--plan-out", str(handoff), "--load-index-out", str(load_index),
+                              "--plan-deps-out", str(deps_file))
 original = next(node for node in original_plan["nodes"] if node["target"])
 cone_root = work / "cones"
 parent_descriptor = plan(target="ParentTheory")
@@ -143,6 +234,127 @@ parent, = [entry for entry in output["cutoff"]["dat_parents"] if entry["name"] =
 assert (cone / "parents/Parent").read_text() == parent["digest"]
 cone_stamp = (cone / "keys").stat().st_mtime_ns
 
+cold_root = work / "cold"
+for leaf in (source, Path("data/value"), Path("data/library-value"), Path("src/LocalLib.sig"), Path("src/LocalLib.sml"),
+             Path("src/library-dir/seed"), Path("src/library-glob/seed.txt")):
+    dest = cold_root / leaf
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(leaf.read_bytes())
+cold_cones = work / "cold-cones"
+cold_flags = ["--cone-index-dir", str(cold_cones), "--plan-deps-key", original_plan["plan_deps_key"]]
+
+
+def run_cold(node, *args, expected=0, flags=cold_flags, cwd=cold_root, cache_dir=cache, run_holdir=holdir, env=None):
+    result = subprocess.run(command(node, *flags, *args, cache_dir=cache_dir, run_holdir=run_holdir),
+                            cwd=cwd, capture_output=True, text=True, timeout=60, env=env)
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert result.returncode == expected, (events, result.stderr)
+    return events
+
+
+library_input = cold_root / "data/library-value"
+library_input.write_text("changed library input\n")
+rejected = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
+                    "--write-cone-index", expected=3)
+assert rejected[-1]["reason"] == "invalid_descriptor", rejected
+assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
+library_input.write_bytes(Path("data/library-value").read_bytes())
+
+for added in (cold_root / "src/library-dir/added", cold_root / "src/library-glob/added.txt"):
+    added.write_text("new matching input\n")
+    rejected = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
+                        "--write-cone-index", expected=3)
+    assert rejected[-1]["reason"] == "invalid_descriptor", rejected
+    assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
+    added.unlink()
+
+cold = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
+                "--write-cone-index", "--force=theory")
+cold_receipt = emitted_cone(cold)
+assert cold_receipt["deps_output_key"] == receipt["deps_output_key"], (cold, initial)
+assert cold[-1]["cutoff"] == output["cutoff"] and cold[-1]["manifest_sha256"] == output["manifest_sha256"]
+assert loaded_heap(cold) == loaded_heap(initial)
+assert (cold_root / "src/parent.txt").read_text() == "parent output\n"
+
+relocated_root = work / "relocated-cold"
+shutil.copytree(cold_root, relocated_root, symlinks=True)
+relocated = run_cold(original, cwd=relocated_root)
+assert relocated[-1]["manifest_sha256"] == cold[-1]["manifest_sha256"]
+assert (relocated_root / "src/parent.txt").read_text() == "parent output\n"
+assert (cold_root / "src/parent.txt").read_text() == "parent output\n"
+assert (cold_cones / "plan-deps" / original_plan["plan_deps_key"]).read_bytes() == deps_file.read_bytes()
+for file in cone.rglob("*"):
+    if file.is_file():
+        assert (Path(cold_receipt["path"]) / file.relative_to(cone)).read_bytes() == file.read_bytes()
+for file in (cold_root / ".holbuild/obj").rglob("*"):
+    if file.is_file() and file.suffix in (".dat", ".sig", ".sml", ".ui", ".uo"):
+        expected = Path.cwd() / file.relative_to(cold_root)
+        assert file.read_bytes().replace(bytes(cold_root), bytes(Path.cwd())) == expected.read_bytes(), file
+assert run_cold(original)[-1]["manifest_sha256"] == output["manifest_sha256"]
+assert not list((cold_root / ".holbuild/checkpoints").rglob("*.save"))
+
+missing_output = original_text + '\nfun holbuild_extra_outputs (_ : string list) = ();\nval _ = holbuild_extra_outputs ["unwritten.txt"];\n'
+source.write_text(missing_output)
+(cold_root / source).write_text(missing_output)
+missing_table = work / "missing-output-deps"
+missing_loads = work / "missing-output-loads"
+missing_plan = plan_document("--plan-deps-out", str(missing_table), "--load-index-out", str(missing_loads))
+missing_node = next(node for node in missing_plan["nodes"] if node["target"])
+missing_flags = ["--cone-index-dir", str(cold_cones), "--plan-deps-key", missing_plan["plan_deps_key"]]
+missing = run_cold(missing_node, "--plan-deps", str(missing_table), "--load-index", str(missing_loads),
+                   "--force=theory", "--session-checkpoints", str(work / "missing-output-session"),
+                   flags=missing_flags, expected=1)
+assert missing[-1]["kind"] == "proof" and "did not produce declared extra output" in missing[-1]["detail"], missing
+code, events, log = run_saved(missing_node, "--session-checkpoints", str(work / "missing-output-session"),
+                              "--load-index", str(missing_loads), cone_receipt=cold_receipt, cwd=cold_root)
+assert code == 1 and events[-2]["type"] == "verdict" and events[-2]["ok"], (events, log)
+assert events[-1]["kind"] == "proof" and "did not produce declared extra output" in events[-1]["detail"], events
+source.write_text(original_text)
+(cold_root / source).write_text(original_text)
+
+fresh_cache = work / "cold-cache"
+fresh_cache.mkdir()
+(fresh_cache / "hol-toolchains").symlink_to(cache / "hol-toolchains", target_is_directory=True)
+for directory in ("actions", "blobs", "toolchain-trust"):
+    shutil.copytree(cache / directory, fresh_cache / directory)
+partial_root = work / "partial-target"
+shutil.copytree(cold_root / "src", partial_root / "src")
+shutil.copytree(cold_root / "data", partial_root / "data")
+partial_session = work / "partial-session"
+hit_timing = work / "cache-hit-timing"
+hit_timing.touch()
+timing_env = {**os.environ, "HOLBUILD_TIMING_LOG": str(hit_timing), "HOLBUILD_TIMING_DETAIL": "1"}
+hit = run_cold(original, "--session-checkpoints", str(partial_session), cwd=partial_root,
+               cache_dir=fresh_cache, env=timing_env)
+assert hit[-1]["manifest_sha256"] == output["manifest_sha256"], hit
+assert "name=run-theory.descriptor.analysis\t" not in hit_timing.read_text()
+
+fresh_session = work / "cold-session"
+captured = run_cold(original, "--session-checkpoints", str(fresh_session),
+                    "--edit-base-sha", digest(original_text), "--first-changed-byte", "0",
+                    cache_dir=fresh_cache, env=timing_env)
+assert captured[-1]["manifest_sha256"] == output["manifest_sha256"]
+assert "name=run-theory.descriptor.analysis\t" in hit_timing.read_text()
+assert list((fresh_cache / "checkpoint-store").glob("probe-deps-*/deps_loaded.save"))
+assert list(fresh_session.glob("checkpoint-store/checked-index.lease/*/current"))
+code, events, log = run_saved(original, "--session-checkpoints", str(fresh_session),
+                              "--first-changed-byte", "0", cone_receipt=cold_receipt,
+                              cache_dir=fresh_cache, cwd=cold_root)
+assert code == 0 and events[-1]["manifest_sha256"] == output["manifest_sha256"], (events, log)
+
+# An install can fail after writing Theory.sml and Theory.dat. A failed
+# fallback must not leave either those files or the previous load manifests.
+target_files = list((partial_root / ".holbuild/obj").rglob("TargetTheory.*"))
+target_files += list((partial_root / ".holbuild/obj").rglob("TargetScript.uo"))
+assert {".sig", ".sml", ".dat", ".ui", ".uo"} <= {path.suffix for path in target_files}, target_files
+(fresh_cache / "blobs" / output["cutoff"]["sig_sha256"]).unlink()
+failed_restore = run_cold(original, "--session-checkpoints", str(partial_session), cwd=partial_root,
+                          cache_dir=fresh_cache, expected=1,
+                          env={**os.environ, "HOLBUILD_TEST_FAIL_COLD_REBUILD": "1"})
+assert failed_restore[-1]["kind"] == "proof", failed_restore
+assert not any(path.exists() for path in target_files), target_files
+
+
 edited_text = original_text.replace("Theorem last: T\nProof\n  slow (simp[])",
                                     "Theorem last: T\nProof\n  slow (ACCEPT_TAC TRUTH)")
 assert edited_text != original_text
@@ -159,7 +371,7 @@ records = {record["key"]: record for record in original_plan["records"]}
 target_record = records[original["key"]]
 base_slice = {name: original_plan[name] for name in (
     "api_version", "minimum_version", "request", "toolchain", "pipeline_switch",
-    "slice_compatible", "config_environment",
+    "slice_compatible", "config_environment", "plan_deps_key", "load_index_key",
 )}
 base_slice.update(
     changes=[{"kind": "modified", "path": str(source)}],
@@ -172,16 +384,23 @@ base_slice.update(
 slice_path = work / "base-slice.json"
 slice_path.write_text(json.dumps(base_slice))
 analysis_before = set((cache / "analysis").iterdir())
-delta = json.loads(subprocess.check_output([*base, "plan", "--json", "--base-slice", str(slice_path), "TargetTheory"],
-                                           cwd=minimal))
+delta_file = work / "target.delta"
+delta = json.loads(subprocess.check_output([*base, "plan", "--json", "--base-slice", str(slice_path),
+                                           "--plan-deps-delta-out", str(delta_file), "TargetTheory"], cwd=minimal))
 assert delta["nodes"] == [edited], delta
 analysis_entry, = set((cache / "analysis").iterdir()) - analysis_before
 os.utime(analysis_entry, ns=(0, 0))
-code, warm, log = run_saved(edited, "--edit-base-sha", digest(original_text))
+load_dir = cone_root / "loads"
+load_dir.rename(work / "original-loads")
+code, events, log = run_saved(edited, "--load-index", str(handoff), cone_receipt=receipt)
+assert code == 3 and events[0]["reason"] == "invalid_cone" and not load_dir.exists(), (events, log)
+code, warm, log = run_saved(edited, "--edit-base-sha", digest(original_text), "--load-index", str(load_index),
+                            "--plan-deps", str(work / "missing-table"), cone_receipt=receipt)
 assert code == 0 and [event["type"] for event in warm] == ["deps_loaded", "verdict", "outputs"], (warm, log)
 assert warm[1]["resume_kind"] == "context", warm
 assert analysis_entry.stat().st_mtime_ns > 0
 assert not list(minimal.rglob("ParentTheory.dat"))
+assert not (minimal / ".holbuild/src").exists()
 manifest = cache / "actions" / edited["input_key"] / "manifest"
 warm_manifest = manifest.read_bytes()
 manifest.unlink()
@@ -191,6 +410,12 @@ assert loaded_heap(full) == loaded_heap(warm) == loaded_heap(initial), (full, wa
 assert full[-1]["cutoff"]["dat_digest"] == output["cutoff"]["dat_digest"], full
 assert full[-1]["cutoff"] == warm[-1]["cutoff"]
 assert manifest.read_bytes() == warm_manifest
+(cold_root / source).write_text(edited_text)
+cold_delta = run_cold(delta["nodes"][0], "--plan-deps-delta", str(delta_file), "--write-cone-index", "--force=theory")
+assert emitted_cone(cold_delta) == cold_receipt and cold_delta[-1]["cutoff"] == full[-1]["cutoff"]
+assert cold_delta[-1]["manifest_sha256"] == full[-1]["manifest_sha256"]
+
+
 def target_artifacts(root):
     obj = root / ".holbuild/obj"
     paths = [*obj.rglob("TargetTheory.*"), *obj.rglob("TargetScript.uo")]
@@ -226,6 +451,28 @@ fallback(strict, "invalid_cone")
 rejected = run_full(strict, "--tactic-timeout", "1", expected=3)
 assert rejected[-1]["type"] == "failed"
 assert "missing cached dependency ParentTheory" in rejected[-1]["detail"], rejected
+
+strict_table = work / "strict-deps"
+strict_plan = plan_document("--tactic-timeout", "1", "--plan-deps-out", str(strict_table))
+strict_node = next(node for node in strict_plan["nodes"] if node["target"])
+strict_flags = ["--cone-index-dir", str(cold_cones), "--plan-deps-key", strict_plan["plan_deps_key"]]
+(cold_root / source).write_text(edited_text)
+timeouts = Path(cold_receipt["path"]) / "timeouts"
+certificates = {path.name for path in timeouts.iterdir()}
+strict_args = ["--plan-deps", str(strict_table), "--write-cone-index", "--force=theory"]
+rejected = run_cold(strict_node, *strict_args, flags=strict_flags, expected=3)
+assert rejected[-1]["type"] == "failed" and rejected[-1]["missing"], rejected
+before_relaxed = manifest.read_bytes()
+relaxed_cold = run_cold(strict_node, *strict_args, "--allow-cache-timeout-discrepancy", flags=strict_flags)
+assert emitted_cone(relaxed_cold)["deps_output_key"] == cold_receipt["deps_output_key"]
+assert {path.name for path in timeouts.iterdir()} == certificates
+fallback(strict_node, "invalid_cone", cone_receipt=cold_receipt)
+code, events, log = run_saved(strict_node, "--allow-cache-timeout-discrepancy",
+                              "--session-checkpoints", str(work / "relaxed-session"), cone_receipt=cold_receipt)
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+assert {path.name for path in timeouts.iterdir()} == certificates
+manifest.write_bytes(before_relaxed)
+
 
 relaxed = plan("--tactic-timeout", "3")
 assert relaxed["deps_key"] == edited["deps_key"]
@@ -402,10 +649,90 @@ with events_path.open("w") as sink, subprocess.Popen(
 events = [json.loads(line) for line in events_path.read_text().splitlines()]
 assert proc.returncode == 1 and [e["type"] for e in events] == ["deps_loaded", "verdict", "failed"], (events, log)
 
+# A saved point can resume against the dependency receipt from the relaxed
+# cold run, but that receipt must never certify the stricter timeout.
+marked_table = work / "strict-marked-deps"
+strict_marked_plan = plan_document("--probes-may-follow", "--tactic-timeout", "1",
+                                   "--plan-deps-out", str(marked_table))
+strict_marked = next(node for node in strict_marked_plan["nodes"] if node["target"])
+marked_flags = ["--cone-index-dir", str(cold_cones), "--plan-deps-key", strict_marked_plan["plan_deps_key"]]
+(cold_root / source).write_text(marked_failure)
+marked_cold = run_cold(strict_marked, "--plan-deps", str(marked_table), "--write-cone-index",
+                       "--force=theory", "--allow-cache-timeout-discrepancy", flags=marked_flags, expected=1)
+assert emitted_cone(marked_cold) == cold_receipt
+point = next(handle for event in marked_cold if event["type"] == "verdict"
+             for handle in event["probe_points"] if "\tstate=saved" in handle)
+relaxed_probe = work / "relaxed-probe.sml"
+relaxed_probe.write_text("val SOME _ = HolbuildProbePoints.saved_point ();\n")
+probe_flags = ["--probe-point", point, "--probe-script", str(relaxed_probe)]
+fallback(strict_marked, "invalid_cone", *probe_flags, cone_receipt=cold_receipt)
+code, events, log = run_saved(strict_marked, *probe_flags, "--allow-cache-timeout-discrepancy",
+                              cone_receipt=cold_receipt)
+assert code == 0 and [event["type"] for event in events] == ["verdict"] and events[0]["ok"], (events, log)
+assert {path.name for path in timeouts.iterdir()} == certificates
+
+probe_fifo = work / "probe-cancel"
+os.mkfifo(probe_fifo)
+probe_ready = work / "probe-ready"
+relaxed_probe.write_text(f'val _ = TextIO.closeOut (TextIO.openOut "{probe_ready}");\n'
+                         f'val _ = TextIO.closeIn (TextIO.openIn "{probe_fifo}");\n')
+with subprocess.Popen(command(strict_marked, *probe_flags, "--allow-cache-timeout-discrepancy",
+                              "--cone-index-dir", str(cold_cones), "--deps-output-key", cold_receipt["deps_output_key"],
+                              "--control-fd", "0"), cwd=minimal, stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+    try:
+        deadline = time.monotonic() + 30
+        while not probe_ready.is_file() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert probe_ready.is_file() and proc.poll() is None
+        stdout, stderr = proc.communicate('{"type": "cancel"}\n', timeout=30)
+        assert proc.returncode == 3 and [event["type"] for event in map(json.loads, stdout.splitlines())] == ["abandoned"], (stdout, stderr)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+
 failed_text = edited_text.replace("ACCEPT_TAC TRUTH", "NO_TAC")
 source.write_text(failed_text)
 (minimal / source).write_text(failed_text)
 failed_node = plan()
+failed_table = work / "failed-deps"
+failed_plan = plan_document("--plan-deps-out", str(failed_table))
+failed_flags = ["--cone-index-dir", str(cold_cones), "--plan-deps-key", failed_plan["plan_deps_key"]]
+(cold_root / source).write_text(failed_text)
+failed_cold = run_cold(failed_node, "--plan-deps", str(failed_table), "--force=theory",
+                       flags=failed_flags, expected=1)
+assert failed_cold[-1]["kind"] == "proof"
+assert not list((cold_root / ".holbuild").rglob("*.save"))
+(cold_root / source).write_text(original_text)
+fifo = work / "cold-cancel"
+os.mkfifo(fifo)
+shared_preloads = list((cache / "checkpoint-store").glob("probe-deps-*/deps_loaded.save"))
+assert shared_preloads
+with subprocess.Popen(command(original, *cold_flags, "--edit-base-sha", digest(original_text),
+                              "--first-changed-byte", "0", "--control-fd", "0"),
+                      cwd=cold_root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                      text=True, env={**os.environ, "HOLBUILD_TEST_COLD_CANCEL_FIFO": str(fifo)}) as proc:
+    try:
+        assert select.select([proc.stdout], [], [], 30)[0], "missing dependency-ready event"
+        ready = json.loads(proc.stdout.readline())
+        assert ready["type"] == "deps_loaded", ready
+        with (cold_root / ".holbuild/locks/project.lock").open("rb") as project_lock:
+            try:
+                fcntl.lockf(project_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("cold run must hold the exclusive project lock")
+        stdout, stderr = proc.communicate('{"type": "cancel"}\n', timeout=30)
+        assert proc.returncode == 3 and json.loads(stdout.splitlines()[-1])["type"] == "abandoned", (stdout, stderr)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+assert not list((cold_root / ".holbuild").rglob("*.save"))
+assert all(path.is_file() for path in shared_preloads)
+(cold_root / source).write_text(edited_text)
 code, events, log = run_saved(failed_node, "--edit-base-sha", digest(edited_text))
 assert code == 1 and events[-1]["kind"] == "proof", (events, log)
 
@@ -637,5 +964,160 @@ for failing_tactic in (
     verdict, = [event for event in events if event["type"] == "verdict"]
     failed, = [point for point in verdict["probe_points"] if "\tkind=failed\t" in point]
     assert verdict["failure"] == "proof" and "\tstate=none\t" in failed, events
+
+# The stronger warm run can replace an otherwise identical manifest whose
+# valid .dat uses different whitespace.
+source.write_text(edited_text)
+(minimal / source).write_text(edited_text)
+manifest = cache / "actions" / edited["input_key"] / "manifest"
+previous = manifest.read_text()
+dat, = [line for line in previous.splitlines() if line.startswith("blob dat ")]
+old_blob = (cache / "blobs" / dat.split()[2]).read_bytes() + b"\n"
+old_hash = hashlib.sha256(old_blob).hexdigest()
+(cache / "blobs" / old_hash).write_bytes(old_blob)
+manifest.write_text(previous.replace(dat, f"blob dat {old_hash}"))
+strict = plan("--tactic-timeout", "1")
+assert strict["input_key"] == edited["input_key"]
+run_full(plan("--tactic-timeout", "1", target="ParentTheory"), "--tactic-timeout", "1", "--force=theory")
+certified = run_full(plan("--check-only", "--tactic-timeout", "1"), "--check-only",
+                     "--tactic-timeout", "1", "--write-cone-index", str(cone_root))
+code, events, log = run_saved(strict, cone_receipt=emitted_cone(certified))
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+promoted = manifest.read_text()
+assert "proof-timeout=1.0\n" in promoted and dat in promoted.splitlines(), promoted
+assert events[-1]["manifest_sha256"] == digest(promoted)
+manifest.write_text(previous.replace(dat, f"blob dat {old_hash}"))
+strong = run_cold(strict_node, *strict_args, flags=strict_flags)
+assert strong[-1]["manifest_sha256"] == digest(promoted)
+assert manifest.read_text() == promoted
+
+hol_project = work / "hol-source"
+hol_cones = work / "hol-cones"
+hol_table = work / "hol-table"
+hol_loads = work / "hol-loads"
+hol_alias = Path("src/HolAlias.sml")
+(hol_project / hol_alias).symlink_to(Path(holdir) / "src/portableML/Inttab.sml")
+hol_manifest = hol_project / "holproject.toml"
+hol_manifest.write_text(hol_manifest.read_text().replace('members = ["src"]',
+                                                        'members = ["src", "src/HolAlias.sml"]'))
+subprocess.check_call([*base, "build", "HolSourceTheory"], cwd=hol_project)
+hol_plan = load_plan(subprocess.check_output(
+    [*base, "plan", "--json", "--plan-deps-out", str(hol_table), "--load-index-out", str(hol_loads),
+     "HolSourceTheory"], cwd=hol_project))
+assert b"$HOLDIR/" in hol_table.read_bytes()
+hol_target = next(node for node in hol_plan["nodes"] if node["target"])
+hol_full = run_full(hol_target, "--force=theory", "--write-cone-index", str(hol_cones), cwd=hol_project)
+hol_cold_root = work / "hol-cold"
+(hol_cold_root / "src").mkdir(parents=True)
+shutil.copyfile(hol_project / "src/HolSourceScript.sml", hol_cold_root / "src/HolSourceScript.sml")
+(hol_cold_root / hol_alias).symlink_to((hol_project / hol_alias).readlink())
+hol_cold_cones = work / "hol-cold-cones"
+hol_flags = ["--cone-index-dir", str(hol_cold_cones), "--plan-deps-key", hol_plan["plan_deps_key"]]
+hol_cold = run_cold(hol_target, "--plan-deps", str(hol_table), "--load-index", str(hol_loads),
+                    "--write-cone-index", "--force=theory", cwd=hol_cold_root, run_holdir=str(Path(holdir).resolve()),
+                    flags=hol_flags)
+assert emitted_cone(hol_cold)["deps_output_key"] == emitted_cone(hol_full)["deps_output_key"], (hol_cold, hol_full)
+assert hol_cold[-1]["cutoff"] == hol_full[-1]["cutoff"]
+assert hol_cold[-1]["manifest_sha256"] == hol_full[-1]["manifest_sha256"]
+for file in (hol_cold_root / ".holbuild").rglob("*"):
+    if file.is_file() and file.suffix in (".dat", ".sig", ".sml", ".ui", ".uo") and "/stage/" not in str(file):
+        expected = hol_project / file.relative_to(hol_cold_root)
+        actual = file.read_bytes().replace(bytes(hol_cold_root), bytes(hol_project))
+        assert actual == expected.read_bytes(), file
+alias_manifest = hol_cold_root / ".holbuild/obj/src/HolAlias.uo"
+assert str(hol_cold_root / hol_alias) in alias_manifest.read_text().splitlines()
+(hol_cold_root / hol_alias).unlink()
+(hol_cold_root / hol_alias).write_text("structure HolAlias = struct end\n")
+rejected = run_cold(hol_target, cwd=hol_cold_root, flags=hol_flags, expected=3)
+assert rejected[-1]["reason"] == "invalid_descriptor", rejected
+
+git_project = work / "git-project"
+git_minimal = work / "git-minimal"
+git_source = Path("src/GitScript.sml")
+git_input = Path(".holbuild/src/git-input/src/value.txt")
+
+
+def stage_git_source(root):
+    (root / git_source).parent.mkdir(parents=True)
+    shutil.copyfile(git_project / git_source, root / git_source)
+
+
+stage_git_source(git_minimal)
+git_cones = work / "git-cones"
+git_table = work / "git-table"
+git_loads = work / "git-loads"
+marks = ["--probes-may-follow"]
+git_plan = load_plan(subprocess.check_output(
+    [*base, "plan", "--json", *marks, "--plan-deps-out", str(git_table), "--load-index-out", str(git_loads), "GitTheory"],
+    cwd=git_project))
+git_target = next(node for node in git_plan["nodes"] if node["target"])
+git_key = git_plan["plan_deps_key"]
+assert "\nG\x01" + git_key + "\n" in git_target["descriptor"]
+git_seed = run_full(git_target, *marks, "--write-cone-index", str(git_cones), cwd=git_project)
+git_receipt = emitted_cone(git_seed)
+git_options = {"cone_receipt": git_receipt, "cwd": git_minimal}
+fallback(git_target, "invalid_cone", **git_options)
+fallback(git_target, "invalid_cone", "--plan-deps", str(descriptor), **git_options)
+assert not (git_minimal / git_input).exists()
+code, events, log = run_saved(git_target, "--plan-deps", str(git_table), **git_options)
+assert code == 0 and events[-1]["type"] == "outputs", (events, log)
+assert (git_minimal / git_input).is_file()
+
+git_cold = work / "git-cold"
+stage_git_source(git_cold)
+git_cold_cones = work / "git-cold-cones"
+git_cold_flags = ["--cone-index-dir", str(git_cold_cones), "--plan-deps-key", git_key]
+bad_key = run_cold(git_target, flags=git_cold_flags[:-1] + ["0" * 64], cwd=git_cold, expected=3)
+assert bad_key[-1]["reason"] == "invalid_descriptor" and not (git_cold / git_input).exists()
+git_cold_events = run_cold(git_target, "--plan-deps", str(git_table), "--load-index", str(git_loads),
+                           "--write-cone-index", "--force=theory", flags=git_cold_flags, cwd=git_cold)
+assert emitted_cone(git_cold_events)["deps_output_key"] == git_receipt["deps_output_key"]
+assert git_cold_events[-1]["manifest_sha256"] == git_seed[-1]["manifest_sha256"]
+assert (git_cold / git_input).is_file()
+
+git_table.unlink()
+git_again = work / "git-again"
+stage_git_source(git_again)
+certificate, = (Path(git_receipt["path"]) / "timeouts").iterdir()
+certificate.unlink()
+allow_timeout_discrepancy = "--allow-cache-timeout-discrepancy"
+fallback(git_target, "invalid_cone", cone_receipt=git_receipt, cwd=git_again)
+code, events, log = run_saved(git_target, allow_timeout_discrepancy, cone_receipt=git_receipt, cwd=git_again)
+assert code == 0 and events[-1]["type"] == "outputs" and (git_again / git_input).is_file(), (events, log)
+
+# A probe can use the already staged target with just the cone and its
+# saved state, even when the descriptor carries a Git table key.
+(git_cones / "plan-deps" / git_key).unlink()
+shutil.rmtree(git_cones / "loads")
+probe_root = work / "probe-minimal"
+stage_git_source(probe_root)
+staged = probe_root / git_input
+staged.parent.mkdir(parents=True)
+shutil.copyfile(git_project / git_input, staged)
+probe_options = {"cone_receipt": git_receipt, "cwd": probe_root}
+point, = [handle for event in git_seed if event["type"] == "verdict"
+          for handle in event["probe_points"] if "\tstate=saved" in handle]
+probe = work / "probe.sml"
+probe_flags = ["--probe-script", str(probe), "--plan-deps", str(git_table)]
+probe.write_text("val SOME _ = HolbuildProbePoints.saved_point ();\n")
+fallback(git_target, "invalid_cone", "--probe-point", point, *probe_flags, **probe_options)
+probe_flags.append(allow_timeout_discrepancy)
+code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
+assert code == 0 and [e["type"] for e in events] == ["verdict"], (events, log)
+assert events[0]["ok"] and events[0]["resume_kind"] == "probe", events
+probe.write_text('val _ = raise Fail "saved probe failure";\n')
+code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
+assert code == 1 and [e["type"] for e in events] == ["verdict", "failed"], (events, log)
+assert events[0]["failure"] == events[1]["kind"] == "proof", events
+fields = dict(field.split("=", 1) for field in point.split("\t")[1:])
+for field in ("deps", "file", "runtime"):
+    stale = point.replace(f"{field}={fields[field]}", f"{field}=" + "0" * len(fields[field]))
+    code, events, log = run_saved(git_target, "--probe-point", stale, *probe_flags, **probe_options)
+    assert code == 4 and [e["kind"] for e in events] == ["rejected"], (events, log)
+generation = session / "checkpoint-store" / fields["family"] / (fields["point"] + "." + fields["gen"] + ".gen")
+generation.unlink()
+code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
+assert code == 3 and [e["kind"] for e in events] == ["unavailable"], (events, log)
+assert not staged.parent.parent.is_symlink()
 
 PY
