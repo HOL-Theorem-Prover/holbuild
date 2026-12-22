@@ -462,6 +462,25 @@ hol_first=$(output_blob "$hol_key" first)
 [[ $(sed -n 3p "$hol_first") == */boolScript.sml ]] || { cat "$hol_first" >&2; exit 1; }
 printf '0\n' | cmp - "$(output_blob "$hol_key" second)"
 
+# A consumer distinguishes a missing producer from an unreadable one.
+read -r consumer_key consumer_spec < <(export_run hol.sml --input "$run_key:first" hol:bool)
+mv "$entry" "$tmpdir/producer-entry"
+run_exec_action_in_worker_dir producer-missing "$consumer_spec"
+expect_exec_action producer-missing 3 status=failed failure=input-missing
+mv "$tmpdir/producer-entry" "$entry"
+
+printf '403\n' > "$control/ac-get-status-$ac"
+run_exec_action_in_worker_dir producer-forbidden "$consumer_spec"
+expect_exec_action producer-forbidden 3 status=failed failure=unavailable
+rm "$control/ac-get-status-$ac"
+
+mv "$entry" "$tmpdir/producer-entry"
+printf 'broken manifest\n' > "$entry"
+run_exec_action_in_worker_dir producer-corrupt "$consumer_spec"
+expect_exec_action producer-corrupt 3 status=failed failure=unavailable
+mv "$tmpdir/producer-entry" "$entry"
+require_no_file "$(ac_file "$consumer_key")"
+
 # A script that raises, or leaves an output unwritten, fails as script, a
 # final failure, and nothing is cached.
 for script in raise one; do

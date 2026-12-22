@@ -430,6 +430,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
     fun classify (Ended ending) = ending
       | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
       | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg
+      | classify (HolbuildRemoteCache.Unavailable msg) = Unavailable msg
       | classify HolbuildSavedPoint.Stale = Stale
       | classify HolbuildCallReplay.Stale = Stale
       | classify (OS.SysErr (msg, _)) = Failed msg

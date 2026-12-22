@@ -49,7 +49,7 @@ fun resolve_outputs check remote key =
   in
     case remote of
         NONE => with_lock check key (fn () => fetch (HolbuildCache.get_action (HolbuildCache.cache_root ())))
-      | SOME cache => HolbuildRemoteCache.required (fn () => fetch (HolbuildRemoteCache.get_action cache))
+      | SOME cache => HolbuildRemoteCache.required (fn () => fetch (HolbuildRemoteCache.get_action_checked cache))
   end
 
 end
