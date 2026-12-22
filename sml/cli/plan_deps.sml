@@ -18,7 +18,8 @@ structure HolbuildPlanDeps : sig
   val portable_git : string -> bool
   val literal_ml_dependencies : string -> string list
   val empty : unit -> t
-  val from_plan : {root : string, holdir : string, plan : HolbuildBuildPlan.t,
+  val from_plan : {jobs : int, root : string, holdir : string, plan : HolbuildBuildPlan.t,
+                   source_hash : HolbuildBuildPlan.node -> string,
                    source : HolbuildBuildPlan.node -> HolbuildMachinePlanRecords.source,
                    timeout : HolbuildBuildPlan.node -> string, trace : HolbuildBuildPlan.node -> bool} ->
     t * (HolbuildBuildPlan.node -> string option option)
@@ -141,9 +142,10 @@ struct
   fun empty () = build [] []
   fun key (table : t) = #key table
 
-  fun from_plan {root, holdir, plan, source, timeout, trace} =
+  fun from_plan {jobs, root, holdir, plan, source_hash, source, timeout, trace} =
     let
       val paths = {root = root, holdir = holdir}
+      val full_path = HolbuildFileUtil.full_paths ()
       val encode = Descriptor.encode_path paths
       val encode_output = Descriptor.encode_output_path paths
       val packages = Plan.analysis_packages (Plan.analysis_state plan)
@@ -224,7 +226,7 @@ struct
       exception LinkCycle
       fun read_trail (path, encoded) =
         let
-          val resolved = OS.FileSys.fullPath path
+          val resolved = full_path path
           val toolchain = Option.getOpt (Option.map Descriptor.is_toolchain_path encoded, false)
           fun record hidden path paths = if hidden then paths else path :: paths
           (* Resolve each link's target before its remaining path, preserving
@@ -268,7 +270,17 @@ struct
             in (route, final = resolved andalso (toolchain orelse (not nonportable andalso List.all known route))) end
         end handle OS.SysErr _ => ([], false) | LinkCycle => ([], false)
       fun node_checkout node = Array.sub (portable, Plan.plan_node_id plan node)
-      fun row node =
+      fun literals node =
+        let
+          val src = Base.source_file node
+          val text = FileUtil.read_regular_text src
+        in
+          if Hash.string_sha256 text = source_hash node then literal_ml_dependencies text
+          else bad ("source changed while reading " ^ Hash.quote src)
+        end
+      fun theory_literals node =
+        if #kind (Plan.source_of node) = HolbuildSourceIndex.TheoryScript then SOME (literals node) else NONE
+      fun row (node, literals) =
         let
           val {key, edges, input_key, self_input_key, kind, template, input_lines, ...} = source node
           val src = Base.source_file node
@@ -297,16 +309,9 @@ struct
           val descriptor = allowed andalso List.all (isSome o node_checkout) dependencies
           val _ = Array.update (portable, Plan.plan_node_id plan node,
             if descriptor then SOME (not (null checkout_names)) else NONE)
-          val source_hash = Plan.source_hash plan node
-          fun literals () =
-            let val text = FileUtil.read_regular_text src
-            in
-              if Hash.string_sha256 text = source_hash then literal_ml_dependencies text
-              else bad ("source changed while reading " ^ Hash.quote src)
-            end
           val keys = {key = key, input_key = input_key, self_input_key = self_input_key,
-            source_hash = if theory then NONE else SOME source_hash,
-            literal_ml_dependencies = if theory then SOME (literals ()) else NONE}
+            source_hash = if theory then NONE else SOME (source_hash node),
+            literal_ml_dependencies = literals}
           fun stem node = getOpt (encode_output (Base.load_stem node), "")
           val theory_recipe =
             if theory then SOME
@@ -346,7 +351,9 @@ struct
              {template = template, input_lines = input_lines,
               input_decls = map library_input (Plan.extra_input_decls plan node)}}
         end
-      val table = build (map row (Plan.selected_nodes plan)) (map #2 git_deps)
+      val nodes = Plan.selected_nodes plan
+      val literals = Proof.parallel_map jobs (fn () => theory_literals) nodes
+      val table = build (map row (ListPair.zipEq (nodes, literals))) (map #2 git_deps)
       fun descriptor_key node = Option.map (fn needs_checkout => if needs_checkout then SOME (#key table) else NONE)
                                            (node_checkout node)
     in (table, descriptor_key) end
@@ -515,7 +522,7 @@ struct
       val dependencies = List.take (ordered, length ordered - 1)
       val lines = map (fn ({keys, ...} : entry) => Proof.project_input_line (#key keys) (#input_key keys)) dependencies
       val timeouts = List.mapPartial (fn ({keys, timeout, ...} : entry) =>
-        Option.map (fn time => #key keys ^ " " ^ time) timeout) dependencies
+        Option.map (Descriptor.timeout_line (#key keys)) timeout) dependencies
       val _ =
         if #input_key action = #input_key (#keys target) andalso isSome (#timeout target) andalso
            #deps_key action = Proof.dependency_input_digest_for_order toolchain_key lines preloads andalso

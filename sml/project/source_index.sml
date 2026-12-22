@@ -361,11 +361,14 @@ fun source_or_manifest name =
 fun classified_entry path name =
   if String.isPrefix "." name then NONE
   else
-    let val path' = join path name
+    let
+      val path' = join path name
+      val stat = SOME (Posix.FileSys.lstat path') handle OS.SysErr _ => NONE
+      fun is kind = case stat of NONE => false | SOME stat => kind stat
     in
-      if is_link path' then
+      if is Posix.FileSys.ST.isLink then
         if source_or_manifest name then SOME ("l" ^ name) else NONE
-      else if is_dir path' then
+      else if is Posix.FileSys.ST.isDir then
         if skip_dir name then NONE
         else SOME ((if is_readable path' then "d" else "D") ^ name)
       else if source_or_manifest name andalso not (generated_theory_artifact name)

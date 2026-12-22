@@ -51,6 +51,20 @@ val () = OS.FileSys.remove file;
 val () = Stat.flush reloaded;
 val () = if HolbuildFileUtil.read_text cache = String.substring (valid, 0, header_end + 1)
          then () else raise Fail "the flushed cache still has a deleted entry";
+
+(* full_paths agrees with fullPath, whatever is a link and whatever is gone. *)
+structure FS = OS.FileSys;
+val () = FS.chDir tmp;
+val () = List.app FS.mkDir ["real", "real/sub"];
+val () = List.app (fn path => HolbuildFileUtil.write_text path "") ["real/plain", "real/sub/plain", "top"];
+val () = List.app (fn (old, new) => Posix.FileSys.symlink {old = old, new = new})
+  [("real/sub", "dirlink"), ("../top", "real/filelink"), ("gone", "real/dangling")];
+fun resolve f path = SOME (f path) handle OS.SysErr _ => NONE;
+val full_path = HolbuildFileUtil.full_paths ();
+val () = List.app (fn path =>
+    if resolve full_path path = resolve FS.fullPath path then () else raise Fail ("full path of " ^ path))
+  ["top", "real/plain", "real/filelink", "real/dangling", "real/gone", "gone/plain", "dirlink", "dirlink/plain",
+   "dirlink/..", "dirlink/../plain", "real/./plain", "real/", "/", "", ".", "..", OS.Path.concat (tmp, "dirlink/plain")];
 SML
 )
 
