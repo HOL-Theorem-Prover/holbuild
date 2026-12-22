@@ -89,7 +89,7 @@ End
 Theorem double_even:
   EVEN (double n)
 Proof
-  rw[double_def, EVEN_ADD]
+  rw[double_def, EVEN_DOUBLE]
 QED
 ```
 
