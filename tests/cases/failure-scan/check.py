@@ -135,16 +135,33 @@ for blocker, reason, args in stops:
     assert verdict["scan_stop"] == reason, verdict
     assert elapsed < 4, (reason, elapsed)
 
-plan = load_plan(subprocess.check_output([binary, "plan", "--json", "ATheory"]))
-key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ATheory")
-result = subprocess.run(
-    [binary, "run-theory", "--target", "ATheory", "--input-key", key, "--event-fd", "1",
-     "--force=theory", "--scan-failures", "1"],
-    text=True, capture_output=True, timeout=20,
-)
-events = [json.loads(line) for line in result.stdout.splitlines()]
-[verdict] = [event for event in events if event["type"] == "verdict"]
-assert result.returncode == 1 and not verdict["ok"] and verdict["scan_stop"] == "limit", events
+def run_theory_scan(limit, *flags):
+    plan = load_plan(subprocess.check_output([binary, "plan", "--json", "ATheory"]))
+    key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ATheory")
+    result = subprocess.run(
+        [binary, "run-theory", "--target", "ATheory", "--input-key", key, "--event-fd", "1",
+         "--force=theory", "--scan-failures", limit, *flags],
+        text=True, capture_output=True, timeout=40,
+    )
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    [verdict] = [event for event in events if event["type"] == "verdict"]
+    assert result.returncode == 1 and not verdict["ok"], result.stderr
+    reports = [event for event in events[:events.index(verdict)] if event["type"] == "proof_failure"]
+    return reports, verdict
+
+
+_, verdict = run_theory_scan("1")
+assert verdict["scan_stop"] == "limit", verdict
+
+names = [f"failure_{index}" for index in range(275)]
+source.write_text(header + 'val scan_error = String.implode (List.tabulate (40000, fn _ => #"x"));\n'
+                  + ''.join(f"Theorem {name}:\n  T\nProof\n  FAIL_TAC scan_error\nQED\n" for name in names))
+reports, verdict = run_theory_scan("20", "--skip-checkpoints")
+assert verdict["scan_stop"] == "end_of_file", verdict["scan_stop"]
+assert [row["theorem"] for row in reports] == names
+retained = verdict["additional_failures"]
+assert len(retained) + verdict["additional_failures_omitted"] == len(reports) - 1
+assert retained == [{k: v for k, v in row.items() if k != "type"} for row in reports[1:1 + len(retained)]]
 
 source.write_text(header + first + """
 val tools = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");
