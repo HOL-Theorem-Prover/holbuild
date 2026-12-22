@@ -882,6 +882,39 @@ if record:
         assert len(verdict.proof_executions(record)) == 1
         assert not replace(verdict, verdict="declined").proof_executions(record)
         assert not validate_edit_check_result(record, replace(verdict, action="0" * 64))
+
+        original_input = watched.read_bytes()
+        old = watched.stat()
+        os.utime(watched, ns=(old.st_atime_ns, old.st_mtime_ns - 2_000_000_000))
+        live = watched.stat()
+        boundary = max(live.st_mtime_ns, live.st_ctime_ns) + 1_000_000_000
+        with patch("os.open", wraps=real_open) as opened:
+            with patch("time.time_ns", return_value=boundary + 1):
+                assert validate_edit_check_result(record, verdict)
+                assert any(Path(call.args[0]) == watched for call in opened.call_args_list)
+                opened.reset_mock()
+                assert validate_edit_check_result(record, verdict)
+                assert not any(Path(call.args[0]) == watched for call in opened.call_args_list)
+            with patch("time.time_ns", return_value=boundary):
+                assert validate_edit_check_result(record, verdict)
+                assert any(Path(call.args[0]) == watched for call in opened.call_args_list)
+
+        try:
+            watched.write_bytes(original_input + b"changed")
+            assert not validate_edit_check_result(record, verdict)
+            assert not validate_edit_check_result(record, verdict)
+        finally:
+            watched.write_bytes(original_input)
+        assert validate_edit_check_result(record, verdict)
+
+        original_record = record.path.read_bytes()
+        try:
+            record.path.write_bytes(original_record.replace(b"\nE\n", b"\n"))
+            assert not validate_edit_check_result(record, verdict)
+        finally:
+            record.path.write_bytes(original_record)
+        assert validate_edit_check_result(record, verdict)
+
         ancestor = Path(project) / "src/AScript.sml"
         previous = ancestor.read_bytes()
         try:
@@ -1151,6 +1184,12 @@ echo '(* changed ancestor *)' >> "$project/src/AScript.sml"
 reject_marked ancestor
 cp "$tmpdir/marked-A" "$project/src/AScript.sml"
 reset_marked_record
+
+cp "$project/holproject.toml" "$tmpdir/marked-config"
+printf '\n# changed project configuration\n' >> "$project/holproject.toml"
+python_marked decline
+cp "$tmpdir/marked-config" "$project/holproject.toml"
+python_marked accept
 
 cp "$project/src/lib/CheckoutLib.sml" "$project/src/CheckoutLib.sml"
 reject_marked shadow

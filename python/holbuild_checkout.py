@@ -6,10 +6,12 @@ import hashlib
 import os
 import shutil
 import stat
+import time
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from functools import lru_cache
 from io import BufferedReader
 from pathlib import Path
 from uuid import UUID
@@ -41,6 +43,17 @@ def _digest(items: Sequence[str]) -> str:
 
 def _items(text: str) -> list[str]:
     return text.split("\x02") if text else []
+
+
+def _path_text(text: str) -> str:
+    if (
+        text.startswith("/")
+        and "//" not in text
+        and "/./" not in text
+        and not text.endswith(("/", "/."))
+    ):
+        return text
+    return str(Path(text))
 
 
 @dataclass(frozen=True)
@@ -146,8 +159,8 @@ class _Stamp:
         )
 
     @classmethod
-    def read(cls, path: Path, *, regular: bool = False) -> _Stamp:
-        st = path.stat()
+    def read(cls, path: Path | str, *, regular: bool = False) -> _Stamp:
+        st = os.stat(path)
         if regular and not stat.S_ISREG(st.st_mode):
             raise _Decline(f"not a regular file: {path}")
         return cls.from_stat(st)
@@ -166,10 +179,13 @@ class _Stamp:
             and (self.ctime_ns + 500) // 1000 * 1000 == recorded.ctime_ns
         )
 
+    def racy_at(self, scan_ns: int) -> bool:
+        return max(self.mtime_ns, self.ctime_ns) >= scan_ns - 1_000_000_000
+
 
 @contextmanager
 def _open_regular(
-    path: Path, *, stamp: _Stamp | None = None
+    path: Path | str, *, stamp: _Stamp | None = None
 ) -> Generator[BufferedReader, None, None]:
     with open(
         path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)
@@ -180,6 +196,16 @@ def _open_regular(
         if stamp is not None and stamp != _Stamp.from_stat(opened):
             raise _Decline(f"file changed while opening: {path}")
         yield stream
+
+
+def _verify_digest(path: str, stamp: _Stamp, expected: str) -> None:
+    with _open_regular(path, stamp=stamp) as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != expected or stamp != _Stamp.read(path, regular=True):
+        raise _Decline(f"file digest or stamp changed: {path}")
+
+
+_cached_verify_digest = lru_cache(maxsize=4096)(_verify_digest)
 
 
 @dataclass(frozen=True)
@@ -241,21 +267,21 @@ class _Invocation:
 
 @dataclass(frozen=True)
 class _File:
-    path: Path
+    path: str
     stamp: _Stamp
     racy: bool
     digest: str
 
-    def matches(self) -> bool:
+    def matches(self, scan_ns: int) -> bool:
         stamp = _Stamp.read(self.path, regular=True)
         if not self.racy and stamp.matches_recorded(self.stamp):
             return True
-        with _open_regular(self.path, stamp=stamp) as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        return digest == self.digest and stamp == _Stamp.read(self.path, regular=True)
+        verify = _verify_digest if stamp.racy_at(scan_ns) else _cached_verify_digest
+        verify(self.path, stamp, self.digest)
+        return True
 
 
-def _readable(path: Path) -> bool:
+def _readable(path: Path | str) -> bool:
     return os.access(path, os.R_OK)
 
 
@@ -284,14 +310,15 @@ def _entry(path: Path) -> str | None:
 
 @dataclass(frozen=True)
 class _Watch:
-    path: Path
+    path: str
     stamp: _Stamp
     racy: bool
     entries: tuple[str, ...]
 
-    def matches(self, kept: set[Path]) -> bool:
+    def matches(self, kept: set[str]) -> bool:
         stamp = _Stamp.read(self.path)
-        if not self.path.is_dir():
+        directory = Path(self.path)
+        if not directory.is_dir():
             # Declaration watches on cone files are covered by their own digest.
             return self.path in kept or (
                 not self.racy and stamp.matches_recorded(self.stamp)
@@ -300,17 +327,20 @@ class _Watch:
             actual = sorted(
                 (
                     entry
-                    for path in self.path.iterdir()
+                    for path in directory.iterdir()
                     if (entry := _entry(path)) is not None
                 ),
                 key=os.fsencode,
             )
             return tuple(actual) == self.entries and stamp == _Stamp.read(self.path)
         for entry in self.entries:
-            path = self.path / entry[1:]
-            if entry[0] in "DF" and _readable(path):
+            kind = entry[0]
+            if kind not in "DFf":
+                continue
+            path = _path_text(os.path.join(self.path, entry[1:]))
+            if kind in "DF" and _readable(path):
                 return False
-            if entry[0] == "f" and path not in kept and not _readable(path):
+            if kind == "f" and path not in kept and not _readable(path):
                 return False
         return True
 
@@ -373,6 +403,11 @@ class _Record:
     def load(cls, path: Path) -> _Record:
         with _open_regular(path) as stream:
             data = stream.read()
+        return cls._decode(path, data)
+
+    @classmethod
+    @lru_cache(maxsize=4)
+    def _decode(cls, path: Path, data: bytes) -> _Record:
         header, *lines = os.fsdecode(data).split("\n")
         if header != _FORMAT or lines[-2:] != ["E", ""]:
             raise _Decline("record format")
@@ -389,7 +424,7 @@ class _Record:
                 case "D", [directory, stamp, racy, entries]:
                     watches.append(
                         _Watch(
-                            Path(directory),
+                            _path_text(directory),
                             _Stamp.parse(stamp),
                             racy == "1",
                             tuple(_items(entries)),
@@ -397,7 +432,9 @@ class _Record:
                     )
                 case ("f" | "u") as kind, [file, stamp, racy, digest]:
                     (files if kind == "f" else inputs).append(
-                        _File(Path(file), _Stamp.parse(stamp), racy == "1", digest)
+                        _File(
+                            _path_text(file), _Stamp.parse(stamp), racy == "1", digest
+                        )
                     )
                 case "d", [directory, stamp, racy]:
                     input_dirs.append(
@@ -473,8 +510,10 @@ class _Record:
         return hashlib.sha256(os.fsencode("\n".join(lines) + "\n")).hexdigest()
 
     def matches(self, script: Path) -> bool:
+        scan_ns = time.time_ns()
         kept = {file.path for file in self.files}
         checked_script = self.checkout.script
+        checked_path = str(checked_script)
         return (
             bool(self.invocation.poly_runtime)
             and checked_script.resolve(strict=True) == script
@@ -486,7 +525,7 @@ class _Record:
             and all(
                 watch.matches(kept)
                 for watch in self.watches
-                if watch.path != checked_script
+                if watch.path != checked_path
             )
             and all(
                 not directory.racy
@@ -494,9 +533,11 @@ class _Record:
                 for directory in self.input_dirs
             )
             and all(
-                file.matches() for file in self.files if file.path != checked_script
+                file.matches(scan_ns)
+                for file in self.files
+                if file.path != checked_path
             )
-            and all(file.matches() for file in self.inputs)
+            and all(file.matches(scan_ns) for file in self.inputs)
         )
 
 
