@@ -153,10 +153,9 @@ fun buildhol holdir jobs args =
       case (!archive_id, !restore_only, !remote_only, !archive, !archive_out) of
           (true, false, false, NONE, NONE) => HolbuildHolSharedCache.archive_id
         | (false, true, false, archive, NONE) => HolbuildHolSharedCache.restore_only_with_kernel archive
-        | (false, false, remote_only, NONE, archive_out) =>
-            (fn req =>
-               acquire_toolchain remote_only jobs req
-               before Option.app (fn path => HolbuildHolSharedCache.write_archive path req) archive_out)
+        | (false, false, remote_only, NONE, NONE) => acquire_toolchain remote_only jobs
+        | (false, false, remote_only, NONE, SOME path) =>
+            HolbuildHolSharedCache.write_archive path (acquire_toolchain remote_only jobs)
         | _ => raise Error ("use buildhol with [--remote-only] [--archive-out FILE], " ^
                             "--restore-only [--archive FILE] or --archive-id")
   in

@@ -194,6 +194,28 @@ mv "$tmpdir/hidden-entry" "$entry"
   expect_toolchain_command archive-out-restoring 1 0 buildhol --restore-only --archive-out "$archive"
   expect_toolchain_command archive-id-remote-only 1 0 buildhol --archive-id --remote-only
 
+  # A repack that fails keeps the archive that was there.
+  cp "$archive" "$tmpdir/kept.tar"
+  cp "$published_holdir/.git/config" "$tmpdir/git-config"
+  git -C "$published_holdir" config include.path extra
+  expect_toolchain_command archive-out-failing 1 0 --offline buildhol --remote-only --archive-out "$archive"
+  require_grep 'Git config with includes' "$tmpdir/archive-out-failing.err"
+  cp "$tmpdir/git-config" "$published_holdir/.git/config"
+  cmp "$archive" "$tmpdir/kept.tar"
+  [[ -z $(find "$tmpdir" -maxdepth 1 -name '.toolchain.tar.*') ]]
+
+  mkdir "$tmpdir/other-tar"
+  printf '#!/bin/sh\necho "bsdtar 3.5.3 - libarchive 3.7.4"\n' > "$tmpdir/other-tar/tar"
+  chmod +x "$tmpdir/other-tar/tar"
+  PATH=$tmpdir/other-tar:$PATH expect_toolchain_command archive-out-other-tar 1 0 \
+    --offline buildhol --remote-only --archive-out "$archive"
+  require_grep 'need GNU tar' "$tmpdir/archive-out-other-tar.err"
+  cmp "$archive" "$tmpdir/kept.tar"
+
+  # tar would take this name for a file on the host "hol".
+  expect_toolchain_command archive-out-colon 0 0 --offline buildhol --remote-only --archive-out hol:v1.tar
+  cmp "$archive" "$project/hol:v1.tar"
+
   mv "$entry" "$tmpdir/hidden-entry"
   expect_toolchain_command archive-id 0 0 --offline buildhol --archive-id
   identity_hash=$(tar -xOf "$archive" .holbuild-toolchain-archive-manifest | tail -n +3 | sha256sum)
@@ -204,6 +226,8 @@ mv "$tmpdir/hidden-entry" "$entry"
   expect_refused archive-broken 75 0 "$tmpdir/broken.tar"
   HOLBUILD_CACHE=$tmpdir/other-cache expect_refused archive-other-identity 75 0 "$archive"
   require_grep 'identity does not match' "$tmpdir/archive-other-identity.err"
+  PATH=$tmpdir/other-tar:$PATH expect_refused archive-other-tar 1 0 "$archive"
+  require_grep 'need GNU tar' "$tmpdir/archive-other-tar.err"
   mkdir "$tmpdir/failing-git"
   printf '#!/bin/sh\ncase " $* " in *" status "*) echo "git is broken" >&2; exit 1 ;; esac\nexec %q "$@"\n' \
     "$(command -v git)" > "$tmpdir/failing-git/git"
@@ -211,8 +235,9 @@ mv "$tmpdir/hidden-entry" "$entry"
   PATH=$tmpdir/failing-git:$PATH expect_refused archive-unchecked 1 1 "$archive"
   require_grep 'git is broken' "$tmpdir/archive-unchecked.err"
 
-  expect_toolchain_command archive-restore 0 1 --offline buildhol --restore-only --archive "$archive"
+  expect_toolchain_command archive-restore 0 1 --offline buildhol --restore-only --archive hol:v1.tar
   [[ $(< "$tmpdir/archive-restore.out") == "$published_holdir" ]]
+  rm "$project/hol:v1.tar"
   require_no_file "$entry/archive-blob"
   expect_toolchain_command archive-restored 0 0 --offline buildhol --remote-only
   [[ $(wc -l < "$build_count") -eq 1 ]]

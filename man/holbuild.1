@@ -762,6 +762,11 @@ restores it without a remote cache, also with
 That exits 75 if it refuses the archive, because it is damaged or was made for
 another toolchain, cache path or platform, and 1 if the file is missing or a check
 of the restored toolchain could not run.
+Both options need GNU tar as
+.B tar
+on
+.BR PATH ,
+which macOS does not come with, and exit 1 without it.
 .B \-\-archive\-id
 builds nothing and prints a hash that is the same wherever the same archive can be
 restored.

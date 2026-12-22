@@ -1209,6 +1209,7 @@ fun restore_only_with_kernel archive req =
         (HolbuildToolchainArchive.cleanup_staging final; false)
     fun restore_file path =
       (if readable path then () else failed ("cannot read the archive " ^ path);
+       HolbuildTar.require_gnu () handle HolbuildTar.Error reason => failed reason;
        if install {hash = NONE,
                    staging_dir = HolbuildToolchainArchive.stage_archive
                                    {archive_path = path, identity = archive_identity k, final_dir = final}}
@@ -1254,13 +1255,24 @@ fun restore_only_with_kernel archive req =
 
 fun archive_id req = HolbuildHash.string_sha256 (archive_identity (key req))
 
-(* The caller holds the toolchain's usage lease, so nothing replaces the entry meanwhile. *)
-fun write_archive archive_path req =
-  let val k = key req
+(* ACQUIRE leaves the toolchain's usage lease held, so nothing replaces the entry meanwhile. *)
+fun write_archive archive_path acquire req =
+  let
+    val _ = HolbuildTar.require_gnu () handle HolbuildTar.Error message => die message
+    val holdir = acquire req
+    val k = key req
+    val tmp = HolbuildTempPath.near archive_path ".tmp"
   in
-    HolbuildToolchainArchive.create_archive
-      {entry_dir = entry_dir_for_key k, identity = archive_identity k, archive_path = archive_path}
-    handle HolbuildToolchainArchive.Error message => die message
+    (HolbuildToolchainArchive.create_archive
+       {entry_dir = entry_dir_for_key k, identity = archive_identity k, archive_path = tmp};
+     FS.rename {old = tmp, new = archive_path};
+     holdir)
+    handle e =>
+      (HolbuildFileUtil.remove_file tmp;
+       case e of
+           HolbuildToolchainArchive.Error message => die message
+         | OS.SysErr (message, _) => die ("could not write the archive " ^ archive_path ^ ": " ^ message)
+         | _ => raise e)
   end
 
 fun ensure_built_with_kernel jobs req =
