@@ -17,6 +17,7 @@ structure HolbuildTheoryDescriptor : sig
   val dependency_context : t -> {toolchain_key : string, preloads : string list, plan_deps_key : string option}
   val rekey : {input_key : string, deps_key : string, source_sha256 : string} -> string -> string
   val dependency_timeout_line : HolbuildBuildExecProofSetup.checkpoint_policy -> HolbuildBuildPlan.node -> string
+  val timeout_line : string -> string -> string
   val dependency_timeout_key : string list -> string
   val dependency_timeouts : t -> string
   val run_contract : HolbuildBuildExecProofSetup.checkpoint_policy -> string
@@ -93,11 +94,14 @@ struct
 
   fun run_contract policy = Hash.string_sha256 (HolbuildKVCodec.render (run_contract_lines policy))
 
+  (* With its newline, so that joined lines hash as the lines do. *)
+  fun timeout_line key timeout = String.concat [key, " ", timeout, "\n"]
+
   fun dependency_timeout_line policy node =
-    Plan.key node ^ " " ^ Cache.timeout_text (Proof.tactic_timeout policy)
+    timeout_line (Plan.key node) (Cache.timeout_text (Proof.tactic_timeout policy))
 
   fun dependency_timeout_key lines =
-    Hash.string_sha256 (HolbuildKVCodec.render ("holbuild-dependency-timeouts-v1" :: lines))
+    HolbuildToolchain.hash_chunks ("holbuild-dependency-timeouts-v1\n" :: lines)
 
   fun portable path =
     path <> "" andalso Path.mkCanonical path = path andalso not (Path.isAbsolute path) andalso
@@ -112,23 +116,36 @@ struct
 
   fun encode_path_with follow {root, holdir} =
     let
-      val physical_holdir = physical_path holdir
-      fun beneath base path =
-        let val rel = Path.mkRelative {path = Path.mkCanonical path, relativeTo = base}
-        in if portable rel orelse rel = "." then SOME rel else NONE end
+      fun beneath base =
+        let
+          val base = Path.mkCanonical base
+          val prefix = if base = "/" then base else base ^ "/"
+        in
+          fn path =>
+            if String.isPrefix prefix path then SOME (String.extract (path, size prefix, NONE))
+            else if path = base then SOME "." else NONE
+        end
+      val beneath_holdir = beneath holdir
+      val beneath_physical_holdir = beneath (physical_path holdir)
+      val beneath_root = beneath root
       fun encode path =
-        case beneath holdir path of
-            SOME rel => SOME (holdir_prefix ^ rel)
-          | NONE =>
-              (case beneath physical_holdir (follow path) of
-                   SOME rel => SOME (holdir_prefix ^ rel)
-                 | NONE =>
-                     (case beneath root path of
-                          SOME rel => if is_toolchain_path rel then NONE else SOME rel
-                        | NONE => NONE))
+        let val lexical = Path.mkCanonical path
+        in
+          case beneath_holdir lexical of
+              SOME rel => SOME (holdir_prefix ^ rel)
+            | NONE =>
+                (case beneath_physical_holdir (Path.mkCanonical (follow path)) of
+                     SOME rel => SOME (holdir_prefix ^ rel)
+                   | NONE =>
+                       (case beneath_root lexical of
+                            SOME rel => if is_toolchain_path rel then NONE else SOME rel
+                          | NONE => NONE))
+        end
     in encode end
 
-  fun encode_path paths = encode_path_with physical_path paths
+  fun encode_path paths =
+    let val full_path = HolbuildFileUtil.full_paths ()
+    in encode_path_with (fn path => full_path path handle OS.SysErr _ => path) paths end
   fun encode_output_path paths = encode_path_with (fn path => path) paths
 
   fun resolve_path {root, holdir} value =

@@ -296,14 +296,8 @@ fun dependency_input_digest_for_order toolchain_key project_lines preload_order 
 fun dependency_input_digest_for_chunks toolchain_key =
   let val header = KV.render (dependency_input_header toolchain_key)
   in fn project_chunks => fn preload_order =>
-    let
-      val chunks = header :: (project_chunks @
-        (if null preload_order then [] else [KV.render preload_order]))
-    in
-      case HolbuildHash.native_stream_sha256 (fn write => List.app write chunks) of
-          SOME key => key
-        | NONE => HolbuildToolchain.hash_text (String.concat chunks)
-    end
+    HolbuildToolchain.hash_chunks
+      (header :: (project_chunks @ (if null preload_order then [] else [KV.render preload_order])))
   end
 
 fun dependency_input_digest toolchain_key plan node project_lines =
@@ -685,6 +679,18 @@ fun parallel_all width work items =
           case !failure of SOME (_, e) => raise e | NONE => ()
         end
 end
+
+fun batches size items =
+  if length items <= size then [items]
+  else List.take (items, size) :: batches size (List.drop (items, size))
+
+(* PREPARE () gives each batch a function of its own, with its own scratch. *)
+fun parallel_map width prepare items =
+  let val work = map (fn batch => (batch, ref [])) (batches 256 items)
+  in
+    parallel_all width (fn (batch, results) => results := map (prepare ()) batch) work;
+    List.concat (map (op ! o #2) work)
+  end
 
 (* The files a node hands its dependents, by role, plus a line for what they
    don't show.  A theory hands over its generated files, its load manifests

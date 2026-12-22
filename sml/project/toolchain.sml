@@ -16,6 +16,7 @@ structure HolbuildToolchain : sig
   val cleanup_active_children: unit -> unit
   val command: string list -> string
   val file_hash: string -> string
+  val hash_chunks: string list -> string
   val hash_text: string -> string
   val hol : t -> string
   val hol_subcommand_argv: t -> string -> string list
@@ -417,6 +418,12 @@ fun require_readable path =
   if readable path then () else raise Error ("required toolchain file not readable: " ^ path)
 
 fun hash_text text = HolbuildHash.string_sha256 text
+
+(* hash_text of the chunks' concatenation. *)
+fun hash_chunks chunks =
+  case HolbuildHash.native_stream_sha256 (fn write => List.app write chunks) of
+      SOME hash => hash
+    | NONE => hash_text (String.concat chunks)
 
 fun file_hash path = (require_readable path; HolbuildHash.file_sha256 path)
 
