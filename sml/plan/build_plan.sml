@@ -60,9 +60,9 @@ structure HolbuildBuildPlan : sig
   val extra_output_path: node -> string -> string
   val forget_output_digest: t -> node -> unit
   val forget_output_digests: t -> unit
+  val generated_extra_input_consumer: t -> node option
   val generated_source_owner_nodes: t -> node list
   val generated_source_owners: t -> string list
-  val generated_extra_input_consumer: t -> node option
   val generated_sources: t -> node -> string list
   (* What planning reads of the selected theories' extra outputs.  OUTPUTS are
      a theory's own, as declaration and path.  WAITS are the other theories
