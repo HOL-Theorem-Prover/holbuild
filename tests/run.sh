@@ -302,8 +302,8 @@ select_test_shard() {
   # Assign the longest cases first to the shard with the least assigned time.
   printf '%s\n' "$@" |
     awk 'FNR == NR { if ($1 ~ /^[0-9]+$/) weight[$2] = $1; next }
-         { print ($1 in weight ? weight[$1] : 25), $1 }' "$ROOT/tests/ci-case-weights" - |
-    LC_ALL=C sort -k1,1nr -k2,2 |
+         { print ($0 in weight ? weight[$0] : 25), $0 }' "$ROOT/tests/ci-case-weights" - |
+    LC_ALL=C sort -k1,1nr -k2 |
     awk -v selected="$index" -v count="$count" '
       {
         shard = 0
@@ -312,7 +312,7 @@ select_test_shard() {
             shard = i
         total[shard] += $1
         if (shard == selected)
-          print $2
+          print substr($0, length($1) + 2)
       }'
 }
 

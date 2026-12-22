@@ -94,6 +94,7 @@ def test_a_failed_heartbeat_is_retried_soon(monkeypatch: pytest.MonkeyPatch) -> 
     assert not lease.lost.is_set()
 
 
+@pytest.mark.serial
 def test_a_lease_that_cannot_be_renewed_is_lost_when_it_expires(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(runner, "HEARTBEAT_RETRY_SECONDS", 0.2)
     coordinator = FlakyCoordinator(errors=1_000_000)

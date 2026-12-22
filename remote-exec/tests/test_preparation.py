@@ -112,6 +112,7 @@ def test_process_tree_memory_cap_stops_preparation(
     assert h.lease_free()
 
 
+@pytest.mark.serial
 def test_close_returns_when_a_receipt_send_outlasts_the_budget(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,

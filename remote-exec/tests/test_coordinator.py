@@ -4481,6 +4481,7 @@ async def test_changes_reads_only_the_actions_written_since_the_last_read(
     assert plan[0]["Plan"]["Shared Hit Blocks"] + plan[0]["Plan"]["Shared Read Blocks"] < 20
 
 
+@pytest.mark.serial
 async def test_event_streams_of_a_large_batch_poll_only_its_changes(
     http: httpx.AsyncClient,
     cache: FakeCache,

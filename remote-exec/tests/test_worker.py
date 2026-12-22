@@ -472,6 +472,7 @@ def test_last_ordinary_worker_keeps_an_open_claim_while_preparing(
     assert h.sink.claims
 
 
+@pytest.mark.serial
 def test_preparation_releases_its_group_on_worker_death(preparation_host: PreparationHost) -> None:
     h = preparation_host
     h.enqueue(h.queue("answered"), h.edit())
