@@ -2240,21 +2240,23 @@ fun failure_row name start e ({at, tactic, span, goals} : scan_failure) =
       case e of TacticTimeout detail => detail | TacticInterrupted detail => detail
               | Interrupt => "interrupted"
               | _ => (Feedback.exn_to_string e handle Match => General.exnName e)
-    fun field text =
-      String.toString (if size text <= 32768 then text
-                       else HolbuildDiagnosticLimits.utf8_prefix text 32752 ^ " ... (truncated)")
+    fun field limit text =
+      let val suffix = " ... (truncated)"
+      in String.toString (if size text <= limit then text
+                          else HolbuildDiagnosticLimits.utf8_prefix text (limit - size suffix) ^ suffix)
+      end
+    val diagnostic_field = field 32768
     val (left, right) = getOpt (span, (0, 0))
     val row = String.concatWith "\t"
-      (map field [name, Int.toString start, Int.toString left, Int.toString right, tactic, error] @
-       [String.toString (#text goals)] @ map field
+      (map diagnostic_field [name, Int.toString start, Int.toString left, Int.toString right, tactic, error] @
+       [String.toString (#text goals)] @ map diagnostic_field
          ([LargeInt.toString (Time.toMicroseconds at),
            LargeInt.toString (Time.toMicroseconds (Time.- (at, original)))] @ prior))
     fun exception_line (Feedback.HOL_ERR err) =
           (case rev (Feedback.origins_of err) of
                {origin_structure, origin_function, ...} :: _ =>
-                 let val parts = [origin_structure, origin_function, Feedback.message_of err]
-                 in if List.all (fn text => size text <= 32768) parts
-                    then "\n" ^ String.concatWith "\t" (map String.toString parts) else "" end
+                 "\n" ^ String.concatWith "\t"
+                   (map (field (256 * 1024)) [origin_structure, origin_function, Feedback.message_of err])
              | [] => "")
       | exception_line _ = ""
   in

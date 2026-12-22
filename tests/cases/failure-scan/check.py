@@ -74,6 +74,7 @@ assert [source.read_text().splitlines()[report["source_line"] - 1].strip()
 assert reports[0]["elapsed_us"] == 0 < reports[1]["elapsed_us"] <= reports[2]["elapsed_us"]
 assert "second error" in reports[1]["error"] and "second error" in reports[1]["tactic"], reports
 assert "holbuild failed tactic top input goal:" in reports[1]["goal_log"], reports
+assert all("exception" not in report and "declaration_line" not in report for report in reports), reports
 assert verdict["additional_failures"] == [{k: v for k, v in row.items() if k != "event"} for row in reports[1:]]
 assert verdict["scan_stop"] == "end_of_file", verdict
 saved = [path for path in Path(".holbuild").glob("**/*.save") if ".failed" in str(path)]
@@ -188,9 +189,25 @@ source.write_text(header + 'val scan_error = String.implode (List.tabulate (4000
 reports, verdict = run_theory("--scan-failures", "20", "--skip-checkpoints")
 assert verdict["scan_stop"] == "end_of_file", verdict["scan_stop"]
 assert [row["theorem"] for row in reports] == names
+long_exception = {"origin_structure": "Tactical", "origin_function": "FAIL_TAC", "message": "x" * 40000}
+assert reports[0]["exception"] == verdict["proof_failure"]["exception"] == long_exception
 retained = verdict["additional_failures"]
 assert len(retained) + verdict["additional_failures_omitted"] == len(reports) - 1
 assert retained == [{k: v for k, v in row.items() if k != "type"} for row in reports[1:1 + len(retained)]]
+
+source.write_text(header + r'''val unicode_error = String.concat (List.tabulate (140000, fn _ => "\195\169"));
+Theorem oversized_message:
+  T
+Proof
+  FAIL_TAC unicode_error
+QED
+''')
+_, verdict = run_theory()
+detail = verdict["proof_failure"]["exception"]
+assert detail["origin_structure"] == "Tactical" and detail["origin_function"] == "FAIL_TAC", detail.keys()
+prefix, marker, rest = detail["message"].partition(" ... (truncated)")
+assert marker and not rest and len(detail["message"].encode()) <= 256 * 1024
+assert prefix == "é" * ((256 * 1024 - len(marker)) // 2)
 
 source.write_text(header + first + """
 val tools = valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR");

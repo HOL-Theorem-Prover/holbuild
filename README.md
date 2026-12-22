@@ -545,7 +545,8 @@ When HOL identifies a failed proof declaration, the verdict includes
 `proof_failure` with the same fields as a failure-scan row. It gives the
 theorem name, its 1-based `declaration_line` and the diagnostic location.
 When available, `exception` gives the originating HOL structure, function and
-message. The same fields appear in live scan rows and in `additional_failures`.
+message. A field larger than 256 KiB carries a UTF-8 prefix and a truncation
+marker. The same fields appear in live scan rows and in `additional_failures`.
 
 `plan --json` includes each portable theory's descriptor in its node.
 Expand it as described above, write the bytes to a file, and pass

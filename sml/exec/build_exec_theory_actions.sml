@@ -1986,20 +1986,22 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                 in (offset, start, valOf (LargeInt.fromString at)) end
             | _ => raise Base.Error "invalid proof failure report"
         val hol_exception =
-          case tl lines of
-              [] => NONE
-            | [line] =>
-                (case map (valOf o String.fromString) (String.fields (fn c => c = #"\t") line) of
-                     [origin_structure, origin_function, message] =>
-                       SOME {origin_structure = origin_structure, origin_function = origin_function, message = message}
-                   | _ => raise Base.Error "invalid HOL exception report")
-            | _ => raise Base.Error "invalid proof failure report"
+          if isSome observe_failure then
+            (case tl lines of
+                 [] => NONE
+               | [line] =>
+                   (case map (valOf o String.fromString) (String.fields (fn c => c = #"\t") line) of
+                        [origin_structure, origin_function, message] =>
+                          SOME {origin_structure = origin_structure, origin_function = origin_function, message = message}
+                      | _ => raise Base.Error "invalid HOL exception report")
+               | _ => raise Base.Error "invalid proof failure report")
+          else NONE
         fun line_number offset = HolbuildTheoryDiagnostics.line_number_at source_text offset
         val location = String.concatWith "\t"
           [String.toString source_file, Int.toString (line_number start),
            Int.toString (HolbuildTheoryDiagnostics.column_number_at source_text start)]
       in
-        ({row = location ^ "\t" ^ row, declaration_line = SOME (line_number decl),
+        ({row = location ^ "\t" ^ row, declaration_line = if isSome observe_failure then SOME (line_number decl) else NONE,
           hol_exception = hol_exception} : HolbuildStatus.proof_failure, timestamp)
       end
     fun report_primary_failure () =
@@ -2313,7 +2315,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
            val invalid_state = not (answered orelse scan_failed ()) andalso invalid_state msg
            val invalid_resume = not (answered orelse scan_failed ()) andalso invalid_resume msg
            val invalid_prefix = if answered orelse scan_failed () orelse invalid_state orelse invalid_resume then NONE else failed_prefix_to_discard msg
-           val checked = not invalid_state andalso not invalid_resume andalso not (isSome invalid_prefix) andalso
+           val rejected = invalid_state orelse invalid_resume orelse isSome invalid_prefix
+           val checked = not rejected andalso
              (script_failed () orelse (Storage.file_exists script_finished andalso child_exited_with_error ()))
            (* Appending a probe footer changes the log past the recorded range. *)
            val script_error =
@@ -2325,7 +2328,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
              let
                val detail = failure_message_text (describe_failure script_error msg)
                val (handles, executions) = failure_footer NONE
-               val _ = if isSome invalid_prefix then () else report_primary_failure ()
+               val _ = report_primary_failure ()
              in
                report record_verdict
                  {log = build_log, handles = handles, executions = executions,
@@ -2333,14 +2336,13 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                   parents = current_parents path, failure = SOME detail, scan = !scan_summary}
              end
          in
-           (if !passed orelse invalid_state orelse invalid_resume orelse isSome invalid_prefix then ()
-            else if !failed_reported then () else validate_attempt false edit_parents);
+           (if answered orelse rejected then () else validate_attempt false edit_parents);
            (case (Option.mapPartial #report on_verdict, edit_parents) of
                 (SOME observer, SOME path) =>
-                  if not (!passed orelse !failed_reported orelse invalid_state orelse invalid_resume) andalso
+                  if not (answered orelse rejected) andalso
                      (checked orelse not editing) andalso Storage.file_exists path then report_failure (observer, path)
                   else ()
-              | _ => if not answered andalso not (invalid_state orelse invalid_resume orelse isSome invalid_prefix)
+              | _ => if not (answered orelse rejected)
                          andalso (scan_failed () orelse child_exited_with_error ()) then record_verdict () else ());
            (if Storage.file_exists build_log then finish_probe_points checked else ())
            handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason);
