@@ -973,8 +973,8 @@ run `holbuild build --no-cache MyTheory` first to check a fresh build.
 In a fresh checkout, `check` replaces a generated file that differs from what
 its theory writes. `--keep-generated FILE=KEY` (repeatable) keeps the file as it
 is while the theory's input key is `KEY`, as a build does in a checkout that ran
-the theory. `--generated-inputs` keeps the files that dependency packages'
-theories have already written.
+the theory. `--generated-inputs` starts from the files that dependency
+packages' theories have already written, and replaces only those that differ.
 
 `holbuild check --fingerprint MyTheory` builds the theory, then loads it in HOL
 and prints one tab-separated line per axiom, definition and theorem stored

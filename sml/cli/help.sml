@@ -360,8 +360,8 @@ fun command_text "build" =
     \[run].loads rerun every time so those loads' output is included.\n\
     \--remote-only requires --remote-exec. --priority N sets batch priority.\n\n\
     \--keep-generated FILE=KEY (repeatable) keeps a generated file as it is while\n\
-    \its generator's input key is KEY. --generated-inputs keeps the files that\n\
-    \dependency packages' theories have already generated.\n\n\
+    \its generator's input key is KEY. --generated-inputs starts from the files\n\
+    \that dependency packages' theories have already generated.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "buildhol" =
     "Usage:\n\

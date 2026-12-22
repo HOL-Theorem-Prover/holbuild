@@ -598,7 +598,7 @@ fun check_fingerprint tc cli_jobs build_mode selectors =
       fingerprint_script load out sources)
   end
 
-(* Package outputs already present stay with --generated-inputs, and FILE stays
+(* --generated-inputs starts from the package outputs present, and FILE stays
    while its generator's input key is KEY. *)
 fun split_generated_inputs args =
   let
