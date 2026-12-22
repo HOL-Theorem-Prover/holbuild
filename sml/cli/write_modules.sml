@@ -18,7 +18,7 @@ fun run interrupted holdir maxheap args =
     val (event_fd, args) =
       Options.split_value "--event-fd" "--event-fd requires N" (SOME o Wire.parse_fd "--event-fd") NONE args
     val event_fd = required "--event-fd" event_fd
-    val _ = Wire.event_fd event_fd
+    val _ = Wire.output_fd "--event-fd" event_fd
     val (list, args) = Options.split_value "--list" "--list requires a file" SOME NONE args
     val list = required "--list" list
     val _ = case List.filter (fn arg => arg <> "--trknl") args of
