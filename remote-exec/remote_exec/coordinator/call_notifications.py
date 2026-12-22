@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import cast
 from uuid import UUID
 
@@ -31,7 +32,7 @@ class ReadyCall(BaseModel):
     call_id: UUID
     goal_differences: bool = False
     edit: bool = True
-    hold_seconds: float | None = None
+    hold_until: datetime | None = None
     ordinary_only: bool = False
 
 
@@ -193,7 +194,7 @@ class CallNotifications:
         return self._placement.proof_waiter_compatible(
             waiter.host,
             waiter.kind,
-            pinned=wake.call.hold_seconds is None,
+            pinned=wake.call.hold_until is None,
         )
 
     def _dispatch(self, wake: _Wake) -> None:
@@ -204,7 +205,7 @@ class CallNotifications:
             healthy = ready.edit or self._placement.proof_waiter_healthy(
                 waiter.report,
                 waiter.kind,
-                pinned=ready.hold_seconds is None,
+                pinned=ready.hold_until is None,
             )
             return not healthy, waiter.busy, waiter.kind != preferred
 
@@ -221,10 +222,11 @@ class CallNotifications:
     def _received_ready(self, payload: str) -> None:
         if payload:
             ready = ReadyCall.model_validate_json(payload)
-            if ready.hold_seconds is not None:
+            if ready.hold_until is not None:
                 self.cancel_expiry(ready.call_id)
+                delay = max(0.0, (ready.hold_until - self._placement.clock()).total_seconds())
                 self._expiry[ready.call_id] = asyncio.get_running_loop().call_later(
-                    ready.hold_seconds,
+                    delay,
                     self._expire,
                     ready.call_id,
                 )

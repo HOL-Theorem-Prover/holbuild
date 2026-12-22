@@ -509,17 +509,21 @@ STORE_SOURCE = (
         )
     )
 )
-CREATE_CARRIER = r.actions.insert().values(
-    batch_id=_id,
-    input_key=sa.bindparam("carrier", type_=r.string),
-    ac_key=sa.bindparam("request_sha", type_=r.string),
-    spec_sha256=sa.bindparam("request_sha", type_=r.string),
-    theory=sa.bindparam("theory", type_=r.string),
-    remaining_deps=1,
-    state="waiting",
-    tier=TIER,
-    ready_at=sa.func.statement_timestamp(),
-    display_timings=_control_write,
+CREATE_CARRIER = (
+    r.actions.insert()
+    .values(
+        batch_id=_id,
+        input_key=sa.bindparam("carrier", type_=r.string),
+        ac_key=sa.bindparam("request_sha", type_=r.string),
+        spec_sha256=sa.bindparam("request_sha", type_=r.string),
+        theory=sa.bindparam("theory", type_=r.string),
+        remaining_deps=1,
+        state="waiting",
+        tier=TIER,
+        ready_at=sa.func.statement_timestamp(),
+        display_timings=_control_write,
+    )
+    .returning(r.action_ready)
 )
 _build_key = sa.bindparam("build_key", type_=r.string)
 _build_spec = sa.bindparam("spec_sha256", type_=r.string)
@@ -559,7 +563,7 @@ SET_CONTROL = (
         display_timings=_control_write,
     )
 )
-REQUEUE = SET_CONTROL.values(ready_at=sa.func.statement_timestamp())
+REQUEUE = SET_CONTROL.values(ready_at=sa.func.statement_timestamp()).returning(r.action_ready)
 LAST_CLAIM = (
     r.actions.update()
     .where(r.action_batch == _id, r.action_key.in_(r.CALL_ACTIONS))

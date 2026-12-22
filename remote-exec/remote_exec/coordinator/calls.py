@@ -45,7 +45,7 @@ from .call_protocol import (
 from .call_state import CallAnchor, CallControl, CallStatus, EditScan, StoredEditReceipt
 from .call_timing import ClaimAdmissionTimer, PendingClaimTimings
 from .database import BatchTurns
-from .holds import LOCALITY_HOLD_SECONDS, Holds
+from .holds import Holds
 from .hosts import HostLease, HostTracker
 from .locality import edit_key, theory_key
 from .models import HostReport, QueueCounts, Settings
@@ -59,6 +59,7 @@ _probe_publication_failed = "the edit check could not publish its probe points"
 _count = TypeAdapter(int)
 _ids = TypeAdapter(list[UUID])
 _bytes = TypeAdapter(bytes)
+_time = TypeAdapter(datetime)
 _token = TypeAdapter(UUID | None)
 _proof_source = TypeAdapter(ProofSource)
 _publication = TypeAdapter(EditPublication)
@@ -370,15 +371,17 @@ class CallCoordinator:
             )
             carrier = r.EDIT_CALL_ACTION if edit else r.CALL_ACTION
             theory = request.theory if edit else "call"
-            await conn.execute(
-                q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control.model_dump_json(), carrier, theory))
+            ready_at = _time.validate_python(
+                await conn.scalar(
+                    q.CREATE_CARRIER, vars(_CarrierWrite(call_id, digest, control.model_dump_json(), carrier, theory))
+                )
             )
             refusal = await self._edit_refusal(conn, control) if edit else None
             if refusal is not None:
                 call = await self._locked(conn, call_id)
                 await self._refuse_edit(conn, call, refusal)
-            elif not producer_wait and (anchor.probe_status != "pending" or anchor.point_ready):
-                await self._notify_ready(conn, call_id, control)
+            elif not producer_wait:
+                await self._notify_ready(conn, call_id, control, ready_at=ready_at)
         if producer_wait:
             await self.release_producers(call_id)
         return CallId(call_id=call_id)
@@ -418,7 +421,7 @@ class CallCoordinator:
             call.control.producer_wait = False
             call.control.resolved_sha = digest
             await self._save(conn, call, reset_hold=True)
-            await self._notify_ready(conn, call_id, call.control)
+            await self._notify_ready(conn, call_id, call.control, ready_at=call.ready_at)
 
     @staticmethod
     async def _request(conn: AsyncConnection, call: _Call) -> CallRequest | EditRequest:
@@ -620,7 +623,7 @@ class CallCoordinator:
             and call.claimable
             and ((not refused and call.control.refused) or (not released and call.control.released))
         ):
-            await self._notify_ready(conn, call_id, call.control, hold_seconds=0)
+            await self._notify_ready(conn, call_id, call.control)
         return claim
 
     async def _claim_offered(
@@ -797,9 +800,12 @@ class CallCoordinator:
     async def _save(self, conn: AsyncConnection, call: _Call, *, reset_hold: bool = False) -> None:
         if reset_hold:
             call.control.released = False
-        statement = q.REQUEUE if reset_hold else q.SET_CONTROL
         self._claim_timings.attach(call.control.claim_timings)
-        await conn.execute(statement, vars(_ControlWrite(call.call_id, call.control.model_dump_json())))
+        values = vars(_ControlWrite(call.call_id, call.control.model_dump_json()))
+        if reset_hold:
+            call.ready_at = _time.validate_python(await conn.scalar(q.REQUEUE, values))
+        else:
+            await conn.execute(q.SET_CONTROL, values)
 
     @staticmethod
     async def _notify(conn: AsyncConnection, call_id: UUID) -> None:
@@ -811,17 +817,17 @@ class CallCoordinator:
         call_id: UUID,
         control: CallControl,
         *,
-        hold_seconds: float = LOCALITY_HOLD_SECONDS,
+        ready_at: datetime | None = None,
     ) -> None:
-        held = not control.refused and not control.released and hold_seconds > 0
+        deadline = None if ready_at is None or control.refused or control.released else ready_at + CALL_HOLD
         pinned = control.probe_source is not None
-        if control.target is not None and (control.edit or pinned or held):
+        if control.target is not None and (control.edit or pinned or deadline is not None):
             ready = ReadyCall(
                 host=control.target,
                 call_id=call_id,
                 goal_differences=control.goal_differences,
                 edit=control.edit,
-                hold_seconds=hold_seconds if not control.edit and not pinned else None,
+                hold_until=None if control.edit or pinned else deadline,
                 ordinary_only=pinned and control.refused,
             )
             await conn.execute(q.NOTIFY_READY, {"payload": ready.model_dump_json()})
@@ -1136,7 +1142,7 @@ class CallCoordinator:
             call.control.refused = True
             call.control.record_saver_release(self._clock())
         await self._save(conn, call)
-        await self._notify_ready(conn, call.call_id, call.control, hold_seconds=0)
+        await self._notify_ready(conn, call.call_id, call.control)
 
     async def _end_edit(self, conn: AsyncConnection, call: _Call) -> None:
         receipt = call.control.edit_receipt
@@ -1246,15 +1252,7 @@ class CallCoordinator:
         if reset:
             call.control.saver_released_at = None
         await self._save(conn, call, reset_hold=reset)
-        remaining = (
-            LOCALITY_HOLD_SECONDS
-            if reset
-            else min(
-                LOCALITY_HOLD_SECONDS,
-                max(0.0, (call.ready_at + CALL_HOLD - self._clock()).total_seconds()),
-            )
-        )
-        await self._notify_ready(conn, call.call_id, call.control, hold_seconds=remaining)
+        await self._notify_ready(conn, call.call_id, call.control, ready_at=call.ready_at)
         if call.control.edit:
             await self._notify(conn, call.call_id)
 

@@ -66,6 +66,8 @@ class CallPlacement:
         )
 
     def proof_locally_released(self, host: str) -> bool:
+        if self.hosts.quarantine(host, self.clock) == "disk":
+            return True
         if host in self.hosts.host_bases:
             # A restored base alone says nothing about workers connected to another replica.
             return (
