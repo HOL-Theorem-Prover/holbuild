@@ -315,8 +315,8 @@ type input =
 ```
 
 - `focused` marks the goals that the step works on.
-- `emit` returns once the result is safely stored. Use `checked = true` only for a result
-  that the function has verified.
+- `emit` returns once the result is safely stored in the results file. Use
+  `checked = true` only for a result that the function has verified.
 - `HolbuildCall.cores ()` and `HolbuildCall.limits ()` return what the request said.
 - At a point of a scan, `HolbuildCall.scan_provenance ()` returns the theorems that were
   assumed or skipped.
@@ -362,8 +362,8 @@ These options work only for local calls:
   The call writes a command record only if `HOLBUILD_COMMAND_RECORD` asks for one.
 - With `--results-fd`, `emit` returns once the result is written whole, so a slow reader
   holds the function up. After a cancel or the `wall` limit, the reader has two seconds
-  to take a waiting frame. Then the call ends without its last frames, and its exit
-  status isn't 0.
+  to take a waiting frame. Then the call ends without its last frames, possibly in the
+  middle of one, and its exit status isn't 0.
 - `--session-checkpoints DIR` finds the state in the directory where
   `run-theory --session-checkpoints DIR` saved it.
 - The global option `--holdir PATH` names a toolchain that is ready in the local cache.
@@ -371,9 +371,9 @@ These options work only for local calls:
 
 ## Command records
 
-Every build leaves a JSON file in `.holbuild/commands/`, and `call` leaves one in
-`RESULTS.command.json`. To choose the file yourself, set `HOLBUILD_COMMAND_RECORD`, and
-set `HOLBUILD_COMMAND_RECORD_PID` to the process ID that holbuild will have. Commands
+Every build leaves a JSON file in `.holbuild/commands/`, and `call --results`
+leaves one in `RESULTS.command.json`. To choose the file yourself, set
+`HOLBUILD_COMMAND_RECORD`, and set `HOLBUILD_COMMAND_RECORD_PID` to the process ID that holbuild will have. Commands
 that holbuild starts don't match that and leave the file alone.
 
 | Field | Contents |
