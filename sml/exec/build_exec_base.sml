@@ -148,9 +148,10 @@ val keeps_generated_file =
   ref (fn (_ : {path : string, input_key : string}) => !HolbuildSourceIndex.generated_inputs)
 
 fun extra_output_in_place input_key path new_hash =
-  case existing_extra_output_hash path of
-      SOME hash => !keeps_generated_file {path = path, input_key = input_key} orelse new_hash () = hash
-    | NONE => false
+  HolbuildFileUtil.readable path andalso !keeps_generated_file {path = path, input_key = input_key} orelse
+  (case existing_extra_output_hash path of
+       SOME hash => new_hash () = hash
+     | NONE => false)
 
 fun install_staged_extra_output input_key staged destination =
   if extra_output_in_place input_key destination (fn () => HolbuildHash.file_sha256 staged) then ()

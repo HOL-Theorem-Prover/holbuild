@@ -61,17 +61,19 @@ structure HolbuildBuildPlan : sig
   val forget_output_digest: t -> node -> unit
   val forget_output_digests: t -> unit
   val generated_extra_input_consumer: t -> node option
-  val generated_source_owner_nodes: t -> node list
+  val generated_input_owner_nodes: t -> node list
+  val generated_input_owners: t -> string list
   val generated_source_owners: t -> string list
   val generated_sources: t -> node -> string list
   (* What planning reads of the selected theories' extra outputs.  OUTPUTS are
      a theory's own, as declaration and path.  WAITS are the other theories
-     whose outputs it, or anything it depends on, reads.  A BLOCKED one reads
-     an extra input not written yet, so its key would be wrong. *)
-  type generator = {node: node, outputs: (string * string) list, waits: node list, blocked: bool}
+     whose outputs it, or anything it depends on, reads, and NEEDS those of
+     them read as extra inputs, without which it has no right key. *)
+  type generator = {node: node, outputs: (string * string) list, waits: node list, needs: node list}
   (* MISSING are the theories that have yet to write an extra input. *)
   val generators: t -> {generators: generator list, missing: node list}
-  val next_generated_source_owners: t -> string list -> string list
+  val next_generated_input_owners: t -> string list -> string list
+  val unblocked_generators: generator list -> node list -> generator list
   val is_generated_source: t -> node -> bool
   val indexed_key_id: (string * 'a) vector -> string -> 'a
   val input_expansions: t -> (string * string * string * input_expansion) list
@@ -393,13 +395,9 @@ fun generated_sources plan node =
     map (extra_output_path node) (List.filter discoverable (#extra_outputs (dependencies plan node)))
   end
 
-(* The selected theories that write SML sources discovery finds.  Until such
-   a theory runs, its sources are missing or may be stale, so the plan cannot
-   have a node for them or a key for their content. *)
-fun generated_source_owner_nodes plan =
-  List.filter (not o null o generated_sources plan) (selected_nodes plan)
-
-fun generated_source_owners plan = unique_strings (map logical_name (generated_source_owner_nodes plan))
+(* The selected theories that write SML sources discovery finds. *)
+fun generated_source_owners plan =
+  unique_strings (map logical_name (List.filter (not o null o generated_sources plan) (selected_nodes plan)))
 
 fun find_key_id index node_key = lookup_index index node_key SOME NONE
 
@@ -1355,107 +1353,161 @@ fun extra_input_decls plan node =
     manifest @ declared
   end
 
-type generator = {node : node, outputs : (string * string) list, waits : node list, blocked : bool}
-
-(* Those of FILES that an extra input of NODE names: directly, through a
-   directory holding one or with a glob. *)
-fun extra_inputs_among plan files node =
-  let
-    fun inside dir path =
-      if path = dir then SOME ""
-      else HolbuildKVCodec.strip_prefix (if String.isSuffix "/" dir then dir else dir ^ "/") path
-    fun matcher base decl =
-      if path_has_glob decl then
-        let val root = normalize_path base
-        in fn file => case inside root file of
-                          SOME rel => HolbuildSourceIndex.glob_match decl rel
-                        | NONE => false end
-      else
-        let val root = normalize_path (if Path.isAbsolute decl then decl else Path.concat (base, decl))
-        in isSome o inside root end
-    fun matchers (label, base, decl) =
-      matcher base decl ::
-      (if Path.isAbsolute decl then []
-       else case input_overlay plan node (input_dir node label) of
-                SOME dir => [matcher dir decl]
-              | NONE => [])
-    val matchers = List.concat (map matchers (extra_input_decls plan node))
-  in
-    if null matchers then [] else List.filter (fn file => List.exists (fn matches => matches file) matchers) files
-  end
+type generator = {node : node, outputs : (string * string) list, waits : node list, needs : node list}
 
 fun theory_outputs plan node =
   if #kind (source_of node) <> HolbuildSourceIndex.TheoryScript then []
   else map (fn declaration => (declaration, extra_output_path node declaration)) (#extra_outputs (dependencies plan node))
 
-fun selected_outputs plan =
-  List.concat (map (fn node => map (fn (_, path) => (path, node)) (theory_outputs plan node)) (selected_nodes plan))
+(* The selected theories' extra outputs that an extra input of a node names,
+   each with its writer.  They are indexed by the paths a declaration reaches
+   them from: their own and the directories above it, up to a .holbuild
+   directory, which files_under skips. *)
+fun generated_extra_inputs plan =
+  let
+    fun add ((path, writer), table) =
+      let
+        fun reached_from dir table =
+          let
+            val table = Binarymap.insert (table, dir, (path, writer) :: getOpt (Binarymap.peek (table, dir), []))
+            val parent = Path.dir dir
+          in if parent = dir orelse Path.file dir = ".holbuild" then table else reached_from parent table end
+      in reached_from path table end
+    fun outputs node = map (fn (_, path) => (path, node)) (theory_outputs plan node)
+    val outputs =
+      List.foldl add (Binarymap.mkDict String.compare) (List.concat (map outputs (selected_nodes plan)))
+    fun under path = getOpt (Binarymap.peek (outputs, path), [])
+    fun matching base decl =
+      if path_has_glob decl then
+        let val root = normalize_path base
+        in List.filter (fn (path, _) =>
+             HolbuildSourceIndex.glob_match decl (Path.mkRelative {path = path, relativeTo = root})) (under root) end
+      else under (normalize_path (if Path.isAbsolute decl then decl else Path.concat (base, decl)))
+    fun inputs node (label, base, decl) =
+      matching base decl @
+      (if Path.isAbsolute decl then []
+       else case input_overlay plan node (input_dir node label) of
+                SOME dir => matching dir decl
+              | NONE => [])
+  in
+    if Binarymap.numItems outputs = 0 then fn _ => []
+    else fn node => List.concat (map (inputs node) (extra_input_decls plan node))
+  end
 
 (* A selected theory whose extra input names a selected theory's extra output. *)
 fun generated_extra_input_consumer plan =
-  case map #1 (selected_outputs plan) of
-      [] => NONE
-    | files => List.find (not o null o extra_inputs_among plan files) (selected_nodes plan)
+  List.find (not o null o generated_extra_inputs plan) (selected_nodes plan)
+
+(* Which of a theory's outputs planning reads: SML sources and the selected
+   nodes' EXTRA_INPUTS. *)
+fun outputs_read plan extra_inputs =
+  let val read = Redblackset.addList (Redblackset.empty String.compare, map #1 extra_inputs)
+  in
+    fn node =>
+      let val sources = generated_sources plan node
+      in List.filter (fn (_, path) => Redblackset.member (read, path) orelse member path sources)
+           (theory_outputs plan node) end
+  end
+
+(* The selected theories whose outputs planning reads.  Until such a theory
+   runs, its files are missing or may be stale, so the plan cannot have a node
+   for them or a key for their content. *)
+fun generated_input_owner_nodes plan =
+  let val selected = selected_nodes plan
+  in List.filter (not o null o outputs_read plan (List.concat (map (generated_extra_inputs plan) selected))) selected end
+
+fun generated_input_owners plan = unique_strings (map logical_name (generated_input_owner_nodes plan))
 
 fun generators plan =
-  case selected_outputs plan of
-      [] => {generators = [], missing = []}
-    | owned =>
   let
     val selected = selected_nodes plan
-    val files = map #1 owned
-    val owners = List.foldl (fn ((path, node), table) => Binarymap.insert (table, path, node))
-      (Binarymap.mkDict String.compare) owned
-    fun owners_of paths =
-      let fun add (path, table) =
-            let val node = Binarymap.find (owners, path) in Binarymap.insert (table, key node, node) end
-      in map #2 (Binarymap.listItems (List.foldl add (Binarymap.mkDict String.compare) paths)) end
-    fun add_module (path, table) =
+    val inputs = Vector.fromList (map (generated_extra_inputs plan) selected)
+    fun inputs_of node = Vector.sub (inputs, plan_node_id plan node)
+    val extra_inputs = List.concat (Vector.foldr op:: [] inputs)
+    fun add_module ((path, writer), table) =
       case HolbuildSourceIndex.source_module (Path.file path) of
           NONE => table
         | SOME (_, name) =>
-            Binarymap.insert (table, name, path :: getOpt (Binarymap.peek (table, name), []))
-    val sources = List.concat (map (generated_sources plan) selected)
-    val modules = List.foldl add_module (Binarymap.mkDict String.compare) sources
-    fun module_files (SymbolicDependency {name, reason, ...}) =
-      if reason = DeclaredExtraInput then [] else getOpt (Binarymap.peek (modules, name), [])
-    val inputs = Vector.fromList (map (extra_inputs_among plan files) selected)
-    fun inputs_of node = Vector.sub (inputs, plan_node_id plan node)
-    fun reads node = inputs_of node @ List.concat (map module_files (symbolic_dependencies plan node))
-    fun path_set paths = Redblackset.addList (Redblackset.empty String.compare, paths)
-    val extra_inputs = path_set (List.concat (map inputs_of selected))
-    val read = Redblackset.addList (extra_inputs, sources)
-    val unwritten = path_set (List.filter (not o HolbuildFileUtil.readable) (Redblackset.listItems extra_inputs))
+            Binarymap.insert (table, name, (path, writer) :: getOpt (Binarymap.peek (table, name), []))
+    val modules = List.foldl add_module (Binarymap.mkDict String.compare)
+      (List.concat (map (fn node => map (fn path => (path, node)) (generated_sources plan node)) selected))
+    fun mentioned node =
+      List.concat (map
+        (fn SymbolicDependency {name, reason, ...} =>
+           if reason = DeclaredExtraInput then [] else getOpt (Binarymap.peek (modules, name), []))
+        (symbolic_dependencies plan node))
+    fun writers files =
+      map #2 (Binarymap.listItems
+        (List.foldl (fn ((_, node), table) => Binarymap.insert (table, key node, node))
+          (Binarymap.mkDict String.compare) files))
+    val outputs_of = outputs_read plan extra_inputs
     fun generator node =
-      case List.filter (fn (_, path) => Redblackset.member (read, path)) (theory_outputs plan node) of
+      case outputs_of node of
           [] => NONE
         | outputs =>
-            let val cone = node :: transitive_project_deps plan node
+            let
+              val cone = node :: transitive_project_deps plan node
+              val others = List.filter (fn other => key other <> key node) o writers
+              val extra = List.concat (map inputs_of cone)
             in
-              SOME {node = node, outputs = outputs,
-                    waits = List.filter (fn other => key other <> key node)
-                              (owners_of (List.concat (map reads cone))),
-                    blocked = List.exists (fn path => Redblackset.member (unwritten, path))
-                                (List.concat (map inputs_of cone))}
+              SOME {node = node, outputs = outputs, needs = others extra,
+                    waits = others (extra @ List.concat (map mentioned cone))}
             end
   in
-    {generators = List.mapPartial generator selected, missing = owners_of (Redblackset.listItems unwritten)}
+    {generators = List.mapPartial generator selected,
+     missing = writers (List.filter (not o HolbuildFileUtil.readable o #1) extra_inputs)}
   end
 
-(* The theories writing SML sources to run next, once those named in BUILT
-   have: the ones that read no other waiting one's outputs, or all of them if
-   each does. *)
-fun next_generated_source_owners plan built =
-  case List.filter (fn name => not (member name built)) (generated_source_owners plan) of
+(* The keys of the GENERATORS that wait for one of PENDING, directly or
+   through others.  OTHERS_OF gives those one waits for. *)
+fun blocked_generators others_of generators pending =
+  let
+    fun add_readers (generator : generator, table) =
+      List.foldl (fn (other, table) =>
+          Binarymap.insert (table, key other,
+            key (#node generator) :: getOpt (Binarymap.peek (table, key other), [])))
+        table (others_of generator)
+    val readers = List.foldl add_readers (Binarymap.mkDict String.compare) generators
+    fun block (name, blocked) =
+      List.foldl (fn (reader, blocked) =>
+          if Redblackset.member (blocked, reader) then blocked
+          else block (reader, Redblackset.add (blocked, reader)))
+        blocked (getOpt (Binarymap.peek (readers, name), []))
+  in
+    List.foldl block (Redblackset.empty String.compare) (map key pending)
+  end
+
+fun is_among nodes ({node, ...} : generator) = List.exists (fn other => key other = key node) nodes
+
+(* The GENERATORS that can run while PENDING ones haven't.  A mentioned name
+   can be misread, so if every pending one waits for another, only extra
+   inputs, which are declared, count as waits. *)
+fun unblocked_generators generators pending =
+  let
+    fun by others_of =
+      let val blocked = blocked_generators others_of generators pending
+      in List.filter (fn {node, ...} => not (Redblackset.member (blocked, key node))) generators end
+    val ready = by #waits
+  in
+    if List.exists (is_among pending) ready then ready
+    else map (fn {node, outputs, needs, ...} => {node = node, outputs = outputs, waits = needs, needs = needs}) (by #needs)
+  end
+
+(* The theories writing files planning reads to run next, once those named in
+   BUILT have: the ones that wait for no other.  If each does, there is no
+   right order, so the one the most others wait for runs alone. *)
+fun next_generated_input_owners plan built =
+  case List.filter (fn node => not (member (logical_name node) built)) (generated_input_owner_nodes plan) of
       [] => []
     | waiting =>
         let
-          fun waits node = member (logical_name node) waiting
-          fun ready ({node, waits = others, ...} : generator) = waits node andalso not (List.exists waits others)
+          val {generators, ...} = generators plan
+          fun readers node = Redblackset.numItems (blocked_generators #needs generators [node])
+          fun most_read (node, best) = if readers node > readers best then node else best
         in
-          case List.filter ready (#generators (generators plan)) of
-              [] => waiting
-            | first => map (logical_name o #node) first
+          case List.filter (is_among waiting) (unblocked_generators generators waiting) of
+              [] => [logical_name (List.foldl most_read (hd waiting) (tl waiting))]
+            | ready => map (logical_name o #node) ready
         end
 
 (* Watch the declaring scripts and nearest existing overlay ancestor for outputs not on disk yet. *)

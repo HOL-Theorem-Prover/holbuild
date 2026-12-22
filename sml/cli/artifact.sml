@@ -106,7 +106,7 @@ fun build_image tc cli_jobs command args =
         val initial = plan_heap ()
         fun observe plan = if Option.isSome url then () else HolbuildCommandSummary.observe_plan project plan
         val ({plan, ...}, _) =
-          Project.build_generated_source_owners (#holdir tc)
+          Project.build_generated_input_owners (#holdir tc)
             {view = SOME, build = fn _ => build_plan, replan = plan_heap} initial
           handle e => (observe (#plan initial); raise e)
         val _ = observe plan

@@ -192,17 +192,24 @@ fun fingerprint_script load output sources =
 fun with_check_targets tc cli_jobs build_mode theories inspect =
   let
     val project = HolbuildToolchain.time_phase "project.discover" Project.load
-    val {index, ...} = Project.prepare_source_index "check" (Project.resolution_for_toolchain tc) project
+    val resolution = Project.resolution_for_toolchain tc
+    val {index, ...} = Project.prepare_source_index "check" resolution project
     val logical_names = map (#logical_name o HolbuildCliExecutionPlan.find_theory_source "check" index) theories
     fun prebuild_and_rediscover targets =
       (Build.prebuild build_mode tc cli_jobs (BuildOptions.prebuild_request {for_check = true} targets);
        HolbuildToolchain.time_phase "check.project.rediscover" Project.load)
-    val project = prebuild_and_rediscover (HolbuildBuildPlan.unique_strings logical_names)
-    val project =
-      case #run_loads project of
-          [] => project
-        | loads => prebuild_and_rediscover loads
-    val {index, components} = Project.prepare_source_index "check" (Project.resolution_for_toolchain tc) project
+    (* One build, so that a theory only the loads need writes its files before
+       a checked theory reads them.  A load that such a theory writes is
+       discovered only after it. *)
+    val targets = HolbuildBuildPlan.unique_strings (logical_names @ #run_loads project)
+    fun discovered target =
+      List.all (fn name => List.exists (fn source => #logical_name source = name) index)
+        (Project.default_build_targets resolution project index [target])
+      handle Error _ => false | HolbuildSourceIndex.Error _ => false
+    val known = List.filter discovered targets
+    val project = prebuild_and_rediscover known
+    val project = if known = targets then project else prebuild_and_rediscover targets
+    val {index, components} = Project.prepare_source_index "check" resolution project
   in
     inspect {project = project, index = index, components = components,
              logical_names = logical_names}

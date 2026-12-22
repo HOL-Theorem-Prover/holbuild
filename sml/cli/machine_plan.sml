@@ -427,6 +427,7 @@ fun render jobs (outputs : table_outputs) request tc theories project exact_key 
             end
         | SOME planned =>
             render_tables (HolbuildCliProjectContext.effective_jobs project jobs) outputs git encoding tc project theory_key planned
+    val complete = getOpt (Option.map #complete (Option.mapPartial #generated planned), true)
     val fields =
       [JSON.json_string_field "minimum_version" HolbuildVersion.version,
         Schema.field "request" (strings request),
@@ -446,7 +447,7 @@ fun render jobs (outputs : table_outputs) request tc theories project exact_key 
            JSON.json_string_field "base_state" (TC.file_hash (TC.base_state tc)),
            Schema.field "theories" (strings theories)]] @ tables @ shared_tables ()
   in
-    result "plan" (JSON.json_bool_field "slice_compatible" (!compatible) :: fields)
+    result "plan" (JSON.json_bool_field "slice_compatible" (!compatible andalso complete) :: fields)
   end handle PlanDeps.Invalid detail => raise Options.Error detail
 
 exception Fallback of string * string

@@ -301,9 +301,9 @@ fun run_once mode tc cli_jobs prepared
       else ()
     fun after_success plan =
       if library_warnings then HolbuildCliLibraryWarnings.run tc project plan else ()
-    fun stale_source_owner ({plan, toolchain_key, ...} : HolbuildRemoteBuild.planned, options, keys) =
+    fun stale_input_owner ({plan, toolchain_key, ...} : HolbuildRemoteBuild.planned, options, keys) =
       let
-        val owners = HolbuildBuildPlan.generated_source_owner_nodes plan
+        val owners = HolbuildBuildPlan.generated_input_owner_nodes plan
         fun outputs_exist owner =
           List.all (fn declaration => OS.FileSys.access (HolbuildBuildPlan.extra_output_path owner declaration, []))
             (#extra_outputs (HolbuildBuildPlan.dependencies plan owner))
@@ -345,7 +345,7 @@ fun run_once mode tc cli_jobs prepared
             | (_, HolbuildManifestUtil.ConflictingRead path) =>
                 HolbuildPlanRecord.Fallback ("read different versions of " ^ path)
             | _ =>
-              if after_owners then HolbuildPlanRecord.Fallback "theories that write SML sources ran"
+              if after_owners then HolbuildPlanRecord.Fallback "theories that write files planning reads ran"
               else time "plan.record" (fn () =>
                      HolbuildPlanRecord.restore
                        {dir = record_dir, graph = graph, tc = tc, fingerprint = fingerprint, start_ns = start_ns,
@@ -402,10 +402,10 @@ fun run_once mode tc cli_jobs prepared
                 in (prepare (), members, runs) end
               else (initial, members, 0)
             fun record_plan () =
-              case stale_source_owner planned of
+              case stale_input_owner planned of
                   SOME owner =>
                     say ("plan record not written: " ^ HolbuildBuildPlan.logical_name owner ^
-                         " writes SML sources and is not up to date")
+                         " writes files planning reads and is not up to date")
               | NONE =>
                   write plan_runs (context {members = members,
                                   dirs = HolbuildPlanRecord.watched_dirs graph dirs,
@@ -429,10 +429,10 @@ fun run_once mode tc cli_jobs prepared
                             toolchain_key = toolchain_key, components = NONE}
             val keys = #3 planned ()
             val _ =
-              case stale_source_owner planned of
+              case stale_input_owner planned of
                   SOME owner =>
                     raise HolbuildPlanRecord.Fall (HolbuildBuildPlan.logical_name owner ^
-                                                   " writes SML sources and is not up to date")
+                                                   " writes files planning reads and is not up to date")
                 | NONE => ()
             val _ = if generator_ran () then raise HolbuildPlanRecord.Fall "a generator ran" else ()
             val changed_keys = HolbuildPlanRecord.changed_keys record index plan keys
@@ -481,7 +481,7 @@ fun run_once mode tc cli_jobs prepared
     fun plan_build_with defer_write =
       with_unreachable_warning (if use_prepared then with_options (prepare_plan targets (prepared_sources ()))
                                 else plan_with_record defer_write false)
-    fun plan_after_source_owners defer_write build_owners initial =
+    fun plan_after_input_owners defer_write build_owners initial =
       let
         fun view ({components, index, plan, ...} : HolbuildRemoteBuild.planned, _, _) =
           Option.map (fn components => {components = components, index = index, plan = plan}) components
@@ -494,7 +494,7 @@ fun run_once mode tc cli_jobs prepared
             (if use_prepared then with_options (prepare_plan targets (Project.prepare_source_index "build" resolution project))
              else plan_with_record defer_write true)
         val (actual, rebuilt) =
-          Project.build_generated_source_owners (#holdir tc) {view = view, build = build, replan = replan} initial
+          Project.build_generated_input_owners (#holdir tc) {view = view, build = build, replan = replan} initial
       in
         deny_unreachable actual;
         (actual, rebuilt)
@@ -533,7 +533,7 @@ fun run_once mode tc cli_jobs prepared
       let
         val initial as ({plan, ...}, _, _) = plan_build_with false
         val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, actual_keys), _) =
-          plan_after_source_owners false (fn (options, plan, key) => execute options plan key) initial
+          plan_after_input_owners false (fn (options, plan, key) => execute options plan key) initial
           handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
         val _ = HolbuildCommandSummary.observe_plan project actual
         val keys = actual_keys ()
@@ -593,7 +593,7 @@ fun run_once mode tc cli_jobs prepared
                 let
                   val {generators, missing} = BP.generators plan
                   val names = map BP.logical_name
-                  val ready = List.filter (not o #blocked) generators
+                  val ready = BP.unblocked_generators generators missing
                   fun is_ready owner = List.exists (fn {node, ...} => BP.key node = BP.key owner) ready
                 in
                   (* The reader of an extra input not written yet has no key, so plan only the
@@ -673,7 +673,7 @@ fun run_once mode tc cli_jobs prepared
                  planning_ahead = planning_ahead, plan_dropped = plan_dropped, pending_plan_write = pending_plan_write,
                  last_plan_record = last_plan_record, last_checkout = last_checkout,
                  plan_build_with = plan_build_with,
-                 plan_after_source_owners = plan_after_source_owners, build_theory_locally = build_theory_locally,
+                 plan_after_input_owners = plan_after_input_owners, build_theory_locally = build_theory_locally,
                  write_pending_plan = write_pending_plan, execute_build = execute_build, after_success = after_success} remote))
   end
 

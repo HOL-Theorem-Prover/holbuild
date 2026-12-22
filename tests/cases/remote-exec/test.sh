@@ -829,7 +829,7 @@ SML
 : > "$state/requests.log"
 (cd "$generated" && "$HOLBUILD_BIN" --remote-cache "$remote_url" build --remote-exec "$coordinator" --detach UseLib) \
   > "$tmpdir/generated-detach.log" 2>&1 && { cat "$tmpdir/generated-detach.log" >&2; exit 1; }
-require_grep "remote execution: theories that write SML sources build before the rest is planned" "$tmpdir/generated-detach.log"
+require_grep "remote execution: theories that write files planning reads build before the rest is planned" "$tmpdir/generated-detach.log"
 require_no_grep "GenTheory built" "$tmpdir/generated-detach.log"
 project=$generated run generated-only 75 build --remote-exec "$coordinator" --remote-only --attach genb UseLib
 require_grep "remote execution: batch genb can't be followed (HTTP 404)" "$tmpdir/generated-only.log"
@@ -857,7 +857,7 @@ gen_log=$generated/.holbuild/logs/current/rxgen/GenTheory/build.log
 rm "$generated/src/GenML.sml" "$gen_log"
 : > "$state/requests.log"
 project=$generated run generated-done 0 build --remote-exec "$coordinator" --remote-only --attach "$gen_batch" UseLib
-require_grep "remote execution: batch $gen_batch finished; theories that write SML sources build before the rest is planned; restoring from the cache" \
+require_grep "remote execution: batch $gen_batch finished; theories that write files planning reads build before the rest is planned; restoring from the cache" \
   "$tmpdir/generated-done.log"
 require_grep "GenTheory restored from cache" "$tmpdir/generated-done.log"
 cmp "$remote_root/cas/$gen_log_sha" "$gen_log"
@@ -1575,7 +1575,7 @@ require_grep "remote rxp:BTheory: cancelled; its worker log:" "$tmpdir/stopped-g
 require_grep "child log: .*/.holbuild/logs/remote/[0-9a-f]*\\.log" "$tmpdir/stopped-gen.log"
 require_grep "the current source's log" "$project/.holbuild/logs/current/rxp/BTheory/build.log"
 require_grep "b_thm" "$tmpdir/stopped-gen.log"
-require_grep "remote execution: batch $batch cancelled; theories that write SML sources build before the rest is planned, so this build restored nothing from it" \
+require_grep "remote execution: batch $batch cancelled; theories that write files planning reads build before the rest is planned, so this build restored nothing from it" \
   "$tmpdir/stopped-gen.log"
 require_no_grep "^POST" "$state/requests.log"
 require_no_grep "GenTheory built\|BTheory built\|restored from cache" "$tmpdir/stopped-gen.log"
@@ -1678,7 +1678,7 @@ require_grep "remote rxgenpkg:GenTheory: proof; its worker log:" "$tmpdir/dep-at
 require_grep "the failed action's worker log" "$tmpdir/dep-attach.log"
 require_grep "remote rxdependent:UseTheory: cancelled; its worker log:" "$tmpdir/dep-attach.log"
 require_grep "the stopped action's worker log" "$tmpdir/dep-attach.log"
-require_grep "remote execution: batch depgen cancelled; theories that write SML sources build before the rest is planned, so this build restored nothing from it" \
+require_grep "remote execution: batch depgen cancelled; theories that write files planning reads build before the rest is planned, so this build restored nothing from it" \
   "$tmpdir/dep-attach.log"
 require_grep "^GET /v1/batches/depgen/events" "$state/requests.log"
 require_no_grep "^POST" "$state/requests.log"

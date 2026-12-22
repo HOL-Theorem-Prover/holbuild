@@ -544,8 +544,8 @@ are taken as current and never overwritten. The plan then has two more fields:
   before the plan is final, after those it waits for. Text fields are string
   references.
 - `complete` is false while an extra input is missing that a planned theory
-  writes. The plan then covers only the generators that do not read such a
-  file, with their dependencies. Run them and plan again.
+  writes. The plan then covers only the generators that can already run, with
+  their dependencies, and can't be the base of a slice. Run them and plan again.
 
 Pass `--generated-inputs` to `run-theory` and `run-script` too when the
 checkout holds generated files.
@@ -1332,6 +1332,12 @@ fresh checkout plans the theory:
 [actions.UseLib]
 deps = ["GenTheory"]
 ```
+
+In the same way, a planned theory whose output another planned theory names in
+`extra_deps`, by path or through a directory or glob, runs before the rest is
+planned, so its reader is keyed on the file it writes and not on an old copy.
+Theories that name each other's outputs have no right order. They run one at a
+time.
 
 ### Generated source
 
@@ -3121,8 +3127,8 @@ behavior. A batch being resubmitted does not fetch failure logs first.
 `--detach` submits the batch, prints its id (`holbuild: remote batch <id>`)
 and exits; if the batch can't be submitted, it fails rather than building
 locally. `--attach <id>` follows that batch and then builds as above. When
-the plan has a theory that writes SML sources, which no batch can take over,
-it follows the batch to its end, prints its failed or stopped theories' logs
+the plan has a theory that writes files planning reads, which no batch can take
+over, it follows the batch to its end, prints its failed or stopped theories' logs
 (saved under `.holbuild/logs/remote/<sha>.log`), and then restores from the
 cache under `--remote-only`, or builds locally without it, submitting nothing;
 under `--remote-only` a batch that failed or was cancelled fails the build
