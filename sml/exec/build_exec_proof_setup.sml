@@ -296,14 +296,8 @@ fun dependency_input_digest_for_order toolchain_key project_lines preload_order 
 fun dependency_input_digest_for_chunks toolchain_key =
   let val header = KV.render (dependency_input_header toolchain_key)
   in fn project_chunks => fn preload_order =>
-    let
-      val chunks = header :: (project_chunks @
-        (if null preload_order then [] else [KV.render preload_order]))
-    in
-      case HolbuildHash.native_stream_sha256 (fn write => List.app write chunks) of
-          SOME key => key
-        | NONE => HolbuildToolchain.hash_text (String.concat chunks)
-    end
+    HolbuildToolchain.hash_chunks
+      (header :: (project_chunks @ (if null preload_order then [] else [KV.render preload_order])))
   end
 
 fun dependency_input_digest toolchain_key plan node project_lines =
@@ -686,6 +680,20 @@ fun parallel_all width work items =
         end
 end
 
+fun batches size items =
+  if length items <= size then [items]
+  else List.take (items, size) :: batches size (List.drop (items, size))
+
+fun parallel_batches width process items =
+  let val work = map (fn batch => (batch, ref [])) (batches 256 items)
+  in
+    parallel_all width (fn (batch, results) => results := process batch) work;
+    List.concat (map (op ! o #2) work)
+  end
+
+(* PREPARE () gives each batch a function of its own, with its own scratch. *)
+fun parallel_map width prepare = parallel_batches width (fn batch => map (prepare ()) batch)
+
 (* The files a node hands its dependents, by role, plus a line for what they
    don't show.  A theory hands over its generated files, its load manifests
    (which carry its ML dependencies), its kernel trace if it has one, and its
@@ -807,17 +815,7 @@ fun files_sha256_in_parallel root files =
       in
         rev (#2 (List.foldl add (hashes, []) files))
       end
-    fun chunks [] _ = []
-      | chunks files remaining =
-          let val n = Int.min (256, remaining)
-          in List.take (files, n) :: chunks (List.drop (files, n)) (remaining - n) end
-    val chunks = chunks files (length files)
-    val hashes = Array.array (length chunks, [])
-  in
-    parallel_all 8 (fn (i, chunk) => Array.update (hashes, i, hash_chunk chunk))
-      (ListPair.zip (List.tabulate (length chunks, fn i => i), chunks));
-    List.concat (Array.foldr op:: [] hashes)
-  end
+  in parallel_batches 8 hash_chunk files end
 
 fun output_digests project toolchain_key plan nodes =
   let

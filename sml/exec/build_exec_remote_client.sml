@@ -132,7 +132,7 @@ fun remote_proof_failure (options : ProofSetup.build_options) tc project plan ke
 (* ActionSpecs: a theory action serialized for a remote worker, and the batch
    of uncached actions a coordinator schedules.  Everything a spec names is
    relative to an action root or the theory's stage root, never to this
-   machine.  The README describes the formats. *)
+   machine.  docs/worker-formats.md describes the formats. *)
 
 val action_spec_header = "holbuild-action-spec-v1"
 val action_batch_header = "holbuild-action-batch-v1"

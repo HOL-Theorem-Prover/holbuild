@@ -7,10 +7,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import termios
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from struct import unpack
 from time import monotonic, sleep
+from typing import BinaryIO
 
 from machine_plan import load_plan
 
@@ -75,39 +78,33 @@ def put_blob(data: bytes) -> str:
     return key
 
 
-def frames(
-    *, partial: bool = False, result_path: Path = results
-) -> list[tuple[str, str]]:
+def read_frames(stream: BinaryIO, *, partial: bool = False) -> list[tuple[str, str]]:
     seen: list[tuple[str, str]] = []
-    if not result_path.exists():
-        return seen
-    with result_path.open("rb") as stream:
-        while line := stream.readline():
-            if not line.endswith(b"\n") and partial:
-                break
-            tag, length = line.split()
-            size = int(length)
-            payload = stream.read(size)
-            if len(payload) != size and partial:
-                break
-            assert len(payload) == size, (tag, length, payload)
-            seen.append((tag.decode(), payload.decode()))
+    while line := stream.readline():
+        if not line.endswith(b"\n") and partial:
+            break
+        tag, length = line.split()
+        size = int(length)
+        payload = stream.read(size)
+        if len(payload) != size and partial:
+            break
+        assert len(payload) == size, (tag, length, payload)
+        seen.append((tag.decode(), payload.decode()))
     return seen
 
 
-@contextmanager
-def call(
-    point: str,
-    mode: str,
-    *options: str,
-    cache_dir: Path = cache,
-    cwd: Path = project,
-    command_prefix: tuple[str, ...] = (),
-    driver_options: tuple[str, ...] = (),
-    tmpdir: str | None = None,
-    invocation: str = "test",
-    result_path: Path = results,
-) -> Iterator[subprocess.Popen[bytes]]:
+def frames(
+    *, partial: bool = False, result_path: Path = results
+) -> list[tuple[str, str]]:
+    if not result_path.exists():
+        return []
+    with result_path.open("rb") as stream:
+        return read_frames(stream, partial=partial)
+
+
+def write_request(
+    point: str, mode: str, *options: str, invocation: str = "test"
+) -> None:
     tags = fields(point)
     request.write_text(
         "\n".join(
@@ -125,6 +122,22 @@ def call(
             )
         )
     )
+
+
+@contextmanager
+def call(
+    point: str,
+    mode: str,
+    *options: str,
+    cache_dir: Path = cache,
+    cwd: Path = project,
+    command_prefix: tuple[str, ...] = (),
+    driver_options: tuple[str, ...] = (),
+    tmpdir: str | None = None,
+    invocation: str = "test",
+    result_path: Path = results,
+) -> Iterator[subprocess.Popen[bytes]]:
+    write_request(point, mode, *options, invocation=invocation)
     results.unlink(missing_ok=True)
     record.unlink(missing_ok=True)
     argv = [
@@ -865,6 +878,158 @@ os.mkfifo(entry_path / "last-used")
 (locked_cache / "blobs").symlink_to(cache / "blobs", target_is_directory=True)
 with call(failed, "once", "wall=3", cache_dir=locked_cache) as child:
     check(child, "completed", candidate, timeout=5)
+
+with call(failed, "once", driver_options=("--holdir", str(root))) as child:
+    check(child, "failed")
+    assert "not ready in this cache" in frames()[-1][1]
+
+# A supervisor reads results from a pipe, with the states in their own directory
+# and no project.
+session_cache = root / "session-cache"
+session_cache.mkdir()
+for name in ("hol-toolchains", "toolchain-trust", "blobs", "theory-modules"):
+    (session_cache / name).symlink_to(cache / name, target_is_directory=True)
+session = root / "session"
+session.mkdir()
+(session / "checkpoint-store").symlink_to(
+    cache / "checkpoint-store", target_is_directory=True
+)
+no_project = root / "no-project"
+no_project.mkdir()
+
+
+@contextmanager
+def descriptor_call(
+    mode: str, *options: str
+) -> Iterator[tuple[subprocess.Popen[bytes], BinaryIO]]:
+    write_request(failed, mode, *options)
+    results.unlink(missing_ok=True)
+    record.unlink(missing_ok=True)
+    reader, writer = os.pipe()
+    argv = [
+        *(binary, "--holdir", str(holdir), "call", "--request", str(request)),
+        *("--results-fd", str(writer), "--session-checkpoints", str(session)),
+    ]
+    with (root / "call.log").open("wb") as log, os.fdopen(reader, "rb") as stream:
+        process = subprocess.Popen(
+            argv,
+            cwd=no_project,
+            stdout=log,
+            stderr=log,
+            env=os.environ | {"HOLBUILD_CACHE": str(session_cache)},
+            pass_fds=(writer,),
+        )
+        os.close(writer)
+        try:
+            yield process, stream
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+
+
+with descriptor_call("two") as (child, stream):
+    *captured, (last, timings) = read_frames(stream)
+    assert child.wait(timeout=10) == 0, (root / "call.log").read_text()
+assert captured == [
+    ("invocation", "test"),
+    candidate,
+    ("checked", "second"),
+    ("status", "completed"),
+], captured
+assert last == "phases" and {phase["name"] for phase in json.loads(timings)} >= {
+    "call-find-state",
+    "call-inputs",
+    "call-start-hol",
+    "call-load-state",
+    "call-load-modules",
+    "call-solve",
+}, timings
+assert not results.exists() and not record.exists()
+
+
+def wait_for_flood(process: subprocess.Popen[bytes], stream: BinaryIO) -> None:
+    def flooded() -> bool:
+        queued = fcntl.ioctl(stream, termios.FIONREAD, bytes(4))
+        return unpack("i", queued)[0] > 4096
+
+    wait_until(flooded, process, root / "call.log")
+
+
+with descriptor_call("flood") as (child, stream):
+    wait_for_flood(child, stream)
+    child.send_signal(signal.SIGTERM)
+    *captured, (last, _) = read_frames(stream)
+    assert child.wait(timeout=10) != 0
+assert captured == [
+    ("invocation", "test"),
+    candidate,
+    ("checked", "x" * (1024 * 1024)),
+    ("status", "cancelled"),
+], [(tag, len(text)) for tag, text in captured]
+assert last == "phases"
+
+with descriptor_call("two") as (child, stream):
+    stream.close()
+    assert child.wait(timeout=30) == 1, (root / "call.log").read_text()
+
+# A reader that stops reading can't keep a call past its limit or a cancel.
+with descriptor_call("flood", "wall=5") as (child, stream):
+    wait_for_flood(child, stream)
+    assert child.wait(timeout=15) == 1, (root / "call.log").read_text()
+    assert read_frames(stream, partial=True) == [("invocation", "test"), candidate]
+with descriptor_call("flood") as (child, stream):
+    wait_for_flood(child, stream)
+    child.send_signal(signal.SIGTERM)
+    assert child.wait(timeout=10) == 1, (root / "call.log").read_text()
+with descriptor_call("flood") as (child, stream):
+    wait_for_flood(child, stream)
+    stream.close()
+    assert child.wait(timeout=10) == 1, (root / "call.log").read_text()
+
+write_request(failed, "once")
+saved_request = request.read_bytes()
+for prefix in (
+    (*supervisor[:-1], str(request)),
+    ("/usr/bin/env", f"HOLBUILD_TIMING_LOG={request}"),
+):
+    with results.open("wb") as sink:
+        refused = subprocess.run(
+            [
+                *(*prefix, binary, "call", "--request", str(request)),
+                *("--results-fd", str(sink.fileno())),
+            ],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            pass_fds=(sink.fileno(),),
+        )
+    assert refused.returncode != 0 and "must be separate" in refused.stderr, refused
+    assert request.read_bytes() == saved_request
+
+fleet = ("--remote-exec", "http://localhost")
+for driver_options, options, message in (
+    ((), ("--results-fd", "1"), "must not be a standard stream"),
+    ((), ("--results-fd", "99"), "is not open"),
+    ((), ("--results-fd", "3", "--results", str(results)), "usage: holbuild call"),
+    ((), ("--results-fd", "3", *fleet), "only for local calls"),
+    (
+        ("--holdir", str(holdir)),
+        ("--results", str(results), *fleet),
+        "only for local calls",
+    ),
+):
+    refused = subprocess.run(
+        [binary, *driver_options, "call", "--request", str(request), *options],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert refused.returncode != 0 and message in refused.stderr, refused
 
 lease.unlink()
 lease.mkdir()
