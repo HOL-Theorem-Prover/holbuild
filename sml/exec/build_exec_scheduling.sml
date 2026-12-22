@@ -303,7 +303,8 @@ fun run_workers jobs worker =
     val active = ref jobs
     fun leave () =
       (Mutex.lock mutex; active := !active - 1; ConditionVar.broadcast exited; Mutex.unlock mutex)
-    val threads = List.tabulate (jobs, fn _ => Thread.fork (fn () => (worker (); leave ()), []))
+    fun run () = (worker () handle e => (leave (); raise e); leave ())
+    val threads = List.tabulate (jobs, fn _ => Thread.fork (run, []))
     fun wait () = if !active = 0 then () else (ConditionVar.wait (exited, mutex); wait ())
     fun join () =
       if List.exists Thread.isActive threads then (OS.Process.sleep (Time.fromReal 0.05); join ()) else ()
@@ -528,15 +529,17 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
        if saves_checkpoints then refresh_checkpoints id
        else update (fn () => (wait_until (fn () => null (!refreshing)); Schedule.built schedule id)))
 
+    fun add_failure name e = failures := (name, e) :: !failures
+    fun fail record =
+      if update (fn () => null (!failures) before record ()) andalso #fail_fast options
+      then HolbuildToolchain.cleanup_active_children () else ()
+
     fun fail_build id e =
-      let
-        val known = is_failed (node id)
-        fun record () =
-          (Schedule.failed schedule {id = id, known = known};
-           null (!failures) before
-           (if known then () else failures := (HolbuildBuildPlan.logical_name (node id), e) :: !failures))
+      let val known = is_failed (node id)
       in
-        if update record andalso #fail_fast options then HolbuildToolchain.cleanup_active_children () else ()
+        fail (fn () =>
+            (if known then () else add_failure (HolbuildBuildPlan.logical_name (node id)) e;
+             Schedule.failed schedule {id = id, known = known}))
       end
 
     fun guarded id build =
@@ -564,7 +567,10 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
                        LocalBuild.outcome_may_create_checkpoints options project (node id) outcome)
                   end)
 
-    fun worker () = case next_work () of NONE => () | SOME work => (run work; worker ())
+    (* An error outside a node's own build may leave the schedule half updated. *)
+    fun worker () =
+      let fun loop () = case next_work () of NONE => () | SOME work => (run work; loop ())
+      in loop () handle e => fail (fn () => (Schedule.abort schedule; add_failure "build scheduler" e)) end
   in
     run_workers jobs worker;
     if pipelining then

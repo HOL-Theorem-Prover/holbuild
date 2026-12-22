@@ -41,6 +41,8 @@ structure HolbuildBuildSchedule :> sig
   (* The function stops what the calling worker runs. *)
   val next: 'result t -> (unit -> unit) -> 'result step
   val stopped: 'result t -> bool
+  (* Hands out no more work. *)
+  val abort: 'result t -> unit
   val building: 'result t -> int list
   val built: 'result t -> int -> unit
   val failed: 'result t -> {id: int, known: bool} -> unit
@@ -294,6 +296,7 @@ fun depth (s : 'result t) = #depth (#graph s)
 fun best_matching (s : 'result t) = #best_matching (#graph s)
 fun parents_committed s id = !(#uncommitted_parents (node s id)) = 0
 fun stopped (s : 'result t) = !(#stopped s)
+fun abort (s : 'result t) = #stopped s := true
 fun new_gen (s : 'result t) = (adjust (#last_gen s) 1; !(#last_gen s))
 
 fun known_cold s id = !(#cold (node s id))
@@ -642,7 +645,7 @@ fun failed (s : 'result t) {id, known} =
   (finish_build s id Broken;
    if not (#fail_fast s) then List.app (skip_descendants s (#name s id)) (dependents s id)
    else if known then ()
-   else #stopped s := true)
+   else abort s)
 
 (* Results of a run that was dropped, or that nobody needs any more, are ignored. *)
 fun wanted s id = not (stopped s) andalso state s id <> Skipped
