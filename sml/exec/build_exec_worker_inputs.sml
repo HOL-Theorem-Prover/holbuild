@@ -571,6 +571,17 @@ fun fetch_spec_text_using fetch {hash, dst} =
 fun fetch_spec_text_from remote = fetch_spec_text_using (fetch_spec_blob_from remote)
 
 fun fetch_spec_blob remote = fetch_spec_blob_from (SOME remote)
+
+fun stage_run_input check remote fetch input dst =
+  let
+    fun stage () = fetch {hash = HolbuildRunInputs.resolve check remote input, dst = dst}
+  in
+    stage () handle e as ActionFailed (InputMissing _, _) =>
+      case (remote, input) of
+          (SOME _, HolbuildRunInputs.Output _) => HolbuildRemoteCache.revalidating stage
+        | _ => raise e
+  end
+  handle HolbuildRunInputs.Error msg => raise action_failed (InputMissing []) msg
 fun fetch_spec_text remote = fetch_spec_text_from (SOME remote)
 
 (* Restores a theory the action depends on, or the action's own entry, into
@@ -1532,13 +1543,6 @@ fun resident_differs_only_in_dat remote root (spec : action_spec) mine resident 
              ("could not verify remote cache entry " ^ #input_key spec ^ ": " ^ msg)
        | _ => false
 
-(* Whether the remote cache lost a blob ENTRY names, so that no build can
-   restore it.  It GETs each blob, since a node can answer HEAD for one its
-   store lost, which is how remote_entry_satisfies took the entry for a hit. *)
-fun remote_entry_lost_blob remote entry =
-  not (List.all (fn sha => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.blob_served remote sha))
-                (HolbuildCacheTransfer.unique_blobs entry))
-
 fun local_entry_manifest key =
   case HolbuildCache.get_action (Cache.cache_root ()) key of
       SOME text => text
@@ -1603,15 +1607,15 @@ fun publish_action_entry remote root (spec : action_spec) =
       end
     fun publish_resident resident =
       if Manifest.retired_theory_manifest key resident orelse matches resident then publish (SOME resident)
-      else if remote_entry_lost_blob remote resident then
+      else if HolbuildRemoteCache.action_lost_blob remote resident then
         let
           fun lost_blob text =
-            remote_entry_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
+            HolbuildRemoteCache.action_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
           val _ = Base.warn ("replacing remote cache entry " ^ key ^ ": the cache no longer holds all of its blobs")
         in
           case repair_and_read lost_blob of
               observed as SOME text =>
-                if remote_entry_lost_blob remote text then
+                if HolbuildRemoteCache.action_lost_blob remote text then
                   raise HolbuildRemoteCache.Unavailable
                     ("could not replace remote cache entry " ^ key ^ ", whose blobs the cache lost")
                 else publish observed

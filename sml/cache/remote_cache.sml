@@ -1087,6 +1087,7 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
         handle Error detail => (cleanup (); warn_restore_once detail)
              | IO.Io {name, function, ...} => (cleanup (); warn_restore_once (function ^ ": " ^ name))
              | OS.SysErr (detail, _) => (cleanup (); warn_restore_once detail)
+             | e => (cleanup (); raise e)
     end
 
 fun publish_action_metadata_at cache key metadata =
@@ -1242,6 +1243,11 @@ fun blob_served cache sha256 =
      | _ => true)
   handle e as Unavailable _ => raise e
        | _ => true
+
+(* GET rather than HEAD: a node can answer HEAD for a blob its store lost. *)
+fun action_lost_blob cache manifest =
+  required (fn () =>
+    List.exists (not o blob_served cache) (HolbuildCacheTransfer.unique_blobs manifest))
 
 fun blob_confirmed_by_get cache sha256 =
   (case blob_get_status cache sha256 of

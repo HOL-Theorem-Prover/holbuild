@@ -75,13 +75,13 @@ fun materialize stop remote dir chain (request : Request.t) =
       end
     fun put {input, name} =
       let
-        val sha = HolbuildRunInputs.resolve (fn () => require_running stop) remote input
         val destination = Path.concat (files, name)
         val mode = Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr]
         val fd = Posix.FileSys.createf (destination, Posix.FileSys.O_WRONLY, Posix.FileSys.O.excl, mode)
       in
         Posix.IO.close fd;
-        fetch destination sha
+        HolbuildBuildExecWorkerInputs.stage_run_input (fn () => require_running stop) remote
+          (fn {hash, dst} => fetch dst hash) input destination
       end
   in
     OS.FileSys.mkDir files;

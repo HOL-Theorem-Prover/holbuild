@@ -14,11 +14,11 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 # context's root and publishes its declared outputs as one kind=run entry.
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
+trap 'status=$?; cleanup_pids TERM "${second_pid:-}"; cleanup_test_server "$tmpdir" "${server_pid:-}" "$status"' EXIT
 unset HOLBUILD_REMOTE_CACHE_URL
 
 remote_root=$tmpdir/remote
-start_remote_cache_server "$remote_root" "$tmpdir/server"
+start_remote_cache_server "$remote_root" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -197,6 +197,81 @@ if grep -q '^log=' "$tmpdir/run.result"; then
   echo "a cached run uploaded a log" >&2
   exit 1
 fi
+
+# The action entry outlives its first blob. A new worker root changes the
+# output bytes, so rerunning must replace the entry, not just restore CAS.
+cp "$entry" "$tmpdir/run-dangling"
+mv "$first" "$tmpdir/run-lost"
+run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 0 status=built "input-key=$run_key"
+repaired_first=$(output_blob "$run_key" first)
+[[ "$repaired_first" != "$first" ]]
+require_grep "^$tmpdir/worker-run-repair/action\$" "$repaired_first"
+cp "$entry" "$tmpdir/run-live"
+
+# The origin changes between the initial lookup and publication, while
+# ordinary GETs still see the old entry.
+control=$tmpdir/control
+ac=${entry##*/}
+cp "$tmpdir/run-dangling" "$entry"
+for name in ac-stale ac-stale-next; do
+  cp "$tmpdir/run-dangling" "$control/$name-$ac"
+done
+cp "$tmpdir/run-live" "$control/ac-then-$ac"
+rm -f "$control/no-cache-gets"
+run_exec_action_in_worker_dir run-concurrent "$spec"
+expect_exec_action run-concurrent 3 status=failed failure=publish
+cmp "$entry" "$tmpdir/run-live"
+[[ $(grep -cFx "$ac" "$control/no-cache-gets") -eq 2 ]]
+
+# Rank the two nodes for this entry. The first node holds the dangling
+# manifest and the other holds a complete manifest with different outputs.
+main_url=$remote_url main_pid=$server_pid
+start_remote_cache_server "$tmpdir/remote-two" "$tmpdir/server-two" "$tmpdir/control-two"
+second_url=$remote_url second_pid=$server_pid
+remote_url=$main_url server_pid=$main_pid
+mkdir -p "$tmpdir/remote-two/ac"
+if [[ $(printf '%s:%s' "$main_url" "$ac" | sha256sum) > $(printf '%s:%s' "$second_url" "$ac" | sha256sum) ]]; then
+  lost_root=$remote_root lost_control=$control live_root=$tmpdir/remote-two
+else
+  lost_root=$tmpdir/remote-two lost_control=$tmpdir/control-two live_root=$remote_root
+fi
+cp "$tmpdir/run-dangling" "$lost_root/ac/$ac"
+cp "$tmpdir/run-live" "$live_root/ac/$ac"
+remote_url=$main_url,$second_url
+for status in 429 503; do
+  printf '%s\n' "$status" > "$lost_control/cas-get-status-${first##*/}"
+  run_exec_action_in_worker_dir "run-$status" "$spec"
+  expect_exec_action "run-$status" 3 status=failed failure=unavailable
+  cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+done
+rm "$lost_control/cas-get-status-${first##*/}"
+
+echo 507 > "$lost_control/ac-put-status"
+run_exec_action_in_worker_dir run-refused "$spec"
+expect_exec_action run-refused 3 status=failed failure=unavailable
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+rm "$lost_control/ac-put-status"
+
+run_exec_action_in_worker_dir run-ring "$spec"
+expect_exec_action run-ring 0 status=built "input-key=$run_key"
+if cmp -s "$lost_root/ac/$ac" "$tmpdir/run-dangling"; then
+  echo "the dangling replica was not repaired" >&2
+  exit 1
+fi
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+remote_url=$main_url
+
+# The proxy can retain a dangling entry after the origin evicts both the
+# manifest and the blob. Revalidation must allow a fresh publication.
+rm "$entry"
+cp "$tmpdir/run-dangling" "$control/ac-stale-$ac"
+touch "$control/ac-stale-keep-$ac"
+run_exec_action_in_worker_dir run-expired "$spec"
+expect_exec_action run-expired 0 status=built "input-key=$run_key"
+require_grep "^$tmpdir/worker-run-expired/action\$" "$(output_blob "$run_key" first)"
+rm "$control/ac-stale-$ac" "$control/ac-stale-keep-$ac"
 
 # A changed context is a new run.
 cat >> "$project/src/CScript.sml" <<'SML'

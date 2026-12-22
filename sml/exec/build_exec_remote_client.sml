@@ -1548,11 +1548,21 @@ fun run_entry get_action run_key outputs =
 
 fun remote_run_entry remote = run_entry (HolbuildRemoteCache.get_action remote)
 
+fun use_remote_run_entry remote key outputs retry_missing use_outputs =
+  let
+    fun read () = Option.map (use_outputs o #2) (remote_run_entry remote key outputs)
+    fun retry () = HolbuildRemoteCache.revalidating (fn () => read () = SOME true)
+  in
+    case read () of
+        SOME true => true
+      | SOME false => retry ()
+      | NONE => retry_missing andalso retry ()
+  end
+
 fun run_already_done remote run_key outputs =
-  case remote_run_entry remote run_key outputs of
-      SOME (_, found) =>
-        List.all (fn (_, sha) => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.blob_present remote sha)) found
-    | NONE => false
+  use_remote_run_entry remote run_key outputs false (fn found =>
+    HolbuildRemoteCache.required (fn () =>
+      List.all (HolbuildRemoteCache.blob_present remote o #2) found))
 
 fun run_node_name node = Base.package node ^ ":" ^ Base.logical_name node
 
@@ -1959,15 +1969,13 @@ fun fetch_run_outputs dir run fetch =
   with_run_outputs (with_run_output_lock (fn () => ())) dir run fetch
 
 fun fetch_run remote dir outputs (run : run) =
-  case remote_run_entry remote (#run_key run) outputs of
-      NONE => false
-    | SOME (_, found) =>
-        Option.isSome (fetch_run_outputs dir run (fn tmp =>
-          if List.all (fn (output, hash) =>
-               HolbuildRemoteCache.required (fn () =>
-                 HolbuildRemoteCache.fetch_blob remote {hash = hash, dst = Path.concat (tmp, output)}) =
-               HolbuildCacheBackend.Hit) found
-          then SOME () else NONE))
+  use_remote_run_entry remote (#run_key run) outputs (HolbuildRemoteCache.reads_required ()) (fn found =>
+    Option.isSome (fetch_run_outputs dir run (fn tmp =>
+      if HolbuildRemoteCache.required (fn () =>
+           List.all (fn (output, hash) =>
+             HolbuildRemoteCache.fetch_blob remote {hash = hash, dst = Path.concat (tmp, output)} =
+             HolbuildCacheBackend.Hit) found)
+      then SOME () else NONE)))
 
 fun fetch_run_streams remote dir (run : run) {log, accepts, queued} =
   fetch_run_outputs dir run (fn tmp =>

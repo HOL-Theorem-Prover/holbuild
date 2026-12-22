@@ -744,12 +744,45 @@ SML
 one=$(< "$tmpdir/one.key")
 two=$(printf two | sha256sum | cut -d' ' -f1)
 three=$(< "$tmpdir/three.key")
+one_entry=$tmpdir/cache/actions/$one/manifest
+one_blob=$(printf one | sha256sum | cut -d' ' -f1)
+stale_blob=$(printf expired | sha256sum | cut -d' ' -f1)
+one_ac=$(exec_action_cache_key "$one")
+stale=$tmpdir/stale
+mkdir -p "$stale/actions/$one" "$stale/blobs" "$stale/cas"
+sed "s/$one_blob/$stale_blob/" "$one_entry" > "$stale/actions/$one/manifest"
+printf expired > "$stale/blobs/$stale_blob"
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" "$stale" "$one" "$stale/cas" "$stale/entry"
+
+before=$(posts)
+cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
+run_action repaired-hit 0 --remote-exec "$coordinator" --output piece --script "$runner/produce-one.sml" hol:bool
+[[ $(line repaired-hit HOL:boolTheory cached) == "$one" ]]
+[[ $(posts) == "$before" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+
+cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
+run_action repaired-fetch 0 --fetch-only --output piece --script "$runner/produce-one.sml" hol:bool
+[[ $(line repaired-fetch HOL:boolTheory cached) == "$one" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+
+for damage in missing corrupt; do
+  cp "$stale/actions/$one/manifest" "$one_entry"
+  if [[ $damage == corrupt ]]; then
+    printf damaged > "$tmpdir/cache/blobs/$stale_blob"
+  fi
+  run_action "local-repair-$damage" 0 --output piece --script "$runner/produce-one.sml" hol:bool
+  [[ $(line "local-repair-$damage" HOL:boolTheory done) == "$one" ]]
+  require_grep "^blob output:piece $one_blob\$" "$one_entry"
+done
+
 combine() {
   local label=$1 first=$2 second=$3
   shift 3
   run_action "$label" 0 --script "$runner/combine.sml" --output combined \
     --input "$first" --input "$second" "$@" hol:bool
 }
+cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
 combine combine-fleet "$one:piece" "$two" --remote-exec "$coordinator"
 combined=$(line combine-fleet HOL:boolTheory done)
 cmp "$out/HOL/boolTheory/combined" <(printf onetwo)
