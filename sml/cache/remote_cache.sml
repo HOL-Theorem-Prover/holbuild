@@ -1087,8 +1087,57 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
         handle Error detail => (cleanup (); warn_restore_once detail)
              | IO.Io {name, function, ...} => (cleanup (); warn_restore_once (function ^ ": " ^ name))
              | OS.SysErr (detail, _) => (cleanup (); warn_restore_once detail)
-             | e => (cleanup (); raise e)
     end
+
+fun repair_action_replicas_required cache {key, text, attempts, should_replace, begin_repair} =
+  let
+    val download = temp_path "action-repair-get"
+    val upload = temp_path "action-repair-put"
+    val get = action_get ()
+    fun cleanup () = (File.remove_file download; File.remove_file upload)
+    fun unavailable url detail =
+      raise Unavailable ("could not repair cache replica " ^ redact_userinfo url ^ ": " ^ detail)
+    fun read url =
+      case traced "GET" url download (fn () => get {url = url, dst = download, timeout = stall_timeout_seconds}) of
+          HolbuildHttp.Response 404 => NONE
+        | HolbuildHttp.Response 200 =>
+            (SOME (#manifest (metadata_manifest (File.read_text download)))
+             handle Error detail => unavailable url detail)
+        | HolbuildHttp.Response code => unavailable url ("GET returned HTTP " ^ Int.toString code)
+        | HolbuildHttp.Failed detail => unavailable url detail
+    fun eligible url =
+      case read url of
+          SOME current => if should_replace current then SOME (url, current) else NONE
+        | NONE => NONE
+    fun repair url old remaining =
+      if remaining = 0 then unavailable url "entry still needs repair"
+      else
+        case read url of
+            NONE => ()
+          | SOME current =>
+              if current <> old then
+                if should_replace current then repair url current (remaining - 1) else ()
+              else
+                (case put_status NONE ignore [] {url = url, src = upload} of
+                     HolbuildHttp.Response code =>
+                       if successful_put_code code then
+                         (case read url of
+                              NONE => unavailable url "entry disappeared after publication"
+                            | SOME stored =>
+                                if should_replace stored then repair url stored (remaining - 1) else ())
+                       else unavailable url ("PUT returned HTTP " ^ Int.toString code)
+                   | HolbuildHttp.Failed detail => unavailable url detail)
+    fun run () =
+      case List.mapPartial eligible (action_urls cache key) of
+          [] => ()
+        | replicas =>
+            (begin_repair ();
+             write_text upload (action_metadata cache key text);
+             (* Keep the preferred replica eligible for another attempt if a backup fails. *)
+             List.app (fn (url, old) => repair url old attempts) (rev replicas))
+  in
+    (run () before cleanup ()) handle e => (cleanup (); raise e)
+  end
 
 fun publish_action_metadata_at cache key metadata =
   let

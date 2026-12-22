@@ -202,8 +202,11 @@ fi
 # output bytes, so rerunning must replace the entry, not just restore CAS.
 cp "$entry" "$tmpdir/run-dangling"
 mv "$first" "$tmpdir/run-lost"
+# A cache can still advertise a blob after its backing bytes disappear.
+echo 200 > "$tmpdir/control/cas-head-status-${first##*/}"
 run_exec_action_in_worker_dir run-repair "$spec"
 expect_exec_action run-repair 0 status=built "input-key=$run_key"
+rm "$tmpdir/control/cas-head-status-${first##*/}"
 repaired_first=$(output_blob "$run_key" first)
 [[ "$repaired_first" != "$first" ]]
 require_grep "^$tmpdir/worker-run-repair/action\$" "$repaired_first"
@@ -222,7 +225,7 @@ rm -f "$control/no-cache-gets"
 run_exec_action_in_worker_dir run-concurrent "$spec"
 expect_exec_action run-concurrent 3 status=failed failure=publish
 cmp "$entry" "$tmpdir/run-live"
-[[ $(grep -cFx "$ac" "$control/no-cache-gets") -eq 2 ]]
+[[ $(grep -cFx "$ac" "$control/no-cache-gets") -ge 2 ]]
 
 # Rank the two nodes for this entry. The first node holds the dangling
 # manifest and the other holds a complete manifest with different outputs.
@@ -232,45 +235,74 @@ second_url=$remote_url second_pid=$server_pid
 remote_url=$main_url server_pid=$main_pid
 mkdir -p "$tmpdir/remote-two/ac"
 if [[ $(printf '%s:%s' "$main_url" "$ac" | sha256sum) > $(printf '%s:%s' "$second_url" "$ac" | sha256sum) ]]; then
-  lost_root=$remote_root lost_control=$control live_root=$tmpdir/remote-two
+  lost_root=$remote_root lost_control=$control live_root=$tmpdir/remote-two live_control=$tmpdir/control-two
 else
-  lost_root=$tmpdir/remote-two lost_control=$tmpdir/control-two live_root=$remote_root
+  lost_root=$tmpdir/remote-two lost_control=$tmpdir/control-two live_root=$remote_root live_control=$control
 fi
 cp "$tmpdir/run-dangling" "$lost_root/ac/$ac"
 cp "$tmpdir/run-live" "$live_root/ac/$ac"
 remote_url=$main_url,$second_url
+# The initial lookup finds the dangling preferred entry. The status
+# overrides apply to the backup's different output during repair.
 for status in 429 503; do
-  printf '%s\n' "$status" > "$lost_control/cas-get-status-${first##*/}"
+  for node_control in "$lost_control" "$live_control"; do
+    printf '%s\n' "$status" > "$node_control/cas-get-status-${repaired_first##*/}"
+  done
   run_exec_action_in_worker_dir "run-$status" "$spec"
   expect_exec_action "run-$status" 3 status=failed failure=unavailable
+  require_grep 'publishstart:[0-9]' "$tmpdir/run-$status.result"
   cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+  cmp "$live_root/ac/$ac" "$tmpdir/run-live"
 done
-rm "$lost_control/cas-get-status-${first##*/}"
+for node_control in "$lost_control" "$live_control"; do
+  rm "$node_control/cas-get-status-${repaired_first##*/}"
+done
+
+run_exec_action_in_worker_dir run-ring-conflict "$spec"
+expect_exec_action run-ring-conflict 3 status=failed failure=publish
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+
+# After repair's replica inspection sees a dangling copy, a concurrent
+# publisher replaces it. The subsequent read must protect the new entry.
+cp "$tmpdir/run-dangling" "$live_root/ac/$ac"
+cp "$tmpdir/run-live" "$live_control/ac-then-$ac"
+run_exec_action_in_worker_dir run-ring-race "$spec"
+expect_exec_action run-ring-race 3 status=failed failure=publish
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
 
 echo 507 > "$lost_control/ac-put-status"
-run_exec_action_in_worker_dir run-refused "$spec"
-expect_exec_action run-refused 3 status=failed failure=unavailable
+run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 3 status=failed failure=unavailable
 cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
 cmp "$live_root/ac/$ac" "$tmpdir/run-live"
 rm "$lost_control/ac-put-status"
 
-run_exec_action_in_worker_dir run-ring "$spec"
-expect_exec_action run-ring 0 status=built "input-key=$run_key"
-if cmp -s "$lost_root/ac/$ac" "$tmpdir/run-dangling"; then
-  echo "the dangling replica was not repaired" >&2
-  exit 1
-fi
+cp "$tmpdir/run-dangling" "$live_root/ac/$ac"
+echo 507 > "$live_control/ac-put-status"
+run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 3 status=failed failure=unavailable
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-dangling"
+rm "$live_control/ac-put-status"
+
+# The same worker root makes the rerun match the complete replica.
+cp "$tmpdir/run-live" "$live_root/ac/$ac"
+run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 0 status=built "input-key=$run_key"
+cmp "$lost_root/ac/$ac" "$tmpdir/run-live"
 cmp "$live_root/ac/$ac" "$tmpdir/run-live"
 remote_url=$main_url
 
-# The proxy can retain a dangling entry after the origin evicts both the
-# manifest and the blob. Revalidation must allow a fresh publication.
-rm "$entry"
-cp "$tmpdir/run-dangling" "$control/ac-stale-$ac"
+# The origin loses both the manifest and its blob while ordinary GETs
+# still see the old manifest. The rerun reproduces the same output bytes.
+rm "$entry" "$repaired_first"
+cp "$tmpdir/run-live" "$control/ac-stale-$ac"
 touch "$control/ac-stale-keep-$ac"
-run_exec_action_in_worker_dir run-expired "$spec"
-expect_exec_action run-expired 0 status=built "input-key=$run_key"
-require_grep "^$tmpdir/worker-run-expired/action\$" "$(output_blob "$run_key" first)"
+run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 0 status=built "input-key=$run_key"
+cmp "$entry" "$tmpdir/run-live"
 rm "$control/ac-stale-$ac" "$control/ac-stale-keep-$ac"
 
 # A changed context is a new run.

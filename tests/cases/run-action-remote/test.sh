@@ -725,12 +725,14 @@ require_no_file "$(ac_file "$interrupted_key")"
 # understood by the local and fleet runners, which see the same staged data.
 for payload in one two three; do
   cat > "$runner/produce-$payload.sml" <<SML
-val out = TextIO.openOut (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR"), "piece"));
-val _ = (TextIO.output (out, "$payload"); TextIO.closeOut out);
+fun write name text =
+  let val out = TextIO.openOut (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR"), name))
+  in TextIO.output (out, text); TextIO.closeOut out end;
+val _ = (write "piece" "$payload"; write "marker" "marker");
 SML
-  run_action "fleet-$payload" 0 --remote-exec "$coordinator" --output piece --script "$runner/produce-$payload.sml" hol:bool
+  run_action "fleet-$payload" 0 --remote-exec "$coordinator" --output marker --output piece --script "$runner/produce-$payload.sml" hol:bool
   line "fleet-$payload" HOL:boolTheory done > "$tmpdir/$payload.key"
-  run_action "local-$payload" 0 --output piece --script "$runner/produce-$payload.sml" hol:bool
+  run_action "local-$payload" 0 --output marker --output piece --script "$runner/produce-$payload.sml" hol:bool
   [[ $(line "local-$payload" HOL:boolTheory done) == "$(< "$tmpdir/$payload.key")" ]]
 done
 cat > "$runner/combine.sml" <<'SML'
@@ -747,22 +749,27 @@ three=$(< "$tmpdir/three.key")
 one_entry=$tmpdir/cache/actions/$one/manifest
 one_blob=$(printf one | sha256sum | cut -d' ' -f1)
 stale_blob=$(printf expired | sha256sum | cut -d' ' -f1)
+marker=$(printf marker | sha256sum | cut -d' ' -f1)
+old_marker=$(printf old-marker | sha256sum | cut -d' ' -f1)
 one_ac=$(exec_action_cache_key "$one")
 stale=$tmpdir/stale
 mkdir -p "$stale/actions/$one" "$stale/blobs" "$stale/cas"
-sed "s/$one_blob/$stale_blob/" "$one_entry" > "$stale/actions/$one/manifest"
+sed -e "s/$one_blob/$stale_blob/" -e "s/$marker/$old_marker/" "$one_entry" > "$stale/actions/$one/manifest"
 printf expired > "$stale/blobs/$stale_blob"
+printf old-marker > "$stale/blobs/$old_marker"
+cp "$stale/blobs/$old_marker" "$remote_root/cas/$old_marker"
+cp "$stale/blobs/$old_marker" "$tmpdir/cache/blobs/$old_marker"
 python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" "$stale" "$one" "$stale/cas" "$stale/entry"
 
 before=$(posts)
 cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
-run_action repaired-hit 0 --remote-exec "$coordinator" --output piece --script "$runner/produce-one.sml" hol:bool
+run_action repaired-hit 0 --remote-exec "$coordinator" --output marker --output piece --script "$runner/produce-one.sml" hol:bool
 [[ $(line repaired-hit HOL:boolTheory cached) == "$one" ]]
 [[ $(posts) == "$before" ]]
 cmp "$out/HOL/boolTheory/piece" <(printf one)
 
 cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
-run_action repaired-fetch 0 --fetch-only --output piece --script "$runner/produce-one.sml" hol:bool
+run_action repaired-fetch 0 --fetch-only --output marker --output piece --script "$runner/produce-one.sml" hol:bool
 [[ $(line repaired-fetch HOL:boolTheory cached) == "$one" ]]
 cmp "$out/HOL/boolTheory/piece" <(printf one)
 
@@ -771,7 +778,7 @@ for damage in missing corrupt; do
   if [[ $damage == corrupt ]]; then
     printf damaged > "$tmpdir/cache/blobs/$stale_blob"
   fi
-  run_action "local-repair-$damage" 0 --output piece --script "$runner/produce-one.sml" hol:bool
+  run_action "local-repair-$damage" 0 --output marker --output piece --script "$runner/produce-one.sml" hol:bool
   [[ $(line "local-repair-$damage" HOL:boolTheory done) == "$one" ]]
   require_grep "^blob output:piece $one_blob\$" "$one_entry"
 done
@@ -782,6 +789,21 @@ combine() {
   run_action "$label" 0 --script "$runner/combine.sml" --output combined \
     --input "$first" --input "$second" "$@" hol:bool
 }
+# The stale entry's marker is still available. Both inputs must come
+# from the repaired manifest even if the marker stages before the miss.
+cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
+touch "$tmpdir/control/ac-stale-keep-$one_ac"
+combine combine-pair "$one:marker" "$one:piece" --remote-exec "$coordinator"
+cmp "$out/HOL/boolTheory/combined" <(printf markerone)
+rm "$tmpdir/control/ac-stale-$one_ac" "$tmpdir/control/ac-stale-keep-$one_ac"
+
+rm "$remote_root/cas/$one_blob"
+echo 200 > "$tmpdir/control/cas-head-status-$one_blob"
+run_action head-hit 0 --remote-exec "$coordinator" --output marker --output piece --script "$runner/produce-one.sml" hol:bool
+[[ $(line head-hit HOL:boolTheory done) == "$one" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+rm "$tmpdir/control/cas-head-status-$one_blob"
+
 cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
 combine combine-fleet "$one:piece" "$two" --remote-exec "$coordinator"
 combined=$(line combine-fleet HOL:boolTheory done)

@@ -1562,7 +1562,7 @@ fun use_remote_run_entry remote key outputs retry_missing use_outputs =
 fun run_already_done remote run_key outputs =
   use_remote_run_entry remote run_key outputs false (fn found =>
     HolbuildRemoteCache.required (fn () =>
-      List.all (HolbuildRemoteCache.blob_present remote o #2) found))
+      List.all (HolbuildRemoteCache.blob_served remote o #2) found))
 
 fun run_node_name node = Base.package node ^ ":" ^ Base.logical_name node
 

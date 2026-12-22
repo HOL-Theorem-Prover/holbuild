@@ -176,28 +176,36 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
           case url of
               SOME url => run url pending
             | NONE => raise Error "internal error: run-action has runs to submit but no coordinator"
-    val (remote, runs, uncached, {exported, refused}) =
+    val (remote, runs, uncached, {exported, refused}, preflight_errors) =
       with_project_lock
         (fn () =>
           let
             val {remote, runs, export} =
               HolbuildToolchain.time_phase "run_action.plan"
                 (fn () => Client.plan_runs tc project (planned_runs ()) jobs {keep_specs = false} request)
+            val probes =
+              if fetch_only orelse streams then []
+              else map (fn run => (run, ref NONE)) (List.filter (not o has held_keys) runs)
+            fun prefetch remote (run, error) =
+              Client.fetch_run remote outputs_dir outputs run
+              handle e as HolbuildRemoteCache.Unavailable _ => raise e
+                   | e => (error := SOME e; true)
             val uncached =
-              if fetch_only then []
-              else if streams then runs
-              else
-                Client.failing_on_pool remote jobs "checking remote cache" "runs"
-                  (fn remote => fn ({run_key, ...} : Client.run) =>
-                      Client.run_already_done remote run_key outputs)
-                  (List.filter (not o has held_keys) runs)
+              if streams andalso not fetch_only then runs
+              else map #1 (Client.failing_on_pool remote jobs "checking remote cache" "runs" prefetch probes)
+            val errors =
+              List.foldl (fn ((run : Client.run, error), errors) =>
+                case !error of
+                    NONE => errors
+                  | SOME e => Binarymap.insert (errors, #run_key run, e))
+                (Binarymap.mkDict String.compare) probes
             val empty = {exported = [], refused = []}
             val exported =
               with_coordinator uncached empty (fn _ => fn pending =>
                 HolbuildToolchain.time_phase "run_action.export" (fn () => export pending)
                 handle HolbuildBuildExecBase.Error reason =>
                   (stopped := SOME (reason, true); empty))
-          in (remote, runs, uncached, exported) end)
+          in (remote, runs, uncached, exported, errors) end)
     val uncached_keys = run_keys uncached
     val refused_keys = run_keys refused
     val states = ref (Redblackmap.mkDict String.compare)
@@ -290,7 +298,12 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
             | SOME ("done", _, log) =>
                 if streams then streams_result remote run log (has_exit true) false
                 else HolbuildRemoteCache.required (fn () => outputs_result Client.fetch_run)
-            | _ => outputs_result Client.fetch_run
+            | _ =>
+                if fetch_only then outputs_result Client.fetch_run
+                else
+                  case Binarymap.peek (preflight_errors, #run_key run) of
+                      NONE => SOME Outputs
+                    | SOME e => raise e
       end
     val fetches = map (fn run => (run, ref NONE, ref NONE)) ended
     val missing =

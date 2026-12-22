@@ -80,12 +80,12 @@ fun materialize stop remote dir chain (request : Request.t) =
         val fd = Posix.FileSys.createf (destination, Posix.FileSys.O_WRONLY, Posix.FileSys.O.excl, mode)
       in
         Posix.IO.close fd;
-        HolbuildBuildExecWorkerInputs.stage_run_input (fn () => require_running stop) remote
-          (fn {hash, dst} => fetch dst hash) input destination
+        (input, destination)
       end
   in
     OS.FileSys.mkDir files;
-    List.app put (#modules request @ #data request);
+    HolbuildBuildExecWorkerInputs.stage_run_inputs (fn () => require_running stop) remote
+      (fn {hash, dst} => fetch dst hash) (map put (#modules request @ #data request));
     fetch (Path.concat (dir, "arguments")) (#arguments request);
     Base.write_text (Path.concat (dir, "chain")) (String.concatWith "\n" (map String.toString chain));
     Base.write_text (Path.concat (dir, "modules")) (String.concatWith "\n" (map #name (#modules request)))

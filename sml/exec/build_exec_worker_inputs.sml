@@ -572,14 +572,31 @@ fun fetch_spec_text_from remote = fetch_spec_text_using (fetch_spec_blob_from re
 
 fun fetch_spec_blob remote = fetch_spec_blob_from (SOME remote)
 
-fun stage_run_input check remote fetch input dst =
+fun stage_run_inputs check remote fetch inputs =
   let
-    fun stage () = fetch {hash = HolbuildRunInputs.resolve check remote input, dst = dst}
+    fun group ((HolbuildRunInputs.Blob hash, dst), (blobs, groups)) =
+          ({hash = hash, dst = dst} :: blobs, groups)
+      | group ((HolbuildRunInputs.Output {key, name}, dst), (blobs, groups)) =
+          let val members = Option.getOpt (Binarymap.peek (groups, key), [])
+          in (blobs, Binarymap.insert (groups, key, (name, dst) :: members)) end
+    val (blobs, groups) = List.foldr group ([], Binarymap.mkDict String.compare) inputs
+    fun producer (key, members) =
+      let
+        fun stage () =
+          let
+            val outputs = HolbuildRunInputs.resolve_outputs check remote key
+            fun place (name, dst) =
+              case List.find (fn (output, _) => output = name) outputs of
+                  SOME (_, hash) => fetch {hash = hash, dst = dst}
+                | NONE => raise HolbuildRunInputs.Error ("no cached producer output " ^ key ^ ":" ^ name)
+          in List.app place members end
+      in
+        stage () handle e as ActionFailed (InputMissing _, _) =>
+          if isSome remote then HolbuildRemoteCache.revalidating stage else raise e
+      end
   in
-    stage () handle e as ActionFailed (InputMissing _, _) =>
-      case (remote, input) of
-          (SOME _, HolbuildRunInputs.Output _) => HolbuildRemoteCache.revalidating stage
-        | _ => raise e
+    Scheduling.transfer_all (fn stage => stage ())
+      (map (fn blob => fn () => fetch blob) blobs @ map (fn group => fn () => producer group) (Binarymap.listItems groups))
   end
   handle HolbuildRunInputs.Error msg => raise action_failed (InputMissing []) msg
 fun fetch_spec_text remote = fetch_spec_text_from (SOME remote)
