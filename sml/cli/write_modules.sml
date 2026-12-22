@@ -25,15 +25,20 @@ fun run interrupted holdir maxheap args =
                 [] => () | arg :: _ => raise Options.Error ("unexpected write-modules argument: " ^ arg)
     val holdir = required "--holdir" holdir
     fun check () = if !interrupted then raise Thread.Interrupt else ()
-    val tc = {holdir = #physical (HolbuildHolSharedCache.require_ready_holdir check holdir), maxheap = maxheap,
-              kernel_variant = HolbuildCliProjectContext.command_kernel args}
+    val kernel_variant = HolbuildCliProjectContext.command_kernel args
+    fun written () =
+      let val {physical, ...} = HolbuildHolSharedCache.require_ready_holdir check holdir
+      in
+        Modules.write_listed_modules list (OS.FileSys.getDir ())
+          {holdir = physical, maxheap = maxheap, kernel_variant = kernel_variant}
+      end
   in
     Wire.with_events event_fd (fn emit =>
       let
         fun row (key, path) =
           Wire.object [Status.json_string_field "key" key, Status.json_string_field "path" path]
-        (* Modules only speed up later loads, and the run's files may be gone by now. *)
-        val modules = Modules.write_listed_modules list (OS.FileSys.getDir ()) tc
+        (* Modules only speed up later loads, and the toolchain or the run's files may be gone by now. *)
+        val modules = written ()
           handle Thread.Interrupt => raise Thread.Interrupt
                | e => (Base.warn ("theory modules not written: " ^ General.exnMessage e); [])
       in

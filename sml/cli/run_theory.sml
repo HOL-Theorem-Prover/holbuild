@@ -1219,7 +1219,7 @@ local
         report_missing_modules send count log_dir root tc
           {project = map (fn dep => (Actions.theory_name_from_logical (Base.logical_name dep), Base.load_stem dep))
                          (List.filter (not o is_late) theory_deps),
-           loads = Base.preload_loads root plan node}
+           loads = List.concat (map (Base.preload_loads root plan) (late_nodes @ [node]))}
       val _ = Cache.scratch_input_paths := scratch
       val _ = Cache.tool_cache_name := Option.map Path.file tool_cache
       val _ = Base.tool_cache_dir := tool_cache

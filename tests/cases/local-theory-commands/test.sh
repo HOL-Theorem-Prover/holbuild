@@ -2035,6 +2035,19 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
     assert event_types(events)[-1] == "outputs", events
 
+    # Only the late parent opens listRangeTheory; the child loads it ahead for that parent.
+    clear_module_store()
+    child = plan_theory("ChildTheory", *flags)["input_key"]
+    (cache / "actions" / child / "manifest").unlink(missing_ok=True)
+    code, events, details = streamed("ChildTheory", child, "--late-parent", "MiddleTheory",
+                                    early=(("parent_final", {"input_key": middle}),))
+    assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
+    assert_need_sent_once(events)
+    if has_modules:
+        need, = [event for event in events if event["type"] == "modules_need"]
+        names = {row["name"].split("-")[0] for row in need["modules"]}
+        assert "listRange" in names and "Middle" not in names, need
+
 code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory", "--force=theory",
                                 "--write-cone-index", str(temp / "forced-cones"), early=(final_parent,))
 assert code == 0 and event_types(events).count("cone_index") == 1, (events, details)
@@ -2145,6 +2158,7 @@ if has_modules:
         names.write(f"Gone {temp / 'GoneTheory'}\n")
     assert "Parent" in write_modules(wanted, Path.cwd(), cache)
     assert not write_modules({**wanted, "list": str(temp / "no-list")}, Path.cwd(), cache)
+    assert not write_modules({**wanted, "holdir": str(temp / "no-toolchain")}, Path.cwd(), cache)
 
 def serve_aux(event, send):
     if event["type"] == "tool_cache_need":
