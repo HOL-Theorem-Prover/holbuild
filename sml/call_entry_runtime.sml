@@ -121,7 +121,13 @@ fun load_state base =
     ((if base then PolyML.SaveState.loadState (hd paths) else PolyML.SaveState.loadHierarchy paths)
      handle Fail msg => raise StateUnavailable msg
           | e as OS.SysErr _ => raise StateUnavailable (General.exnMessage e));
-    #enterStruct ns ("HolbuildCallEntry", bridge)
+    #enterStruct ns ("HolbuildCallEntry", bridge);
+    (* A local build may have saved a writable theory-module cache. *)
+    case #lookupStruct ns "Meta" of
+        SOME meta =>
+          if isSome (#lookupVal (PolyML.NameSpace.Structures.contents meta) "theoryModuleWriteLimit")
+          then evaluate "val _ = Meta.theoryModuleWriteLimit := 0;" else ()
+      | NONE => ()
   end
 
 fun run () =

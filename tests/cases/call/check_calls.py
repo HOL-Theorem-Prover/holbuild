@@ -235,6 +235,64 @@ module = put_blob((root / "CallTest.pmo").read_bytes())
 [hole] = handles("hole.log", "hole")
 candidate = ("candidate", "T ∧ T | T*,T*")
 
+if module_heaps:
+    store = theory_module.parent
+    seed = root / "seed-theory.sml"
+    seed.write_text(f"""
+val _ = if Meta.configureTheoryModuleCache
+  {{directory = {json.dumps(str(store))},
+    base_state = OS.Path.concat (Systeml.HOLDIR, "bin/hol.state")}}
+  then () else raise Fail "could not configure the theory module store";
+val _ = Meta.theoryModuleWriteLimit := 100;
+val _ = Meta.load "expModTheory";
+""")
+    seeded = subprocess.run(
+        [sys.argv[1], "run", str(seed)],
+        cwd=project,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=60,
+    )
+    assert seeded.returncode == 0, seeded.stdout.decode(errors="replace")
+    [stock_module] = store.glob("*-expMod-*.pmo")
+
+    def module_files() -> dict[str, str]:
+        return {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in store.glob("*.pmo")
+        }
+
+    def observe_module_load() -> list[int]:
+        (root / "theory-module-result").unlink(missing_ok=True)
+        with call(hole, "theory-module") as child:
+            assert wait_for_exit(child, timeout=30) == 0, (
+                frames(),
+                (root / "call.log").read_text(),
+            )
+            [_, (tag, stats), _] = frames()
+            assert tag == "checked", frames()
+            check(child, "completed", (tag, stats))
+            return [int(value) for value in stats.split()]
+
+    warm_files = module_files()
+    warm = observe_module_load()
+    warm_unchanged = module_files() == warm_files
+    original = stock_module.read_bytes()
+    stock_module.unlink()
+    missing_files = module_files()
+    missing = observe_module_load()
+    missing_unchanged = module_files() == missing_files
+    # Supply a well-formed module for a different theory under the expected name.
+    stock_module.write_bytes(theory_module.read_bytes())
+    refused_files = module_files()
+    refused = observe_module_load()
+    refused_unchanged = module_files() == refused_files
+    stock_module.write_bytes(original)
+
+    assert warm[0] > 0 and warm[1:] == [0, 0, 0], (warm, missing, refused)
+    assert missing == refused == [warm[0] - 1, 1, 0, 0], (warm, missing, refused)
+    assert warm_unchanged and missing_unchanged and refused_unchanged
+
 scan_source = project / "src/ScanScript.sml"
 release_scan = root / "release-scan"
 second_tactic = 'CONJ_TAC >- (FAIL_TAC "alternative" ORELSE (DISCH_TAC >> FAIL_TAC "second")) >- simp[]'
@@ -946,6 +1004,19 @@ assert last == "phases" and {phase["name"] for phase in json.loads(timings)} >= 
     "call-solve",
 }, timings
 assert not results.exists() and not record.exists()
+
+if module_heaps:
+    before = module_files()
+    (root / "theory-module-result").unlink(missing_ok=True)
+    with descriptor_call("theory-module") as (child, stream):
+        *captured, (last, _) = read_frames(stream)
+        assert child.wait(timeout=10) == 0, (root / "call.log").read_text()
+    assert captured == [
+        ("invocation", "test"),
+        ("checked", " ".join(map(str, warm))),
+        ("status", "completed"),
+    ], captured
+    assert last == "phases" and module_files() == before
 
 
 def wait_for_flood(process: subprocess.Popen[bytes], stream: BinaryIO) -> None:

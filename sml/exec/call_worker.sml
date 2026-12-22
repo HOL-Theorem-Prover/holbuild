@@ -480,12 +480,18 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
                 else deliver tag text
               end
         fun run_pinned (state : HolbuildSavedPoint.state, provenance, stores) =
-          (pinned "ok"; check ();
-           start (toolchain check) request stop (Option.map #remote fleet) (before_admit stores)
+          let
+            val _ = pinned "ok"
+            val _ = check ()
+            val tc = toolchain check
+            val _ = HolbuildCache.touch (Base.module_store tc)
+          in
+            start tc request stop (Option.map #remote fleet) (before_admit stores)
              (send provenance) report report_error (fn dir => fn run =>
                (Option.app (fn _ => HolbuildActionSandbox.enable (dir, dir)) fleet;
                 run {directory = dir, env = [], chain = #chain state, replay = NONE, provenance = provenance,
-                     publish = fn () => []})))
+                     publish = fn () => []}))
+          end
       in
         (case fleet of
              NONE => HolbuildSavedPoint.with_call_state check point
