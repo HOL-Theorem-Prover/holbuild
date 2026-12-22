@@ -903,7 +903,9 @@ fun worth_writing root base_theories missing =
 
 fun not_worth missing = WriterNotRun (if null missing then "covered" else "threshold")
 
-(* Without a remote cache the writer keeps what it writes in the local store. *)
+(* Without a remote cache the writer keeps what it writes in the local store.
+   Its caller runs it after a theory and shares the files between machines, so
+   there one missing module is enough. *)
 fun write_missing_modules remote root tc ({expected, theories, base_theories} : module_expectations) deadline =
   let
     val store = Base.module_store tc
@@ -911,6 +913,7 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
        what the writer did, for module_store_trace. *)
     val listing = ref []
     val run = ref (WriterNotRun "failed")
+    val worth = if isSome remote then worth_writing root base_theories else not o null
     fun missing_now () =
       (listing := map OS.Path.file (HolbuildCache.children store); missing_modules (!listing) expected)
     (* HOL maps <dir>/xTheory.sml to <dir>/.hol/objs/xTheory.sml itself,
@@ -1078,7 +1081,7 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
                               other = length other, absent = map #1 absent, won = length (#won result)}
           end
       in
-        if not (worth_writing root base_theories still) then run := not_worth still
+        if not (worth still) then run := not_worth still
         else if Time.>= (Time.now (), probe_by) then run := WriterNotRun "time"
         else if (case remote of
                      NONE => false
@@ -1092,7 +1095,7 @@ fun write_missing_modules remote root tc ({expected, theories, base_theories} : 
           handle e => (clean (); raise e)
       end
   in
-    if not (worth_writing root base_theories missing) then run := not_worth missing
+    if not (worth missing) then run := not_worth missing
     else
       HolbuildCache.with_module_store_writer store
         {busy = fn () => run := WriterNotRun "locked",
@@ -1185,7 +1188,8 @@ fun write_listed_modules list root tc =
       fun theory line =
         let val (name, stem) = Substring.splitl (fn c => c <> #" ") (Substring.full line)
         in (Substring.string name, Substring.string (Substring.triml 1 stem)) end
-      val theories = map theory (String.tokens (fn c => c = #"\n") (Base.read_text list))
+      val theories = List.filter (fn (_, stem) => Checkpoints.file_exists (stem ^ ".dat"))
+                                 (map theory (String.tokens (fn c => c = #"\n") (Base.read_text list)))
       val cone = refresh_base_theories tc
         {theories = theories, expected = module_names root theories, base_theories = NONE}
       val missing = missing_modules (map OS.Path.file (HolbuildCache.children (Base.module_store tc))) (#expected cone)

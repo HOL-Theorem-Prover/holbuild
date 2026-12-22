@@ -686,6 +686,10 @@ Proof
   >- cheat
 QED
 """)
+if has_modules:
+    # A state saved by an older holbuild may still let HOL write modules.
+    edit_script.write_text(edit_script.read_text().replace(
+        "val edit_input", "val _ = Meta.theoryModuleWriteLimit := 5;\nval edit_input", 1))
 marked = "--probes-may-follow"
 edit = plan_theory("EditTheory", marked)
 old_sha = hashlib.sha256(edit_script.read_bytes()).hexdigest()
@@ -699,7 +703,7 @@ probe.write_text("""val SOME point = HolbuildProbePoints.saved_point ();
 val [_] = #goals point;
 val "original" = edit_input;
 val _ = print "loaded saved goals\\n";
-""")
+""" + ("val 0 = !Meta.theoryModuleWriteLimit;\n" if has_modules else ""))
 result = subprocess.run(args("EditTheory", edit["input_key"], marked, "--probe-point", point,
                              "--probe-script", str(probe)), capture_output=True, text=True, timeout=30)
 assert result.returncode == 0 and "loaded saved goals" in result.stderr, result
@@ -1919,6 +1923,16 @@ assert run("ParentTheory", parent, "--control-fd", "1", expected=4)[-1]["kind"] 
 def event_types(events):
     return [event["type"] for event in events]
 
+def clear_module_store():
+    for file in cache.glob("theory-modules/*/*"):
+        file.unlink()
+
+def assert_need_sent_once(events):
+    if has_modules:
+        need, = [event for event in events if event["type"] == "modules_need"]
+        verdict, = [event for event in events if event["type"] == "verdict"]
+        assert verdict["timings"]["modstoremissn"] == len(need["modules"]) > 0, events
+
 final_parent = ("parent_final", {"input_key": parent})
 if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     outline_key = hashlib.sha256(f"holbuild-outline-v1\n{parent}\n".encode()).hexdigest()
@@ -1974,6 +1988,7 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
             middle_log.mkdir()
         finish_parent(event, send)
 
+    clear_module_store()
     try:
         code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
                                         early=(early_outline,), react=finish_without_current_log)
@@ -1984,6 +1999,7 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
             middle_log.rmdir()
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
     assert event_types(events)[-2:] == ["verdict", "outputs"] and events[-2]["proof_exec_us"] > 0, events
+    assert_need_sent_once(events)
     published = (cache / "actions" / middle / "manifest").read_bytes()
     assert events[-1]["manifest_sha256"] == hashlib.sha256(published).hexdigest(), events
 
@@ -2054,6 +2070,21 @@ val _ = export_theory ();
 config.write_text(original_config)
 ordered_script.unlink()
 
+broken_script = Path("src/BrokenScript.sml")
+broken_script.write_text("""open HolKernel Parse boolLib bossLib ParentTheory;
+val _ = new_theory "Broken";
+Theorem broken: T
+Proof
+  FAIL_TAC "broken"
+QED
+val _ = export_theory ();
+""")
+clear_module_store()
+code, events, details = streamed("BrokenTheory", plan_theory("BrokenTheory", *flags)["input_key"], react=ignore_event)
+assert code == 1, (events, details)
+assert_need_sent_once(events)
+broken_script.unlink()
+
 tool_cache = temp / "tools"
 scratch = temp / "scratch"
 scratch.write_text("cache tool input")
@@ -2094,6 +2125,11 @@ if has_modules:
     assert event_types(tool_events).index("modules_need") < event_types(tool_events).index("deps_loaded"), tool_events
     modules = write_modules(wanted, Path.cwd(), cache)
     assert {"Parent", "Middle"} <= set(modules), modules
+    modules["Parent"].unlink()
+    with open(wanted["list"], "a") as names:
+        names.write(f"Gone {temp / 'GoneTheory'}\n")
+    assert "Parent" in write_modules(wanted, Path.cwd(), cache)
+    assert not write_modules({**wanted, "list": str(temp / "no-list")}, Path.cwd(), cache)
 
 def serve_aux(event, send):
     if event["type"] == "tool_cache_need":

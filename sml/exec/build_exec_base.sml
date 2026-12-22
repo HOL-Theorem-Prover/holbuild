@@ -928,6 +928,9 @@ fun module_loader_line release =
      "((if OS.Path.ext file <> SOME \"sig\" andalso String.isSuffix \"Theory.sml\" file " ^
      "then release (OS.Path.base file) else ()); loader use file)) end;")
 
+val write_no_modules =
+  if_structure_has "Meta" ["theoryModuleWriteLimit"] "val _ = Meta.theoryModuleWriteLimit := 0;"
+
 (* The child policy's theory-module lines.  A remote action or a run-theory
    child only reads the host's modules: a separate writer adds them
    (write_missing_modules).  quietbind

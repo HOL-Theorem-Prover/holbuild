@@ -369,26 +369,33 @@ local
           (List.filter (fn name => HolbuildCache.is_regular_entry (Path.concat (dir, name))) (files ()))))]
     end
 
-  (* Module files only speed up loads, so a failure here loses no output. *)
+  (* Module files only speed up loads, so a failure here loses no output.
+     A run that loads its parents again after a failed try reports once. *)
   fun report_missing_modules send count log_dir root tc wanted =
     let
-      val list = Path.concat (log_dir, "theory-modules.list")
-      val _ = Base.ensure_dir log_dir
-      val missing = Modules.module_key_inventory list root tc wanted
-      fun row (name, key) =
-        Wire.object [Status.json_string_field "key" key, Status.json_string_field "name" name]
+      val reported = ref false
+      fun report () =
+        let
+          val list = Path.concat (log_dir, "theory-modules.list")
+          val _ = Base.ensure_dir log_dir
+          val missing = Modules.module_key_inventory list root tc wanted
+          fun row (name, key) =
+            Wire.object [Status.json_string_field "key" key, Status.json_string_field "name" name]
+        in
+          count "modstoremissn" (length missing);
+          if null missing then ()
+          else send "modules_need"
+                 [Status.json_string_field "store" (Path.file (Base.module_store tc)),
+                  Status.json_string_field "holdir" (#holdir tc),
+                  Status.json_string_field "list" list,
+                  Wire.field "modules" (Wire.array (map row missing))]
+        end
+        handle Thread.Interrupt => raise Thread.Interrupt
+             | e as Wire.EventOutput _ => raise e
+             | e => Base.warn ("theory modules not checked: " ^ General.exnMessage e)
     in
-      count "modstoremissn" (length missing);
-      if null missing then ()
-      else send "modules_need"
-             [Status.json_string_field "store" (Path.file (Base.module_store tc)),
-              Status.json_string_field "holdir" (#holdir tc),
-              Status.json_string_field "list" list,
-              Wire.field "modules" (Wire.array (map row missing))]
+      fn () => if !reported then () else (reported := true; report ())
     end
-    handle Thread.Interrupt => raise Thread.Interrupt
-         | e as Wire.EventOutput _ => raise e
-         | e => Base.warn ("theory modules not checked: " ^ General.exnMessage e)
 
   fun publish_outputs key policy target source_file {sig_path, sml_path, data_path} parents extras metadata =
     case Cache.publish_theory_cache (Cache.cache_warning_subject target source_file) key
@@ -490,6 +497,7 @@ local
             let
               val _ = Base.write_text boot
                 ("val _ = PolyML.SaveState.loadHierarchy " ^ Toolchain.sml_list chain ^ ";\n" ^
+                 Base.write_no_modules ^ "\n" ^
                  "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
                  Toolchain.sml_string (Actions.probe_run_inputs tc action) ^ " " ^
                  Toolchain.sml_list (Actions.probe_plumbing ()) ^ " then () else Posix.Process.exit 0w4;\n" ^
@@ -649,9 +657,9 @@ local
       val _ = Base.read_only_module_store := true
       val _ = case view of
           RestoredCone {theories, ...} =>
-            Base.before_fresh_preload := (fn () =>
+            Base.before_fresh_preload :=
               report_missing_modules send count (Storage.current_log_dir root package logical) root tc
-                {project = theories, loads = #loads action})
+                {project = theories, loads = #loads action}
         | SavedCone _ =>
         (Base.after_child_passed := (fn log =>
           if Diagnostics.log_names_missing_file (fn _ => true) log then
@@ -1207,11 +1215,11 @@ local
       val _ = Cache.publish_builds_remotely := false
       val _ = Base.mark_deps_loaded := true
       val _ = Base.read_only_module_store := true
-      val _ = Base.before_fresh_preload := (fn () =>
+      val _ = Base.before_fresh_preload :=
         report_missing_modules send count log_dir root tc
           {project = map (fn dep => (Actions.theory_name_from_logical (Base.logical_name dep), Base.load_stem dep))
                          (List.filter (not o is_late) theory_deps),
-           loads = Base.preload_loads root plan node})
+           loads = Base.preload_loads root plan node}
       val _ = Cache.scratch_input_paths := scratch
       val _ = Cache.tool_cache_name := Option.map Path.file tool_cache
       val _ = Base.tool_cache_dir := tool_cache
@@ -1606,10 +1614,10 @@ local
           fun launch action stage log_dir run =
             let
               val _ = attempt_log := SOME (Cache.stage_build_output stage)
-              val f = if null late_nodes then run else fn () =>
+              val f = if null late_nodes then run else fn () => (!Base.before_fresh_preload ();
                 Schedule.load_ahead_locally {tc = tc, root = root, plan = plan, base_context = context,
                   view = view, dir = ahead_dir, late = late_nodes, stand_in = stem_at ahead_dir,
-                  arrived = arrive, check = check, observe_child = observe} action stage log_dir run
+                  arrived = arrive, check = check, observe_child = observe} action stage log_dir run)
             in with_marker (Path.concat (stage, Base.deps_loaded_marker)) (fn () => loaded heap_key) (fn _ => f ()) end
           fun run () =
             let

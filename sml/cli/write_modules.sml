@@ -32,7 +32,10 @@ fun run interrupted holdir maxheap args =
       let
         fun row (key, path) =
           Wire.object [Status.json_string_field "key" key, Status.json_string_field "path" path]
+        (* Modules only speed up later loads, and the run's files may be gone by now. *)
         val modules = Modules.write_listed_modules list (OS.FileSys.getDir ()) tc
+          handle Thread.Interrupt => raise Thread.Interrupt
+               | e => (Base.warn ("theory modules not written: " ^ General.exnMessage e); [])
       in
         emit (Wire.object [Status.json_string_field "type" "modules_written",
                            Wire.field "modules" (Wire.array (map row modules))])
