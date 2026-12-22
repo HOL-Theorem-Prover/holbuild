@@ -19,6 +19,7 @@ structure HolbuildPlanDeps : sig
   val literal_ml_dependencies : string -> string list
   val empty : unit -> t
   val from_plan : {jobs : int, root : string, holdir : string, plan : HolbuildBuildPlan.t,
+                   source_hash : HolbuildBuildPlan.node -> string,
                    source : HolbuildBuildPlan.node -> HolbuildMachinePlanRecords.source,
                    timeout : HolbuildBuildPlan.node -> string, trace : HolbuildBuildPlan.node -> bool} ->
     t * (HolbuildBuildPlan.node -> string option option)
@@ -141,7 +142,7 @@ struct
   fun empty () = build [] []
   fun key (table : t) = #key table
 
-  fun from_plan {jobs, root, holdir, plan, source, timeout, trace} =
+  fun from_plan {jobs, root, holdir, plan, source_hash, source, timeout, trace} =
     let
       val paths = {root = root, holdir = holdir}
       val full_path = HolbuildFileUtil.full_paths ()
@@ -274,7 +275,7 @@ struct
           val src = Base.source_file node
           val text = FileUtil.read_regular_text src
         in
-          if Hash.string_sha256 text = Plan.source_hash plan node then literal_ml_dependencies text
+          if Hash.string_sha256 text = source_hash node then literal_ml_dependencies text
           else bad ("source changed while reading " ^ Hash.quote src)
         end
       fun theory_literals node =
@@ -309,7 +310,7 @@ struct
           val _ = Array.update (portable, Plan.plan_node_id plan node,
             if descriptor then SOME (not (null checkout_names)) else NONE)
           val keys = {key = key, input_key = input_key, self_input_key = self_input_key,
-            source_hash = if theory then NONE else SOME (Plan.source_hash plan node),
+            source_hash = if theory then NONE else SOME (source_hash node),
             literal_ml_dependencies = literals}
           fun stem node = getOpt (encode_output (Base.load_stem node), "")
           val theory_recipe =

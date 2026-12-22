@@ -23,7 +23,8 @@ structure HolbuildTheoryDescriptor : sig
   val run_contract : HolbuildBuildExecProofSetup.checkpoint_policy -> string
   val install_dependencies_first : HolbuildBuildPlan.t -> HolbuildBuildPlan.node -> bool
   val from_plan : {project : HolbuildProject.t, plan : HolbuildBuildPlan.t, tc : HolbuildToolchain.t,
-                   toolchain_key : string, load_index_key : string, keys : (string, string) Binarymap.dict} ->
+                   toolchain_key : string, load_index_key : string, keys : (string, string) Binarymap.dict,
+                   source_hash : HolbuildBuildPlan.node -> string} ->
     {node : HolbuildBuildPlan.node, deps_key : string, preloads : string list, dependency_timeouts : string,
      plan_deps_key : string option,
      policy : HolbuildBuildExecProofSetup.checkpoint_policy} -> string option
@@ -122,8 +123,8 @@ struct
           val prefix = if base = "/" then base else base ^ "/"
         in
           fn path =>
-            if String.isPrefix prefix path then SOME (String.extract (path, size prefix, NONE))
-            else if path = base then SOME "." else NONE
+            if path = base then SOME "."
+            else if String.isPrefix prefix path then SOME (String.extract (path, size prefix, NONE)) else NONE
         end
       val beneath_holdir = beneath holdir
       val beneath_physical_holdir = beneath (physical_path holdir)
@@ -266,7 +267,7 @@ struct
          "E\n"])
     end handle Nonportable => NONE | Record.Unencodable _ => NONE
 
-  fun from_plan {project, plan, tc, toolchain_key, load_index_key, keys} =
+  fun from_plan {project, plan, tc, toolchain_key, load_index_key, keys, source_hash} =
     let
       val root = Base.project_artifact_root project
       val exact_toolchain = Base.exact_toolchain_key tc
@@ -277,7 +278,7 @@ struct
           render {root = root, holdir = #holdir tc, checkout = #root project,
                   action = Actions.theory_action_from_planned_inputs root plan keys toolchain_key deps_key node,
                   toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
-                  source_sha256 = Plan.source_hash plan node, install_dependencies_first = install_dependencies_first plan node,
+                  source_sha256 = source_hash node, install_dependencies_first = install_dependencies_first plan node,
                   preload_order_lines = preloads, dependency_timeouts = dependency_timeouts,
                   load_index_key = load_index_key, plan_deps_key = plan_deps_key, policy = policy,
                   input_hash = Plan.snapshot_input_hash plan,
