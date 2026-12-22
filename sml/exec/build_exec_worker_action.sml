@@ -2624,6 +2624,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
             phases := ("aheadwait", wait) ::
                       ("aheadload", LargeInt.max (0, ms (getOpt (!released, now), started) - wait - admission)) :: !phases
           end
+        fun fallback_admission () =
+          (if isSome (!released) then () else record_timings ();
+           !HolbuildMachineMemory.admission_ms - admission_before)
         val deadline = Time.+ (started, !Modules.ahead_wait_limit)
         fun stopped what = (record_timings (); abandon (Scheduling.stopped_ahead_child marker outcome what))
         fun wait_until ready interval =
@@ -2911,10 +2914,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                HolbuildStatus.message_stderr "holbuild: loading ahead found a build to reuse; building plain\n";
                restart ())
             else if pipelined andalso null (!outlined) then
-              (* Admission is recorded at launch, even if a script error
-                 prevents the driver from joining the load-ahead child. *)
-              or_plain started (fn () => !HolbuildMachineMemory.admission_ms - admission_before)
-                (fn () => build_ahead true) restart
+              or_plain started fallback_admission (fn () => build_ahead true) restart
             else build_ahead pipelined
           end
       in

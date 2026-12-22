@@ -316,6 +316,40 @@ ahead_wait=$(exec_action_phase_ms s aheadwait)
 require_file "$tmpdir/s.result.outline"
 require_file "$tmpdir/s.result.outline-withdrawn"
 
+# A strict parse error can fall back before joining the load-ahead child.
+write_action_theorem "$project" V bool v_thm 'ACCEPT_TAC TRUTH'
+cat > "$project/src/WScript.sml" <<'SML'
+Theory W
+Ancestors V
+
+Theorem missing_qed:
+  T
+Proof
+  ACCEPT_TAC v_thm
+Theorem next_thm:
+  T
+Proof
+  ACCEPT_TAC v_thm
+QED
+SML
+write_action_theorem "$project" Y W y_thm 'ACCEPT_TAC TRUTH'
+exec_action_client action-spec --skip-proof-steps --upload YTheory > "$tmpdir/w-batch.txt"
+spec_W=$(action_field "$tmpdir/w-batch.txt" pipe:WTheory 4)
+spec_V=$(action_field "$tmpdir/w-batch.txt" pipe:VTheory 4)
+key_V=$(action_field "$tmpdir/w-batch.txt" pipe:VTheory 2)
+require_grep '^option pipeline=true$' "$tmpdir/remote/cas/$spec_W"
+worker_start w "$spec_W" --pipeline --ahead-parent "$key_V:$spec_V"
+await_marker w waiting-VTheory
+run_exec_action_in_worker_dir v "$spec_V"
+expect v 0 "status=built"
+worker_wait w
+expect w 1 "status=failed"
+require_grep 'pipeline: building plain: cannot defer the proofs:' "$tmpdir/w.log"
+require_grep "HOL source parse error: expected 'QED'" "$tmpdir/w.log"
+require_grep '^phase-ms=\(.*,\)\?aheadload:[1-9][0-9]*\(,\|$\)' "$tmpdir/w.result"
+require_grep '^phase-ms=\(.*,\)\?aheadwait:[0-9][0-9]*\(,\|$\)' "$tmpdir/w.result"
+require_grep '^phase-ms=\(.*,\)\?fallbackhol:0\(,\|$\)' "$tmpdir/w.result"
+
 # Deferral makes M retain more arrays than the child's heap can hold.
 cat > "$project/src/MScript.sml" <<'SML'
 Theory M
