@@ -553,10 +553,11 @@ used to resolve generated ML dependencies.
 
 A run with `--descriptor FILE --cone-index PATH --holdir PATH` can use a
 disposable artifact root holding just the script and its declared inputs.
-It requires a cone verified under the planned dependency timeouts and
-checks the normalized parent digests in the index and the toolchain
-before a verdict. An `incremental_fallback` event with exit status 3 asks
-the caller to rerun with the full dependency installation. After a
+It requires a cone verified under the planned dependency timeouts unless
+`--allow-cache-timeout-discrepancy` is set. It checks the normalized parent
+digests in the index and the toolchain before a verdict. An
+`incremental_fallback` event with exit status 3 asks the caller to rerun
+with the full dependency installation. After a
 passing verdict, it exports and materializes the theory in the artifact
 root and publishes its cache entry. An export or parent mismatch at this
 stage is a publication failure.
@@ -1545,7 +1546,9 @@ holbuild build --skip-checkpoints MyTheory
   [states for calls](#calls-at-proof-points) with the skipped declarations
   recorded as provenance. JSON builds emit
   `proof_failure` events as failures are found. The final failure includes
-  `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
+  `additional_failures` and `scan_stop`. When a `run-theory` verdict reaches
+  the budget for repeated failures, `additional_failures_omitted` gives the
+  number of rows omitted from the summary. Deferred proofs use the plain rebuild
   to scan when a pipelined attempt fails. Fleet builds with the option
   receive live failure and point-ready events through the batch follow
   stream. Ordinary shared-checkpoint publication retains eligible states saved
