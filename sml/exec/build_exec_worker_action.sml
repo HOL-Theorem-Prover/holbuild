@@ -1186,13 +1186,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
           if heap_exhaustion orelse kind = Inputs.ProofFailure orelse
              kind = Inputs.TacticTimeoutFailure orelse kind = Inputs.ScriptFailure then
             let
-              val cause =
-                if kind = Inputs.TacticTimeoutFailure then "tactic_timeout"
-                else
-                  case HolbuildStatus.failure_kind
-                         (HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts) of
-                      "tactic_timeout" => "unknown"
-                    | inferred => inferred
+              val cause = HolbuildStatus.local_failure_kind
+                {tactic_timed_out = kind = Inputs.TacticTimeoutFailure, message = msg}
               val timings = Diagnostics.fallback_phases started (admission ()) cause
               val hol = getOpt (Option.map #2 (List.find (fn (name, _) => name = "hol") (!phases)), 0)
             in

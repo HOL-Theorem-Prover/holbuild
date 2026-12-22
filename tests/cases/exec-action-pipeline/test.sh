@@ -70,6 +70,7 @@ cat > "$project/src/RScript.sml" <<'SML'
 Theory R
 Ancestors bool
 
+val _ = print "note: an earlier tactic timed out here\n";
 val r = ref TRUTH;
 Theorem r_thm:
   T
@@ -287,6 +288,7 @@ require_grep 'pipeline: building plain' "$tmpdir/r.log"
 phase r fallback || { echo "no fallback phase:" >&2; cat "$tmpdir/r.result" >&2; exit 1; }
 require_grep '^phase-ms=.*fallbackms:[1-9][0-9]*,fallbackadmit:[0-9][0-9]*' "$tmpdir/r.result"
 require_grep '^phase-ms=.*fallbackhol:[1-9][0-9]*' "$tmpdir/r.result"
+require_grep '^phase-ms=\(.*,\)\?fallbackchild:1\(,\|$\)' "$tmpdir/r.result"
 require_grep '^detail=pipelined attempt failed, built plain: .*deferred proofs depend on each other' "$tmpdir/r.result"
 r_log=$(result_log_hash "$tmpdir/r.result")
 require_grep '^holbuild: pipeline: building plain: ' "$tmpdir/remote/cas/$r_log"
