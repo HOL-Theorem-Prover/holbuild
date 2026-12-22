@@ -18,7 +18,7 @@ cleanup() {
   local status=$?
   if [[ -n "${repair_pid:-}" ]]; then
     kill -TERM "$repair_pid" 2>/dev/null || true
-    touch "$gate-release"
+    touch "$repair_release"
     wait "$repair_pid" || true
   fi
   cleanup_pids TERM "${second_pid:-}"
@@ -298,28 +298,36 @@ cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
 cmp "$live_root/ac/$ac" "$tmpdir/run-live"
 rm -f "$remote_root/cas/${first##*/}" "$tmpdir/remote-two/cas/${first##*/}"
 
+start_repair_worker() {
+  local name=$1 repair_dir=$tmpdir/worker-$1
+  repair_release=$2
+  mkdir -p "$repair_dir"
+  link_hol_toolchain_cache "$repair_dir/cache"
+  (
+    cd "$repair_dir"
+    export HOLBUILD_CACHE="$repair_dir/cache"
+    exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \
+      --cache-limit-gb 1000 --result "$tmpdir/$name.result"
+  ) > "$tmpdir/$name.log" 2>&1 &
+  repair_pid=$!
+}
+cancel_repair_worker() {
+  kill -TERM "$repair_pid"
+  sleep 0.2
+  touch "$repair_release"
+  worker_status=0
+  wait "$repair_pid" || worker_status=$?
+  repair_pid=
+}
+
 # Cancel during the second CAS check of the backup, after selection
 # and before the final manifest read. Neither replica should be written.
 mv "$repaired_first" "$tmpdir/run-cancel-blob"
 gate=$live_control/download-gate-${repaired_first##*/}
 touch "$gate-enable" "$gate-skip-first"
-repair_dir=$tmpdir/worker-run-cancel-repair
-mkdir -p "$repair_dir"
-link_hol_toolchain_cache "$repair_dir/cache"
-(
-  cd "$repair_dir"
-  export HOLBUILD_CACHE="$repair_dir/cache"
-  exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \
-    --cache-limit-gb 1000 --result "$tmpdir/run-cancel-repair.result"
-) > "$tmpdir/run-cancel-repair.log" 2>&1 &
-repair_pid=$!
+start_repair_worker run-cancel-repair "$gate-release"
 wait_for_log_count '^observed$' "$gate-event" 1 30 "$repair_pid"
-kill -TERM "$repair_pid"
-sleep 0.2
-touch "$gate-release"
-worker_status=0
-wait "$repair_pid" || worker_status=$?
-repair_pid=
+cancel_repair_worker
 expect_exec_action run-cancel-repair 3 status=failed failure=unavailable
 cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
 cmp "$live_root/ac/$ac" "$tmpdir/run-live"
@@ -375,6 +383,19 @@ remote_url=$main_url
 rm "$entry" "$repaired_first"
 cp "$tmpdir/run-live" "$control/ac-stale-$ac"
 touch "$control/ac-stale-keep-$ac"
+
+# Pause the conditional PUT's GET. The cache hit check, the initial PUT
+# check, and both revalidations have made four reads by then.
+printf '%s\n' "$ac" > "$control/action-get-key"
+printf '4\n' > "$control/action-get-skip"
+touch "$control/action-get-enable"
+start_repair_worker run-cancel-republish "$control/action-get-release"
+wait_for_log_count '^5$' "$control/action-get-count" 1 30 "$repair_pid"
+cancel_repair_worker
+expect_exec_action run-cancel-republish 3 status=failed failure=unavailable
+[[ ! -e "$entry" ]] || { echo "cancelled worker published the expired entry" >&2; exit 1; }
+rm "$control/"{action-get-key,action-get-skip,action-get-enable,action-get-count,action-get-release}
+
 run_exec_action_in_worker_dir run-repair "$spec"
 expect_exec_action run-repair 0 status=built "input-key=$run_key"
 cmp "$entry" "$tmpdir/run-live"
@@ -392,9 +413,14 @@ SML
 exec_action_client build CTheory > /dev/null
 read -r run_key2 spec2 < <(export_run run.sml --support "$runner/data/conf.txt" --load helperLib run:CTheory)
 [[ "$run_key2" != "$run_key" ]]
-run_exec_action_in_worker_dir run2 "$spec2"
-expect_exec_action run2 0 status=built "input-key=$run_key2"
-require_file "$(ac_file "$run_key2")"
+# A new entry can publish while either rank of a two-node ring is down.
+for rank in primary backup; do
+  rm -f "$(ac_file "$run_key2")"
+  down=$(unreachable_cache_node "$main_url" "$(exec_action_cache_key "$run_key2")" "$rank")
+  remote_url=$down,$main_url run_exec_action_in_worker_dir "run2-$rank" "$spec2"
+  expect_exec_action "run2-$rank" 0 status=built "input-key=$run_key2"
+  require_file "$(ac_file "$run_key2")"
+done
 
 # A run in a toolchain theory's context has no parent.
 read -r hol_key hol_spec < <(export_run hol.sml hol:bool)

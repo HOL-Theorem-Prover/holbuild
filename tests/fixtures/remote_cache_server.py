@@ -94,6 +94,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             count_file = control / "action-get-count"
             count = int(count_file.read_text()) if count_file.exists() else 0
             count_file.write_text(str(count + 1))
+        skip = control / "action-get-skip"
+        if skip.exists() and count < int(skip.read_text()):
+            return
         while not (control / "action-get-release").exists():
             time.sleep(0.01)
 

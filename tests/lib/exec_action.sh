@@ -77,6 +77,22 @@ run_exec_action_in_worker_dir() {
   run_exec_action_worker "$name" "$cache" "$spec" "$cwd" "$@"
 }
 
+# Select an unreachable node that ranks on the requested side of the live one.
+unreachable_cache_node() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import hashlib, sys
+healthy, digest, rank = sys.argv[1:]
+score = lambda node: hashlib.sha256(f"{node}:{digest}".encode()).hexdigest()
+for i in range(10000):
+    node = f"http://127.0.0.1:1/{i}"
+    if (score(node) > score(healthy)) == (rank == "primary"):
+        print(node)
+        break
+else:
+    raise SystemExit(f"could not choose unreachable {rank}")
+PY
+}
+
 expect_exec_action_exit() {
   local name=$1 code=$2
   shift 2

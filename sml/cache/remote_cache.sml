@@ -1247,8 +1247,8 @@ fun put_action_using get fits cache policy {key, text} =
 val put_action_if = put_action_using get_action
 fun put_action cache policy entry = put_action_if (fn () => true) cache policy entry
 
-fun put_action_checked cache policy entry =
-  required (fn () => put_action_using get_action_checked (fn () => true) cache policy entry)
+fun put_action_checked check cache policy entry =
+  put_action_using get_action_checked (fn () => (check (); true)) cache policy entry
 
 fun has_blob cache sha256 = Option.isSome (lookup_blob cache sha256)
 

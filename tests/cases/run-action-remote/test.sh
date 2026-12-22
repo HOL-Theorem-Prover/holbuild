@@ -204,6 +204,39 @@ if find "$project/.holbuild/run-specs" -type f 2>/dev/null | grep .; then
   echo "run-action --remote-exec left its uploaded specs" >&2; exit 1
 fi
 
+# An unreadable entry leaves the other cached and submitted targets usable.
+before=$(posts)
+unreadable=$(ac_file "$c_run")
+unreadable_status=$tmpdir/control/ac-get-status-${unreadable##*/}
+for response in 403 503 corrupt; do
+  out=$tmpdir/out-$response
+  uncached=()
+  case "$response" in
+    403) uncached=(rr:ATheory); printf '403\n' > "$unreadable_status" ;;
+    503) printf '503\n' > "$unreadable_status" ;;
+    corrupt)
+      mv "$unreadable" "$tmpdir/run-entry"
+      printf 'broken manifest\n' > "$unreadable"
+      ;;
+  esac
+  run "unreadable-$response" 75 --remote-exec "$coordinator" --script "$runner/run.sml" \
+    hol:bool rr:CTheory "${uncached[@]}"
+  [[ $(line "unreadable-$response" HOL:boolTheory cached) == "$hol_key" ]]
+  [[ $(line "unreadable-$response" rr:CTheory missing) == "$c_run" ]]
+  [[ $(< "$out/HOL/boolTheory/KEY") == "$hol_key" ]]
+  [[ $(< "$out/HOL/boolTheory/first") == HOL:boolTheory ]]
+  if [[ "$response" == 403 ]]; then
+    line unreadable-403 rr:ATheory "failed script" > /dev/null
+  fi
+  if [[ "$response" == corrupt ]]; then
+    mv "$tmpdir/run-entry" "$unreadable"
+  else
+    rm "$unreadable_status"
+  fi
+done
+[[ $(posts) == "$((before + 1))" ]]
+out=$tmpdir/out
+
 # --fetch-only fetches what the cache holds and submits nothing, without a
 # coordinator; what it lacks is missing.
 rm -rf "$out"

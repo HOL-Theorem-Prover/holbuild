@@ -990,9 +990,12 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
           HolbuildTheoryCacheManifest.run_manifest_text
             {input_key = key, parent = Option.map #key (#context_theory spec), outputs = outputs}
         fun put () =
-          (check_cancelled ();
-           HolbuildRemoteCache.put_action_checked remote HolbuildCacheBackend.PutIfAbsentOrSame
-             {key = key, text = manifest})
+          let
+            val _ = check_cancelled ()
+            val result =
+              HolbuildRemoteCache.put_action_checked check_cancelled remote HolbuildCacheBackend.PutIfAbsentOrSame
+                {key = key, text = manifest}
+          in check_cancelled (); result end
         fun read_back () = HolbuildRemoteCache.required (fn () => RemoteClient.remote_run_entry remote key (#outputs spec))
         fun matches text = TheoryCache.cache_manifest_outputs_equal key manifest text
         fun no_entry () = raise WorkerInputs.ActionFailed
@@ -1012,7 +1015,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
                 else if matches text then () else conflict ()
         fun reconcile () = HolbuildRemoteCache.revalidating (fn () =>
           case read_back () of
-              NONE => (ignore (put ()); confirm_repair ())
+              NONE => (ignore (HolbuildRemoteCache.required put); confirm_repair ())
             | SOME _ =>
                 (HolbuildRemoteCache.repair_action_replicas_required remote
                    {key = key, text = manifest, attempts = 3,

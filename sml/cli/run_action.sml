@@ -204,8 +204,7 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
               (case Client.prefetch_run remote outputs_dir outputs run of
                    NONE => false
                  | SOME staged => (result := SOME (Prefetched staged); true))
-              handle e as HolbuildRemoteCache.Unavailable _ => raise e
-                   | e => (result := SOME (PrefetchError e); true)
+              handle e => (result := SOME (PrefetchError e); true)
             val uncached =
               if streams andalso not fetch_only then runs
               else map #1 (Client.failing_on_pool remote jobs "checking remote cache" "runs" prefetch probes)
