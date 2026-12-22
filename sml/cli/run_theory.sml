@@ -1696,12 +1696,17 @@ local
           fun build () =
             if pipelined then
               let
+                val started = Time.now ()
+                val admission_before = !Cache.hol_children_admission_ms
                 fun fallback e =
                   (check ();
                    if !verdict <> AwaitingVerdict then raise e
                    else if has_pending_parents then
                      raise LocalBuild.AheadAbandoned ("speculative run failed: " ^ Schedule.build_error_message e)
-                   else plain_build NONE)
+                   else
+                     (restore_metrics := Diagnostics.fallback_phases started
+                        (!Cache.hol_children_admission_ms - admission_before) (Schedule.build_failure e) @ !restore_metrics;
+                      plain_build NONE))
               in speculative () handle e as Base.Error _ => fallback e
                                      | e as Base.BuildFailure _ => fallback e end
             else (plain_build cached handle RestoreDependencies rejected => retry rejected)

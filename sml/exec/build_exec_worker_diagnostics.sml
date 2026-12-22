@@ -26,6 +26,17 @@ local
       (Substring.dropr (fn c => c = #"\"" orelse c = #"'" orelse c = #":") name, rest)
     end
 in
+fun fallback_phases started admission failure =
+  let
+    val elapsed = LargeInt.max (0, Time.toMilliseconds (Time.- (Time.now (), started)))
+    val cause =
+      case HolbuildStatus.failure_kind failure of
+          "tactic_timeout" => [("fallbacktimeout", 1)]
+        | "type_error" => [("fallbackstatic", 1)]
+        | "child_failure" => [("fallbackchild", 1)]
+        | _ => []
+  in [("fallback", 1), ("fallbackms", elapsed), ("fallbackadmit", admission)] @ cause end
+
 fun cgroup_oom_kills () =
   let
     fun own_events () =

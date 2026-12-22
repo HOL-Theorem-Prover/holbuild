@@ -82,7 +82,7 @@ SML
 # its tactic waits while a reference the script sets after the theorem holds.
 cat > "$project/src/SScript.sml" <<'SML'
 Theory S
-Ancestors bool
+Ancestors U
 
 val spin = ref false;
 fun wait_while_spin () =
@@ -267,13 +267,32 @@ run_exec_action_in_worker_dir r "$spec_R" --pipeline
 expect r 0 "status=built"
 require_grep 'pipeline: building plain' "$tmpdir/r.log"
 phase r fallback || { echo "no fallback phase:" >&2; cat "$tmpdir/r.result" >&2; exit 1; }
+require_grep '^phase-ms=.*fallbackms:[1-9][0-9]*,fallbackadmit:[0-9][0-9]*' "$tmpdir/r.result"
+require_grep '^phase-ms=.*fallbackhol:[1-9][0-9]*' "$tmpdir/r.result"
 require_grep '^detail=pipelined attempt failed, built plain: .*deferred proofs depend on each other' "$tmpdir/r.result"
 r_log=$(result_log_hash "$tmpdir/r.result")
 require_grep '^holbuild: pipeline: building plain: ' "$tmpdir/remote/cas/$r_log"
 require_grep 'deferred proofs depend on each other' "$tmpdir/remote/cas/$r_log"
-run_exec_action_in_worker_dir s "$spec_S" --pipeline
+# S loads ahead, but U arrives as a final export, so S may retry in the
+# same action when its deferred proof times out.
+u_action="$tmpdir/remote/ac/$(exec_action_cache_key "$key_U")"
+mv "$u_action" "$tmpdir/u-final"
+worker_start s "$spec_S" --pipeline --ahead-parent "$key_U:$spec_U"
+await_marker s waiting-UTheory
+mv "$tmpdir/u-final" "$u_action"
+worker_wait s
 expect s 0 "status=built"
 require_grep 'pipeline: building plain: tactic timed out' "$tmpdir/s.log"
+require_grep '^phase-ms=.*fallbacktimeout:1' "$tmpdir/s.result"
+fallback_ms=$(exec_action_phase_ms s fallbackms)
+fallback_hol=$(exec_action_phase_ms s fallbackhol)
+ahead_load=$(exec_action_phase_ms s aheadload)
+ahead_wait=$(exec_action_phase_ms s aheadwait)
+(( ahead_load > 0 && fallback_ms > fallback_hol && fallback_ms >= ahead_load + ahead_wait )) || {
+  echo "discarded attempt timing omits load-ahead:" >&2
+  cat "$tmpdir/s.result" >&2
+  exit 1
+}
 require_file "$tmpdir/s.result.outline"
 require_file "$tmpdir/s.result.outline-withdrawn"
 
@@ -333,7 +352,7 @@ require_no_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key_M")"
 
 memory_action plain-oom plain-oom
 expect plain-oom 2 status=failed failure=memory memory-cause=kernel-oom
-require_grep '^phase-ms=.*fallback:1,fallbackmemory:1\(,\|$\)' "$tmpdir/plain-oom.result"
+require_grep '^phase-ms=.*fallbackmemory:1\(,\|$\)' "$tmpdir/plain-oom.result"
 require_no_grep '^peak-rss-mb=' "$tmpdir/plain-oom.result"
 # The fallback relaunches report again; the newest names the run the result describes.
 require_grep "^[2-9] $(sed -n 's/^deps-heap=//p' "$tmpdir/plain-oom.result")\$" "$tmpdir/plain-oom.result.deps-heap"
@@ -342,7 +361,7 @@ require_no_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key_M")"
 
 memory_action m ''
 expect m 0 status=built "input-key=$key_M"
-require_grep '^phase-ms=.*fallback:1,fallbackmemory:1\(,\|$\)' "$tmpdir/m.result"
+require_grep '^phase-ms=.*fallbackmemory:1\(,\|$\)' "$tmpdir/m.result"
 require_grep '^peak-rss-mb=[1-9][0-9]*$' "$tmpdir/m.result"
 require_grep 'Run out of store' "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/m.result")"
 exec_action_client check MTheory > "$tmpdir/m-check.txt"

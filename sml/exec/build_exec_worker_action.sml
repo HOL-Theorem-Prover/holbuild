@@ -1177,7 +1177,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
       end
     (* Deferred proofs run after the script's later declarations. They can
        time out or exhaust the heap even when they fit in place. *)
-    and or_plain attempt plain =
+    and or_plain started admission attempt plain =
       attempt ()
       handle Inputs.ActionFailed (kind, msg) =>
         let
@@ -1185,13 +1185,19 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         in
           if heap_exhaustion orelse kind = Inputs.ProofFailure orelse
              kind = Inputs.TacticTimeoutFailure orelse kind = Inputs.ScriptFailure then
-            (withdraw_outline ();
-             HolbuildStatus.message_stderr ("holbuild: pipeline: building plain: " ^ msg ^ "\n");
-             phases := ("fallback", 1) :: !phases;
-             if heap_exhaustion then phases := ("fallbackmemory", 1) :: !phases else ();
-             fallback := SOME msg;
-             discard_build ();
-             plain ())
+            let
+              val timings = Diagnostics.fallback_phases started (admission ())
+                (HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts)
+              val hol = getOpt (Option.map #2 (List.find (fn (name, _) => name = "hol") (!phases)), 0)
+            in
+              withdraw_outline ();
+              HolbuildStatus.message_stderr ("holbuild: pipeline: building plain: " ^ msg ^ "\n");
+              phases := ("fallbackhol", hol) :: rev timings @ !phases;
+              if heap_exhaustion then phases := ("fallbackmemory", 1) :: !phases else ();
+              fallback := SOME msg;
+              discard_build ();
+              plain ()
+            end
           else raise Inputs.ActionFailed (kind, msg)
         end
     and run_plain spec tc forced pipelined =
@@ -1564,8 +1570,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               cached_result ())
            else build spec tc forced cutoff NONE false)
         else if pipelined then
-          or_plain (fn () => build spec tc forced cutoff NONE true)
-                   (fn () => (reset_build_dirs (); build spec tc forced cutoff NONE false))
+          let val admission_before = !Cache.hol_children_admission_ms
+          in
+            or_plain (Time.now ()) (fn () => !Cache.hol_children_admission_ms - admission_before)
+              (fn () => build spec tc forced cutoff NONE true)
+              (fn () => (reset_build_dirs (); build spec tc forced cutoff NONE false))
+          end
         else if Option.isSome light then build_light spec tc forced cutoff
         else build spec tc forced cutoff NONE false
       end
@@ -2899,7 +2909,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                record_timings ();
                HolbuildStatus.message_stderr "holbuild: loading ahead found a build to reuse; building plain\n";
                restart ())
-            else if pipelined andalso null (!outlined) then or_plain (fn () => build_ahead true) restart
+            else if pipelined andalso null (!outlined) then
+              (* Admission is recorded at launch, even if a script error
+                 prevents the driver from joining the load-ahead child. *)
+              or_plain started (fn () => !HolbuildMachineMemory.admission_ms - admission_before)
+                (fn () => build_ahead true) restart
             else build_ahead pipelined
           end
       in
