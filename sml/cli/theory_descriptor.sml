@@ -4,7 +4,7 @@ structure HolbuildTheoryDescriptor : sig
     policy : HolbuildBuildExecProofSetup.checkpoint_policy, resolve : string option -> t}
   exception Invalid of string
   type load_index = {key : string, modules : (string * string) list, owners : (string * string) list}
-  val plan_load_index : {root : string, holdir : string} -> HolbuildBuildPlan.t -> load_index
+  val plan_load_index : int -> {root : string, holdir : string} -> HolbuildBuildPlan.t -> load_index
   val load_index_key : t -> string
   val extra_output_paths : t -> string list
   val version : int
@@ -189,7 +189,7 @@ struct
     handle IO.Io _ => bad "load index is unavailable"
          | OS.SysErr _ => bad "load index is unavailable"
 
-  fun plan_load_index (paths as {root, ...}) plan : load_index =
+  fun plan_load_index jobs (paths as {root, ...}) plan : load_index =
     let
       val nodes = Plan.universe_nodes plan
       val names = Binaryset.listItems (Binaryset.addList (Binaryset.empty String.compare, map Base.logical_name nodes))
@@ -198,19 +198,22 @@ struct
           (Record.check_text name, Record.line "L" ("" :: map Record.check_text
             [Base.root_relative root stem, Int.toString tier, package, dir, file])))
           (Cache.plan_load_stem plan name)
-      val encode = encode_path paths
-      val encode_output = encode_output_path paths
-      fun owner (node, acc) =
-        if HolbuildNames.is_theory_source (Plan.source_of node) then
-          let
-            val row =
-              case (encode (Base.source_file node), encode_output (Plan.extra_output_path node ".")) of
-                  (SOME script, SOME dir) => Record.line "O" ("" :: map Record.check_text [script, dir])
-                | _ => "X\n"
-          in Binarymap.insert (acc, Base.extra_output_owner_key (Base.extra_output_owner node), row) end
-        else acc
-      val modules = List.mapPartial entry names
-      val owners = Binarymap.listItems (List.foldl owner (Binarymap.mkDict String.compare) nodes)
+      fun owner () =
+        let
+          val encode = encode_path paths
+          val encode_output = encode_output_path paths
+        in
+          fn node =>
+            (Base.extra_output_owner_key (Base.extra_output_owner node),
+             case (encode (Base.source_file node), encode_output (Plan.extra_output_path node ".")) of
+                 (SOME script, SOME dir) => Record.line "O" ("" :: map Record.check_text [script, dir])
+               | _ => "X\n")
+        end
+      val modules = List.mapPartial (fn row => row) (Proof.parallel_map jobs (fn () => entry) names)
+      val owners = Proof.parallel_map jobs owner
+        (List.filter (HolbuildNames.is_theory_source o Plan.source_of) nodes)
+      val owners = Binarymap.listItems
+        (List.foldl (fn ((key, row), acc) => Binarymap.insert (acc, key, row)) (Binarymap.mkDict String.compare) owners)
       val key = Hash.string_sha256 (index_text modules owners)
     in {key = key, modules = modules, owners = owners} end
 

@@ -1030,7 +1030,7 @@ local
       val policy = Actions.checkpoint_policy_for_node options project node
       val load_index =
         if isSome descriptor orelse isSome write_cone
-        then SOME (Descriptor.plan_load_index {root = root, holdir = discovery_holdir} plan)
+        then SOME (Descriptor.plan_load_index 1 {root = root, holdir = discovery_holdir} plan)
         else NONE
       val _ = Option.app (fn expected =>
         if Descriptor.run_contract (Descriptor.policy expected) = Descriptor.run_contract policy andalso
