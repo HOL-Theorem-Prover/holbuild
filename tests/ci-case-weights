@@ -1,0 +1,24 @@
+# Approximate seconds from the CI case timing summaries.
+# remote-exec reserves four test slots because its stub also runs workers.
+148 action-spec
+147 check
+212 deps-heap-modules
+283 exec-action-answer-before-upload
+287 exec-action-edit-check
+411 exec-action-light-hydrate
+201 exec-action-pipeline
+407 exec-action-probe-points
+167 exec-action-share-heaps
+170 exec-action-tool-cache
+130 failure-scan
+417 gc
+223 local-theory-commands
+149 machine-memory
+475 pipeline
+174 plan-record
+3812 remote-exec
+441 remote-exec-resubmit-record
+151 shared-checkpoint-publish
+154 shared-heap-claim
+127 theorem-checkpoint-replay
+210 theory-module-writer

@@ -4434,6 +4434,8 @@ async def test_events_keep_a_quiet_stream_alive_with_blank_lines(
     assert events[-1] == {"type": "batch", "state": "done", "failure": None}
 
 
+# The transaction snapshot includes active transactions in other databases.
+@pytest.mark.serial
 async def test_changes_reads_only_the_actions_written_since_the_last_read(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, remote_exec_engine: Any
 ) -> None:
@@ -4640,6 +4642,7 @@ async def test_a_write_wakes_its_batchs_event_streams_and_idle_streams_wait_for_
     assert coordinator.batch_watchers == {}
 
 
+@pytest.mark.serial
 async def test_a_stream_reads_a_burst_of_writes_at_once_but_steady_writes_at_the_poll_rate(
     coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch
 ) -> None:

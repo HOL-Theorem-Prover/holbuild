@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  tests:
+  test-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     services:
@@ -39,6 +39,16 @@ jobs:
         run: uv run --frozen pytest -q -s tests/test_http_liveness.py
         env:
           REMOTE_EXEC_TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/postgres
+
+  test-shards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v6
 
       - name: Read HOL4 pin
         id: hol4-pin
@@ -91,7 +101,7 @@ jobs:
           echo "Tracing HOLDIR: $trknl_holdir"
 
       - name: Save HOL toolchain cache
-        if: steps.hol-toolchain-cache.outputs.cache-hit != 'true'
+        if: strategy.job-index == 0 && steps.hol-toolchain-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: ~/.cache/holbuild/hol-toolchains
@@ -101,9 +111,27 @@ jobs:
         env:
           TMPDIR: ${{ runner.temp }}
           HOLBUILD_TEST_JOBS: ${{ inputs.test-jobs || '4' }}
+          HOLBUILD_TEST_SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
           HOLBUILD_TEST_REQUIRE_SHARED_PROOF_STEP_PLAN: '1'
           HOLBUILD_TEST_REQUIRE_TACTIC_LEAF_SOURCE: '1'
-        run: make HOLDIR="$HOLDIR" test
+        run: tests/run.sh
+
+      - name: Check golden key dumps
+        if: strategy.job-index == 1
+        run: make HOLDIR="$HOLDIR" golden-key-dump-check
+
+  tests:
+    needs: [test-checks, test-shards]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the checks and all test shards to pass
+        env:
+          CHECKS_RESULT: ${{ needs.test-checks.result }}
+          SHARDS_RESULT: ${{ needs.test-shards.result }}
+        run: |
+          printf 'Checks: %s\nTest shards: %s\n' "$CHECKS_RESULT" "$SHARDS_RESULT"
+          [[ "$CHECKS_RESULT" == success && "$SHARDS_RESULT" == success ]]
 
   legacy-tactics:
     name: ${{ matrix.name }}

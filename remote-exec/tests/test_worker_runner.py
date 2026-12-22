@@ -81,6 +81,7 @@ class FlakyCoordinator:
         return self.alive
 
 
+@pytest.mark.serial
 def test_a_failed_heartbeat_is_retried_soon(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(runner, "HEARTBEAT_RETRY_SECONDS", 0.2)
     coordinator = FlakyCoordinator(errors=1)
@@ -180,6 +181,7 @@ def lost_after(lease: Lease) -> float:
     return time.monotonic() - started
 
 
+@pytest.mark.serial
 def test_a_blocked_heartbeat_does_not_hold_the_action_past_its_lease() -> None:
     coordinator = StuckCoordinator()
     try:
@@ -192,6 +194,7 @@ def test_a_blocked_heartbeat_does_not_hold_the_action_past_its_lease() -> None:
         coordinator.release.set()
 
 
+@pytest.mark.serial
 def test_a_lease_runs_from_the_claim_time_it_is_given() -> None:
     coordinator = StuckCoordinator()
     try:
