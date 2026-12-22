@@ -1537,7 +1537,6 @@ async def test_recheck_turnaround_hold_at_production_timer(
 
 
 @pytest.mark.parametrize("work_class", ["build", "run"])
-@pytest.mark.serial
 async def test_open_claim_returns_foreground_work_to_the_loop_preparing(
     http: httpx.AsyncClient, coordinator: Coordinator, preparation_host: PreparationHost, work_class: str,
 ) -> None:

@@ -112,7 +112,6 @@ def test_process_tree_memory_cap_stops_preparation(
     assert h.lease_free()
 
 
-@pytest.mark.serial
 def test_close_returns_when_a_receipt_send_outlasts_the_budget(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
@@ -300,7 +299,6 @@ def test_queued_preparation_retries_expiry_after_a_terminal_write_fails(
 
 
 @pytest.mark.parametrize("running", [False, True])
-@pytest.mark.serial
 def test_preparation_uses_the_request_deadline_including_queue_time(
     preparation_host: PreparationHost, running: bool
 ) -> None:
@@ -324,7 +322,6 @@ def test_preparation_uses_the_request_deadline_including_queue_time(
         assert not h.started.exists()
 
 
-@pytest.mark.serial
 def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
@@ -357,7 +354,6 @@ def test_preclaim_wait_takes_back_a_preparations_lease_during_a_save(
     assert h.terminal(claim)["reason"] == "memory"
 
 
-@pytest.mark.serial
 def test_ordinary_preclaim_rechecks_when_the_preparation_disappears_between_samples(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
@@ -391,7 +387,6 @@ def test_ordinary_preclaim_rechecks_when_the_preparation_disappears_between_samp
 
 
 @pytest.mark.parametrize("version", ["0.15.90", "0.15.91"])
-@pytest.mark.serial
 def test_legacy_driver_has_no_preparation_to_wait_for(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
@@ -687,7 +682,6 @@ def test_lock_close_error_allows_the_next_preparation(preparation_host: Preparat
 
 
 @pytest.mark.parametrize("path", ["check_wait", "check_admit"])
-@pytest.mark.serial
 def test_other_foreground_admissions_reclaim_preparation_memory(
     preparation_host: PreparationHost,
     monkeypatch: pytest.MonkeyPatch,
