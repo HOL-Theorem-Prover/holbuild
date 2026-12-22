@@ -70,6 +70,7 @@ cat > "$project/src/RScript.sml" <<'SML'
 Theory R
 Ancestors bool
 
+val _ = print "note: an earlier tactic timed out here\n";
 val r = ref TRUTH;
 Theorem r_thm:
   T
@@ -78,11 +79,24 @@ Proof
 QED
 val _ = r := r_thm;
 SML
+cat > "$project/src/FScript.sml" <<'SML'
+Theory F
+Ancestors bool
+
+val later = ref false;
+Theorem f_thm:
+  T
+Proof
+  (fn g => if !later then raise Fail "ordinary failure mentioning tactic timed out"
+           else ACCEPT_TAC TRUTH g)
+QED
+val _ = later := true;
+SML
 # S's deferred proof runs past the tactic timeout, though it ended in place:
 # its tactic waits while a reference the script sets after the theorem holds.
 cat > "$project/src/SScript.sml" <<'SML'
 Theory S
-Ancestors bool
+Ancestors U
 
 val spin = ref false;
 fun wait_while_spin () =
@@ -112,7 +126,7 @@ Proof
 QED
 SML
 # The build's target, which isn't pipelined: a target saves checkpoints.
-write_action_theorem "$project" Z 'B E P Q R S' z_thm 'ACCEPT_TAC b_thm'
+write_action_theorem "$project" Z 'B E F P Q R S' z_thm 'ACCEPT_TAC b_thm'
 
 declare -A worker_pid
 worker_start() {
@@ -145,16 +159,21 @@ outline_ac_of() { exec_action_cache_key "$(printf 'holbuild-outline-v1\n%s\n' "$
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 exec_action_client action-spec --upload ZTheory > "$tmpdir/batch.txt"
-for theory in A B E O P Q R S U Z; do
+for theory in A B E F O P Q R S U Z; do
   declare "spec_$theory=$(action_field "$tmpdir/batch.txt" "pipe:${theory}Theory" 4)"
   declare "key_$theory=$(action_field "$tmpdir/batch.txt" "pipe:${theory}Theory" 2)"
 done
-for spec in "$spec_A" "$spec_B" "$spec_O" "$spec_P" "$spec_Q" "$spec_R" "$spec_S"; do
+for spec in "$spec_A" "$spec_B" "$spec_F" "$spec_O" "$spec_P" "$spec_Q" "$spec_R" "$spec_S"; do
   require_grep '^option pipeline=true$' "$tmpdir/remote/cas/$spec"
 done
 for spec in "$spec_E" "$spec_Z"; do
   require_no_grep '^option pipeline=true$' "$tmpdir/remote/cas/$spec"
 done
+
+run_exec_action_in_worker_dir f "$spec_F" --pipeline
+expect f 0 "status=built"
+require_grep '^detail=pipelined attempt failed, built plain: .*ordinary failure mentioning tactic timed out' "$tmpdir/f.result"
+require_no_grep '^phase-ms=\(.*,\)\?fallbacktimeout:' "$tmpdir/f.result"
 
 # B starts on A's outline while A proves, and commits once A's final entry
 # passes the gate. Its preload of A already loads U.
@@ -267,15 +286,69 @@ run_exec_action_in_worker_dir r "$spec_R" --pipeline
 expect r 0 "status=built"
 require_grep 'pipeline: building plain' "$tmpdir/r.log"
 phase r fallback || { echo "no fallback phase:" >&2; cat "$tmpdir/r.result" >&2; exit 1; }
+require_grep '^phase-ms=.*fallbackms:[1-9][0-9]*,fallbackadmit:[0-9][0-9]*' "$tmpdir/r.result"
+require_grep '^phase-ms=.*fallbackhol:[1-9][0-9]*' "$tmpdir/r.result"
+require_grep '^phase-ms=\(.*,\)\?fallbackchild:1\(,\|$\)' "$tmpdir/r.result"
 require_grep '^detail=pipelined attempt failed, built plain: .*deferred proofs depend on each other' "$tmpdir/r.result"
 r_log=$(result_log_hash "$tmpdir/r.result")
 require_grep '^holbuild: pipeline: building plain: ' "$tmpdir/remote/cas/$r_log"
 require_grep 'deferred proofs depend on each other' "$tmpdir/remote/cas/$r_log"
-run_exec_action_in_worker_dir s "$spec_S" --pipeline
+# S loads ahead, but U arrives as a final export, so S may retry in the
+# same action when its deferred proof times out.
+u_action="$tmpdir/remote/ac/$(exec_action_cache_key "$key_U")"
+mv "$u_action" "$tmpdir/u-final"
+worker_start s "$spec_S" --pipeline --ahead-parent "$key_U:$spec_U"
+await_marker s waiting-UTheory
+mv "$tmpdir/u-final" "$u_action"
+worker_wait s
 expect s 0 "status=built"
 require_grep 'pipeline: building plain: tactic timed out' "$tmpdir/s.log"
+require_grep '^phase-ms=.*fallbacktimeout:1' "$tmpdir/s.result"
+fallback_ms=$(exec_action_phase_ms s fallbackms)
+fallback_hol=$(exec_action_phase_ms s fallbackhol)
+ahead_load=$(exec_action_phase_ms s aheadload)
+ahead_wait=$(exec_action_phase_ms s aheadwait)
+(( ahead_load > 0 && fallback_ms > fallback_hol && fallback_ms >= ahead_load + ahead_wait )) || {
+  echo "discarded attempt timing omits load-ahead:" >&2
+  cat "$tmpdir/s.result" >&2
+  exit 1
+}
 require_file "$tmpdir/s.result.outline"
 require_file "$tmpdir/s.result.outline-withdrawn"
+
+# A strict parse error can fall back before joining the load-ahead child.
+write_action_theorem "$project" V bool v_thm 'ACCEPT_TAC TRUTH'
+cat > "$project/src/WScript.sml" <<'SML'
+Theory W
+Ancestors V
+
+Theorem missing_qed:
+  T
+Proof
+  ACCEPT_TAC v_thm
+Theorem next_thm:
+  T
+Proof
+  ACCEPT_TAC v_thm
+QED
+SML
+write_action_theorem "$project" Y W y_thm 'ACCEPT_TAC TRUTH'
+exec_action_client action-spec --skip-proof-steps --upload YTheory > "$tmpdir/w-batch.txt"
+spec_W=$(action_field "$tmpdir/w-batch.txt" pipe:WTheory 4)
+spec_V=$(action_field "$tmpdir/w-batch.txt" pipe:VTheory 4)
+key_V=$(action_field "$tmpdir/w-batch.txt" pipe:VTheory 2)
+require_grep '^option pipeline=true$' "$tmpdir/remote/cas/$spec_W"
+worker_start w "$spec_W" --pipeline --ahead-parent "$key_V:$spec_V"
+await_marker w waiting-VTheory
+run_exec_action_in_worker_dir v "$spec_V"
+expect v 0 "status=built"
+worker_wait w
+expect w 1 "status=failed"
+require_grep 'pipeline: building plain: cannot defer the proofs:' "$tmpdir/w.log"
+require_grep "HOL source parse error: expected 'QED'" "$tmpdir/w.log"
+require_grep '^phase-ms=\(.*,\)\?aheadload:[1-9][0-9]*\(,\|$\)' "$tmpdir/w.result"
+require_grep '^phase-ms=\(.*,\)\?aheadwait:[0-9][0-9]*\(,\|$\)' "$tmpdir/w.result"
+require_grep '^phase-ms=\(.*,\)\?fallbackhol:0\(,\|$\)' "$tmpdir/w.result"
 
 # Deferral makes M retain more arrays than the child's heap can hold.
 cat > "$project/src/MScript.sml" <<'SML'
@@ -333,7 +406,8 @@ require_no_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key_M")"
 
 memory_action plain-oom plain-oom
 expect plain-oom 2 status=failed failure=memory memory-cause=kernel-oom
-require_grep '^phase-ms=.*fallback:1,fallbackmemory:1\(,\|$\)' "$tmpdir/plain-oom.result"
+require_grep '^phase-ms=\(.*,\)\?fallback:1\(,\|$\)' "$tmpdir/plain-oom.result"
+require_grep '^phase-ms=.*fallbackmemory:1\(,\|$\)' "$tmpdir/plain-oom.result"
 require_no_grep '^peak-rss-mb=' "$tmpdir/plain-oom.result"
 # The fallback relaunches report again; the newest names the run the result describes.
 require_grep "^[2-9] $(sed -n 's/^deps-heap=//p' "$tmpdir/plain-oom.result")\$" "$tmpdir/plain-oom.result.deps-heap"
@@ -342,7 +416,8 @@ require_no_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key_M")"
 
 memory_action m ''
 expect m 0 status=built "input-key=$key_M"
-require_grep '^phase-ms=.*fallback:1,fallbackmemory:1\(,\|$\)' "$tmpdir/m.result"
+require_grep '^phase-ms=\(.*,\)\?fallback:1\(,\|$\)' "$tmpdir/m.result"
+require_grep '^phase-ms=.*fallbackmemory:1\(,\|$\)' "$tmpdir/m.result"
 require_grep '^peak-rss-mb=[1-9][0-9]*$' "$tmpdir/m.result"
 require_grep 'Run out of store' "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/m.result")"
 exec_action_client check MTheory > "$tmpdir/m-check.txt"

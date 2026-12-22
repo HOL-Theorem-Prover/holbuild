@@ -224,7 +224,7 @@ jobs:
         run: |
           if ! gh release view "$TAG" > /dev/null 2>&1; then
             # Every release stays a draft until candidate validation passes;
-            # see "Release process" in README.md.
+            # see "Releases" in docs/development.md.
             notes_args=()
             if ! base=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name); then
               reasons="no published release to compare with"

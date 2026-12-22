@@ -303,6 +303,7 @@ import sys
 temp, key = Path(sys.argv[1]), sys.argv[2]
 events = [json.loads(line) for line in (temp / "events").read_text().splitlines()]
 assert events[-2]["type"] == "verdict" and events[-2]["ok"], events
+assert "failure_kind" not in events[-2], events[-2]
 assert events[-2]["hol_start_ms"] is not None and events[-2]["proof_exec_us"] >= 0, events
 assert any(event["type"] == "deps_loaded" for event in events), events
 outputs = events[-1]
@@ -1010,7 +1011,22 @@ if plan["ParentTheory"]["pipeline"]:
     assert code == 0 and any(event["type"] == "outline_ready" for event in events), (events, diagnostics)
     verdict, = [event for event in events if event["type"] == "verdict"]
     assert verdict["ok"] and verdict["resume_kind"] is None and "rstdepskb" not in verdict["timings"], verdict
+    assert "fallbackms" not in verdict["timings"], verdict
     assert snapshot(heap.parent) == store_before
+
+    # The outline leaves first's proof reading the reference after the
+    # theorem has replaced it with its own stub.
+    second_script.write_text(passing.replace(
+        "Theorem first:", "val selected = ref parent_true;\nTheorem first:", 1
+    ).replace("ACCEPT_TAC parent_true\nQED", "ACCEPT_TAC (!selected)\nQED\nval _ = selected := first;", 1))
+    key = session_plan(second_root, second_cache, mark=False)
+    command[command.index("--input-key") + 1] = key
+    code, events, diagnostics = streamed("SessionTheory", key, command=command, cwd=second_root,
+                                         react=miss_session_module, env={**os.environ, "HOLBUILD_PIPELINE": "on"})
+    assert code == 0 and events[-1]["type"] == "outputs", (events, diagnostics)
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    timing = verdict["timings"]
+    assert verdict["ok"] and timing["fallback"] == 1 and 0 <= timing["fallbackadmit"] < timing["fallbackms"], verdict
 
 ordinary = fresh_run("ordinary-preload")
 assert ordinary["resume_kind"] == "deps" and ordinary["timings"]["rstdepskb"] > 0, ordinary
@@ -1240,8 +1256,10 @@ for steps, failing in (('FAIL_TAC "seed"', True),
             return [(objects / "src" / f"SessionTheory.{ext}").read_bytes() for ext in ("sig", "sml", "dat")]
 
         def proof_failure(event):
-            return [line for line in event["detail"].splitlines()
+            proof = event["proof_failure"]
+            text = [line for line in event["detail"].splitlines()
                     if not line.startswith("theory modules: cache not enabled:")]
+            return proof["theorem"], proof["declaration_line"], proof["exception"], text
 
         expected_outputs = None if failing else artifacts()
         leaf = chain[0]
@@ -1424,6 +1442,9 @@ failing_source = passing.replace(">- simp[]", ">- NO_TAC")
 second_script.write_text(failing_source)
 warm_failed = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", base_sha, expected=1)
 assert not warm_failed["ok"] and warm_failed["resume_kind"] == "context", warm_failed
+assert warm_failed["proof_failure"]["theorem"] == "second", warm_failed
+assert warm_failed["proof_failure"]["declaration_line"] == 9, warm_failed
+assert warm_failed["proof_failure"]["exception"]["message"] == "NO_TAC", warm_failed
 assert_no_dependency_outputs()
 assert parent_manifest.stat().st_mtime > old_mtime, "resuming did not refresh the cache entry"
 index.write_text(baseline_index)
@@ -1856,6 +1877,7 @@ trailing = plan_theory("RegistryTheory", "--probes-may-follow")
 events = run("RegistryTheory", trailing["input_key"], "--probes-may-follow", expected=1)
 verdict, = [event for event in events if event["type"] == "verdict"]
 assert not verdict["ok"] and verdict["failure"] == "proof" and events[-1]["kind"] == "proof", events
+assert "proof_failure" not in verdict, events
 registry_script.write_text(registry_source)
 
 # A script that exits cleanly without its declared output fails for good.
@@ -2115,11 +2137,16 @@ if has_modules:
 
 script = Path("src/ParentScript.sml")
 original_script = script.read_text()
-script.write_text(script.read_text().replace("simp[parent_def]", "FAIL_TAC \"deliberate proof failure\""))
-new_plan = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
-failed = run("ParentTheory", new_plan["nodes"][-1]["input_key"], expected=1)
-assert failed[-2]["type"] == "verdict" and not failed[-2]["ok"], failed
-assert failed[-1]["kind"] == "proof", failed
+for replacement, failure_kind in (
+    ('FAIL_TAC "deliberate proof failure"', "proof_failure"),
+    ("ACCEPT_TAC 42", "type_error"),
+    ("(ALL_TAC", "parse_error"),
+):
+    script.write_text(original_script.replace("simp[parent_def]", replacement))
+    key = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))["nodes"][-1]["input_key"]
+    *_, verdict, failed = run("ParentTheory", key, expected=1)
+    assert verdict["type"] == "verdict" and not verdict["ok"] and failed["kind"] == "proof", (verdict, failed)
+    assert (verdict["failure"], verdict["failure_kind"]) == ("proof", failure_kind), verdict
 
 memory_events = temp / "memory.events"
 oom_cases = (('raise Fail "ordinary child failure"', 1, "proof", None),
@@ -2140,6 +2167,7 @@ val _ = {failure};
     assert memory_events.read_text() == "oom_kill 1\n"
     assert events[-1]["kind"] == kind and events[-1]["memory_cause"] == cause, events
     assert events[-2]["type"] == "verdict" and events[-2]["failure"] == kind, events
+    assert ("failure_kind" in events[-2]) == (kind == "proof"), events
 
 # A child's key names its parent's key, not its outputs. After a nondeterministic
 # parent rebuild the cached child no longer matches; its rebuild must replace it.

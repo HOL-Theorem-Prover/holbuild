@@ -773,27 +773,22 @@ fun action_execution_policy_text actions =
 fun generator_definition_text generators =
   fields ["generator-definition-v1", sequence generator_text generators]
 
-fun content_text (definition : t) =
-  fields ["package-content-v1",
-          source_definition_text (#sources definition),
-          entrypoint_definition_text (#entrypoints definition),
-          dependency_definition_text (#dependencies definition),
-          runtime_definition_text (#runtime definition),
-          action_dependency_policy_text (#actions definition),
-          action_input_policy_text (#actions definition),
-          action_execution_policy_text (#actions definition),
-          generator_definition_text (#generators definition)]
+fun content_fields (definition : t) =
+  [source_definition_text (#sources definition),
+   entrypoint_definition_text (#entrypoints definition),
+   dependency_definition_text (#dependencies definition),
+   runtime_definition_text (#runtime definition),
+   action_dependency_policy_text (#actions definition),
+   action_input_policy_text (#actions definition),
+   action_execution_policy_text (#actions definition),
+   generator_definition_text (#generators definition)]
+
+fun content_text definition =
+  fields ("package-content-v1" :: content_fields definition)
 
 fun canonical_text (definition : t) =
-  fields ["package-definition-v1", metadata_text (#metadata definition),
-          source_definition_text (#sources definition),
-          entrypoint_definition_text (#entrypoints definition),
-          dependency_definition_text (#dependencies definition),
-          runtime_definition_text (#runtime definition),
-          action_dependency_policy_text (#actions definition),
-          action_input_policy_text (#actions definition),
-          action_execution_policy_text (#actions definition),
-          generator_definition_text (#generators definition)]
+  fields ("package-definition-v1" :: metadata_text (#metadata definition) ::
+          content_fields definition)
 fun canonical_id definition = HolbuildHash.string_sha256 (canonical_text definition)
 fun content_id definition = HolbuildHash.string_sha256 (content_text definition)
 fun metadata_id (definition : t) =
@@ -817,15 +812,6 @@ fun action_input_policy_id (definition : t) =
 fun action_execution_policy_id (definition : t) =
   HolbuildHash.string_sha256 (action_execution_policy_text (#actions definition))
 
-fun make (definition : t) = definition
-fun metadata (definition : t) = #metadata definition
-fun sources (definition : t) = #sources definition
-fun entrypoints (definition : t) = #entrypoints definition
-fun runtime (definition : t) = #runtime definition
-fun actions (definition : t) = #actions definition
-fun generators (definition : t) = #generators definition
-fun name definition = #name (metadata definition)
-fun version definition = #version (metadata definition)
 fun dependencies (definition : t) = #dependencies definition
 
 end

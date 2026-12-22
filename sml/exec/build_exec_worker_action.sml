@@ -1177,7 +1177,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
       end
     (* Deferred proofs run after the script's later declarations. They can
        time out or exhaust the heap even when they fit in place. *)
-    and or_plain attempt plain =
+    and or_plain started admission attempt plain =
       attempt ()
       handle Inputs.ActionFailed (kind, msg) =>
         let
@@ -1185,13 +1185,20 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         in
           if heap_exhaustion orelse kind = Inputs.ProofFailure orelse
              kind = Inputs.TacticTimeoutFailure orelse kind = Inputs.ScriptFailure then
-            (withdraw_outline ();
-             HolbuildStatus.message_stderr ("holbuild: pipeline: building plain: " ^ msg ^ "\n");
-             phases := ("fallback", 1) :: !phases;
-             if heap_exhaustion then phases := ("fallbackmemory", 1) :: !phases else ();
-             fallback := SOME msg;
-             discard_build ();
-             plain ())
+            let
+              val cause = HolbuildStatus.local_failure_kind
+                {tactic_timed_out = kind = Inputs.TacticTimeoutFailure, message = msg}
+              val timings = Diagnostics.fallback_phases started (admission ()) cause
+              val hol = getOpt (Option.map #2 (List.find (fn (name, _) => name = "hol") (!phases)), 0)
+            in
+              withdraw_outline ();
+              HolbuildStatus.message_stderr ("holbuild: pipeline: building plain: " ^ msg ^ "\n");
+              phases := ("fallbackhol", hol) :: rev timings @ !phases;
+              if heap_exhaustion then phases := ("fallbackmemory", 1) :: !phases else ();
+              fallback := SOME msg;
+              discard_build ();
+              plain ()
+            end
           else raise Inputs.ActionFailed (kind, msg)
         end
     and run_plain spec tc forced pipelined =
@@ -1564,8 +1571,12 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               cached_result ())
            else build spec tc forced cutoff NONE false)
         else if pipelined then
-          or_plain (fn () => build spec tc forced cutoff NONE true)
-                   (fn () => (reset_build_dirs (); build spec tc forced cutoff NONE false))
+          let val admission_before = !Cache.hol_children_admission_ms
+          in
+            or_plain (Time.now ()) (fn () => !Cache.hol_children_admission_ms - admission_before)
+              (fn () => build spec tc forced cutoff NONE true)
+              (fn () => (reset_build_dirs (); build spec tc forced cutoff NONE false))
+          end
         else if Option.isSome light then build_light spec tc forced cutoff
         else build spec tc forced cutoff NONE false
       end
@@ -2322,7 +2333,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                   val emit = report_build_scan (#sha256 (#source spec)) (#deps_key action)
                 in
                   SOME {edit = false, report_parents = false, time_steps = false, report = NONE, validate = NONE,
-                    replay_until = NONE, scan_report = SOME (emit "edit-failure"),
+                    replay_until = NONE, scan_report = SOME (emit "edit-failure"), proof_failure = NONE,
                     scan_log = SOME {row_limit = SOME (Base.fleet_scan_row_limit (#probe_points spec)),
                                      ready = fn bounds => scan_log_bounds := bounds},
                     point_ready = SOME (fn fields => emit "edit-point-ready" (Json.json_bool_field "local_spec" true :: fields))}
@@ -2334,7 +2345,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 (case edit of NONE => scan_observer | SOME {emit, ...} =>
                   SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
                    replay_until = SOME (!first_changed),
-                   scan_report = SOME (emit "edit-failure" o Json.json_fields),
+                   scan_report = SOME (emit "edit-failure" o Json.json_fields), proof_failure = NONE,
                    scan_log = SOME {row_limit = NONE, ready = fn bounds => scan_log_bounds := bounds},
                    point_ready =
                      if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
@@ -2613,6 +2624,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
             phases := ("aheadwait", wait) ::
                       ("aheadload", LargeInt.max (0, ms (getOpt (!released, now), started) - wait - admission)) :: !phases
           end
+        fun fallback_admission () =
+          (if isSome (!released) then () else record_timings ();
+           !HolbuildMachineMemory.admission_ms - admission_before)
         val deadline = Time.+ (started, !Modules.ahead_wait_limit)
         fun stopped what = (record_timings (); abandon (Scheduling.stopped_ahead_child marker outcome what))
         fun wait_until ready interval =
@@ -2899,7 +2913,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                record_timings ();
                HolbuildStatus.message_stderr "holbuild: loading ahead found a build to reuse; building plain\n";
                restart ())
-            else if pipelined andalso null (!outlined) then or_plain (fn () => build_ahead true) restart
+            else if pipelined andalso null (!outlined) then
+              or_plain started fallback_admission (fn () => build_ahead true) restart
             else build_ahead pipelined
           end
       in

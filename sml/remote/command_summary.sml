@@ -374,6 +374,8 @@ fun write_call_record path text =
     HolbuildFileUtil.write_text_atomic_using publish path text
   end
 
+fun phases () = array (locked (fn () => rev (!client_phases)))
+
 fun finish () = best_effort (fn () =>
   case !destination of
       NONE => ()
