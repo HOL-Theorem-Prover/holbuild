@@ -59,6 +59,11 @@ def decode_plan(plan):
         expand(index, ("key",))
         for field in ("modules", "owners"):
             index[field] = [[strings[name], strings[row]] for name, row in index[field]]
+    for generator in plan.get("generators", []):
+        expand(generator, ("theory",))
+        for output in generator["outputs"]:
+            expand(output, ("declaration", "path"))
+        generator["waits"] = [strings[name] for name in generator["waits"]]
     return plan
 
 

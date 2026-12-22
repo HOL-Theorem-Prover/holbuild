@@ -218,7 +218,16 @@ The node array covers only the selected project dependencies and is empty
 when no project targets are needed.
 An explicit library target must be a dependency of a planned theory.
 The machine plan rejects selected theories that generate discoverable SML sources
-and actions whose extra inputs include outputs from selected theories.
+and actions whose extra inputs include outputs from selected theories, unless
+.B \-\-generated\-inputs
+is given.
+The generated files present are then taken as current. The plan lists in
+.B generators
+each selected theory whose outputs planning reads, with those files and the
+generators it waits for. When
+.B complete
+is false, a selected theory has yet to write another's extra input, and the plan
+covers only the generators that can run first. Run them and plan again.
 With
 .BI \-\-plan\-out " FILE"
 also write an opaque handoff for the selected theories.
@@ -545,6 +554,9 @@ Exit status is 0 for success, 1 for a final failure, 2 for HOL heap exhaustion,
 3 for a retryable failure or an interrupted run, and 4 for a rejected request.
 A child killed without a diagnostic gives exit status 3.
 .TP
+.B \-\-generated\-inputs
+Use the generated files present instead of overwriting them.
+.TP
 .B run\-script \-\-context \fITHEORY\fR \-\-script \fIFILE\fR \-\-cache\-dir \fIDIR\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
 Run one HOL script offline in a theory context using ready artifacts in the local cache.
 Repeat
@@ -567,6 +579,9 @@ starts when HOL is admitted.
 Pass a saved handle to
 .B \-\-probe\-point
 to start from its proof state.
+With
+.BR \-\-generated\-inputs ,
+use the files that dependency packages' theories have already generated.
 Results are written to
 .IR .holbuild/run\-output/PACKAGE/THEORY .
 .PP
@@ -694,6 +709,15 @@ or
 Check the selectors and also print the fingerprint lines of their theories,
 in the same HOL session.
 The exit status is the check's.
+.TP
+.BI \-\-keep\-generated " FILE" = KEY
+Keep a generated file as it is while the input key of the theory that writes it
+is
+.IR KEY .
+Repeatable.
+.TP
+.B \-\-generated\-inputs
+Keep the files that dependency packages' theories have already generated.
 .TP
 .B \-\-json
 Write newline-delimited JSON events. Audit report lines and fingerprint rows
@@ -1329,6 +1353,7 @@ print one JSON line containing
 .BR theory_manifest ,
 .BR theory_handoff ,
 .BR machine_plan ,
+.BR generated_inputs ,
 and
 .B theory_descriptor .
 These fields identify the release, runtime sources, and supported formats.

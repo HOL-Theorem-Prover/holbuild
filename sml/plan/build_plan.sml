@@ -60,10 +60,18 @@ structure HolbuildBuildPlan : sig
   val extra_output_path: node -> string -> string
   val forget_output_digest: t -> node -> unit
   val forget_output_digests: t -> unit
-  val generated_extra_input_consumer: t -> node option
   val generated_source_owner_nodes: t -> node list
   val generated_source_owners: t -> string list
+  val generated_extra_input_consumer: t -> node option
   val generated_sources: t -> node -> string list
+  (* What planning reads of the selected theories' extra outputs.  OUTPUTS are
+     a theory's own, as declaration and path.  WAITS are the other theories
+     whose outputs it, or anything it depends on, reads.  A BLOCKED one reads
+     an extra input not written yet, so its key would be wrong. *)
+  type generator = {node: node, outputs: (string * string) list, waits: node list, blocked: bool}
+  (* MISSING are the theories that have yet to write an extra input. *)
+  val generators: t -> {generators: generator list, missing: node list}
+  val next_generated_source_owners: t -> string list -> string list
   val is_generated_source: t -> node -> bool
   val indexed_key_id: (string * 'a) vector -> string -> 'a
   val input_expansions: t -> (string * string * string * input_expansion) list
@@ -1347,37 +1355,108 @@ fun extra_input_decls plan node =
     manifest @ declared
   end
 
-(* A selected theory whose extra input names a selected theory's extra
-   output: directly, through a directory holding it or with a glob. *)
-fun generated_extra_input_consumer plan =
+type generator = {node : node, outputs : (string * string) list, waits : node list, blocked : bool}
+
+(* Those of FILES that an extra input of NODE names: directly, through a
+   directory holding one or with a glob. *)
+fun extra_inputs_among plan files node =
   let
-    val selected = selected_nodes plan
-    fun outputs node =
-      if #kind (source_of node) = HolbuildSourceIndex.TheoryScript then
-        map (normalize_path o extra_output_path node) (#extra_outputs (dependencies plan node))
-      else []
-    val files = List.concat (map outputs selected)
     fun inside dir path =
       if path = dir then SOME ""
       else HolbuildKVCodec.strip_prefix (if String.isSuffix "/" dir then dir else dir ^ "/") path
-    fun matches base decl =
+    fun matcher base decl =
       if path_has_glob decl then
-        List.exists (fn file => case inside (normalize_path base) file of
-                                    SOME rel => HolbuildSourceIndex.glob_match decl rel
-                                  | NONE => false) files
+        let val root = normalize_path base
+        in fn file => case inside root file of
+                          SOME rel => HolbuildSourceIndex.glob_match decl rel
+                        | NONE => false end
       else
         let val root = normalize_path (if Path.isAbsolute decl then decl else Path.concat (base, decl))
-        in List.exists (isSome o inside root) files end
-    fun generated node (label, base, decl) =
-      matches base decl orelse
-      (not (Path.isAbsolute decl) andalso
-       (case input_overlay plan node (input_dir node label) of
-          SOME dir => matches dir decl
-        | NONE => false))
+        in isSome o inside root end
+    fun matchers (label, base, decl) =
+      matcher base decl ::
+      (if Path.isAbsolute decl then []
+       else case input_overlay plan node (input_dir node label) of
+                SOME dir => [matcher dir decl]
+              | NONE => [])
+    val matchers = List.concat (map matchers (extra_input_decls plan node))
   in
-    if null files then NONE
-    else List.find (fn node => List.exists (generated node) (extra_input_decls plan node)) selected
+    if null matchers then [] else List.filter (fn file => List.exists (fn matches => matches file) matchers) files
   end
+
+fun theory_outputs plan node =
+  if #kind (source_of node) <> HolbuildSourceIndex.TheoryScript then []
+  else map (fn declaration => (declaration, extra_output_path node declaration)) (#extra_outputs (dependencies plan node))
+
+fun selected_outputs plan =
+  List.concat (map (fn node => map (fn (_, path) => (path, node)) (theory_outputs plan node)) (selected_nodes plan))
+
+(* A selected theory whose extra input names a selected theory's extra output. *)
+fun generated_extra_input_consumer plan =
+  case map #1 (selected_outputs plan) of
+      [] => NONE
+    | files => List.find (not o null o extra_inputs_among plan files) (selected_nodes plan)
+
+fun generators plan =
+  case selected_outputs plan of
+      [] => {generators = [], missing = []}
+    | owned =>
+  let
+    val selected = selected_nodes plan
+    val files = map #1 owned
+    val owners = List.foldl (fn ((path, node), table) => Binarymap.insert (table, path, node))
+      (Binarymap.mkDict String.compare) owned
+    fun owners_of paths =
+      let fun add (path, table) =
+            let val node = Binarymap.find (owners, path) in Binarymap.insert (table, key node, node) end
+      in map #2 (Binarymap.listItems (List.foldl add (Binarymap.mkDict String.compare) paths)) end
+    fun add_module (path, table) =
+      case HolbuildSourceIndex.source_module (Path.file path) of
+          NONE => table
+        | SOME (_, name) =>
+            Binarymap.insert (table, name, path :: getOpt (Binarymap.peek (table, name), []))
+    val sources = List.concat (map (generated_sources plan) selected)
+    val modules = List.foldl add_module (Binarymap.mkDict String.compare) sources
+    fun module_files (SymbolicDependency {name, reason, ...}) =
+      if reason = DeclaredExtraInput then [] else getOpt (Binarymap.peek (modules, name), [])
+    val inputs = Vector.fromList (map (extra_inputs_among plan files) selected)
+    fun inputs_of node = Vector.sub (inputs, plan_node_id plan node)
+    fun reads node = inputs_of node @ List.concat (map module_files (symbolic_dependencies plan node))
+    fun path_set paths = Redblackset.addList (Redblackset.empty String.compare, paths)
+    val extra_inputs = path_set (List.concat (map inputs_of selected))
+    val read = Redblackset.addList (extra_inputs, sources)
+    val unwritten = path_set (List.filter (not o HolbuildFileUtil.readable) (Redblackset.listItems extra_inputs))
+    fun generator node =
+      case List.filter (fn (_, path) => Redblackset.member (read, path)) (theory_outputs plan node) of
+          [] => NONE
+        | outputs =>
+            let val cone = node :: transitive_project_deps plan node
+            in
+              SOME {node = node, outputs = outputs,
+                    waits = List.filter (fn other => key other <> key node)
+                              (owners_of (List.concat (map reads cone))),
+                    blocked = List.exists (fn path => Redblackset.member (unwritten, path))
+                                (List.concat (map inputs_of cone))}
+            end
+  in
+    {generators = List.mapPartial generator selected, missing = owners_of (Redblackset.listItems unwritten)}
+  end
+
+(* The theories writing SML sources to run next, once those named in BUILT
+   have: the ones that read no other waiting one's outputs, or all of them if
+   each does. *)
+fun next_generated_source_owners plan built =
+  case List.filter (fn name => not (member name built)) (generated_source_owners plan) of
+      [] => []
+    | waiting =>
+        let
+          fun waits node = member (logical_name node) waiting
+          fun ready ({node, waits = others, ...} : generator) = waits node andalso not (List.exists waits others)
+        in
+          case List.filter ready (#generators (generators plan)) of
+              [] => waiting
+            | first => map (logical_name o #node) first
+        end
 
 (* Watch the declaring scripts and nearest existing overlay ancestor for outputs not on disk yet. *)
 fun expand_input plan node (label, base, decl) : input_expansion =

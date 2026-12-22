@@ -275,10 +275,20 @@ fun reset_extra_output_roots resolution project =
     (fn () => not (null (HolbuildBuildExecBase.reset_extra_output_roots project
                            (HolbuildProjectGraph.resolve {project = project, resolution = resolution}))))
 
-(* Plan again after an owner runs so dependencies and keys use the generated sources. *)
-fun build_generated_source_owners build components holdir index plan =
-  case HolbuildBuildPlan.generated_source_owners plan of
-      [] => false
-    | owners => (build (HolbuildBuildPlan.plan_targets components holdir index owners); true)
+(* Build the theories writing SML sources that others read, planning again
+   after each round so dependencies and keys use the generated sources, which
+   other owners may read.  VIEW is NONE for a plan that already has them. *)
+fun build_generated_source_owners holdir {view, build, replan} initial =
+  let
+    fun settle built planned =
+      case view planned of
+          NONE => (planned, not (null built))
+        | SOME {components, index, plan} =>
+            case HolbuildBuildPlan.next_generated_source_owners plan built of
+                [] => (planned, not (null built))
+              | owners =>
+                  (build planned (HolbuildBuildPlan.plan_targets components holdir index owners);
+                   settle (owners @ built) (replan ()))
+  in settle [] initial end
 
 end

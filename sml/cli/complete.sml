@@ -50,13 +50,13 @@ fun command name : command =
          valued = build_cache_valued @ remote_valued @ [("--priority", Nothing), ("--batch-deadline", Nothing), ("--attach", Nothing)],
          operands = Targets}
     | "plan" =>
-        {flags = theory_run_flags,
+        {flags = "--generated-inputs" :: theory_run_flags,
          valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories), ("--plan-out", Nothing), ("--base-slice", Nothing),
            ("--load-index-out", Nothing), ("--plan-deps-out", Nothing),
            ("--base-plan-deps-delta", Nothing), ("--plan-deps-delta-out", Nothing)],
          operands = Targets}
     | "run-theory" =>
-        {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
+        {flags = ["--checkpoint-target", "--generated-inputs", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
          valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing), ("--plan", Nothing),
                    ("--event-fd", Nothing), ("--control-fd", Nothing), ("--late-parent", Theories),
                    ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),
@@ -67,7 +67,7 @@ fun command name : command =
                    ("--plan-deps-key", Nothing), ("--plan-deps-delta", Nothing),
                    ("--probe-point", Nothing), ("--probe-script", Nothing)], operands = Nothing}
     | "run-script" =>
-        {flags = ["--streams", "--fetch-only"],
+        {flags = ["--streams", "--fetch-only", "--generated-inputs"],
          valued = [("--context", Theories), ("--stage", Theories)] @
                   map (fn option => (option, Nothing))
                     ["--script", "--support", "--load", "--output", "--timeout", "--held",
@@ -80,7 +80,8 @@ fun command name : command =
     | "run" => {flags = ["--remote-only"], valued = ("--from", Theories) :: remote_valued, operands = Nothing}
     | "execution-plan" => {flags = [], valued = [], operands = Theories}
     | "check" =>
-        {flags = ["--fingerprint", "--with-fingerprints", "--remote-only"], valued = ("--priority", Nothing) :: remote_valued,
+        {flags = ["--fingerprint", "--with-fingerprints", "--remote-only", "--generated-inputs"],
+         valued = ("--priority", Nothing) :: ("--keep-generated", Nothing) :: remote_valued,
          operands = Theories}
     | "call" => {flags = [], valued = [("--request", Nothing), ("--results", Nothing),
                                ("--remote-exec", Nothing), ("--build-record", Nothing)], operands = Nothing}

@@ -59,7 +59,8 @@ datatype build_mode =
                 run_targets : {staged : (HolbuildSourceIndex.t -> string list) option,
                                empty : HolbuildProject.t -> string -> unit} option,
                 run : HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options -> BP.t -> string ->
-                      (string, string) Binarymap.dict -> BP.t option -> unit}
+                      (string, string) Binarymap.dict ->
+                      {entry_plan : BP.t option, generated : HolbuildCliMachinePlan.generated option} -> unit}
   | RemoteExec of HolbuildRemoteBuild.request
 
 fun remote_prebuild_mode url remote_only priority =
@@ -251,13 +252,15 @@ fun run_once mode tc cli_jobs prepared
         val _ =
           case mode of
               UsePlan _ =>
-                (case BP.generated_source_owners plan of
-                     [] =>
-                       Option.app (fn node =>
-                         raise Error ("machine plan cannot key theory-generated extra inputs for " ^ BP.logical_name node))
-                         (BP.generated_extra_input_consumer plan)
-                   | names => raise Error ("machine plan cannot include theories that generate SML sources: " ^
-                                           String.concatWith ", " names))
+                if !HolbuildSourceIndex.generated_inputs then ()
+                else
+                  (case BP.generated_source_owners plan of
+                       [] =>
+                         Option.app (fn node =>
+                           raise Error ("machine plan cannot key theory-generated extra inputs for " ^ BP.logical_name node))
+                           (BP.generated_extra_input_consumer plan)
+                     | names => raise Error ("machine plan cannot include theories that generate SML sources: " ^
+                                             String.concatWith ", " names))
             | _ => ()
         val checkpoints = checkpoint_targets_for index targets
         val checkpoints =
@@ -478,22 +481,20 @@ fun run_once mode tc cli_jobs prepared
     fun plan_build_with defer_write =
       with_unreachable_warning (if use_prepared then with_options (prepare_plan targets (prepared_sources ()))
                                 else plan_with_record defer_write false)
-    fun plan_after_source_owners defer_write build_owners
-          (initial as ({index, entry_plan, plan, components, toolchain_key, ...} : HolbuildRemoteBuild.planned,
-                       options : HolbuildBuildExecProofSetup.build_options, _)) =
+    fun plan_after_source_owners defer_write build_owners initial =
       let
-        fun build_owner owner_plan =
+        fun view ({components, index, plan, ...} : HolbuildRemoteBuild.planned, _, _) =
+          Option.map (fn components => {components = components, index = index, plan = plan}) components
+        fun build ({index, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned,
+                   options : HolbuildBuildExecProofSetup.build_options, _) owner_plan =
           build_owners (build_options_for index entry_plan owner_plan [] (#checkpoint_targets options) [],
                         owner_plan, toolchain_key)
-        val rebuilt =
-          case components of
-              SOME components => Project.build_generated_source_owners build_owner components (#holdir tc) index plan
-            | NONE => false
-        val actual =
-          if rebuilt then with_unreachable_warning
+        fun replan () =
+          with_unreachable_warning
             (if use_prepared then with_options (prepare_plan targets (Project.prepare_source_index "build" resolution project))
              else plan_with_record defer_write true)
-          else initial
+        val (actual, rebuilt) =
+          Project.build_generated_source_owners (#holdir tc) {view = view, build = build, replan = replan} initial
       in
         deny_unreachable actual;
         (actual, rebuilt)
@@ -578,13 +579,32 @@ fun run_once mode tc cli_jobs prepared
                          graph = HolbuildProjectGraph.resolve {project = project, resolution = resolution},
                          toolchain_key = toolchain_key, options = handoff_options, planned = planned})
                 | _ => ()
-            fun finish (({index, plan, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned), options, keys) =
+            fun finish_with generated
+                  (({index, plan, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned), options, keys) =
               let
                 val keys = keys ()
                 val _ = write_handoff toolchain_key
                   (SOME {index = index, plan = plan, entry_plan = entry_plan,
                          timeouts = #node_tactic_timeouts options})
-              in fn () => run project options plan toolchain_key keys entry_plan end
+              in fn () => run project options plan toolchain_key keys {entry_plan = entry_plan, generated = generated} end
+            fun finish (planned as ({plan, ...} : HolbuildRemoteBuild.planned, _, _)) =
+              if not (!HolbuildSourceIndex.generated_inputs) then finish_with NONE planned
+              else
+                let
+                  val {generators, missing} = BP.generators plan
+                  val names = map BP.logical_name
+                  val ready = List.filter (not o #blocked) generators
+                  fun is_ready owner = List.exists (fn {node, ...} => BP.key node = BP.key owner) ready
+                in
+                  (* The reader of an extra input not written yet has no key, so plan only the
+                     theories that can write it. *)
+                  if null missing then finish_with (SOME {complete = true, generators = generators}) planned
+                  else if List.exists is_ready missing then
+                    finish_with (SOME {complete = false, generators = ready})
+                      (with_options (prepare_plan (names (map #node ready)) (prepared_sources ())))
+                  else raise Error ("theories wait for each other's generated extra inputs: " ^
+                                    String.concatWith ", " (names missing))
+                end
             fun empty_plan empty =
               let
                 val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
@@ -604,7 +624,7 @@ fun run_once mode tc cli_jobs prepared
                           toolchain_key = toolchain_key, options = handoff_options, target = target})
                        val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
                      in
-                       finish (with_plan_options (fn _ => fn _ => fn _ => timeouts)
+                       finish_with NONE (with_plan_options (fn _ => fn _ => fn _ => timeouts)
                          {index = index, targets = [target], entry_plan = NONE, plan = plan,
                           toolchain_key = toolchain_key, components = NONE})
                      end
@@ -689,6 +709,7 @@ fun machine_plan_command json holdir maxheap jobs args =
                     raise Error "plan dependency deltas require --base-slice"
                   else ()
     val request = args
+    val args = Options.split_switches [("--generated-inputs", HolbuildSourceIndex.generated_inputs)] args
     fun parse (contexts, loads, stages) (flag, _, _) =
       let fun read f = Options.read_operand (flag ^ " requires a value") f
       in
@@ -750,11 +771,14 @@ fun machine_plan_command json holdir maxheap jobs args =
                   end
           end
         val targets = case selection of SOME selected => RunClient.run_planning_targets selected | NONE => targets
-        fun run project options plan key keys entry_plan =
-          (validate_library_targets plan;
-           (Option.app (RunClient.validate_run_selection plan) selection
-            handle HolbuildBuildExecBase.Error msg => raise Error msg);
-           write project key (SOME (options, plan, keys, entry_plan)))
+        fun run project options plan key keys {entry_plan, generated} =
+          (if getOpt (Option.map #complete generated, true) then
+             (validate_library_targets plan;
+              Option.app (RunClient.validate_run_selection plan) selection
+              handle HolbuildBuildExecBase.Error msg => raise Error msg)
+           else ();
+           write project key
+             (SOME {options = options, plan = plan, keys = keys, entry_plan = entry_plan, generated = generated}))
       in
         prebuild (UsePlan {transfer = transfer, checkpoint_targets = fn targets => targets,
                            check_only_targets = fn targets => targets, run_targets = run_targets, run = run})

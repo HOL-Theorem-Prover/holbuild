@@ -103,11 +103,12 @@ fun build_image tc cli_jobs command args =
                {proof_steps = false, node_tactic_timeouts = HolbuildTacticTimeoutPolicy.no_timeouts,
                 trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)})
             tc project plan toolchain_key jobs
-        val {index, components, plan} = plan_heap ()
+        val initial = plan_heap ()
         fun observe plan = if Option.isSome url then () else HolbuildCommandSummary.observe_plan project plan
-        val plan =
-          (if Project.build_generated_source_owners build_plan components (#holdir tc) index plan then #plan (plan_heap ())
-           else plan) handle e => (observe plan; raise e)
+        val ({plan, ...}, _) =
+          Project.build_generated_source_owners (#holdir tc)
+            {view = SOME, build = fn _ => build_plan, replan = plan_heap} initial
+          handle e => (observe (#plan initial); raise e)
         val _ = observe plan
       in
         build_plan plan;

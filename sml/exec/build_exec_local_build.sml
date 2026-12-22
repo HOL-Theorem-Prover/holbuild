@@ -542,7 +542,7 @@ fun finish_theory project plan node (action : Base.theory_action) policy generat
      Base.materialize_extra_outputs project node extra_output_paths (fn () =>
        List.app
          (fn declaration =>
-           Base.install_staged_extra_output (Base.staged_extra_output_path stage declaration)
+           Base.install_staged_extra_output (#input_key action) (Base.staged_extra_output_path stage declaration)
              (HolbuildBuildPlan.extra_output_path node declaration))
          (#extra_outputs action));
      TheoryCache.write_local_theory_manifests plan node generated_metadata)

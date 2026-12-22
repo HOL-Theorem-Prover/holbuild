@@ -4,9 +4,13 @@ structure HolbuildCliMachinePlan : sig
   type table_outputs = {load_index : string option, plan_deps : string option}
   type delta_output = {base : string option, output : string} option
   val incremental : string option -> string list -> string list -> int option -> string -> delta_output -> string
+  (* What planning reads of the selected theories' extra outputs.  An
+     incomplete plan covers only theories that can write a missing extra input. *)
+  type generated = {complete : bool, generators : HolbuildBuildPlan.generator list}
   val render : int option -> table_outputs -> string list -> HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
-               (HolbuildBuildExecProofSetup.build_options * HolbuildBuildPlan.t *
-                (string, string) Binarymap.dict * HolbuildBuildPlan.t option) option -> string
+               {options : HolbuildBuildExecProofSetup.build_options, plan : HolbuildBuildPlan.t,
+                keys : (string, string) Binarymap.dict, entry_plan : HolbuildBuildPlan.t option,
+                generated : generated option} option -> string
 end =
 struct
 local
@@ -52,6 +56,7 @@ in
 
 type table_outputs = {load_index : string option, plan_deps : string option}
 type delta_output = {base : string option, output : string} option
+type generated = {complete : bool, generators : HolbuildBuildPlan.generator list}
 
 fun build_flags args =
   let
@@ -143,8 +148,11 @@ fun closure_chunks size fold_with render =
       in rev (!chunks) before chunks := [] end
   end
 
+fun generated_fields {complete, generators} =
+  [JSON.json_bool_field "complete" complete, Schema.field "generators" (Schema.array generators)]
+
 fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode, ...} : Records.encoding)
-                  tc project options plan theory_key keys entry_plan =
+                  tc project theory_key {options, plan, keys, entry_plan, generated} =
   let
     fun reject_changed_input path =
       raise Options.Error ("plan read different versions of " ^ HolbuildHash.quote path)
@@ -343,12 +351,25 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
     fun guard_package ((path, reason), table) =
       let val table = Binarymap.insert (table, path, reason)
       in guard_target (path, reason, table) handle OS.SysErr _ => table end
+    val generators = getOpt (Option.map (#generators : generated -> Plan.generator list) generated, [])
+    fun guard_generator ({node, outputs, ...} : Plan.generator, table) =
+      List.foldl guard_package table
+        ((display_path (Base.source_file node), "generator_changed") ::
+         map (fn (_, path) => (display_path path, "generated_input_changed")) outputs)
+    fun generator ({node, outputs, waits, ...} : Plan.generator) =
+      Schema.object
+        [Schema.field "theory" (encode (Plan.logical_name node)),
+         Schema.field "outputs" (Schema.array (map (fn (declaration, path) =>
+           Schema.object [Schema.field "declaration" (encode declaration), Schema.field "path" (encode (display_path path))])
+           outputs)),
+         Schema.field "waits" (Schema.array (map (encode o Plan.logical_name) waits))]
     val packages = Plan.analysis_packages (Plan.analysis_state plan)
     val guards = List.foldl guard_alias (Binarymap.mkDict String.compare) inputs
     val guards = Vector.foldl (fn (node : Records.source, table) =>
       List.foldl guard_input table (#extra_inputs node)) guards records
     val guards = List.foldl guard_package guards
       ((".holconfig.toml", "config_changed") :: List.concat (map package_guards packages))
+    val guards = List.foldl guard_generator guards generators
     fun load_table ({key, modules, owners} : Descriptor.load_index) =
       let fun rows entries = Schema.array (map (fn (name, row) => Schema.array (map encode [name, row])) entries)
       in Schema.object [Schema.field "key" (encode key), Schema.field "modules" (rows modules),
@@ -369,7 +390,10 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
      Schema.field "guards" (Schema.array (map (fn (path, reason) => Records.guard encode {path = path, reason = reason})
                                              (Binarymap.listItems guards))),
      Schema.field "load_index" (Schema.nullable load_table load_index)] @
-    table_keys (Option.map #key load_index) (Option.map PlanDeps.key deps_table)
+    table_keys (Option.map #key load_index) (Option.map PlanDeps.key deps_table) @
+    (case generated of
+         NONE => []
+       | SOME {complete, generators} => generated_fields {complete = complete, generators = map generator generators})
   end
 
 fun render jobs (outputs : table_outputs) request tc theories project exact_key planned =
@@ -397,10 +421,11 @@ fun render jobs (outputs : table_outputs) request tc theories project exact_key 
             in
               [Schema.field "nodes" "[]", Schema.field "records" "[]", Schema.field "entry_sources" "[]",
                Schema.field "guards" "[]", Schema.field "load_index" "null"] @
-              table_keys (SOME (HolbuildHash.string_sha256 index_text)) (SOME (PlanDeps.key empty_deps))
+              table_keys (SOME (HolbuildHash.string_sha256 index_text)) (SOME (PlanDeps.key empty_deps)) @
+              (if !HolbuildSourceIndex.generated_inputs then generated_fields {complete = true, generators = []} else [])
             end
-        | SOME (options, plan, keys, entry_plan) =>
-            render_tables (HolbuildCliProjectContext.effective_jobs project jobs) outputs git encoding tc project options plan theory_key keys entry_plan
+        | SOME planned =>
+            render_tables (HolbuildCliProjectContext.effective_jobs project jobs) outputs git encoding tc project theory_key planned
     val fields =
       [JSON.json_string_field "minimum_version" HolbuildVersion.version,
         Schema.field "request" (strings request),

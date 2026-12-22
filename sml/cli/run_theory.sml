@@ -107,6 +107,7 @@ local
           | ("--probe-point", _) => path name (fn text => (probe_point := SOME text; flags))
           | ("--probe-script", _) => path name (fn text => (probe_script := SOME text; flags))
           | ("--checkpoint-target", NONE) => (checkpoint_target := true; Options.Consume flags)
+          | ("--generated-inputs", NONE) => (HolbuildSourceIndex.generated_inputs := true; Options.Consume flags)
           | ("--force", SOME "theory") => Options.Consume (raw :: flags)
           | ("--allow-cache-timeout-discrepancy", NONE) => Options.Consume (raw :: flags)
           | _ => raise Options.Error ("unknown run-theory option: " ^ raw)

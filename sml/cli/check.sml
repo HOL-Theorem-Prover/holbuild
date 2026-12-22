@@ -6,6 +6,7 @@ struct
 structure Build = HolbuildCliBuild
 structure BuildOptions = HolbuildCliBuildOptions
 structure Project = HolbuildCliProjectContext
+structure Options = HolbuildCliOptions
 structure Base = HolbuildBuildExecBase
 structure TheoryActions = HolbuildBuildExecTheoryActions
 structure Client = HolbuildBuildExecRemoteClient
@@ -597,10 +598,38 @@ fun check_fingerprint tc cli_jobs build_mode selectors =
       fingerprint_script load out sources)
   end
 
+(* Package outputs already present stay with --generated-inputs, and FILE stays
+   while its generator's input key is KEY. *)
+fun split_generated_inputs args =
+  let
+    fun keep kept value =
+      case String.fields (fn c => c = #"=") value of
+          fields as _ :: _ :: _ =>
+            let
+              val key = List.last fields
+              val file = String.concatWith "=" (List.take (fields, length fields - 1))
+            in
+              if file <> "" andalso HolbuildHash.valid_sha256 key then (file, key) :: kept
+              else raise Error ("invalid --keep-generated " ^ HolbuildHash.quote value ^ "; expected FILE=SHA256")
+            end
+        | _ => raise Error ("invalid --keep-generated " ^ HolbuildHash.quote value ^ "; expected FILE=SHA256")
+    val args = Options.split_switches [("--generated-inputs", HolbuildSourceIndex.generated_inputs)] args
+    val (kept, args) =
+      Options.split_options (fn kept => fn (name, _, _) =>
+        if name = "--keep-generated" then Options.ReadValue ("--keep-generated requires FILE=SHA256", keep kept)
+        else Options.Keep kept) [] args
+    val root = if null kept then "" else #root (Project.load ())
+    val kept = map (fn (file, key) => (Base.normalize_path (HolbuildProject.abs_under root file), key)) kept
+  in
+    Base.keeps_generated_file := (fn {path, input_key} => List.exists (fn entry => entry = (path, input_key)) kept);
+    args
+  end
+
 fun run tc cli_jobs args =
   let
     val ({url, remote_only}, args) = BuildOptions.split_remote_prebuild_flags "check" args
     val (priority, args) = BuildOptions.split_build_priority args
+    val args = split_generated_inputs args
     datatype check_mode = Plain | Fingerprint | WithFingerprints
     val (mode, selectors) =
       case args of

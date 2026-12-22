@@ -454,7 +454,9 @@ errors still stop the command. A theory that generates SML sources must finish
 before those sources and their consumers can be planned: if that preliminary
 phase fails, independent actions already in its plan finish, but the later
 phase does not start. Planning from missing or stale generated sources could
-otherwise miss dependencies or compute incorrect input keys.
+otherwise miss dependencies or compute incorrect input keys. When one such
+theory reads another's sources, holbuild runs them in that order and plans
+again after each.
 
 `build` is the default command, so it can usually be omitted:
 
@@ -527,6 +529,25 @@ its `records` rows. The command returns expanded replacement records
 and nodes or a typed fallback. Scheduling edges in a delta refer to
 indices in the full plan. `--plan-out` writes a separate handoff file
 for `run-theory --plan`.
+
+Planning runs no theories, so `plan --json` refuses a target whose inputs
+other planned theories write. `plan --json --generated-inputs` accepts it for
+a caller that runs those theories and plans again. The generated files present
+are taken as current and never overwritten. The plan then has two more fields:
+
+- `generators` has a row for each planned theory with outputs that planning
+  reads: SML sources, and files that another planned theory's extra inputs
+  name. `outputs` gives each file's `declaration` and `path`. `waits` names the
+  other generators whose outputs the theory, or anything it depends on, reads
+  or mentions. A generator whose files are missing or out of date must run
+  before the plan is final, after those it waits for. Text fields are string
+  references.
+- `complete` is false while an extra input is missing that a planned theory
+  writes. The plan then covers only the generators that do not read such a
+  file, with their dependencies. Run them and plan again.
+
+Pass `--generated-inputs` to `run-theory` and `run-script` too when the
+checkout holds generated files.
 
 `run-theory` uses the local cache and requires the input key from the current
 `plan --json`. The matching HOL toolchain must already be ready in the cache.
@@ -947,6 +968,12 @@ says how much was in use and whether it did. Plain checks do not execute
 `[run].loads`; fingerprint modes load them in HOL. The tags are those
 recorded in the built theory, which may have been restored from a cache;
 run `holbuild build --no-cache MyTheory` first to check a fresh build.
+
+In a fresh checkout, `check` replaces a generated file that differs from what
+its theory writes. `--keep-generated FILE=KEY` (repeatable) keeps the file as it
+is while the theory's input key is `KEY`, as a build does in a checkout that ran
+the theory. `--generated-inputs` keeps the files that dependency packages'
+theories have already written.
 
 `holbuild check --fingerprint MyTheory` builds the theory, then loads it in HOL
 and prints one tab-separated line per axiom, definition and theorem stored

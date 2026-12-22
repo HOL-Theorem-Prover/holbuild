@@ -142,10 +142,19 @@ fun existing_extra_output_hash path =
     (SOME (HolbuildHash.file_sha256 path) handle IO.Io _ => NONE | OS.SysErr _ => NONE)
   else NONE
 
-fun install_staged_extra_output staged destination =
-  case existing_extra_output_hash destination of
-      SOME hash => if HolbuildHash.file_sha256 staged = hash then () else copy_binary staged destination
-    | NONE => copy_binary staged destination
+(* Whether the generated file at PATH stays when a generator whose input key is
+   INPUT_KEY would install its own. *)
+val keeps_generated_file =
+  ref (fn (_ : {path : string, input_key : string}) => !HolbuildSourceIndex.generated_inputs)
+
+fun extra_output_in_place input_key path new_hash =
+  case existing_extra_output_hash path of
+      SOME hash => !keeps_generated_file {path = path, input_key = input_key} orelse new_hash () = hash
+    | NONE => false
+
+fun install_staged_extra_output input_key staged destination =
+  if extra_output_in_place input_key destination (fn () => HolbuildHash.file_sha256 staged) then ()
+  else copy_binary staged destination
 
 fun logical_name node = HolbuildBuildPlan.logical_name node
 fun package node = HolbuildBuildPlan.package node
