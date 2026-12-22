@@ -1,25 +1,30 @@
 """Persisted call state shared by the call writer and receipt reader."""
 
 from datetime import datetime
+from functools import partial
+from operator import is_, not_
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from remote_exec.call_work import EditDecline
+from remote_exec.call_work import EditDecline, PreparationUpdate
 
 from . import call_queries as q
 from .call_protocol import (
     BatchState,
     CallPhaseMilliseconds,
     CallTail,
+    Digest,
     EditBuild,
+    EditClaimTiming,
     EditPublication,
     EditStatistics,
     Outcome,
+    SavedStateId,
 )
 
-__all__ = ["StoredEditReceipt", "CallAnchor", "CallControl", "CallStatus"]
+__all__ = ["StoredEditReceipt", "CallAnchor", "EditScan", "CallControl", "CallStatus"]
 
 
 class StoredEditReceipt(BaseModel):
@@ -31,6 +36,7 @@ class StoredEditReceipt(BaseModel):
     prepare: bool
     statistics: EditStatistics
     proof_deps: str | None = None
+    used_state: SavedStateId | None = None
 
 
 class CallAnchor(BaseModel):
@@ -42,9 +48,16 @@ class CallAnchor(BaseModel):
     record: str | None = None
     probe_source: UUID | None = None
     probe_status: Literal["pending", "ready", "failed"] | None = None
+    point_ready: bool = False
 
     def off_host(self, host: str, *, edit: bool) -> bool:
         return host != self.host and (self.host is not None or edit)
+
+
+class EditScan(BaseModel):
+    file: Digest
+    deps: Digest | None = None
+    ready: set[str] = Field(default_factory=set)
 
 
 class CallControl(BaseModel):
@@ -66,16 +79,20 @@ class CallControl(BaseModel):
     edit_seed: CallAnchor | None = None
     edit_receipt: StoredEditReceipt | None = None
     edit_build: EditBuild | None = None
+    preparation: PreparationUpdate | None = None
     publication: EditPublication | None = None
     probe_source: UUID | None = None
     probes_ready: bool = False
+    point_ready: bool = Field(default=False, exclude_if=not_)
+    edit_scan: EditScan | None = Field(default=None, exclude_if=partial(is_, None))
     detail: str | None = None
     phase_ms: CallPhaseMilliseconds | None = None
     saver_released_at: datetime | None = None
     saver_hold_end_at: datetime | None = None
+    claim_timings: dict[UUID, EditClaimTiming] = Field(default_factory=dict, exclude_if=not_)
 
     def record_saver_release(self, now: datetime) -> bool:
-        if self.edit or self.saver_released_at is not None:
+        if self.saver_released_at is not None:
             return False
         self.saver_released_at = now
         return True
@@ -97,7 +114,8 @@ class CallStatus(BaseModel):
             off_host=self.control.off_host,
             collected=self.mark == q.COLLECTED,
             publication=self.control.publication if self.state != "running" else None,
-            ready_at=self.ready_at if not self.control.edit else None,
+            ready_at=self.ready_at,
+            saver_released_at=self.control.saver_released_at,
             saver_hold_end_at=self.control.saver_hold_end_at,
             phase_ms=self.control.phase_ms,
             detail=self.control.detail,

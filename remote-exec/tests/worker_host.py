@@ -21,7 +21,9 @@ class Host:
     held: ExitStack
 
     def available(self, available: int) -> None:
-        self.meminfo.write_text(f"MemTotal: {64 * GIB // 1024} kB\nMemAvailable: {available // 1024} kB\n")
+        updated = self.meminfo.with_suffix(".new")
+        updated.write_text(f"MemTotal: {64 * GIB // 1024} kB\nMemAvailable: {available // 1024} kB\n")
+        updated.replace(self.meminfo)
 
     def lease(self, charge: int, *, held: bool = True, age_s: float = 60) -> None:
         path = self.dir / f"lease-{len(os.listdir(self.dir))}"

@@ -86,6 +86,8 @@ fun show_version_json () =
     val fields =
       [json_string_field "release" HolbuildVersion.version,
        json_int_field "api_version" 1,
+       json_int_field "machine_plan" HolbuildMachinePlanRecords.version,
+       json_int_field "theory_descriptor" HolbuildTheoryDescriptor.version,
        json_int_field "theory_handoff" HolbuildTheoryHandoff.version,
        json_string_field "runtime" (HolbuildBuildExecProofSetup.runtime_identity ()),
        json_string_field "manifest" HolbuildTheoryCacheManifest.header,
@@ -163,7 +165,7 @@ fun command_text "build" =
     \  --proof-scope root|all (default: root)\n\
     \  --tactic-timeout SECONDS\n\
     \  --scan-failures SECONDS\n\
-    \      Continue a failed local proof check for diagnostics within SECONDS\n\
+    \      Continue a failed proof check for diagnostics within SECONDS\n\
     \      of its first failure. The build still fails and exports no theory.\n\
     \      Cannot be combined with --tool-cache.\n\
     \  --heavy-tactic-timeout SECONDS (default: twice the tactic timeout)\n\
@@ -244,20 +246,24 @@ fun command_text "build" =
   | command_text "run" = hol_session_text "run" "Run HOL"
   | command_text "plan" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [--plan-out FILE] [TARGET ...]\n\
-    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [--plan-out FILE]\n\
+    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [--plan-out FILE | --base-slice FILE] [TARGET ...]\n\
+    \  holbuild [GLOBAL OPTIONS] plan --json [RUN OPTIONS] [--plan-out FILE | --base-slice FILE]\n\
     \    [--context C]... [--load L]... [--stage T]...\n\
     \Print a single JSON line with the HOL toolchain's theories and the project\n\
     \theory inputs, keys and direct dependencies. With --context, --load or\n\
     \--stage, plan only the project dependencies of those inputs. For toolchain\n\
     \contexts use hol:NAME or hol:*. --stage requires the single context hol:bool.\n\
     \--plan-out FILE writes an opaque handoff for the selected theories.\n\
+    \--load-index-out FILE and --plan-deps-out FILE write opaque planner tables.\n\
+    \--base-slice FILE reads a prior plan slice and reports a delta or typed fallback.\n\
+    \--plan-deps-delta-out FILE writes a cumulative overlay for a base slice.\n\
+    \--base-plan-deps-delta FILE carries forward the prior overlay.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-theory" =
     "Usage:\n\
     \  holbuild [GLOBAL OPTIONS] run-theory --target THEORY\n\
-    \    --input-key SHA256 --event-fd N [--control-fd M] [--plan FILE] [RUN OPTIONS]\n\
+    \    --input-key SHA256 --event-fd N [--control-fd M] [--plan FILE] [--write-cone-index DIR] [RUN OPTIONS]\n\
     \Run one planned theory against the local cache. Events use the named\n\
     \descriptor (1 for stdout). The control descriptor receives JSON lines.\n\
     \The matching HOL toolchain must be ready in the cache. If supplied,\n\
@@ -268,6 +274,13 @@ fun command_text "build" =
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
     \  --scratch-input FILE (repeatable), --edit-base-sha SHA256, --scan-failures SECONDS.\n\
     \--scan-failures cannot be combined with --tool-cache-dir.\n\
+    \Use --descriptor FILE --cone-index-dir DIR --deps-output-key KEY --holdir PATH\n\
+    \for a saved run. --cone-index PATH selects the cone directly.\n\
+    \Use --descriptor FILE --cone-index-dir DIR --plan-deps-key KEY --holdir PATH\n\
+    \for a cold run. --plan-deps-delta FILE applies a planner overlay.\n\
+    \Use --write-cone-index (without an operand) to publish the verified cold cone.\n\
+    \Use --load-index FILE or --plan-deps FILE to seed missing planner tables.\n\
+    \Use --first-changed-byte N to count only proof steps reaching past the edit.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
     \Use --probe-point HANDLE --probe-script FILE to run a script at a saved point.\n\
     \" ^ theory_run_options ^
@@ -390,7 +403,7 @@ fun command_text "build" =
     \  holbuild --remote-cache URL [GLOBAL OPTIONS] exec-action SPEC-SHA256\n\
     \      --cache-limit-gb N [--cache-reserve-gb N] [--cache-min-free-gb N]\n\
     \      [--share-heaps | --share-deps-heap] [--pipeline] [--last-host] [--checkout ID]\n\
-    \      [--answer-before-upload] [--cone-records] [--inline-log]\n\
+    \      [--answer-before-upload] [--cone-records] [--inline-log] [--scan-frames]\n\
     \      [--result FILE] [--spec-file FILE] [--blob-file FILE ...]\n\
     \      [--ahead-parent INPUT_KEY:SPEC-SHA256 ... [--ahead-wait-seconds N]]\n\
     \  holbuild [GLOBAL OPTIONS] exec-action --sweep-only\n\
@@ -437,11 +450,12 @@ fun command_text "build" =
     \                     per checkout, so checkouts building the same theory\n\
     \                     keep their own.\n\
     \--answer-before-upload\n\
-    \                     With --share-heaps, a failed action that left a failed\n\
-    \                     prefix on the deps heap it restored puts it in the\n\
-    \                     host store and record, writes its result with\n\
-    \                     publication=pending, and only then uploads it. With\n\
-    \                     --result FILE, FILE.published then says ok or failed.\n\
+    \                     With --share-heaps, a failed action can write its\n\
+    \                     result with publication=pending before uploading a\n\
+    \                     saved checkpoint. It stages deps-backed checkpoints\n\
+    \                     on the host before the result and adds standalone\n\
+    \                     prefixes to the host store after upload.\n\
+    \                     With --result FILE, FILE.published says ok or failed.\n\
     \--cone-records       Keep and use the host's per-cone records of a light\n\
     \                     check's dependency cutoff. Only for a worker that\n\
     \                     holds CACHE/action-locks/legacy-manifests.lock while\n\
@@ -454,6 +468,7 @@ fun command_text "build" =
     \--inline-log         A proof, tactic-timeout, script or timeout failure\n\
     \                     whose log is at most 64 KiB also carries the log, as\n\
     \                     hex, in its result record (log-inline=).\n\
+    \--scan-frames        Write running failure scan frames beside --result.\n\
     \--ahead-parent INPUT_KEY:SPEC-SHA256\n\
     \                     Load ahead of this parent, a dependency of the theory\n\
     \                     that another worker is still building from SPEC-SHA256:\n\

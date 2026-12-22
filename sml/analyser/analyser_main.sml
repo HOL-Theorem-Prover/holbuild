@@ -69,17 +69,20 @@ fun read_all_file path =
   in TextIO.inputAll input before TextIO.closeIn input end
 
 fun emit_boundary ({kind, name, safe_name, in_local, theorem_start, theorem_stop, boundary, tactic_start,
-                    tactic_end, tactic_text, proof_attrs, prefix_hash} : S.boundary) =
+                    tactic_end, tactic_text, proof_attrs, prefix_hash, proof_body = (body_start, body_end),
+                    binds_smlname} : S.boundary) =
   P.join ["boundary", kind, name, safe_name, Int.toString theorem_start, Int.toString theorem_stop,
           Int.toString boundary, Int.toString tactic_start, Int.toString tactic_end,
-          P.encode_proof_attrs proof_attrs, prefix_hash, Bool.toString in_local, tactic_text]
+          P.encode_proof_attrs proof_attrs, prefix_hash, Bool.toString in_local, tactic_text,
+          Int.toString body_start, Int.toString body_end, Bool.toString binds_smlname]
 
 fun emit_termination ({name, safe_name, in_local, definition_start, definition_stop, boundary, induction, scope, quote_start,
-                       quote_end, quote_text, tactic_start, tactic_end, tactic_text} : S.termination) =
+                       quote_end, quote_text, tactic_start, tactic_end, tactic_text,
+                       proof_body = (body_start, body_end)} : S.termination) =
   P.join ["termination", name, safe_name, Int.toString definition_start, Int.toString definition_stop,
           Int.toString boundary, Int.toString quote_start, Int.toString quote_end,
           Int.toString tactic_start, Int.toString tactic_end, quote_text, Bool.toString in_local, tactic_text,
-          induction, String.concatWith "," scope]
+          induction, String.concatWith "," scope, Int.toString body_start, Int.toString body_end]
 
 fun sml_string s = "\"" ^ String.toString s ^ "\""
 fun sml_int n = Int.toString n
@@ -257,7 +260,12 @@ fun span_lines path wants =
 
 fun analyse_file ({id, path, wants} : file_req) =
   let
-    val deps_lines = if null wants orelse member "deps" wants then emit_deps (D.extract path) else []
+    val deps_lines =
+      if null wants orelse member "deps" wants then
+        let val {deps, headers} = D.extract {headers = member "headers" wants} path
+        in emit_deps deps @ map (fn fact => P.join ["header", fact]) headers
+        end
+      else []
     val span_lines = span_lines path wants
   in
     P.join ["begin-file", id] :: deps_lines @ span_lines @ [P.join ["end-file", id]]

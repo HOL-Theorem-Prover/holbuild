@@ -22,6 +22,7 @@ from remote_exec.formats import (
     POST_RESULT_SECONDS,
     AheadParent,
     DepsHeapReport,
+    ProofSource,
     parse_deps_heap_report,
     parse_result,
     sanitize_detail,
@@ -30,13 +31,13 @@ from remote_exec.memory_shadow import StartSample
 
 from . import lifecycle, telemetry
 from .admission import AdmissionWait
-from .client import COORDINATOR_ERRORS, Claim, Coordinator
+from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Claim, Coordinator
 from .directory_watch import IN_CREATE, IN_MOVED_TO, DirectoryWatch
 from .lifecycle import Drain, DrainStopped, stop_group
 from .preparation_trace import WorkerTrace, now_us
 from .protection import Protection
 from .releases import RELEASE, CacheUnavailable, MissingSpec, Releases, SpecHead, Unreleased, exec_action_env
-from .telemetry import MIB, ActionMemory, ExecSpans, HostMemory, Phases
+from .telemetry import ANON_HEADROOM_MIB, MIB, ActionMemory, ExecSpans, HostMemory, Phases
 
 
 MIN_AHEAD_RELEASE = (0, 14, 26)
@@ -58,8 +59,6 @@ WRITER_ROOT_PREFIX = "module-writer-"
 MEMORY_POLL_SECONDS = 2
 MEMORY_REPORT_SECONDS = 10
 DISK_POLL_SECONDS = 10
-# Poly/ML permanent space, the driver and solvers are outside --maxheap.
-ANON_HEADROOM_MIB = 12288
 CHECKPOINT_PUBLISH_SECONDS = 15
 DRAIN_CHECKPOINT_PUBLISH_SECONDS = 8
 POLL_SECONDS = 0.1
@@ -138,7 +137,7 @@ class Lease:
         with self.checking:
             if not self.lost.is_set() and not self.completing.is_set() and time.monotonic() >= self.expires:
                 print("lease ran out without a renewal; stopping the action", file=sys.stderr)
-                self._lose()
+                self.lose()
         return self.lost.is_set()
 
     def _beat(self) -> None:
@@ -173,7 +172,7 @@ class Lease:
                 # A heartbeat that crossed the posted result finds its token spent: the lease ended as it should.
                 if not self.completing.is_set():
                     print("lease lost; stopping the action", file=sys.stderr)
-                    self._lose()
+                    self.lose()
                 break
             delivered_drain |= draining
             with self.checking:
@@ -199,7 +198,7 @@ class Lease:
                     break
                 drain.heartbeat_wake.wait()
 
-    def _lose(self) -> None:
+    def lose(self) -> None:
         self.lost.set()
         self.stop_renewing()
         self.coordinator.drain.wake.set()
@@ -223,7 +222,7 @@ def released(lock: str) -> bool:
     """The next action needs this lock. Releases before 0.14.94 hold it until exit."""
     try:
         fd = os.open(lock, os.O_RDWR)
-    except FileNotFoundError:
+    except OSError:
         return False
     try:
         fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -389,7 +388,14 @@ class Reaper:
         self.running: _PostResult | None = None
         self._finishing: list[threading.Thread] = []
 
-    def hand(self, process: subprocess.Popen[bytes], deadline: float, theory: str, memory: ActionMemory) -> None:
+    def hand(
+        self,
+        process: subprocess.Popen[bytes],
+        deadline: float,
+        theory: str,
+        memory: ActionMemory,
+        cleanup: Callable[[], None] | None = None,
+    ) -> None:
         self._finishing = [thread for thread in self._finishing if thread.is_alive()]
         if self.running is not None:
             if self.running.process.poll() is None:
@@ -397,14 +403,14 @@ class Reaper:
                 lifecycle.kill_group(process)
                 print(f"{theory}: skipping post-result work while the previous action is still running",
                       file=sys.stderr, flush=True)
-                thread = threading.Thread(target=self._finish_killed, args=(process, memory), daemon=True)
+                thread = threading.Thread(target=self._finish_killed, args=(process, memory, cleanup), daemon=True)
                 thread.start()
                 self._finishing.append(thread)
                 return
             self.running.stop.set()
             self._finishing.append(self.running.thread)
         stop = threading.Event()
-        thread = threading.Thread(target=self._reap, args=(process, deadline, theory, stop, memory), daemon=True)
+        thread = threading.Thread(target=self._reap, args=(process, deadline, theory, stop, memory, cleanup), daemon=True)
         thread.start()
         self.running = _PostResult(process, thread, stop)
 
@@ -421,15 +427,31 @@ class Reaper:
         self._finishing.clear()
 
     @staticmethod
-    def _finish_killed(process: subprocess.Popen[bytes], memory: ActionMemory) -> None:
-        memory.stop()
-        process.wait()
-
-    def _reap(self, process: subprocess.Popen[bytes], deadline: float, theory: str, stop: threading.Event,
-              memory: ActionMemory) -> None:
-        # Enforce the deadline even while stop_group waits for exit.
-        hard_stop = _kill_timer(process, max(0.0, deadline - time.monotonic()))
+    def _finish_killed(
+        process: subprocess.Popen[bytes], memory: ActionMemory, cleanup: Callable[[], None] | None,
+    ) -> None:
         try:
+            memory.stop()
+            process.wait()
+        finally:
+            if cleanup is not None:
+                cleanup()
+
+    def _reap(
+        self, process: subprocess.Popen[bytes], deadline: float, theory: str, stop: threading.Event,
+        memory: ActionMemory, cleanup: Callable[[], None] | None,
+    ) -> None:
+        hard_stop = None
+        try:
+            try:
+                # Enforce the deadline even while stop_group waits for exit.
+                hard_stop = _kill_timer(process, max(0.0, deadline - time.monotonic()))
+            except RuntimeError as error:
+                print(f"{theory}: stopping post-result work without a deadline timer: {error}",
+                      file=sys.stderr, flush=True)
+                lifecycle.kill_group(process)
+                process.wait()
+                return
             while process.poll() is None and not self.drain.stop.is_set() and time.monotonic() < deadline:
                 if stop.wait(min(POLL_SECONDS, max(0.0, deadline - time.monotonic()))):
                     break
@@ -437,8 +459,13 @@ class Reaper:
                 print(f"{theory}: stopping exec-action's work after its result", file=sys.stderr, flush=True)
             _wait_or_stop(process, memory)
         finally:
-            hard_stop.cancel()
-            memory.stop()
+            if hard_stop is not None:
+                hard_stop.cancel()
+            try:
+                memory.stop()
+            finally:
+                if cleanup is not None:
+                    cleanup()
         print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
 
 
@@ -533,7 +560,7 @@ def exec_action_command(
     args: argparse.Namespace, holbuild: str, version: str, spec: str, result: str, max_heap_mb: int | None,
     ahead_parents: Sequence[AheadParent], *, pipeline: bool = False, last_host: bool = False,
     spec_file: str | None = None, checkout: str | None = None, cone_records: bool = False,
-    blob_files: Sequence[str] = (),
+    blob_files: Sequence[str] = (), scan_frames: bool = False,
 ) -> list[str]:
     release = tuple(map(int, version.split(".")))
     command = [holbuild, "--remote-cache", args.remote_cache]
@@ -544,6 +571,8 @@ def exec_action_command(
     if release >= MIN_FREE_FLOOR_RELEASE:
         command += ["--cache-min-free-gb", str(args.cache_min_free_gb)]
     command += ["--result", result]
+    if scan_frames:
+        command.append("--scan-frames")
     if spec_file is not None:
         command += ["--spec-file", spec_file]
     if args.share_heaps:
@@ -641,10 +670,13 @@ def execute(
     cleanup = contextlib.closing(admission) if admission is not None else contextlib.nullcontext()
     with tempfile.TemporaryDirectory() as scratch, cleanup:
         try:
-            action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
+            with telemetry.legacy_preparation_wait(version, cooperate_dir, drain):
+                action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
+                return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission)
+        except DrainStopped:
+            return failed_record(spec, "unavailable", DRAINING)
         except _CheckMemoryRefused as refusal:
             return failed_record(spec, "memory_refused", str(refusal))
-        return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission)
 
 
 class _CheckMemoryRefused(Exception):
@@ -694,6 +726,8 @@ def _start_action(
     stepped = time.monotonic()
     env = exec_action_env(version=version, discovery_config=releases.discovery_config)
     env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = claim.attempt_token
+    if args.checks_only and cooperate_dir is not None:
+        telemetry.check_preparation_env(env)
     if claim.trace is not None and claim.trace.recheck:
         env["HOLBUILD_REMOTE_PREPARATION_RECHECK"] = "1"
     if release >= MIN_PROBE_LEASE_RELEASE:
@@ -726,7 +760,7 @@ def _start_action(
         exec_action_command(
             args, holbuild, version, spec, result, max_heap_mb, claim.ahead_parents,
             pipeline=claim.pipeline, last_host=claim.last_host, spec_file=spec_file,
-            checkout=claim.checkout, blob_files=blob_files,
+            checkout=claim.checkout, blob_files=blob_files, scan_frames=head.scan_failures,
             cone_records=LEGACY_MANIFESTS.records(env.get("HOLBUILD_CACHE")) and args.cone_records,
         ),
         env=env, starting=starting,
@@ -737,6 +771,59 @@ def _start_action(
         stop_group(process)
         raise
     return _StartedAction(process, memory, result, stepped, cooperate_dir)
+
+
+def _post_scan_frames(result: str, seq: int, lease: Lease, claim: Claim, memory: ActionMemory) -> int | None:
+    drain = lease.coordinator.drain
+    while not lease.check() and memory.detail is None and drain.remaining() > 0:
+        path = f"{result}.scan-{seq}"
+        try:
+            with open(path, "rb") as file:
+                tag, source, deps, content = file.read().split(b"\t", 3)
+        except FileNotFoundError:
+            break
+        if tag == b"edit-failure":
+            kind = "edit-failure"
+        elif tag == b"edit-point-ready":
+            kind = "edit-point-ready"
+        else:
+            raise ValueError("invalid build scan frame")
+        proof_source = ProofSource(source.decode("ascii"), deps.decode("ascii"))
+        retry = 0
+        retry_at = 0.0
+        while not lease.check() and memory.detail is None and drain.remaining() > 0:
+            if retry_at > 0:
+                drain.wake.clear()
+                if os.path.exists(result) or memory.process.poll() is not None or drain.stop.is_set():
+                    return None
+                delay = retry_at - time.monotonic()
+                if delay > 0:
+                    drain.wake.wait(min(delay, drain.remaining(), POLL_SECONDS))
+                    continue
+            timeout = min(5.0, lease.expires - time.monotonic(), drain.remaining())
+            if timeout <= 0:
+                continue
+            try:
+                status = lease.coordinator.build_frame(claim, seq, proof_source, kind, content, timeout)
+            except COORDINATOR_ERRORS as error:
+                if os.path.exists(result) or memory.process.poll() is not None:
+                    print(f"build scan frame {seq} could not be posted ({error}); reporting the result",
+                          file=sys.stderr)
+                    return None
+                retry_at = time.monotonic() + COMPLETE_RETRY_DELAYS[retry]
+                retry = min(retry + 1, len(COMPLETE_RETRY_DELAYS) - 1)
+                print(f"build scan frame {seq} could not be posted ({error}), retrying", file=sys.stderr)
+                continue
+            if status == 409:
+                lease.lose()
+                return None
+            if status != 200:
+                print(f"coordinator refused build scan frame {seq}: HTTP {status}; abandoning progress",
+                      file=sys.stderr)
+                return None
+            seq += 1
+            break
+    return seq
 
 
 def _watch_action(
@@ -760,6 +847,7 @@ def _watch_action(
     withdrawal_started = False
     # Pending keeps the action lock and the coordinator's host hold until the upload ends.
     pending = told_published = False
+    scan_seq = 0 if lease.spec_head is not None and lease.spec_head.scan_failures else None
 
     try:
         while True:
@@ -774,6 +862,8 @@ def _watch_action(
             if published_outline and os.path.exists(outline_withdrawn):
                 withdrawal_started = True
                 threading.Thread(target=lease.withdraw_outline, args=(outline_report,), daemon=True).start()
+            if scan_seq is not None and reported is None:
+                scan_seq = _post_scan_frames(result, scan_seq, lease, claim, memory)
             if process.poll() is not None or memory.detail is not None:
                 break
             if reported is None:
@@ -787,6 +877,8 @@ def _watch_action(
                     )
                     outline_report.start()
                 if (record := read_result(result)) is not None:
+                    if scan_seq is not None:
+                        scan_seq = _post_scan_frames(result, scan_seq, lease, claim, memory)
                     now = time.monotonic()
                     if cooperate_dir is None:
                         phases.add("exec", now - stepped)
@@ -869,6 +961,8 @@ def _watch_action(
     if reported is not None:
         print(f"{theory}: exit {process.returncode} after the result", file=sys.stderr, flush=True)
         return reported
+    if scan_seq is not None and not lost and not drained_out:
+        _post_scan_frames(result, scan_seq, lease, claim, memory)
     return _late_result(
         action, claim, drain, lease, report, lost=lost or (refusal is not None and lease.check()),
         drained_out=drained_out, refusal=refusal,
@@ -915,8 +1009,12 @@ def _late_result(
     record = read_result(action.result)
     if drained_out:
         unavailable = failed_record(spec, "unavailable", "the worker's drain deadline passed before exec-action finished")
-        log = next((line for line in (record or "").splitlines() if line.startswith("log=")), None)
-        return unavailable if log is None else f"{unavailable}{log}\n"
+        lines = (record or "").splitlines()
+        log = next((line for line in lines if line.startswith("log=")), None)
+        if log is None:
+            return unavailable
+        scan_log = next((line for line in lines if line.startswith("scan-log=")), None)
+        return f"{unavailable}{log}\n" + (f"{scan_log}\n" if scan_log is not None else "")
     if refusal is not None and not lost:
         failure = "unavailable"
         if record is not None:
@@ -954,26 +1052,38 @@ def wait_for_memory(
     admitted: HostMemory | None = None
     called = 0.0
     try:
-        while drain is None or not drain.stop.is_set():
-            if check_memory is None:
-                sample = HostMemory.read(directory)
-                why = sample.shortfall(charge)
-            else:
-                sample = None
-                why = check_memory.shortfall()
-            if why is None:
-                admitted = sample
-                break
-            if waited_since is None:
-                waited_since = now_us()
-                print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
-            if while_waiting is not None and (not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS):
-                called = time.monotonic()
-                while_waiting()
-            if drain is None:
-                time.sleep(MEMORY_POLL_SECONDS)
-            elif drain.stop.wait(MEMORY_POLL_SECONDS):
-                break
+        with telemetry.ForegroundMemoryWait(directory) as foreground, telemetry.SharedPreparationWait() as shared:
+            while drain is None or not drain.stop.is_set():
+                if check_memory is None:
+                    sample = HostMemory.read(directory)
+                    why = sample.shortfall(charge)
+                    preparing = sample.preparation is not None
+                else:
+                    sample = None
+                    preparing = shared.running()
+                    why = check_memory.shortfall()
+                if why is None:
+                    admitted = sample
+                    break
+                if waited_since is None:
+                    waited_since = now_us()
+                    print(f"waiting for memory before claiming: {why}", file=sys.stderr, flush=True)
+                if (
+                    shared.request_yield(observed=preparing)
+                    if check_memory is not None else foreground.request_yield(charge, observed=preparing)
+                ):
+                    if drain is None:
+                        time.sleep(telemetry.PREPARATION_POLL_SECONDS)
+                    else:
+                        drain.stop.wait(telemetry.PREPARATION_POLL_SECONDS)
+                    continue
+                if while_waiting is not None and (not called or time.monotonic() - called >= MEMORY_REPORT_SECONDS):
+                    called = time.monotonic()
+                    while_waiting()
+                if drain is None:
+                    time.sleep(MEMORY_POLL_SECONDS)
+                elif drain.stop.wait(MEMORY_POLL_SECONDS):
+                    break
     finally:
         if trace is not None:
             if waited_since is not None:
@@ -1046,30 +1156,34 @@ def sweep_cache(releases: Releases, cache_limit_gb: int, cache_min_free_gb: int 
 def wait_for_disk(
     drain: Drain, coordinator: Coordinator, tiers: list[str], worker: str, sweep: Callable[[], None],
     *, reaper: Reaper | None = None, before_wait: Callable[[], None] | None = None,
+    quiesce: Callable[[], contextlib.AbstractContextManager[None]] | None = None,
 ) -> None:
-    """Stop the reaper and clear worker-local scratch before sweeping shared cache entries."""
+    """Stop background work before clearing worker scratch and sweeping the cache."""
     if disk_shortfall() is None:
         return
     if before_wait is not None:
         before_wait()
     if reaper is not None:
         reaper.stop()
-    cache = os.environ.get("HOLBUILD_CACHE")
-    if cache:
-        writer_roots: list[os.DirEntry[str]] = []
-        with contextlib.suppress(FileNotFoundError), os.scandir(cache) as entries:
-            writer_roots = [entry for entry in entries if entry.name.startswith(WRITER_ROOT_PREFIX)]
-        for entry in writer_roots:
-            remove_entry(entry)
-        # Clear records before the roots they describe, including files left by older releases.
-        for records in ("action-resident", "parked-records", "parked-stats"):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(os.path.join(cache, records))
-        for directory in ("action", "action-scratch", "parked", "action-parked", "tmp"):
-            remove_children(os.path.join(cache, directory))
+    hold = contextlib.nullcontext if quiesce is None else quiesce
+    with hold():
+        cache = os.environ.get("HOLBUILD_CACHE")
+        if cache:
+            writer_roots: list[os.DirEntry[str]] = []
+            with contextlib.suppress(FileNotFoundError), os.scandir(cache) as entries:
+                writer_roots = [entry for entry in entries if entry.name.startswith(WRITER_ROOT_PREFIX)]
+            for entry in writer_roots:
+                remove_entry(entry)
+            # Clear records before the roots they describe, including files left by older releases.
+            for records in ("action-resident", "parked-records", "parked-stats"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(cache, records))
+            for directory in ("action", "action-scratch", "parked", "action-parked", "tmp"):
+                remove_children(os.path.join(cache, directory))
     logged = False
-    while disk_shortfall() is not None:
-        sweep()
+    while not drain.stop.is_set() and disk_shortfall() is not None:
+        with hold():
+            sweep()
         if drain.stop.is_set() or (why := disk_shortfall()) is None:
             return
         if not logged:

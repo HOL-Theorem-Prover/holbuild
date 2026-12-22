@@ -24,6 +24,7 @@ __all__ = [
     "ProofSource",
     "Result",
     "RunOutput",
+    "ScanLog",
     "SHA256",
     "TheoryOutputs",
     "WorkerKind",
@@ -205,6 +206,34 @@ class TheoryOutputs:
 
 
 @dataclass(frozen=True)
+class ScanLog:
+    primary_end: int
+    trailer_start: int
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.primary_end <= self.trailer_start <= MAX_PG_INT:
+            raise FormatError("invalid scan log boundaries")
+
+    @classmethod
+    def parse(cls, text: str | None, log: str | None, failure: str | None) -> "ScanLog | None":
+        if text is None:
+            return None
+        fields = text.split(" ")
+        if failure is None or not log or len(fields) != 2 or not all(x.isascii() and x.isdecimal() for x in fields):
+            raise FormatError("invalid scan-log record")
+        primary, trailer = map(int, fields)
+        log_fields = log.split(" ")
+        if (
+            len(log_fields) != 2
+            or not log_fields[1].isascii()
+            or not log_fields[1].isdecimal()
+            or trailer >= int(log_fields[1])
+        ):
+            raise FormatError("scan trailer lies outside the log")
+        return cls(primary, trailer)
+
+
+@dataclass(frozen=True)
 class Result:
     spec_sha256: str
     input_key: str | None  # holbuild leaves it empty when the spec couldn't be read
@@ -241,6 +270,7 @@ class Result:
     # The log of a final proof, tactic-timeout, script or timeout failure of at most INLINE_MAX_BYTES, hashing to
     # log_sha256, which exec-action --inline-log adds.
     log_inline: bytes | None = None
+    scan_log: ScanLog | None = None
     proof_attempt: str | None = None
     proof_source: ProofSource | None = None
     toolchain_exact: str | None = None
@@ -252,6 +282,10 @@ class Result:
     def __post_init__(self) -> None:
         if self.outputs is not None and self.status == "failed":
             raise FormatError("failed actions carry no theory outputs")
+
+    @property
+    def execution_log_sha256(self) -> str | None:
+        return None if self.status == "cached" else self.log_sha256
 
 
 def sanitize_detail(text: str) -> str:
@@ -506,6 +540,7 @@ def parse_result(text: str) -> Result:
         publication_deps=publication_scope == "deps",
         start_memory=_start_memory(fields["start-memory"]) if "start-memory" in fields else None,
         log_inline=_log_inline(fields["log-inline"], failure, log_sha256) if "log-inline" in fields else None,
+        scan_log=ScanLog.parse(fields.get("scan-log"), log, failure),
         proof_attempt=proof_attempt,
         proof_source=proof_source,
         toolchain_exact=toolchain_exact,

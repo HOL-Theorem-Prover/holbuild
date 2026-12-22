@@ -147,6 +147,28 @@ require_outputs() {
 run "$project" build "build failed" build
 require_outputs "$project"
 [[ $(snapshot "$checkout") == "$before" ]] || fail "build wrote into the shared checkout"
+
+# E reads D's materialized extra output in the dependency's artifact tree.
+cp "$project/holproject.toml" "$tmpdir/original.toml"
+cat >> "$project/holproject.toml" <<'TOML'
+
+[[generate]]
+name = "unused"
+command = ["false"]
+outputs = ["src/UnusedScript.sml"]
+TOML
+(cd "$project" && "$HOLBUILD_BIN" plan --json ETheory) > "$tmpdir/reader.json"
+PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}" python3 - "$tmpdir/reader.json" <<'PY'
+from machine_plan import load_plan
+from pathlib import Path
+import sys
+
+plan = load_plan(Path(sys.argv[1]).read_bytes())
+node = next(node for node in plan["nodes"] if node["id"] == "ETheory")
+assert f'\nG\x01{plan["plan_deps_key"]}\n' in node["descriptor"]
+PY
+mv "$tmpdir/original.toml" "$project/holproject.toml"
+
 run "$project" rebuild "rebuild failed" --verbose build
 require_grep "UTheory is up to date" "$tmpdir/rebuild.log"
 

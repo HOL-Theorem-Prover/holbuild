@@ -11,7 +11,14 @@ from uuid import UUID
 
 from pydantic import Base64Encoder, BaseModel, EncodedBytes, Field, PrivateAttr, model_validator
 
-from remote_exec.call_work import CALL_DETAIL_LIMIT, EditDecline, FinishOutcome, FrameKind
+from remote_exec.call_work import (
+    CALL_DETAIL_LIMIT,
+    EditDecline,
+    FinishOutcome,
+    FrameKind,
+    PreparationReceipt,
+    PreparationUpdate,
+)
 from remote_exec.formats import MAX_PG_INT, SHA256, RunOutput, TheoryOutputs
 
 __all__ = [
@@ -27,10 +34,14 @@ __all__ = [
     "Collected",
     "Cursor",
     "CursorAck",
+    "Digest",
     "EditRequest",
     "EditBuild",
     "EditCallReceipt",
     "CallReceiptAttempt",
+    "EditClaimCommitTiming",
+    "EditClaimTiming",
+    "EditPointReady",
     "EditPublication",
     "EditResult",
     "EditStatistics",
@@ -38,12 +49,14 @@ __all__ = [
     "Outcome",
     "PinQuery",
     "PinRelease",
+    "SavedStateId",
     "TheoryNotStored",
     "TheoryReady",
 ]
 
 type Cursor = Annotated[int, Field(ge=0, le=2**63 - 1)]
 type Digest = Annotated[str, Field(pattern=f"^{SHA256.pattern}$")]
+type SavedStateId = Annotated[str, Field(pattern=rf"^{SHA256.pattern}(\.{SHA256.pattern})?$")]
 type Outcome = Literal["on_host", "off_host", "replayed", "stale_handle", "unavailable", "failed", "cancelled"]
 type BatchState = Literal["running", "done", "failed", "cancelled"]
 
@@ -75,10 +88,19 @@ class _Handle(_Identity):
     point: Digest
     gen: Digest | Literal[""] = ""
     state: Literal["saved", "none"]
+    kind: str = ""
+
+    @property
+    def scan_point(self) -> bool:
+        return self.kind == "scan-failed"
+
+    @property
+    def reference(self) -> str | None:
+        return f"{self.point}.{self.gen}" if self.state == "saved" else None
 
     @model_validator(mode="after")
     def saved_has_generation(self) -> "_Handle":
-        if self.state == "saved" and not self.gen:
+        if (self.state == "saved" and not self.gen) or (self.scan_point and self.state != "saved"):
             raise ValueError("saved point has no generation")
         return self
 
@@ -93,6 +115,13 @@ class _Handle(_Identity):
         return cls.model_validate(fields_by_name)
 
     def matches(self, source: str, deps: str) -> bool:
+        if self.scan_point:
+            prefix = "probe-scan-"
+            return (
+                super().matches(source, deps)
+                and self.family.startswith(prefix)
+                and SHA256.fullmatch(self.family[len(prefix) :]) is not None
+            )
         family = f"holbuild-probe-points-v1\ndeps={deps}\nfile={source}\nruntime={self.runtime}\n"
         return super().matches(source, deps) and self.family == "probe-" + sha256(family.encode()).hexdigest()
 
@@ -208,6 +237,16 @@ class CallRequest(BaseModel):
     def attempt(self) -> UUID:
         return self.identity.attempt
 
+    @property
+    def scan_point(self) -> bool:
+        return isinstance(self.identity, _Handle) and self.identity.scan_point
+
+    @property
+    def saved(self) -> _Handle | None:
+        if isinstance(self.identity, _Handle) and self.identity.state == "saved":
+            return self.identity
+        return None
+
     def validate_identity(self) -> None:
         if not self.identity.matches(self.source, self.deps):
             raise CallError("stale_handle", 409)
@@ -295,6 +334,7 @@ class EditResult(BaseModel):
     record: Digest
     action: Digest | None = None
     prepare: bool
+    used_state: SavedStateId | None = None
     detail: str
     execution_rows: str
     statistics: EditStatistics
@@ -333,6 +373,15 @@ class EditResult(BaseModel):
             if self._point is not None and (handle.deps, handle.attempt) != (self._point.deps, self._point.attempt):
                 raise ValueError("failed edit handles disagree on dependencies or lease")
             self._point = handle
+
+
+class EditPointReady(BaseModel):
+    failure_index: Annotated[int, Field(ge=0)]
+    handle: str
+    local_spec: bool = False
+
+    def point(self) -> _Handle:
+        return _Handle.parse(self.handle)
 
 
 class EditBuild(BaseModel):
@@ -409,8 +458,30 @@ class CallTail(CursorAck):
     publication: EditPublication | None = None
     ready_at: datetime | None = None
     saver_hold_end_at: datetime | None = None
+    saver_released_at: datetime | None = None
     phase_ms: CallPhaseMilliseconds | None = None
     detail: str | None = None
+
+
+type _Microseconds = Annotated[int, Field(ge=0)]
+
+
+class EditClaimCommitTiming(BaseModel):
+    control_write_us: _Microseconds
+    claim_response_us: _Microseconds
+    commit_us: _Microseconds
+    total_us: _Microseconds
+
+
+class EditClaimTiming(BaseModel):
+    scan_checkout_us: _Microseconds
+    scan_us: _Microseconds
+    non_winning_us: _Microseconds
+    turn_wait_us: _Microseconds
+    grant_checkout_us: _Microseconds
+    begin_and_lock_us: _Microseconds
+    grant_us: _Microseconds
+    commit: EditClaimCommitTiming | None = Field(default=None, exclude_if=partial(is_, None))
 
 
 class CallReceiptAttempt(BaseModel):
@@ -418,6 +489,7 @@ class CallReceiptAttempt(BaseModel):
     host: str | None
     outcome: str
     leased_seconds: float
+    claim_timing: EditClaimTiming | None = Field(default=None, exclude_if=partial(is_, None))
 
 
 class EditCallReceipt(BaseModel):
@@ -431,6 +503,14 @@ class EditCallReceipt(BaseModel):
     answering_host: str | None
     outputs: TheoryOutputs | None
     attempts: list[CallReceiptAttempt]
+    preparation: PreparationReceipt
+    used_state: SavedStateId | None = None
+    replay_seconds: float = 0.0
+    resumed_host: str | None = None
+    ready_at: datetime
+    saver_hold_end_at: datetime | None = None
+    saver_released_at: datetime | None = None
+    detail: str | None = None
 
 
 class Collected(CursorAck):
@@ -442,6 +522,7 @@ class CallFinish(BaseModel):
     replayed: bool = False
     saved: bool = False
     phase_ms: CallPhaseMilliseconds | None = None
+    preparation: PreparationUpdate | None = None
     detail: Annotated[str, Field(max_length=CALL_DETAIL_LIMIT, pattern=r"^[^\x00]*$")] | None = None
 
     @model_validator(mode="after")

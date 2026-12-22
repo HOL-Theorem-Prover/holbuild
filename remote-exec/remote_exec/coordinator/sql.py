@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -18,6 +19,7 @@ _count_result = TypeAdapter(int)
 
 # Recompute remaining_deps of the selected waiting or ready actions from their parents' states; an action with
 # a parent that isn't done goes back to waiting.
+# Keep the state test out of partial index matching so the update can use both keys.
 REFRESH = """
 UPDATE actions c SET (remaining_deps, state, ready_at) = (
     SELECT n.remaining, CASE WHEN n.remaining > 0 THEN 'waiting' ELSE c.state END,
@@ -29,7 +31,7 @@ UPDATE actions c SET (remaining_deps, state, ready_at) = (
         ) <> 'done'
     ) n
 )
-WHERE c.batch_id = :batch_id AND c.input_key = ANY({selected}) AND c.state IN ('waiting', 'ready')
+WHERE c.batch_id = :batch_id AND c.input_key = ANY({selected}) AND (c.state IN ('waiting', 'ready')) IS TRUE
 """
 # The live leases of a worker other than the one it ``held``, claimed ``before`` a time: see
 # ``Coordinator.release_unheld``. A lease is claimed in the transaction that sets its action's ``last_claimed_at``.
@@ -51,6 +53,40 @@ RETURNING c.input_key, c.state, (
     SELECT old.state FROM actions old WHERE old.batch_id = c.batch_id AND old.input_key = c.input_key
 ) AS old_state
 """)
+
+_empty_display = sa.cast(sa.literal("{}", type_=r.string), postgresql.JSONB())
+
+
+def _evict_completed_parent(state: Literal["waiting", "failed"]) -> sa.Update:
+    # JSON null records an executed result with no log. Cache hits carry this history without adding their journal.
+    rebuilt = sa.func.jsonb_extract_path_text(r.actions.c.timings, "rebuilt")
+    cached = rebuilt == "0"
+    display = sa.func.coalesce(r.action_display_timings, _empty_display).op("-")(sa.cast("proof_attempt", r.string))
+    return (
+        r.actions.update()
+        .where(
+            r.action_batch == sa.bindparam("of_batch", type_=r.uuid),
+            r.action_key == sa.bindparam("parent_key", type_=r.string),
+            r.action_state == "done",
+        )
+        .values(
+            state=state,
+            ready_at=None if state == "waiting" else r.action_ready,
+            display_timings=sa.case(
+                (
+                    sa.or_(rebuilt == "1", sa.and_(cached.is_not(True), r.action_log.is_not(None))),
+                    display.op("||")(sa.func.jsonb_build_object("previous_execution_log_sha256", r.action_log)),
+                ),
+                else_=display,
+            ),
+            log_sha256=None if state == "waiting" else sa.case((cached, sa.null()), else_=r.action_log),
+            display_log=None if state == "waiting" else r.actions.c.display_log,
+        )
+    )
+
+
+REQUEUE_PARENT = _evict_completed_parent("waiting")
+FAIL_EVICTED_PARENT = _evict_completed_parent("failed")
 
 
 # The waiting actions whose parents are all done, with each parent's input and action-cache keys, of every batch
@@ -76,13 +112,16 @@ _toolchain_exact_sql = _toolchain_exact.compile(dialect=postgresql.dialect(), co
 # The actions of a batch written by transactions numbered :since or later; see Coordinator.changes.
 ACTION_COLUMNS = f"""input_key, spec_sha256, theory, state, tier, attempts, interruptions, last_failure,
        log_sha256, failure_detail,
+       display_timings ->> 'previous_execution_log_sha256' AS previous_execution_log_sha256,
+       coalesce(display_timings -> 'previous_execution_log_sha256' = 'null'::jsonb, false)
+           AS previous_execution_log_missing,
        last_claimed_at, finished_at, worker, CAST(timings AS text) AS timings, encode(display_log, 'hex') AS log_inline,
        display_timings ->> 'proof_attempt' AS proof_attempt,
        display_timings ->> 'proof_lease' AS proof_lease,
        display_timings ->> (display_timings ->> 'proof_lease') AS proof_source,
        {_toolchain_exact_sql} AS toolchain_exact,
        display_timings ->> 'deps_heap' AS deps_heap, display_timings ->> 'heap_key' AS heap_key,
-       display_timings ->> 'outputs' AS outputs,
+       display_timings ->> 'outputs' AS outputs, display_timings ->> 'scan_log' AS scan_log,
        CASE WHEN last_failure = 'memory' AND state IN ('waiting', 'ready', 'running')
             THEN display_timings ->> 'memory_retry' END AS memory_retry"""
 CHANGED_ACTIONS = sa.text(f"""
@@ -345,6 +384,12 @@ CHECK_KEY_STATE = sa.select(
 # ancestor went back to waiting (REVOKE_AHEAD) may be claimed ahead again once its unfinished parents run again.
 # One that published its outline counts as generation 0 too: its children start on the outline.
 
+LOCK_AHEAD_BATCH = (
+    sa.select(r.batch_ahead_cap, r.batch_max_heap_mb, r.batch_checkout)
+    .where(r.batch_id == sa.bindparam("id", type_=r.uuid), r.batch_state == "running")
+    .with_for_update(key_share=True)
+)
+
 # The live leases of :outlined, the attempt tokens whose actions published their outline (Coordinator.outlined).
 # Matched through the leases, by token, a lease that ended, by any path, names nothing, nor does a late report.
 OUTLINED_LEASES = (
@@ -550,21 +595,18 @@ async def count_waiting_ahead(conn: AsyncConnection, batch_id: UUID, outlined: l
 
 
 
-# Recount the parents not done of the running actions claimed ahead of :key that waited for one, returning the new
-# counts. REFRESH leaves running actions alone. :key's children are read once, by key, rather than per running
-# action claimed ahead, of which a batch may have 64.
-REFRESH_AHEAD_CHILDREN = sa.text("""
-UPDATE actions c SET remaining_deps = (
-    SELECT count(*) FROM edges e
-    WHERE e.batch_id = c.batch_id AND e.input_key = c.input_key AND (
-        SELECT p.state FROM actions p WHERE p.batch_id = e.batch_id AND p.input_key = e.parent_key
-    ) <> 'done'
-)
+# After LOCK_BUILT, a successful build accounts for one newly done edge per child.
+# Test state after key lookup to avoid a broad scan of a state-first partial index.
+_DECREMENT_CHILDREN = """
+UPDATE actions c SET remaining_deps = c.remaining_deps - 1
 WHERE c.batch_id = :batch_id AND c.input_key = ANY(ARRAY(
     SELECT input_key FROM edges WHERE batch_id = :batch_id AND parent_key = :key
-)) AND c.state = 'running' AND c.ahead = 'ahead' AND c.remaining_deps > 0
-RETURNING c.remaining_deps
-""")
+)) AND ({eligible}) IS TRUE
+"""
+DECREMENT_CHILDREN = sa.text(_DECREMENT_CHILDREN.format(eligible="c.state = 'waiting'"))
+DECREMENT_AHEAD_CHILDREN = sa.text(_DECREMENT_CHILDREN.format(
+    eligible="c.state = 'running' AND c.ahead = 'ahead' AND c.remaining_deps > 0",
+) + "RETURNING c.remaining_deps")
 
 
 # A retry or requeue revokes running ahead descendants without counting their attempts. A done ahead action
@@ -655,11 +697,17 @@ _PEER_ACTIONS = sa.select(
     r.action_batch == sa.any_(
         sa.func.array(sa.select(r.batch_id).where(r.batch_state == "running", r.batch_id != sa.bindparam("batch_id")).scalar_subquery())
     ),
-    r.action_class == "build",
-    r.action_state.in_(("waiting", "ready")),
 )
-PEERS = _PEER_ACTIONS.where(r.action_key == sa.bindparam("input_key"), r.action_spec == sa.bindparam("spec_sha256"))
-REVOKED_PEERS = _PEER_ACTIONS.where(sa.tuple_(r.action_key, r.action_spec).in_(sa.bindparam("keys", expanding=True)))
+_UNCLAIMED_BUILD = sa.and_(r.action_class == "build", r.action_state.in_(("waiting", "ready")))
+# The boolean test keeps PG17 from choosing a fleet-wide scan of the state-first partial index.
+PEERS = _PEER_ACTIONS.where(
+    _UNCLAIMED_BUILD.is_(True),
+    r.action_key == sa.bindparam("input_key"),
+    r.action_spec == sa.bindparam("spec_sha256"),
+)
+REVOKED_PEERS = _PEER_ACTIONS.where(
+    _UNCLAIMED_BUILD, sa.tuple_(r.action_key, r.action_spec).in_(sa.bindparam("keys", expanding=True)),
+)
 
 MAKE_READY = (
     r.actions.update()
@@ -679,12 +727,11 @@ MAKE_READY = (
 # Coordinator._finish_peers. An earlier local attempt's timings do not describe this completion.
 _peer_fields = (
     ("keys", "input_key"), ("logs", "log"), ("proof_attempts", "proof_attempt"),
-    ("heap_keys", "heap_key"), ("outputs", "outputs"), ("proof_receipts", "proof_receipt"),
+    ("heap_keys", "heap_key"), ("outputs", "outputs"), ("proof_receipts", "proof_receipt"), ("timings", "timings"),
 )
 _peer = sa.func.unnest(
     *(sa.bindparam(param, type_=sa.ARRAY(r.string)) for param, _ in _peer_fields)
 ).table_valued(*(column for _, column in _peer_fields)).render_derived().c
-_empty_display = sa.cast(sa.literal("{}", type_=r.string), postgresql.JSONB())
 _peer_receipt = sa.cast(_peer.proof_receipt, postgresql.JSONB())
 _peer_lease = sa.func.jsonb_extract_path_text(_peer_receipt, "lease", type_=r.string)
 _peer_source_display = sa.case(
@@ -703,9 +750,10 @@ FINISH_PEERS = (
         r.action_state.in_(("waiting", "ready")),
     )
     .values(
-        state="done", log_sha256=_peer.log, last_failure=None, failure_detail=None, display_log=None, timings=sa.null(),
+        state="done", log_sha256=_peer.log, last_failure=None, failure_detail=None, display_log=None,
+        timings=sa.cast(_peer.timings, postgresql.JSONB()),
         display_timings=sa.func.coalesce(r.action_display_timings, _empty_display)
-        .op("-")(postgresql.array(["proof_attempt", "proof_lease", "deps_heap", "heap_key", "outputs"], type_=r.string))
+        .op("-")(postgresql.array(["proof_attempt", "proof_lease", "deps_heap", "heap_key", "outputs", "scan_log"], type_=r.string))
         .op("||")(sa.func.jsonb_strip_nulls(sa.func.jsonb_build_object(
             "proof_attempt", _peer.proof_attempt, "heap_key", _peer.heap_key,
             "outputs", sa.cast(_peer.outputs, postgresql.JSONB()),
@@ -720,9 +768,10 @@ UPDATE actions SET
     log_sha256 = CASE WHEN CAST(:failed AS boolean) THEN COALESCE(:log, log_sha256) ELSE :log END,
     last_failure = :failure, failure_detail = :detail,
     timings = CAST(CAST(:timings AS text) AS jsonb), finished_at = now(), display_log = :log_inline,
-    display_timings = (coalesce(display_timings, '{}'::jsonb) - 'heap_key' - 'outputs') || jsonb_strip_nulls(
-        jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text),
-                           'outputs', CAST(:outputs AS jsonb)))
+    display_timings = (coalesce(CASE WHEN CAST(:failed AS boolean) AND :log IS NULL THEN display_timings
+                                     ELSE display_timings - 'scan_log' END, '{}'::jsonb) - 'heap_key' - 'outputs')
+        || jsonb_strip_nulls(jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text),
+                                                'outputs', CAST(:outputs AS jsonb), 'scan_log', CAST(:scan_log AS jsonb)))
 WHERE batch_id = :batch_id AND input_key = :input_key
 """)
 
@@ -730,11 +779,12 @@ KEEP_REVOKED_LOG = sa.text("""
 UPDATE actions SET log_sha256 = COALESCE(:log, log_sha256),
     display_log = CASE WHEN :log IS NULL THEN display_log END,
     timings = CASE WHEN state = 'cancelled' THEN CAST(CAST(:timings AS text) AS jsonb) ELSE timings END,
-    display_timings = CASE WHEN state = 'cancelled' THEN
-        (coalesce(CASE WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' END, '{}'::jsonb)
+    display_timings = coalesce(CASE WHEN state = 'cancelled' THEN
+        (coalesce(CASE WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' - 'scan_log' END, '{}'::jsonb)
             - 'heap_key')
         || jsonb_strip_nulls(jsonb_build_object('deps_heap', CAST(:deps_heap AS text), 'heap_key', CAST(:heap_key AS text)))
-        WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' END
+        WHEN :log IS NULL THEN display_timings ELSE display_timings - 'proof_attempt' - 'scan_log' END, '{}'::jsonb)
+        || jsonb_strip_nulls(jsonb_build_object('scan_log', CAST(:scan_log AS jsonb)))
 WHERE batch_id = :batch_id AND input_key = :input_key AND spec_sha256 = :spec
 """)
 
@@ -760,7 +810,7 @@ EXPIRE_LEASE = _ending_lease.where(r.lease_expiry <= sa.func.now())
 # Lock a built action :key of batch :batch_id and its children, in key order, returning nothing. A build's result holds
 # its batch only shared (see Coordinator.complete), so builds of one batch finish at once: each takes every action
 # row it writes in this one statement and in one order, so no two wait on each other, a child claimed ahead included.
-# Its parents' recount then runs once the child's other parents that finished meanwhile committed, and sees them done.
+# Concurrent completions then decrement the child's dependency count under the same row lock.
 # Keys read by edges_parent; each row probed by primary key, the batch hidden from the planner as in
 # CLAIM_AHEAD_ACTION, since a batch inserted since the last statistics would have it read the whole batch.
 LOCK_BUILT = sa.text("""

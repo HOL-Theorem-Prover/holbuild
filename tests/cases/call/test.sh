@@ -5,6 +5,7 @@ HOLBUILD_BIN=$1
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 
 # `holbuild call` runs a solver entry on the state a probe handle names and
 # writes each record it emits to a results file, whatever ends the call.
@@ -111,7 +112,11 @@ fun partial emit =
     val _ = write "$tmpdir/sending" ""
   in emit {checked = true, text = text} end
 fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
-  let
+  if arguments = "first-scan" then
+    (QUse.use "$tmpdir/observe-first.sml";
+     if QUse.hadError () then raise Fail "could not read saved printer count"
+     else emit {checked = true, text = "read saved printer count"})
+  else let
     val about = term_text (#2 statement) ^ " | " ^ String.concatWith "," (map goal_text goals)
     val _ = emit {checked = false, text = about}
   in
@@ -129,6 +134,14 @@ fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
       | "detached-helper" => detached_helper ()
       | "write" => write "files/data" "changed"
       | "limits" => emit {checked = false, text = HolbuildCall.limits () ^ " " ^ Int.toString (HolbuildCall.cores ())}
+      | "scan" =>
+          let
+            val {assumed = ["first"], skipped = ["between"]} = valOf (HolbuildCall.scan_provenance ())
+            val [{goal, focused = true}, {focused = false, ...}] = goals
+            val proof = Thm.CONJ (DB.fetch "Scan" "first") (DB.fetch "Parent" "parent")
+            val checked = null (Thm.hyp proof) andalso Term.aconv (Thm.concl proof) (#2 goal)
+            val _ = if null (#1 (Tag.dest_tag (Thm.tag proof))) then raise Fail "missing inherited oracle" else ()
+          in emit {checked = checked, text = "CONJ first ParentTheory.parent"} end
       | other => raise Fail ("unknown mode " ^ other)
   end
 end;

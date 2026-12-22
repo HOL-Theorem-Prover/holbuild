@@ -25,12 +25,13 @@ val store = OS.Path.concat (tmp, "probe-store");
 val family = "probe-republish";
 val publish_chain = Actions.checkpoint_publisher store family (HolbuildToolchain.base_state tc);
 val _ = Base.copy_binary heap (stem ^ ".save");
-val _ = Actions.publish_probe_point store family publish_chain {restored = [], deps_heap = SOME (stem ^ ".save")} (stem ^ ".point")
+val _ = Actions.publish_probe_point store family publish_chain (fn () => ())
+  {restored = [], deps_heap = SOME (stem ^ ".save")} (stem ^ ".point")
   ["continuation=false", "proof_timeout=none", "source_name_key=" ^ point];
 val _ = OS.FileSys.remove module_path;
 
 val handle_line = String.concatWith "\t" ["state=saved", "point=" ^ point, "gen=" ^ point];
-val _ = HolbuildRemoteCallState.publish (Cache.remote url) tc
+val _ = HolbuildRemoteCallState.publish false (Cache.remote url) tc
   {store = store, family = family, handles = [handle_line], stop = fn () => ()};
 val receiver = Cache.remote url;
 val restored = OS.Path.concat (tmp, "restored-probe-store");

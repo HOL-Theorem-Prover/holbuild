@@ -18,9 +18,9 @@ from email.message import Message
 from typing import IO, cast, override
 from uuid import UUID
 
-from remote_exec.call_work import CallClaim, ClaimTrace, FinishOutcome, FrameKind
+from remote_exec.call_work import CallClaim, ClaimTrace, FinishOutcome, FrameKind, PreparationUpdate
 from remote_exec.call_work import JsonValue as _JSON
-from remote_exec.formats import AheadParent, DepsHeapReport, FormatError, InlineBlob, WorkerKind
+from remote_exec.formats import AheadParent, DepsHeapReport, FormatError, InlineBlob, ProofSource, WorkerKind
 from remote_exec.membership import REFRESH_SECONDS, Membership
 from remote_exec.memory_shadow import StartSample
 
@@ -181,12 +181,19 @@ class _CallFrame:
 
 
 @dataclass(frozen=True)
+class _BuildScanFrame:
+    source: ProofSource
+    frame: _CallFrame
+
+
+@dataclass(frozen=True)
 class _CallFinish:
     outcome: FinishOutcome
     replayed: bool
     saved: bool
     phase_ms: dict[str, int] | None
     detail: str | None
+    preparation: PreparationUpdate | None
 
 
 @dataclass(frozen=True)
@@ -385,7 +392,7 @@ class Coordinator:
     def _post_json(
         self,
         path: str,
-        body: _WorkerReport | _HostReport | _Published | _CallFrame | _CallFinish | _PinQuery,
+        body: _WorkerReport | _HostReport | _Published | _CallFrame | _BuildScanFrame | _CallFinish | _PinQuery,
         timeout: float,
     ) -> _Reply:
         return self._post(path, json.dumps(body, default=vars).encode(), "application/json", timeout)
@@ -464,6 +471,43 @@ class Coordinator:
             case _:
                 raise FormatError("invalid call frame acknowledgement")
 
+    def build_frame(
+        self,
+        claim: Claim,
+        seq: int,
+        source: ProofSource,
+        kind: FrameKind,
+        content: bytes,
+        timeout: float,
+    ) -> int:
+        if claim.batch_id is None:
+            raise FormatError("scanning build claim has no batch")
+        reply = self._post_json(
+            f"/v1/build-work/{claim.batch_id}/{claim.attempt_token}/frames/{seq}",
+            _BuildScanFrame(source, _CallFrame(kind, b64encode(content).decode("ascii"))),
+            timeout,
+        )
+        if 400 <= reply.status < 500 and reply.status != 429:
+            return reply.status
+        if reply.status != 200:
+            raise RuntimeError(f"build frame answered HTTP {reply.status}")
+        match reply.body:
+            case {"cursor": int(cursor)} if type(cursor) is int and cursor > 0:
+                return reply.status
+            case _:
+                raise FormatError("invalid build frame acknowledgement")
+
+    def report_preparation(self, call_id: str, token: str, update: str, *, remaining: float | None = None) -> bool:
+        reply = self._post(
+            f"/v1/call-work/{call_id}/{token}/preparation",
+            update.encode(),
+            "application/json",
+            2 if remaining is None else min(2, remaining),
+        )
+        if reply.status in (204, 404, 409, 410):
+            return reply.status == 204
+        raise RuntimeError(f"preparation report answered HTTP {reply.status}")
+
     def finish_call(
         self,
         claim: CallClaim,
@@ -474,10 +518,11 @@ class Coordinator:
         saved: bool = False,
         phase_ms: dict[str, int] | None = None,
         detail: str | None = None,
+        preparation: PreparationUpdate | None = None,
     ) -> None:
         reply = self._post_json(
             f"/v1/call-work/{claim.call_id}/{claim.attempt_token}/finish",
-            _CallFinish(outcome, replayed, saved, phase_ms, detail),
+            _CallFinish(outcome, replayed, saved, phase_ms, detail, preparation),
             timeout,
         )
         if reply.status not in (200, 404):

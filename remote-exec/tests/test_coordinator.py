@@ -1172,24 +1172,37 @@ async def test_the_copies_of_a_build_are_done_by_a_release_and_no_claim_takes_on
     assert coordinator.peers_done == {}
 
 
-async def test_one_release_finishes_the_copies_of_several_builds_in_a_batch_each_with_its_own_log(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("second_status", "with_log"), [("built", True), ("built", False), ("cached", True)],
+    ids=["built", "built-without-log", "cached"],
+)
+async def test_one_release_finishes_peer_builds_with_only_execution_logs(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch,
+    second_status: str, with_log: bool,
 ) -> None:
     await submit(http, ["a"])
     first = await claim_named(http, "a")
-    await submit(http, ["b"])
+    second_batch = await submit(http, ["b"])
     second = await claim_named(http, "b")
     copy = await submit(http, ["a", "b", "c"], [("c", "a"), ("c", "b")])
     monkeypatch.setattr(coordinator, "request_release", lambda batch_id=None: None)
 
     cache.keys |= {ac_key("a"), ac_key("b")}
     assert (await complete(http, first, result("a", "built"))).status_code == 200
-    assert (await complete(http, second, result("b", "built").replace("a" * 64, "b" * 64))).status_code == 200
+    rebuilt = int(second_status == "built")
+    log_hash = "b" * 64
+    second_result = result("b", second_status, phase_ms=f"rebuilt:{rebuilt}", log=f"{log_hash} 12")
+    if not with_log:
+        second_result = second_result.replace(f"log={log_hash} 12\n", "")
+    assert (await complete(http, second, second_result)).status_code == 200
     assert await states(http, copy) == {"a": "ready", "b": "ready", "c": "waiting"}
     await coordinator.release(UUID(copy))
     assert await states(http, copy) == {"a": "done", "b": "done", "c": "ready"}
-    logs = {a["theory"]: a["log_sha256"] for a in (await batch(http, copy))["actions"]}
-    assert (logs["pkg:a"], logs["pkg:b"]) == ("a" * 64, "b" * 64)
+    actions = {a["theory"]: a for a in (await batch(http, copy))["actions"]}
+    assert actions["pkg:a"]["log_sha256"] == "a" * 64
+    assert actions["pkg:b"]["log_sha256"] == (log_hash if rebuilt and with_log else None)
+    assert actions["pkg:b"]["timings"] == {"rebuilt": rebuilt}
+    assert (await batch(http, second_batch))["actions"][0]["log_sha256"] == (log_hash if with_log else None)
 
 
 async def test_a_copy_with_another_spec_is_claimed_while_the_build_runs_and_not_done_by_it(
@@ -1822,11 +1835,13 @@ async def test_quarantined_hosts_workers_do_not_count_as_capacity(
     coordinator.report_host(make_host_report("warm", disk_free=1 << 30))
     assert (await coordinator.queue()).desired_burst_workers == 3
     coordinator.report_host(make_host_report("warm"))
+    assert (await coordinator.queue()).desired_burst_workers == 3
+    coordinator.report_host(make_host_report("warm", disk_free=100 << 30))
     coordinator.report_host(make_host_report("burst", disk_free=1 << 30))
     # The quarantined burst worker is replaced, on top of the demand.
     assert (await coordinator.queue()).desired_burst_workers == 2
     hosts = (await http.get("/v1/queue", headers=CLIENT)).json()["hosts"]
-    assert [(h["id"], h["quarantined"], h["disk_free"]) for h in hosts] == [("burst", "disk", 1 << 30), ("warm", None, None)]
+    assert [(h["id"], h["quarantined"], h["disk_free"]) for h in hosts] == [("burst", "disk", 1 << 30), ("warm", None, 100 << 30)]
 
 
 async def test_a_host_quarantined_mid_action_is_replaced_only_for_its_idle_workers(
@@ -2587,8 +2602,8 @@ async def test_a_disconnected_claim_after_the_ahead_batch_lock_leases_nothing(
     async def gone() -> bool:
         return disconnected
 
-    def before_execute(_: object, __: object, statement: str, *args: object) -> None:
-        if statement.startswith("SELECT ahead_cap, max_heap_mb") and "FOR NO KEY UPDATE" in statement:
+    def before_execute(_conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
+        if statement is sql.LOCK_AHEAD_BATCH:
             acquiring.set()
 
     def unexpected_lease(*args: Any, **kwargs: Any) -> None:
@@ -2599,7 +2614,7 @@ async def test_a_disconnected_claim_after_the_ahead_batch_lock_leases_nothing(
     async with asyncio.TaskGroup() as claims, contextlib.AsyncExitStack() as listener:
         async with coordinator.engine.begin() as blocker:
             await blocker.execute(sa.text("SELECT id FROM batches WHERE id = :id FOR NO KEY UPDATE"), {"id": batch_id})
-            listener.enter_context(sql_listener(engine, "before_cursor_execute", before_execute))
+            listener.enter_context(sql_listener(engine, "before_execute", before_execute))
             waiting = claims.create_task(coordinator.claim(["standard"], "w", 30, gone, ahead=True))
             await asyncio.wait_for(acquiring.wait(), 5)
             assert not waiting.done()
@@ -3592,19 +3607,117 @@ async def test_a_final_failure_without_a_log_gives_its_detail_in_the_batch_failu
     assert (action["last_failure"], action["log_sha256"], action["failure_detail"]) == ("spec-rejected", None, untrusted)
 
 
-async def test_missing_parent_in_the_batch_is_requeued(http: httpx.AsyncClient, cache: FakeCache) -> None:
+@pytest.mark.parametrize("parent_status", ["built", "cached"])
+@pytest.mark.parametrize("has_marker", [False, True])
+async def test_missing_parent_in_the_batch_is_requeued(
+    http: httpx.AsyncClient, cache: FakeCache, parent_status: str, has_marker: bool,
+) -> None:
     batch_id = await submit(http, ["a", "b"], [("b", "a")])
-    await build(http, cache, "a")
+    parent = await claim_named(http, "a")
+    cache.keys.add(ac_key("a"))
+    fields = {"phase_ms": f"rebuilt:{int(parent_status == 'built')}"} if has_marker else {}
+    parent_result = result("a", parent_status, **fields)
+    assert (await complete(http, parent, parent_result)).status_code == 200
     token = await claim_named(http, "b")
 
     cache.keys.discard(ac_key("a"))  # evicted after the readiness check
     record = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
     assert (await complete(http, token, record)).status_code == 200
     assert await states(http, batch_id) == {"a": "ready", "b": "waiting"}
+    requeued = next(a for a in (await batch(http, batch_id))["actions"] if a["theory"] == "pkg:a")
+    assert requeued["log_sha256"] is None
+    assert requeued["previous_execution_log_sha256"] == ("a" * 64 if parent_status == "built" else None)
 
-    await build(http, cache, "a")
+    parent = await claim_named(http, "a")
+    cache.keys.add(ac_key("a"))
+    journal = result("a", "cached", phase_ms="rebuilt:0", log=f"{'d' * 64} 12")
+    assert (await complete(http, parent, journal)).status_code == 200
     await build(http, cache, "b")
-    assert (await batch(http, batch_id))["state"] == "done"
+    snapshot = await batch(http, batch_id)
+    assert snapshot["state"] == "done"
+    retried = next(action for action in snapshot["actions"] if action["theory"] == "pkg:a")
+    assert retried["log_sha256"] == "d" * 64
+    assert retried["previous_execution_log_sha256"] == ("a" * 64 if parent_status == "built" else None)
+
+
+@pytest.mark.parametrize("expire_retry", [False, True])
+async def test_hashless_worker_failure_after_requeue_does_not_report_the_success_log(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, expire_retry: bool,
+) -> None:
+    batch_id = await submit(http, ["a", "b"], [("b", "a")])
+    await build(http, cache, "a")
+    child = await claim_named(http, "b")
+    cache.keys.discard(ac_key("a"))
+    miss = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
+    assert (await complete(http, child, miss)).status_code == 200
+
+    if expire_retry:
+        await claim_named(http, "a")
+        await backdate_leases(coordinator.engine)
+        await coordinator.sweep()
+        [action, _] = (await batch(http, batch_id))["actions"]
+        assert (action["state"], action["last_failure"]) == ("ready", "lease expired")
+
+    parent = await claim_named(http, "a")
+    failed = result("a", "failed", "proof", phase_ms="rebuilt:0", detail="log upload failed")
+    assert (await complete(http, parent, failed)).status_code == 200
+    [action, _] = (await batch(http, batch_id))["actions"]
+    assert (action["state"], action["last_failure"]) == ("failed", "proof")
+    assert action["log_sha256"] is None
+    assert action["previous_execution_log_sha256"] == "a" * 64
+
+
+async def test_requeuing_a_hashless_rebuild_supersedes_the_previous_log(
+    http: httpx.AsyncClient, cache: FakeCache,
+) -> None:
+    batch_id = await submit(http, ["a", "b"], [("b", "a")])
+    miss = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
+    for built in (result("a", "built", phase_ms="rebuilt:1"),
+                  result("a", "built", detail="log upload failed")):
+        parent = await claim_named(http, "a")
+        cache.keys.add(ac_key("a"))
+        assert (await complete(http, parent, built)).status_code == 200
+        child = await claim_named(http, "b")
+        cache.keys.discard(ac_key("a"))
+        assert (await complete(http, child, miss)).status_code == 200
+
+    [parent_state, _] = (await batch(http, batch_id))["actions"]
+    assert parent_state["state"] == "ready"
+    assert parent_state["previous_execution_log_sha256"] is None
+    assert parent_state["previous_execution_log_missing"] is True
+
+    parent = await claim_named(http, "a")
+    cache.keys.add(ac_key("a"))
+    assert (await complete(http, parent, result("a", "cached", phase_ms="rebuilt:0"))).status_code == 200
+    await build(http, cache, "b")
+    [parent_state, _] = (await batch(http, batch_id))["actions"]
+    assert parent_state["state"] == "done"
+    assert parent_state["previous_execution_log_sha256"] is None
+    assert parent_state["previous_execution_log_missing"] is True
+
+
+async def test_requeued_parent_with_expired_leases_preserves_execution_receipt(
+    http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator,
+) -> None:
+    batch_id = await submit(http, ["a", "b"], [("b", "a")])
+    parent = await claim_named(http, "a")
+    cache.keys.add(ac_key("a"))
+    assert (await complete(http, parent, result("a", "built", phase_ms="rebuilt:1"))).status_code == 200
+    child = await claim_named(http, "b")
+    cache.keys.discard(ac_key("a"))
+    miss = result("b", "failed", "input-missing", missing=f"theory {input_key('a')}")
+    assert (await complete(http, child, miss)).status_code == 200
+
+    for _ in range(2):
+        await claim_named(http, "a")
+        await backdate_leases(coordinator.engine)
+        await coordinator.sweep()
+
+    [action, _] = (await batch(http, batch_id))["actions"]
+    assert (action["state"], action["last_failure"]) == ("failed", "lease expired 3 times")
+    assert action["log_sha256"] is None
+    assert action["timings"]["rebuilt"] == 1
+    assert action["previous_execution_log_sha256"] == "a" * 64
 
 
 async def test_a_parent_missing_again_once_requeued_costs_the_next_child_no_attempt(
@@ -3810,6 +3923,31 @@ async def test_a_batch_failed_for_resubmission_leaves_out_what_a_failed_action_f
     assert status["failure"] == f"resubmit: pkg:a is still missing theory {input_key('z')} after 3 attempts"
 
 
+async def test_resubmission_keeps_execution_logs_and_excludes_late_cache_hit_logs(
+    http: httpx.AsyncClient, cache: FakeCache,
+) -> None:
+    batch_id = await submit(http, ["a", "b", "c"])
+    held: dict[str, str] = {}
+    token = await take_claim(http, held, "b")
+    assert (await complete(http, token, result("b", "failed", "publish"))).status_code == 200
+    cached = await take_claim(http, held, "b")
+    interrupted = await take_claim(http, held, "c")
+    missing = result("a", "failed", "input-missing", missing=f"theory {input_key('outside')}")
+    for _ in range(3):
+        token = await take_claim(http, held, "a")
+        assert (await complete(http, token, missing)).status_code == 200
+    assert (await batch(http, batch_id))["failure"].startswith("resubmit:")
+    assert await states(http, batch_id) == {"a": "failed", "b": "cancelled", "c": "cancelled"}
+
+    cache.keys.add(ac_key("b"))
+    journal = result("b", "cached", phase_ms="rebuilt:0", log=f"{'b' * 64} 12")
+    stopped = result("c", "failed", "unavailable", phase_ms="rebuilt:0", log=f"{'c' * 64} 12")
+    assert (await complete(http, cached, journal)).status_code == 200
+    assert (await complete(http, interrupted, stopped)).status_code == 200
+    logs = {a["theory"]: a["log_sha256"] for a in (await batch(http, batch_id))["actions"]}
+    assert (logs["pkg:b"], logs["pkg:c"]) == ("a" * 64, "c" * 64)
+
+
 async def test_a_batch_failed_for_resubmission_names_what_the_last_attempt_found_missing(
     http: httpx.AsyncClient,
 ) -> None:
@@ -3860,17 +3998,26 @@ async def test_a_rebuilt_theory_still_missing_fails_the_batch_naming_its_key(
     assert status["failure"] == f"resubmit: pkg:b is still missing pkg:a (theory {input_key('a')}) after 3 attempts"
 
 
+@pytest.mark.parametrize("last_status", ["built", "cached"])
 async def test_a_theory_never_in_the_cache_after_it_built_fails_the_batch_naming_its_key(
-    http: httpx.AsyncClient,
+    http: httpx.AsyncClient, last_status: str,
 ) -> None:
     batch_id = await submit(http, ["a", "b"], [("b", "a")])
-    for _ in range(3):
+    for _ in range(2):
         token = await claim_named(http, "a")
-        assert (await complete(http, token, result("a", "built"))).status_code == 200
+        assert (await complete(http, token, result("a", "built", phase_ms="rebuilt:1"))).status_code == 200
+    token = await claim_named(http, "a")
+    last = result("a", last_status, phase_ms=f"rebuilt:{int(last_status == 'built')}", log=f"{'b' * 64} 12")
+    assert (await complete(http, token, last)).status_code == 200
 
     status = await batch(http, batch_id)
     assert status["state"] == "failed"
     assert status["failure"] == f"resubmit: pkg:a (theory {input_key('a')}) is not in the cache after it built"
+    [parent, _] = status["actions"]
+    assert (parent["state"], parent["last_failure"]) == ("failed", None)
+    assert (parent["log_sha256"], parent["previous_execution_log_sha256"]) == (
+        ("b" * 64, "b" * 64) if last_status == "built" else (None, "a" * 64)
+    )
 
 
 async def test_cancel_revokes_leases_and_stops_claims(http: httpx.AsyncClient) -> None:
@@ -4189,7 +4336,8 @@ async def test_batch_status_shows_each_actions_phase_timings_and_memory_peaks(ht
     response = await http.get(f"/v1/batches/{batch_id}", headers=CLIENT)
     timings = {a["theory"].removeprefix("pkg:"): a["timings"] for a in response.json()["actions"]}
     assert timings == {
-        "a": {"hydrate": 812, "hol": 1500, "wall": 10, "peak-rss-mb": 900, "anon-cap-mb": 24288, "peak-anon-mb": 1100},
+        "a": {"hydrate": 812, "hol": 1500, "wall": 10, "peak-rss-mb": 900, "anon-cap-mb": 24288, "peak-anon-mb": 1100,
+              "rebuilt": 1},
         "b": None,
     }
 
@@ -5349,7 +5497,7 @@ async def test_a_failed_run_without_a_log_gives_its_detail_in_events(http: httpx
 async def test_a_failure_without_a_log_keeps_the_log_of_an_earlier_attempt(http: httpx.AsyncClient) -> None:
     batch_id = await submit(http, ["a"])
     token = await claim_named(http, "a")
-    assert (await complete(http, token, result("a", "failed", "memory"))).status_code == 200
+    assert (await complete(http, token, result("a", "failed", "memory", scan_log="3 7"))).status_code == 200
     token = await claim_named(http, "a", tier="high")
     draining = "the worker drained before exec-action finished"
     assert (await complete(http, token, result("a", "failed", "unavailable", detail=draining))).status_code == 200
@@ -5357,12 +5505,14 @@ async def test_a_failure_without_a_log_keeps_the_log_of_an_earlier_attempt(http:
     assert (action["state"], action["last_failure"], action["failure_detail"], action["log_sha256"]) == (
         "ready", "unavailable", draining, "a" * 64
     )
+    assert action["scan_log"] == {"primary_end": 3, "trailer_start": 7}
     # A success's log, or its lack of one, replaces it.
     token = await claim_named(http, "a", tier="high")
     built = f"holbuild-action-result-v1\nspec={spec('a')}\ninput-key={input_key('a')}\nstatus=built\nwall-ms=10\n"
     assert (await complete(http, token, built)).status_code == 200
     action = (await batch(http, batch_id))["actions"][0]
     assert (action["state"], action["last_failure"], action["log_sha256"]) == ("done", None, None)
+    assert "scan_log" not in action
 
 
 async def test_expired_run_attempt_fails_only_its_action(http: httpx.AsyncClient, coordinator: Coordinator) -> None:
@@ -5779,3 +5929,20 @@ async def test_a_request_that_raised_counts_as_a_500() -> None:
     with pytest.raises(RuntimeError):
         await CountResponses(failing, counts)({"type": "http", "method": "GET"}, None, None)  # type: ignore[arg-type]
     assert counts == {("GET", "-", 500): 1}
+
+
+async def test_scan_log_receipt_is_retained_with_the_failed_action(http: httpx.AsyncClient) -> None:
+    batch_id = await submit(http, ["a"])
+    token = await claim_named(http, "a")
+    assert (await complete(http, token, result("a", "failed", "proof", scan_log="3 7"))).status_code == 200
+    action = (await batch(http, batch_id))["actions"][0]
+    assert action["scan_log"] == {"primary_end": 3, "trailer_start": 7}
+    async with http.stream("GET", f"/v1/batches/{batch_id}/events", headers=CLIENT) as response:
+        events = [json.loads(line) async for line in response.aiter_lines() if line]
+    assert events[0]["scan_log"] == action["scan_log"]
+
+
+@pytest.mark.parametrize("bounds", ["-1 2", "8 7", "3 12", "0", "word 7"])
+def test_invalid_scan_log_receipt(bounds: str) -> None:
+    with pytest.raises(FormatError):
+        parse_result(result("a", "failed", "proof", scan_log=bounds))

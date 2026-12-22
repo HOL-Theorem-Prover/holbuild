@@ -583,9 +583,36 @@ Ancestors bool
 val _ = save_thm ("finding_thm", ASSUME boolSyntax.T);
 SML
 before=$(posts)
-check_case finding 1 --with-fingerprints FindingTheory:finding_thm
+for index in {1..32}; do
+  write_action_theorem "$project" "UnselectedCheckFixture$index" bool unused_thm 'simp[]'
+done
+selectors=()
+for _ in {1..64}; do
+  selectors+=(CTheory:c_thm)
+done
+check_case finding 1 --with-fingerprints "${selectors[@]}" FindingTheory:finding_thm
 [[ $(posts) == "$((before + 2))" ]]
 require_grep 'undischarged hypotheses' "$tmpdir/finding.fleet.out"
+
+# Both uploads should fit even when the project inventory grows independently of the selectors.
+batches=$(python3 - "$tmpdir/finding.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as record:
+    batches = json.load(record)["fleet_batches"]
+assert len(batches) == 2, batches
+print(*batches, sep="\n")
+PY
+)
+while IFS= read -r batch; do
+  spec=$(awk '$1 == "action" {print $4}' "$state/$batch.batch")
+  script_size=$(awk '$1 == "script" {print $3}' "$remote_root/cas/$spec")
+  if [[ -z "$script_size" || "$script_size" -ge 32768 ]]; then
+    echo "Fingerprint check uploaded an oversized script: ${script_size:-unknown} bytes" >&2
+    exit 1
+  fi
+done <<< "$batches"
 check_case missing-thm 1 --with-fingerprints CTheory:missing
 require_grep 'theorem not found: CTheory.missing' "$tmpdir/missing-thm.fleet.err"
 

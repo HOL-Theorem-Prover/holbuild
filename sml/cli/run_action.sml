@@ -216,7 +216,8 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
                     (if priority = 0 then [] else ["priority=" ^ Int.toString priority]) @
                     (if streams then [] else ["join=true"]) @
                     (case preferred_host of SOME host => ["preferred_host=" ^ host] | NONE => [])
-        fun on_change (key, state, failure, log, _) = states := Redblackmap.insert (!states, key, (state, failure, log))
+        fun on_change ({key, state, failure, log, ...} : HolbuildRemoteExec.action_change) =
+          states := Redblackmap.insert (!states, key, (state, failure, log))
       in
         (* A run never runs here, so an unreachable coordinator is waited for. *)
         case HolbuildRemoteExec.submit_with_query true url query (#maxheap tc) NONE NONE batch of
@@ -226,7 +227,7 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
               let
                 val _ = if report then HolbuildStatus.message_stderr ("holbuild: remote batch " ^ batch_id ^ "\n") else ()
                 val batch = "batch " ^ batch_id
-                val (outcome, _) = HolbuildRemoteExec.follow_reporting report url batch_id on_change
+                val (outcome, _) = HolbuildRemoteExec.follow report NONE (fn _ => true) url batch_id on_change
               in
                 case outcome of
                     HolbuildRemoteExec.Done => ()
@@ -234,12 +235,12 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
                       (batch_deadline := String.isPrefix "failed: deadline:" reason;
                        stopped := SOME (batch ^ " " ^ reason, true))
                   | HolbuildRemoteExec.Cancelled _ => stopped := SOME (batch ^ " cancelled", false)
-                  | HolbuildRemoteExec.Unfollowable reason =>
+                  | HolbuildRemoteExec.Unfollowable (reason, _) =>
                       stopped := SOME (batch ^ " " ^ reason ^
                                        (if HolbuildRemoteExec.cancel url batch_id then ", cancelled the batch"
                                         else ""),
                                        true)
-                  | HolbuildRemoteExec.Unreachable reason =>
+                  | HolbuildRemoteExec.Unreachable (reason, _) =>
                       stopped := SOME (reason ^ "; " ^ batch ^ " is left running", true)
               end)
       end

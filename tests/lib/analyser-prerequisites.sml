@@ -9,6 +9,8 @@ end;
 val () = List.app use
   ["sml/sml_dependency_scan.sml",
    "sml/core/stat_cache.sml",
+   "sml/core/loader_witness.sml",
+   "sml/cache/toolchain_probe_cache.sml",
    "sml/cache/hol_toolchain_config.sml",
    "sml/cache/builtin_manifests.sml",
    "sml/cache/hol_source_manifest.sml",

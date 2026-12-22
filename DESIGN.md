@@ -511,10 +511,13 @@ nodes. Separate holbuild processes must not concurrently mutate the same project
 `.holbuild/`; build and heap commands take a coarse project write lock with an
 owner file for diagnostics. If the lock owner is on the same host and its recorded
 process no longer exists, holbuild removes the stale lock and retries. The machine
-commands (`plan --json` and `run-theory`) instead hold that lock shared, so several
+commands that use a checkout (`plan --json` without `--base-slice` and
+`run-theory`) hold that lock shared, so several
 can run against one checkout while no build does. They plan one at a time under a
 planner lock, run each theory under its own lock and claim extra outputs under the
-registry lock. `run-theory` runs offline: its
+registry lock. `plan --json --base-slice` reads the supplied snapshot without
+taking either project lock and requires the snapshot to stay stable while it
+runs. `run-theory` runs offline: its
 dependencies come from the checkout and the local cache only. The default
 job count may come from local config or CPU detection because HOL/PolyML heaps can
 be memory-heavy and path-sensitive artifact installs need conservative discipline.
@@ -1139,8 +1142,12 @@ so the next rebuild starts from the later failure; one that fails at the
 restored step leaves the checkpoint alone. The resumed process runs in the heap
 it loaded from that checkpoint, so the new heap is saved one level up Poly's
 hierarchy, as a child of the loaded heap's parent: it replaces the loaded heap
-in the hierarchy and leaves the parent as it is. Poly read the loaded heap
-whole, so its file can go. The new checkpoint's files are written under a
+in the hierarchy and leaves the parent as it is. A standalone failed prefix
+directly on `hol.state` is retained at a companion path when a hard link can
+be made. The first advance saves a child pointing at that original prefix and
+later advances replace only the child. With an explicit probe depth or an
+unavailable hard link the advance uses the ordinary sibling save.
+The new checkpoint's files are written under a
 temporary name and renamed into place once all of them are complete, so a
 process killed mid-save leaves the old checkpoint usable; only the few renames
 that install the new one can leave neither. A heap's header names

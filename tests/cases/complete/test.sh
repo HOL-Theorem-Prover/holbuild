@@ -96,13 +96,21 @@ expect no-project
 complete "$outside" plan-timeout plan --tactic-timeout ""
 expect plan-timeout none
 complete "$outside" plan-handoff plan --plan
-expect plan-handoff --plan-out
+expect plan-handoff --plan-deps-delta-out --plan-deps-out --plan-out
+complete "$outside" plan-slice plan --base
+expect plan-slice --base-plan-deps-delta --base-slice
+complete "$outside" plan-load-index plan --load-
+expect plan-load-index --load-index-out
 complete "$outside" run-theory-keys run-theory --input
 expect run-theory-keys --input-key
 complete "$outside" run-theory-control run-theory --control
 expect run-theory-control --control-fd
 complete "$outside" run-theory-late-parent run-theory --late
 expect run-theory-late-parent --late-parent
+complete "$outside" run-theory-deps run-theory --plan-deps
+expect run-theory-deps --plan-deps --plan-deps-delta --plan-deps-key
+complete "$outside" run-theory-cold-cone run-theory --cone-index-dir cones --write-cone-index --plan-deps
+expect run-theory-cold-cone --plan-deps --plan-deps-delta --plan-deps-key
 
 complete "$outside" call-target-option call --dry
 expect call-target-option --dry-run

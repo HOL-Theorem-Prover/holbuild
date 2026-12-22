@@ -11,10 +11,11 @@ fun run error_message maxheap jobs args =
     val cone_records = ref false
     val deps_heap_only = ref false
     val inline_log = ref false
+    val scan_frames = ref false
     val args = split_switches
       [("--sweep-only", sweep_only), ("--pipeline", pipeline), ("--last-host", last_host),
        ("--answer-before-upload", answer_before_upload), ("--share-deps-heap", deps_heap_only),
-       ("--cone-records", cone_records), ("--inline-log", inline_log)] args
+       ("--cone-records", cone_records), ("--inline-log", inline_log), ("--scan-frames", scan_frames)] args
     val ahead_parents = ref []
     val checkout = ref (NONE : string option)
     fun add_ahead_parent text =
@@ -96,7 +97,7 @@ fun run error_message maxheap jobs args =
       (HolbuildRemoteCacheConfig.setup_client ();
        HolbuildBuildExecWorkerAction.exec_action
          {spec_sha256 = spec, spec_file = !spec_file, blob_files = !blob_files, result_file = !result,
-          inline_log = !inline_log, cache_cap = cache_cap, share_heaps = !share,
+          inline_log = !inline_log, scan_frames = !scan_frames, cache_cap = cache_cap, share_heaps = !share,
           deps_heap_only = !deps_heap_only,
           toolchain = toolchain, ahead_parents = rev (!ahead_parents), pipeline = !pipeline,
           last_host = !last_host, checkout = !checkout, answer_before_upload = !answer_before_upload,

@@ -81,6 +81,28 @@ expect_failure upload 'offline: cannot upload action specs' \
   run_intercepted --offline action-spec --upload
 no_requests
 
+# A project with only its HOL pin can report the reserved toolchain path
+# offline even before anything has been installed in the cache.
+mkdir "$tmpdir/context-project" "$tmpdir/context-cache"
+{
+  write_schema2_prelude
+  printf '[project]\nname = "offline-context"\n'
+} > "$tmpdir/context-project/holproject.toml"
+(
+  cd "$tmpdir/context-project"
+  export HOLBUILD_CACHE=$tmpdir/context-cache
+  run_intercepted --offline context > "$tmpdir/cold-context"
+  require_grep "^package-root: hol $HOLBUILD_CACHE/hol-toolchains/[0-9a-f]\{64\}/hol$" "$tmpdir/cold-context"
+  if [[ -n $(find "$HOLBUILD_CACHE" -mindepth 1 -print -quit) ]]; then
+    echo "offline context wrote to an empty cache:" >&2
+    find "$HOLBUILD_CACHE" -mindepth 1 >&2
+    exit 1
+  fi
+  no_requests
+  run_intercepted context > "$tmpdir/online-context"
+  cmp "$tmpdir/cold-context" "$tmpdir/online-context"
+)
+
 # Dependency materialization, including a mirror whose commit is already warm.
 mkdir "$tmpdir/dep" "$tmpdir/project"
 write_schema2_prelude > "$tmpdir/dep/holproject.toml"
@@ -315,7 +337,7 @@ val _ = assert "curl CLI"
        HolbuildCacheBackend.Corrupt message => String.isSubstring "offline" message
      | _ => false);
 val _ = denied "submit" (fn () => ignore (HolbuildRemoteExec.submit false url NONE "batch"));
-val _ = denied "follow" (fn () => ignore (HolbuildRemoteExec.follow url "batch" (fn _ => ())));
+val _ = denied "follow" (fn () => ignore (HolbuildRemoteExec.follow true NONE (fn _ => true) url "batch" ignore));
 val _ = denied "cancel" (fn () => ignore (HolbuildRemoteExec.cancel url "batch"));
 val _ = denied "restore" (fn () => ignore (HolbuildHolSharedCache.restore_entry "missing"));
 val missing = ((ignore (HolbuildGitCache.verify_commit (tmp ^ "/promisor") revision); false)

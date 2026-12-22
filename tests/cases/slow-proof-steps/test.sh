@@ -61,6 +61,15 @@ if [[ $url == */cas/000* ]]; then
   echo 'curl: (22) The requested URL returned error: 404' >&2
   exit 22
 fi
+if [[ $url == */cas/333* ]]; then
+  printf 'holbuild: cone journal\n' > "$out"
+  exit 0
+fi
+if [[ $url == */cas/444* ]]; then
+  printf '%s\n' 'holbuild slow-proof-steps v1 coverage=executed limit_ms=1000.000' \
+    $'holbuild slow-proof-step\tslow_failure\t0\tstep\tfailed\t1001.000\t1000.000\tslow_tac' > "$out"
+  exit 0
+fi
 cp "$HOLBUILD_TEST_STEP_LOG" "$out"
 SH
 chmod +x "$tmpdir/bin/curl"
@@ -69,7 +78,8 @@ import json
 import sys
 actions = [dict(theory=name, input_key=name, log_sha256=sha)
            for name, sha in (("before", "1" * 64), ("missing", "0" * 64),
-                             ("cached", None), ("after", "2" * 64))]
+                             ("cached", None), ("after", "2" * 64),
+                             ("failed-without-log", "1" * 64))]
 with open(sys.argv[1], "w") as output:
     json.dump(dict(state="done", actions=actions), output)
 PY
@@ -80,4 +90,74 @@ require_grep '^before@before' "$tmpdir/fetched.tsv"
 require_grep '^after@after' "$tmpdir/fetched.tsv"
 require_grep 'timings unavailable: missing@missing (curl exited 22:' "$tmpdir/fetched-coverage.log"
 require_grep 'timings unavailable: cached@cached' "$tmpdir/fetched-coverage.log"
-require_grep '2/4 logs instrumented' "$tmpdir/fetched-coverage.log"
+require_grep '3/5 logs instrumented' "$tmpdir/fetched-coverage.log"
+
+cat > "$tmpdir/batch-retry.json" <<'JSON'
+{"state":"done","actions":[
+  {"theory":"before","input_key":"before","state":"done","timings":{"rebuilt":1},"log_sha256":null},
+  {"theory":"after","input_key":"after","state":"done","timings":{"rebuilt":0},"log_sha256":"3333333333333333333333333333333333333333333333333333333333333333"},
+  {"theory":"failed-without-log","input_key":"failed-without-log","state":"failed","last_failure":null,"timings":{"rebuilt":0},"log_sha256":"3333333333333333333333333333333333333333333333333333333333333333"},
+  {"theory":"reattached","input_key":"reattached","state":"done","timings":{"rebuilt":0},"log_sha256":"3333333333333333333333333333333333333333333333333333333333333333","previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+  {"theory":"legacy","input_key":"legacy","state":"done","previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}
+]}
+JSON
+PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
+  --batch "$tmpdir/batch-fetch.json" --batch "$tmpdir/batch-retry.json" --cache-url https://unused.example.org \
+  > "$tmpdir/retry.tsv" 2> "$tmpdir/retry-coverage.log"
+require_no_grep '^before@before' "$tmpdir/retry.tsv"
+require_grep '^after@after' "$tmpdir/retry.tsv"
+require_grep $'^failed-without-log@failed-without-log\tslow_success\t' "$tmpdir/retry.tsv"
+require_grep '^reattached@reattached' "$tmpdir/retry.tsv"
+require_grep $'^legacy@legacy\tslow_success\t' "$tmpdir/retry.tsv"
+require_grep '^timings unavailable: before@before' "$tmpdir/retry-coverage.log"
+
+cat > "$tmpdir/batch-failed.json" <<'JSON'
+{"state":"failed","actions":[
+  {"theory":"new-failure","input_key":"new-failure","state":"failed","last_failure":"proof","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444"},
+  {"theory":"after","input_key":"after","state":"failed","last_failure":"tactic-timeout","timings":{"rebuilt":0},"log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+  {"theory":"failed-without-log","input_key":"failed-without-log","state":"failed","last_failure":"proof","timings":{"rebuilt":0},"log_sha256":null},
+  {"theory":"before","input_key":"before","state":"done","timings":{"rebuilt":0},"log_sha256":null,"previous_execution_log_missing":true},
+  {"theory":"evicted","input_key":"evicted","state":"failed","last_failure":null,"timings":{"rebuilt":0},"log_sha256":null,"previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+  {"theory":"expired","input_key":"expired","state":"failed","last_failure":"lease expired 3 times","log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+  {"theory":"expired-hashless","input_key":"expired-hashless","state":"failed","last_failure":"lease expired 3 times","log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_missing":true}
+]}
+JSON
+PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
+  --batch "$tmpdir/batch-fetch.json" --batch "$tmpdir/batch-failed.json" --cache-url https://unused.example.org \
+  > "$tmpdir/failed.tsv" 2> "$tmpdir/failed-coverage.log"
+require_grep $'^new-failure@new-failure\tslow_failure\t0\tstep\tfailed\t' "$tmpdir/failed.tsv"
+require_grep $'^after@after\tslow_failure\t0\tstep\tfailed\t' "$tmpdir/failed.tsv"
+require_no_grep $'^after@after\tslow_success\t' "$tmpdir/failed.tsv"
+require_no_grep '^before@before' "$tmpdir/failed.tsv"
+require_no_grep '^failed-without-log@failed-without-log' "$tmpdir/failed.tsv"
+require_grep '^timings unavailable: failed-without-log@failed-without-log' "$tmpdir/failed-coverage.log"
+require_grep $'^evicted@evicted\tslow_success\t' "$tmpdir/failed.tsv"
+require_grep $'^expired@expired\tslow_success\t' "$tmpdir/failed.tsv"
+require_no_grep '^expired-hashless@expired-hashless' "$tmpdir/failed.tsv"
+require_grep '^timings unavailable: expired-hashless@expired-hashless' "$tmpdir/failed-coverage.log"
+
+cat > "$tmpdir/batch-cancelled.json" <<'JSON'
+{"state":"cancelled","actions":[
+  {"theory":"after","input_key":"after","state":"cancelled","last_failure":"deadline","log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+  {"theory":"history-only","input_key":"history-only","state":"cancelled","previous_execution_log_sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+  {"theory":"before","input_key":"before","state":"cancelled","log_sha256":"4444444444444444444444444444444444444444444444444444444444444444","previous_execution_log_missing":true},
+  {"theory":"failed-without-log","input_key":"failed-without-log","state":"cancelled","last_failure":"deadline","log_sha256":"4444444444444444444444444444444444444444444444444444444444444444"},
+  {"theory":"stopped","input_key":"stopped","state":"cancelled","log_sha256":"4444444444444444444444444444444444444444444444444444444444444444"}
+]}
+JSON
+PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
+  --batch "$tmpdir/batch-fetch.json" --batch "$tmpdir/batch-cancelled.json" --cache-url https://unused.example.org \
+  > "$tmpdir/cancelled.tsv" 2> "$tmpdir/cancelled-coverage.log"
+require_grep $'^after@after\tslow_success\t' "$tmpdir/cancelled.tsv"
+require_no_grep $'^after@after\tslow_failure\t' "$tmpdir/cancelled.tsv"
+require_grep $'^history-only@history-only\tslow_success\t' "$tmpdir/cancelled.tsv"
+require_no_grep '^before@before' "$tmpdir/cancelled.tsv"
+require_grep '^timings unavailable: before@before' "$tmpdir/cancelled-coverage.log"
+require_grep $'^stopped@stopped\tslow_failure\t0\tstep\tfailed\t' "$tmpdir/cancelled.tsv"
+require_grep $'^failed-without-log@failed-without-log\tslow_success\t' "$tmpdir/cancelled.tsv"
+
+PATH="$tmpdir/bin:$PATH" HOLBUILD_TEST_STEP_LOG="$log" python3 "$collector" \
+  --batch "$tmpdir/batch-failed.json" --batch "$tmpdir/batch-cancelled.json" --cache-url https://unused.example.org \
+  > "$tmpdir/missing.tsv" 2> "$tmpdir/missing-coverage.log"
+require_no_grep '^failed-without-log@failed-without-log' "$tmpdir/missing.tsv"
+require_grep '^timings unavailable: failed-without-log@failed-without-log' "$tmpdir/missing-coverage.log"

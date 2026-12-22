@@ -34,7 +34,7 @@ depends_on = ["remote_exec.formats"]
 
 [[interfaces]]
 from = ["remote_exec.call_work"]
-expose = ["CALL_DETAIL_LIMIT", "CallClaim", "ClaimTrace", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
+expose = ["CALL_DETAIL_LIMIT", "CallClaim", "ClaimTrace", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue", "PreparationReceipt", "PreparationState", "PreparationUpdate", "PreparedState"]
 
 [[modules]]
 path = "remote_exec.membership"
@@ -47,11 +47,11 @@ expose = ["cache_discovery_token"]
 
 [[interfaces]]
 from = ["remote_exec.cache"]
-expose = ["blob_key", "cache_nodes", "node_identity", "preferred_identities", "ranked_nodes"]
+expose = ["cache_nodes", "node_identity", "preferred_identities", "ranked_nodes"]
 
 [[interfaces]]
 from = ["remote_exec.formats"]
-expose = ["AheadParent", "Batch", "DISK_FLOOR", "DepsHeapReport", "FormatError", "InlineBlob", "MAX_HOST_RANK", "MAX_PG_INT", "PHASE_FIELDS", "POST_RESULT_SECONDS", "PROCESS_STOP_GRACE_SECONDS", "ProofSource", "Result", "RunOutput", "SHA256", "TheoryOutputs", "WorkerKind", "action_cache_key", "parse_batch", "parse_deps_heap_report", "parse_result", "sanitize_detail"]
+expose = ["AheadParent", "Batch", "DISK_FLOOR", "DepsHeapReport", "FormatError", "InlineBlob", "MAX_HOST_RANK", "MAX_PG_INT", "PHASE_FIELDS", "POST_RESULT_SECONDS", "PROCESS_STOP_GRACE_SECONDS", "ProofSource", "Result", "RunOutput", "SHA256", "ScanLog", "TheoryOutputs", "WorkerKind", "action_cache_key", "parse_batch", "parse_deps_heap_report", "parse_result", "sanitize_detail"]
 
 [[interfaces]]
 from = ["remote_exec.membership"]
@@ -59,7 +59,7 @@ expose = ["Membership", "REFRESH_SECONDS", "check_plain_http"]
 
 [[interfaces]]
 from = ["remote_exec.coordinator"]
-expose = ["ActionStatus", "CallClaim", "CallError", "CallFinish", "CallFrame", "CallHeartbeat", "CallId", "CallMetrics", "CallTail", "EditCallReceipt", "read_call_receipt", "Collected", "Cursor", "CursorAck", "PinQuery", "PinRelease", "CheckSummary", "Coordinator", "DATABASE_UNAVAILABLE", "HostReport", "PhaseReport", "ResultMismatch", "Settings", "is_auth_failure"]
+expose = ["ActionStatus", "BuildScanProgress", "CallClaim", "CallError", "CallFinish", "CallFrame", "CallHeartbeat", "CallId", "CallMetrics", "CallTail", "EditCallReceipt", "read_call_receipt", "Collected", "Cursor", "CursorAck", "PinQuery", "PinRelease", "CheckSummary", "Coordinator", "DATABASE_UNAVAILABLE", "HostReport", "PhaseReport", "ResultMismatch", "Settings", "is_auth_failure"]
 
 [[interfaces]]
 from = ["remote_exec.worker"]

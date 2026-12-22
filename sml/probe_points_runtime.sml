@@ -16,10 +16,11 @@
 structure HolbuildProbePoints =
 struct
 
-type config = {points_dir : string, generations_dir : string, family : string, file_hash : string, source_name_key : string,
+type config = {points_dir : string, generations_dir : string, family : string, scan_family : string, scan_started : string,
+               file_hash : string, source_name_key : string,
                capture_probes : bool,
                deps_key : string, runtime : string, generation : string, action : string, attempt : string, lease : string,
-               proof_timeout : string, heavy_tactic_timeout : string, declaration_limit : int,
+               proof_timeout : string, heavy_tactic_timeout : string, declaration_limit : int, replay_until : int option,
                standalone_failed_prefix_depth : int option, tactic_spans : (int, int * int) Binarymap.dict}
 
 (* What a state saved at a point holds for a call that loads it: the
@@ -94,6 +95,7 @@ val continuations_file = "continuations"
 val declaration = ref (NONE : {start : int, boundary : int, began : Time.time} option)
 val declaration_evidence_closed = ref false
 val declaration_evidence_bytes = ref 0
+val edit_replay = ref (NONE : int option, 0 : LargeInt.int)
 val saving_time = ref Time.zeroTime
 val visits_ref : (string, int) Binarymap.dict ref = ref (Binarymap.mkDict String.compare)
 
@@ -136,12 +138,14 @@ fun load stage_dir =
       in
         SOME {points_dir = field "points_dir", generations_dir = field "generations_dir", family = field "family",
               capture_probes = valOf (Bool.fromString (field "capture_probes")),
+              scan_family = field "scan_family", scan_started = field "scan_started",
               file_hash = field "file", deps_key = field "deps", runtime = field "runtime", source_name_key = field "source_name_key",
               generation = generation (field "inputs") (String.fields (fn c => c = #",") (field "plumbing")),
               action = field "action", attempt = field "attempt", lease = field "lease",
               proof_timeout = field "proof_timeout",
               heavy_tactic_timeout = field "heavy_tactic_timeout",
               declaration_limit = valOf (Int.fromString (field "declaration_limit")),
+              replay_until = Int.fromString (field "replay_until"),
               standalone_failed_prefix_depth = Int.fromString (field "standalone_failed_prefix_depth"),
               tactic_spans = List.foldl add_span (Binarymap.mkDict Int.compare)
                 (String.tokens (fn c => c = #",") (field "tactic_spans"))}
@@ -150,6 +154,7 @@ fun load stage_dir =
     declaration := NONE;
     declaration_evidence_closed := false;
     declaration_evidence_bytes := 0;
+    edit_replay := (NONE, 0);
     visits_ref := Binarymap.mkDict String.compare;
     config_ref :=
       (case path of
@@ -302,7 +307,7 @@ fun identity ({deps_key, file_hash, runtime, ...} : config)
        [deps_key, file_hash, kind, decl, Int.toString decl_start, path, span_option span,
         Int.toString visit, Int.toString goal_count, HolbuildSha256.string_hex goal, runtime])
 
-fun handle_line (config : config) (point : point) visit identity gen state =
+fun handle_line (config : config) family (point : point) visit identity gen state =
   let
     val fields =
       [("theory", Theory.current_theory ()), ("decl", #decl point),
@@ -311,7 +316,7 @@ fun handle_line (config : config) (point : point) visit identity gen state =
        ("kind", #kind point), ("goals", Int.toString (#goal_count point)),
        ("goal", escape (#goal point)),
        ("file", #file_hash config), ("deps", #deps_key config), ("runtime", #runtime config),
-       ("family", #family config), ("point", identity), ("gen", gen), ("state", state), ("note", #note point),
+       ("family", family), ("point", identity), ("gen", gen), ("state", state), ("note", #note point),
        ("action", #action config), ("attempt", #attempt config)] @
       (if #lease config = "" then [] else [("lease", #lease config)])
   in
@@ -349,6 +354,19 @@ fun declaration_row fields =
 fun parents () =
   map (fn name => name ^ " " ^ Theory.hash name) (Theory.parents "-")
 
+fun add_edit_replay start elapsed =
+  let val (first, total) = !edit_replay
+  in edit_replay := (if isSome first then first else start, total + elapsed) end
+
+fun write_edit_replay () =
+  case (!config_ref, !edit_replay) of
+      (_, (NONE, 0)) => ()
+    | (SOME {points_dir, ...}, (first, elapsed)) =>
+        (HolbuildCheckpointSaveRuntime.write_text_atomically (OS.Path.concat (points_dir, "edit-replay-timing"))
+           (Int.toString (Option.getOpt (first, ~1)) ^ "\t" ^ LargeInt.toString elapsed ^ "\n")
+         handle IO.Io _ => () | OS.SysErr _ => ())
+    | _ => ()
+
 fun begin_declaration start boundary =
   (declaration := SOME {start = start, boundary = boundary, began = Time.now ()};
    saving_time := Time.zeroTime;
@@ -363,6 +381,12 @@ fun finish_declaration finished =
             Time.toMicroseconds began - Time.toMicroseconds (!saving_time))
         in
           declaration := NONE;
+          (case Option.mapPartial #replay_until (!config_ref) of
+               SOME stop =>
+                 if boundary <= stop then
+                   add_edit_replay (SOME start) elapsed
+                 else ()
+             | NONE => ());
           declaration_row (fn () => ["declaration", Int.toString start, Int.toString boundary,
                                      LargeInt.toString elapsed, Bool.toString finished]);
           declaration_row (fn () => "parents" :: Int.toString start :: parents ());
@@ -372,13 +396,28 @@ fun finish_declaration finished =
 fun end_declaration () = finish_declaration true
 fun abort_declaration () = finish_declaration false
 
-fun finish_declarations () =
-  if not (recording ()) orelse !declaration_evidence_closed then ()
+fun finish_declarations_with holbuild_read_parents =
+  if not (recording ()) then ()
   else
     (abort_declaration ();
-     declaration_row (fn () => "final-parents" :: parents ());
-     declaration_row (fn () => ["complete"]);
-     declaration_evidence_closed := true)
+     if !declaration_evidence_closed then ()
+     else (declaration_row (fn () => "final-parents" :: holbuild_read_parents ());
+           declaration_row (fn () => ["complete"]);
+           declaration_evidence_closed := true);
+     write_edit_replay ())
+
+fun finish_declarations () = finish_declarations_with parents
+
+fun finish_edit_declarations holbuild_write_parents holbuild_mark_script_end =
+  let
+    val holbuild_parent_snapshot = parents ()
+    val holbuild_read_parents =
+      if isSome (!declaration) then parents else fn () => holbuild_parent_snapshot
+  in
+    holbuild_write_parents holbuild_parent_snapshot;
+    holbuild_mark_script_end ();
+    finish_declarations_with holbuild_read_parents
+  end
 
 fun record_save f =
   if not (Option.isSome (!declaration)) then f ()
@@ -404,26 +443,26 @@ fun in_forked_process f =
              (_, Posix.Process.W_EXITED) => ()
            | _ => raise Fail "the process saving a probe point's state failed")
 
-fun prepare_generation _ _ _ NONE = (NONE, fn () => ())
-  | prepare_generation (config : config) identity continuation_ok (SOME save) =
+fun prepare_generation _ _ _ _ _ NONE = (NONE, fn () => ())
+  | prepare_generation (config : config) points_dir identity continuation_ok provenance (SOME save) =
   let
     val metadata =
       ["continuation=" ^ Bool.toString (isSome continuation_ok), "proof_timeout=" ^ #proof_timeout config,
        "source_name_key=" ^ #source_name_key config, "heavy_tactic_timeout=" ^ #heavy_tactic_timeout config] @
       (case continuation_ok of SOME ok => ["continuation_ok=" ^ String.toString ok] | NONE => []) @
-      map (fn parent => "parent " ^ parent) (Listsort.sort String.compare (parents ()))
+      map (fn parent => "parent " ^ parent) (Listsort.sort String.compare (parents ())) @ provenance
     val gen = HolbuildSha256.string_hex (String.concatWith "\n" (#generation config :: metadata))
     val base = identity ^ "." ^ gen
     fun persist () =
       if OS.FileSys.access (OS.Path.concat (#generations_dir config, base ^ ".gen"), []) then ()
       else
         let
-          val path = OS.Path.concat (#points_dir config, base ^ ".save")
+          val path = OS.Path.concat (points_dir, base ^ ".save")
           val _ = record_save (fn () => save (path, identity ^ "\n"))
           val _ = if HolbuildCheckpointSaveRuntime.file_exists (HolbuildCheckpointSaveRuntime.ok_path path)
                   then () else raise Fail ("no state was saved at " ^ path)
         in
-          write_file (OS.Path.concat (#points_dir config, base ^ ".point"))
+          write_file (OS.Path.concat (points_dir, base ^ ".point"))
             (String.concatWith "\n" metadata ^ "\ncomplete\n")
         end
   in (SOME gen, persist) end
@@ -434,7 +473,8 @@ fun record_continuation start prefix_ok metadata save =
           ["continuation", #file_hash config, #deps_key config, #runtime config,
            Int.toString start, metadata])
     in
-      let val (generation, persist) = prepare_generation config identity (SOME prefix_ok) (SOME save)
+      let val (generation, persist) =
+            prepare_generation config (#points_dir config) identity (SOME prefix_ok) [] (SOME save)
       in
         persist ();
         Option.app (fn gen => append_file (OS.Path.concat (#points_dir config, continuations_file))
@@ -443,6 +483,27 @@ fun record_continuation start prefix_ok metadata save =
     end) (!config_ref)
 
 val deferred_points = ref (NONE : (string * (unit -> unit)) list ref option)
+val first_failure_ready = ref (fn (_ : string) => ())
+val scan_capture = ref (NONE : config option)
+
+fun enter_scan () =
+  (scan_capture := (if enabled () then !config_ref else NONE); load NONE)
+
+fun scan_points_enabled () = isSome (!scan_capture)
+
+fun record_scan_failure (point : point) {dir, assumed, skipped, save, ready} =
+  Option.app (fn (config : config) =>
+    let
+      val identity = identity config point 1
+      val provenance = ["scan=" ^ #attempt config ^ " " ^ #action config ^ " " ^ #file_hash config ^
+                        " " ^ #deps_key config ^ " " ^ #runtime config ^ " " ^ #scan_started config] @
+        map (fn name => "assumed=" ^ String.toString name) assumed @
+        map (fn name => "skipped=" ^ String.toString name) skipped
+      val (gen, persist) = prepare_generation config dir identity NONE provenance (SOME save)
+    in
+      persist ();
+      ready (handle_line config (#scan_family config) point 1 identity (valOf gen) "saved")
+    end) (!scan_capture)
 
 fun prepare_failure_points capture =
   let
@@ -456,11 +517,13 @@ fun record_point config (point : point) visit selected {save, continuation_ok, s
   let
     val save = if skips_proofs () orelse (#note point = "nested" andalso not (isSome selected)) then NONE else save
     val identity = identity config point visit
-    val (gen, save_state) = prepare_generation config identity continuation_ok save
-    val line = handle_line config point visit identity (getOpt (gen, "")) (if isSome gen then "saved" else "none")
+    val (gen, save_state) = prepare_generation config (#points_dir config) identity continuation_ok [] save
+    val line = handle_line config (#family config) point visit identity (getOpt (gen, "")) (if isSome gen then "saved" else "none")
     fun persist () =
       (save_state ();
        append_file (OS.Path.concat (#points_dir config, handles_file)) line;
+       if isSome gen andalso #kind point = "failed"
+       then !first_failure_ready line else ();
        Option.app (fn target => replay_at target (Option.map (fn value => value ()) state)) selected)
   in
     case !deferred_points of
@@ -547,6 +610,9 @@ datatype execution_end = Finished | Failed | Retried
 val execution_count = ref 0
 val failed_execution : int option ref = ref NONE
 
+fun measuring_executions () =
+  case !config_ref of SOME {tactic_spans, ...} => Binarymap.numItems tactic_spans > 0 | NONE => false
+
 fun execution_span decl relative =
   Option.map (fn (first, last) =>
     case relative of
@@ -564,6 +630,14 @@ fun append_execution text =
 fun record_execution (first, last) began ended excluded outcome =
   let val index = !execution_count
   in
+    (case (Option.mapPartial #replay_until (!config_ref), !declaration) of
+         (SOME stop, SOME {boundary, ...}) =>
+           (* Whole declarations are counted by finish_declaration. *)
+           if last <= stop andalso stop < boundary then
+             add_edit_replay NONE (LargeInt.max (0, Time.toMicroseconds ended -
+               Time.toMicroseconds began - Time.toMicroseconds excluded))
+           else ()
+       | _ => ());
     append_execution (String.concatWith "\t"
       ["holbuild proof-execution", Int.toString first, Int.toString last,
        LargeInt.toString (Time.toMicroseconds began),

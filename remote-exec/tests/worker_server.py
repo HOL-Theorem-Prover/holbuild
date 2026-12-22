@@ -1,6 +1,5 @@
 import json
 import socket
-import subprocess
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import suppress
@@ -10,7 +9,6 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from remote_exec.cache import blob_key
 from remote_exec.worker.client import Claim
 
 SPEC = "5" * 64
@@ -21,7 +19,8 @@ RECORD = f"holbuild-action-result-v1\nspec={SPEC}\ninput-key={'6' * 64}\nstatus=
 class Server:
     url: str = ""
     specs: dict[str, str] = field(default_factory=dict)  # under /cas/
-    zstd_specs: dict[str, str] = field(default_factory=dict)  # as 0.15.0 and later write them, compressed under /ac/
+    preparations: list[tuple[str, dict]] = field(default_factory=list)
+    preparation_response: Callable[[str], int] = field(default=lambda _: 204)
     start_memory: list[str] = field(default_factory=list)
     completed: list[str] = field(default_factory=list)  # without the memory lines, which go in ``memory``
     completion_draining: list[str | None] = field(default_factory=list)
@@ -36,6 +35,9 @@ class Server:
     report_status: int = 204  # 404 from a coordinator older than /v1/work/report
     lease_lost: bool = False
     complete_status: int = 200
+    build_frame_status: int = 200
+    build_frame_posts: int = 0
+    build_frame_answering: Callable[[], None] | None = None
     disconnect_complete: bool = False
     unavailable: int = 0  # how many more completes answer 502, as a proxy does while the coordinator restarts
     cut_short: bool = False  # whether /cas/ answers close the connection before the body they announce is sent
@@ -96,15 +98,6 @@ def server() -> Iterator[Server]:
                 self.wfile.write(b"holbuild-action-spec-v1\n")
                 self.close_connection = True
                 return
-            compressed = {f"/ac/{blob_key(digest)}": spec for digest, spec in state.zstd_specs.items()}
-            if self.path in compressed:
-                body = subprocess.run(["zstd", "-qc"], input=compressed[self.path].encode(), capture_output=True,
-                                      check=True).stdout
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
             state.spec_reads += self.path.startswith("/cas/")
             spec = state.specs.get(self.path.removeprefix("/cas/"))
             self.reply(404) if spec is None else self.reply(200, spec)
@@ -131,6 +124,16 @@ def server() -> Iterator[Server]:
                 if claimed is None:
                     return self.reply(state.claim_status, headers={"Holbuild-Spilled": "1"} if state.spilled else None)
                 return self.reply(200, claimed if isinstance(claimed, str) else json.dumps(asdict(claimed)))
+            if self.path.startswith("/v1/build-work/") and "/frames/" in self.path:
+                state.build_frame_posts += 1
+                if state.build_frame_answering is not None:
+                    state.build_frame_answering()
+                return self.reply(state.build_frame_status, '{"cursor": 1}')
+            if self.path.endswith("/preparation"):
+                status = state.preparation_response(body)
+                if status == 204:
+                    state.preparations.append((self.path.split("/")[3], json.loads(body)))
+                return self.reply(status)
             if self.path == "/v1/work/report":
                 state.reports.append(json.loads(body))
                 return self.reply(state.report_status)

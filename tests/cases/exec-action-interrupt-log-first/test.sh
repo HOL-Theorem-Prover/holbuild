@@ -125,3 +125,55 @@ interrupted() {
 
 interrupted plain SeedPlainTheory
 interrupted flag SeedFlagTheory --answer-before-upload
+
+# Once a real scanning child has written its complete trailer, cancellation
+# must preserve the receipt even if it bypasses proof-failure classification.
+cat > "$project/src/ScanScript.sml" <<'SML'
+Theory Scan
+Ancestors bool
+val noise = CharVector.tabulate (65535, fn _ => #"x") ^ "\n";
+fun pad 0 = () | pad n = (print noise; pad (n - 1));
+val _ = pad 640;
+Theorem first:
+  T
+Proof
+  FAIL_TAC "first scan diagnostic"
+QED
+val _ = pad 1024;
+Theorem second:
+  T
+Proof
+  FAIL_TAC "second scan diagnostic"
+QED
+SML
+exec_action_client action-spec --upload --scan-failures 40 ScanTheory > "$tmpdir/scan-batch.txt"
+scan_spec=$(action_field "$tmpdir/scan-batch.txt" il:ScanTheory 4)
+worker=$tmpdir/worker-scan
+result=$tmpdir/result-scan
+pause=$tmpdir/scan-pause
+mkdir "$pause"
+link_hol_toolchain_cache "$worker"
+HOLBUILD_CACHE=$worker HOLBUILD_TEST_SCAN_TRAILER_PAUSE=$pause \
+  "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$scan_spec" \
+    --scan-frames --cache-limit-gb 1000 --result "$result" > "$tmpdir/action-scan.log" 2>&1 &
+action_pid=$!
+wait_for_exec_action_marker "$pause/reached" "$action_pid" || { cat "$tmpdir/action-scan.log" >&2; exit 1; }
+kill -TERM "$action_pid"
+touch "$pause/release"
+worker_status=0
+wait "$action_pid" || worker_status=$?
+action_pid=""
+[[ "$worker_status" == 3 ]]
+require_grep '^failure=unavailable$' "$result"
+python3 - "$result" "$tmpdir/remote/cas/$(result_log_hash "$result")" <<'PY'
+from pathlib import Path
+import sys
+result, log = map(Path, sys.argv[1:])
+[receipt] = [line.removeprefix("scan-log=") for line in result.read_text().splitlines() if line.startswith("scan-log=")]
+primary, trailer = map(int, receipt.split())
+data = log.read_bytes()
+assert len(data) <= (64 << 20) + 512
+assert b"holbuild failed theorem: first\n" in data[:primary] and b"first scan diagnostic" in data[:primary]
+assert data[trailer:].startswith(b"\nholbuild first scan log bytes: ")
+assert b"second scan diagnostic" in data[trailer:] and b"holbuild failure scan stopped: end_of_file" in data[trailer:]
+PY

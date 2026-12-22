@@ -19,6 +19,17 @@ structure HolbuildBuildPlan : sig
   type unresolved_dependency = {from_node: string, name: string, reason: dependency_reason}
   exception Error of string
   exception UnknownTarget of string * string list
+  datatype action_dependency = ExternalAction of string | ProjectAction of {key: string, name: string}
+  type action_template =
+    {head: string list, before_inputs: string list, after_inputs: string list, deps: action_dependency list}
+  val action_template: t -> (node -> string list) -> string -> node -> action_template
+  val action_extra_input_lines: t -> node -> string list
+  val extra_input_lines_with: ((string * string * string) -> (string * string) list) ->
+    (string -> string) -> (string * string * string) list -> string list
+  val snapshot_input_files: t -> node -> string * string * string -> (string * string) list
+  val snapshot_input_hash: t -> string -> string
+  val action_keys_from_template: action_template -> {inputs: string list, source_hash: string,
+    input_key_of: string -> string} -> {input_key: string, self_input_key: string}
   val action_parts_with:
    t ->
      (node -> string list) ->
@@ -69,6 +80,7 @@ structure HolbuildBuildPlan : sig
   val node_named: t -> string -> node option
   val package: node -> string
   val plan_node_id: t -> node -> int
+  val closure_fold: int -> (int -> int list) -> (int * 'a -> 'a) -> int list -> 'a -> 'a
   val project_dependency_fold: t -> (int * 'a -> 'a) -> node -> 'a -> 'a
   val plan_roots: HolbuildComponentProvider.project_components -> HolbuildComponentProvider.analysis_state ->
    string -> HolbuildSourceIndex.source list -> ((string -> node list) -> node list -> node list) -> t
@@ -96,6 +108,7 @@ structure HolbuildBuildPlan : sig
   val sort_pairs: ('a * 'a -> order) -> 'a list -> 'a list
   val sort_strings: string list -> string list
   val source_hash: t -> node -> string
+  val source_inventory_changed: t -> bool
   val source_key: HolbuildSourceIndex.source -> string
   val source_name: t -> node -> string
   val source_of: node -> HolbuildSourceIndex.source
@@ -583,24 +596,28 @@ fun build_selected_adjacency key_index selected (graph : resolved_dependency_gra
          selected)
 
 (* Visit each ID after its dependencies, in the order of the resolved edges. *)
-fun closure_fold adjacency step =
+fun closure_fold count successors step =
   let
-    val visited = Array.array(Vector.length adjacency, 0)
+    val visited = Array.array(count, 0)
     val generation = ref 0
     fun fold roots initial =
       let
         val visit_id = !generation + 1
         val () = generation := visit_id
-        fun visit (id, acc) =
-          if Array.sub(visited, id) = visit_id then acc
-          else
-            (Array.update(visited, id, visit_id);
-             step (id, List.foldl visit acc (Vector.sub(adjacency, id))))
-      in List.foldl visit initial roots end
+        fun visit [] acc = acc
+          | visit (id :: rest) acc =
+              if Array.sub(visited, id) = visit_id then visit rest acc
+              else
+                (Array.update(visited, id, visit_id);
+                 visit rest (step (id, visit (successors id) acc)))
+      in visit roots initial end
   in fold end
 
+fun adjacency_fold adjacency =
+  closure_fold (Vector.length adjacency) (fn id => Vector.sub(adjacency, id))
+
 fun project_dependency_fold ({selected_key_index, selected_adjacency, ...} : t) step =
-  let val fold = closure_fold selected_adjacency step
+  let val fold = adjacency_fold selected_adjacency step
   in
     fn node => fold (Vector.sub(selected_adjacency, indexed_key_id selected_key_index (key node)))
   end
@@ -608,7 +625,7 @@ fun project_dependency_fold ({selected_key_index, selected_adjacency, ...} : t) 
 fun selected_closure
       ({selected_key_index, selected_node_index, selected_adjacency, ...} : t) roots =
   let
-    val fold = closure_fold selected_adjacency
+    val fold = adjacency_fold selected_adjacency
       (fn (id, acc) => Vector.sub(selected_node_index, id) :: acc)
     val root_ids = map (fn root => indexed_key_id selected_key_index (key root)) roots
   in
@@ -680,6 +697,16 @@ fun analysis_packages (analysis : HolbuildComponentProvider.analysis_state) =
 
 fun source_key (source : HolbuildSourceIndex.source) =
   #package source ^ "\000" ^ #relative_path source ^ "\000" ^ #logical_name source
+
+fun source_inventory_changed plan =
+  let
+    val {discovery, ...} = HolbuildSourceIndex.discover_prepared_with_inventories
+      {observe_dirs = false} [] (#preparation (analysis_state plan))
+    fun identity source = (source_key source, #source_path source, #kind source)
+  in
+    map identity (HolbuildSourceIndex.sources_of discovery) <>
+    map (identity o source_of) (universe_nodes plan)
+  end
 
 fun make_node packages external_dirs source =
   {source = source, external_dirs = external_dirs,
@@ -1155,7 +1182,8 @@ fun keeps_inputs plan = not (HolbuildComponentProvider.runs_generators (analysis
 fun note_changed_input ({changed_input, ...} : t) path =
   if Option.isSome (!changed_input) then () else changed_input := SOME path
 
-fun changed_input ({changed_input, ...} : t) = !changed_input
+fun sort_input_files files =
+  sort_pairs (fn ((left, _), (right, _)) => String.compare (left, right)) files
 
 fun input_expansion (plan as {input_expansions, ...} : t) expand package base decl =
   let val key = expansion_key package base decl
@@ -1165,7 +1193,9 @@ fun input_expansion (plan as {input_expansions, ...} : t) expand package base de
         SOME expansion => expansion
       | NONE =>
           let val expansion = expand ()
-          in Option.app (fn old => if old = expansion then () else note_changed_input plan decl) prior;
+          in Option.app (fn old =>
+               if sort_input_files (#files old) = sort_input_files (#files expansion) then ()
+               else note_changed_input plan decl) prior;
              input_expansions := Binarymap.insert(!input_expansions, key, expansion);
              expansion
           end
@@ -1420,6 +1450,14 @@ fun expand_input plan node (label, base, decl) : input_expansion =
 fun planned_input_expansion plan node (decl as (_, base, rel)) =
   input_expansion plan (fn () => expand_input plan node decl) (#package (source_of node)) base rel
 
+fun extra_input_lines_with expand hash decls =
+  let
+    fun lines (entry as (label, _, decl)) =
+      (label ^ "_decl=" ^ decl) ::
+      map (fn line => label ^ "=" ^ line)
+        (sort_strings (map (fn (rel, abs) => rel ^ "@" ^ hash abs) (expand entry)))
+  in List.concat (map lines decls) end
+
 fun extra_input_lines plan node =
   let
     val source = source_of node
@@ -1429,25 +1467,47 @@ fun extra_input_lines plan node =
         (fn (_, base, decl) =>
            HolbuildComponentProvider.ensure_extra_input (analysis_state plan) source base decl)
         decls
-    fun lines (entry as (label, _, decl)) =
-      (label ^ "_decl=" ^ decl) ::
-      map (fn line => label ^ "=" ^ line)
-        (sort_strings
-          (map (fn (rel, abs) => rel ^ "@" ^ input_hash plan abs)
-             (#files (planned_input_expansion plan node entry))))
   in
-    List.concat (map lines decls)
+    extra_input_lines_with (#files o planned_input_expansion plan node) (input_hash plan) decls
   end
 
+fun snapshot_input_files ({input_expansions, ...} : t) node (_, base, decl) =
+  case Binarymap.peek (!input_expansions, expansion_key (#package (source_of node)) base decl) of
+      SOME {files, ...} => sort_input_files files
+    | NONE => raise Error ("missing planned extra input expansion for " ^ decl)
+
+fun snapshot_input_hash ({input_hashes, ...} : t) path =
+  case Binarymap.peek (!input_hashes, path) of
+      SOME hash => hash
+    | NONE => raise Error ("missing planned extra input digest for " ^ path)
+
+fun changed_input (plan as {changed_input, ...} : t) =
+  if isSome (!changed_input) orelse
+     HolbuildComponentProvider.generator_runs (analysis_state plan) = 0
+  then !changed_input
+  else
+    let
+      fun changed_hash (path, hash) = (file_hash path <> hash handle Error _ => true)
+      fun changed_expansion node decl =
+        (sort_input_files (#files (expand_input plan node decl)) <> snapshot_input_files plan node decl
+         handle Error _ => true)
+      fun first_changed_expansion [] = NONE
+        | first_changed_expansion (node :: rest) =
+            case List.find (changed_expansion node) (extra_input_decls plan node) of
+                SOME (_, base, decl) => SOME (if Path.isAbsolute decl then decl else Path.concat (base, decl))
+              | NONE => first_changed_expansion rest
+    in
+      case List.find changed_hash (input_hashes plan) of
+          SOME (path, _) => SOME path
+        | NONE => first_changed_expansion (selected_nodes plan)
+    end
+
+fun extra_input_lines_key [] = NONE
+  | extra_input_lines_key lines =
+      SOME (hash_text (HolbuildKVCodec.render ("holbuild-extra-inputs-v1" :: lines)))
+
 fun remember_extra_inputs_key (plan as {extra_inputs_key_cache, ...} : t) node lines =
-  let
-    val value =
-      case lines of
-          [] => NONE
-        | _ => SOME (hash_text (HolbuildKVCodec.render ("holbuild-extra-inputs-v1" :: lines)))
-  in
-    Array.update(extra_inputs_key_cache, plan_node_id plan node, SOME value)
-  end
+  Array.update (extra_inputs_key_cache, plan_node_id plan node, SOME (extra_input_lines_key lines))
 
 (* Record this with the action key so checkpoint validation uses the same bytes. *)
 fun extra_inputs_key (plan as {extra_inputs_key_cache, ...} : t) node =
@@ -1526,26 +1586,24 @@ fun source_name plan node =
       SOME name => name
     | NONE => default_source_name (package node) (#relative_path (source_of node))
 
-fun action_lines_around plan config_lines_for_node toolchain_key dep_text input_lines node =
+datatype action_dependency = ExternalAction of string | ProjectAction of {key: string, name: string}
+type action_template =
+  {head: string list, before_inputs: string list, after_inputs: string list, deps: action_dependency list}
+
+fun action_template plan config_lines_for_node toolchain_key node : action_template =
   let
     val source = source_of node
     val analysis = analysis_state plan
-    (* In load order, so a change of order changes the key. *)
-    val project_deps = map (fn dep => (load_order plan dep, dep_text dep)) (direct_project_deps plan node)
-    (* Toolchain objects are a function of the theory toolchain identity, so
-       they are named but not hashed: their files carry the install path. *)
+    val project_deps = map (fn dep => (load_order plan dep,
+      ProjectAction {key = key dep, name = package dep ^ ":" ^ logical_name dep}))
+      (direct_project_deps plan node)
     val external_deps =
-      map (fn name => (external_load_order name, "HOL:" ^ name)) (direct_external_theories plan node)
+      map (fn name => (external_load_order name, ExternalAction ("HOL:" ^ name)))
+        (direct_external_theories plan node)
     val external_libs =
-      map (fn name => (external_load_order name, "HOLLIB:" ^ name)) (direct_external_libs plan node)
+      map (fn name => (external_load_order name, ExternalAction ("HOLLIB:" ^ name)))
+        (direct_external_libs plan node)
     val policy = #policy source
-    val declared_deps = HolbuildProject.action_deps policy
-    val declared_loads = HolbuildProject.action_loads policy
-    val declared_dep_lines = map (fn dep => "declared_dep=" ^ dep) declared_deps
-    val declared_load_lines = map (fn dep => "declared_load=" ^ dep) declared_loads
-    val source_extra_output_lines =
-      map (fn output => "source_extra_output=" ^ output)
-          (#extra_outputs (deps_of analysis node))
   in
     {head =
        ["holbuild-action-v1",
@@ -1554,34 +1612,43 @@ fun action_lines_around plan config_lines_for_node toolchain_key dep_text input_
         "package=" ^ #package source,
         "logical=" ^ #logical_name source,
         "source=" ^ #relative_path source],
-     tail =
+     before_inputs =
        (case (#kind source, toolchain_source_name plan node) of
             (HolbuildSourceIndex.TheoryScript, SOME name) => ["source-name=" ^ name]
           | _ => []) @
        ["cache=" ^ bool_text (HolbuildProject.action_cache_enabled policy),
         "always_reexecute=" ^ bool_text (HolbuildProject.action_always_reexecute policy)] @
        config_lines_for_node node @
-       declared_dep_lines @
-       declared_load_lines @
-       input_lines @
-       source_extra_output_lines @
-       map (fn (_, dep) => "dep=" ^ dep) (sort_by_load_order #1 (project_deps @ external_deps @ external_libs))}
+       map (fn dep => "declared_dep=" ^ dep) (HolbuildProject.action_deps policy) @
+       map (fn dep => "declared_load=" ^ dep) (HolbuildProject.action_loads policy),
+     after_inputs = map (fn output => "source_extra_output=" ^ output) (#extra_outputs (deps_of analysis node)),
+     deps = map #2 (sort_by_load_order #1 (project_deps @ external_deps @ external_libs))}
   end
+
+fun action_parts ({head, before_inputs, after_inputs, deps} : action_template) project_dep inputs =
+  let
+    fun line (ExternalAction name) = "dep=" ^ name
+      | line (ProjectAction dep) = "dep=" ^ project_dep dep
+  in {head = head, tail = before_inputs @ inputs @ after_inputs @ map line deps} end
 
 fun action_lines_of {head, tail} source_hash = head @ ["source-sha256=" ^ source_hash] @ tail
 
 fun action_text_of parts source_hash = HolbuildKVCodec.render (action_lines_of parts source_hash)
 
-fun action_lines_with plan config_lines_for_node toolchain_key dep_text input_lines node =
-  action_lines_of (action_lines_around plan config_lines_for_node toolchain_key dep_text input_lines node)
-    (source_hash_of (analysis_state plan) node)
+fun action_extra_input_lines plan node =
+  extra_input_lines_with (snapshot_input_files plan node) (snapshot_input_hash plan) (extra_input_decls plan node)
+
+fun keyed_project_dep name input_key = name ^ "@" ^ input_key
 
 fun action_parts_with plan config_lines_for_node toolchain_key keys node =
   let
-    val input_lines = extra_input_lines plan node
-    val _ = remember_extra_inputs_key plan node input_lines
-    fun dep_text dep = package dep ^ ":" ^ logical_name dep ^ "@" ^ lookup_key keys dep
-    val parts = action_lines_around plan config_lines_for_node toolchain_key dep_text input_lines node
+    val inputs = extra_input_lines plan node
+    val _ = remember_extra_inputs_key plan node inputs
+    fun project_dep {key, name} =
+      case Binarymap.peek (keys, key) of
+          SOME input_key => keyed_project_dep name input_key
+        | NONE => raise Error ("missing action key for dependency: " ^ name)
+    val parts = action_parts (action_template plan config_lines_for_node toolchain_key node) project_dep inputs
   in
     {parts = parts, text = action_text_of parts (source_hash_of (analysis_state plan) node)}
   end
@@ -1590,18 +1657,21 @@ fun action_text_with plan config_lines_for_node toolchain_key keys node =
   #text (action_parts_with plan config_lines_for_node toolchain_key keys node)
 
 (* Name project dependencies without their keys so cutoff can compare a node apart from its dependencies. *)
+fun self_key template extra source_hash =
+  let val inputs = case extra of NONE => [] | SOME key => ["extra_inputs=" ^ key]
+  in hash_text (HolbuildKVCodec.render
+       ("holbuild-self-input-v1" :: action_lines_of (action_parts template #name inputs) source_hash))
+  end
+
 fun self_input_key plan config_lines_for_node toolchain_key node =
+  self_key (action_template plan config_lines_for_node toolchain_key node)
+    (extra_inputs_key plan node) (source_hash_of (analysis_state plan) node)
+
+fun action_keys_from_template template {inputs, source_hash, input_key_of} =
   let
-    val input_lines =
-      case extra_inputs_key plan node of
-          NONE => []
-        | SOME key => ["extra_inputs=" ^ key]
-    fun dep_text dep = package dep ^ ":" ^ logical_name dep
-  in
-    hash_text
-      (HolbuildKVCodec.render
-         ("holbuild-self-input-v1" ::
-          action_lines_with plan config_lines_for_node toolchain_key dep_text input_lines node))
+    val parts = action_parts template (fn {key, name} => keyed_project_dep name (input_key_of key)) inputs
+  in {input_key = hash_text (action_text_of parts source_hash),
+      self_input_key = self_key template (extra_input_lines_key inputs) source_hash}
   end
 
 (* The caller that installs a known key vouches for the source and extra-input bytes. *)

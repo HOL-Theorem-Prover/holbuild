@@ -1,6 +1,8 @@
 structure HolbuildStatus : sig
-  type scan_summary = {reason : string, failures : string list}
+  type scan_summary = {reason : string, failures : string list, omitted : int}
   type debug_artifacts = {log : string option, scan : scan_summary option}
+  type failure = {message : string, artifacts : debug_artifacts,
+                  confirmed : {kind : string, source_file : string option} option}
   type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool}
   type node_identity = {key: string, label: string, source_path: string}
   datatype outcome = Built | Restored | RestoredRemote | UpToDate
@@ -9,23 +11,25 @@ structure HolbuildStatus : sig
   val cache_trace: string -> unit
   val cache_trace_enabled: unit -> bool
   val clear_to_eol: string
-  val command_failure: (string * string * debug_artifacts -> unit) ref
+  val combined_failure_kind: string list -> string -> debug_artifacts -> string
+  val command_failure: (string * failure -> unit) ref
   val command_outcome: (outcome -> unit) ref
   val count_project_work: unit -> unit
   val create: {jobs: int, total: int} -> t
   val debug_artifacts_empty: debug_artifacts -> bool
   val emit_json: string -> string list -> unit
-  val error_with_debug_artifacts: string -> debug_artifacts -> unit
-  val fail_with_debug_artifacts: t -> node_identity -> string -> debug_artifacts -> unit
+  val error: failure -> unit
+  val fail: t -> node_identity -> failure -> unit
   val failure_brief: string -> string
   val failure_error: string -> string
-  val failure_kind: debug_artifacts -> string -> string
+  val failure_kind: failure -> string
   val failure_printed: unit -> bool
   val find_substring: string -> string -> int option
   val finish: t -> unit
   val finish_node: t -> node_identity -> outcome -> bool -> unit
   val first_some: ('a -> 'b option) -> 'a list -> 'b option
   val forget_carried_outcomes: unit -> unit
+  val inferred_failure: string -> debug_artifacts -> failure
   val json_bool_field: string -> bool -> string
   val json_escape: string -> string
   val json_fields: string list -> string
@@ -37,6 +41,7 @@ structure HolbuildStatus : sig
   val json_optional_string_field: string -> string option -> string list
   val json_string_field: string -> string -> string
   val edit_check_timing: string -> LargeInt.int -> unit
+  val edit_check_timed: string -> (unit -> 'a) -> 'a
   val message_stderr: string -> unit
   val message_stdout: string -> unit
   val no_debug_artifacts: debug_artifacts
@@ -45,7 +50,7 @@ structure HolbuildStatus : sig
   val preparation_record: string -> (unit -> string list) -> unit
   val project_work: int ref
   val quiet_mode: unit -> bool
-  val report_remote_failure: node_identity -> string -> debug_artifacts -> unit
+  val report_remote_failure: node_identity -> failure -> unit
   val reporting_finished_only: (unit -> 'a) -> 'a
   val replace_invalid_utf8: string -> string
   val retain_debug_artifacts: unit -> bool
@@ -55,8 +60,11 @@ structure HolbuildStatus : sig
   val set_waiting_for_memory: string option -> unit
   val skip: t -> node_identity -> string -> unit
   val scan_failure_fields : string -> string list
+  val limit_scan_summary : int -> scan_summary -> scan_summary
   val scan_summary_fields : scan_summary option -> string list
   val scan_summary_text : scan_summary option -> string
+  val scan_log_text : Position.int -> scan_summary option -> string
+  val scan_log_summary : string -> string -> scan_summary option option
   val source_location_from_lines: string list -> {file: string, line: int} option
   val start_node: t -> node_identity -> unit
   val suppressing_failures: (unit -> 'a) -> 'a
@@ -74,10 +82,12 @@ struct
 datatype outcome = Built | UpToDate | Restored | RestoredRemote
 
 val command_outcome = ref (fn (_ : outcome) => ())
-type scan_summary = {reason : string, failures : string list}
+type scan_summary = {reason : string, failures : string list, omitted : int}
 type debug_artifacts = {log : string option, scan : scan_summary option}
+type failure = {message : string, artifacts : debug_artifacts,
+                confirmed : {kind : string, source_file : string option} option}
 
-val command_failure = ref (fn (_ : string, _ : string, _ : debug_artifacts) => ())
+val command_failure = ref (fn (_ : string, _ : failure) => ())
 
 type node_identity = {key : string, label : string, source_path : string}
 
@@ -111,6 +121,7 @@ val retain_debug_artifacts_ref = ref false
 val json_mutex = Mutex.mutex ()
 
 val no_debug_artifacts : debug_artifacts = {log = NONE, scan = NONE}
+fun inferred_failure message artifacts : failure = {message = message, artifacts = artifacts, confirmed = NONE}
 
 val clear_to_eol = "\027[0K"
 
@@ -202,6 +213,7 @@ fun json_escape s =
       | #"\t" => "\\t"
       | #"\b" => "\\b"
       | #"\f" => "\\f"
+      | #"\127" => "\\u007f"
       | c => if Char.ord c < 32 then unicode_escape (Char.ord c) else String.str c)
     (replace_invalid_utf8 s)
 
@@ -354,7 +366,9 @@ fun without_source_excerpts detail =
   end
 
 val scan_failure_marker = "holbuild scanned failure: "
+val scan_omitted_marker = "holbuild scanned failures omitted: "
 val scan_stop_marker = "holbuild failure scan stopped: "
+val scan_prefix_marker = "holbuild first scan log bytes: "
 
 fun classify_failure ({scan, ...} : debug_artifacts) message =
   if isSome scan then "proof_failure"
@@ -380,7 +394,20 @@ fun classify_failure ({scan, ...} : debug_artifacts) message =
     "child_failure"
   else Option.getOpt (remote_failure_kind message, "unknown")
 
-fun failure_kind artifacts detail = classify_failure artifacts (without_source_excerpts detail)
+fun combined_failure_kind confirmed message artifacts =
+  let
+    val inferred = classify_failure artifacts (without_source_excerpts message)
+    val kinds = inferred :: confirmed
+    val precedence = ["tactic_timeout", "termination_failure", "parse_error",
+                      "type_error", "proof_failure", "child_failure"]
+  in
+    case List.find (fn kind => List.exists (fn candidate => candidate = kind) kinds) precedence of
+        SOME kind => kind
+      | NONE => Option.getOpt (List.find (fn kind => kind <> "unknown") kinds, "unknown")
+  end
+
+fun failure_kind ({confirmed = SOME {kind, ...}, ...} : failure) = kind
+  | failure_kind {message, artifacts, ...} = classify_failure artifacts (without_source_excerpts message)
 
 fun theorem_from_lines lines =
   Option.map (fn text => take_before " (line " text)
@@ -445,21 +472,66 @@ fun scan_failure_fields row =
       | _ => []
   end
 
+(* Preserve whole records and leave the actual reason and omission count intact. *)
+fun limit_scan_summary limit ({reason, failures, omitted} : scan_summary) =
+  let
+    fun keep _ kept [] = {reason = reason, failures = rev kept, omitted = omitted}
+      | keep room kept (remaining as row :: rest) =
+          let val bytes = size scan_failure_marker + size row + 1
+          in
+            if bytes <= room then keep (room - bytes) (row :: kept) rest
+            else {reason = reason, failures = rev kept, omitted = omitted + length remaining}
+          end
+  in keep limit [] failures end
+
 fun scan_summary_fields NONE = []
-  | scan_summary_fields (SOME ({reason, failures} : scan_summary)) =
+  | scan_summary_fields (SOME ({reason, failures, omitted} : scan_summary)) =
       let
         val records = List.mapPartial (fn row =>
           case scan_failure_fields row of [] => NONE | fields => SOME ("{" ^ String.concatWith "," fields ^ "}")) failures
       in
         [json_string_field "scan_stop" reason,
-         "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"]
+         "\"additional_failures\":[" ^ String.concatWith "," records ^ "]"] @
+        (if omitted = 0 then [] else [json_int_field "additional_failures_omitted" omitted])
       end
 
 fun scan_summary_text NONE = ""
-  | scan_summary_text (SOME ({reason, failures} : scan_summary)) =
-      String.concat (map (fn row => scan_failure_marker ^ row ^ "\n") failures) ^ scan_stop_marker ^ reason ^ "\n"
+  | scan_summary_text (SOME ({reason, failures, omitted} : scan_summary)) =
+      String.concat (map (fn row => scan_failure_marker ^ row ^ "\n") failures) ^
+      (if omitted = 0 then "" else scan_omitted_marker ^ Int.toString omitted ^ "\n") ^
+      scan_stop_marker ^ reason ^ "\n"
 
-fun json_failure_fields source_override (artifacts : debug_artifacts) message =
+fun scan_log_text bytes summary =
+  scan_prefix_marker ^ Position.toString bytes ^ "\n" ^ scan_summary_text summary
+
+fun scan_log_summary source text =
+  let
+    fun payload prefix line =
+      if String.isPrefix prefix line then SOME (String.extract (line, size prefix, NONE)) else NONE
+    fun failure row =
+      case String.fields (fn c => c = #"\t") row of
+          _ :: fields => String.concatWith "\t" (String.toString source :: fields)
+        | [] => row
+    fun read rows omitted [] = NONE
+      | read rows omitted (line :: rest) =
+          case payload scan_stop_marker line of
+              SOME reason => SOME {reason = reason, failures = rev rows, omitted = omitted}
+            | NONE =>
+                (case payload scan_omitted_marker line of
+                     SOME count => Option.mapPartial (fn n => read rows n rest) (Int.fromString count)
+                   | NONE => Option.mapPartial (fn row => read (failure row :: rows) omitted rest)
+                               (payload scan_failure_marker line))
+  in
+    case String.fields (fn c => c = #"\n") text of
+        "" :: line :: rest =>
+          if String.isPrefix scan_prefix_marker line then SOME (read [] 0 rest) else NONE
+      | _ => NONE
+  end
+
+fun json_failure_fields _ ({confirmed = SOME {kind, source_file}, ...} : failure) =
+      [json_string_field "kind" kind] @
+      json_optional_string_field "source_file" source_file
+  | json_failure_fields source_override {message, artifacts, ...} =
   let
     val message = without_source_excerpts message
     val lines = String.fields (fn c => c = #"\n") message
@@ -540,6 +612,14 @@ fun edit_check_timing event start =
     ["\"start_us\":" ^ LargeInt.toString start,
      "\"end_us\":" ^ LargeInt.toString (Time.toMicroseconds (Time.now ()))])
 
+fun edit_check_timed event f =
+  let
+    val start = Time.toMicroseconds (Time.now ())
+    fun record () = edit_check_timing event start
+  in
+    (f () before record ()) handle e => (record (); raise e)
+  end
+
 type declaration_timing = {start : int, boundary : int, elapsed_us : LargeInt.int, finished : bool}
 
 fun preparation_declarations {generation, prefix_complete} timing declarations =
@@ -579,13 +659,11 @@ fun json_message stream_name text =
     [json_string_field "stream" stream_name,
      json_string_field "message" text]
 
-fun error_with_debug_artifacts msg artifacts =
+fun error (failure as {message, artifacts, ...} : failure) =
   emit_json "error"
-    ([json_string_field "message" (msg ^ scan_summary_text (#scan artifacts)),
-      json_object_field "failure" (json_failure_fields NONE artifacts msg)] @
+    ([json_string_field "message" (message ^ scan_summary_text (#scan artifacts)),
+      json_object_field "failure" (json_failure_fields NONE failure)] @
      json_debug_artifacts_fields artifacts)
-
-fun error msg = error_with_debug_artifacts msg no_debug_artifacts
 
 fun env_truthy s = s = "1" orelse s = "true" orelse s = "yes" orelse s = "on"
 fun env_falsey s = s = "0" orelse s = "false" orelse s = "no" orelse s = "off"
@@ -936,13 +1014,13 @@ fun cache_trace line =
 
 fun failure_printed () = not (json_mode () orelse failures_suppressed ())
 
-fun emit_node_failure (identity : node_identity) msg artifacts =
+fun emit_node_failure (identity : node_identity) (failure as {artifacts, ...} : failure) =
   emit_json "node_failed"
     (json_node_fields identity @
-     [json_object_field "failure" (json_failure_fields (json_node_source (#key identity)) artifacts msg)] @
+     [json_object_field "failure" (json_failure_fields (json_node_source (#key identity)) failure)] @
      json_debug_artifacts_fields artifacts)
 
-fun fail_with_debug_artifacts status (identity as {key, label, ...} : node_identity) msg artifacts =
+fun fail status (identity as {key, label, ...} : node_identity) (failure as {message, artifacts, ...} : failure) =
   (with_lock status
      (fn () =>
          let val {enabled, active, ended, finished, failed, ...} = status
@@ -955,25 +1033,23 @@ fun fail_with_debug_artifacts status (identity as {key, label, ...} : node_ident
               failed := true;
               if failures_suppressed () then ()
               else if json_mode () then
-                emit_node_failure identity msg artifacts
+                emit_node_failure identity failure
               else if enabled then
                 (HolbuildBoundedOutput.text (TextIO.stdOut, "\r" ^ clear_to_eol);
                  TextIO.flushOut TextIO.stdOut)
               else ())
          end);
-   if failures_suppressed () then () else !command_failure (label, msg, artifacts);
+   if failures_suppressed () then () else !command_failure (label, failure);
    (* A diagnostic of several lines starts on a line of its own, as a remote
       one does, so that its "theorem: T (line N)" line stands alone. *)
    if failure_printed () then
-     message_stderr (label ^ " failed:" ^ (if CharVector.exists (fn c => c = #"\n") msg then "\n" else " ") ^
-                     msg ^ scan_summary_text (#scan artifacts) ^ "\n")
+     message_stderr (label ^ " failed:" ^ (if CharVector.exists (fn c => c = #"\n") message then "\n" else " ") ^
+                     message ^ scan_summary_text (#scan artifacts) ^ "\n")
    else ())
 
-fun report_remote_failure (identity as {label, ...} : node_identity) msg artifacts =
-  (!command_failure (label, msg, artifacts);
-   if json_mode () then
-     emit_node_failure identity msg artifacts
-   else ())
+fun report_remote_failure (identity as {label, ...} : node_identity) failure =
+  (!command_failure (label, failure);
+   if json_mode () then emit_node_failure identity failure else ())
 
 fun skip status (identity as {label, ...} : node_identity) reason =
   (with_lock status (fn () => if !suppress_failures_ref then () else #finished status := !(#finished status) + 1);

@@ -106,8 +106,11 @@ fun theorem_checkpoints_for_deps_root base deps_key =
 fun declaration_checkpoints_for_deps_root base deps_key =
   Path.concat(base ^ ".decls", deps_key)
 
+fun remove_checkpoint_tree strict =
+  HolbuildCheckpointStore.remove_tree {restore_access = false, strict = strict}
+
 fun remove_theorem_checkpoints_for_deps base deps_key =
-  Base.remove_tree (theorem_checkpoints_for_deps_root base deps_key)
+  remove_checkpoint_tree false (theorem_checkpoints_for_deps_root base deps_key)
 
 fun remove_declaration_checkpoints_for_deps base deps_key =
   Base.remove_tree (declaration_checkpoints_for_deps_root base deps_key)
@@ -272,6 +275,15 @@ val checked_index_prefix = "checked-"
 
 (* Older workers skip entries ending in .lease when evicting families. *)
 fun checked_index_store store = Path.concat (store, "checked-index.lease")
+val completed_proofs_dir = "completed-proofs.lease"
+fun completed_proofs_store store = Path.concat (store, completed_proofs_dir)
+
+fun local_record_key index_key NONE = index_key
+  | local_record_key index_key (SOME checkout) =
+      HolbuildHash.string_sha256 (index_key ^ "\ncheckout=" ^ checkout ^ "\n")
+
+fun checked_index_identity checkout {package, relative_path} =
+  local_record_key (HolbuildHash.string_sha256 (KV.render ["package=" ^ package, "path=" ^ relative_path])) checkout
 
 fun checked_generation strict dir =
   let val path = Path.concat (dir, "current")
@@ -386,7 +398,8 @@ fun reclaim_store_leases strict store =
         fun visit lease =
           let val family = Base.drop_suffix ".lease" lease
           in
-            if Redblackset.member (present, family) orelse Path.file lease = checked_name then ()
+            if Redblackset.member (present, family) orelse
+               Path.file lease = checked_name orelse Path.file lease = completed_proofs_dir then ()
             else reclaim lease family
           end
       in List.app visit leases end
@@ -413,7 +426,7 @@ fun is_probe_family path = String.isPrefix probe_family_prefix (Path.file path)
 fun unlinked_store_family dir =
   case store_heap_links dir of
       1 => true
-    | 0 => is_probe_family dir orelse String.isPrefix checked_index_prefix (Path.file dir)
+    | 0 => is_probe_family dir orelse is_checked_index_family dir
     | _ => false
 
 fun try_evict_unlinked_store_family dir =
@@ -470,7 +483,7 @@ fun remove_deps_checkpoint_family base deps_key deps_loaded =
 
 fun remove_checkpoint_family base =
   with_unlinked_store_eviction (base_deps_loaded_paths base) (fn () =>
-    Base.remove_trees [base ^ ".theorems", base ^ ".decls", base ^ ".deps"])
+    List.app (remove_checkpoint_tree false) [base ^ ".theorems", base ^ ".decls", base ^ ".deps"])
 
 fun contains_failed_prefix_ok path =
   if not (path_exists path) then false
@@ -485,14 +498,16 @@ fun retention_cutoff days =
   if days < 0 then raise Base.Error "retention days must be non-negative"
   else Time.-(Time.now(), Time.fromSeconds (IntInf.fromInt (days * 86400)))
 
-fun remove_stale_children cutoff dir =
+fun remove_stale_paths cutoff paths =
   List.foldl
     (fn (path, removed) =>
         if (Time.<(FS.modTime path, cutoff) handle OS.SysErr _ => false)
         then (Base.remove_tree path; removed + 1)
         else removed)
     0
-    (children dir)
+    paths
+
+fun remove_stale_children cutoff dir = remove_stale_paths cutoff (children dir)
 
 fun env_bool name default =
   case OS.Process.getEnv name of
@@ -520,7 +535,9 @@ fun remove_empty_dirs dir =
 (* A base names a file in its directory, never the directory or its parent. *)
 fun family_name name = name <> "" andalso name <> "." andalso name <> ".."
 
-val checkpoint_save_suffixes = HolbuildCheckpointStore.checkpoint_file_paths ""
+(* Match the companion spine before the bare .save suffix. *)
+val checkpoint_save_suffixes =
+  List.filter (fn suffix => suffix <> "") (HolbuildCheckpointStore.checkpoint_file_paths "") @ [""]
 
 fun checkpoint_save_artifact_base path =
   let
@@ -582,10 +599,9 @@ fun checkpoint_family_artifact_roots base =
 
 fun remove_checkpoint_family_base_without_store_eviction strict base =
   let
-    val remove_tree = if strict then HolbuildRemoveTree.remove_strict else Base.remove_tree
     val remove_file = if strict then HolbuildRemoveTree.strict Base.remove_file else Base.remove_file
   in
-    List.app remove_tree (checkpoint_family_dirs base);
+    List.app (remove_checkpoint_tree strict) (checkpoint_family_dirs base);
     HolbuildCheckpointStore.remove_checkpoint_with remove_file base
   end
 
@@ -963,14 +979,20 @@ type project_gc_counts =
 
 (* One full project collection; the caller holds the project lock. Work done
    while it runs counts towards the next automatic GC. *)
-fun collect_project project days max_checkpoints_gb : project_gc_counts =
+fun collect_project project days max_checkpoints_gb {keep_current_logs} : project_gc_counts =
   let
     val _ = Base.write_text (gc_state_path project) "0\n"
     val cutoff = retention_cutoff days
     val checkpoint_dir = project_state_dir project "checkpoints"
     val checkpoint_bytes_initial = total_checkpoint_bytes (collect_checkpoint_families checkpoint_dir)
     val stage = remove_stale_children cutoff (project_state_dir project "stage")
-    val logs = remove_stale_children cutoff (project_state_dir project "logs")
+    val log_dir = project_state_dir project "logs"
+    (* A new build.log in an existing theory directory leaves the current
+       root's mtime unchanged. Automatic GC must retain that build's logs. *)
+    val logs =
+      if keep_current_logs then
+        remove_stale_paths cutoff (List.filter (fn path => OS.Path.file path <> "current") (children log_dir))
+      else remove_stale_children cutoff log_dir
     (* Specs left by action-spec, run-action --export-only, an interrupted
        remote build, or a holbuild that kept every spec it uploaded. *)
     val action_specs =
@@ -999,7 +1021,8 @@ fun project_gc_text ({stage, logs, action_specs, run_specs, checkpoints, checkpo
   " " ^ checkpoint_eviction_text eviction
 
 fun clean_project project days max_checkpoints_gb =
-  print ("project clean: " ^ project_gc_text (collect_project project days max_checkpoints_gb) ^ "\n")
+  print ("project clean: " ^ project_gc_text
+    (collect_project project days max_checkpoints_gb {keep_current_logs = false}) ^ "\n")
 
 fun file_exists path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
 

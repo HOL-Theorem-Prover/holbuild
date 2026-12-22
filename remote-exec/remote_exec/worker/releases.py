@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 
-from remote_exec.cache import blob_key, cache_nodes, preferred_identities, ranked_nodes
+from remote_exec.cache import cache_nodes, preferred_identities, ranked_nodes
 from remote_exec.formats import SHA256, InlineBlob
 
 from .lifecycle import Drain, DrainStopped, stop_group
@@ -89,6 +89,7 @@ class SpecHead:
     checkpoint_saves: bool
     checkpoint_target: bool
     text: bytes = field(repr=False)
+    scan_failures: bool = False
 
 
 @dataclass(frozen=True)
@@ -191,27 +192,18 @@ class Releases:
                 self._wait(_PREPARE_POLL_SECONDS)
 
     def read_spec(
-        self, spec_sha256: str, inline: Sequence[InlineBlob] = (), *, local_cache: str | None = None
+        self, spec_sha256: str, inline: Sequence[InlineBlob] = (), *, local_cache: str | None = None, local_only: bool = False
     ) -> SpecHead:
         """Take the spec from verified inline files, the same-host cache, or the remote cache."""
         spec = next((bytes.fromhex(blob.hex) for blob in inline if blob.sha256 == spec_sha256), None)
         if spec is None and local_cache is not None:
             spec = _local_spec(local_cache, spec_sha256)
-        # Older clients write to /cas/; since 0.15.0 they write compressed specs to /ac/.
+        if spec is None and local_only:
+            raise MissingSpec(f"spec {spec_sha256} is no longer in the host cache")
         if spec is None:
-            spec = self._fetch_spec(spec_sha256, f"cas/{spec_sha256}", spec_sha256)
+            spec = self._fetch_spec(spec_sha256)
         if spec is None:
-            compressed = self._fetch_spec(spec_sha256, f"ac/{blob_key(spec_sha256)}", blob_key(spec_sha256))
-            if compressed is None:
-                raise MissingSpec(f"spec {spec_sha256} is missing from the remote cache: HTTP 404")
-            # zstd checks the frame's checksum; exec-action checks the spec's digest.
-            with tempfile.TemporaryFile() as source:
-                source.write(compressed)
-                source.seek(0)
-                decoded = self._run(["zstd", "-dcq"], stdin=source.fileno())
-            if decoded.returncode != 0:
-                raise RuntimeError(f"spec {spec_sha256} in the remote cache is corrupt: {decoded.stderr.decode().strip()}")
-            spec = decoded.stdout
+            raise MissingSpec(f"spec {spec_sha256} is missing from the remote cache: HTTP 404")
         lines = spec.decode(errors="replace").splitlines()
         versions = [line.removeprefix("holbuild-version=") for line in lines if line.startswith("holbuild-version=")]
         if len(versions) != 1:
@@ -221,16 +213,17 @@ class Releases:
         deps_key = deps_keys[0] if len(deps_keys) == 1 and SHA256.fullmatch(deps_keys[0]) else None
         head = lines[: lines.index("action-text")] if "action-text" in lines else lines
         saves = not {"option no-checkpoint-saves=true", "option skip-checkpoints=true"} & set(head)
-        return SpecHead(versions[0], deps_key, saves, "option checkpoint-target=true" in head, spec)
+        scan_failures = any(line.startswith("option scan-failures=") for line in head)
+        return SpecHead(versions[0], deps_key, saves, "option checkpoint-target=true" in head, spec, scan_failures)
 
-    def _fetch_spec(self, spec_sha256: str, path: str, digest: str) -> bytes | None:
+    def _fetch_spec(self, spec_sha256: str) -> bytes | None:
         # A ring can fail over. Retry a lone node within the deadline, or until the worker drains.
         nodes = cache_nodes(self.remote_cache)
         delays = iter(ONE_NODE_RETRY_DELAYS if len(nodes) == 1 else ())
         deadline = time.monotonic() + sum(ONE_NODE_RETRY_DELAYS)
         while True:
             try:
-                return self._fetch_spec_once(nodes, spec_sha256, path, digest)
+                return self._fetch_spec_once(nodes, spec_sha256)
             except CacheUnavailable as error:
                 delay = next(delays, None)
                 if delay is None or time.monotonic() + delay > deadline:
@@ -238,7 +231,7 @@ class Releases:
                 print(f"{error}; retrying in {delay:g} s", file=sys.stderr, flush=True)
                 self._wait(delay)
 
-    def _fetch_spec_once(self, nodes: list[str], spec_sha256: str, path: str, digest: str) -> bytes | None:
+    def _fetch_spec_once(self, nodes: list[str], spec_sha256: str) -> bytes | None:
         # -g: no URL globbing, whose errors print the URL with any credentials in it.
         # The status follows the body on its own line: 000 when there was no answer.
         # A stalled node is given up on within the retry window, so a cache of one node is asked again.
@@ -251,10 +244,10 @@ class Releases:
         # Every node is asked before a miss: until a node has written a new spec through to the shared store, only
         # that node holds it.  A spec the client sent must be there, so a node that failed leaves it unavailable even
         # when another answered 404.
-        for node in ranked_nodes(nodes, digest, preferred):
+        for node in ranked_nodes(nodes, spec_sha256, preferred):
             # Not check=True: its error would print credentials in the command line.
             try:
-                fetched = self._run([*command, f"{node}/{path}"], timeout=120)
+                fetched = self._run([*command, f"{node}/cas/{spec_sha256}"], timeout=120)
             except subprocess.TimeoutExpired:
                 unavailable = f"fetching spec {spec_sha256} from the remote cache timed out"
                 continue
@@ -271,7 +264,7 @@ class Releases:
             raise CacheUnavailable(unavailable)
         return None
 
-    def holbuild(self, version: str) -> str:
+    def holbuild(self, version: str, *, installed_only: bool = False) -> str:
         """Raise Unreleased for versions the worker cannot obtain or run."""
         if not RELEASE.fullmatch(version):
             raise Unreleased(f"holbuild {version!r} is not a release version")
@@ -282,13 +275,17 @@ class Releases:
             raise Unreleased(f"holbuild {version} is older than this worker's minimum release {floor}")
         baked = os.path.join(self.baked_root, f"v{version}", "bin", "holbuild")
         if os.path.isfile(baked) and os.access(baked, os.X_OK):
-            self._check_sandbox(baked, version)
+            if not installed_only:
+                self._check_sandbox(baked, version)
             return baked
         directory = os.path.join(self.root, f"v{version}")
         executable = os.path.join(directory, "bin", "holbuild")
         if os.path.exists(os.path.join(directory, COMPLETE)):
-            self._check_sandbox(executable, version)
+            if not installed_only:
+                self._check_sandbox(executable, version)
             return executable
+        if installed_only:
+            raise Unreleased(f"holbuild {version} is no longer installed")
         os.makedirs(self.root, exist_ok=True)
         with open(os.path.join(self.root, f"v{version}.lock"), "a") as lock:
             self._lock(lock.fileno())

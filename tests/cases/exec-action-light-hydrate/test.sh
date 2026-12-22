@@ -27,6 +27,7 @@ writer_pid=""
 legacy_pid=""
 fill_pid=""
 cleanup() {
+  if [[ -f "$tmpdir/control/download-enable" ]]; then touch "$tmpdir/control/download-release"; fi
   if [[ -d "$tmpdir/preload.pause" ]]; then touch "$tmpdir/preload.pause/release"; fi
   if [[ -d "$tmpdir/cone.pause" ]]; then touch "$tmpdir/cone.pause/release"; fi
   cleanup_pids KILL "$replace_pid" "$fill_pid"
@@ -284,6 +285,81 @@ install_test_entry() {
   mv "$entry/"{staged,manifest}
 }
 
+# Reuse the exported action with extra cached dependencies so the signature
+# downloads can saturate either install width without building more theories.
+write_t 'ALL_TAC >> FAIL_TAC "after mixed full install"'
+HOLBUILD_TEST_DEPS_BUNDLE_BYTES=1000000000 export_spec mixed-full unnamed
+python3 "$SCRIPT_DIR/install-fixture.py" "$tmpdir" "$spec" "$c_key"
+source_hash=$(awk '$1 == "source" { print $4 }' "$tmpdir/remote/cas/$spec")
+c_sig=$(awk '$1 == "blob" && $2 == "sig" { print $3 }' "$tmpdir/$c_key.manifest")
+for key in "${fill_keys[@]}"; do
+  install_test_entry "$tmpdir/install-cache" "$key" "$tmpdir/$key.manifest"
+done
+printf 'holbuild-cache-members-v1\n%s\n' "$url" > "$tmpdir/remote/membership"
+mkdir "$tmpdir/remote/mirror"
+ln -s ../cas "$tmpdir/remote/mirror/cas"
+ln -s ../ac "$tmpdir/remote/mirror/ac"
+printf 'silent\n' > "$tmpdir/curl-command.cfg"
+
+check_install_width() {
+  local name=$1 endpoint=$2 width=$3 spec_file=$tmpdir/install-width.spec
+  local digest
+  digest=$(sha256sum < "$spec_file" | cut -d' ' -f1)
+  worker_cache=$tmpdir/worker-$name
+  link_hol_toolchain_cache "$worker_cache"
+  cp -R "$tmpdir/install-cache/." "$worker_cache/"
+  printf 'corrupt signature\n' > "$worker_cache/blobs/$c_sig"
+  : > "$request_log"
+  rm -f "$tmpdir/control/"download-{key,release}
+  touch "$tmpdir/control/download-enable"
+  HOLBUILD_CACHE=$worker_cache "$HOLBUILD_BIN" --remote-cache "$endpoint" exec-action "$digest" \
+    --spec-file "$spec_file" --blob-file "$tmpdir/remote/cas/$source_hash" \
+    --cache-limit-gb 1000 --result "$tmpdir/$name.result" > "$tmpdir/$name.log" 2>&1 &
+  fill_pid=$!
+  wait_for_log_count '^GET .*/cas/' "$request_log" "$width" 15 "$fill_pid"
+  # The held downloads occupy all slots before C's remote restore can start.
+  # Its fully local peer finished, and C's valid data was never placed.
+  find "$worker_cache" -name ATheory.sig -print -quit | grep -q .
+  if [[ -n $(find "$worker_cache" -name 'CTheory.*' -print -quit) ]]; then
+    echo "$name placed part of C before fetching its corrupt signature" >&2
+    exit 1
+  fi
+  if [[ -f "$worker_cache/action-resident" ]]; then
+    require_no_grep "$c_key" "$worker_cache/action-resident"
+  fi
+  finish_fill "$name"
+  require_grep 'after mixed full install' "$tmpdir/$name.log"
+  hydrated "$name" full 19
+  if [[ $(exec_action_phase_ms "$name" cacheinstallpeak) != "$width" ||
+        $(exec_action_phase_ms "$name" cacheinstallblobokn) != 18 ]]; then
+    echo "$name expected a peak of $width and 18 signature downloads" >&2
+    cat "$tmpdir/$name.result" >&2
+    exit 1
+  fi
+  cmp "$tmpdir/remote/cas/$c_sig" "$worker_cache/blobs/$c_sig"
+  require_grep "$c_key" "$worker_cache/action-resident"
+}
+check_install_width fixed-install "$url" 16
+require_no_grep 'using the curl command' "$tmpdir/fixed-install.log"
+check_install_width ring-install "$url,$url/mirror" 4
+HOLBUILD_REMOTE_CACHE_DISCOVERY_URL=$url/membership check_install_width discovery-install "$url" 4
+require_grep '^GET /membership$' "$request_log"
+HOLBUILD_REMOTE_CACHE_CURL_CONFIG=$tmpdir/curl-command.cfg check_install_width curl-install "$url" 4
+require_grep 'using the curl command' "$tmpdir/curl-install.log"
+
+# A local data-header failure is collected before a remote miss. Keep their
+# original order in the receipt, including when the first dependency misses remotely.
+worker_cache=$tmpdir/worker-missing-order
+link_hol_toolchain_cache "$worker_cache"
+cp -R "$tmpdir/install-cache/." "$worker_cache/"
+missing_spec=$tmpdir/install-missing.spec
+missing_digest=$(sha256sum < "$missing_spec" | cut -d' ' -f1)
+run_exec_action_worker install-missing "$worker_cache" "$missing_digest" "$PWD" \
+  --spec-file "$missing_spec" --blob-file "$tmpdir/remote/cas/$source_hash"
+expect_exec_action install-missing 3 'status=failed' 'failure=input-missing'
+diff -u "$tmpdir/install-missing.expected" <(sed -n '/^missing=/p; /^missing-more=/p' "$tmpdir/install-missing.result")
+worker_cache=$tmpdir/worker
+
 rm -rf "$worker_cache"
 link_hol_toolchain_cache "$worker_cache"
 pause_fill fill-interrupted
@@ -338,6 +414,9 @@ for phase in write hit; do
   expect_exec_action "fill-$phase" 1 "status=failed" "failure=proof"
   exec_action_phases "fill-$phase" | grep -qx "cone$phase:1"
 done
+hydrated fill-write 2 0
+exec_action_phases fill-write | grep -qx 'cachewalkbloblocaln:2'
+require_no_grep '^phase-ms=.*cachewalkpeak:' "$tmpdir/fill-write.result"
 
 # If a nonportable remote read loses to a valid local publication, the
 # successful retry contributes no hint and the cone can be written.

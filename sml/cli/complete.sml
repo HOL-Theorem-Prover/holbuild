@@ -34,7 +34,7 @@ val build_cache_flags =
    "--emit-output-hashes", "--warn-unreachable", "--trknl", "--probes-may-follow", "--goal-differences"]
 val build_cache_valued =
   [("--proof-scope", Words ["root", "all"]), ("--tactic-timeout", Nothing), ("--heavy-tactic-timeout", Nothing),
-   ("--checkpoint-seconds", Nothing),
+   ("--checkpoint-seconds", Nothing), ("--scan-failures", Nothing),
    ("--tool-cache", Nothing), ("--scratch-input", Nothing)]
 
 val theory_run_flags = HolbuildCliOptions.theory_run_flags
@@ -51,14 +51,20 @@ fun command name : command =
          operands = Targets}
     | "plan" =>
         {flags = theory_run_flags,
-         valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories), ("--plan-out", Nothing)],
+         valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories), ("--plan-out", Nothing), ("--base-slice", Nothing),
+           ("--load-index-out", Nothing), ("--plan-deps-out", Nothing),
+           ("--base-plan-deps-delta", Nothing), ("--plan-deps-delta-out", Nothing)],
          operands = Targets}
     | "run-theory" =>
         {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
          valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing), ("--plan", Nothing),
                    ("--event-fd", Nothing), ("--control-fd", Nothing), ("--late-parent", Theories),
                    ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),
-                   ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing),
+                   ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing), ("--first-changed-byte", Nothing),
+                   ("--descriptor", Nothing), ("--cone-index", Nothing), ("--write-cone-index", Nothing),
+                   ("--cone-index-dir", Nothing), ("--deps-output-key", Nothing),
+                   ("--load-index", Nothing), ("--plan-deps", Nothing),
+                   ("--plan-deps-key", Nothing), ("--plan-deps-delta", Nothing),
                    ("--probe-point", Nothing), ("--probe-script", Nothing)], operands = Nothing}
     | "run-script" =>
         {flags = ["--streams", "--fetch-only"],
@@ -92,7 +98,7 @@ fun command name : command =
     | "cache" => {flags = [], valued = [], operands = Nothing}
     | "exec-action" =>
         {flags = ["--share-heaps", "--share-deps-heap", "--sweep-only", "--last-host", "--answer-before-upload",
-                   "--cone-records", "--inline-log"],
+                   "--cone-records", "--inline-log", "--scan-frames"],
          valued = [("--cache-limit-gb", Nothing), ("--cache-reserve-gb", Nothing), ("--cache-min-free-gb", Nothing),
                    ("--result", Nothing), ("--spec-file", Nothing), ("--blob-file", Nothing), ("--ahead-parent", Nothing),
                    ("--ahead-wait-seconds", Nothing), ("--checkout", Nothing)],
@@ -137,12 +143,17 @@ fun valued_option command_opt word =
    option that takes a value, and a --source-dir they give. *)
 fun scan words =
   let
+    val directory_mode = List.exists (fn word => word = "--cone-index-dir" orelse
+                            String.isPrefix "--cone-index-dir=" word) words
+    fun valued command word =
+      if directory_mode andalso word = "--write-cone-index" then NONE
+      else valued_option command word
     fun loop command pending source_dir [] = (command, pending, source_dir)
       | loop command (SOME option) source_dir (word :: rest) =
           loop command NONE (if option = "--source-dir" then SOME word else source_dir) rest
       | loop command NONE source_dir (word :: rest) =
           if String.isPrefix "-" word then
-            (case valued_option command word of
+            (case valued command word of
                  SOME _ => loop command (SOME word) source_dir rest
                | NONE =>
                    loop command NONE

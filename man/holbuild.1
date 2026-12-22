@@ -141,11 +141,45 @@ fail instead of building locally.
 .RE
 .TP
 .B plan \-\-json \fR[\fIRUN OPTIONS\fR] [\fITARGET ...\fR]
-Write one JSON line to standard output with the selected theories' sources,
-input keys and direct theory dependencies. Each edge is an index into the
-node array. Each node's \fBtarget\fR boolean marks a requested or default
-target after expansion. The plan gives source and input paths relative to
-the checkout when they are inside it, and absolute paths for external inputs.
+Write one JSON line to standard output. Plan API version 2 gives each selected
+theory and SML library a record in
+.BR records .
+Each record contains its own source digest, extracted facts, declared inputs,
+action recipe, keys and ordered project edges. The
+.B nodes
+array describes scheduled theories. Each scheduling edge is an index into
+that array. In API version 3, plan table text fields index the shared
+.B strings
+array. Ordered text lists index the shared
+.B lists
+array, whose entries contain string indices. Decode a node's record key
+and ordered library keys before looking up source records. Use those
+records' source and extra input paths to stage the theory. Paths within
+the source root are relative to it. External paths are absolute.
+Sources supplied by the HOL toolchain have
+.B facts
+set to JSON null.
+The shared
+.B load_index
+contains the module and output-owner tables referenced by descriptors.
+Its rows contain pairs of string indices. A descriptor is a sequence
+of rows. Decode each field as a string index, except for the fields
+following the
+.B L
+tag, which are list indices. Join each of those decoded lists with
+byte 0x02. Join the fields of each row with byte 0x01 and end each row
+with a newline to reconstruct the descriptor.
+Source paths starting with
+.B $HOLDIR/
+are relative to the selected HOL toolchain. Supply its path with
+.B \-\-holdir
+when running a descriptor. The descriptor's
+.B G
+row is empty unless the script or a declared input needs a Git checkout.
+In that case the row names the immutable plan dependency table.
+Each node's
+.B target
+boolean marks a requested or default target after expansion.
 Diagnostics go to standard error.
 An invalid request, such as an unknown target or malformed project file,
 gives exit status 4.
@@ -153,7 +187,20 @@ The toolchain object includes a sorted
 .B theories
 array of theory names from the toolchain's
 .B sigobj
-directory.
+directory, and an
+.B install_key
+naming the installation directory beneath
+.B hol-toolchains .
+The plan's
+.B load_index_key
+and
+.B plan_deps_key
+identify its immutable tables. Use
+.BI \-\-load\-index\-out " FILE"
+and
+.BI \-\-plan\-deps\-out " FILE"
+to write them as opaque files. The dependency table carries checkout
+recipes, theory restore metadata, library load metadata, and source digests.
 For a script run, repeat
 .BI \-\-context " NAME" ,
 .BI \-\-load " MODULE" ,
@@ -178,7 +225,7 @@ also write an opaque handoff for the selected theories.
 Each
 .B run\-theory
 request restores its theory and dependencies.
-The JSON output keeps the same fields.
+The handoff does not affect the JSON plan.
 Projects with manifest generators require ordinary planning.
 The integer
 .B theory_handoff
@@ -186,6 +233,97 @@ in
 .B holbuild \-\-version \-\-json
 advertises the handoff format version (1).
 Both commands must use the same holbuild release.
+With
+.BI \-\-base\-slice " FILE"
+read a JSON slice of a plan with the same options and selectors. Supply
+.BR api_version ,
+.BR minimum_version ,
+.BR request ,
+.BR pipeline_switch ,
+.BR slice_compatible ,
+.B config_environment
+and
+.B toolchain
+from the base plan. Also copy the
+.B load_index_key
+and
+.B plan_deps_key
+from that plan. A plan whose machine fields contain non-UTF-8 bytes has
+.B slice_compatible
+set to false. Slice planning returns a typed fallback for such a plan.
+Supply the complete snapshot diff as
+.B changes
+entries with
+.B path
+and
+.B kind
+fields. Use the plan's canonical paths, relative to the source root for local
+files and absolute for external files. Include external changes in the diff.
+Change kinds are
+.BR modified ,
+.BR added ,
+and
+.BR deleted .
+Include in base plan order the dirty
+.B records
+and their reverse-edge descendants from the base record graph. Include the
+corresponding theory
+.B nodes
+and matching
+.BR guards .
+Also include the changed
+.B entry_sources
+facts from outside the selected record graph. These sources can affect
+timeout policies even when the requested theories have unchanged keys.
+.PP
+Supply unchanged direct parents in
+.B boundary
+as
+.B key
+and
+.B input_key
+entries. When an affected theory has changed ancestry, also include the
+remaining unchanged ancestor entries, with their ordered
+.BR edges .
+Include each referenced unchanged library once in
+.B libraries
+with its
+.B key
+and
+.BR self_input_key .
+.PP
+The files supplied to the planner need only include the modified sources.
+Run from the snapshot root or set it with
+.BR \-\-source\-dir .
+The sparse planner takes no project lock. Keep the snapshot stable while it
+runs.
+The output has type
+.B delta
+and contains replacement
+.BR records ,
+.B nodes
+and
+.BR entry_sources ,
+as well as the base table keys. Use
+.BI \-\-plan\-deps\-delta\-out " FILE"
+to write an opaque overlay of changed dependency records.
+Pass the previous overlay with
+.BI \-\-base\-plan\-deps\-delta " FILE"
+to carry its changes forward. The base tables are written only by a full
+plan. An incompatible slice returns type
+.B fallback
+with a machine-readable
+.B reason
+and optional
+.BR path .
+On fallback, plan again from the full snapshot. Changes to dependency facts,
+source inventory, toolchain, manifests, generator files, declared extra
+inputs, external files, symlinked source members, the pipelining switch and
+environment bindings used by dependency overrides require a full plan.
+.B \-\-base\-slice
+and
+.B \-\-plan\-out
+cannot be combined.
 The plan uses the HOL toolchain that the cache selects for the project pin,
 the requested kernel and the Poly/ML in use, and holds its usage lease.
 It never builds that toolchain: a missing or incomplete one gives exit status 3.
@@ -229,6 +367,81 @@ The command runs offline, as with
 a dependency found only in a remote cache is missing, which gives exit status 3.
 SIGTERM or SIGINT stops the run and its HOL child with exit status 3.
 A run stopped before it publishes leaves no final cache entry.
+.TP
+.BI \-\-descriptor " FILE"
+Read the opaque theory descriptor emitted by
+.BR "plan \-\-json" .
+It supplies the theory and input key. For a full run, supply the same
+build flags as the plan.
+.TP
+.BI \-\-write\-cone\-index " DIR"
+Index the verified dependency outputs during a full run. With
+.B \-\-cone\-index\-dir
+and
+.B \-\-plan\-deps\-key ,
+use this flag without a directory operand to index the cold run's dependency
+snapshot. The
+.B cone_index
+event names the published index.
+.TP
+.BI \-\-cone\-index " PATH"
+Use the index with
+.B \-\-descriptor
+and
+.B \-\-holdir
+to resume with only the script and its declared inputs.
+.B incremental_fallback
+and exit status 3 ask the caller to retry with the full dependencies.
+.TP
+.BI \-\-cone\-index\-dir " DIR"
+Select a saved cone under
+.I DIR
+by the descriptor's dependency key and the
+.BI \-\-deps\-output\-key " KEY"
+reported by the full run's
+.B cone_index
+event. Supply
+.B \-\-descriptor
+and
+.BR \-\-holdir .
+This option is mutually exclusive with
+.BR \-\-cone\-index .
+Saved builds and probes require the cone's proof timeout certificate unless
+.B \-\-allow\-cache\-timeout\-discrepancy
+is set.
+Alternatively supply
+.BI \-\-plan\-deps\-key " KEY"
+instead of
+.B \-\-deps\-output\-key
+for a cold descriptor run that restores its dependencies from the local cache
+and serializes writes to the run root with the exclusive project lock.
+.TP
+.BI \-\-plan\-deps\-key " KEY"
+Select the immutable dependency table under the cone root for cold execution.
+The key must match the descriptor's Git dependency table key when present.
+.TP
+.BI \-\-plan\-deps\-delta " FILE"
+Apply a dependency overlay emitted by
+.BR "plan \-\-plan\-deps\-delta\-out"
+to the selected base table during cold execution.
+.TP
+.BI \-\-load\-index " FILE"
+With
+.BR \-\-cone\-index\-dir ,
+verify the table written by
+.B plan \-\-load\-index\-out
+against the descriptor and publish it under the cone root when absent.
+.TP
+.BI \-\-plan\-deps " FILE"
+Seed a missing dependency table with the file written by
+.BR "plan \-\-plan\-deps\-out" .
+The table must match the selected plan dependency key and is stored under the
+cone root. Saved builds use it when they need Git sources.
+.TP
+.BI \-\-first\-changed\-byte " N"
+Limit saved-state selection and report required proof time from accepted
+execution intervals ending after this byte. With no offset, all accepted
+intervals count.
 .TP
 .BI \-\-control\-fd " M"
 Read JSON lines on a separate readable descriptor. Each line has a
@@ -312,6 +525,11 @@ and
 must be used together. Run the script in a saved local proof state and
 stream its output to standard error. A mismatched generation is rejected
 before the script runs.
+With
+.B \-\-descriptor
+and
+.BR \-\-cone\-index\-dir ,
+the probe uses the saved state without planning or restoring dependencies.
 Edit and probe requests wait for the final outputs of any late parents
 before starting HOL.
 The
@@ -638,7 +856,7 @@ Sweep the worker cache only, as
 .B \-\-sweep\-only
 below says, and run no action.
 .TP
-.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-answer\-before\-upload\fR] [\fB\-\-cone\-records\fR] [\fB\-\-inline\-log\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-blob\-file \fIFILE\fR ...] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
+.B exec\-action \fISPEC\-SHA256\fR \fB\-\-cache\-limit\-gb \fIN\fR [\fB\-\-cache\-reserve\-gb \fIN\fR] [\fB\-\-cache\-min\-free\-gb \fIN\fR] [\fB\-\-share\-heaps\fR | \fB\-\-share\-deps\-heap\fR] [\fB\-\-pipeline\fR] [\fB\-\-last\-host\fR] [\fB\-\-checkout \fIID\fR] [\fB\-\-answer\-before\-upload\fR] [\fB\-\-cone\-records\fR] [\fB\-\-inline\-log\fR] [\fB\-\-scan\-frames\fR] [\fB\-\-result \fIFILE\fR] [\fB\-\-spec\-file \fIFILE\fR] [\fB\-\-blob\-file \fIFILE\fR ...] [\fB\-\-ahead\-parent \fIINPUT_KEY\fB:\fISPEC\-SHA256\fR ... [\fB\-\-ahead\-wait\-seconds \fIN\fR]]
 Run the action specification stored in the remote cache as
 .I SPEC\-SHA256
 (see
@@ -752,10 +970,11 @@ tries per checkout, so checkouts building the same theory keep their own.
 .B \-\-answer\-before\-upload
 With
 .BR \-\-share\-heaps ,
-a failed action that left a failed prefix on the deps-loaded heap it restored
-puts the prefix in the host store and record, writes its result with
-.BR publication=pending ,
-and only then uploads it.
+a failed action can write its result with
+.B publication=pending
+before uploading a saved checkpoint.
+It stages dependency heap-backed checkpoints in the host store before the
+result and adds standalone failed prefixes to the host store after upload.
 With
 .BR \-\-result " FILE" ,
 .I FILE.published
@@ -784,6 +1003,12 @@ holbuild release that knows the flag.
 .TP
 .BI \-\-result " FILE"
 Where to write the result record (default: standard output).
+.TP
+.B \-\-scan\-frames
+For fleet workers running an opted-in failure scan, write each progress
+frame atomically beside the result file for the worker to forward while
+the action runs. Requires
+.BR \-\-result .
 .TP
 .BI \-\-spec\-file " FILE"
 Take the spec from
@@ -1101,9 +1326,12 @@ Print the version. With
 .B \-\-json ,
 print one JSON line containing
 .BR release ", " api_version ", " runtime ", " manifest ", " cutoff ,
+.BR theory_manifest ,
+.BR theory_handoff ,
+.BR machine_plan ,
 and
-.B theory_manifest .
-These fields identify the release, runtime sources, and supported cache formats.
+.B theory_descriptor .
+These fields identify the release, runtime sources, and supported formats.
 .
 .SH BUILD OPTIONS
 Options of
@@ -1279,12 +1507,15 @@ and conflicts with
 .BR \-\-skip\-proof\-steps .
 .TP
 .BI \-\-scan\-failures " SECONDS"
-For local builds and
+For builds and
 .BR run\-theory ,
 continue checking after an ordinary theorem proof failure for up to
 .I SECONDS
 from the first failure. Report further failures with the names of earlier
 failed theorems assumed during the scan. A failed scan exports no theory.
+Fleet builds with
+.B \-\-json
+report failure and ready-point events while the action runs.
 This option cannot be combined with
 .B \-\-tool\-cache
 or
@@ -1327,7 +1558,14 @@ The build refuses
 the tracing kernel, a target that is not pure and a target outside the proof scope.
 Handles print only for a marked build, after their states are stored; the build's log ends with them after a line
 .BR "holbuild probe\-points:" ,
-so a cut worker log keeps them (a worker keeps the first 16 MiB and last 48 MiB of a log over 64 MiB, and a block cut through is not complete, so a block of more than 48 MiB fails the build) and the client reads handles only from the last complete block, which the build always writes, between that line and
+so a cut worker log keeps them.
+For logs over 64 MiB the worker normally retains the first 16 MiB and last 48 MiB.
+For a failure scan it reserves the scan trailer and proof footer, retains as much of the log ending at the first failure as fits, and uses any spare room for the final log tail.
+The retained scan summary keeps whole additional-failure rows up to 8 MiB on marked builds and 47 MiB otherwise, reduced to reserve the first diagnostic, preserving the stop reason and reporting
+.B additional_failures_omitted
+in JSON if rows were omitted. Live failure and ready-point events are unaffected.
+Proof timing rows and probe handles share a 47 MiB footer limit; a marked action fails if the footer would exceed it.
+The client reads handles only from the last complete block, which the build always writes, between that line and
 .BR "holbuild probe\-points\-end" .
 A state that cannot be saved or stored fails the build, a save lost inside TRY included.
 A text that opens a structure has no hole; a hole runs the

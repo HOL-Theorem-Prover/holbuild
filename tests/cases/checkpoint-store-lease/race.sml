@@ -3,6 +3,7 @@ use "sml/holbuild-script.sml";
 
 structure Storage = HolbuildBuildExecCheckpointStorage;
 val root = valOf (OS.Process.getEnv "LEASE_RACE_ROOT");
+val role = valOf (OS.Process.getEnv "LEASE_RACE_ROLE");
 val store = Storage.share_store root;
 val family = OS.Path.concat (store, "heap");
 val lease = Storage.store_lease_path family;
@@ -13,13 +14,15 @@ fun require true _ = ()
   | require false message = raise Fail message;
 
 val _ =
-  if OS.Process.getEnv "LEASE_RACE_ROLE" = SOME "waiter" then
+  (mark (role ^ "-ready"); step ());
+
+val _ =
+  if role = "waiter" then
     Storage.with_store_family_lease store "heap" (fn () =>
       (HolbuildBuildExecBase.link_or_copy_file (OS.Path.concat (family, "blob")) (OS.Path.concat (root, "placed"));
        step ()))
   else
-    (step ();
-     require (HolbuildFileLock.remove_unheld {path = lease}) "could not unlink the old lease";
+    (require (HolbuildFileLock.remove_unheld {path = lease}) "could not unlink the old lease";
      mark "unlinked";
      step ();
      require (not (Storage.try_lease_store_family store "heap")) "shared acquisition ignored an exclusive lease";

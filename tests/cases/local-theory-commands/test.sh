@@ -5,6 +5,7 @@ HOLBUILD_BIN=$1
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 
 tmp=$(make_temp_dir)
 trap 'cleanup_test_server "$tmp" "${server_pid:-}" "$?"' EXIT
@@ -97,6 +98,7 @@ printf '\n(* A transitive input changed. *)\n' >> src/SharedLib.sml
 
 python3 - "$tmp" "$managed_holdir" <<'PY'
 import json
+from machine_plan import decode_plan, load_plan
 from pathlib import Path
 import re
 import sys
@@ -109,28 +111,45 @@ assert "boolTheory" in theories and "listTheory" in theories
 def plan(file):
     lines = (temp / file).read_text().splitlines()
     assert len(lines) == 1, lines
-    graph = json.loads(lines[0])
-    assert set(graph) == {"api_version", "minimum_version", "toolchain", "nodes"}
-    assert graph["api_version"] == 1
+    wire = json.loads(lines[0])
+    assert len(wire["strings"]) == len(set(wire["strings"]))
+    assert len(wire["lists"]) == len(set(map(tuple, wire["lists"])))
+    graph = decode_plan(wire)
+    assert set(graph) == {"api_version", "type", "minimum_version", "toolchain", "request",
+                          "nodes", "records", "entry_sources", "guards", "load_index", "pipeline_switch", "config_environment",
+                          "slice_compatible", "load_index_key", "plan_deps_key"}
+    assert graph["api_version"] == 3 and graph["type"] == "plan" and graph["slice_compatible"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", graph["minimum_version"])
+    for name in ("load_index_key", "plan_deps_key"):
+        assert re.fullmatch(r"[0-9a-f]{64}", graph[name])
     toolchain = graph["toolchain"]
-    assert set(toolchain) == {"git", "rev", "kernel", "theory_key", "exact_key", "base_state", "theories"}
+    assert set(toolchain) == {"git", "rev", "kernel", "theory_key", "exact_key", "base_state", "heap_runtime",
+                              "analysis_key", "theories", "install_key"}
+    assert toolchain["install_key"] == Path(sys.argv[2]).parent.name
     assert toolchain["theories"] == theories
-    for name in ("theory_key", "exact_key", "base_state"):
+    for name in ("theory_key", "exact_key", "base_state", "analysis_key"):
         assert re.fullmatch(r"[0-9a-f]{64}", toolchain[name])
     nodes = graph["nodes"]
+    records = {row["key"]: row for row in graph["records"]}
+    assert len(records) == len(graph["records"])
+    for row in records.values():
+        assert set(row["edges"]) <= records.keys()
+        for entry in [row["facts"]["file"], *row["extra_inputs"]]:
+            assert re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+            assert all(part not in ("", ".", "..") for part in entry["path"].split("/")), entry
     for node in nodes:
-        assert set(node) == {"id", "stem", "input_key", "self_key", "deps_key",
-                             "run_contract", "target", "edges", "pipeline", "reuse", "sources", "extra_inputs"}
+        assert set(node) == {"key", "id", "stem", "input_key", "self_key", "deps_key", "run_contract",
+                             "target", "edges", "pipeline", "reuse", "libraries", "preload_order_lines",
+                             "descriptor"}
+        assert node["descriptor"].splitlines()[0] == "holbuild-theory-descriptor-v2"
         assert set(node["reuse"]) == {"proof_timeout", "extra_outputs", "require_trace"}
         assert isinstance(node["pipeline"], bool) and isinstance(node["target"], bool)
         assert all(0 <= index < len(nodes) for index in node["edges"])
         for name in ("input_key", "self_key", "deps_key", "run_contract"):
             assert re.fullmatch(r"[0-9a-f]{64}", node[name])
-        for entry in node["sources"] + node["extra_inputs"]:
-            assert re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
-        for path in [node["stem"]] + [x["path"] for x in node["sources"] + node["extra_inputs"]]:
-            assert all(part not in ("", ".", "..") for part in path.split("/")), path
+        assert all(part not in ("", ".", "..") for part in node["stem"].split("/"))
+        assert records[node["key"]]["input_key"] == node["input_key"]
+        assert all(records[key]["kind"] in ("sml", "sig") for key in node["libraries"])
     return {n["id"]: n for n in nodes}, nodes
 
 initial, order = plan("plan.json")
@@ -160,12 +179,23 @@ assert {name for name, node in initial.items() if node["target"]} == {"ChildTheo
 assert {name for name, node in timeout.items() if node["target"]} == {"MiddleTheory"}
 assert timeout["ParentTheory"]["reuse"]["proof_timeout"] == 25
 assert [order[i]["id"] for i in initial["ChildTheory"]["edges"]] == ["MiddleTheory"]
-assert {x["path"] for x in initial["ParentTheory"]["sources"]} == {
-    "src/ParentScript.sml", "src/LocalLib.sml", "src/SharedLib.sml"}
+records = {row["key"]: row for row in load_plan((temp / "plan.json").read_text())["records"]}
+
+def files(row):
+    return row["facts"]["file"]["path"], [item["path"] for item in row["extra_inputs"]]
+
+parent = initial["ParentTheory"]
+assert files(records[parent["key"]]) == ("src/ParentScript.sml", ["data/message"])
+assert [files(records[key]) for key in parent["libraries"]] == [
+    ("src/SharedLib.sml", ["data/table"]),
+    ("src/LocalLib.sml", []),
+]
 assert "listRangeTheory" not in initial
-assert initial["ParentTheory"]["extra_inputs"][0]["path"] == "data/message"
-assert {x["path"] for x in initial["ParentTheory"]["extra_inputs"]} == {"data/message", "data/table"}
-assert {x["path"] for x in initial["ChildTheory"]["extra_inputs"]} == {"data/table"}
+child = initial["ChildTheory"]
+assert files(records[child["key"]]) == ("src/ChildScript.sml", [])
+assert [files(records[key]) for key in child["libraries"] if records[key]["extra_inputs"]] == [
+    ("src/SharedLib.sml", ["data/table"]),
+]
 (temp / "parent-key").write_text(changed["ParentTheory"]["input_key"])
 (temp / "middle-key").write_text(changed["MiddleTheory"]["input_key"])
 PY
@@ -273,7 +303,7 @@ import sys
 temp, key = Path(sys.argv[1]), sys.argv[2]
 events = [json.loads(line) for line in (temp / "events").read_text().splitlines()]
 assert events[-2]["type"] == "verdict" and events[-2]["ok"], events
-assert events[-2]["hol_start_ms"] is not None and events[-2]["proof_exec_us"] is None, events
+assert events[-2]["hol_start_ms"] is not None and events[-2]["proof_exec_us"] >= 0, events
 assert any(event["type"] == "deps_loaded" for event in events), events
 outputs = events[-1]
 assert outputs["type"] == "outputs" and outputs["input_key"] == key, events
@@ -327,10 +357,48 @@ for ext in dat sig sml; do
   cmp ".holbuild/obj/src/ParentTheory.$ext" "$tmp/handoff/.holbuild/obj/src/ParentTheory.$ext"
 done
 
+# A toolchain input through a cache alias inside the project needs the
+# selected toolchain even when run-theory has no explicit --holdir.
+(
+  cd "$tmp/handoff"
+  ln -s "$tmp/handoff-cache" cache-alias
+  ln -s "$managed_holdir/README.md" src/report.txt
+  install_key=$(basename "$(dirname "$managed_holdir")")
+  cat >> src/ParentScript.sml <<SML
+val _ = holbuild_extra_deps ["../cache-alias/hol-toolchains/$install_key/hol/README.md"];
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["report.txt"];
+val _ = let val out = TextIO.openOut "report.txt"
+        in TextIO.output (out, "project output"); TextIO.closeOut out end;
+SML
+  "$HOLBUILD_BIN" --cache-dir "$PWD/cache-alias" plan --json --skip-checkpoints ParentTheory > "$tmp/tagged.json"
+)
+python3 - "$tmp/tagged.json" "$tmp/tagged.descriptor" <<'PY'
+from machine_plan import load_plan
+from pathlib import Path
+import sys
+
+plan = load_plan(Path(sys.argv[1]).read_bytes())
+descriptor = next(node["descriptor"] for node in plan["nodes"] if node["id"] == "ParentTheory")
+assert "$HOLDIR/README.md" in descriptor
+assert "report.txt\x03src/report.txt\n" in descriptor
+Path(sys.argv[2]).write_text(descriptor)
+PY
+(
+  cd "$tmp/handoff"
+  "$HOLBUILD_BIN" --cache-dir "$PWD/cache-alias" run-theory --skip-checkpoints \
+    --descriptor "$tmp/tagged.descriptor" --event-fd 1
+) > "$tmp/tagged-events" ||
+  { cat "$tmp/tagged-events" >&2; exit 1; }
+require_grep '"type":"outputs"' "$tmp/tagged-events"
+[[ ! -L "$tmp/handoff/src/report.txt" ]]
+require_grep '^project output$' "$tmp/handoff/src/report.txt"
+
 python3 - "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$tmp" "$managed_holdir" <<'PY'
 import fcntl
 import hashlib
 import json
+from machine_plan import load_plan
 import os
 import re
 import shlex
@@ -347,7 +415,7 @@ cache = temp / "cache"
 has_modules = Path(holdir, "tools-poly/poly/theory_modules.ML").is_file()
 base = [bin_path, "--cache-dir", str(cache)]
 flags = ["--skip-checkpoints"]
-plan = {n["id"]: n for n in json.loads((temp / "changed.json").read_text())["nodes"]}
+plan = {n["id"]: n for n in load_plan((temp / "changed.json").read_text())["nodes"]}
 keys = {name: node["input_key"] for name, node in plan.items()}
 parent = keys["ParentTheory"]
 middle = keys["MiddleTheory"]
@@ -416,13 +484,13 @@ original_manifest = project_manifest.read_text()
 project_manifest.write_text(original_manifest + '\n[build.root_tactic_timeouts]\nChildTheory = 0.1\n')
 budget_handoff = temp / "budget.handoff"
 plan_command = [*base, "plan", "--json", *flags]
-before = json.loads(subprocess.check_output([*plan_command, "--plan-out", str(budget_handoff)]))
+before = load_plan(subprocess.check_output([*plan_command, "--plan-out", str(budget_handoff)]))
 parent_before = next(node for node in before["nodes"] if node["id"] == "ParentTheory")
 assert parent_before["reuse"]["proof_timeout"] == 0.1, parent_before
 bridge = Path("src/MiddleScript.sml")
 original_bridge = bridge.read_text()
 bridge.write_text('open HolKernel;\nval _ = new_theory "Middle";\nval _ = export_theory ();\n')
-after = json.loads(subprocess.check_output([*plan_command, "ParentTheory"]))["nodes"][-1]
+after = load_plan(subprocess.check_output([*plan_command, "ParentTheory"]))["nodes"][-1]
 assert after["input_key"] == parent_before["input_key"] == parent, after
 assert after["reuse"]["proof_timeout"] == 2.5, after
 rejected, = run("ParentTheory", parent, "--plan", str(budget_handoff), expected=4)
@@ -497,7 +565,7 @@ Proof
 QED
 val _ = export_theory ();
 """)
-    watcher = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "WatcherTheory"]))["nodes"][-1]
+    watcher = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "WatcherTheory"]))["nodes"][-1]
 
     def blocked(mode, *prefix, stdout=None):
         """Starts a run of WatcherTheory whose proof waits for its release FIFO.
@@ -594,7 +662,7 @@ val _ = export_theory ();
 
 def plan_theory(target, *extra):
     graph = subprocess.check_output([*base, "plan", "--json", *extra, target])
-    return next(node for node in json.loads(graph)["nodes"] if node["id"] == target)
+    return next(node for node in load_plan(graph)["nodes"] if node["id"] == target)
 
 edit_script = Path("src/EditScript.sml")
 edit_input = Path("data/edit-input")
@@ -782,7 +850,7 @@ def session_plan(root, attempt_cache, *extra, mark=True):
     marker = (marked,) if mark else ()
     planned = session_command(root, attempt_cache, "plan", "--json", *marker, "SessionTheory", *extra)
     assert planned.returncode == 0, planned
-    keys = {node["id"]: node["input_key"] for node in json.loads(planned.stdout)["nodes"]}
+    keys = {node["id"]: node["input_key"] for node in load_plan(planned.stdout)["nodes"]}
     assert "integerTheory" in keys, keys
     return keys["SessionTheory"]
 
@@ -851,6 +919,22 @@ second_holdir = second_cache / "hol-toolchains" / installed.parent.name / "hol"
 session_handoff = temp / "session.handoff"
 target_key = session_plan(first_root, first_cache, "--holdir", str(session_hol), "--plan-out", str(session_handoff))
 assert session_plan(second_root, second_cache, "--holdir", str(second_holdir)) == target_key
+
+scan_session = temp / "scan-session"
+suffix_ran = temp / "session-suffix-ran"
+scan_source = passing.replace(
+    "  conj_tac",
+    f"  (fn goal => (TextIO.closeOut (TextIO.openOut {json.dumps(str(suffix_ran))}); ALL_TAC goal)) >>\n  conj_tac",
+)
+first_script.write_text(scan_source)
+scan_flags = ("--skip-checkpoints", "--scan-failures", "5")
+session_run(first_root, first_cache, *scan_flags, session_dir=scan_session)
+suffix_ran.unlink()
+second_script.write_text(scan_source.replace("ACCEPT_TAC parent_true", 'FAIL_TAC "earlier proof failed"'))
+scanned = session_run(second_root, second_cache, *scan_flags, session_dir=scan_session, expected=1)
+assert scanned["scan_stop"] == "end_of_file" and "earlier proof failed" in scanned["detail"], scanned
+assert not suffix_ran.exists(), "a completed proof ran after changing the project root"
+second_script.write_text(session_source)
 
 def fresh_run(label, *flags, source=passing, use_session=False, expected=0):
     second_script.write_text(f"(* {label} *)\n" + source)
@@ -1323,7 +1407,7 @@ def dependency_keys(index_text):
     fields = dict(line.split("=", 1) for line in index_text.splitlines() if "=" in line)
     return tuple(fields[key] for key in ("deps_output_key", "deps_key", "heap_key"))
 
-parents = json.loads(session_command(second_root, second_cache, "plan", "--json", "ParentTheory").stdout)
+parents = load_plan(session_command(second_root, second_cache, "plan", "--json", "ParentTheory").stdout)
 parent_key = next(node["input_key"] for node in parents["nodes"] if node["id"] == "ParentTheory")
 parent_manifest = second_cache / "actions" / parent_key / "manifest"
 old_mtime = parent_manifest.stat().st_mtime - 10
@@ -1635,7 +1719,6 @@ Theorem revised: T
 Proof
   simp[]
 QED
-val _ = Theory.export_theory ();
 """)
     target = "ExportGateTheory"
     export = plan_theory(target, marked)
@@ -1759,7 +1842,15 @@ val () = holbuild_extra_outputs ["result.txt"];
 val _ = new_theory "Registry";
 val _ = export_theory ();
 """)
-registry = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+registry = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+
+registry_source = registry_script.read_text()
+registry_script.write_text(registry_source + 'val _ = raise Fail "trailing ML failure";\n')
+trailing = plan_theory("RegistryTheory", "--probes-may-follow")
+events = run("RegistryTheory", trailing["input_key"], "--probes-may-follow", expected=1)
+verdict, = [event for event in events if event["type"] == "verdict"]
+assert not verdict["ok"] and verdict["failure"] == "proof" and events[-1]["kind"] == "proof", events
+registry_script.write_text(registry_source)
 
 # A script that exits cleanly without its declared output fails for good.
 unwritten = run("RegistryTheory", registry["input_key"], expected=1)
@@ -1769,11 +1860,11 @@ assert not (cache / "actions" / registry["input_key"] / "manifest").exists()
 # A forced run retires an output the theory no longer declares.
 write_result = 'val () = TextIO.closeOut (TextIO.openOut "result.txt");\n'
 registry_script.write_text(registry_script.read_text() + write_result)
-declared = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+declared = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
 assert run("RegistryTheory", declared["input_key"])[-1]["type"] == "outputs"
 assert Path("src/result.txt").exists()
 registry_script.write_text(registry_script.read_text().replace('["result.txt"]', "[]").replace(write_result, ""))
-retired = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
+retired = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "RegistryTheory"]))["nodes"][-1]
 assert run("RegistryTheory", retired["input_key"], "--force=theory")[-1]["type"] == "outputs"
 assert not Path("src/result.txt").exists()
 subprocess.run([*base, "clean", "RegistryTheory"], check=True, capture_output=True, timeout=30)
@@ -1783,9 +1874,9 @@ config = Path("holproject.toml")
 original_config = config.read_text()
 for override in ("cache = false", "always_reexecute = true"):
     config.write_text(original_config + f"\n[actions.ParentTheory]\n{override}\n")
-    restricted_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
+    restricted_plan = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
     restricted_parent = restricted_plan["nodes"][-1]
-    assert not restricted_parent["pipeline"], restricted_parent
+    assert not restricted_parent["pipeline"] and restricted_parent["descriptor"] is None, restricted_parent
     rejected = run("ParentTheory", restricted_parent["input_key"], expected=4)
     assert rejected[-1]["kind"] == "rejected" and override.split()[0] in rejected[-1]["detail"], rejected
 config.write_text(original_config)
@@ -1830,6 +1921,8 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     parent_manifest.unlink()
     code, events, details = streamed("ParentTheory", parent, react=miss)
     assert code == 0, (events, details)
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    assert verdict["proof_exec_us"] > 0 and verdict["required_steps_ms"] == verdict["proof_exec_us"] // 1000, events
     outline = next(event for event in events if event["type"] == "outline_ready")
     assert outline == {"type": "outline_ready", "outline_key": outline_key,
                        "manifest_sha256": hashlib.sha256(outline_path.read_bytes()).hexdigest()}, outline
@@ -1859,10 +1952,24 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     assert not (cache / "actions" / middle / "manifest").exists(), events
 
     parent_manifest.write_bytes(manifest)
-    code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
-                                    early=(early_outline,), react=finish_parent)
+    middle_log = prior_log.parent.parent / "MiddleTheory/build.log"
+
+    def finish_without_current_log(event, send):
+        if event["type"] == "deps_loaded":
+            middle_log.unlink(missing_ok=True)
+            middle_log.mkdir()
+        finish_parent(event, send)
+
+    try:
+        code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
+                                        early=(early_outline,), react=finish_without_current_log)
+    finally:
+        if middle_log.is_dir():
+            for transient in middle_log.iterdir():
+                transient.unlink()
+            middle_log.rmdir()
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
-    assert event_types(events)[-2:] == ["verdict", "outputs"] and events[-2]["ok"], events
+    assert event_types(events)[-2:] == ["verdict", "outputs"] and events[-2]["proof_exec_us"] > 0, events
     published = (cache / "actions" / middle / "manifest").read_bytes()
     assert events[-1]["manifest_sha256"] == hashlib.sha256(published).hexdigest(), events
 
@@ -1883,6 +1990,11 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
     assert event_types(events)[-1] == "outputs", events
 
+code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory", "--force=theory",
+                                "--write-cone-index", str(temp / "forced-cones"), early=(final_parent,), react=miss)
+assert code == 0 and event_types(events).count("cone_index") == 1, (events, details)
+assert event_types(events)[-2:] == ["verdict", "outputs"], events
+
 ordered_script = Path("src/OrderedScript.sml")
 ordered_script.write_text("""open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Ordered";
@@ -1893,7 +2005,7 @@ QED
 val _ = export_theory ();
 """)
 config.write_text(original_config + '\n[actions.OrderedTheory]\ndeps = ["ParentTheory"]\n')
-ordered = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
+ordered = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
 code, events, details = streamed("OrderedTheory", ordered["input_key"], "--late-parent", "ParentTheory",
                                 early=(final_parent,), react=miss)
 assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
@@ -1917,7 +2029,7 @@ val _ = export_theory ();
         if event["type"] == "outline_ready":
             outline_seen.touch()
 
-    changed = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
+    changed = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
     ordered_key = changed["input_key"]
     code, events, details = streamed("OrderedTheory", ordered_key, "--late-parent", "ParentTheory",
                                     early=(final_parent,), react=release_rewrites)
@@ -1946,7 +2058,7 @@ Proof
 QED
 val _ = export_theory ();
 """)
-child_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ChildTheory"]))
+child_plan = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "ChildTheory"]))
 child = child_plan["nodes"][-1]["input_key"]
 assert run("MiddleTheory", middle)[-1]["type"] == "outputs"
 
@@ -1998,7 +2110,7 @@ if has_modules:
 script = Path("src/ParentScript.sml")
 original_script = script.read_text()
 script.write_text(script.read_text().replace("simp[parent_def]", "FAIL_TAC \"deliberate proof failure\""))
-new_plan = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
+new_plan = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))
 failed = run("ParentTheory", new_plan["nodes"][-1]["input_key"], expected=1)
 assert failed[-2]["type"] == "verdict" and not failed[-2]["ok"], failed
 assert failed[-1]["kind"] == "proof", failed
@@ -2013,7 +2125,7 @@ val _ = let val output = TextIO.openOut (valOf (OS.Process.getEnv "HOLBUILD_TEST
         in TextIO.output (output, "oom_kill 1\\n"); TextIO.closeOut output end;
 val _ = {failure};
 """))
-    key = json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))["nodes"][-1]["input_key"]
+    key = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "ParentTheory"]))["nodes"][-1]["input_key"]
     result = subprocess.run(args("ParentTheory", key, "--force=theory"),
                             env={**os.environ, "HOLBUILD_TEST_MEMORY_EVENTS": str(memory_events)},
                             capture_output=True, text=True, timeout=30)
@@ -2040,7 +2152,7 @@ QED
 val _ = export_theory ();
 """)
 nondet = {n["id"]: n["input_key"] for n in
-          json.loads(subprocess.check_output([*base, "plan", "--json", *flags, "NondetChildTheory"]))["nodes"]}
+          load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "NondetChildTheory"]))["nodes"]}
 assert run("NondetTheory", nondet["NondetTheory"])[-1]["type"] == "outputs"
 assert run("NondetChildTheory", nondet["NondetChildTheory"])[-1]["type"] == "outputs"
 child_manifest = cache / "actions" / nondet["NondetChildTheory"] / "manifest"

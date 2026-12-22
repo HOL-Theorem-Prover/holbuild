@@ -341,7 +341,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
         val runtime = HolbuildRuntimePaths.runtime_root ()
         val file = Path.concat (runtime, "sml/call_entry_runtime.sml")
         val launches = ref 0
-        fun run_in {directory, env, chain, publish, replay} =
+        fun run_in {directory, env, chain, publish, replay, provenance} =
           let
             val call_dir = Path.concat (dir, "launch-" ^ Int.toString (!launches))
             val _ = launches := !launches + 1
@@ -356,7 +356,13 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                       ["HOLBUILD_CALL_DIR=" ^ call_dir, "HOLBUILD_CALL_REPLAY=" ^ script,
                        "HOLBUILD_CALL_SETUP=" ^ setup] @ (if base then ["HOLBUILD_CALL_BASE=1"] else []) @
                       (if isolate then ["HOLBUILD_CALL_ISOLATE=1"] else [])
-                val env = env @ replay_env
+                val provenance_path = Path.concat (call_dir, "scan-provenance")
+                val _ = Option.app (fn {assumed, skipped} =>
+                  Base.write_text provenance_path (HolbuildKVCodec.render
+                    (map (fn name => "assumed=" ^ String.toString name) assumed @
+                     map (fn name => "skipped=" ^ String.toString name) skipped))) provenance
+                val env = ["HOLBUILD_CALL_PROVENANCE=" ^ (if isSome provenance then provenance_path else "")] @
+                          env @ replay_env
                 val cwd = if isSome replay then directory else call_dir
                 val argv = (if null env then [] else "env" :: env) @
                   HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
@@ -424,6 +430,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
     fun classify (Ended ending) = ending
       | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
       | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg
+      | classify HolbuildSavedPoint.Stale = Stale
       | classify HolbuildCallReplay.Stale = Stale
       | classify (OS.SysErr (msg, _)) = Failed msg
       | classify (Base.Error msg) = Failed msg
@@ -456,16 +463,30 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
             | SOME transport =>
                 if #admit transport {scratch = dir, module_stores = module_stores}
                 then () else raise Ended MemoryRefused
-        fun run_pinned (state : HolbuildSavedPoint.state, stores) =
+        fun send NONE = deliver
+          | send (SOME {assumed, skipped}) =
+              let
+                fun names key declarations =
+                  "\"" ^ key ^ "\":[" ^ String.concatWith ","
+                    (map (fn name => "\"" ^ HolbuildStatus.json_escape name ^ "\"") declarations) ^ "]"
+                val evidence = HolbuildStatus.json_object_field "provenance"
+                  [HolbuildStatus.json_bool_field "scan" true, names "assumed" assumed, names "skipped" skipped]
+              in fn tag => fn text =>
+                if tag = "checked" orelse tag = "candidate" then
+                  deliver tag (HolbuildStatus.json_fields [HolbuildStatus.json_string_field "text" text, evidence])
+                else deliver tag text
+              end
+        fun run_pinned (state : HolbuildSavedPoint.state, provenance, stores) =
           (pinned "ok"; check ();
            start (toolchain check) request stop (Option.map #remote fleet) (before_admit stores)
-             deliver report report_error (fn dir => fn run =>
+             (send provenance) report report_error (fn dir => fn run =>
                (Option.app (fn _ => HolbuildActionSandbox.enable (dir, dir)) fleet;
-                run {directory = dir, env = [], chain = #chain state, replay = NONE,
+                run {directory = dir, env = [], chain = #chain state, replay = NONE, provenance = provenance,
                      publish = fn () => []})))
       in
         (case fleet of
-             NONE => HolbuildSavedPoint.with_state check NONE point (fn state => run_pinned (state, []))
+             NONE => HolbuildSavedPoint.with_call_state check point
+                       (fn (state, provenance) => run_pinned (state, provenance, []))
            | SOME {remote, attempt, ...} =>
                HolbuildSavedPoint.with_fleet_state check remote attempt point run_pinned)
         handle e => (if !pin_recorded then () else pinned "fail"; raise e)
@@ -482,7 +503,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
                   {spec = spec, parents = parents, attempt = attempt, checkout = checkout, file = file, deps = deps,
                    locations = locations, placeholders = placeholders, statement = statement} dir
                   (fn {directory, state, chain, environment, script, setup, publish} =>
-                    run {directory = directory, chain = if null chain then [state] else chain, publish = publish,
+                    run {directory = directory, chain = if null chain then [state] else chain, publish = publish, provenance = NONE,
                          env = environment, replay = SOME
                            {script = script, setup = setup, base = null chain, isolate = length locations > 1}})
               end

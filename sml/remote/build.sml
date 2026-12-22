@@ -32,6 +32,14 @@ fun batch_reason batch_id reason progress = with_progress ("batch " ^ batch_id ^
 fun still_running _ NONE = true
   | still_running result (SOME followed) = HolbuildRemoteBuildFollow.batch_running (result followed)
 
+fun warn_unmatched_log names key =
+  (Base.warn ("could not fetch the remote build log for " ^
+    Option.getOpt (Redblackmap.peek (names, key), key) ^ " (could not match the action to the build plan)");
+   Scheduling.finish_pending_remote_log key)
+
+fun warn_unmatched_logs names logs =
+  List.app (fn (key, SOME _) => warn_unmatched_log names key | _ => ()) logs
+
 fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                           plan_build_with, planning_ahead, plan_dropped} fast_submission =
   let
@@ -41,6 +49,14 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
     fun with_ahead f = (Mutex.lock ahead_mutex; (f () before Mutex.unlock ahead_mutex)
                         handle e => (Mutex.unlock ahead_mutex; raise e))
     fun wait_for_plan_gate () = HolbuildHolSharedCache.wait_test_gate "HOLBUILD_TEST_RESUBMIT_PLAN_GATE"
+    fun matching_fast_keys input_key plan keys =
+      case HolbuildBuildPlan.root_nodes plan of
+          [root] =>
+            if not (null (HolbuildBuildPlan.generated_source_owners plan)) then NONE
+            else
+              let val computed = keys ()
+              in if HolbuildBuildPlan.input_key_for computed root = input_key then SOME computed else NONE end
+        | _ => NONE
     fun plan_ahead input_key () =
       let
         val _ = wait_for_plan_gate ()
@@ -48,19 +64,9 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
           (planning_ahead := true; plan_build_with true before planning_ahead := false)
           handle e => (planning_ahead := false; raise e)
         fun settle () =
-          case HolbuildBuildPlan.root_nodes plan of
-              [root] =>
-                let val keys = keys ()
-                in
-                  if null (HolbuildBuildPlan.generated_source_owners plan) andalso
-                     HolbuildBuildPlan.input_key_for keys root = input_key
-                  then settled_ahead :=
-                         SOME (Scheduling.start_settled_check
-                                 (Scheduling.remote_restore_options true build_options) tc project plan
-                                 keys toolchain_key jobs [input_key] [])
-                  else ()
-                end
-            | _ => ()
+          Option.app (fn keys => settled_ahead := SOME (Scheduling.start_settled_check
+            (Scheduling.remote_restore_options true build_options) tc project plan
+            keys toolchain_key jobs [input_key] [])) (matching_fast_keys input_key plan keys)
       in
         with_ahead (fn () => if !plan_dropped then () else settle ());
         planned
@@ -84,18 +90,41 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
         val recording = TheoryActions.start_in_background
                           (fn () => HolbuildToolchain.time_phase "remote_exec.record_pending" record)
         val done = ref []
-        val {result, logs, seen, misfit} =
-          (HolbuildRemoteExec.while_followed url batch_id (fn () =>
-             HolbuildRemoteBuildFollow.collect url batch_id
-               {on_done = fn key => done := key :: !done, note_failure = ignore, on_failure = ignore})
-           before ignore (#wait recording ()))
+        val scanning = isSome (#scan_failures spec)
+        val outcome =
+          (let
+             val scan_sources =
+               if not scanning then NONE
+               else
+                 (let val (({plan, ...}, _, keys), _) = #wait planning ()
+                  in
+                    if isSome (matching_fast_keys (#input_key ready) plan keys) then
+                      SOME (fn key => if key = #input_key ready then SOME (#script ready) else NONE)
+                    else NONE
+                  end
+                  handle Thread.Interrupt => raise Thread.Interrupt
+                       | e => (HolbuildResubmit.note_decline "planning failed";
+                               ignore (HolbuildRemoteExec.cancel url batch_id);
+                               HolbuildRemoteExec.unregister (); raise e))
+           in
+             (if scanning andalso not (isSome scan_sources) then
+                (ignore (HolbuildRemoteExec.cancel url batch_id);
+                 HolbuildRemoteExec.unregister (); NONE)
+              else SOME (HolbuildRemoteExec.while_followed url batch_id (fn () =>
+                HolbuildRemoteBuildFollow.collect url batch_id
+                  {on_done = fn completion => done := completion :: !done, note_failure = ignore, on_failure = ignore,
+                   scan_sources = scan_sources, has_carried_log = fn _ => false})))
+             before ignore (#wait recording ())
+           end)
           handle e => (#stop recording (); #stop spans (); drop_ahead (#stop planning); raise e)
-        val collected = {result = result, logs = logs, seen = seen, misfit = misfit, done = !done}
+        val collected = Option.map (fn {result, logs, names, seen, misfit} =>
+          {result = result, logs = logs, names = names, seen = seen, misfit = misfit, done = !done}) outcome
         (* Matching recorded inputs let a terminal proof failure report before planning. *)
         val _ =
-          case result of
-              (HolbuildRemoteExec.Failed (reason, [{input_key, kind, log_sha256 = SOME sha, ...}]),
-               progress as {built = 0, ...}) =>
+          case outcome of
+              SOME {result =
+                (HolbuildRemoteExec.Failed (reason, [{input_key, kind, log_sha256 = SOME sha, scan_log, ...}]),
+                 progress as {built = 0, ...}), ...} =>
                 (* A source the cone check rehashed may differ from
                    what .holbuild/command-sources holds, as when it went
                    back to the record's content after another build saw
@@ -110,7 +139,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                     val error =
                       HolbuildToolchain.time_phase "remote_exec.report" (fn () =>
                         WorkerInputs.spec_proof_failure project spec (#script ready) (fn () => #1 (#wait spans ()))
-                          {kind = kind, log_sha256 = sha})
+                          {kind = kind, log_sha256 = sha, scan_log = scan_log})
                       handle Thread.Interrupt => raise Thread.Interrupt | _ => NONE
                     val package = #package spec
                     val path = #path (#source spec)
@@ -130,8 +159,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
                                ("holbuild: remote execution: " ^ batch_reason batch_id reason progress ^ "\n");
                              HolbuildStatus.report_remote_failure
                                {key = key, label = name, source_path = #script ready}
-                               (Scheduling.build_error_message error)
-                               (Scheduling.build_error_debug_artifacts error);
+                               (Scheduling.build_failure error);
                              Scheduling.raise_build_failures [(name, error)])
                           else ()
                   end
@@ -139,7 +167,8 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
       in
         #stop spans ();
         (* An interrupt must still cancel a batch whose follow did not see it end. *)
-        if HolbuildRemoteBuildFollow.batch_running result then HolbuildRemoteExec.register url batch_id else ();
+        Option.app (fn {result, ...} =>
+          if HolbuildRemoteBuildFollow.batch_running result then HolbuildRemoteExec.register url batch_id else ()) outcome;
         (collected, planning)
       end
 
@@ -147,12 +176,17 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
       case (fast_submission, HolbuildResubmit.ready ()) of
           (SOME submission, SOME ready) => SOME (follow_fast_batch submission ready)
         | _ => NONE
+    fun warn_dropped_fast_logs () =
+      Option.app (fn {logs, names, ...} => warn_unmatched_logs names logs) (Option.mapPartial #1 fast_followed)
 
     (* Keep registration until the cancel answers. *)
     fun cancel_fast batch_id =
-      if still_running (#result o #1) fast_followed
-      then (ignore (HolbuildRemoteExec.cancel url batch_id); HolbuildRemoteExec.unregister ())
-      else ()
+      case fast_followed of
+          SOME (NONE, _) => ()
+        | _ =>
+            if still_running #result (Option.mapPartial #1 fast_followed)
+            then (ignore (HolbuildRemoteExec.cancel url batch_id); HolbuildRemoteExec.unregister ())
+            else ()
     fun decline reason no_batch =
       case fast_batch of
           SOME batch_id => (HolbuildResubmit.note_decline reason; cancel_fast batch_id)
@@ -174,15 +208,16 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
       (case fast_followed of
            SOME (_, planning) => confirm (#1 (#wait planning ()))
          | NONE => (wait_for_plan_gate (); confirm (plan_build_with true)))
-      handle Thread.Interrupt => raise Thread.Interrupt
-           | e => (decline "planning failed" (fn () => ()); raise e)
+      handle Thread.Interrupt => (warn_dropped_fast_logs (); raise Thread.Interrupt)
+           | e => (warn_dropped_fast_logs (); decline "planning failed" (fn () => ()); raise e)
     val started = with_ahead (fn () => !settled_ahead before settled_ahead := NONE)
   in
     case (confirmed, fast_followed) of
-        (SOME _, SOME (collected, _)) =>
+        (SOME _, SOME (SOME collected, _)) =>
           (initial, confirmed, SOME collected, started)
       | _ =>
-          (Option.app (fn {settled, ...} => ignore (settled ())) started;
+          (warn_dropped_fast_logs ();
+           Option.app (fn {settled, ...} => ignore (settled ())) started;
            (initial, confirmed, NONE, NONE))
   end
 
@@ -199,6 +234,21 @@ fun target_theories plan =
     (HolbuildBuildPlan.root_nodes plan)
 
 fun target_keys plan keys = map (HolbuildBuildPlan.input_key_for keys) (target_theories plan)
+
+fun logs_in_plan find names logs =
+  let
+    fun match (key, hash) =
+      let val matches =
+        case find key of
+            SOME node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript
+          | NONE => false
+      in
+        if matches then true
+        else (if Option.isSome hash then warn_unmatched_log names key else (); false)
+      end
+  in
+    List.filter match logs
+  end
 
 (* --wait-for-heaps: the shared heap each target theory's last fleet result
    named is restorable from the remote cache. *)
@@ -225,6 +275,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
           ({url, remote_only, detach, attach, priority, batch_deadline, speculative_loading, probe,
             resubmit_args, wait_for_heaps} : request) =
   let
+    val _ = Scheduling.clear_pending_remote_logs ()
     val _ =
       if Option.isSome (HolbuildRemoteCacheConfig.url ()) then ()
       else raise Error "--remote-exec needs a remote cache: pass --remote-cache URL"
@@ -393,15 +444,14 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         fun build_locally () =
           observe_local_verdict (fn () =>
             HolbuildToolchain.time_phase "build.execute" (fn () => build_checked NONE [] build_options))
+        val local_fallback = not (detach orelse remote_only)
         (* Under --remote-only the build options only restore (restore_only);
            a detached build has nothing to fall back to. *)
         fun fall_back reason =
-          if detach orelse remote_only then
+          if not local_fallback then
             (if detach then () else HolbuildHolSharedCache.local_build_needed := true;
              raise Error ("remote execution: " ^ reason))
           else (Base.warn ("remote execution: " ^ reason ^ "; building locally"); build_locally ())
-        fun abandon batch_id reason =
-          fall_back (if HolbuildRemoteExec.cancel url batch_id then reason ^ ", cancelled the batch" else reason)
         val {follow_live, proof_failed, report_failed_log, report_failed_theory} =
           HolbuildRemoteBuildFollow.for_plan
             {url = url, tc = tc, project = project, plan = plan, keys = keys, toolchain_key = toolchain_key,
@@ -417,37 +467,97 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                 build_checked settled failed (restore_options true)));
             run_pending pending_resubmit_record)
            handle Base.Error _ => ()
-                | Base.ErrorWithDebugArtifacts _ => ();
+                | Base.BuildFailure _ => ();
            HolbuildHolSharedCache.local_build_needed := false)
-        val {collect_logs, restore_carried, runs, can_retry, retry_batch, retry_restore} =
+        val {collect_logs, has_carried_log, restore_logs, restore_carried, restore_pending_logs, carry_to_deferred,
+             note_failed_runs,
+             can_retry, retry_batch, retry_restore} =
           HolbuildRemoteBuildRecovery.for_plan
             {url = url, build_options = build_options, tc = tc, project = project,
              plan = plan, keys = keys, toolchain_key = toolchain_key}
+        fun recover_pending_logs () = restore_pending_logs {require_marked = false}
+        fun with_required_log_reporting report run =
+          run () handle e as Scheduling.RequiredMarkedLog _ => (report (); raise e)
+        fun submit_refused report reason =
+          (with_required_log_reporting report (fn () => restore_pending_logs {require_marked = true});
+           record_pending (); fall_back reason)
+        fun with_log_recovery recover run =
+          run () handle Thread.Interrupt => raise Thread.Interrupt
+                     | e => ((recover ()
+                              handle Thread.Interrupt => raise Thread.Interrupt
+                                   | recovery =>
+                                       (Base.warn ("could not recover pending remote build logs: " ^ General.exnMessage recovery)
+                                        handle IO.Io _ => ()));
+                             raise e)
         val submitted_keys = ref ([] : string list)
         val fast_downloads = Scheduling.start_remote_exec_prefetch build_options project node_with_input_key jobs []
+        fun separate_failure_log logs =
+          let
+            fun add_execution ((key, HolbuildRemoteBuildRecovery.Execution (SOME sha)), table) =
+                  Redblackmap.insert (table, key, sha)
+              | add_execution (_, table) = table
+            val completed = List.foldl add_execution (Redblackmap.mkDict String.compare) logs
+          in
+            fn ({input_key, log_sha256, ...} : HolbuildRemoteExec.action_failure) =>
+              case Redblackmap.peek (completed, input_key) of
+                  NONE => false
+                | SOME sha => log_sha256 <> SOME sha
+          end
         fun finish fast skip in_batch batch_id =
           let
-            val ((outcome, progress), batch_logs, seen_logs, misfit, settled, failure_spans, early) =
+            val ((outcome, progress), batch_logs, names, seen_logs, misfit, settled, failure_spans, early) =
               case if fast then fast_followed else NONE of
-                  NONE => follow_live in_batch batch_id
-                | SOME {result, logs, seen, misfit, done} =>
+                  NONE => follow_live has_carried_log in_batch batch_id
+                | SOME {result, logs, names, seen, misfit, done} =>
                     (record_pending ();
                      (* A passed batch's outputs download while its logs restore. *)
                      List.app (HolbuildRemoteBuildFollow.note_done build_options node_with_input_key
                                  (case result of (HolbuildRemoteExec.Done, _) => #add fast_downloads | _ => ignore))
-                       (Base.unique_strings done);
-                     (result, logs, seen, misfit,
+                       (Base.unique_by #1 done);
+                     (result, logs, names, seen, misfit,
                       Option.map (fn {settled, ...} => HolbuildToolchain.time_phase "remote_exec.settled" settled) fast_settled,
                       {spans = fn _ => NONE, drain = fn () => (), stop = fn () => ()}, fn _ => NONE))
-            val failed =
-              case outcome of
-                  HolbuildRemoteExec.Failed (_, failures) => map #input_key failures
-                | _ => []
-            val logs = collect_logs batch_logs seen_logs failed
+            val retained_logs = collect_logs (logs_in_plan node_with_input_key names batch_logs) seen_logs
+            val logs = HolbuildRemoteBuildRecovery.log_hashes retained_logs
+            val executed_log = HolbuildRemoteBuildRecovery.executed_log retained_logs
             (* Whatever follows (a restore, a resubmission, a local build)
                doesn't overlap the span analysis; its results stay readable. *)
             val _ = #stop failure_spans ()
             fun batch_status reason = batch_reason batch_id reason progress
+            fun restore_finished_logs require_marked = HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
+              Scheduling.restore_finished_build_logs {require_marked = fn key => require_marked andalso executed_log key}
+                build_options project plan keys logs)
+            fun restore_interrupted_logs stopped =
+              let
+                val separate = separate_failure_log retained_logs
+                fun report (failure as {input_key, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
+                  case Option.mapPartial (fn sha => early (input_key, sha)) log_sha256 of
+                      NONE => (report_failed_log separate failure; NONE)
+                    | SOME e => SOME (input_key, e)
+                val _ = restore_finished_logs false
+                val diagnosed = List.mapPartial report (HolbuildRemoteBuildFollow.worker_failure_logs seen_logs)
+                fun report_stop (log as {kind, theory, ...} : HolbuildRemoteExec.action_failure) =
+                  (if kind = "cancelled" then ()
+                   else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n");
+                   report_failed_log separate log)
+                val _ = List.app report_stop stopped
+                fun emit (input_key, e) =
+                  Option.app (fn node => HolbuildStatus.report_remote_failure
+                    (Base.status_identity node) (Scheduling.build_failure e)) (node_with_input_key input_key)
+              in
+                fn () => if HolbuildStatus.json_mode () then List.app emit diagnosed else ()
+              end
+            fun abandon reason stopped =
+              let
+                val report_early = restore_interrupted_logs stopped
+                val _ = if local_fallback then () else report_early ()
+                fun cancel_failed e = (if local_fallback then report_early () else (); raise e)
+                val cancelled = HolbuildRemoteExec.cancel url batch_id
+                  handle e as OS.SysErr _ => cancel_failed e
+                       | e as IO.Io _ => cancel_failed e
+              in
+                fall_back (if cancelled then reason ^ ", cancelled the batch" else reason)
+              end
           in
           case outcome of
               HolbuildRemoteExec.Done =>
@@ -455,78 +565,103 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                   val _ = batch_done := true
                   val log_error =
                     (HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
-                       Scheduling.restore_remote_build_logs build_options tc project plan keys toolchain_key logs (runs ()));
+                       restore_logs retained_logs);
                      NONE)
-                    handle Base.Error reason => SOME reason
-                         | HolbuildRemoteCache.Unavailable reason => SOME reason
+                    handle e as Scheduling.RequiredMarkedLog _ => SOME e
+                         | e as Base.Error _ => SOME e
+                         | HolbuildRemoteCache.Unavailable reason => SOME (Base.Error reason)
                   val _ = HolbuildToolchain.time_phase "remote_exec.hydrate" (#drain fast_downloads)
                 in
                   case log_error of
-                      (* A local build could be served from the cache and run no proof. *)
-                      SOME reason => if !Base.show_probe_handles then raise Base.Error reason else fall_back reason
+                      SOME (e as Scheduling.RequiredMarkedLog _) => raise e
+                    (* A local build could be served from the cache and run no proof. *)
+                    | SOME e => if !Base.show_probe_handles then raise Scheduling.RequiredMarkedLog e
+                                else fall_back (Scheduling.build_error_message e)
                     | NONE =>
                         (HolbuildStatus.message_stderr ("holbuild: remote execution: " ^ HolbuildRemoteBuildFollow.progress_message progress ^ "\n");
-                         if not (null (!deferred)) then submit_deferred settled []
+                         if not (null (!deferred)) then submit_deferred settled [] retained_logs
                          else if not (null skip) then restore_after_failures NONE skip
-                         else restore skip logs settled)
+                         else restore skip retained_logs settled)
                 end
             | HolbuildRemoteExec.Failed (reason, failures) =>
               let
                 val proof_failure = List.exists (fn {kind, ...} => HolbuildRemoteBuildFollow.is_proof_failure kind) failures
                 val reason = batch_status reason
+                val separate = separate_failure_log retained_logs
+                fun report_failures () =
+                  (List.app (report_failed_log separate) failures; List.app report_failed_theory failures)
               in
-                case retry_batch proof_failure reason {misfit = misfit, fast = fast, batch_id = batch_id, seen = seen_logs, logs = logs} of
-                    SOME forced => export_and_submit false NONE skip forced
+                case with_log_recovery (fn () => restore_finished_logs false)
+                       (fn () => retry_batch proof_failure reason
+                         {misfit = misfit, fast = fast, batch_id = batch_id, seen = seen_logs, logs = retained_logs}) of
+                    SOME forced => export_and_submit report_failures false NONE skip forced
                   | NONE =>
                       let
-                        val skip = skip @ failed
+                        val skip = skip @ map #input_key failures
                         val build_deferred = not fail_fast andalso not (null (!deferred))
+                        val _ = note_failed_runs node_with_input_key
                         val _ = if build_deferred then () else restore_after_failures settled skip
                         val _ = HolbuildHolSharedCache.local_build_needed := false
-                        fun restore_finished_logs () = HolbuildToolchain.time_phase "remote_exec.logs" (fn () =>
-                          Scheduling.restore_finished_build_logs build_options tc project plan keys toolchain_key logs)
                         fun deferred_errors () =
                           if not build_deferred then []
-                          else (submit_deferred settled skip; [])
-                               handle Thread.Interrupt => raise Thread.Interrupt
-                                    | e => [("theories deferred for early cutoff", e)]
+                          else
+                            let
+                              val logged_failures = Redblackset.addList (Redblackset.empty String.compare,
+                                List.mapPartial (fn {input_key, log_sha256, ...} =>
+                                  Option.map (fn _ => input_key) log_sha256) failures)
+                              (* This receipt already cleared the file before the worker log was restored. *)
+                              fun carry (key, HolbuildRemoteBuildRecovery.Execution NONE) =
+                                    not (Redblackset.member (logged_failures, key))
+                                | carry _ = true
+                            in
+                              (submit_deferred settled skip (List.filter carry retained_logs); [])
+                              handle Thread.Interrupt => raise Thread.Interrupt
+                                   | e => [("theories deferred for early cutoff", e)]
+                            end
                       in
                         if proof_failure then
-                          proof_failed reason failures (#spans failure_spans) early restore_finished_logs deferred_errors
+                          proof_failed reason failures separate (#spans failure_spans) early
+                            (fn () => restore_finished_logs true) deferred_errors
                         else
-                          (restore_finished_logs ();
-                           List.app report_failed_log failures;
-                           List.app (fn (_, e) => HolbuildStatus.message_stderr
-                                       ("holbuild: remote execution: " ^ Scheduling.build_error_message e ^ "\n"))
-                             (deferred_errors ());
-                           if remote_only then List.app report_failed_theory failures else ();
-                           fall_back reason)
+                          let
+                            val _ = with_required_log_reporting report_failures (fn () => restore_finished_logs true)
+                            val _ = List.app (report_failed_log separate) failures
+                            val errors = deferred_errors ()
+                            fun report (_, e as Scheduling.RequiredMarkedLog _) = raise e
+                              | report (_, e) = HolbuildStatus.message_stderr
+                                  ("holbuild: remote execution: " ^ Scheduling.build_error_message e ^ "\n")
+                            val _ = if remote_only orelse List.exists (Scheduling.is_required_marked_log_error o #2) errors
+                                    then List.app report_failed_theory failures else ()
+                          in
+                            List.app report errors;
+                            fall_back reason
+                          end
                       end
               end
             | HolbuildRemoteExec.Cancelled (cancelled_logs, _) =>
-                let val reason = batch_status "cancelled"
+                let
+                  val reason = batch_status "cancelled"
+                  val report_early = restore_interrupted_logs cancelled_logs
                 in
-                  List.app (fn (log as {kind, theory, ...} : HolbuildRemoteExec.action_failure) =>
-                              (if kind = "cancelled" then ()
-                               else HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "\n");
-                               report_failed_log log))
-                           cancelled_logs;
+                  (if local_fallback then () else report_early ());
                   (* Whoever cancelled it stopped this work, so a --remote-only
                      build doesn't ask for it to be built locally instead. *)
                   if remote_only then raise Error ("remote execution: " ^ reason) else fall_back reason
                 end
-            | HolbuildRemoteExec.Unfollowable reason => abandon batch_id (batch_status reason)
-            | HolbuildRemoteExec.Unreachable reason =>
+            | HolbuildRemoteExec.Unfollowable (reason, stopped) =>
+                abandon (batch_status reason) stopped
+            | HolbuildRemoteExec.Unreachable (reason, stopped) =>
                 (* Reattachment expects a build that can restore outputs. *)
                 if remote_only
-                then fall_back (with_progress reason progress ^
-                                (if check_only then "" else
-                                 "; reattach with --attach " ^ batch_id ^
-                                 (if priority = 0 then "" else " --priority " ^ Int.toString priority) ^
-                                 (case speculative_loading of
-                                      SOME n => " --speculative-loading=" ^ Int.toString n
-                                    | NONE => "")))
-                else abandon batch_id (with_progress reason progress)
+                then (restore_interrupted_logs stopped ();
+                      fall_back (with_progress reason progress ^
+                                 (if check_only then "" else
+                                  "; reattach with --attach " ^ batch_id ^
+                                  (if priority = 0 then "" else " --priority " ^ Int.toString priority) ^
+                                  (case speculative_loading of
+                                       SOME n => " --speculative-loading=" ^ Int.toString n
+                                     | NONE => ""))))
+                else abandon (with_progress reason progress) stopped
           end
         (* An attached build can't retry a restore miss without starting a batch of its own. *)
         and restore skip logs settled =
@@ -545,23 +680,24 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                           val recorded = LocalBuild.take_restore_misses ()
                         in
                           case retry_restore (!submitted_keys) recorded logs of
-                              SOME forced => export_and_submit false NONE skip forced
+                              SOME forced => export_and_submit ignore false NONE skip forced
                             | NONE =>
                                 (List.app (fn (key, _) => Option.app (fn node =>
                                    let val name = HolbuildBuildPlan.logical_name node
                                    in HolbuildStatus.report_remote_failure (Base.status_identity node)
-                                        (LocalBuild.not_in_remote_cache name) HolbuildStatus.no_debug_artifacts
+                                        (HolbuildStatus.inferred_failure (LocalBuild.not_in_remote_cache name)
+                                           HolbuildStatus.no_debug_artifacts)
                                    end) (node_with_input_key key)) recorded;
                                  raise e)
                         end)
           end
-        and submit settled skip batch =
+        and submit report settled skip batch =
           case batch_keys batch of
               [] =>
                 (record_pending ();
-                 let val logs = restore_carried ()
+                 let val logs = with_required_log_reporting report restore_carried
                  in
-                   if not (null (!deferred)) then submit_deferred settled skip
+                   if not (null (!deferred)) then submit_deferred settled skip logs
                    else if not (null skip) then restore_after_failures settled skip
                    else
                      (HolbuildStatus.message_stderr "holbuild: remote execution: nothing to build remotely\n";
@@ -569,9 +705,10 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                       else build_locally ())
                  end)
             | action_keys =>
-                (case submit_batch (later_wave orelse not (null (!held_back))) batch of
+                (case with_log_recovery recover_pending_logs
+                        (fn () => submit_batch (later_wave orelse not (null (!held_back))) batch) of
                      (HolbuildRemoteExec.Refused {reason, ...}, timing) =>
-                       (HolbuildToolchain.append_timing timing; record_pending (); fall_back reason)
+                       (HolbuildToolchain.append_timing timing; submit_refused report reason)
                    | (HolbuildRemoteExec.Ok batch_id, timing) =>
                        let
                          (* Register before writing the timing so that an interrupt can cancel. *)
@@ -589,7 +726,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
            that are or depend on a theory with its input key in skip.  So
            do those it reused whose entries the remote cache lacks and
            can't take from the local cache. *)
-        and submit_deferred settled skip =
+        and submit_deferred settled skip logs =
           let
             val held = !deferred
             val _ = (deferred := []; held_back := held)
@@ -600,13 +737,15 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             HolbuildStatus.message_stderr
               ("holbuild: remote execution: early cutoff reused " ^ Int.toString reused ^ " of " ^
                Int.toString (length held) ^ " deferred theories\n");
-            export_and_submit false (SOME settled) skip []
+            carry_to_deferred logs;
+            export_and_submit ignore false (SOME settled) skip []
           end
-        and export_and_submit defer settled skip forced =
-          case HolbuildRemoteExec.Ok (export defer skip forced)
-               handle Base.Error reason => HolbuildRemoteExec.Refused {reason = reason, http_status = NONE} of
-              HolbuildRemoteExec.Ok batch => submit settled skip batch
-            | HolbuildRemoteExec.Refused {reason, ...} => (record_pending (); fall_back reason)
+        and export_and_submit report defer settled skip forced =
+          case with_log_recovery recover_pending_logs (fn () =>
+                 HolbuildRemoteExec.Ok (export defer skip forced)
+                 handle Base.Error reason => HolbuildRemoteExec.Refused {reason = reason, http_status = NONE}) of
+              HolbuildRemoteExec.Ok batch => submit report settled skip batch
+            | HolbuildRemoteExec.Refused {reason, ...} => submit_refused report reason
       in
         (* The outcomes a restore carried are this plan's alone. *)
         after_remote_build HolbuildStatus.forget_carried_outcomes (fn () =>
@@ -624,8 +763,9 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
                   then HolbuildRemoteExec.while_followed url batch_id finish_fast
                   else finish_fast ()
                 end
-            | (NONE, NONE) => export_and_submit (not detach) NONE [] []);
+            | (NONE, NONE) => export_and_submit ignore (not detach) NONE [] []);
            write_checkout ()))
+        handle Scheduling.RequiredMarkedLog e => raise e
       end
     (* The owner's batch must not publish the requested plan's record. *)
     fun build_owners (options, owner_plan, toolchain_key) =
@@ -640,26 +780,40 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
     (* The batch's keys cannot be matched until the generated sources exist. *)
     fun follow_then_build batch_id =
       let
-        val (outcome, _) =
-          HolbuildRemoteExec.while_followed url batch_id (fn () => HolbuildRemoteExec.follow url batch_id (fn _ => ()))
+        val {result = (outcome, _), logs, names, seen, ...} =
+          HolbuildRemoteExec.while_followed url batch_id (fn () =>
+            HolbuildRemoteBuildFollow.collect url batch_id
+              {on_done = ignore, note_failure = ignore, on_failure = ignore, scan_sources = NONE, has_carried_log = fn _ => false})
+        val pending = ref logs
+        fun restore_logs (options, plan, keys) =
+          let
+            val matched = logs_in_plan (Scheduling.node_with_input_key plan keys) names (!pending)
+          in
+            pending := matched;
+            Scheduling.restore_finished_build_logs {require_marked = fn _ => false} options project plan keys matched;
+            pending := []
+          end
         fun show ({theory, kind, log_sha256, ...} : HolbuildRemoteExec.action_failure) =
           Option.app (fn sha =>
             (HolbuildStatus.message_stderr ("holbuild: remote " ^ theory ^ ": " ^ kind ^ "; its worker log:\n");
              Scheduling.report_batch_log project theory sha)) log_sha256
+        fun show_interrupted (why, stopped) =
+          (List.app show (HolbuildRemoteBuildFollow.worker_failure_logs seen @ stopped); (why, false))
         val (ended, failed) =
           case outcome of
               HolbuildRemoteExec.Done => ("finished", false)
             | HolbuildRemoteExec.Failed (why, failures) => (List.app show failures; (why, true))
             | HolbuildRemoteExec.Cancelled (stopped, failed) => (List.app show (failed @ stopped); ("cancelled", true))
-            | HolbuildRemoteExec.Unfollowable why => (why, false)
-            | HolbuildRemoteExec.Unreachable why => (why, false)
+            | HolbuildRemoteExec.Unfollowable details => show_interrupted details
+            | HolbuildRemoteExec.Unreachable details => show_interrupted details
         val ended = "remote execution: batch " ^ batch_id ^ " " ^ ended ^ "; " ^ reason
       in
-        if failed andalso remote_only then raise Error (ended ^ ", so this build restored nothing from it")
-        else if remote_only then HolbuildStatus.message_stderr ("holbuild: " ^ ended ^ "; restoring from the cache\n")
-        else Base.warn (ended ^ "; building locally");
-        write_pending_plan ();
-        execute_build ()
+        ((if failed andalso remote_only then raise Error (ended ^ ", so this build restored nothing from it")
+          else if remote_only then HolbuildStatus.message_stderr ("holbuild: " ^ ended ^ "; restoring from the cache\n")
+          else Base.warn (ended ^ "; building locally");
+          write_pending_plan ();
+          execute_build restore_logs ())
+         handle e => (warn_unmatched_logs names (!pending); raise e))
       end
   in
     case (HolbuildBuildPlan.generated_source_owners plan, detach, attach) of

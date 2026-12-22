@@ -6,7 +6,6 @@ import fcntl
 import hashlib
 import io
 import os
-import shutil
 import signal
 import socket
 import struct
@@ -30,7 +29,7 @@ from starlette.types import Receive, Scope, Send
 
 from remote_exec.app import create_app
 from remote_exec.auth import cache_discovery_token
-from remote_exec.cache import blob_key
+from remote_exec.call_work import CallClaim
 from remote_exec.coordinator import Coordinator as FleetCoordinator
 from remote_exec.coordinator.locality import theory_key
 from remote_exec.formats import DISK_FLOOR, AheadParent, InlineBlob, parse_result
@@ -45,6 +44,7 @@ from remote_exec.worker import telemetry as telemetry_module
 from remote_exec.worker.telemetry import HostTelemetry, Phases, free_bytes, runs_hol
 import helpers
 from worker_host import GIB, Host, exit_state, wait_for_file
+from worker_preparation import VERSION, PreparationHost
 from worker_server import RECORD, SPEC, Server
 
 
@@ -99,7 +99,7 @@ if [ -n "$HOLBUILD_FAKE_PUBLISH" ]; then
   for arg in "$@"; do [ "$previous" != --result ] || result=$arg; previous=$arg; done
   sleep 120 &
   child=$!
-  trap 'sleep 0.1; kill -0 "$child" || exit 1; kill "$child"; wait "$child" || true; sleep 3; echo published > "$HOLBUILD_FAKE_LOG.published"; printf "%s" "{INTERRUPTED}" > "$result.tmp"; mv "$result.tmp" "$result"; exit 1' TERM
+  trap 'sleep 0.1; kill -0 "$child" || exit 1; kill "$child"; wait "$child" || true; sleep 3; echo published > "$HOLBUILD_FAKE_LOG.published"; printf "%s" "${{HOLBUILD_FAKE_TERM_RECORD:-{INTERRUPTED}}}" > "$result.tmp"; mv "$result.tmp" "$result"; exit 1' TERM
   echo ready > "$HOLBUILD_FAKE_LOG.ready"
   wait
 fi
@@ -142,6 +142,11 @@ while [ "$#" -gt 0 ]; do
   fi
   # HOLBUILD_FAKE_RENAME_AFTER: write the result's temporary file that many seconds before renaming it
   if [ "$1" = --result ]; then
+    if [ -n "$HOLBUILD_FAKE_SCAN_FRAME" ]; then
+      printf '%s' "$HOLBUILD_FAKE_SCAN_FRAME" > "$2.scan-0.tmp"
+      mv "$2.scan-0.tmp" "$2.scan-0"
+      sleep 0.2
+    fi
     printf '%s' "${{HOLBUILD_FAKE_RECORD:-{RECORD}}}" > "$2.tmp"
     [ -z "$HOLBUILD_FAKE_RENAME_AFTER" ] || sleep "$HOLBUILD_FAKE_RENAME_AFTER"
     mv "$2.tmp" "$2"
@@ -344,6 +349,75 @@ def run_default_action(tmp_path: Path, server: Server) -> bool:
     )
 
 
+@pytest.mark.parametrize("status", [503, 404, 422])
+def test_scanning_build_reports_result_when_frame_endpoint_is_unavailable(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    stage_release(tmp_path, server, "0.15.92")
+    server.specs[SPEC] += "option scan-failures=5\n"
+    server.build_frame_status = status
+    record = RECORD.replace("status=built\n", "status=failed\nfailure=proof\n")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
+    monkeypatch.setenv("HOLBUILD_FAKE_SCAN_FRAME", f"edit-failure\t{'a' * 64}\t{'b' * 64}\t{{}}")
+    monkeypatch.setenv("HOLBUILD_FAKE_AFTER", "0.5")
+
+    def result_written() -> None:
+        args = logs[1].read_text().split()
+        wait_for_file(Path(args[args.index("--result") + 1]))
+
+    server.build_frame_answering = result_written
+    # Let an unbounded retry eventually escape so a regression fails instead of hanging the suite.
+    recovery = threading.Timer(15, lambda: setattr(server, "build_frame_status", 200))
+    recovery.start()
+    try:
+        run_one(
+            Coordinator(server.url, "w"), worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), replace(claim(), batch_id="scan-batch"), Phases(),
+        )
+        assert server.completed == [record]
+        assert server.build_frame_posts == 1 and server.build_frame_status == status
+    finally:
+        recovery.cancel()
+        recovery.join()
+
+
+@pytest.mark.parametrize("wake_on", ["result", "drain"])
+def test_scanning_build_frame_retry_wakes_before_the_backoff(
+    tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, wake_on: str,
+) -> None:
+    stage_release(tmp_path, server, "0.15.92")
+    server.specs[SPEC] += "option scan-failures=5\n"
+    server.build_frame_status = 503
+    record = RECORD.replace("status=built\n", "status=failed\nfailure=proof\n")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HOLBUILD_FAKE_RECORD", record)
+    monkeypatch.setenv("HOLBUILD_FAKE_SCAN_FRAME", f"edit-failure\t{'a' * 64}\t{'b' * 64}\t{{}}")
+    monkeypatch.setenv("HOLBUILD_FAKE_RENAME_AFTER", "1.5")
+    monkeypatch.setattr(runner, "COMPLETE_RETRY_DELAYS", (10.0, 10.0))
+    coordinator = Coordinator(server.url, "w")
+    answered = threading.Event()
+    server.build_frame_answering = answered.set
+    def drain_after_refusal() -> None:
+        if answered.wait(5):
+            time.sleep(0.5)
+            coordinator.drain.request()
+    drain_thread = threading.Thread(target=drain_after_refusal) if wake_on == "drain" else None
+    if drain_thread is not None:
+        drain_thread.start()
+    start = time.monotonic()
+    try:
+        run_one(
+            coordinator, worker_args(tmp_path, server), releases(tmp_path, server),
+            Protection(None, None), replace(claim(), batch_id="scan-batch"), Phases(),
+        )
+        assert server.completed == [record] and server.build_frame_posts == 1
+        assert time.monotonic() - start < 8
+    finally:
+        if drain_thread is not None:
+            drain_thread.join()
+
+
 @contextlib.contextmanager
 def running_worker(tmp_path: Path, server: Server, drain: str, *extra: str) -> Iterator[subprocess.Popen[bytes]]:
     env = {**os.environ, "REMOTE_EXEC_WORKER_TOKEN": "w", "HOLBUILD_CACHE": str(tmp_path / "cache")}
@@ -359,6 +433,115 @@ def running_worker(tmp_path: Path, server: Server, drain: str, *extra: str) -> I
         finally:
             if process.poll() is None:
                 lifecycle.stop_group(process)
+
+
+@pytest.mark.parametrize("work_class", ["build", "run"])
+def test_last_ordinary_worker_keeps_an_open_claim_while_preparing(
+    preparation_host: PreparationHost, work_class: str,
+) -> None:
+    h = preparation_host
+    pending = h.edit()
+    h.enqueue(h.queue("answered"), pending)
+    h.sink.hold_claim = threading.Event()
+    spec_type = "action" if work_class == "build" else "run"
+    spec_text = f"holbuild-{spec_type}-spec-v1\nholbuild-version={VERSION}\n"
+    digest = hashlib.sha256(spec_text.encode()).hexdigest()
+    h.sink.specs[digest] = spec_text
+    with running_worker(h.root, h.sink, "0", "--cooperate-dir", str(h.memory.dir),
+                        "--baked-releases", h.releases.baked_root) as worker:
+        wait_for_file(h.started)
+        assert h.sink.claim_started.wait(5)
+        assert not h.lease_free()
+        h.sink.next_claim = replace(claim(), spec_sha256=digest)
+        began = time.monotonic_ns()
+        try:
+            h.sink.hold_claim.set()
+            started = h.root / "foreground-started"
+            wait_for_file(started)
+            child_start, preparation_released = started.read_text().split()
+            elapsed = (int(child_start) - began) / 1_000_000_000
+            print(f"last loop {work_class} claim to foreground child took {elapsed * 1000:.1f} ms")
+            assert elapsed < 0.1
+            assert preparation_released == "True"
+            assert h.lease_free()
+            assert h.terminal(pending)["reason"] == "foreground"
+            assert len(h.started.read_text().splitlines()) == 1
+        finally:
+            worker.send_signal(signal.SIGTERM)
+    assert h.sink.claims
+
+
+def test_preparation_releases_its_group_on_worker_death(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    h.enqueue(h.queue("answered"), h.edit())
+    h.sink.hold_claim = threading.Event()
+    with running_worker(h.root, h.sink, "0", "--cooperate-dir", str(h.memory.dir),
+                        "--baked-releases", h.releases.baked_root) as worker:
+        wait_for_file(h.started)
+        group = int(h.driver_pid.read_text())
+        assert not h.lease_free()
+        try:
+            worker.kill()
+            worker.wait(timeout=2)
+            deadline = time.monotonic() + 0.3
+            while not h.lease_free() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert h.lease_free()
+        finally:
+            h.sink.hold_claim.set()
+            if not h.lease_free():
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
+
+
+def test_preparation_marker_write_failure_preserves_the_foreground_edit(
+    preparation_host: PreparationHost, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
+    monkeypatch.setenv("HOLBUILD_CACHE", str(h.cache))
+    monkeypatch.setattr(cli, "parse_args", lambda: worker_args(
+        h.root, h.sink, "--cooperate-dir", str(h.memory.dir), "--baked-releases", h.releases.baked_root,
+    ))
+    pending, foreground = h.edit(), h.edit()
+    inbox = h.queue("answered")
+    h.enqueue(inbox, pending)
+    real_replace = Path.replace
+    failed = False
+
+    def replace_file(path: Path, target: Path) -> Path:
+        nonlocal failed
+        if target.parent == inbox.latest:
+            failed = True
+            raise OSError(errno.ENOSPC, "disk full")
+        return real_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", replace_file)
+    claims = iter([foreground])
+    ran: list[CallClaim] = []
+
+    def wait_for_claim(*_: object) -> ClaimResult:
+        work = next(claims, None)
+        if work is None:
+            raise KeyboardInterrupt
+        wait_for_file(h.started)
+        assert not h.lease_free()
+        return ClaimResult(call=work)
+
+    def run_call(
+        _coordinator: Coordinator, _args: argparse.Namespace, _releases: Releases, _protection: Protection,
+        call: CallClaim, *_rest: object, reaper: runner.Reaper | None = None,
+    ) -> bool:
+        ran.append(call)
+        return False
+
+    monkeypatch.setattr(Coordinator, "claim", wait_for_claim)
+    monkeypatch.setattr(cli, "run_call", run_call)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main()
+    assert failed and ran == [foreground]
+    assert h.terminal(pending)["reason"] == "newer_request"
+    assert h.lease_free()
 
 
 def test_check_worker_waits_for_starting_charges_before_claiming(
@@ -658,14 +841,16 @@ def test_sigterm_kills_descendants_that_ignore_term_and_repeated_signals_do_not_
 
 
 @pytest.mark.parametrize("share_heaps", [False, True])
-@pytest.mark.parametrize("stop", ["drain", "lease-loss"])
+@pytest.mark.parametrize(("stop", "scan"), [("drain", False), ("lease-loss", False), ("drain", True)])
 def test_an_interrupted_action_publishes_its_checkpoints_and_reports_its_log(
     tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, stop: str,
-    share_heaps: bool,
+    share_heaps: bool, scan: bool,
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
     server.next_claim = claim()
     monkeypatch.setenv("HOLBUILD_FAKE_PUBLISH", "1")
+    scan_log = "scan-log=4 8\n" if scan else ""
+    monkeypatch.setenv("HOLBUILD_FAKE_TERM_RECORD", INTERRUPTED + scan_log)
     with running_worker(tmp_path, server, "0", *(["--share-heaps"] if share_heaps else [])) as process:
         wait_for_file(Path(f"{logs[1]}.ready"))
         if stop == "drain":
@@ -676,7 +861,7 @@ def test_an_interrupted_action_publishes_its_checkpoints_and_reports_its_log(
         if stop == "lease-loss":
             process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=10) == 0, (tmp_path / "worker.log").read_text()
-    assert server.completed == ([f"{DRAINED}{LOG}\n"] if stop == "drain" else [INTERRUPTED])
+    assert server.completed == ([f"{DRAINED}{LOG}\n{scan_log}"] if stop == "drain" else [INTERRUPTED])
 
 
 def test_the_result_is_reported_before_exec_action_exits_and_a_lost_lease_then_stops_nothing(
@@ -1365,15 +1550,16 @@ def scripted_main(
     tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch, fresh: list[bool], claims: int | list[bool],
     *, unavailable: bool = False, calls: list[float] | None = None, clears: list[bool] | None = None,
     timeouts: list[float] | None = None, drain: bool = False, spells: bool = True, unknown: bool = False,
-    unknown_before: bool = False, args: tuple[str, ...] = (), exits: bool = False, reaper_busy: list[bool] | None = None,
+    unknown_before: bool = False, args: tuple[str, ...] = (), exits: bool = False,
+    reaper_finishes_on_claim: int | None = None,
     failed: bool = False, idle_exit: float = 0, empty_claim_seconds: float = 0, spilled: bool = False,
 ) -> list[str]:
     """Run ``cli.main`` with extra arguments ``args`` on ``claims`` claims (or, as a list, claims that find work
     or not), each run as an action that sets protection (with no answer, with ``unknown``; from an unknown state,
     with ``unknown_before``) and reports the cache ``unavailable`` or not (after a SIGTERM, with ``drain``), and
     return the claims, runs and protection calls in order. With ``exits``, the worker exits before the claims run
-    out; ``reaper_busy`` says whether exec-action's work after a result still runs, at each check (not, once it
-    runs out). With ``failed``, the claims that find no work fail instead. A burst worker exits after ``idle_exit``
+    out. With ``reaper_finishes_on_claim``, work after the first result stays busy until that numbered claim returns.
+    With ``failed``, the claims that find no work fail instead. A burst worker exits after ``idle_exit``
     seconds without work; each claim that finds none takes ``empty_claim_seconds`` and says the host is ``spilled``."""
     monkeypatch.setenv("REMOTE_EXEC_WORKER_TOKEN", "w")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
@@ -1412,9 +1598,8 @@ def scripted_main(
             protection.on = None
         return refused or unavailable
 
-    if reaper_busy is not None:
-        busy = list(reaper_busy)
-        monkeypatch.setattr(runner.Reaper, "busy", lambda _self: bool(busy) and busy.pop(0))
+    if reaper_finishes_on_claim is not None:
+        monkeypatch.setattr(runner.Reaper, "busy", lambda _self: 0 < len(works) - len(left) < reaper_finishes_on_claim)
     monkeypatch.setattr(Coordinator, "claim", take)
     monkeypatch.setattr(runner, "run_one", run)
     with pytest.raises(KeyboardInterrupt) if not drain and not exits else contextlib.nullcontext():
@@ -1573,7 +1758,7 @@ def test_a_burst_worker_exits_only_once_exec_actions_work_after_its_result_is_do
     # Exiting would stop the cache cap's sweep and the module writer, so it waits for the next claim's.
     events = scripted_main(
         tmp_path, server, monkeypatch, [], [True, False, False, True], args=BURST_ARGS, exits=True,
-        reaper_busy=[True],
+        reaper_finishes_on_claim=3,
     )
     assert events == ["claim", "run", "on:True", "claim", "off", "claim"]
 
@@ -1729,7 +1914,7 @@ def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it_if_it_has_its
     text = f"holbuild-action-spec-v1\nholbuild-version={version}\n"
     # Unverified: a corrupt body, which exec-action is left to fetch again.
     digest = hashlib.sha256(text.encode()).hexdigest() if verified else SPEC
-    server.zstd_specs[digest] = text
+    server.specs[digest] = text
     claimed = replace(claim(), spec_sha256=digest)
 
     run_one(
@@ -1740,7 +1925,6 @@ def test_worker_hands_the_spec_it_fetched_to_releases_that_take_it_if_it_has_its
     assert len(server.completed) == 1
     assert ("--spec-file" in logs[1].read_text().split()) == handed
     spec = Path(f"{logs[1]}.spec")
-    # Decompressed: as exec-action would have fetched it.
     assert (spec.read_text() if spec.exists() else None) == (text if handed else None)
 
 
@@ -3092,90 +3276,23 @@ def test_bootstrap_spec_distinguishes_miss_from_outage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statuses: tuple[int, ...],
     error: type[RuntimeError], message: str,
 ) -> None:
+    from remote_exec.cache import ranked_nodes
+
+    nodes = ["http://one.test", "http://two.test"]
     asked: list[str] = []
 
     def fetch(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        # /cas/ answers as given; /ac/, asked only after 404s from every node, misses.
         status = statuses[len(asked)] if len(asked) < len(statuses) else 404
         asked.append(command[-1])
         return subprocess.CompletedProcess(command, 22, f"\n{status}".encode(), f"HTTP {status}".encode())
 
     monkeypatch.setattr(subprocess, "run", fetch)
-    ring = Releases(str(tmp_path), "unused", "http://one.test,http://two.test", None)
+    ring = Releases(str(tmp_path), "unused", ",".join(nodes), None)
     # A spec must be there: a node that fails leaves it unavailable, even beside a 404.
     with pytest.raises(error, match=message) as caught:
         ring.read_spec(SPEC)
     assert type(caught.value) is error
-    assert len(asked) == (4 if statuses == (404, 404) else len(statuses))
-    if statuses == (404, 404):
-        from remote_exec.cache import ranked_nodes
-
-        nodes = ["http://one.test", "http://two.test"]
-        assert asked[2:] == [f"{node}/ac/{blob_key(SPEC)}" for node in ranked_nodes(nodes, blob_key(SPEC))]
-
-
-def test_blob_key_is_the_clients() -> None:
-    # The value holbuild's SML blob_key gives, pinned so neither side drifts alone.
-    assert blob_key("0" * 64) == "f88baeae5f54f92e61dcaf2cc69cd2577dd9d5891059c52ee988f0bf3391c9e9"
-
-
-def test_bootstrap_spec_reads_one_written_compressed_under_ac(tmp_path: Path, server: Server) -> None:
-    server.zstd_specs[SPEC] = "holbuild-action-spec-v1\nholbuild-version=0.15.0\n"
-    assert Releases(str(tmp_path), "unused", server.url, None).read_spec(SPEC).version == "0.15.0"
-
-
-def test_call_reads_large_compressed_spec_after_a_preparation_poll(
-    tmp_path: Path, server: Server, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    spec = "holbuild-version=0.15.0\n" + hashlib.shake_256(b"spec").hexdigest(256 * 1024) + "\n"
-    server.zstd_specs[SPEC] = spec
-    decoder = shutil.which("zstd")
-    gate = tmp_path / "gate"
-    os.mkfifo(gate)
-    ready = tmp_path / "ready"
-    wrapper = tmp_path / "zstd"
-    wrapper.write_text(
-        f"#!{sys.executable}\n"
-        "import os, sys\nfrom pathlib import Path\n"
-        "if sys.argv[1:] == ['-dcq']:\n"
-        f"    Path({str(ready)!r}).touch()\n"
-        f"    with open({str(gate)!r}, 'rb') as gate:\n"
-        "        gate.read(1)\n"
-        f"os.execv({decoder!r}, [{decoder!r}, *sys.argv[1:]])\n"
-    )
-    wrapper.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    deadline = time.monotonic() + 5
-    polls = 0
-
-    def check_preparing() -> None:
-        nonlocal polls
-        assert time.monotonic() < deadline, "compressed spec did not finish decoding"
-        if ready.exists():
-            polls += 1
-            if polls == 2:
-                gate.write_bytes(b"x")
-
-    release = Releases(str(tmp_path), "unused", server.url, None, check_preparing=check_preparing)
-    assert release.read_spec(SPEC).text == spec.encode()
-    assert polls >= 2
-
-
-def test_bootstrap_spec_under_ac_that_does_not_decompress_is_corrupt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    run = subprocess.run
-
-    def fetch(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        if command[0] == "zstd":
-            return run(command, **kwargs)
-        if "/cas/" in command[-1]:
-            return subprocess.CompletedProcess(command, 22, b"\n404", b"HTTP 404")
-        return subprocess.CompletedProcess(command, 0, b"holbuild-version=1.2.3\n\n200", b"")
-
-    monkeypatch.setattr(subprocess, "run", fetch)
-    with pytest.raises(RuntimeError, match="corrupt"):
-        Releases(str(tmp_path), "unused", "http://one.test", None).read_spec(SPEC)
+    assert asked == [f"{node}/cas/{SPEC}" for node in ranked_nodes(nodes, SPEC)[:len(statuses)]]
 
 
 def test_worker_discovery_exposes_only_a_scoped_token_to_the_action_and_cleans_it_on_exit(

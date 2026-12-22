@@ -6,6 +6,7 @@ HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 
 # A theory loads its dependencies in the order Holmake does: sorted by
 # directory, then file name, HOL's directories first, then each package's
@@ -191,25 +192,38 @@ link_hol_toolchain_cache "$tmpdir/local"
 (cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json useTheory) > "$tmpdir/plan.json"
 python3 - "$tmpdir/plan.json" "$dep" <<'PYTEST'
 import hashlib
-import json
+from machine_plan import load_plan
 from pathlib import Path
 import sys
 
 plan, dep = map(Path, sys.argv[1:])
-nodes = {node["id"]: node for node in json.loads(plan.read_text())["nodes"]}
+graph = load_plan(plan.read_text())
+nodes = {node["id"]: node for node in graph["nodes"]}
+records = {row["key"]: row for row in graph["records"]}
+
+def sources(name):
+    node = nodes[name]
+    return [records[key]["facts"]["file"] for key in [node["key"], *node["libraries"]]
+            if records[key]["facts"] is not None]
+
+def extra_inputs(name):
+    node = nodes[name]
+    return [entry for key in [node["key"], *node["libraries"]] for entry in records[key]["extra_inputs"]]
+
+
 for node in nodes.values():
     assert not Path(node["stem"]).is_absolute() and ".." not in Path(node["stem"]).parts, node
-for node, field, path in (
-    ("depTheory", "sources", dep / "a/depScript.sml"),
-    ("depTheory", "extra_inputs", dep / "a/message.txt"),
+for entry, path in (
+    (sources("depTheory")[0], dep / "a/depScript.sml"),
+    (extra_inputs("depTheory")[0], dep / "a/message.txt"),
 ):
-    entry = nodes[node][field][0]
     actual = Path(entry["path"])
     assert actual == path.resolve(), entry
     assert entry["sha256"] == hashlib.sha256(actual.read_bytes()).hexdigest(), entry
 for theory in ("countcharsTheory", "sortingTheory"):
-    assert nodes[theory]["sources"] == [], nodes[theory]["sources"]
-assert {file["path"] for file in nodes["useTheory"]["sources"]} == {
+    assert sources(theory) == [], sources(theory)
+assert nodes["useTheory"]["descriptor"] is None
+assert {file["path"] for file in sources("useTheory")} == {
     "src/top/useScript.sml", "src/b/aLib.sml",
 }
 PYTEST
@@ -267,3 +281,115 @@ while read -r _ key _ spec target; do
     exit 1
   fi
 done < <(grep '^action ' "$tmpdir/batch.txt")
+
+# The portable target's mixed closure is independent of the other selected
+# target's local path override. Its Git dependency needs the checkout table.
+git_dep=$tmpdir/git-dependency
+write_simple_project "$git_dep" retrieved
+write_action_theorem "$git_dep" Retrieved bool retrieved_true 'simp[]'
+printf '%s\n' fixture > "$git_dep/src/input.txt"
+cat >> "$git_dep/src/RetrievedScript.sml" <<'SML'
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["input.txt"];
+SML
+rev=$(init_git_repo "$git_dep")
+cat >> "$project/holproject.toml" <<TOML
+
+[dependencies.retrieved]
+git = "$git_dep"
+rev = "$rev"
+TOML
+cat > "$project/src/top/portableScript.sml" <<'SML'
+Theory portable
+Ancestors Retrieved
+Libs permLib
+
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["portable.out"];
+val _ = Theory.add_ML_dependency "perm\
+  \Lib";
+SML
+store=$tmpdir/plan-tables
+mkdir -p "$store/plan-deps"
+(cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json \
+  --plan-deps-out "$store/deps" portableTheory depTheory) > "$store/plan.json"
+key=$(python3 - "$store" <<'PYTEST'
+from machine_plan import load_plan
+from pathlib import Path
+import sys
+
+store = Path(sys.argv[1])
+plan = load_plan((store / "plan.json").read_bytes())
+nodes = {node["id"]: node for node in plan["nodes"]}
+key = plan["plan_deps_key"]
+assert nodes["depTheory"]["descriptor"] is None
+assert f"\nG\x01{key}\n" in nodes["RetrievedTheory"]["descriptor"]
+portable = nodes["portableTheory"]["descriptor"]
+assert "\nG\x01\n" in portable
+assert "$HOLDIR/" in nodes["sortingTheory"]["descriptor"]
+assert any("$HOLDIR/" in row for _, row in plan["load_index"]["owners"])
+(store / "descriptor").write_text(portable)
+print(key)
+PYTEST
+)
+mv "$store/deps" "$store/plan-deps/$key"
+(
+  cd "$HOLBUILD_ROOT"
+  PLAN_TEST_ROOT="$project" PLAN_TEST_HOLDIR="$HOLDIR" PLAN_TEST_STORE="$store" PLAN_TEST_KEY="$key" \
+    poly -q --error-exit < "$SCRIPT_DIR/verify-plan-deps.sml"
+)
+
+ln -s ../.holbuild/src/retrieved/src/input.txt "$project/src/CheckoutAlias.txt"
+ln -s ../../dep/a/message.txt "$project/src/OverrideAlias.txt"
+checkout=$(cd "$project/.holbuild/src/retrieved" && pwd -P)
+ln -s "$checkout/src/input.txt" "$project/src/AbsoluteAlias.txt"
+relative_input=$(python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], os.path.realpath(sys.argv[2])))' \
+  "$checkout/src/input.txt" "$project/src")
+ln -s "$relative_input" "$project/src/RelativeCacheAlias.txt"
+mkdir "$project/data"
+printf '%s\n' fixture > "$project/data/input.txt"
+ln -s ../../project/data "$dep/a/back"
+ln -s ../dep/a/back "$project/shared"
+ln -s "$tmpdir/local" "$project/data/cache"
+ln -s ../shared/input.txt "$project/src/RoundTripAlias.txt"
+for name in CheckoutAlias OverrideAlias AbsoluteAlias RelativeCacheAlias RoundTripAlias; do
+  cat > "$project/src/${name}Script.sml" <<SML
+Theory $name
+fun holbuild_extra_deps (_ : string list) = ();
+val _ = holbuild_extra_deps ["$name.txt"];
+SML
+done
+(cd "$project" && "$HOLBUILD_BIN" --cache-dir "$project/shared/cache" plan --json \
+  CheckoutAliasTheory OverrideAliasTheory AbsoluteAliasTheory RelativeCacheAliasTheory RoundTripAliasTheory) \
+  > "$store/aliases.json"
+python3 - "$store/aliases.json" <<'PYTEST'
+from machine_plan import load_plan
+from pathlib import Path
+import sys
+
+plan = load_plan(Path(sys.argv[1]).read_bytes())
+descriptors = {node["id"]: node["descriptor"] for node in plan["nodes"]}
+assert f'\nG\x01{plan["plan_deps_key"]}\n' in descriptors["CheckoutAliasTheory"]
+assert descriptors["OverrideAliasTheory"] is None
+assert descriptors["AbsoluteAliasTheory"] is None
+assert descriptors["RelativeCacheAliasTheory"] is None, "relative alias bypasses the managed checkout"
+assert descriptors["RoundTripAliasTheory"] is None, "cache alias hides an out-of-root override"
+PYTEST
+
+cat >> "$project/holproject.toml" <<'TOML'
+
+[[generate]]
+name = "unused"
+command = ["false"]
+outputs = ["src/UnusedScript.sml"]
+TOML
+(cd "$project" && HOLBUILD_CACHE=$tmpdir/local "$HOLBUILD_BIN" plan --json RetrievedTheory) > "$store/generator.json"
+python3 - "$store/generator.json" <<'PYTEST'
+from machine_plan import load_plan
+from pathlib import Path
+import sys
+
+plan = load_plan(Path(sys.argv[1]).read_bytes())
+node = next(node for node in plan["nodes"] if node["id"] == "RetrievedTheory")
+assert f'\nG\x01{plan["plan_deps_key"]}\n' in node["descriptor"]
+PYTEST

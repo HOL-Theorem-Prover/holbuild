@@ -3,12 +3,25 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from math import isfinite
 from typing import Literal
 from uuid import UUID
 
 from .formats import SHA256, FormatError
 
-__all__ = ["CALL_DETAIL_LIMIT", "CallClaim", "ClaimTrace", "EditDecline", "FinishOutcome", "FrameKind", "JsonValue"]
+__all__ = [
+    "CALL_DETAIL_LIMIT",
+    "CallClaim",
+    "ClaimTrace",
+    "EditDecline",
+    "FinishOutcome",
+    "FrameKind",
+    "JsonValue",
+    "PreparationReceipt",
+    "PreparationState",
+    "PreparationUpdate",
+    "PreparedState",
+]
 
 CALL_DETAIL_LIMIT = 8192
 
@@ -21,11 +34,42 @@ type FrameKind = Literal[
     "refused",
     "edit-result",
     "edit-failure",
+    "edit-point-ready",
     "edit-build",
     "edit-publication",
     "edit-probes-ready",
 ]
 type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
+
+
+type PreparationState = Literal["none", "queued", "running", "finished", "stopped"]
+
+
+@dataclass(frozen=True)
+class PreparedState:
+    file: str
+    host: str
+    bytes: int
+    state: str
+
+
+@dataclass(frozen=True)
+class PreparationReceipt:
+    state: PreparationState
+    worker_seconds: float = 0.0
+    retained: list[PreparedState] = field(default_factory=list)
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.worker_seconds) or self.worker_seconds < 0:
+            raise ValueError("preparation worker_seconds must be finite and non-negative")
+
+
+@dataclass(frozen=True)
+class PreparationUpdate:
+    preparation: PreparationReceipt
+    expires_us: int | None = None
+    deadline_us: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -35,6 +79,7 @@ class ClaimTrace:
     leased_us: int
     file: str | None
     recheck: bool
+    created_us: int | None = None
 
     @classmethod
     def observe(
@@ -45,6 +90,7 @@ class ClaimTrace:
         file: str | None,
         *,
         recheck: bool,
+        created: datetime | None = None,
     ) -> "ClaimTrace":
         return cls(
             request=request,
@@ -52,6 +98,7 @@ class ClaimTrace:
             leased_us=round(leased.timestamp() * 1_000_000),
             file=file,
             recheck=recheck,
+            created_us=None if created is None else round(created.timestamp() * 1_000_000),
         )
 
     @classmethod
@@ -65,8 +112,17 @@ class ClaimTrace:
                 "leased_us": int(leased),
                 "file": (str() | None) as file,
                 "recheck": bool(recheck),
-            } if (ready is None or type(ready) is int) and type(leased) is int:
-                return cls(request=request, ready_us=ready, leased_us=leased, file=file, recheck=recheck)
+            } as trace if (ready is None or type(ready) is int) and type(leased) is int:
+                match trace:
+                    case {"created_us": created} if created is None or type(created) is int:
+                        pass
+                    case _ if "created_us" not in trace:
+                        created = None
+                    case _:
+                        raise FormatError("invalid claim creation time")
+                return cls(
+                    request=request, ready_us=ready, leased_us=leased, file=file, recheck=recheck, created_us=created
+                )
             case _:
                 raise FormatError("invalid claim trace")
 
@@ -100,6 +156,17 @@ class CallClaim:
     local_spec: bool = False
     trace: ClaimTrace | None = None
     goal_differences: bool = field(default=False, kw_only=True)
+
+    def edit_deadline_us(self, received_us: int) -> int | None:
+        if self.previous_source is None or self.wall_s is None:
+            return None
+        submitted = received_us
+        if (trace := self.trace) is not None:
+            if trace.created_us is not None:
+                submitted = trace.created_us
+            elif trace.ready_us is not None:
+                submitted = trace.ready_us
+        return submitted + self.wall_s * 1_000_000
 
     @classmethod
     def from_wire(cls, body: JsonValue) -> "CallClaim":

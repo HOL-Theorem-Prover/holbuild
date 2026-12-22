@@ -5,6 +5,8 @@ HOLBUILD_BIN=$1
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/toolchain.sh
+source "$SCRIPT_DIR/../../lib/toolchain.sh"
 # shellcheck source=../../lib/exec_action.sh
 source "$SCRIPT_DIR/../../lib/exec_action.sh"
 
@@ -21,22 +23,36 @@ alternate_cache=$tmpdir/alternate-cache
 project=$tmpdir/project
 write_simple_project "$project" native
 
-# Keep the checkout and metadata clean while replacing only the native base
-# state in a private copy of the same toolchain.
 unset HOLDIR HOLBUILD_HOLDIR
 original_hol=$(cd "$project" && "$HOLBUILD_BIN" buildhol | tail -n 1)
-original_entry=$(dirname "$original_hol")
-alternate_entry=$alternate_cache/hol-toolchains/${original_entry##*/}
+original_entry=${original_hol%/hol}
+key=${original_entry##*/}
+
+# Model a cache that points at a separate installation. Own the target so
+# even a regression in the copy cannot overwrite a shared base state.
+copy_test_toolchain "$original_entry" "$tmpdir/installation"
+linked_entry=$tmpdir/linked-cache/hol-toolchains/$key
+mkdir -p "$linked_entry"
+ln -s "$tmpdir/installation/"* "$linked_entry/"
+linked_state=$tmpdir/installation/hol/bin/hol.state
+state_stamp=$(stat -c '%d %i %y' "$linked_state")
+state_hash=$(sha256sum "$linked_state")
+
+alternate_entry=$alternate_cache/hol-toolchains/$key
 alternate=$alternate_entry/hol
-mkdir -p "$alternate_entry"
-cp -a "$original_hol" "$original_entry"/{analysers,build.ok,manifest,hol-source.manifest.toml,hol-source.members,theory-toolchain} \
-  "$alternate_entry/"
+copy_test_toolchain "$linked_entry" "$alternate_entry"
+cp -aL "$original_entry/analysers" "$alternate_entry/"
 link_hol_toolchain_cache "$alternate_cache"
 cat > "$tmpdir/export-state.sml" <<SML
 val _ = PolyML.SaveState.saveState "$tmpdir/alternate.state";
 SML
 (cd "$tmpdir" && "$original_hol/bin/hol" run --noconfig "$tmpdir/export-state.sml")
 mv "$tmpdir/alternate.state" "$alternate/bin/hol.state"
+if [[ $(stat -c '%d %i %y' "$linked_state") != "$state_stamp" ||
+      $(sha256sum "$linked_state") != "$state_hash" ]]; then
+  echo "replacing the fixture state changed the linked installation" >&2
+  exit 1
+fi
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 
 client() {

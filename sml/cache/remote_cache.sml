@@ -40,6 +40,9 @@ fun base_url (RemoteCache {urls, ...}) = String.concatWith "," urls
 
 fun current_urls (RemoteCache {urls, ...}) = HolbuildCacheDiscovery.urls urls
 
+fun fixed_single_node (RemoteCache {urls = [_], ...}) = not (HolbuildCacheDiscovery.enabled ())
+  | fixed_single_node _ = false
+
 (* Authentication does not change node identity; full URLs are kept for requests.
    Preferred nodes come first, each group in rendezvous order. *)
 fun ranked_urls cache digest =
@@ -1219,7 +1222,8 @@ fun blob_probe cache sha256 =
       | SOME (url, HolbuildHttp.Response 404) => if marked url then BlobMissing else BlobUnknown
       | _ => BlobUnknown
   end
-  handle _ => BlobUnknown
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | _ => BlobUnknown
 
 (* A node can answer HEAD for a blob its store lost. *)
 fun blob_get_status cache sha256 =

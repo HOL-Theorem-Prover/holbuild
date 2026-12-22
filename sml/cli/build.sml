@@ -55,10 +55,11 @@ datatype build_mode =
        {options : HolbuildBuildExecProofSetup.build_options, plan : BP.t, toolchain_key : string} option -> unit)
   | UsePlan of {transfer : theory_plan_transfer,
                 checkpoint_targets : string list -> string list,
+                check_only_targets : string list -> string list,
                 run_targets : {staged : (HolbuildSourceIndex.t -> string list) option,
                                empty : HolbuildProject.t -> string -> unit} option,
                 run : HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options -> BP.t -> string ->
-                      (string, string) Binarymap.dict -> unit}
+                      (string, string) Binarymap.dict -> BP.t option -> unit}
   | RemoteExec of HolbuildRemoteBuild.request
 
 fun remote_prebuild_mode url remote_only priority =
@@ -134,9 +135,6 @@ fun run_once mode tc cli_jobs prepared
         raise Error "--repl-on-failure starts from the checkpoints a failure saves; remove --no-checkpoint-saves"
       else if isSome scan_failures andalso (not proof_steps orelse repl_on_failure orelse trknl) then
         raise Error "--scan-failures requires standard-kernel proof steps without --repl-on-failure"
-      else if isSome scan_failures andalso
-              (case mode of RemoteExec _ => true | ExportActionSpecs _ => true | _ => false) then
-        raise Error "--scan-failures requires a local build: the fleet batch protocol cannot carry failure scans"
       else if isSome scan_failures andalso isSome (!HolbuildBuildExecBase.tool_cache_dir) then
         raise Error "--scan-failures cannot be combined with --tool-cache: a scan cannot write to a persistent tool cache"
       else if not proof_steps andalso tactic_timeout_set then
@@ -264,9 +262,12 @@ fun run_once mode tc cli_jobs prepared
         val checkpoints = checkpoint_targets_for index targets
         val checkpoints =
           case mode of UsePlan {checkpoint_targets, ...} => checkpoint_targets checkpoints | _ => checkpoints
+        val checked = check_only_targets_for index plan targets
+        val checked =
+          case mode of UsePlan {check_only_targets, ...} => check_only_targets checked | _ => checked
         val options =
           time "build.options"
-            (fn () => build_options_with_timeouts targets checkpoints (check_only_targets_for index plan targets)
+            (fn () => build_options_with_timeouts targets checkpoints checked
                         (timeouts index entry_plan plan))
         val known = ref NONE
         fun keys () =
@@ -527,21 +528,23 @@ fun run_once mode tc cli_jobs prepared
         execute (build_options_for index entry_plan theory_plan targets (#checkpoint_targets build_options)
                    (#check_only_targets build_options)) theory_plan toolchain_key
       end
-    fun execute_build () =
+    fun execute_build before_execute () =
       let
         val initial as ({plan, ...}, _, _) = plan_build_with false
         val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, actual_keys), _) =
           plan_after_source_owners false (fn (options, plan, key) => execute options plan key) initial
           handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
         val _ = HolbuildCommandSummary.observe_plan project actual
+        val keys = actual_keys ()
+        val _ = before_execute (actual_options, actual, keys)
       in
-        let fun run () = execute_local actual_options actual actual_key (actual_keys ())
+        let fun run () = execute_local actual_options actual actual_key keys
         in
           (if not probes_may_follow then run ()
           else
             let val write =
               HolbuildResubmit.prepare_checkout project tc (CommandLine.arguments ()) targets (!last_plan_record) (!last_checkout)
-                actual_options actual (actual_keys ()) actual_key
+                actual_options actual keys actual_key
             in HolbuildResubmit.on_local_failure actual write run; write () end;
            after_success actual)
         end
@@ -581,7 +584,7 @@ fun run_once mode tc cli_jobs prepared
                 val _ = write_handoff toolchain_key
                   (SOME {index = index, plan = plan, entry_plan = entry_plan,
                          timeouts = #node_tactic_timeouts options})
-              in fn () => run project options plan toolchain_key keys end
+              in fn () => run project options plan toolchain_key keys entry_plan end
             fun empty_plan empty =
               let
                 val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
@@ -639,7 +642,7 @@ fun run_once mode tc cli_jobs prepared
           else HolbuildCliRunAction.run_local tc project planned_runs (with_build_lock "run-action") request
       | BuildTargets =>
           with_build_lock (if dry_run then "dry-run" else "build")
-            (if dry_run then describe_dry_run else execute_build)
+            (if dry_run then describe_dry_run else execute_build ignore)
       | RemoteExec remote =>
           with_build_lock "build" (fn () =>
             HolbuildRemoteBuild.after_remote_build write_pending_plan (fn () =>
@@ -656,9 +659,11 @@ fun run_once mode tc cli_jobs prepared
 
 fun prebuild mode tc cli_jobs parsed = run_once mode tc cli_jobs NONE parsed
 
-fun with_theory_plan transfer run checkpoint_target tc jobs parsed =
-  run_once (UsePlan {transfer = transfer, run = run, run_targets = NONE,
-                     checkpoint_targets = fn targets => if checkpoint_target then targets else []})
+fun with_theory_plan transfer run {checkpoint_target, check_only} tc jobs parsed =
+  run_once (UsePlan {transfer = transfer, run = fn project => fn options => fn plan => fn key => fn keys => fn _ =>
+                       run project options plan key keys, run_targets = NONE,
+                     checkpoint_targets = fn targets => if checkpoint_target then targets else [],
+                     check_only_targets = fn targets => if check_only then targets else []})
     tc jobs NONE parsed
 
 fun machine_plan_command json holdir maxheap jobs args =
@@ -666,6 +671,24 @@ fun machine_plan_command json holdir maxheap jobs args =
     val _ = if json then () else raise Error "plan requires --json"
     val _ = if isSome maxheap then raise Error "plan does not accept --max-heap" else ()
     val (plan_out, args) = Options.split_value "--plan-out" "--plan-out requires FILE" SOME NONE args
+    val (base_slice, args) = Options.split_value "--base-slice" "--base-slice requires FILE" SOME NONE args
+    fun file flag = Options.split_value flag (flag ^ " requires FILE") SOME NONE
+    val (load_index, args) = file "--load-index-out" args
+    val (plan_deps, args) = file "--plan-deps-out" args
+    val (base_delta, args) = file "--base-plan-deps-delta" args
+    val (delta_out, args) = file "--plan-deps-delta-out" args
+    val _ =
+      case base_slice of
+          SOME _ =>
+            if isSome load_index orelse isSome plan_deps then
+              raise Error "use --load-index-out and --plan-deps-out with a full plan"
+            else if isSome base_delta andalso not (isSome delta_out) then
+              raise Error "--base-plan-deps-delta requires --plan-deps-delta-out"
+            else ()
+        | NONE => if isSome base_delta orelse isSome delta_out then
+                    raise Error "plan dependency deltas require --base-slice"
+                  else ()
+    val request = args
     fun parse (contexts, loads, stages) (flag, _, _) =
       let fun read f = Options.read_operand (flag ^ " requires a value") f
       in
@@ -683,15 +706,21 @@ fun machine_plan_command json holdir maxheap jobs args =
     val _ = if run_mode andalso not (null targets) then
               raise Error "plan cannot combine positional targets with --context, --load or --stage"
             else ()
+    val _ = if isSome base_slice andalso isSome plan_out then
+              raise Error "plan cannot combine --base-slice with --plan-out" else ()
     val transfer = case plan_out of NONE => PlanHere | SOME path => WritePlan path
     val (options, _) = BuildOptions.split_flags flags
   in
     HolbuildMachineOutput.with_events 1 (fn emit =>
+      case base_slice of
+          SOME path => emit (HolbuildCliMachinePlan.incremental holdir flags request jobs path
+            (Option.map (fn output => {base = base_delta, output = output}) delta_out))
+        | NONE =>
       let
         val tc = HolbuildCliMachinePlan.toolchain NONE holdir NONE flags
         val theories = RunClient.toolchain_theories (#holdir tc)
         fun write project key planned =
-          emit (HolbuildCliMachinePlan.render tc theories project key planned)
+          emit (HolbuildCliMachinePlan.render {load_index = load_index, plan_deps = plan_deps} request tc theories project key planned)
         fun empty project key = write project key NONE
         val selection =
           if run_mode then
@@ -721,13 +750,14 @@ fun machine_plan_command json holdir maxheap jobs args =
                   end
           end
         val targets = case selection of SOME selected => RunClient.run_planning_targets selected | NONE => targets
-        fun run project options plan key keys =
+        fun run project options plan key keys entry_plan =
           (validate_library_targets plan;
            (Option.app (RunClient.validate_run_selection plan) selection
             handle HolbuildBuildExecBase.Error msg => raise Error msg);
-           write project key (SOME (options, plan, keys)))
+           write project key (SOME (options, plan, keys, entry_plan)))
       in
-        prebuild (UsePlan {transfer = transfer, checkpoint_targets = fn targets => targets, run_targets = run_targets, run = run})
+        prebuild (UsePlan {transfer = transfer, checkpoint_targets = fn targets => targets,
+                           check_only_targets = fn targets => targets, run_targets = run_targets, run = run})
           tc jobs (options, targets)
       end)
   end
@@ -787,7 +817,7 @@ fun build_iteration_error_message exn =
     | HolbuildBuildPlan.Error msg => SOME msg
     | HolbuildBuildPlan.UnknownTarget unknown => SOME (HolbuildBuildPlan.unknown_target_message unknown)
     | HolbuildBuildExecBase.Error msg => SOME msg
-    | HolbuildBuildExecBase.ErrorWithDebugArtifacts (msg, _) => SOME msg
+    | HolbuildBuildExecBase.BuildFailure {message, ...} => SOME message
     | HolbuildHolSharedCache.Error msg => SOME msg
     | HolbuildCache.Error msg => SOME msg
     | HolbuildCacheConfig.Error msg => SOME msg

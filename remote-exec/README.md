@@ -689,15 +689,18 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   spec (a forced, traced or untimed copy of a plain build) is not held: that
   build can't finish it. When that build succeeds, the coordinator marks the
   waiting and ready copies of the action with its spec in other running
-  batches done, with its log, and releases their children; once it fails or
-  its lease expires, they are claimable again and waiting claims are woken. A
+  batches done, with its execution log if it has one, and releases their children. Build completions
+  carry `timings.rebuilt=1` for an execution and `timings.rebuilt=0` for a cache hit.
+  The coordinator supplies the marker from the result status when a worker omits it.
+  Cache-hit diagnostics stay on the reporting action until requeue or terminal eviction clears them.
+  If the build fails or its lease expires, the copies become claimable and waiting claims are woken. A
   build claim locks its key and spec until it commits and rechecks for a live
   lease, so two batches claiming one key and spec at the same moment lease it
   once.
   A heartbeat or completion with an expired token is refused, and the
   completion is dropped. A batch that ends (cancelled, or failed for good)
   revokes its leases: their heartbeats are refused at once, and for a lease's
-  length a completion still records the stopped action's log and any checked
+  length a completion still records the stopped action's execution log and any checked
   file and dependency digests supplied for its proof point. The action keeps
   its terminal status. Since a worker may run an action twice after a network
   partition, nothing depends on exactly-once execution: a second run finds the
@@ -1014,11 +1017,8 @@ After a restart, it can recover a recent charge until that worker next reports.
 runtime sources, and clients move to new releases on their own schedule, so a
 worker can't run one fixed holbuild. Before each action it reads the
 `holbuild-version` line of the action's spec and runs that release. The spec
-is in the remote cache zstd-compressed under
-`/ac/<sha256("holbuild-zstd-blob-v1\n" ^ spec_sha256 ^ "\n")>`, where holbuild
-0.15.0 and later store blobs, or, from older releases, at `/cas/<spec_sha256>`;
-the worker reads either, so upgrade workers to this one before any client
-moves to 0.15.0. It first checks
+is in the remote cache at `/cas/<spec_sha256>`, which supports zstd content
+encoding. The worker reads the uncompressed spec from that route. It first checks
 `/opt/holbuild-baked/v<version>/bin/holbuild` for an executable file; override
 the root with `--baked-releases DIR` or `REMOTE_EXEC_BAKED_RELEASES`. The
 image bakes one release there when built with
@@ -1208,12 +1208,14 @@ remain unmarked regardless of the parameter.
         "attempts": 1,
         "interruptions": 0,
         "last_failure": "<failure class>|null",
-        "log_sha256": "<sha256 of the last build log a run uploaded, in /cas/; a failure without a log keeps the earlier one>|null",
+        "log_sha256": "<sha256 of the current build log or cache-hit diagnostic, in /cas/; requeue and terminal eviction clear a completed action's digest; a logless failure may retain the digest of an earlier failed attempt>|null",
+        "previous_execution_log_sha256": "<sha256 of the last execution log retained after requeue or terminal eviction, in /cas/>|null",
+        "previous_execution_log_missing": "<true when the last retained execution reported no log, false otherwise>",
         "failure_detail": "<the last result's detail: why it failed without a log, or why one that didn't fail has no log or built plain after its pipelined attempt failed; after lease expiries in a row (last_failure \"lease expired\", or \"lease expired N times\" once it fails), the workers that held it>|null",
         "last_claimed_at": "<ISO 8601 timestamp>|null",
         "finished_at": "<ISO 8601 timestamp>|null",
         "worker": "<worker name>|null",
-        "timings": {"<phase>": <ms>, ..., "wall": <ms>, "peak-rss-mb": <MiB>, "anon-cap-mb": <MiB>, "peak-anon-mb": <MiB>}|null,
+        "timings": {"<phase>": <ms>, ..., "wall": <ms>, "rebuilt": <0 or 1>, "peak-rss-mb": <MiB>, "anon-cap-mb": <MiB>, "peak-anon-mb": <MiB>}|null,
         "log_inline": "<lowercase hex of the log>|null",
         "deps_heap": "remote|staged|local|cold|unknown|null",
         "heap_key": "<sha256>|null",
@@ -1365,7 +1367,8 @@ nested phase durations. Do not add their totals to obtain elapsed wall time.
   `memory_short` is true when admission would hold back a child of the
   worker's `--max-heap` now; a worker that starts waiting for memory before
   claiming reports its host at once, and every 10 s while it waits. `disk_free` is null from workers too old
-  to report them; `quarantined` is `"disk"` or `"failures"` while the host is
+  to report them. Disk quarantine uses the most recent concrete reading from
+  either worker kind for two minutes. `quarantined` is `"disk"` or `"failures"` while the host is
   quarantined, else null. `workers` counts the host's workers that, in the
   last 2 minutes, claimed or reported to this coordinator process, or
   heartbeat a lease it handed out: after a restart, a worker busy with one
@@ -1573,6 +1576,48 @@ terminal state. Older coordinators reject stored unsupported fields while
 selecting edit work,
 which can also prevent them from offering build leases.
 
+### Calling points during an edit scan
+
+With `scan_failures` and probe capture enabled, followers receive
+`edit-failure` and `edit-point-ready` frames while the edit runs.
+A ready frame with `local_spec: true` opens that exact saved point to
+calls from the edit's checkout. The coordinator offers those calls to the
+same host immediately. When the point is lost or superseded, its calls
+cannot replay from source. The final `edit-result` still carries the edit
+verdict. See [edit-check publication](CALLS.md#edit-check-publication).
+
+Upgrade the coordinators and edit workers before depending on early calls.
+Before rolling back either component, stop submitting scan edits and let
+active scans and their calls finish or cancel them.
+
+### Following a scanning build
+
+An action spec can carry `option scan-failures=SECONDS`. The worker runs
+the plain failure scan and posts each report to
+`POST /v1/build-work/{batch_id}/{attempt_token}/frames/{seq}` before
+posting the action result. The body contains `source` with exact file and
+dependency digests and `frame` with the existing call frame encoding.
+The coordinator validates the live build lease, retains the frame in the
+batch's cursor order and announces it to followers on every replica.
+Workers can retry a frame at the same sequence number. The worker stops
+sending progress after a permanent frame refusal (a revoked lease still
+stops the action), or after a failed post when the driver has written its
+result or exited. The terminal result is reported independently of progress.
+
+Opted-in clients use `/v1/batches/{batch_id}/follow?cursor=N` for ordinary
+action and batch records plus the retained scan frames. A point-ready
+frame allows an exact-generation call from the scanning checkout on the
+saving host during the build. See [calls during a scanning build](CALLS.md#calls-during-a-scanning-build)
+for the frame and admission rules. The first failed proof remains the
+build failure. Later scan state serves only calls and never publishes a
+theory or shared checked state.
+
+Upgrade the coordinator replicas, then workers, then clients before
+enabling the option on fleet builds. To roll back, stop submitting opted-in
+builds and let active scans and their calls finish or cancel them before
+reverting to the previous release. The stream uses the existing retained
+frame table and needs no database migration.
+
 ## Local test fleet
 
 `local-fleet` runs a command against a private fleet built from one holbuild
@@ -1590,7 +1635,9 @@ on `PATH`; password authentication, since other accounts can reach its port),
 that checkout's coordinator, the test suite's cache server
 (`tests/fixtures/remote_cache_server.py`, which takes only requests carrying a
 generated credential, for the same reason) and N workers, each with its own
-cache, whose baked-releases root holds the checkout under its own version. An
+cache. With `--shared-worker-store`, the workers also share the common host's
+blob and checkpoint store, as needed for calls at running build scan points.
+Their baked-releases root holds the checkout under its own version. An
 action runs the checkout's holbuild when the client that submitted it is that
 checkout's `bin/holbuild`, as `holbuild` on the command's `PATH` is; a client of
 another version makes the workers fetch and build that release. The command runs in a process group of its own with `LOCAL_FLEET_URL`,

@@ -394,8 +394,15 @@ with a block of them (the line `holbuild probe-points:`, the handles, the line
 and upload that log, and the client prints the handles from the logs of the
 targets that ran and of a failed proof; a marked target whose log or block is
 missing fails the build instead of building locally. A worker keeps the first
-16 MiB and last 48 MiB of a log over 64 MiB. The proof timing rows and probe
-handles share a 47 MiB footer limit. The worker fails the marked action if the
+16 MiB and last 48 MiB of a log over 64 MiB. For a failure scan it
+instead reserves the scan summary and proof footer, retains as much of the
+log ending at the first failure as fits, and uses any spare room for the
+final log tail. To leave room for that diagnostic, the retained scan
+summary keeps a prefix of whole additional-failure rows (up to 8 MiB on
+marked builds, 47 MiB otherwise, reduced to reserve the first diagnostic). It preserves the stop reason and reports
+`additional_failures_omitted` in JSON if any rows were omitted from the
+summary. This retention limit does not change the live failure and ready-point events.
+The proof timing rows and probe handles share a 47 MiB footer limit. The worker fails the marked action if the
 footer would exceed that limit. A marked build refuses
 `--no-checkpoint-saves`, `--skip-proof-steps`, the tracing kernel, `--attach`
 and `--detach`, a target that is not pure and a target outside the proof scope, and fails when the analysis of a theory's proofs is unavailable.
@@ -491,11 +498,42 @@ holbuild gc
 status 4. A missing or incomplete HOL toolchain exits with status 3.
 An explicit SML or signature target must be a dependency of a planned theory.
 
+A full plan has `api_version: 3`. Its `strings` and `lists` arrays provide
+zero-based references for the plan tables. Each row of `lists` contains
+indices into `strings`. The request, config environment and toolchain
+fields keep their JSON values.
+
+- Text fields in `nodes`, `records`, `entry_sources`, `guards` and
+  `load_index` are string references. This includes both columns of a
+  module or owner row in `load_index`.
+- An ordered list of text values in those tables is a list reference.
+  Theory scheduling edges remain indices into `nodes`. Record edges are
+  a list reference whose decoded strings are record keys. A source's
+  `facts.dependencies` is an array of list references.
+- In a record's `action.deps` array, an external dependency is a string
+  reference and a project dependency is a pair of string references
+  for its record key and name.
+- A non-null `descriptor` is an array of rows. Resolve the first element
+  of each row as a string. For the `L` row, resolve the remaining
+  elements as lists and join each list with byte `0x02`. For other
+  rows, resolve each remaining element as a string. Join the resulting
+  fields of each row, including its first element, with byte `0x01`
+  and append a newline. The resulting bytes are the theory descriptor.
+
+`--base-slice` accepts a standalone v3 slice with expanded text, lists
+and descriptor strings. The optional ordered `edges` in a boundary
+row are zero-based indices into the slice's `boundary` rows followed by
+its `records` rows. The command returns expanded replacement records
+and nodes or a typed fallback. Scheduling edges in a delta refer to
+indices in the full plan. `--plan-out` writes a separate handoff file
+for `run-theory --plan`.
+
 `run-theory` uses the local cache and requires the input key from the current
 `plan --json`. The matching HOL toolchain must already be ready in the cache.
 If supplied, `--holdir` must point to that toolchain.
 It sends newline-delimited JSON to `--event-fd`. In an
-ordinary run, a passing `verdict` arrives before HOL exports the theory.
+ordinary run, a passing `verdict` arrives after all script declarations finish
+and before automatic export.
 A pipelined run can stage an outline first. It sends the verdict after
 verifying the final parents and before installing the theory. Wait for
 `outputs` before using the theory. A subsequent `failed` event means the
@@ -504,10 +542,34 @@ The verdict's `hol_start_ms` measures the HOL load phase. Its
 `hol_started_at_ms` gives the HOL child's start time in Unix milliseconds
 when a child ran.
 
+`plan --json` includes each portable theory's descriptor in its node.
+Expand it as described above, write the bytes to a file, and pass
+`--descriptor FILE` with the plan's target and input key. Supply the same
+build flags as the plan for a full run. A full run can also take
+`--write-cone-index DIR` to index the verified dependency outputs and emit
+a `cone_index` event with the completed index's path. Keep that index on
+the worker that holds the saved states, alongside the shared load index
+used to resolve generated ML dependencies.
+
+A run with `--descriptor FILE --cone-index PATH --holdir PATH` can use a
+disposable artifact root holding just the script and its declared inputs.
+It requires a cone verified under the planned dependency timeouts and
+checks the normalized parent digests in the index and the toolchain
+before a verdict. An `incremental_fallback` event with exit status 3 asks
+the caller to rerun with the full dependency installation. After a
+passing verdict, it exports and materializes the theory in the artifact
+root and publishes its cache entry. An export or parent mismatch at this
+stage is a publication failure.
+
+Pass `--first-changed-byte N` to bound saved-state selection and compute
+`required_steps_ms` from accepted execution intervals ending after that
+byte. Without an offset, all accepted intervals count.
+
 Use `--session-checkpoints DIR` to retain checked states when a theory runs,
-using the same session directory on subsequent edits. With `--probes-may-follow` omitted, an eligible
-proof failure can send its verdict before saving the continuation. Wait for
-the terminal `failed` event before starting the next edit in that session.
+using the same session directory on subsequent edits. An eligible proof
+failure can send its verdict before saving the continuation, including when
+`--probes-may-follow` requests probe handles. Wait for the terminal `failed`
+event before starting the next edit in that session.
 Use `--probes-may-follow` to also retain proof points and receive their
 handles in the verdict. On a later edit, pass the SHA-256 of the previously
 checked script bytes to `--edit-base-sha`. If the matching state is
@@ -628,6 +690,22 @@ redirects. The fleet fetches call inputs from the remote cache.
 Local and fleet calls can replay to a proof visit, a declaration boundary or the
 end of a checked revision. An unsaved handle replays its location. Replay returns
 any new state generations it saves, which later calls can open directly.
+
+On a build with both `--probes-may-follow` and `--scan-failures`, use
+`--json` to receive a `point_ready` event once each callable failure
+state is installed. The event contains the complete `handle` and the
+zero-based `failure_index` for the theory's `proof_failure` events.
+A call can use the handle as soon as the event arrives. Fleet events also
+identify the batch, action input key and attempt token. Fleet calls at
+these points must supply the checkout of the scanning build.
+
+Later failures have `kind=scan-failed` handles. Their states live on the
+host that ran the scan and are usable only by `holbuild call`. A newer
+verdict in the same checkout and theory makes them stale. A lost state
+returns `unavailable`. Neither case starts a replay.
+`HolbuildCall.scan_provenance ()` gives the solver the assumed and skipped
+declarations from the state record. Each result from a scan point carries
+that provenance alongside the solver's text.
 
 For a local location request, use an entry under `local_actions[].action` in the
 marked build's command record. Set `action` to `input_key`, `attempt` to
@@ -1396,8 +1474,13 @@ python3 tools/slow-proof-steps.py .holbuild/logs/current/mypackage/MyTheory/buil
 ```
 
 For a remote build, save its finished batch status and collect its original
-worker logs from the cache. Repeat `--batch` for a build that submitted several
-batches or for retries whose successful branches you want to combine:
+worker logs from the cache. Repeat `--batch` in submission order for a build
+that submitted several batches or for retries you want to combine. A cache
+hit, cancelled attempt, or lease expiry can point to an earlier execution log.
+A stopped attempt's partial log fills in only when there is no execution record
+for the same key, including in earlier batches. A failed execution contributes
+its own log when available. A newer completed execution supersedes the same key's
+prior rows even if the new log is unavailable:
 
 ```sh
 curl --fail https://exec.example.org/v1/batches/BATCH_ID > batch.json
@@ -1448,16 +1531,25 @@ holbuild build --skip-checkpoints MyTheory
   `BV_DECIDE_TAC` (a bit-vector decision procedure that calls an external SAT
   solver), matched the same way, get twice the timeout (5 seconds at the 2.5
   second default).
-- `--scan-failures SECONDS` lets local `build` and `run-theory` report more failures
+- `--scan-failures SECONDS` lets `build` and `run-theory` report more failures
   after an ordinary theorem proof fails. The budget starts at the first
   failure and includes its normal diagnostic and checkpoint save. Later
-  failures list which failed theorems they assumed. A scan still fails the
-  build and exports no theory or reusable scan state. JSON builds emit
+  failures list which failed theorems they assumed. After the first failure,
+  the scan may assume proofs that completed in an earlier opted-in run with
+  the same dependencies, earlier declarations and proof text. This local
+  record ignores edits to earlier proof bodies. A suspend/Resume group needs
+  a record for every proof in the group. Ordinary runs ignore the record, and
+  a scan still fails the build and exports no theory. A marked scan can save
+  [states for calls](#calls-at-proof-points) with the skipped declarations
+  recorded as provenance. JSON builds emit
   `proof_failure` events as failures are found. The final failure includes
   `additional_failures` and `scan_stop`. Deferred proofs use the plain rebuild
-  to scan when a pipelined attempt fails. The fleet batch protocol does
-  not carry this option, so `build --remote-exec` and `action-spec` reject it.
-  Local builds and sessions reject combinations with `--tool-cache` and
+  to scan when a pipelined attempt fails. Fleet builds with the option
+  receive live failure and point-ready events through the batch follow
+  stream. Ordinary shared-checkpoint publication retains eligible states saved
+  before the first failure was assumed. The attached final verdict comes from
+  the retained scan log even if the client omits the scan option.
+  Builds and sessions reject combinations with `--tool-cache` and
   `--tool-cache-dir` to keep the scan from writing to a persistent tool cache.
 - `--heavy-tactic-timeout SECONDS` sets the timeout of steps containing
   `metis_tac`, `METIS_TAC` or `BV_DECIDE_TAC` instead; `0` leaves them
@@ -2765,8 +2857,12 @@ whose proof policy enables tracing to the workers even if it is cached.
 The worker executes its proof steps without theorem-checkpoint replay.
 
 Completed actions' build logs are fetched into
-`.holbuild/logs/current/<package>/<theory>/build.log`. Traced theories also
-write `proof-trace.log` there and print a trace summary and its log path.
+`.holbuild/logs/current/<package>/<theory>/build.log`. A worker cache hit can
+restore an earlier execution log. Its cone journal stays in the batch record.
+A restored log with proof trace records also writes `proof-trace.log` there
+and prints a trace summary and its log path.
+Completed execution logs remain available when early cutoff defers theories
+to a later batch. Partial logs from stopped attempts do not require a probe block.
 A forced or traced build falls back locally if its required log cannot be
 returned; with `--remote-only` it fails with status 75. It never reports
 success with an old or absent log. The client restores the
@@ -2807,13 +2903,16 @@ The next such build first computes from the record alone the action
 it would send, checking the record's files and directories with `stat` as the
 plan record does, hashing the script, and analysing it again when its hash
 moved. When it can, this fast path uploads the action's spec, script and
-scratch inputs and sends its batch before planning, and follows it at once.
+scratch inputs and sends its batch before planning. It follows the batch
+at once unless failure scanning is enabled, when it first checks the full plan
+against the submitted inputs before streaming scan events.
 Up to four of those files of at most 64 KiB each also ride inline in the
 batch, and the worker takes them from the coordinator instead of the remote
 cache. A coordinator that refuses the batch with a client error, as an older
 one does, gets the batch sent again without them, once. A coordinator too busy
 to take it (429) gets no second send: the build takes the full path.
-For an unmarked build, when the theory's proof fails there and the batch built nothing else, the
+For an unmarked build without failure scanning, when the theory's proof fails
+there and the batch built nothing else, the
 build reports the failure from the record alone, as a local build would,
 without planning or restoring anything; it plans as usual when
 `.holbuild/command-sources` doesn't know the theory yet. The plan, and the
@@ -3068,7 +3167,9 @@ Automatic GC keeps the default 7-day retention, skips a GC another process is
 running (or a project another holbuild is modifying), prints one line on
 stderr only when it removed something, prints nothing under `--quiet` or
 `--json`, and turns a failure into a warning without changing the command's
-exit status. `build --dry-run`, `--watch`, `check`, `run`,
+exit status. Automatic project GC keeps the per-theory logs under
+`.holbuild/logs/current` so they remain available after the build.
+`build --dry-run`, `--watch`, `check`, `run`,
 `repl` and fleet workers never run it. Change the thresholds or turn it off in
 `.holconfig.toml`'s `[gc]` (see Local configuration), or set
 `HOLBUILD_AUTO_GC=0`.

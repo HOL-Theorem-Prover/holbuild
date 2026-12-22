@@ -15,7 +15,7 @@ from .records import ClaimReading, MemoryRetry
 
 from remote_exec.cache import cache_nodes
 from remote_exec.call_work import ClaimTrace
-from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, ProofSource, TheoryOutputs, WorkerKind
+from remote_exec.formats import AheadParent, MAX_HOST_RANK, InlineBlob, ProofSource, ScanLog, TheoryOutputs, WorkerKind
 
 
 INFRA_FAILURES = frozenset({"internal", "disk", "toolchain", "publish", "unavailable"})
@@ -144,6 +144,8 @@ class ActionStatus:
     worker: str | None
     timings: Json[dict[str, int]] | None  # stored as JSON text in action queries
     log_inline: str | None  # the last result's log, as hex, when it carried it; see formats.Result.log_inline
+    previous_execution_log_sha256: str | None = None
+    previous_execution_log_missing: bool = False
     # A ready build held back behind another batch's live lease of its key and spec (single-flight): that batch, and
     # when it claimed the key.
     held_by: UUID | None = None
@@ -180,9 +182,21 @@ class PeerResult:
     ahead_batch: bool
     outputs: TheoryOutputs | None = None
     proof_receipt: ProofSourceReceipt | None = None
+    cached: bool = field(kw_only=True)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ScannedActionStatus(ActionStatus):
+    scan_log: Json[ScanLog]
+
+
+@dataclass(frozen=True, kw_only=True)
+class ScannedMarkedActionStatus(MarkedActionStatus):
+    scan_log: Json[ScanLog]
 
 
 ACTION_STATUS = TypeAdapter(MarkedActionStatus | ActionStatus)
+SCANNED_ACTION_STATUS = TypeAdapter(ScannedMarkedActionStatus | ScannedActionStatus)
 
 
 @dataclass(frozen=True)
@@ -237,6 +251,7 @@ class HostReport:
     memory_short: bool | None = None
     rank: Annotated[int, Field(ge=0, le=MAX_HOST_RANK)] = 0
     disk_free: Amount | None = None  # bytes free on the host disk the worker's claims depend on
+    preparation_charge: Amount = 0
 
 
 # Seconds of a worker's time in one phase since its last report. No upper bound: a worker that couldn't report
@@ -537,7 +552,7 @@ class Claimed:
     # The hold the claim took for the build, by its (batch, tier), put back if its lease fails.
     hold: "tuple[tuple[UUID, str], Hold] | None" = None
     tier: str = ""  # a build's, claimed from a shared ranking
-    checkout: str | None = field(default=None, kw_only=True)
+    checkout: str | None = field(kw_only=True)
     claimable_at: datetime | None = field(default=None, kw_only=True)
     check: "ReadyCheck | None" = field(default=None, kw_only=True)
     contention: "Contention | None" = None  # logged once its lease commits; see Coordinator._contention
