@@ -30,6 +30,7 @@ class Ready:
 class RunNeed:
     type: str
     key: str
+    name: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -38,6 +39,7 @@ class RunStatus:
     name: str
     run_key: str
     status: str
+    failure: str | None = None
 
 
 def event(line: str | bytes) -> SimpleNamespace:
@@ -69,6 +71,7 @@ def run(
     expected: str,
     code: int = 0,
     *,
+    failure: str | None = None,
     control: bool | None = None,
     cancel: bool = False,
     notice_fd: int | None = None,
@@ -116,7 +119,8 @@ def run(
         assert proc.returncode == code, (proc.returncode, rest, err)
         status: RunStatus = json.loads(rest, object_hook=lambda fields: RunStatus(**fields))
         assert (status.type, status.run_key, status.status) == ("run_status", need.key, expected), status
-        assert status.name.endswith("Theory"), status
+        assert status.failure == failure, status
+        assert status.name == need.name and need.name.endswith("Theory"), (need, status)
         return need.key
 
 
@@ -133,15 +137,19 @@ assert (context / "result").read_text() == "staged bytes\n"
 held = tmp / "held"
 held.write_text(key + "\n")
 assert key == run([*script, "--held", str(held)], "held", control=False, root=tmp / "cold", skip=True)
-assert key == run(script, "failed", 3, control=True, root=tmp / "cold", skip=True)
+assert key == run(
+    script, "failed", 3, failure="input-missing", control=True, root=tmp / "cold", skip=True)
 assert key == run(script, "failed", 3, cancel=True, root=tmp / "cold", skip=True)
 
 run(streams, "done", control=True)
 assert "script stdout" in (context / "STDOUT").read_text()
 assert "script stderr" in (context / "STDERR").read_text()
 assert (context / "STATUS").read_text() == "exit 0\n"
-run(streams, "failed", 1, control=True, fail=True)
+run(streams, "failed", 1, failure="script", control=True, fail=True)
 assert (context / "STATUS").read_text() == "exit 1\n"
+run(["--script", "broken.sml", "--output", "result"], "failed", 1, failure="script")
+for outputs in (["--streams"], ["--output", "result"]):
+    run(["--script", "slow.sml", "--timeout", "1", *outputs], "failed", 1, failure="timeout")
 os.mkfifo(tmp / "notice")
 notice = os.open(tmp / "notice", os.O_RDWR | os.O_NONBLOCK)
 try:

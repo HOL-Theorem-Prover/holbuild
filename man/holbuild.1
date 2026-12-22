@@ -162,7 +162,9 @@ set to JSON null.
 The shared
 .B load_index
 contains the module and output-owner tables referenced by descriptors.
-Its rows contain pairs of string indices. A descriptor is a sequence
+Its rows contain pairs of string indices. It is JSON null when
+.B \-\-load\-index\-out
+writes the tables to a file. A descriptor is a sequence
 of rows. Decode each field as a string index, except for the fields
 following the
 .B L
@@ -573,7 +575,9 @@ Results are written to
 The event descriptor receives a JSON line with type
 .B run_need
 and the run's
-.IR key .
+.I key
+and context
+.IR name .
 When
 .BI \-\-control\-fd " M"
 is supplied, send a JSON line with type
@@ -593,6 +597,9 @@ with
 and
 .I status
 (done, cached, held, missing or failed).
+When the cause of a failure is known,
+.I failure
+names it, such as script, timeout or memory.
 .B \-\-held
 takes a file of keys to skip.
 .B \-\-fetch\-only
@@ -625,6 +632,19 @@ them and ends with the call status. For fleet execution, the build record
 supplies the coordinator and the path to its header file. See
 .I docs/machine-interface.md
 in the holbuild repository for the request, result and SML entry formats.
+.TP
+.B call \fB\-\-request\fR \fIFILE\fR \fB\-\-results\-fd\fR \fIN\fR [\fB\-\-session\-checkpoints\fR \fIDIR\fR] [\fB\-\-trknl\fR]
+Write the records of a local call to the open descriptor
+.IR N ,
+followed by a record of phase times.
+.B \-\-session\-checkpoints
+opens a state that
+.B run\-theory
+saved in
+.IR DIR .
+With the global option
+.B \-\-holdir
+naming a ready toolchain in the local cache, a call needs no project.
 .TP
 .B check \fITHEORY\fR[:\fITHEOREM\fR] ...
 Build each theory if needed, read its restored Theory.dat metadata without
