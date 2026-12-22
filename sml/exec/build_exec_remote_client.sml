@@ -1551,18 +1551,18 @@ fun remote_run_entry remote = run_entry (HolbuildRemoteCache.get_action remote)
 fun use_remote_run_entry remote key outputs retry_missing use_outputs =
   let
     fun read () = Option.map (use_outputs o #2) (remote_run_entry remote key outputs)
-    fun retry () = HolbuildRemoteCache.revalidating (fn () => read () = SOME true)
+    fun retry () = HolbuildRemoteCache.revalidating (fn () => Option.join (read ()))
   in
     case read () of
-        SOME true => true
-      | SOME false => retry ()
-      | NONE => retry_missing andalso retry ()
+        SOME (SOME found) => SOME found
+      | SOME NONE => retry ()
+      | NONE => if retry_missing then retry () else NONE
   end
 
 fun run_already_done remote run_key outputs =
-  use_remote_run_entry remote run_key outputs false (fn found =>
-    HolbuildRemoteCache.required (fn () =>
-      List.all (HolbuildRemoteCache.blob_served remote o #2) found))
+  Option.isSome (use_remote_run_entry remote run_key outputs false (fn found =>
+    if HolbuildRemoteCache.required (fn () => List.all (HolbuildRemoteCache.blob_served remote o #2) found)
+    then SOME () else NONE))
 
 fun run_node_name node = Base.package node ^ ":" ^ Base.logical_name node
 
@@ -1947,35 +1947,47 @@ fun run_output_dir dir name =
 fun with_run_output_lock check final =
   HolbuildFileLock.with_exclusive_path_wait_checked check {path = final ^ ".lock"}
 
-fun with_run_outputs lock dir ({name, context, run_key} : run) fetch =
+type staged_run_outputs = {install : unit -> unit, discard : unit -> unit}
+
+fun stage_run_outputs lock dir ({name, context, run_key} : run) fetch =
   let
     val final = run_output_dir dir name
     val tmp = HolbuildTempPath.near final ".fetch"
     fun cleanup () = Base.remove_tree tmp
     val _ = (cleanup (); Base.ensure_dir tmp)
     val _ = if HolbuildFileUtil.is_dir tmp then () else raise Base.Error ("run-action: could not create " ^ tmp)
+    fun install () = lock final (fn () => (Base.remove_tree final; FS.rename {old = tmp, new = final}))
+                   handle e => (cleanup (); raise e)
   in
     (case fetch tmp of
          NONE => (cleanup (); NONE)
        | SOME result =>
            (Base.write_text (Path.concat (tmp, "KEY")) (run_key ^ "\n");
             Base.write_text (Path.concat (tmp, "CONTEXT")) (context ^ "\n");
-            lock final (fn () => (Base.remove_tree final; FS.rename {old = tmp, new = final}));
-            SOME result))
+            SOME (result, {install = install, discard = cleanup})))
     handle e => (cleanup (); raise e)
   end
 
-fun fetch_run_outputs dir run fetch =
-  with_run_outputs (with_run_output_lock (fn () => ())) dir run fetch
+fun with_run_outputs lock dir run fetch =
+  Option.map (fn (result, {install, ...}) => (install (); result)) (stage_run_outputs lock dir run fetch)
 
-fun fetch_run remote dir outputs (run : run) =
+val lock_fetched_run = with_run_output_lock (fn () => ())
+
+fun fetch_run_outputs dir run fetch = with_run_outputs lock_fetched_run dir run fetch
+
+fun prefetch_run remote dir outputs (run : run) =
   use_remote_run_entry remote (#run_key run) outputs (HolbuildRemoteCache.reads_required ()) (fn found =>
-    Option.isSome (fetch_run_outputs dir run (fn tmp =>
+    Option.map #2 (stage_run_outputs lock_fetched_run dir run (fn tmp =>
       if HolbuildRemoteCache.required (fn () =>
            List.all (fn (output, hash) =>
              HolbuildRemoteCache.fetch_blob remote {hash = hash, dst = Path.concat (tmp, output)} =
              HolbuildCacheBackend.Hit) found)
       then SOME () else NONE)))
+
+fun fetch_run remote dir outputs run =
+  case prefetch_run remote dir outputs run of
+      SOME {install, ...} => (install (); true)
+    | NONE => false
 
 fun fetch_run_streams remote dir (run : run) {log, accepts, queued} =
   fetch_run_outputs dir run (fn tmp =>

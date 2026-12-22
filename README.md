@@ -3259,9 +3259,11 @@ holbuild --remote-cache https://cache.example.org run-action \
   [--held FILE] [--priority N] TARGET...
 ```
 
-The project write lock covers planning, cache checks, and spec export. It
-is released before submitting or following the batch and fetching outputs,
-so another command can build the same project while the remote run is in flight.
+The project write lock covers planning, cache checks, and spec export.
+Cache checks download and verify cached outputs in temporary directories.
+The command releases the lock before submitting or following the batch
+and collecting results, so another command can build the same project
+while the remote run is in flight.
 
 Use `--input SHA256` for a cached blob or `--input RUN_KEY:OUTPUT` for a
 named output from an earlier run. The run key includes the references in
@@ -3300,8 +3302,9 @@ output names, so the same run is done once. The command:
 
 1. Plans the targets and computes each run's key; it reads no build output
    and builds nothing.
-2. Checks the remote cache for each run's entry (`/ac/<ac-key>`, `kind=run`,
-   with every declared output in `/cas/`); a run that has one is `cached`.
+2. Checks the remote cache for each run's entry (`/ac/<ac-key>`, `kind=run`).
+   Downloads and verifies its declared outputs from `/cas/` in a temporary
+   directory. If every output is readable and valid, marks the run `cached`.
 3. Exports the others' specs, publishing first the theories they need that
    only the local cache holds, and refusing a run that needs one neither
    cache holds with `build it first`.
@@ -3310,9 +3313,10 @@ output names, so the same run is done once. The command:
    follows its events, printing each run's state as it changes, as
    `build --remote-exec` does. A run batch has no intra-batch edges, and an action that
    fails fails only itself.
-5. Fetches each `done` or `cached` run's entry and outputs into
-   `D/<package>/<theory>/` (`D/HOL/<theory>/` for a toolchain theory),
-   replacing what was there: `KEY` holds the run key, `CONTEXT` the run
+5. Fetches the outputs of each `done` run and reuses the verified downloads
+   for each `cached` run. Installs them in `D/<package>/<theory>/`
+   (`D/HOL/<theory>/` for a toolchain theory), replacing what was there.
+   `KEY` holds the run key, `CONTEXT` the run
    text's context (`<package>:<theory>@<input_key>` or `HOL:<theory>`), and
    each declared output its file. For a `failed` run, replaces the same
    directory with `KEY`, `CONTEXT` and, when available, `LOG` containing the

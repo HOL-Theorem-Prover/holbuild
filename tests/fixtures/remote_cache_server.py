@@ -196,6 +196,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             marker.unlink()
             return True
 
+    def intercept_cas_get(self) -> bool:
+        if control is None or not self.path.startswith("/cas/"):
+            return False
+        digest = urllib.parse.urlparse(self.path).path.rsplit("/", 1)[-1]
+        self.gate_download(digest)
+        status = control / f"cas-get-status-{digest}"
+        restored = control / f"cas-then-{digest}"
+        if status.exists():
+            code = int(status.read_text())
+        elif restored.exists():
+            # A publisher restores the blob after this miss.
+            os.replace(restored, root / "cas" / digest)
+            code = 404
+        else:
+            return False
+        self.send_response(code)
+        self.end_headers()
+        return True
+
     def do_GET(self):
         self.record_request()
         self.meet_action_and_cas_gets()
@@ -250,14 +269,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(data)
                     return
-        if control is not None and self.path.startswith("/cas/"):
-            digest = urllib.parse.urlparse(self.path).path.rsplit("/", 1)[-1]
-            self.gate_download(digest)
-            status = control / f"cas-get-status-{digest}"
-            if status.exists():
-                self.send_response(int(status.read_text()))
-                self.end_headers()
-                return
+        if self.intercept_cas_get():
+            return
         path = self.object_path()
         if path is None:
             return

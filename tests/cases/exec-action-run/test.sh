@@ -233,7 +233,7 @@ main_url=$remote_url main_pid=$server_pid
 start_remote_cache_server "$tmpdir/remote-two" "$tmpdir/server-two" "$tmpdir/control-two"
 second_url=$remote_url second_pid=$server_pid
 remote_url=$main_url server_pid=$main_pid
-mkdir -p "$tmpdir/remote-two/ac"
+mkdir -p "$tmpdir/remote-two/ac" "$tmpdir/remote-two/cas"
 if [[ $(printf '%s:%s' "$main_url" "$ac" | sha256sum) > $(printf '%s:%s' "$second_url" "$ac" | sha256sum) ]]; then
   lost_root=$remote_root lost_control=$control live_root=$tmpdir/remote-two live_control=$tmpdir/control-two
 else
@@ -262,6 +262,26 @@ run_exec_action_in_worker_dir run-ring-conflict "$spec"
 expect_exec_action run-ring-conflict 3 status=failed failure=publish
 cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
 cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+
+# Rebuilding the preferred entry's exact bytes restores its CAS blob
+# but still conflicts with the backup's different result.
+run_exec_action_in_worker_dir run "$spec"
+expect_exec_action run 3 status=failed failure=publish
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+rm -f "$remote_root/cas/${first##*/}" "$tmpdir/remote-two/cas/${first##*/}"
+
+# A backup can regain its CAS blob without any change to its manifest.
+cp "$repaired_first" "$live_control/cas-then-${repaired_first##*/}"
+rm -f "$remote_root/cas/${repaired_first##*/}" "$tmpdir/remote-two/cas/${repaired_first##*/}"
+run_exec_action_in_worker_dir run-ring-restored "$spec"
+expect_exec_action run-ring-restored 3 status=failed failure=publish
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+require_file "$live_root/cas/${repaired_first##*/}"
+if [[ ! -e "$repaired_first" ]]; then
+  mv "$live_root/cas/${repaired_first##*/}" "$repaired_first"
+fi
 
 # After repair's replica inspection sees a dangling copy, a concurrent
 # publisher replaces it. The subsequent read must protect the new entry.

@@ -173,8 +173,19 @@ PY
 
 # Two targets, one cached: only the other is submitted, with the profile;
 # C's entry is published from the local cache first.
-run two 0 --remote-exec "$coordinator" --profile p1 --script "$runner/run.sml" rr:CTheory hol:bool
+touch "$state/hold"
+run two 0 --remote-exec "$coordinator" --profile p1 --script "$runner/run.sml" rr:CTheory hol:bool &
+run_pid=$!
+wait_for_log_count ' rr:CTheory$' "$state/b2.batch" 1 30 "$run_pid"
+script other.sml other
+run concurrent 0 --script "$runner/other.sml" hol:bool
+concurrent_key=$(line concurrent HOL:boolTheory done)
+[[ $(< "$out/HOL/boolTheory/KEY") == "$concurrent_key" ]]
+rm "$state/hold"
+wait "$run_pid"
+run_pid=
 [[ $(line two HOL:boolTheory cached) == "$hol_key" ]]
+[[ $(< "$out/HOL/boolTheory/KEY") == "$hol_key" ]]
 c_run=$(line two rr:CTheory done)
 require_grep '^POST /v1/batches?class=run&profile=p1&join=true ' "$state/requests.log"
 [[ $(grep -c ' rr:CTheory$' "$state/b2.batch") -eq 1 ]]
@@ -200,7 +211,6 @@ before=$(posts)
 run fetch 0 --fetch-only --script "$runner/run.sml" rr:CTheory
 [[ $(line fetch rr:CTheory cached) == "$c_run" ]]
 [[ $(< "$out/rr/CTheory/first") == rr:CTheory ]]
-script other.sml other
 run fetch-missing 0 --fetch-only --script "$runner/other.sml" rr:CTheory
 other_run=$(line fetch-missing rr:CTheory missing)
 [[ $(posts) == "$before" ]]

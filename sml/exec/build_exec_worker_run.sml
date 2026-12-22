@@ -999,30 +999,26 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
           (WorkerInputs.PublishFailure, "the remote cache holds no entry for the run after publishing")
         fun conflict () = raise WorkerInputs.ActionFailed
           (WorkerInputs.PublishFailure, "the remote cache holds different outputs for the run")
-        fun should_replace resident =
-          if matches resident then false
-          else if HolbuildRemoteCache.action_lost_blob remote resident then true
-          else conflict ()
+        val lost_blob = HolbuildRemoteCache.action_lost_blob remote
         fun confirm_repair () =
           case read_back () of
               NONE => raise HolbuildRemoteCache.Unavailable ("could not read the repaired run cache entry " ^ key)
             | SOME (text, _) =>
-                if HolbuildRemoteCache.action_lost_blob remote text then
+                if lost_blob text then
                   raise HolbuildRemoteCache.Unavailable
                     ("could not replace remote run cache entry " ^ key ^ ", whose blobs the cache lost")
                 else if matches text then () else conflict ()
         fun reconcile () = HolbuildRemoteCache.revalidating (fn () =>
           case read_back () of
               NONE => (ignore (HolbuildRemoteCache.required put); confirm_repair ())
-            | SOME (resident, _) =>
-                if matches resident then ()
-                else
-                  (HolbuildRemoteCache.repair_action_replicas_required remote
-                     {key = key, text = manifest, attempts = 3, should_replace = should_replace,
-                      begin_repair = fn () =>
-                        (check_cancelled ();
-                         Base.warn ("replacing remote run cache entry " ^ key ^ ": the cache no longer holds all of its blobs"))};
-                   confirm_repair ()))
+            | SOME _ =>
+                (HolbuildRemoteCache.repair_action_replicas_required remote
+                   {key = key, text = manifest, attempts = 3,
+                    matches = matches, lost_blob = lost_blob, conflict = conflict,
+                    begin_repair = fn () =>
+                      (check_cancelled ();
+                       Base.warn ("replacing remote run cache entry " ^ key ^ ": the cache no longer holds all of its blobs"))};
+                 confirm_repair ()))
       in
         case put () of
             HolbuildCacheBackend.Published =>

@@ -1089,7 +1089,7 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
              | OS.SysErr (detail, _) => (cleanup (); warn_restore_once detail)
     end
 
-fun repair_action_replicas_required cache {key, text, attempts, should_replace, begin_repair} =
+fun repair_action_replicas_required cache {key, text, attempts, matches, lost_blob, conflict, begin_repair} =
   let
     val download = temp_path "action-repair-get"
     val upload = temp_path "action-repair-put"
@@ -1107,26 +1107,34 @@ fun repair_action_replicas_required cache {key, text, attempts, should_replace, 
         | HolbuildHttp.Failed detail => unavailable url detail
     fun eligible url =
       case read url of
-          SOME current => if should_replace current then SOME (url, current) else NONE
-        | NONE => NONE
+          NONE => NONE
+        | SOME current =>
+            if matches current then NONE
+            else if lost_blob current then SOME (url, current)
+            else (conflict (); NONE)
     fun repair url old remaining =
-      if remaining = 0 then unavailable url "entry still needs repair"
+      if matches old then ()
       else
-        case read url of
-            NONE => ()
-          | SOME current =>
-              if current <> old then
-                if should_replace current then repair url current (remaining - 1) else ()
-              else
-                (case put_status NONE ignore [] {url = url, src = upload} of
-                     HolbuildHttp.Response code =>
-                       if successful_put_code code then
-                         (case read url of
-                              NONE => unavailable url "entry disappeared after publication"
-                            | SOME stored =>
-                                if should_replace stored then repair url stored (remaining - 1) else ())
-                       else unavailable url ("PUT returned HTTP " ^ Int.toString code)
-                   | HolbuildHttp.Failed detail => unavailable url detail)
+        let val lost = lost_blob old
+        in
+          case read url of
+              NONE => ()
+            | SOME current =>
+                if current <> old then
+                  if remaining = 0 then unavailable url "entry kept changing"
+                  else repair url current (remaining - 1)
+                else if not lost then conflict ()
+                else if remaining = 0 then unavailable url "entry still needs repair"
+                else
+                  (case put_status NONE ignore [] {url = url, src = upload} of
+                       HolbuildHttp.Response code =>
+                         if successful_put_code code then
+                           (case read url of
+                                NONE => unavailable url "entry disappeared after publication"
+                              | SOME stored => repair url stored (remaining - 1))
+                         else unavailable url ("PUT returned HTTP " ^ Int.toString code)
+                     | HolbuildHttp.Failed detail => unavailable url detail)
+        end
     fun run () =
       case List.mapPartial eligible (action_urls cache key) of
           [] => ()

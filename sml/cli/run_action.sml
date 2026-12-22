@@ -161,8 +161,21 @@ fun export tc project jobs planned_runs request () =
     if refused then raise refused_runs else ()
   end
 
+datatype preflight = Prefetched of Client.staged_run_outputs | PrefetchError of exn
+
+fun with_prefetched_runs execute =
+  let
+    val pending = ref []
+    fun discard attempt =
+      case !attempt of SOME (Prefetched {discard, ...}) => discard () | _ => ()
+    fun cleanup () = List.app discard (!pending)
+  in
+    (execute pending before cleanup ()) handle e => (cleanup (); raise e)
+  end
+
 fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_project_lock
     ({request, url, fetch_only, outputs_dir, profile, held, priority, preferred_host} : remote_request) =
+  with_prefetched_runs (fn pending =>
   let
     val {outputs, streams, inputs, selection = {stages, ...}, ...} = request
     fun run_keys runs = Binaryset.addList (Binaryset.empty String.compare,
@@ -176,7 +189,7 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
           case url of
               SOME url => run url pending
             | NONE => raise Error "internal error: run-action has runs to submit but no coordinator"
-    val (remote, runs, uncached, {exported, refused}, preflight_errors) =
+    val (remote, runs, uncached, {exported, refused}, preflight_results) =
       with_project_lock
         (fn () =>
           let
@@ -186,18 +199,21 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
             val probes =
               if fetch_only orelse streams then []
               else map (fn run => (run, ref NONE)) (List.filter (not o has held_keys) runs)
-            fun prefetch remote (run, error) =
-              Client.fetch_run remote outputs_dir outputs run
+            val _ = pending := map #2 probes
+            fun prefetch remote (run, result) =
+              (case Client.prefetch_run remote outputs_dir outputs run of
+                   NONE => false
+                 | SOME staged => (result := SOME (Prefetched staged); true))
               handle e as HolbuildRemoteCache.Unavailable _ => raise e
-                   | e => (error := SOME e; true)
+                   | e => (result := SOME (PrefetchError e); true)
             val uncached =
               if streams andalso not fetch_only then runs
               else map #1 (Client.failing_on_pool remote jobs "checking remote cache" "runs" prefetch probes)
-            val errors =
-              List.foldl (fn ((run : Client.run, error), errors) =>
-                case !error of
-                    NONE => errors
-                  | SOME e => Binarymap.insert (errors, #run_key run, e))
+            val results =
+              List.foldl (fn ((run : Client.run, result), results) =>
+                case !result of
+                    NONE => results
+                  | SOME result => Binarymap.insert (results, #run_key run, result))
                 (Binarymap.mkDict String.compare) probes
             val empty = {exported = [], refused = []}
             val exported =
@@ -205,7 +221,7 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
                 HolbuildToolchain.time_phase "run_action.export" (fn () => export pending)
                 handle HolbuildBuildExecBase.Error reason =>
                   (stopped := SOME (reason, true); empty))
-          in (remote, runs, uncached, exported, errors) end)
+          in (remote, runs, uncached, exported, results) end)
     val uncached_keys = run_keys uncached
     val refused_keys = run_keys refused
     val states = ref (Redblackmap.mkDict String.compare)
@@ -301,9 +317,10 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
             | _ =>
                 if fetch_only then outputs_result Client.fetch_run
                 else
-                  case Binarymap.peek (preflight_errors, #run_key run) of
-                      NONE => SOME Outputs
-                    | SOME e => raise e
+                  case Binarymap.peek (preflight_results, #run_key run) of
+                      SOME (Prefetched {install, ...}) => (install (); SOME Outputs)
+                    | SOME (PrefetchError e) => raise e
+                    | NONE => NONE
       end
     val fetches = map (fn run => (run, ref NONE, ref NONE)) ended
     val missing =
@@ -331,7 +348,7 @@ fun execute report (tc : HolbuildToolchain.t) project jobs planned_runs with_pro
       else ()
   in
     {runs = runs, stopped = !stopped, refused = not (null refused)}
-  end
+  end)
   handle HolbuildRemoteCache.Unavailable reason =>
     (HolbuildHolSharedCache.local_build_needed := true;
      raise Error ("remote cache: " ^ reason))

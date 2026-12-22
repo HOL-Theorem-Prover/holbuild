@@ -590,9 +590,16 @@ fun stage_run_inputs check remote fetch inputs =
                   SOME (_, hash) => fetch {hash = hash, dst = dst}
                 | NONE => raise HolbuildRunInputs.Error ("no cached producer output " ^ key ^ ":" ^ name)
           in List.app place members end
+        (* A call can stage an output as a hard link into the cache. *)
+        fun unlink (_, dst) =
+          OS.FileSys.remove dst handle e as OS.SysErr (_, code) =>
+            if code = SOME Posix.Error.noent then () else raise e
       in
         stage () handle e as ActionFailed (InputMissing _, _) =>
-          if isSome remote then HolbuildRemoteCache.revalidating stage else raise e
+          if isSome remote then
+            (List.app unlink members;
+             HolbuildRemoteCache.revalidating stage)
+          else raise e
       end
   in
     Scheduling.transfer_all (fn stage => stage ())
