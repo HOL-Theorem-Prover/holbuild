@@ -534,24 +534,53 @@ fun action_failed failure msg = ActionFailed (classify_failure failure msg)
    names is evicted on its own when least recently used
    (local_cache_families).  The spec names each blob, so its read is
    required (HolbuildRemoteCache.required). *)
-fun fetch_spec_blob_from remote {hash, dst} =
+local
+fun stage_spec_blob local_fetch keep remote (request as {hash, dst}) =
   let
     val cache = Cache.cache_root ()
     fun missing () = raise ActionFailed (InputMissing ["blob " ^ hash], "blob " ^ hash ^ " is not in the cache")
     fun fetch_remote remote =
       case HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.fetch_unlisted_blob remote {hash = hash, dst = dst}) of
           HolbuildCacheBackend.Hit =>
-            (case HolbuildCache.publish_blob cache {hash = hash, src = dst} of
+            (case keep cache {hash = hash, src = dst} of
                  HolbuildCacheBackend.Conflict msg => Base.warn ("could not keep blob " ^ hash ^ ": " ^ msg)
                | _ => ())
         | HolbuildCacheBackend.Miss => missing ()
         | HolbuildCacheBackend.Corrupt msg => raise action_failed InternalFailure ("cannot fetch blob " ^ hash ^ ": " ^ msg)
   in
-    Base.ensure_parent dst;
-    case HolbuildCache.fetch_blob cache {hash = hash, dst = dst} of
+    case local_fetch cache request of
         HolbuildCacheBackend.Hit => HolbuildCache.touch (HolbuildCache.blob_path cache hash)
       | _ => (case remote of SOME cache => fetch_remote cache | NONE => missing ())
   end
+
+fun keep_verified_call_blob cache {hash, src} =
+  let
+    val tmp = HolbuildTempPath.near (HolbuildCache.blob_path cache hash) ".tmp"
+    fun copy () =
+      Stats.timed Stats.Hash (fn () =>
+        HolbuildFileUtil.checked_regular_sha256 (fn () => ()) {source = src, copy_to = SOME tmp}) = hash
+    fun keep () =
+      (Base.ensure_parent tmp;
+       if copy () then
+         HolbuildFSCacheBackend.consume_verified_blob (HolbuildCache.filesystem_cache cache) {hash = hash, src = tmp}
+       else HolbuildCacheBackend.Conflict ("copied blob SHA256 mismatch: " ^ hash))
+    fun remove () = Base.remove_file tmp
+  in
+    (keep () before remove ()) handle e => (remove (); raise e)
+  end
+  handle e as OS.SysErr _ => HolbuildCacheBackend.Conflict (General.exnMessage e)
+       | e as IO.Io _ => HolbuildCacheBackend.Conflict (General.exnMessage e)
+
+in
+
+fun fetch_spec_blob_from remote (request as {dst, ...}) =
+  (Base.ensure_parent dst;
+   stage_spec_blob HolbuildCache.fetch_blob HolbuildCache.publish_blob remote request)
+
+fun restore_spec_blob remote request =
+  stage_spec_blob HolbuildCache.restore_blob keep_verified_call_blob (SOME remote) request
+
+end
 
 (* The text of blob HASH, as fetch_spec_blob would leave it at DST: read
    once from the local cache when it holds it intact, without writing DST. *)
