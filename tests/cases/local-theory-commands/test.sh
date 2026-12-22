@@ -1255,8 +1255,10 @@ for steps, failing in (('FAIL_TAC "seed"', True),
             return [(objects / "src" / f"SessionTheory.{ext}").read_bytes() for ext in ("sig", "sml", "dat")]
 
         def proof_failure(event):
-            return [line for line in event["detail"].splitlines()
+            proof = event["proof_failure"]
+            text = [line for line in event["detail"].splitlines()
                     if not line.startswith("theory modules: cache not enabled:")]
+            return proof["theorem"], proof["declaration_line"], proof["exception"], text
 
         expected_outputs = None if failing else artifacts()
         leaf = chain[0]
@@ -1439,6 +1441,9 @@ failing_source = passing.replace(">- simp[]", ">- NO_TAC")
 second_script.write_text(failing_source)
 warm_failed = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", base_sha, expected=1)
 assert not warm_failed["ok"] and warm_failed["resume_kind"] == "context", warm_failed
+assert warm_failed["proof_failure"]["theorem"] == "second", warm_failed
+assert warm_failed["proof_failure"]["declaration_line"] == 9, warm_failed
+assert warm_failed["proof_failure"]["exception"]["message"] == "NO_TAC", warm_failed
 assert_no_dependency_outputs()
 assert parent_manifest.stat().st_mtime > old_mtime, "resuming did not refresh the cache entry"
 index.write_text(baseline_index)
@@ -1871,6 +1876,7 @@ trailing = plan_theory("RegistryTheory", "--probes-may-follow")
 events = run("RegistryTheory", trailing["input_key"], "--probes-may-follow", expected=1)
 verdict, = [event for event in events if event["type"] == "verdict"]
 assert not verdict["ok"] and verdict["failure"] == "proof" and events[-1]["kind"] == "proof", events
+assert "proof_failure" not in verdict, events
 registry_script.write_text(registry_source)
 
 # A script that exits cleanly without its declared output fails for good.

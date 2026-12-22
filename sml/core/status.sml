@@ -1,5 +1,7 @@
 structure HolbuildStatus : sig
-  type scan_summary = {reason : string, failures : string list, omitted : int}
+  type proof_exception = {origin_structure : string, origin_function : string, message : string}
+  type proof_failure = {row : string, declaration_line : int option, hol_exception : proof_exception option}
+  type scan_summary = {reason : string, failures : proof_failure list, omitted : int}
   type debug_artifacts = {log : string option, scan : scan_summary option}
   type failure = {message : string, artifacts : debug_artifacts,
                   confirmed : {kind : string, source_file : string option} option}
@@ -60,7 +62,7 @@ structure HolbuildStatus : sig
   val set_verbosity: verbosity -> unit
   val set_waiting_for_memory: string option -> unit
   val skip: t -> node_identity -> string -> unit
-  val scan_failure_fields : string -> string list
+  val scan_failure_fields : proof_failure -> string list
   val limit_scan_summary : int -> scan_summary -> scan_summary
   val scan_summary_fields : scan_summary option -> string list
   val scan_summary_text : scan_summary option -> string
@@ -83,7 +85,9 @@ struct
 datatype outcome = Built | UpToDate | Restored | RestoredRemote
 
 val command_outcome = ref (fn (_ : outcome) => ())
-type scan_summary = {reason : string, failures : string list, omitted : int}
+type proof_exception = {origin_structure : string, origin_function : string, message : string}
+type proof_failure = {row : string, declaration_line : int option, hol_exception : proof_exception option}
+type scan_summary = {reason : string, failures : proof_failure list, omitted : int}
 type debug_artifacts = {log : string option, scan : scan_summary option}
 type failure = {message : string, artifacts : debug_artifacts,
                 confirmed : {kind : string, source_file : string option} option}
@@ -465,7 +469,17 @@ fun source_location_from_line line =
 
 fun source_location_from_lines lines = first_some source_location_from_line lines
 
-fun scan_failure_fields row =
+fun proof_metadata_fields ({declaration_line, hol_exception, ...} : proof_failure) =
+  json_optional_int_field "declaration_line" declaration_line @
+  (case hol_exception of
+       SOME {origin_structure, origin_function, message} =>
+         ["\"exception\":{" ^ String.concatWith ","
+            [json_string_field "origin_structure" origin_structure,
+             json_string_field "origin_function" origin_function,
+             json_string_field "message" message] ^ "}"]
+     | NONE => [])
+
+fun scan_failure_fields (failure as {row, ...} : proof_failure) =
   let
     val quote = fn text => "\"" ^ json_escape text ^ "\""
     fun int name text =
@@ -478,7 +492,8 @@ fun scan_failure_fields row =
            json_string_field "error" error, json_string_field "goal_log" goals,
            "\"assumed\":[" ^ String.concatWith "," (map quote assumptions) ^ "]"] @
           int "source_line" line @ int "source_column" column @ int "declaration_start" decl @
-          int "tactic_start" left @ int "tactic_end" right @ int "timestamp_us" at @ int "elapsed_us" elapsed
+          int "tactic_start" left @ int "tactic_end" right @ int "timestamp_us" at @ int "elapsed_us" elapsed @
+          proof_metadata_fields failure
       | _ => []
   end
 
@@ -486,10 +501,11 @@ fun scan_failure_fields row =
 fun limit_scan_summary limit ({reason, failures, omitted} : scan_summary) =
   let
     fun keep _ kept [] = {reason = reason, failures = rev kept, omitted = omitted}
-      | keep room kept (remaining as row :: rest) =
-          let val bytes = size scan_failure_marker + size row + 1
+      | keep room kept (remaining as failure :: rest) =
+          let val bytes = size scan_failure_marker + size (#row failure) + 1 +
+                List.foldl (fn (field, n) => n + size field + 1) 0 (proof_metadata_fields failure)
           in
-            if bytes <= room then keep (room - bytes) (row :: kept) rest
+            if bytes <= room then keep (room - bytes) (failure :: kept) rest
             else {reason = reason, failures = rev kept, omitted = omitted + length remaining}
           end
   in keep limit [] failures end
@@ -507,7 +523,7 @@ fun scan_summary_fields NONE = []
 
 fun scan_summary_text NONE = ""
   | scan_summary_text (SOME ({reason, failures, omitted} : scan_summary)) =
-      String.concat (map (fn row => scan_failure_marker ^ row ^ "\n") failures) ^
+      String.concat (map (fn {row, ...} => scan_failure_marker ^ row ^ "\n") failures) ^
       (if omitted = 0 then "" else scan_omitted_marker ^ Int.toString omitted ^ "\n") ^
       scan_stop_marker ^ reason ^ "\n"
 
@@ -518,10 +534,11 @@ fun scan_log_summary source text =
   let
     fun payload prefix line =
       if String.isPrefix prefix line then SOME (String.extract (line, size prefix, NONE)) else NONE
-    fun failure row =
-      case String.fields (fn c => c = #"\t") row of
-          _ :: fields => String.concatWith "\t" (String.toString source :: fields)
-        | [] => row
+    fun failure original =
+      let val row = case String.fields (fn c => c = #"\t") original of
+                        _ :: fields => String.concatWith "\t" (String.toString source :: fields)
+                      | [] => original
+      in {row = row, declaration_line = NONE, hol_exception = NONE} end
     fun read rows omitted [] = NONE
       | read rows omitted (line :: rest) =
           case payload scan_stop_marker line of
