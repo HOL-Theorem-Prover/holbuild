@@ -457,6 +457,7 @@ def fallback(node, reason, *args, **options):
     code, events, log = run_saved(node, *args, **options)
     assert code == 3 and events[-1]["type"] == "incremental_fallback", (events, log)
     assert events[-1]["reason"] == reason and not any(e["type"] == "verdict" for e in events), (events, log)
+    return events[-1]
 
 
 assert len(list((cone / "timeouts").iterdir())) == 1
@@ -519,8 +520,21 @@ fallback(edited, "invalid_cone", cone_path=detached_cone)
 empty_cache = work / "empty"
 empty_cache.mkdir()
 (empty_cache / "hol-toolchains").symlink_to(cache / "hol-toolchains", target_is_directory=True)
-fallback(edited, "missing_saved_state", "--session-checkpoints", str(work / "empty-session"),
-         cache_dir=empty_cache)
+unsaved = fallback(edited, "missing_saved_state", "--session-checkpoints", str(work / "empty-session"),
+                   cache_dir=empty_cache)
+assert unsaved["timings"] == {}, unsaved
+
+if (Path(holdir) / "tools-poly/poly/theory_modules.ML").is_file():
+    modules = cache / "theory-modules"
+    kept_modules = work / "kept-modules"
+    modules.rename(kept_modules)
+    try:
+        for base_sha in (digest(edited_text), "0" * 64):
+            refused = fallback(edited, "missing_saved_state", "--edit-base-sha", base_sha)
+            assert refused["timings"]["rstmodrejn"] >= 1, (base_sha, refused)
+    finally:
+        shutil.rmtree(modules, ignore_errors=True)
+        kept_modules.rename(modules)
 
 index, = session.glob("checkpoint-store/checked-index.lease/*/current")
 rows = index.read_text().splitlines()

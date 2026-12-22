@@ -272,6 +272,15 @@ local
 
   datatype verdict_state = AwaitingVerdict | PassingVerdict | FailingVerdict of Failure.action_failure
 
+  fun count_rejected_module () = Actions.rejected_heap_modules := !Actions.rejected_heap_modules + 1
+
+  fun restore_counts () =
+    List.mapPartial (fn (name, value) => if value > 0 then SOME (name, LargeInt.fromInt value) else NONE)
+      [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)]
+
+  fun timings_field timings =
+    Wire.field "timings" (Wire.object (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))
+
   fun verdict_reporter {send, observation, metrics, attempt_log, operation, first_changed, verdict} =
     let
       fun observed_phases early path =
@@ -298,9 +307,7 @@ local
             if isSome started then SOME (getOpt (required_us, 0) div 1000) else NONE
           val resumes = if isSome started then !Actions.resume_steps else []
           val timings = Diagnostics.merge_phases
-            (phases @ resumes @ !metrics @
-             List.mapPartial (fn (name, value) => if value > 0 then SOME (name, LargeInt.fromInt value) else NONE)
-               [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)])
+            (phases @ resumes @ !metrics @ restore_counts ())
         in
           record_verdict ();
           send "verdict"
@@ -314,8 +321,7 @@ local
              Wire.field "replay_ms" (Wire.nullable LargeInt.toString (phase "holreplay")),
              Wire.field "required_steps_ms" (Wire.nullable LargeInt.toString required_ms),
              Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
-             Wire.field "timings" (Wire.object
-               (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))]
+             timings_field timings]
              @ Status.scan_summary_fields
                  (Option.map (Status.limit_scan_summary (Base.fleet_scan_row_limit true 0 0)) scan));
           verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
@@ -714,7 +720,7 @@ local
           fun from_deps resume =
             case if warm orelse preload then
                    Session.with_restored_preload check dependency_heap context checkpoint_root action
-                     {update_store = saves, rejected = fn () => count "rstmodrejn" 1}
+                     {update_store = saves, rejected = count_rejected_module}
                      (fn {heap, ...} =>
                         (metrics := ("rstdepskb", Shared.file_kb heap) :: !metrics; execute (SOME Actions.ReplayEdit) []))
                  else NONE of
@@ -727,8 +733,8 @@ local
                     (Option.app (fn heap => metrics := ("rstdepskb", Shared.file_kb heap) :: !metrics) (Actions.resume_deps_heap resume);
                      execute (SOME resume) parents))
                 handle SavedPoint.Unavailable detail =>
-                  if warm then missing_state detail
-                  else (count "rstmodrejn" 1; from_deps (SOME Actions.ReplayEdit))
+                  (count_rejected_module ();
+                   if warm then missing_state detail else from_deps (SOME Actions.ReplayEdit))
           val base = getOpt (edit_base, source_hash)
           fun build () =
             if Proof.checkpoint_enabled policy andalso (warm orelse isSome edit_base) then
@@ -1422,7 +1428,7 @@ local
                   {original_source = source, script_source = source, completion_checkout = checkout} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
-                  {update_store = saves, rejected = fn () => count "rstmodrejn" 1}
+                  {update_store = saves, rejected = count_rejected_module}
                   (fn {heap, ...} => (restored_heap heap; run directory (selected ())))
               fun try_preload key =
                 if saves orelse session then restore key checkpoint_root (fn () => checkpoints)
@@ -1451,7 +1457,7 @@ local
                 in
                   SavedPoint.with_modules check session_modules (Actions.resume_chain resume) modules run
                   handle SavedPoint.Unavailable _ =>
-                    (count "rstmodrejn" 1; execute (SOME Actions.ReplayEdit))
+                    (count_rejected_module (); execute (SOME Actions.ReplayEdit))
                 end
           val _ = Actions.capture_deps_heap := (isSome preload_key andalso Proof.saves_progress policy)
           fun release_capture () =
@@ -1912,7 +1918,8 @@ fun run interrupted holdir maxheap jobs args =
        handle e as Wire.EventOutput _ => raise e
             | IncrementalFallback (reason, detail) =>
                 (event emit "incremental_fallback" [Status.json_string_field "reason" (fallback_reason reason),
-                                                   Status.json_string_field "detail" detail]; 3)
+                                                   Status.json_string_field "detail" detail,
+                                                   timings_field (restore_counts ())]; 3)
             | Control.Closed => (event emit "abandoned" [Status.json_string_field "why" "control fd closed"]; 3)
             | Control.Cancelled => (event emit "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
             | Control.Rejected msg => report emit "rejected" msg 4

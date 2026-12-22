@@ -391,7 +391,10 @@ and
 .B \-\-holdir
 to resume with only the script and its declared inputs.
 .B incremental_fallback
-and exit status 3 ask the caller to retry with the full dependencies.
+and exit status 3 ask the caller to retry with the full dependencies. Its
+.B timings
+count the saved states refused for a missing or changed module
+.RB ( rstmodrejn ).
 .TP
 .BI \-\-cone\-index\-dir " DIR"
 Select a saved cone under

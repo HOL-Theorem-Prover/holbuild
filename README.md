@@ -557,7 +557,8 @@ It requires a cone verified under the planned dependency timeouts unless
 `--allow-cache-timeout-discrepancy` is set. It checks the normalized parent
 digests in the index and the toolchain before a verdict. An
 `incremental_fallback` event with exit status 3 asks the caller to rerun
-with the full dependency installation. After a
+with the full dependency installation. Its `timings` count the saved states
+refused for a missing or changed theory module (`rstmodrejn`). After a
 passing verdict, it exports and materializes the theory in the artifact
 root and publishes its cache entry. An export or parent mismatch at this
 stage is a publication failure.
