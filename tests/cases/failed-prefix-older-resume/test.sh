@@ -93,7 +93,7 @@ use_older() {
 diagnostics() {
   local log=$1
   cat "$log" "$project/.holbuild/logs/current/failed-prefix-older-resume/ATheory/build.log" |
-    grep -v -E '^resuming |^  from: |restoring proof-ir prefix|^holbuild hol-phases |^holbuild finished in |^Theory "A" took '
+    grep -v -E '^resuming |^  from: |restoring proof-ir prefix|^holbuild (hol-phases|script-timing|finished in) |^Theory "A" took '
   (cd "$project/.holbuild" &&
      find . \( -path ./logs -o -path ./checkpoints \) -prune -o -type f -name 'ATheory.*' -print |
      sort | xargs -r sha256sum)
