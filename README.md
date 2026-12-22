@@ -541,6 +541,10 @@ run did not finish storing its outputs.
 The verdict's `hol_start_ms` measures the HOL load phase. Its
 `hol_started_at_ms` gives the HOL child's start time in Unix milliseconds
 when a child ran.
+A verdict for a run that recorded proof executions includes `run_id`, the
+identifier of its proof-executions block in the log. With session checkpoints,
+`execution_rows` contains the corresponding step timing rows and
+`toolchain_exact` identifies the HOL toolchain used for the run.
 When HOL identifies a failed proof declaration, the verdict includes
 `proof_failure` with the same fields as a failure-scan row. It gives the
 theorem name, its 1-based `declaration_line` and the diagnostic location.

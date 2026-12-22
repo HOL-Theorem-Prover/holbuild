@@ -547,19 +547,23 @@ fun proof_execution_block run_id rows =
 fun last_log_block opens close log =
   let
     fun step (line, (open_block, done)) =
-      if opens line then (SOME [], done)
+      if opens line then (SOME (line, []), done)
       else if String.isPrefix "... [holbuild: truncated" line then (NONE, done)
-      else if line = close then (NONE, case open_block of SOME block => SOME (rev block) | NONE => done)
+      else if line = close then (NONE, case open_block of SOME (header, rows) => SOME (header, rev rows) | NONE => done)
       else
         (case open_block of
-             SOME block => (SOME (line :: block), done)
+             SOME (header, rows) => (SOME (header, line :: rows), done)
            | NONE => (open_block, done))
   in
     #2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log))
   end
 
-val probe_handle_block = last_log_block (fn line => line = probe_block_marker) probe_block_end
-val proof_execution_rows = last_log_block (String.isPrefix proof_execution_marker) proof_execution_end
+fun probe_handle_block log =
+  Option.map #2 (last_log_block (fn line => line = probe_block_marker) probe_block_end log)
+
+fun proof_execution_run log =
+  Option.map (fn (header, rows) => (String.extract (header, size proof_execution_marker, NONE), rows))
+    (last_log_block (String.isPrefix proof_execution_marker) proof_execution_end log)
 
 val proof_log_row_prefixes = [probe_handle_prefix, "holbuild proof-execution\t", proof_execution_marker]
 val proof_log_delimiters = [probe_block_marker, probe_block_end, proof_execution_end]

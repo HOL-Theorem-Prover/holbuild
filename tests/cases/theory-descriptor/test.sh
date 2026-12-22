@@ -549,7 +549,14 @@ for flags in [[], ["--probes-may-follow"]]:
         verdict, = [event for event in events if event["type"] == "verdict"]
         assert verdict["resume_kind"] == "deps" and verdict["ok"] == (expected == 0), verdict
         build_log, = (minimal / ".holbuild/logs/current").rglob("build.log")
-        executions = [line.split("\t") for line in build_log.read_text().splitlines()
+        log_text = build_log.read_text()
+        assert verdict["run_id"], verdict
+        assert verdict["toolchain_exact"] == plan_document(*flags)["toolchain"]["exact_key"], verdict
+        marker = f"holbuild proof-executions-v1\t{verdict['run_id']}\n"
+        assert marker in log_text, verdict
+        execution_rows = log_text.rsplit(marker, 1)[1].split("holbuild proof-executions-end", 1)[0]
+        assert verdict["execution_rows"] == execution_rows, verdict
+        executions = [line.split("\t") for line in log_text.splitlines()
                       if line.startswith("holbuild proof-execution\t")]
         accepted = [row for row in executions if row[-1] in ("finished", "reported-failure")]
         assert {int(row[2]) > first_changed for row in accepted} == {False, True}, accepted
