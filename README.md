@@ -542,6 +542,10 @@ run did not finish storing its outputs.
 The verdict's `hol_start_ms` measures the HOL load phase. Its
 `hol_started_at_ms` gives the HOL child's start time in Unix milliseconds
 when a child ran.
+When a verdict's `failure` is `proof`, `failure_kind` says what went wrong:
+`parse_error`, `type_error`, `termination_failure`, `proof_failure`,
+`child_failure` or `unknown`. These are the `failure.kind` values of
+`node_failed` in `build --json`.
 When HOL identifies a failed proof declaration, the verdict includes
 `proof_failure` with the same fields as a failure-scan row. It gives the
 theorem name, its 1-based `declaration_line` and the diagnostic location.
