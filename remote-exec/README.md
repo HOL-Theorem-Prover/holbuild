@@ -274,9 +274,11 @@ the theory-modules store is a shared root like the others. Eviction still goes
 down to the target, after an action's result or once the measurement expires,
 so the reserve holds what arrives in between. For holbuild 0.14.57 and later
 the worker also passes `--cache-min-free-gb` (its own `--cache-min-free-gb`,
-16 by default), to actions and idle sweeps alike. Edit checks defer the cap
-sweep until after the result when live free space and inodes meet the
-configured floor. While the disk has less free
+16 by default), to actions and idle sweeps alike. Edit checks with a positive
+reserve defer the cap check until after the verdict and required publication
+when live free space and inodes meet the configured floor. The check still
+measures differing roots before reusing a shared stamp and runs before the
+action root is released. While the disk has less free
 than that, a sweep evicts below the target until the bytes it evicted cover
 the floor plus 8 GB and statvfs says the disk is back over the floor (a heap a
 checkpoint tree still links, or a sparse file, frees fewer blocks than its

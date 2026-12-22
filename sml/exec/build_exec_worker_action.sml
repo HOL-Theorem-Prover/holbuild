@@ -3057,10 +3057,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
       end
     fun run_locked () =
       let
-        (* The post-result refresh handles the byte cap when the edit has disk headroom. *)
+        val defer_sweep =
+          isSome edit andalso #reserve_bytes cache_cap > 0 andalso
+          HolbuildCacheMaintenance.worker_disk_floor_met {cache = cache, min_free_bytes = #min_free_bytes cache_cap}
         val _ =
-          if isSome edit andalso HolbuildCacheMaintenance.worker_disk_floor_met
-               {cache = cache, min_free_bytes = #min_free_bytes cache_cap} then ()
+          if defer_sweep then ()
           else phase "cap" (fn () => sweep checkpoint_root false)
         val (status, normal_failure) = attempt ()
         val (failure, pending) =
@@ -3082,6 +3083,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
            else report_outcome status normal_failure)
           handle e => (finish_checked false; Shared.release_heap_claim remote; raise e)
         val (t0, writer) = finish_publication pending
+        (* The reaper can drop optional work after the action root is released. *)
+        val _ = if defer_sweep andalso not (!cancelled) then
+                  time_edit "post_verdict_cap" (fn () => sweep checkpoint_root false)
+                else ()
       in
         (failure, t0, writer)
       end
