@@ -1,7 +1,7 @@
 structure HolbuildMachineOutput : sig
   exception EventOutput of exn
   val parse_fd : string -> string -> int
-  val event_fd : int -> unit
+  val output_fd : string -> int -> unit
   val with_events : int -> ((string -> unit) -> 'a) -> 'a
   val object : string list -> string
   val array : string list -> string
@@ -19,10 +19,10 @@ fun parse_fd name text =
                 else raise HolbuildCliOptions.Error ("invalid " ^ name)
     | NONE => raise HolbuildCliOptions.Error ("invalid " ^ name)
 
-fun event_fd fd =
+fun output_fd name fd =
   ((if fd = 2 orelse #2 (Posix.IO.getfl (Posix.FileSys.wordToFD (SysWord.fromInt fd))) = Posix.FileSys.O_RDONLY
-    then raise HolbuildCliOptions.Error "--event-fd must be writable and distinct from stderr" else ())
-   handle OS.SysErr _ => raise HolbuildCliOptions.Error "--event-fd is not open")
+    then raise HolbuildCliOptions.Error (name ^ " must be writable and distinct from stderr") else ())
+   handle OS.SysErr _ => raise HolbuildCliOptions.Error (name ^ " is not open"))
 
 fun with_events fd run =
   let

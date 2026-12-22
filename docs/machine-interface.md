@@ -335,7 +335,7 @@ The results file is a sequence of frames. Each is a line `TAG LENGTH`, then exac
 | `saved` | the handle of a state saved on the way |
 | `replay-us` | microseconds spent getting to the point |
 | `refused` | an earlier theorem whose proof failed on the way |
-| `status` | how it ended; always last |
+| `status` | how it ended; always last in a results file |
 
 | Status | Meaning |
 |---|---|
@@ -349,6 +349,23 @@ The results file is a sequence of frames. Each is a line `TAG LENGTH`, then exac
 
 If you stop a call, it still writes what it has, for up to two seconds, and the status.
 A second call that uses the same results file fails.
+
+### From a program that starts calls
+
+These options work only for local calls:
+
+- `--results-fd N`, instead of `--results`, writes the frames to the open descriptor
+  `N`, 3 or above, and makes it non-blocking. After `status` comes a last frame
+  `phases`, a JSON list like `client_phases` in a [command record](#command-records).
+  The call writes a command record only if `HOLBUILD_COMMAND_RECORD` asks for one.
+- With `--results-fd`, `emit` returns once the result is written whole, so a slow reader
+  holds the function up. After a cancel or the `wall` limit, the reader has two seconds
+  to take a waiting frame. Then the call ends without its last frames, and its exit
+  status isn't 0.
+- `--session-checkpoints DIR` finds the state in the directory where
+  `run-theory --session-checkpoints DIR` saved it.
+- The global option `--holdir PATH` names a toolchain that is ready in the local cache.
+  The call then needs no project. Add `--trknl` if that toolchain traces proofs.
 
 ## Command records
 

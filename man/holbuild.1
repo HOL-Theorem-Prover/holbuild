@@ -633,6 +633,19 @@ supplies the coordinator and the path to its header file. See
 .I docs/machine-interface.md
 in the holbuild repository for the request, result and SML entry formats.
 .TP
+.B call \fB\-\-request\fR \fIFILE\fR \fB\-\-results\-fd\fR \fIN\fR [\fB\-\-session\-checkpoints\fR \fIDIR\fR] [\fB\-\-trknl\fR]
+Write the records of a local call to the open descriptor
+.IR N ,
+followed by a record of phase times.
+.B \-\-session\-checkpoints
+opens a state that
+.B run\-theory
+saved in
+.IR DIR .
+With the global option
+.B \-\-holdir
+naming a ready toolchain in the local cache, a call needs no project.
+.TP
 .B check \fITHEORY\fR[:\fITHEOREM\fR] ...
 Build each theory if needed, read its restored Theory.dat metadata without
 starting HOL, and check the tags and hypotheses
