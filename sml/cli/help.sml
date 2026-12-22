@@ -317,7 +317,7 @@ fun command_text "build" =
     \the call ended. A local call needs the project that printed the handle.\n\
     \Use --remote-exec URL or --build-record FILE to call a fleet. The build record\n\
     \supplies the coordinator and header file from the marked build.\n\
-    \See README.md, \"Calls at proof points\".\n\n\
+    \See docs/machine-interface.md, \"Calling a solver\".\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "check" =
     "Usage:\n\
