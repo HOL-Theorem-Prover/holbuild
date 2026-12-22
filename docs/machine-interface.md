@@ -117,6 +117,8 @@ values.
 | `facts.dependencies` of a source | an array of positions in `lists` |
 | an entry of `action.deps` | a position in `strings` for a dependency from outside, or two for the key and name of a record |
 
+`load_index` is null if `--load-index-out` writes it to a file.
+
 A node's `descriptor` is what `run-theory --descriptor` takes. To write it to a file,
 go through its rows:
 
