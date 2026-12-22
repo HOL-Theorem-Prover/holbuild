@@ -316,7 +316,8 @@ local
              Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
              Wire.field "timings" (Wire.object
                (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))]
-             @ Status.scan_summary_fields scan);
+             @ Status.scan_summary_fields
+                 (Option.map (Status.limit_scan_summary (Base.fleet_scan_row_limit true 0 0)) scan));
           verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
         end
       fun recorded_verdict record_verdict failure detail scan =
