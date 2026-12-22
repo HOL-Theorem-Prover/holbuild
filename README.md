@@ -562,6 +562,16 @@ passing verdict, it exports and materializes the theory in the artifact
 root and publishes its cache entry. An export or parent mismatch at this
 stage is a publication failure.
 
+A `run-theory` child reads theory modules from the cache and writes none.
+If some are missing when it is about to load its parents, the run sends one
+`modules_need` event and goes on. The event has the cache's module `store`,
+the `key` and `name` of each missing module, the run's `holdir` and a `list`
+file. After the run, `holbuild --holdir PATH write-modules --list FILE
+--event-fd N` in the same artifact root writes the missing modules, up to a
+limit per call, and names each new file and its key in a `modules_written`
+event. A key names the same module on every machine with that exact HOL, so
+the files can be shared between them.
+
 Pass `--first-changed-byte N` to bound saved-state selection and compute
 `required_steps_ms` from accepted execution intervals ending after that
 byte. Without an offset, all accepted intervals count.

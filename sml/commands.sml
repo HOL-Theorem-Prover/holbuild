@@ -76,6 +76,7 @@ fun dispatch identity_context toolchain jobs args =
 fun machine_command ("plan" :: _) = true
   | machine_command ("run-theory" :: _) = true
   | machine_command ("run-script" :: _) = true
+  | machine_command ("write-modules" :: _) = true
   | machine_command _ = false
 
 fun dispatch_with_options identity_context call_record
@@ -97,6 +98,7 @@ fun dispatch_with_options identity_context call_record
      | "plan" :: rest => Build.machine_plan_command json holdir maxheap jobs rest
      | "run-theory" :: rest => HolbuildCliRunTheory.run interrupted holdir maxheap jobs rest
      | "run-script" :: rest => HolbuildCliRunScript.run interrupted holdir maxheap jobs cache_dir rest
+     | "write-modules" :: rest => HolbuildCliWriteModules.run interrupted holdir maxheap rest
      | "gc" :: rest => (reject_json "gc"; HolbuildCliGc.run Project.load rest)
      | "cache" :: rest => (reject_json "cache"; HolbuildCliGc.cache rest)
      | "import" :: rest => (reject_json "import"; HolbuildCliArchive.import rest)
@@ -183,6 +185,7 @@ fun main raw_args =
        case args of
            "run-theory" :: _ => (interrupted_status := 3; machine_run := true)
          | "run-script" :: _ => (interrupted_status := 3; machine_run := true)
+         | "write-modules" :: _ => (interrupted_status := 3; machine_run := true)
          | "plan" :: _ => local_build_needed_status := 3
          | _ => ()
      val call_record =

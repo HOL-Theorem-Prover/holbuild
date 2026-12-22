@@ -72,6 +72,8 @@ fun command name : command =
                   map (fn option => (option, Nothing))
                     ["--script", "--support", "--load", "--output", "--timeout", "--held",
                      "--probe-point", "--event-fd", "--control-fd"], operands = Nothing}
+    | "write-modules" =>
+        {flags = ["--trknl"], valued = [("--list", Nothing), ("--event-fd", Nothing)], operands = Nothing}
     | "action-spec" =>
         {flags = ["--upload", "--remote-only"] @ build_cache_flags, valued = build_cache_valued, operands = Targets}
     | "context" => {flags = ["--trknl"], valued = [], operands = Nothing}

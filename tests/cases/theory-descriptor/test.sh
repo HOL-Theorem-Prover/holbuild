@@ -270,6 +270,21 @@ for added in (cold_root / "src/library-dir/added", cold_root / "src/library-glob
 
 cold = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
                 "--write-cone-index", "--force=theory")
+if (Path(holdir) / "tools-poly/poly/theory_modules.ML").is_file():
+    need, = [event for event in cold if event["type"] == "modules_need"]
+    parent_module, = [row for row in need["modules"] if row["name"].startswith("Parent-")]
+    store = cache / "theory-modules" / need["store"]
+    assert not list(store.glob("*-Parent-*.pmo")), "a run-theory child wrote a module"
+    written = subprocess.run(
+        [binary, "--cache-dir", str(cache), "--holdir", holdir, "write-modules", "--list", need["list"],
+         "--event-fd", "1"], cwd=cold_root, capture_output=True, text=True, timeout=90)
+    assert written.returncode == 0, written
+    paths = {row["key"]: Path(row["path"]) for row in json.loads(written.stdout)["modules"]}
+    assert [paths[parent_module["key"]]] == list(store.glob("*-Parent-*.pmo")), written
+    shutil.rmtree(cold_root / ".holbuild/checkpoints", ignore_errors=True)
+    warmed = run_cold(original, "--force=theory")
+    verdict, = [event for event in warmed if event["type"] == "verdict"]
+    assert verdict["timings"]["holmodhitn"] > 0 and "modules_need" not in [event["type"] for event in warmed], warmed
 cold_receipt = emitted_cone(cold)
 assert cold_receipt["deps_output_key"] == receipt["deps_output_key"], (cold, initial)
 assert cold[-1]["cutoff"] == output["cutoff"] and cold[-1]["manifest_sha256"] == output["manifest_sha256"]
