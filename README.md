@@ -505,7 +505,8 @@ fields keep their JSON values.
 
 - Text fields in `nodes`, `records`, `entry_sources`, `guards` and
   `load_index` are string references. This includes both columns of a
-  module or owner row in `load_index`.
+  module or owner row in `load_index`, which is null when
+  `--load-index-out` writes it to a file.
 - An ordered list of text values in those tables is a list reference.
   Theory scheduling edges remain indices into `nodes`. Record edges are
   a list reference whose decoded strings are record keys. A source's
