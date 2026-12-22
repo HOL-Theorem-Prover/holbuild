@@ -438,6 +438,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
       | classify (OS.SysErr (msg, _)) = Failed msg
       | classify (Base.Error msg) = Failed msg
       | classify (HolbuildRunInputs.Error msg) = Failed msg
+      | classify (Inputs.ActionFailed (_, msg)) = Failed msg
       | classify (HolbuildFileLock.Error msg) = Failed msg
       | classify (HolbuildMachineMemory.Error msg) = Failed msg
       | classify e = Failed (General.exnMessage e)

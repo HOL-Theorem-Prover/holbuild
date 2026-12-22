@@ -991,7 +991,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
             {input_key = key, parent = Option.map #key (#context_theory spec), outputs = outputs}
         fun put () =
           (check_cancelled ();
-           HolbuildRemoteCache.put_action remote HolbuildCacheBackend.PutIfAbsentOrSame
+           HolbuildRemoteCache.put_action_checked remote HolbuildCacheBackend.PutIfAbsentOrSame
              {key = key, text = manifest})
         fun read_back () = HolbuildRemoteCache.required (fn () => RemoteClient.remote_run_entry remote key (#outputs spec))
         fun matches text = TheoryCache.cache_manifest_outputs_equal key manifest text
@@ -999,7 +999,9 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
           (WorkerInputs.PublishFailure, "the remote cache holds no entry for the run after publishing")
         fun conflict () = raise WorkerInputs.ActionFailed
           (WorkerInputs.PublishFailure, "the remote cache holds different outputs for the run")
-        val lost_blob = HolbuildRemoteCache.action_lost_blob remote
+        fun lost_blob text =
+          List.exists (not o HolbuildRemoteCache.blob_served_required remote)
+            (HolbuildCacheTransfer.unique_blobs text)
         fun confirm_repair () =
           case read_back () of
               NONE => raise HolbuildRemoteCache.Unavailable ("could not read the repaired run cache entry " ^ key)
@@ -1010,11 +1012,11 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
                 else if matches text then () else conflict ()
         fun reconcile () = HolbuildRemoteCache.revalidating (fn () =>
           case read_back () of
-              NONE => (ignore (HolbuildRemoteCache.required put); confirm_repair ())
+              NONE => (ignore (put ()); confirm_repair ())
             | SOME _ =>
                 (HolbuildRemoteCache.repair_action_replicas_required remote
                    {key = key, text = manifest, attempts = 3,
-                    matches = matches, lost_blob = lost_blob, conflict = conflict,
+                    matches = matches, lost_blob = lost_blob, conflict = conflict, check_cancelled = check_cancelled,
                     begin_repair = fn () =>
                       (check_cancelled ();
                        Base.warn ("replacing remote run cache entry " ^ key ^ ": the cache no longer holds all of its blobs"))};

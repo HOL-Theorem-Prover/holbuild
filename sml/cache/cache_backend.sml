@@ -87,6 +87,7 @@ sig
 
   val copy_binary : string -> string -> unit
   val link_or_copy : {src : string, dst : string} -> unit
+  val fetch_blob_in_directory : t -> {hash : string, dst : string} -> HolbuildCacheBackend.fetch_result
   val restore_blob : t -> {hash : string, dst : string} -> HolbuildCacheBackend.fetch_result
   (* Runs INSTALL only with a verified temporary copy for every request.
      The callback consumes each copy by passing its request to PLACE. *)

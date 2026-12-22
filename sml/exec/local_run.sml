@@ -94,13 +94,13 @@ fun run check token with_chain tc (request : Client.run_request)
         val log = Path.concat (root, "run.log")
         val wrote_streams = ref false
         fun on_streams status {stdout, stderr} =
-          (Base.copy_binary stdout (Path.concat (output_dir, "STDOUT"));
-           Base.copy_binary stderr (Path.concat (output_dir, "STDERR"));
-           Base.write_text (Path.concat (output_dir, "STATUS")) (Client.stream_status_text status ^ "\n");
+          (Base.copy_binary_in_directory stdout (Path.concat (output_dir, "STDOUT"));
+           Base.copy_binary_in_directory stderr (Path.concat (output_dir, "STDERR"));
+           HolbuildFileUtil.write_text_atomic (Path.concat (output_dir, "STATUS")) (Client.stream_status_text status ^ "\n");
            wrote_streams := true)
         fun on_outputs files =
           (publish spec files;
-           List.app (fn (name, path) => Base.link_or_copy_file path (Path.concat (output_dir, name))) files)
+           List.app (fn (name, path) => Base.link_or_copy_in_directory path (Path.concat (output_dir, name))) files)
         fun launch chain =
           Runner.execute_run (fn f => f ()) check (Inputs.hydrate_local_run fetch) NONE root tc spec log
             {fetch_input = fetch, output_dir = Base.in_root root ".holbuild/run-output", chain = chain, token = token,
@@ -116,7 +116,7 @@ fun run check token with_chain tc (request : Client.run_request)
             in
               if !wrote_streams then SOME ("failed", SOME failure)
               else if report_log andalso Inputs.failure_exit_code failure = 1 then
-                (if has_log then Base.copy_binary log (Path.concat (output_dir, "LOG")) else ();
+                (if has_log then Base.copy_binary_in_directory log (Path.concat (output_dir, "LOG")) else ();
                  SOME ("failed", SOME failure))
               else raise e
             end
@@ -130,7 +130,7 @@ fun run check token with_chain tc (request : Client.run_request)
           fun use_cache files =
             if fetch_only andalso not write_fetched then complete files
             else isSome (with_outputs (fn tmp =>
-              if List.all (fn (file, hash) => Cache.fetch_blob cache {hash = hash, dst = Path.concat (tmp, file)} =
+              if List.all (fn (file, hash) => Cache.fetch_blob_in_directory cache {hash = hash, dst = Path.concat (tmp, file)} =
                                              HolbuildCacheBackend.Hit) files
               then (check (); SOME ()) else NONE))
           fun perform () =

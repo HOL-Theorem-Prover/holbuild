@@ -1546,7 +1546,13 @@ fun run_entry get_action run_key outputs =
         end
         handle Base.Error _ => NONE
 
-fun remote_run_entry remote = run_entry (HolbuildRemoteCache.get_action remote)
+fun remote_run_entry remote key outputs =
+  case HolbuildRemoteCache.get_action_checked remote key of
+      NONE => NONE
+    | SOME manifest =>
+        (case run_entry (fn _ => SOME manifest) key outputs of
+             SOME entry => SOME entry
+           | NONE => raise HolbuildRemoteCache.Unavailable ("invalid remote run entry " ^ key))
 
 fun use_remote_run_entry remote key outputs retry_missing use_outputs =
   let
@@ -1561,7 +1567,7 @@ fun use_remote_run_entry remote key outputs retry_missing use_outputs =
 
 fun run_already_done remote run_key outputs =
   Option.isSome (use_remote_run_entry remote run_key outputs false (fn found =>
-    if HolbuildRemoteCache.required (fn () => List.all (HolbuildRemoteCache.blob_served remote o #2) found)
+    if List.all (HolbuildRemoteCache.blob_served_required remote o #2) found
     then SOME () else NONE))
 
 fun run_node_name node = Base.package node ^ ":" ^ Base.logical_name node
@@ -2032,12 +2038,12 @@ fun fetch_run_streams remote dir (run : run) {log, accepts, queued} =
       val out = Path.concat (tmp, "STDOUT")
       val err = Path.concat (tmp, "STDERR")
       fun save (result : stream_result) =
-        (Base.write_text (Path.concat (tmp, "STATUS")) (stream_status_text (#status result) ^ "\n"); SOME result)
+        (HolbuildFileUtil.write_text_atomic (Path.concat (tmp, "STATUS")) (stream_status_text (#status result) ^ "\n"); SOME result)
       fun fetch dst hash =
         HolbuildRemoteCache.required (fn () =>
           HolbuildRemoteCache.fetch_unlisted_blob remote {hash = hash, dst = dst}) = HolbuildCacheBackend.Hit
     in
-      if queued then (Base.write_text out ""; Base.write_text err "";
+      if queued then (HolbuildFileUtil.write_text_atomic out ""; HolbuildFileUtil.write_text_atomic err "";
                       save {status = QueuedTimeout, paths = NONE})
       else
         case log of

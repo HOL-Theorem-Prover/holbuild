@@ -1030,6 +1030,14 @@ fun probe_action cache key =
   handle e as Unavailable _ => raise e
        | _ => ActionUnreadable
 
+fun get_action_checked cache key =
+  (Stats.manifest_read key;
+   case probe_action cache key of
+       ActionFound manifest => SOME manifest
+     | ActionMissing => NONE
+     | ActionCorrupt => raise Unavailable ("corrupt remote action entry " ^ key)
+     | ActionUnreadable => raise Unavailable ("could not read remote action entry " ^ key))
+
 fun action_metadata cache key text =
   let
     val refs = HolbuildCacheTransfer.unique_blobs text
@@ -1089,7 +1097,7 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
              | OS.SysErr (detail, _) => (cleanup (); warn_restore_once detail)
     end
 
-fun repair_action_replicas_required cache {key, text, attempts, matches, lost_blob, conflict, begin_repair} =
+fun repair_action_replicas_required cache {key, text, attempts, matches, lost_blob, conflict, begin_repair, check_cancelled} =
   let
     val download = temp_path "action-repair-get"
     val upload = temp_path "action-repair-put"
@@ -1126,7 +1134,8 @@ fun repair_action_replicas_required cache {key, text, attempts, matches, lost_bl
                 else if not lost then conflict ()
                 else if remaining = 0 then unavailable url "entry still needs repair"
                 else
-                  (case put_status NONE ignore [] {url = url, src = upload} of
+                  (check_cancelled ();
+                   case put_status NONE ignore [] {url = url, src = upload} of
                        HolbuildHttp.Response code =>
                          if successful_put_code code then
                            (case read url of
@@ -1216,14 +1225,14 @@ fun replace_action_everywhere cache {key, text} =
     handle e as Unavailable _ => raise e
          | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
 
-fun put_action_if fits cache policy {key, text} =
+fun put_action_using get fits cache policy {key, text} =
   if disabled () then HolbuildCacheBackend.Skipped
   else
     let
       val urls = action_urls cache key
       val metadata = action_metadata cache key text
     in
-      case get_action cache key of
+      case get cache key of
           SOME existing =>
             (case policy of
                  HolbuildCacheBackend.PutIfAbsent => HolbuildCacheBackend.Conflict (hd urls)
@@ -1235,7 +1244,11 @@ fun put_action_if fits cache policy {key, text} =
   handle e as Unavailable _ => raise e
        | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
 
+val put_action_if = put_action_using get_action
 fun put_action cache policy entry = put_action_if (fn () => true) cache policy entry
+
+fun put_action_checked cache policy entry =
+  required (fn () => put_action_using get_action_checked (fn () => true) cache policy entry)
 
 fun has_blob cache sha256 = Option.isSome (lookup_blob cache sha256)
 
@@ -1300,6 +1313,16 @@ fun blob_served cache sha256 =
      | _ => true)
   handle e as Unavailable _ => raise e
        | _ => true
+
+fun blob_served_required cache sha256 =
+  case required (fn () => blob_get_status cache sha256) of
+      SOME (_, HolbuildHttp.Response 200) => true
+    | SOME (_, HolbuildHttp.Response 404) => false
+    | SOME (url, HolbuildHttp.Response code) =>
+        raise Unavailable ("remote cache GET " ^ redact_userinfo url ^ " returned HTTP " ^ Int.toString code)
+    | SOME (url, HolbuildHttp.Failed detail) =>
+        raise Unavailable ("remote cache GET " ^ redact_userinfo url ^ " failed: " ^ detail)
+    | NONE => raise Unavailable ("could not read remote blob " ^ sha256)
 
 (* GET rather than HEAD: a node can answer HEAD for a blob its store lost. *)
 fun action_lost_blob cache manifest =

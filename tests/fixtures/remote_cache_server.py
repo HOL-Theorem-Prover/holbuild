@@ -66,6 +66,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             stem = f"download-gate-{digest}"
         if not (control / f"{stem}-enable").exists():
             return
+        if (control / f"{stem}-skip-first").exists() and self.claim_get_hold(control / f"{stem}-skipped"):
+            return
         (control / f"{stem}-event").write_text("observed\n", encoding="utf-8")
         while not (control / f"{stem}-release").exists():
             time.sleep(0.01)

@@ -30,11 +30,11 @@ val rename_replace = HolbuildFileUtil.rename_replace
 
 val read_text = HolbuildFileUtil.read_text
 
-fun copy_binary_using copying install src dst =
+fun copy_binary_using prepare copying install src dst =
   let
     val input = BinIO.openIn src
       handle e => raise Error ("could not read " ^ src ^ ": " ^ General.exnMessage e)
-    val _ = ensure_parent dst
+    val _ = prepare dst
     val tmp = temp_near dst
     val output = BinIO.openOut tmp
       handle e => (BinIO.closeIn input; raise Error ("could not write " ^ dst ^ ": " ^ General.exnMessage e))
@@ -52,7 +52,7 @@ fun copy_binary_using copying install src dst =
     handle e => (close_input (); close_output (); remove_file tmp; raise e)
   end
 
-val copy_binary = copy_binary_using (fn f => f ()) rename_replace
+val copy_binary = copy_binary_using ensure_parent (fn f => f ()) rename_replace
 
 fun link_or_copy {src, dst} =
   copy_binary src dst
@@ -258,7 +258,7 @@ fun publish_blob_using install cache {hash, src} =
   in
     if refresh_resident_blob cache hash then HolbuildCacheBackend.AlreadyPresent
     else
-      case copy_binary_using (Stats.timed Stats.Place) (install hash) src blob of
+      case copy_binary_using ensure_parent (Stats.timed Stats.Place) (install hash) src blob of
           HolbuildCacheBackend.Published =>
             if verify_blob cache hash then
               (add_growth cache (FS.fileSize blob); HolbuildCacheBackend.Published)
@@ -520,9 +520,9 @@ fun read_binary path =
      handle e => (BinIO.closeIn input; raise e)
   end
 
-fun write_binary_using install path bytes =
+fun write_binary_using prepare install path bytes =
   let
-    val _ = ensure_parent path
+    val _ = prepare path
     val tmp = temp_near path
     val output = BinIO.openOut tmp
       handle e => raise Error ("could not write " ^ path ^ ": " ^ General.exnMessage e)
@@ -537,7 +537,7 @@ fun write_binary_using install path bytes =
 local
 exception BlobMismatch
 
-fun fetch_blob_using install cache {hash, dst} =
+fun fetch_blob_using prepare install cache {hash, dst} =
   let
     val blob = blob_path cache hash
     fun hit () = (Stats.local_hits Stats.Blob 1; HolbuildCacheBackend.Hit)
@@ -550,28 +550,31 @@ fun fetch_blob_using install cache {hash, dst} =
       let val bytes = read_binary blob
       in
         if Stats.timed Stats.Hash (fn () => HolbuildHash.string_sha256 (Byte.bytesToString bytes)) = hash
-        then (Stats.timed Stats.Place (fn () => write_binary_using install dst bytes); hit ())
+        then (Stats.timed Stats.Place (fn () => write_binary_using prepare install dst bytes); hit ())
         else raise BlobMismatch
       end
     else
-      (copy_binary_using (Stats.timed Stats.Place) checked_install blob dst; hit ())
+      (copy_binary_using prepare (Stats.timed Stats.Place) checked_install blob dst; hit ())
   end
   handle BlobMismatch => raise BlobMismatch
        | Error msg => HolbuildCacheBackend.Corrupt msg
        | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
 
 in
-fun fetch_blob cache (request as {hash, dst}) =
-  fetch_blob_using rename_replace cache request
+fun fetch_blob_with_parent prepare cache (request as {hash, dst}) =
+  fetch_blob_using prepare rename_replace cache request
   handle BlobMismatch =>
     (remove_file dst; HolbuildCacheBackend.Corrupt ("cache blob SHA256 mismatch: " ^ hash))
+
+val fetch_blob = fetch_blob_with_parent ensure_parent
+val fetch_blob_in_directory = fetch_blob_with_parent ignore
 
 fun with_staged_blobs cache requests install =
   let
     val staged = ref []
     fun stage request =
       let fun keep {old, ...} = staged := (request, old) :: !staged
-      in fetch_blob_using keep cache request = HolbuildCacheBackend.Hit
+      in fetch_blob_using ensure_parent keep cache request = HolbuildCacheBackend.Hit
          handle BlobMismatch => false
       end
     fun place (request as {dst, ...}) =

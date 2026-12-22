@@ -14,7 +14,17 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 # context's root and publishes its declared outputs as one kind=run entry.
 
 tmpdir=$(make_temp_dir)
-trap 'status=$?; cleanup_pids TERM "${second_pid:-}"; cleanup_test_server "$tmpdir" "${server_pid:-}" "$status"' EXIT
+cleanup() {
+  local status=$?
+  if [[ -n "${repair_pid:-}" ]]; then
+    kill -TERM "$repair_pid" 2>/dev/null || true
+    touch "$gate-release"
+    wait "$repair_pid" || true
+  fi
+  cleanup_pids TERM "${second_pid:-}"
+  cleanup_test_server "$tmpdir" "${server_pid:-}" "$status"
+}
+trap cleanup EXIT
 unset HOLBUILD_REMOTE_CACHE_URL
 
 remote_root=$tmpdir/remote
@@ -198,6 +208,12 @@ if grep -q '^log=' "$tmpdir/run.result"; then
   exit 1
 fi
 
+# Only a successful GET establishes a cache hit.
+echo 403 > "$tmpdir/control/cas-get-status-${first##*/}"
+run_exec_action_in_worker_dir run-forbidden "$spec"
+expect_exec_action run-forbidden 3 status=failed failure=unavailable
+rm "$tmpdir/control/cas-get-status-${first##*/}"
+
 # The action entry outlives its first blob. A new worker root changes the
 # output bytes, so rerunning must replace the entry, not just restore CAS.
 cp "$entry" "$tmpdir/run-dangling"
@@ -226,6 +242,17 @@ run_exec_action_in_worker_dir run-concurrent "$spec"
 expect_exec_action run-concurrent 3 status=failed failure=publish
 cmp "$entry" "$tmpdir/run-live"
 [[ $(grep -cFx "$ac" "$control/no-cache-gets") -ge 2 ]]
+
+# A corrupt origin response must not become permission to overwrite.
+cp "$tmpdir/run-dangling" "$entry"
+for name in ac-stale ac-stale-next; do
+  cp "$tmpdir/run-dangling" "$control/$name-$ac"
+done
+printf 'broken manifest\n' > "$control/ac-then-$ac"
+run_exec_action_in_worker_dir run-bad-entry "$spec"
+expect_exec_action run-bad-entry 3 status=failed failure=unavailable
+require_grep 'publishstart:[0-9]' "$tmpdir/run-bad-entry.result"
+printf 'broken manifest\n' | cmp - "$entry"
 
 # Rank the two nodes for this entry. The first node holds the dangling
 # manifest and the other holds a complete manifest with different outputs.
@@ -270,6 +297,34 @@ expect_exec_action run 3 status=failed failure=publish
 cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
 cmp "$live_root/ac/$ac" "$tmpdir/run-live"
 rm -f "$remote_root/cas/${first##*/}" "$tmpdir/remote-two/cas/${first##*/}"
+
+# Cancel during the second CAS check of the backup, after selection
+# and before the final manifest read. Neither replica should be written.
+mv "$repaired_first" "$tmpdir/run-cancel-blob"
+gate=$live_control/download-gate-${repaired_first##*/}
+touch "$gate-enable" "$gate-skip-first"
+repair_dir=$tmpdir/worker-run-cancel-repair
+mkdir -p "$repair_dir"
+link_hol_toolchain_cache "$repair_dir/cache"
+(
+  cd "$repair_dir"
+  export HOLBUILD_CACHE="$repair_dir/cache"
+  exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \
+    --cache-limit-gb 1000 --result "$tmpdir/run-cancel-repair.result"
+) > "$tmpdir/run-cancel-repair.log" 2>&1 &
+repair_pid=$!
+wait_for_log_count '^observed$' "$gate-event" 1 30 "$repair_pid"
+kill -TERM "$repair_pid"
+sleep 0.2
+touch "$gate-release"
+worker_status=0
+wait "$repair_pid" || worker_status=$?
+repair_pid=
+expect_exec_action run-cancel-repair 3 status=failed failure=unavailable
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+rm "$gate-enable" "$gate-skip-first" "$gate-skipped" "$gate-release" "$gate-event"
+mv "$tmpdir/run-cancel-blob" "$repaired_first"
 
 # A backup can regain its CAS blob without any change to its manifest.
 cp "$repaired_first" "$live_control/cas-then-${repaired_first##*/}"
