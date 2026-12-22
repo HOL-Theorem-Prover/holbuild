@@ -724,7 +724,11 @@ event with a boolean
 .IR ok .
 .RE
 .TP
-.B buildhol \fR[\fB\-\-trknl\fR] [\fB\-\-remote\-only\fR | \fB\-\-restore\-only\fR]
+.B buildhol \fR[\fB\-\-trknl\fR] [\fB\-\-remote\-only\fR] [\fB\-\-archive\-out \fIFILE\fR]
+.TQ
+.B buildhol \fR[\fB\-\-trknl\fR] \fB\-\-restore\-only\fR [\fB\-\-archive \fIFILE\fR]
+.TQ
+.B buildhol \fR[\fB\-\-trknl\fR] \fB\-\-archive\-id
 Build or reuse the declared HOL tree and print its path.
 A configured remote cache restores toolchains and publishes successful local
 builds automatically.
@@ -748,6 +752,19 @@ before seeding.
 .B \-\-restore\-only
 reuses a ready toolchain or restores one from the configured remote cache.
 If no usable archive is available, it exits 75.
+.B \-\-archive\-out
+writes the toolchain to
+.IR FILE ,
+from which
+.B \-\-restore\-only \-\-archive
+restores it without a remote cache, also with
+.BR \-\-offline .
+That exits 75 if it refuses the archive, because it is damaged or was made for
+another toolchain, cache path or platform, and 1 if the file is missing or a check
+of the restored toolchain could not run.
+.B \-\-archive\-id
+builds nothing and prints a hash that is the same wherever the same archive can be
+restored.
 .TP
 .BI heap " NAME " [ \-\-remote\-exec " URL " [ \-\-remote\-only ]]
 Build a heap the manifest configures.
