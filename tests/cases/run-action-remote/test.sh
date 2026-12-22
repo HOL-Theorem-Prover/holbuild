@@ -837,3 +837,66 @@ line local-failure rr:CTheory done > /dev/null
 run_action local-stream-failure 0 --streams --script "$runner/local-failure.sml" rr:ATheory hol:bool
 line local-stream-failure rr:ATheory 'failed script' > /dev/null
 line local-stream-failure HOL:boolTheory done > /dev/null
+
+# A client may exit while cached outputs are still private, either during
+# preflight or while following a batch with an uncached target.
+python3 - "$HOLBUILD_BIN" "$tmpdir" "$project" "$remote_url" "$coordinator" "$one_blob" <<'PYTEST'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+binary, directory, project, cache, coordinator, piece = sys.argv[1:]
+binary = os.environ.get("REAL_HOLBUILD_BIN", binary)
+root = Path(directory)
+argv = [binary, "--remote-cache", cache, "run-action", "--remote-exec", coordinator,
+        "--outputs-dir", str(root / "out"), "--script", str(root / "runner/produce-one.sml"),
+        "--output", "marker", "--output", "piece", "hol:bool", "hol:list"]
+key = root / "out/HOL/boolTheory/KEY"
+previous = key.read_bytes()
+state = root / "coordinator"
+control = root / "control"
+requests = state / "requests.log"
+hold = state / "hang"
+gate = control / f"download-gate-{piece}-enable"
+event = control / f"download-gate-{piece}-event"
+release = control / f"download-gate-{piece}-release"
+
+def test_interrupt(marker, reached, sig, keep_batch):
+    marker.touch()
+    with (root / "client-interrupted.log").open("w") as log:
+        process = subprocess.Popen(
+            argv, cwd=project, stdout=log, stderr=log,
+            env={**os.environ, "HOLBUILD_KEEP_BATCH_ON_INTERRUPT": str(int(keep_batch))},
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while not reached():
+                if process.poll() is not None or time.monotonic() > deadline:
+                    raise AssertionError(f"client never reached {marker.name}")
+                time.sleep(0.01)
+            assert list((root / "out").rglob("*.fetch")), "client did not stage the cached run"
+            process.send_signal(sig)
+            assert process.wait(timeout=15) == 1, "interrupted client did not exit with status 1"
+            leftovers = list((root / "out").rglob("*.fetch*"))
+            assert not leftovers, leftovers
+            assert key.read_bytes() == previous, "interruption replaced the published outputs"
+        finally:
+            marker.unlink(missing_ok=True)
+            if marker == gate:
+                release.touch()
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+for sig, keep_batch in [(signal.SIGINT, False), (signal.SIGTERM, True)]:
+    offset = requests.stat().st_size
+    def following():
+        with requests.open() as log:
+            log.seek(offset)
+            return any(line.startswith("GET /v1/batches/") and "/events" in line for line in log)
+    test_interrupt(hold, following, sig, keep_batch)
+test_interrupt(gate, event.exists, signal.SIGTERM, False)
+PYTEST

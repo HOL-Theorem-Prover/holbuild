@@ -152,6 +152,7 @@ fun main raw_args =
      val defer_record = Option.isSome override andalso may_select_call raw_args
      val _ = if defer_record then destination := NONE else ()
      val _ = HolbuildOffline.initialize ()
+     val _ = OS.Process.atExit HolbuildBuildExecRemoteClient.discard_staged_run_outputs
      val _ = install_signal_handlers ()
      (* exec-action leaves through Posix.Process.exit, which skips this, so
         fleet workers, whose cache their cap sweep bounds, keep no journal. *)

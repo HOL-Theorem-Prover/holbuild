@@ -1949,24 +1949,61 @@ fun with_run_output_lock check final =
 
 type staged_run_outputs = {install : unit -> unit, discard : unit -> unit}
 
+local
+  val stage_lock = Mutex.mutex ()
+  val stage_paths = ref (SOME (Binaryset.empty String.compare))
+
+  fun with_stage_lock f =
+    (Mutex.lock stage_lock;
+     (f () before Mutex.unlock stage_lock) handle e => (Mutex.unlock stage_lock; raise e))
+
+  fun while_staging f =
+    with_stage_lock (fn () =>
+      case !stage_paths of SOME paths => f paths | NONE => raise Thread.Interrupt)
+
+  fun forget paths path =
+    stage_paths := SOME (Binaryset.delete (paths, path) handle Binaryset.NotFound => paths)
+in
+fun discard_staged_run_outputs () =
+  let
+    val paths = with_stage_lock (fn () =>
+      let val paths = !stage_paths in stage_paths := NONE; paths end)
+    (* Detach the directory before deleting it. Transfers can still write
+       through open descriptors, but they can no longer open new files here. *)
+    fun discard path =
+      let
+        val detached = path ^ ".discard"
+      in
+        Base.remove_tree ((FS.rename {old = path, new = detached}; detached) handle OS.SysErr _ => path)
+      end
+  in
+    Option.app (Binaryset.app discard) paths
+  end
+
 fun stage_run_outputs lock dir ({name, context, run_key} : run) fetch =
   let
     val final = run_output_dir dir name
     val tmp = HolbuildTempPath.near final ".fetch"
-    fun cleanup () = Base.remove_tree tmp
-    val _ = (cleanup (); Base.ensure_dir tmp)
-    val _ = if HolbuildFileUtil.is_dir tmp then () else raise Base.Error ("run-action: could not create " ^ tmp)
-    fun install () = lock final (fn () => (Base.remove_tree final; FS.rename {old = tmp, new = final}))
-                   handle e => (cleanup (); raise e)
+    fun cleanup () = with_stage_lock (fn () =>
+      Option.app (fn paths => (Base.remove_tree tmp; forget paths tmp)) (!stage_paths))
+    fun prepare () = while_staging (fn paths =>
+      (stage_paths := SOME (Binaryset.add (paths, tmp));
+       Base.ensure_dir tmp;
+       if HolbuildFileUtil.is_dir tmp then () else raise Base.Error ("run-action: could not create " ^ tmp)))
+    fun install () = lock final (fn () => while_staging (fn paths =>
+      (Base.remove_tree final; FS.rename {old = tmp, new = final}; forget paths tmp)))
+      handle e => (cleanup (); raise e)
+    fun ready () = while_staging (fn _ =>
+      (Base.write_text (Path.concat (tmp, "KEY")) (run_key ^ "\n");
+       Base.write_text (Path.concat (tmp, "CONTEXT")) (context ^ "\n")))
   in
-    (case fetch tmp of
+    (prepare ();
+     case fetch tmp of
          NONE => (cleanup (); NONE)
-       | SOME result =>
-           (Base.write_text (Path.concat (tmp, "KEY")) (run_key ^ "\n");
-            Base.write_text (Path.concat (tmp, "CONTEXT")) (context ^ "\n");
-            SOME (result, {install = install, discard = cleanup})))
+       | SOME result => (ready (); SOME (result, {install = install, discard = cleanup})))
     handle e => (cleanup (); raise e)
   end
+end
 
 fun with_run_outputs lock dir run fetch =
   Option.map (fn (result, {install, ...}) => (install (); result)) (stage_run_outputs lock dir run fetch)
