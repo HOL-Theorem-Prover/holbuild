@@ -178,10 +178,15 @@ fun run_files check emit token input fetch_only held probe tc project planned re
     val dir = Path.concat (Base.project_artifact_root project, ".holbuild/run-output")
     fun event kind fields = emit (Wire.object (Wire.field "type" (Wire.string kind) :: fields))
     val _ = event "run_need" [Wire.field "key" (Wire.string run_key), Wire.field "name" (Wire.string name)]
+    (* Cancelling kills the child, which reads as an internal failure. *)
+    fun known_cause (SOME Inputs.InternalFailure) =
+          ((check (); SOME Inputs.InternalFailure) handle Cancelled => NONE | Thread.Interrupt => NONE)
+      | known_cause cause = cause
     fun finish (status, cause, code) =
       (event "run_status" ([Wire.field "name" (Wire.string name), Wire.field "run_key" (Wire.string run_key),
                             Wire.field "status" (Wire.string status)] @
-                           HolbuildStatus.json_optional_string_field "failure" (Option.map Inputs.failure_name cause));
+                           HolbuildStatus.json_optional_string_field "failure"
+                             (Option.map Inputs.failure_name (known_cause cause)));
        code)
     fun run_after found =
       let
@@ -219,7 +224,7 @@ fun run interrupted holdir maxheap jobs cache_dir args =
     fun scan flag = Options.split_value flag (flag ^ " requires a descriptor") (SOME o Wire.parse_fd flag) NONE
     val (event_fd, args) = scan "--event-fd" args
     val event_fd = required "--event-fd" event_fd
-    val _ = Wire.event_fd event_fd
+    val _ = Wire.output_fd "--event-fd" event_fd
     val (control_fd, args) = scan "--control-fd" args
     val input = Option.map (open_control event_fd) control_fd
     fun diagnose msg code = (HolbuildStatus.message_stderr ("holbuild: " ^ msg ^ "\n"); code)

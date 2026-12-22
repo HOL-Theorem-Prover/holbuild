@@ -1044,7 +1044,7 @@ local
       val policy = Actions.checkpoint_policy_for_node options project node
       val load_index =
         if isSome descriptor orelse isSome write_cone
-        then SOME (Descriptor.plan_load_index {root = root, holdir = discovery_holdir} plan)
+        then SOME (Descriptor.plan_load_index 1 {root = root, holdir = discovery_holdir} plan)
         else NONE
       val _ = Option.app (fn expected =>
         if Descriptor.run_contract (Descriptor.policy expected) = Descriptor.run_contract policy andalso
@@ -1814,7 +1814,7 @@ fun run interrupted holdir maxheap jobs args =
     val (event_fd, args) =
       Options.split_value "--event-fd" "--event-fd requires N" (SOME o Wire.parse_fd "--event-fd") NONE args
     val event_fd = required "--event-fd" event_fd
-    val _ = Wire.event_fd event_fd
+    val _ = Wire.output_fd "--event-fd" event_fd
     fun report emit classification detail code =
       (failed emit classification detail [] NONE; code)
     val code = (Wire.with_events event_fd (fn emit =>

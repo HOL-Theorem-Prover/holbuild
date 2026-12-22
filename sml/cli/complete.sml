@@ -82,8 +82,10 @@ fun command name : command =
     | "check" =>
         {flags = ["--fingerprint", "--with-fingerprints", "--remote-only"], valued = ("--priority", Nothing) :: remote_valued,
          operands = Theories}
-    | "call" => {flags = [], valued = [("--request", Nothing), ("--results", Nothing),
-                               ("--remote-exec", Nothing), ("--build-record", Nothing)], operands = Nothing}
+    | "call" => {flags = ["--trknl"],
+                 valued = [("--request", Nothing), ("--results", Nothing), ("--results-fd", Nothing),
+                           ("--session-checkpoints", Nothing), ("--remote-exec", Nothing), ("--build-record", Nothing)],
+                 operands = Nothing}
     | "heap" => {flags = ["--remote-only"], valued = remote_valued, operands = Heaps}
     | "executable" => {flags = ["--remote-only"], valued = remote_valued, operands = Executables}
     | "clean" => {flags = [], valued = [], operands = Theories}

@@ -5,8 +5,7 @@ structure HolbuildCallWorker : sig
      admit : {scratch : string, module_stores : string list} -> bool,
      emit : string -> string -> unit}
   val ending_text : ending -> string
-  val run : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t ->
-    {path : string, check : unit -> unit} -> ending
+  val run : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t -> HolbuildCallResults.results -> ending
   val run_fleet : ((unit -> unit) -> HolbuildToolchain.t) -> string -> HolbuildCallRequest.t -> fleet -> ending
 end =
 struct
@@ -38,7 +37,7 @@ fun ending_text Completed = "completed"
   | ending_text Stale = "stale"
   | ending_text (Refused name) = "refused " ^ name
 
-val stop_grace = Time.fromSeconds 2
+val stop_grace = HolbuildCallResults.stop_grace
 val poll = Time.fromMilliseconds 20
 
 fun finally f cleanup =
@@ -47,8 +46,6 @@ fun finally f cleanup =
 fun phase name start finish =
   HolbuildToolchain.append_timing
     (HolbuildToolchain.phase_line {name = name, status = "ok", start = start, finish = finish})
-
-val write = HolbuildCallResults.write
 
 fun require_running stop =
   case stop () of NONE => () | SOME ending => raise Ended ending
@@ -194,6 +191,10 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
     fun mark name =
       let val at = Time.now ()
       in phase name (!last_mark) at; last_mark := at end
+    val entered = ref NONE
+    fun left_solver () =
+      (Option.app (fn at => phase "call-solve" at (Time.now ())) (!entered); entered := NONE)
+    fun finished ending = (left_solver (); terminal := SOME ending)
     fun interrupt () =
       if !interruptible andalso isSome (!group) andalso not (!output_closed) andalso not (isSome (!status))
       then (interruptible := false; signal_writers Posix.Signal.int) else ()
@@ -213,7 +214,7 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
       case tag of
           "booted" => mark "call-start-hol"
         | "hello" => (restored := true; interruptible := true; mark "call-load-state")
-        | "replay-start" => replay_start := SOME (Time.now ())
+        | "replay-start" => (left_solver (); replay_start := SOME (Time.now ()))
         | "replay-ready" =>
             Option.app (fn start =>
               let val now = Time.now ()
@@ -223,14 +224,14 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
                  replay_start := NONE
               end) (!replay_start)
         | "loaded" => mark "call-load-modules"
-        | "entered" => mark "call-enter"
+        | "entered" => (mark "call-enter"; entered := SOME (!last_mark))
         | "candidate" => record tag text
         | "checked" => record tag text
-        | "done" => terminal := SOME Completed
-        | "interrupted" => terminal := SOME Interrupted
-        | "unavailable" => terminal := SOME (Unavailable text)
-        | "error" => terminal := SOME (Failed text)
-        | "refused" => terminal := SOME (Refused text)
+        | "done" => finished Completed
+        | "interrupted" => finished Interrupted
+        | "unavailable" => finished (Unavailable text)
+        | "error" => finished (Failed text)
+        | "refused" => finished (Refused text)
         | _ => raise Fail ("unknown call frame: " ^ tag)
     fun drain eof_by =
       let
@@ -270,10 +271,11 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
       in "HOL exited before the solver finished\n" ^ text end
       handle IO.Io _ => "HOL exited before the solver finished"
     fun result_phases () =
-      case (!first_result, !last_result) of
-          (SOME (entered, first), SOME last) =>
-            (phase "call-first-result" entered first; phase "call-last-result" first last)
-        | _ => ()
+      (left_solver ();
+       case (!first_result, !last_result) of
+           (SOME (start, first), SOME last) =>
+             (phase "call-first-result" start first; phase "call-last-result" first last)
+         | _ => ())
     fun drain_ending () =
       let
         val _ = drain NONE
@@ -402,7 +404,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
       in prepare dir run_in end
   in finally run (fn () => HolbuildRemoveTree.remove_untrusted scratch) end
 
-fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver can_write =
+fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect can_write =
   let
     val started = Time.now ()
     val deadline = Option.map (fn wall => Time.+ (started, wall)) (#wall request)
@@ -425,6 +427,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
             if Option.getOpt (Option.map (fn f => #lost f ()) fleet, false) then SOME Cancelled
             else Option.mapPartial (fn t => if Time.>= (Time.now (), t) then SOME Limit else NONE) deadline
     fun check () = require_running stop
+    val deliver = connect (isSome o stop)
     val reported = ref false
     fun report ending = (reported := true; deliver "status" (ending_text ending))
     fun classify (Ended ending) = ending
@@ -535,11 +538,11 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
        case #target request of Request.Saved point => saved point | Request.Replay location => replay location)
   in finally (fn () => run () handle e => report_error e) restore_signals end
 
-fun run toolchain request output =
-  HolbuildCallResults.with_file output
-    (fn results => execute toolchain NONE request NONE (write results) (fn () => HolbuildCallResults.can_write results))
+fun run toolchain request results =
+  let fun connect stop = (HolbuildCallResults.stop_when results stop; HolbuildCallResults.write results)
+  in execute toolchain NONE request NONE connect (fn () => HolbuildCallResults.can_write results) end
 
 fun run_fleet toolchain spec request (fleet : fleet) =
-  execute toolchain (SOME spec) request (SOME fleet) (#emit fleet) (not o #lost fleet)
+  execute toolchain (SOME spec) request (SOME fleet) (fn _ => #emit fleet) (not o #lost fleet)
 
 end

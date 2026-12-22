@@ -676,8 +676,12 @@ for i in range(300):
 (wide / "linked").symlink_to(Path(holdir) / "examples/finite-test-set", target_is_directory=True)
 
 
+def wide_plan(*args):
+    return load_plan(cli([*planner, *args], cwd=wide))
+
+
 def wide_nodes(*targets):
-    return by_name(load_plan(cli([*planner, *targets], cwd=wide)))
+    return by_name(wide_plan(*targets))
 
 
 def closure_facts(node):
@@ -686,7 +690,16 @@ def closure_facts(node):
     return [node[name] for name in names], keys
 
 
-nodes = wide_nodes()
+plan = wide_plan()
+nodes = by_name(plan)
+index = plan["load_index"]
+modules, owners = dict(index["modules"]), [row for _, row in index["owners"]]
+for i in range(300):
+    assert f"\x01src/T{i}Script.sml\x01" in "".join(owners) and f"T{i}Theory" in modules, i
+index_file = work / "wide-index"
+written = wide_plan("--load-index-out", str(index_file))
+assert written["load_index"] is None
+assert written["load_index_key"] == index["key"] == hashlib.sha256(index_file.read_bytes()).hexdigest()
 assert "\x01$HOLDIR/examples/finite-test-set/finite_test_setScript.sml\x01" in nodes["finite_test_setTheory"]["descriptor"]
 for name in list(nodes)[256::20]:
     assert nodes[name]["libraries"] and closure_facts(nodes[name]) == closure_facts(wide_nodes(name)[name]), name
