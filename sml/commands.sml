@@ -90,7 +90,7 @@ fun dispatch_with_options identity_context call_record
    Option.app HolbuildRemoteCacheConfig.set_prefetch_concurrency prefetch_concurrency;
    if HolbuildHelp.handle_global args orelse HolbuildHelp.handle_command args then () else
    (if (case args of "call" :: rest => HolbuildCliCall.selects rest | _ => false) then
-      (reject_json "call"; HolbuildCliCall.run (Project.call_toolchain holdir maxheap) call_record (tl args))
+      (reject_json "call"; HolbuildCliCall.run (Project.call_toolchain (Project.command_kernel args) holdir maxheap) call_record (tl args))
     else case args of
        (* Workers use this to check trust before a release's first action. *)
        ["sandbox-check"] => ignore (HolbuildActionSandbox.trusted_repositories ())

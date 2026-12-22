@@ -688,6 +688,19 @@ The solver sees the saved goals and declaration statement. Each result
 appears in the results file as the solver emits it. The request and results
 paths must be regular files. The call creates the results file if needed.
 
+A program that starts local calls itself can pass these options.
+
+- `--results-fd N` replaces `--results`. The call writes the same frames to
+  the open descriptor `N`, which must be 3 or above. `emit` returns once its
+  record is written whole, so a slow reader holds the solver back. After
+  `status` a last `phases` frame holds the `client_phases` list a command
+  record has. A command record is written only if
+  `HOLBUILD_COMMAND_RECORD` asks for one.
+- `--session-checkpoints DIR` finds the point in the directory that
+  `run-theory --session-checkpoints DIR` saved it to.
+- The global option `--holdir PATH` names a ready toolchain in the local cache.
+  The call then needs no project. Add `--trknl` if that toolchain traces proofs.
+
 For a fleet point, add `--remote-exec URL` or `--build-record FILE`.
 A marked build that submits fleet work writes `call_coordinator` and, if
 configured, the absolute `call_curl_config` path in its command record.
@@ -794,8 +807,8 @@ group must keep its inherited file descriptors open until it exits.
 
 The local command record uses `"kind":"call"` and includes the timings for finding
 the state, waiting for the save, pinning the hierarchy, memory admission,
-starting HOL, loading modules, entering the solver, and writing the first
-and last results. It defaults to `RESULTS.command.json`. Use separate paths
+starting HOL, loading modules, entering the solver, running it, and writing the
+first and last results. It defaults to `RESULTS.command.json`. Use separate paths
 for the request, results, command record, and any timing log. A second call
 using the same results file fails while the first holds it open.
 
