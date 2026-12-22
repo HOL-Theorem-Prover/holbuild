@@ -89,15 +89,15 @@ fun link_or_copy_file src dst =
 val read_text = HolbuildFileUtil.read_text
 
 (* Doubling keeps the total copied prefix length linear. *)
-fun read_prefix enough path =
+fun read_prefix parse path =
   let
     val input = TextIO.openIn path
     fun loop text =
       case TextIO.inputN (input, Int.max (65536, size text)) of
-          "" => text
+          "" => NONE
         | chunk =>
             let val text = text ^ chunk
-            in if enough text then text else loop text end
+            in case parse text of NONE => loop text | result => result end
   in loop "" before TextIO.closeIn input
      handle e => (TextIO.closeIn input; raise e)
   end

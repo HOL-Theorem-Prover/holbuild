@@ -612,7 +612,7 @@ struct
 
   fun read_index read_text parse ({path, ...} : slot) =
     (if CheckpointStorage.file_exists path then
-       parse (Substring.tokens (fn c => c = #"\n") (Substring.full (read_text path)))
+       Option.mapPartial (parse o Substring.tokens (fn c => c = #"\n") o Substring.full) (read_text path)
      else NONE)
     handle IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
          | Option.Option => NONE | Empty => NONE | Overflow => NONE
@@ -635,7 +635,7 @@ struct
      extra_outputs = values lines "extra-output", holdep_mentions = values lines "holdep-mention"}
 
   fun read slot =
-    read_index Base.read_text (fn lines =>
+    read_index (SOME o Base.read_text) (fn lines =>
       let
         val deps_key = required lines "deps_key"
         val deps_output_key = required lines "deps_output_key"
@@ -715,7 +715,7 @@ struct
         else NONE
     in
       Option.mapPartial (fn (family, deps) => with_record_family slot family (fn () => deps))
-        (read_index (Base.read_prefix past_inputs) parse slot)
+        (read_index (Base.read_prefix (fn text => if past_inputs text then SOME text else NONE)) parse slot)
     end
 
   fun with_record_paths store ({family, preload_family, contexts, points, ...} : record) f =

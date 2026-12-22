@@ -1063,7 +1063,7 @@ fun theory_sml_hash_literal text =
   end
 
 fun read_theory_sml_hash_literal path =
-  theory_sml_hash_literal (Base.read_prefix (Option.isSome o theory_sml_hash_literal) path)
+  Base.read_prefix theory_sml_hash_literal path
 
 (* A theory's .dat is known by the hash its Theory.sml carries, which is
    what its children record for it and what HOL's link_parents compares:
