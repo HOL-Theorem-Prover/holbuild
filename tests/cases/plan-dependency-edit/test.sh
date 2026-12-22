@@ -68,11 +68,18 @@ FILES = {
 }
 
 
+overridden = {
+    "holproject.toml": manifest + ROOTS + f'\n[dependencies.near]\ngit = "https://example.invalid/near.git"\nrev = "{"1" * 40}"\n',
+    ".holconfig.toml": '[overrides.near]\npath = "near"\n',
+    "near/holproject.toml": '[project]\nname = "near"\n[build]\nmembers = ["."]\n',
+}
+
+
 class Project:
     """A project and its last plan: a full one, then what each delta made of it."""
     def __init__(self, name, files=None, targets=(), flags=("--skip-checkpoints",)):
         self.dir = work / name
-        self.root, self.sparse = self.dir / "project", self.dir / "sparse"
+        self.root, self.sparse, self.cwd = self.dir / "project", self.dir / "sparse", self.dir / "sparse"
         self.sparse.mkdir(parents=True)
         self.targets, self.flags = targets, flags
         self.overlay, self.staged = None, ["holproject.toml"]
@@ -107,7 +114,8 @@ class Project:
         if tables:
             flags += ["--base-plan-deps", self.dir / "base.deps", "--base-load-index", self.dir / "base.index"]
         with staged(self.root, self.sparse, [*paths, *sources, *(self.staged if tables else [])]):
-            return json.loads(run_cli(self.planner(*flags), self.sparse))
+            env = os.environ | ({} if self.cwd == self.sparse else {"HOLBUILD_SOURCE_DIR": str(self.sparse)})
+            return json.loads(run_cli(self.planner(*flags), self.cwd, env=env))
 
     def edit(self, edits):
         """The answer to an edit, and the sources each pass asked for."""
@@ -224,6 +232,49 @@ def listed_files():
         p.write(TOP, FILES[TOP])
 
 
+def generated_source():
+    """Once a dependency's theory is built, its output replaces the file tracked at that path."""
+    maker = extra("holbuild_extra_outputs", "GenML.sml") + """val out = TextIO.openOut "GenML.sml";
+val _ = (TextIO.output (out, "structure GenML = struct val x = 2 end\\n"); TextIO.closeOut out);
+"""
+    files = {**overridden, "near/GenML.sml": "structure GenML = struct val x = 1 end\n",
+             "near/MakerScript.sml": script("Maker", body=maker)}
+    for name, libs in (("unplanned", []), ("planned", ["GenML"])):
+        p = Project("generated-" + name, {**files, SIDE: script("Side", libs=libs)})
+        run_cli([*cmd, "build", "--skip-checkpoints", "MakerTheory"], p.root)
+        p.staged += [".holconfig.toml", "near/holproject.toml"]
+        p.start()
+        assert p.plan["split_libraries"] == ["GenML"]
+        if libs:
+            p.same({TOP: script("Top", ["Middle"], ["GenML"])})
+            p.same({TOP: script("Top", ["Middle"])})
+        p.refused({SIDE: script("Side", libs=["Tool"] if libs else ["GenML"])})
+
+
+def script_signature():
+    """FooScript.sig is a library beside the theory of FooScript.sml."""
+    p = Project("script-signature", {"src/FooScript.sig": "signature FooScript = sig end\n",
+                                     "src/FooScript.sml": script("Foo")}).start()
+    p.same({TOP: script("Top", ["Middle"], ["FooScript"])}, [["src/FooScript.sig"]])
+    p.same({SIDE: script("Side", ["Foo"])}, [["src/FooScript.sml"]])
+
+
+def source_dir():
+    p = Project("source-dir", with_manifest("\n[actions.TopTheory]\ncache = false\n")).start()
+    p.same({TOP: script("Top", ["Middle", "Left"])})
+    p.cwd = p.dir
+    p.refused({TOP: script("Top", ["Middle", "Two"])})
+
+
+def undecodable_path():
+    p = Project("undecodable")
+    odd = "src/" + os.fsdecode(b"d\xe9") + "/OddScript.sml"
+    p.write(odd, script("Odd"))
+    p.start()
+    assert p.plan["slice_compatible"]  # the path is only in the load index
+    p.refused({TOP: script("Top", ["Middle", "Odd"])}, "non_utf8_plan")
+
+
 def selected_run():
     p = Project("selected", flags=("--context", "TopTheory")).start()
     p.same({LEFT: script("Left", body="(* content *)\n")})
@@ -258,11 +309,7 @@ def git_dependency():
 
 
 def overridden_dependency():
-    files = {"holproject.toml": manifest + ROOTS + '\n[dependencies.near]\ngit = "https://example.invalid/near.git"\n'
-                                                   f'rev = "{"1" * 40}"\n',
-             ".holconfig.toml": '[overrides.near]\npath = "near"\n',
-             "near/holproject.toml": '[project]\nname = "near"\n[build]\nmembers = ["."]\n',
-             "near/NearScript.sml": script("Near")}
+    files = {**overridden, "near/NearScript.sml": script("Near")}
     edit = {TOP: script("Top", ["Middle", "Near"])}
     p = Project("override", files).start()
     p.staged.append(".holconfig.toml")
@@ -375,7 +422,8 @@ def random_edits(seed):
     return check
 
 
-CASES = [parents, libraries, dropped_input, dropped_alias, listed_files, selected_run, targets, git_dependency, overridden_dependency, aliased_source, older_plan, usage,
+CASES = [parents, libraries, dropped_input, dropped_alias, listed_files, generated_source, script_signature, source_dir,
+         undecodable_path, selected_run, targets, git_dependency, overridden_dependency, aliased_source, older_plan, usage,
          *map(policy, POLICIES), *REFUSED, *map(random_edits, range(4))]
 with ThreadPoolExecutor(int(os.environ.get("HOLBUILD_TEST_JOBS", "2"))) as pool:
     runs = [pool.submit(case) for case in reversed(CASES)]

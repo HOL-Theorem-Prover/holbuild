@@ -100,15 +100,19 @@ fun write_table (output, table) write =
 
 fun install_key (tc : TC.t) = Path.file (Path.dir (#holdir tc))
 
-(* The libraries whose .sml and .sig are in different directories. *)
+(* The modules whose files the load index doesn't lead to: libraries with .sml and
+   .sig in different directories, and sources that are a theory's extra output. *)
 fun split_libraries plan =
   let
     fun collect (node, (dirs, split)) =
       let
-        val {logical_name, kind, source_path, ...} = Plan.source_of node
+        val {logical_name, kind, source_path, package_root, relative_path, ...} = Plan.source_of node
         val dir = Path.dir source_path
+        val in_package = HolbuildSourceIndex.join package_root relative_path
       in
-        if kind = HolbuildSourceIndex.TheoryScript then (dirs, split)
+        if HolbuildSourceIndex.normalize_path in_package <> HolbuildSourceIndex.normalize_path source_path
+        then (dirs, Binaryset.add (split, logical_name))
+        else if kind = HolbuildSourceIndex.TheoryScript then (dirs, split)
         else case Binarymap.peek (dirs, logical_name) of
                  NONE => (Binarymap.insert (dirs, logical_name, dir), split)
                | SOME other => (dirs, if dir = other then split else Binaryset.add (split, logical_name))

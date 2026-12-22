@@ -120,7 +120,7 @@ values.
 
 `load_index` is null if `--load-index-out` writes it to a file. `roots` has the keys of
 the records you asked for, in order. `split_libraries` names the libraries whose `.sml`
-and `.sig` are in different directories.
+and `.sig` are in different directories, and the modules that a built theory generated.
 
 A node's `descriptor` is what `run-theory --descriptor` takes. To write it to a file,
 go through its rows:
@@ -139,9 +139,10 @@ instead of positions, and so does the answer. An answer of type `fallback` means
 a full plan is needed. `man holbuild` says what the slice must contain.
 
 If the edit changes dependencies, the `reason` is `dependency_facts_changed`. Run the
-command again with the tables that the earlier plan wrote, given as `--base-load-index`
-and `--base-plan-deps`, and with `--plan-deps-delta-out`. An answer of type
-`need_sources` has the `paths` of files that the slice lacks: add them and run it again.
+command again from the root of the snapshot. Give it the tables that the earlier plan
+wrote as `--base-load-index` and `--base-plan-deps`, and add `--plan-deps-delta-out`.
+An answer of type `need_sources` has the `paths` of files that the slice lacks: add
+them and run it again.
 The answer then also has the records and nodes that are new to the plan. To apply it:
 
 1. Replace and add rows by their keys.

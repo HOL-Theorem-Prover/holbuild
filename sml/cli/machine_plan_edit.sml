@@ -76,10 +76,6 @@ struct
              NONE => false | SOME dir => Index.extra_output_root_current package dir)) packages))
       val packages_by_name = by (Project.package_name o #1)
         (map (fn package => (package, Index.source_graph_package_id package)) packages)
-      fun source_in (package, id) relative_path logical_name kind =
-        Index.restore_source package id
-          {kind = kind, logical_name = logical_name, relative_path = relative_path,
-           source_path = Index.join (Project.package_root package) relative_path}
 
       val table = PlanDeps.load {path = #plan_deps tables, key = valOf (#plan_deps_key slice), delta = #delta tables}
       val base_rows = by (#key o #keys o PlanDeps.entry) (PlanDeps.rows table)
@@ -103,9 +99,16 @@ struct
             if isSome (#timeout (valOf (base_entry key))) then Index.TheoryScript
             else if String.isSuffix ".sig" relative_path then Index.Sig else Index.Sml
         in case peek packages_by_name package of
-               SOME package => source_in package relative_path logical_name kind
+               SOME (package, id) =>
+                 Index.restore_source package id
+                   {kind = kind, logical_name = logical_name, relative_path = relative_path,
+                    source_path = Index.join (Project.package_root package) relative_path}
              | NONE => full_plan ()
         end
+
+      (* A source to edit or drop, which must be where its key says. *)
+      fun placed_source key =
+        (require (not (Binaryset.member (split_libraries, #logical_name (split_key key)))); base_source key)
 
       (* Extra inputs and outputs need the checks of a full plan. *)
       fun member (source : Index.source) sha256 (analysis as {deps = {extra_deps, extra_outputs, ...}, ...} : Deps.analysis) =
@@ -117,7 +120,7 @@ struct
             | SOME {file = {path, ...}, ...} =>
                 Option.map (fn {sha256, dependencies, ...} : edited =>
                   (require (null extra_inputs andalso null input_lines);
-                   member (base_source key) sha256 (analysis_of dependencies))) (peek edited path))
+                   member (placed_source key) sha256 (analysis_of dependencies))) (peek edited path))
         (#records slice)
 
       (* The files of a module that only the load index has.  Every package but
@@ -134,24 +137,24 @@ struct
                    (map #2 (Binarymap.listItems packages_by_name)) of
                 [found] => found
               | _ => full_plan ()
-          val files =
-            if Base.has_suffix "Theory" name
-            then [(Index.drop_suffix "Theory" base ^ "Script.sml", Index.TheoryScript)]
-            else [(base ^ ".sig", Index.Sig), (base ^ ".sml", Index.Sml)]
+          (* The source of FooScript.sml is FooTheory, never the library FooScript. *)
+          val files = List.filter (fn source => #logical_name source = name)
+            (List.mapPartial (Index.source_at (#1 package) (#2 package))
+              (if Base.has_suffix "Theory" name then [Index.drop_suffix "Theory" base ^ "Script.sml"]
+               else [base ^ ".sig", base ^ ".sml"]))
           (* A scan that finds one file of a directory finds the other, unless
              the manifest names a file itself. *)
-          val _ = require (length files = 1 orelse not (List.exists (Index.names_member (#1 package) o #1) files))
-          fun missing (rel, _) =
+          val _ = require (length files = 1 orelse not (List.exists (Index.names_member (#1 package) o #relative_path) files))
+          fun missing (source : Index.source) =
             let
-              val shown = display (Index.join (Project.package_root (#1 package)) rel)
+              val shown = display (#source_path source)
               val staged = Path.isAbsolute shown orelse String.isPrefix ".holbuild/" shown orelse
                            Binaryset.member (slice_sources, shown)
             in if staged then NONE else SOME shown end
-          val found = List.filter (fn (rel, _) => Index.discovers_file (#1 package) rel) files
+          val (found, absent) = List.partition (Index.discovers_file (#1 package) o #relative_path) files
         in
-          case List.mapPartial missing (List.filter (fn file => not (List.exists (fn other => file = other) found)) files) of
-              [] => (require (not (null found));
-                     {missing = [], sources = map (fn (rel, kind) => source_in package rel name kind) found})
+          case List.mapPartial missing absent of
+              [] => (require (not (null found)); {missing = [], sources = found})
             | names => {missing = names, sources = []}
         end
 
@@ -190,7 +193,10 @@ struct
             (List.concat (List.mapPartial (peek rows_by_name) names))
           val new = List.mapPartial (fn name =>
             if isSome (peek rows_by_name name) then NONE else Option.map (new_files name) (peek modules name)) names
-          val _ = case List.concat (map #missing new) of [] => () | files => raise NeedSources files
+          val _ = case List.concat (map #missing new) of
+                      [] => ()
+                    | files => if List.all (fn file => HolbuildStatus.replace_invalid_utf8 file = file) files
+                               then raise NeedSources files else Rows.fallback "non_utf8_plan" ""
           val added = new_members (List.concat (map #sources new))
           val members = List.foldl add members (added @ leaves)
         in if null added then members else grow seen members added end
@@ -348,7 +354,7 @@ struct
       (* Only a full plan can drop the guards of a source's inputs and links. *)
       fun drop key =
         (require (null (#paths (valOf (base_entry key))) andalso
-                  not (Binaryset.member (aliases, display (#source_path (base_source key)))));
+                  not (Binaryset.member (aliases, display (#source_path (placed_source key)))));
          PlanDeps.Dropped key)
       val dropped = map drop (List.filter (not o reached) (map #1 (Binarymap.listItems base_rows)))
     in
@@ -361,7 +367,9 @@ struct
     let
       fun full_plan () = Rows.fallback "dependency_facts_changed" path
       val project = Context.load ()
-      val _ = if null (#root_tactic_timeouts project) andalso null (Project.theory_tactic_timeouts project) andalso
+      (* Whole rows hold paths from the artifact root, where the sources must be as in a full plan. *)
+      val _ = if Path.mkCanonical (Base.project_artifact_root project) = Path.mkCanonical (#root project) andalso
+                 null (#root_tactic_timeouts project) andalso null (Project.theory_tactic_timeouts project) andalso
                  null (#entry_sources slice) andalso isSome (#roots slice) andalso
                  isSome (#load_index_key slice) andalso isSome (#plan_deps_key slice)
               then () else full_plan ()

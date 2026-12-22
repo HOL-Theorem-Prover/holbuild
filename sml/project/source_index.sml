@@ -40,6 +40,8 @@ structure HolbuildSourceIndex : sig
   val dirname: string -> string
   (* Whether the package's `members` name the file at its relative path itself. *)
   val names_member: HolbuildProject.package -> string -> bool
+  (* What discovery makes of a file at the relative path in a package with this identity. *)
+  val source_at: HolbuildProject.package -> string -> string -> source option
   (* Whether discovery of the package takes the file at its relative path, in a directory it scans. *)
   val discovers_file: HolbuildProject.package -> string -> bool
   val discover_package : (string * t) list -> HolbuildProject.package -> t
@@ -300,6 +302,15 @@ fun classify package package_id source_root artifact_root policies generated_pat
       in SOME (make_source package package_id source_root policies generated_paths Sig logical abs_path rel
                            (sig_artifacts artifact_root rel)) end
     else NONE
+  end
+
+fun source_at package package_id rel =
+  let val root = HolbuildProject.package_root package
+  in
+    classify (HolbuildProject.package_name package) package_id root (HolbuildProject.package_artifact_root package)
+      (HolbuildProject.package_action_policies package)
+      (List.concat (map HolbuildProject.generator_outputs (HolbuildProject.package_generators package)))
+      (join root rel)
   end
 
 val is_dir = HolbuildFileUtil.is_dir
