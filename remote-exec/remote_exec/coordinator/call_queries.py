@@ -159,7 +159,12 @@ COUNT_OPEN = (
 PRODUCER_WAITERS = sa.select(r.batch_id).select_from(_call).where(_active, _pending, _blocked)
 _ready_key = (_rank, r.action_ready, r.batch_id)
 CALLS_READY = (
-    sa.select(_rank.label("rank"), r.action_ready.label("ready_at"), r.batch_id.label("call_id"))
+    sa.select(
+        _rank.label("rank"),
+        r.action_ready.label("ready_at"),
+        r.batch_id.label("call_id"),
+        sa.case((_home, sa.null()), else_=_control).label("control"),
+    )
     .select_from(_call)
     .where(
         _active,

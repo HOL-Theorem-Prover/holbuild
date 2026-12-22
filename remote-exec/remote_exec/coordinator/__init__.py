@@ -1087,9 +1087,10 @@ class Coordinator:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_s
         with self.calls.waiting(
-            host.id,
+            host,
+            worker,
             kind,
-            accept_edits=accept_edits and not host.memory_short,
+            accept_edits=accept_edits,
             accept_goal_differences=accept_goal_differences,
         ) as waiter:
             while not await disconnected():
