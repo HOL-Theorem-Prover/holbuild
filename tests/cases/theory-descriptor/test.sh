@@ -622,7 +622,7 @@ assert len(after) == 2 and bounded["required_steps_ms"] == sum(after) // 1000, (
 # The second goal's successful choice ends before the first goal's choice.
 branch_text = edited_text[:edited_text.index("Theorem first")] + r"""Theorem branch_order: T /\ (T /\ T)
 Proof
-  CONJ_TAC >> FIRST [CONJ_TAC, ACCEPT_TAC TRUTH] >> NO_TAC
+  CONJ_TAC >> FIRST [CONJ_TAC, ACCEPT_TAC TRUTH] >> FAIL_TAC "last proof step"
 QED
 """
 source.write_text(branch_text)
@@ -634,6 +634,16 @@ offset = branch_text.index("ACCEPT_TAC TRUTH")
 relative_offset = offset - branch_text.index("CONJ_TAC >> FIRST")
 assert int(prefix_bounds["prefix_end"]) <= relative_offset < int(prefix_bounds["max_prefix_end"]), prefix_bounds
 assert machine_verdict(expected=1)["resume_kind"] == "failed_prefix"
+# A well-formed checkpoint header can disagree with the saved state.
+prefix_meta.write_text(prefix_meta.read_text().replace(
+    "step_count=" + prefix_bounds["step_count"] + "\n", "step_count=999\n"))
+replayed = machine_verdict("--first-changed-byte", str(len(branch_text.encode())), expected=1)
+assert replayed["timings"].get("rstdropn") == 1, replayed
+assert replayed["proof_failure"]["theorem"] == "branch_order", replayed
+assert replayed["proof_failure"]["exception"] == {
+    "origin_structure": "Tactical", "origin_function": "FAIL_TAC", "message": "last proof step"
+}, replayed
+assert "last proof step" in replayed["detail"], replayed
 bounded = machine_verdict("--first-changed-byte", str(offset), expected=1)
 assert bounded["resume_kind"] != "failed_prefix", bounded
 rows = [line.split("\t") for line in attempt.read_text().splitlines() if line.startswith("holbuild proof-execution\t")]

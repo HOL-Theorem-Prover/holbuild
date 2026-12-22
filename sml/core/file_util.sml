@@ -12,6 +12,28 @@ fun readable path = FS.access(path, [FS.A_READ]) handle OS.SysErr _ => false
 
 fun is_dir path = FS.isDir path handle OS.SysErr _ => false
 
+(* FS.fullPath, resolving each directory once.  Only a path known to be no
+   link takes the shortcut. *)
+fun full_paths () =
+  let
+    val dirs = ref (Binarymap.mkDict String.compare)
+    fun directory dir =
+      case Binarymap.peek (!dirs, dir) of
+          SOME real => real
+        | NONE => let val real = FS.fullPath dir in dirs := Binarymap.insert (!dirs, dir, real); real end
+    fun shortcut path =
+      let val {dir, file} = Path.splitDirFile path
+      in
+        if dir = "" orelse file = "" orelse file = Path.currentArc orelse file = Path.parentArc then NONE
+        else
+          let val real = Path.concat (directory dir, file)
+          in if FS.isLink real then NONE else SOME real end
+      end
+      handle OS.SysErr _ => NONE
+  in
+    fn path => case shortcut path of SOME real => real | NONE => FS.fullPath path
+  end
+
 fun missing_entry (OS.SysErr (_, SOME err)) = err = Posix.Error.noent
   | missing_entry _ = false
 

@@ -45,8 +45,10 @@ default
 command is used.
 Options of a command follow its name.
 This page lists every command and option;
-the README in the holbuild repository covers the manifest format and the
-behaviour behind them in more depth.
+the pages in
+.I docs/
+of the holbuild repository cover the manifest, the file formats and the
+behaviour behind them.
 .
 .SH COMMANDS
 .TP
@@ -94,8 +96,6 @@ which holbuild's own runtime consumes and which it rejects where it can
 detect them (Linux).
 holbuild itself passes
 .B \-\-holstate
-and
-.B \-\-noconfig
 to HOL.
 Targets are built without proof steps, as heap targets are: no step timeout
 applies, and theories built by
@@ -141,7 +141,7 @@ fail instead of building locally.
 .RE
 .TP
 .B plan \-\-json \fR[\fIRUN OPTIONS\fR] [\fITARGET ...\fR]
-Write one JSON line to standard output. Plan API version 2 gives each selected
+Write one JSON line to standard output. Plan API version 3 gives each selected
 theory and SML library a record in
 .BR records .
 Each record contains its own source digest, extracted facts, declared inputs,
@@ -162,7 +162,9 @@ set to JSON null.
 The shared
 .B load_index
 contains the module and output-owner tables referenced by descriptors.
-Its rows contain pairs of string indices. A descriptor is a sequence
+Its rows contain pairs of string indices. It is JSON null when
+.B \-\-load\-index\-out
+writes the tables to a file. A descriptor is a sequence
 of rows. Decode each field as a string index, except for the fields
 following the
 .B L
@@ -617,7 +619,9 @@ Results are written to
 The event descriptor receives a JSON line with type
 .B run_need
 and the run's
-.IR key .
+.I key
+and context
+.IR name .
 When
 .BI \-\-control\-fd " M"
 is supplied, send a JSON line with type
@@ -637,6 +641,9 @@ with
 and
 .I status
 (done, cached, held, missing or failed).
+When the cause of a failure is known,
+.I failure
+names it, such as script, timeout or memory.
 .B \-\-held
 takes a file of keys to skip.
 .B \-\-fetch\-only
@@ -666,8 +673,22 @@ Run a compiled solver at a saved probe point in a fresh HOL process.
 The request names the point, the solver's content-addressed files and arguments,
 and its limits. The results file receives framed records as the solver emits
 them and ends with the call status. For fleet execution, the build record
-supplies the coordinator and the path to its header file. See the README for the request, result and
-SML entry formats.
+supplies the coordinator and the path to its header file. See
+.I docs/machine-interface.md
+in the holbuild repository for the request, result and SML entry formats.
+.TP
+.B call \fB\-\-request\fR \fIFILE\fR \fB\-\-results\-fd\fR \fIN\fR [\fB\-\-session\-checkpoints\fR \fIDIR\fR] [\fB\-\-trknl\fR]
+Write the records of a local call to the open descriptor
+.IR N ,
+followed by a record of phase times.
+.B \-\-session\-checkpoints
+opens a state that
+.B run\-theory
+saved in
+.IR DIR .
+With the global option
+.B \-\-holdir
+naming a ready toolchain in the local cache, a call needs no project.
 .TP
 .B check \fITHEORY\fR[:\fITHEOREM\fR] ...
 Build each theory if needed, read its restored Theory.dat metadata without
@@ -924,8 +945,8 @@ record to
 or to standard output.
 .IP
 Exit status: 0 built or cached; 1 proof, tactic-timeout, script or timeout
-failure; 2 out of memory; 3 input-missing, publish, toolchain, disk,
-internal or ahead-abandoned failure; 4 spec rejected.
+failure; 2 out of memory; 3 input-missing, unavailable, publish, toolchain,
+disk, internal or ahead-abandoned failure; 4 spec rejected.
 .RS
 .TP
 .BI \-\-cache\-limit\-gb " N"
@@ -971,8 +992,9 @@ theory script ran.
 As
 .BR \-\-share\-heaps ,
 but share only deps-loaded heaps and save no theorem or definition
-checkpoint: for workers whose actions come from users who don't trust each
-other.
+checkpoint, so that no script can change what other workers resume from.
+This doesn't confine the script itself: workers for users who don't trust each
+other need separate hosts and caches.
 Without either, the action saves no checkpoint, since its checkpoint tree is
 emptied after it; proof steps and their timeouts run as the spec says.
 It restores any heap the remote cache holds under the key, and releases
@@ -1103,8 +1125,12 @@ Every run's outputs are installed under
 for a toolchain theory), beside
 .I KEY
 (the run key) and
-.IR CONTEXT .
-For each run a line is printed:
+.I CONTEXT
+.RI ( PACKAGE:THEORY@INPUT\-KEY ,
+or
+.RI HOL: THEORY
+for a toolchain theory).
+For each run a line is printed, with the context without its input key:
 .IR "CONTEXT RUN\-KEY" " done|cached|failed " "CLASS|missing" .
 A target is a project theory (a logical name as
 .B build
@@ -1786,11 +1812,10 @@ leaves out of
 if that is less (at least 1 GiB).
 This bounds admission; it does not enforce resident size.
 HOL toolchain builds,
-.BR check ,
-.B run
-and
 .B repl
-reserve nothing.
+and
+.B check
+without fingerprints reserve nothing, though the theories they build do.
 .PP
 The budget is the byte count in
 .IR DIR/budget .
@@ -1953,6 +1978,14 @@ Built HOL toolchains and analysers.
 or when a remote-only build or
 .B run\-action
 stopped where a local build would go on.
+.BR plan ,
+.BR run\-theory ,
+.B run\-script
+and
+.B exec\-action
+also use 2 to 4: 2 out of memory, 3 for a failure that says nothing about the
+proof, such as an unready toolchain or an interruption, and 4 for a rejected
+request.
 .
 .SH EXAMPLES
 .nf
@@ -1966,6 +1999,8 @@ holbuild gc \-\-cache\-only \-\-retention\-days 30
 .fi
 .
 .SH SEE ALSO
-The README in the holbuild repository,
+The README and
+.I docs/
+in the holbuild repository,
 .UR https://github.com/HOL-Theorem-Prover/holbuild
 .UE .

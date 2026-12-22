@@ -8,8 +8,9 @@ val goal = String.toString (CharVector.tabulate (32768, fn _ => #"g"));
 fun row i = String.concatWith "\t"
   ([String.toString "AScript.sml", "10", "1", "later" ^ Int.toString i,
     "0", "0", "1", "FAIL_TAC", "error", goal, "0", "0", "first"]);
-val failures = List.tabulate (2200, row);
-val _ = assert (List.foldl (fn (s, n) => n + size s) 0 failures > 64 * mib) "test summary is too small";
+val failures : Status.proof_failure list =
+  List.tabulate (2200, fn i => {row = row i, declaration_line = NONE, hol_exception = NONE});
+val _ = assert (List.foldl (fn ({row, ...}, n) => n + size row) 0 failures > 64 * mib) "test summary is too small";
 val summary = {reason = "end_of_file", failures = failures, omitted = 0};
 val marked = Status.limit_scan_summary (Base.fleet_scan_row_limit true 0 (Position.fromInt Base.proof_log_footer_limit)) summary;
 val unmarked = Status.limit_scan_summary (Base.fleet_scan_row_limit false (Position.fromInt (30 * mib)) 0) summary;

@@ -4,7 +4,7 @@ structure HolbuildCliMachinePlan : sig
   type table_outputs = {load_index : string option, plan_deps : string option}
   type delta_output = {base : string option, output : string} option
   val incremental : string option -> string list -> string list -> int option -> string -> delta_output -> string
-  val render : table_outputs -> string list -> HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
+  val render : int option -> table_outputs -> string list -> HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
                (HolbuildBuildExecProofSetup.build_options * HolbuildBuildPlan.t *
                 (string, string) Binarymap.dict * HolbuildBuildPlan.t option) option -> string
 end =
@@ -109,7 +109,41 @@ fun write_table (output, table) write =
 
 fun install_key (tc : TC.t) = Path.file (Path.dir (#holdir tc))
 
-fun render_tables (outputs : table_outputs) git (encoding as {text = encode, ...} : Records.encoding)
+(* RENDER applied to the IDs of each closure, a chunk at a time.  Split on IDs
+   so overlapping traversals can reuse the same chunks even when their earlier
+   dependencies differ. *)
+fun closure_chunks size fold_with render =
+  let
+    val rendered = Array.array (size, NONE)
+    fun chunk end_id ids =
+      let
+        fun fresh () =
+          let val value = render (rev ids)
+          in Array.update (rendered, end_id, SOME (ids, value)); value end
+      in
+        case Array.sub (rendered, end_id) of
+            SOME (prior_ids, value) => if ids = prior_ids then value else fresh ()
+          | NONE => fresh ()
+      end
+    val pending = ref []
+    val count = ref 0
+    val chunks = ref []
+    fun flush id =
+      (chunks := chunk id (!pending) :: !chunks; pending := []; count := 0)
+    fun collect (id, ()) =
+      (pending := id :: !pending;
+       if id mod 64 = 0 orelse !count = 127 then flush id
+       else count := !count + 1)
+    val fold = fold_with collect
+  in
+    fn start =>
+      let
+        val () = fold start ()
+        val () = case !pending of [] => () | id :: _ => flush id
+      in rev (!chunks) before chunks := [] end
+  end
+
+fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode, ...} : Records.encoding)
                   tc project options plan theory_key keys entry_plan =
   let
     fun reject_changed_input path =
@@ -119,7 +153,7 @@ fun render_tables (outputs : table_outputs) git (encoding as {text = encode, ...
     val hol_prefix = Path.mkCanonical (#holdir tc) ^ "/"
     val config = Actions.build_config_lines_for_node options project
     val load_index =
-      SOME (Descriptor.plan_load_index {root = root, holdir = #holdir tc} plan)
+      SOME (Descriptor.plan_load_index jobs {root = root, holdir = #holdir tc} plan)
       handle HolbuildPlanRecord.Unencodable _ => NONE
     val pipeline = LocalBuild.pipeline_enabled options andalso LocalBuild.has_context_tactics tc
     val all = Plan.selected_nodes plan
@@ -189,22 +223,26 @@ fun render_tables (outputs : table_outputs) git (encoding as {text = encode, ...
           HolbuildSourceIndex.TheoryScript => "theory"
         | HolbuildSourceIndex.Sml => "sml"
         | HolbuildSourceIndex.Sig => "sig"
+    (* A generator runs when a source is hashed, so workers get the hashes instead. *)
+    val source_hashes = Vector.fromList (map (Plan.source_hash plan) all)
+    fun source_hash node = Vector.sub (source_hashes, Plan.plan_node_id plan node)
     fun record node : Records.source =
       let
         val {inputs, ...} = Actions.planned_theory_inputs plan node
+        val template = Plan.action_template plan config theory_key node
+        val input_lines = Plan.action_extra_input_lines plan node
+        val {input_key, self_input_key} = Plan.action_keys_from_template template
+          {inputs = input_lines, source_hash = source_hash node, input_key_of = fn key => Binarymap.find (keys, key)}
       in
         {key = Plan.key node, kind = kind node, facts = node_facts node,
          extra_inputs = List.mapPartial (fn {from, ...} => file from (Plan.snapshot_input_hash plan from)) inputs,
          edges = map Plan.key (Plan.direct_project_deps plan node),
-         template = Plan.action_template plan config theory_key node,
-         input_lines = Plan.action_extra_input_lines plan node,
-         input_key = Plan.input_key_for keys node,
-         self_input_key = Plan.self_input_key plan config theory_key node}
+         template = template, input_lines = input_lines, input_key = input_key, self_input_key = self_input_key}
       end
-    val records = Vector.fromList (map record all)
+    val records = Vector.fromList (Proof.parallel_map jobs (fn () => record) all)
     val node_policy = Actions.checkpoint_policy_for_node options project
     val plan_deps =
-      SOME (PlanDeps.from_plan {root = root, holdir = #holdir tc, plan = plan,
+      SOME (PlanDeps.from_plan {jobs = jobs, root = root, holdir = #holdir tc, plan = plan, source_hash = source_hash,
         source = fn node => Vector.sub (records, Plan.plan_node_id plan node),
         timeout = Cache.timeout_text o Proof.tactic_timeout o node_policy,
         trace = Proof.trknl_enabled o node_policy})
@@ -214,7 +252,8 @@ fun render_tables (outputs : table_outputs) git (encoding as {text = encode, ...
           (SOME {key, ...}, SOME (_, checkout)) =>
             if PlanDeps.portable_git git then
               let val describe = Descriptor.from_plan
-                    {project = project, plan = plan, tc = tc, toolchain_key = theory_key, load_index_key = key, keys = keys}
+                    {project = project, plan = plan, tc = tc, toolchain_key = theory_key, load_index_key = key, keys = keys,
+                     source_hash = source_hash}
               in fn (node, deps_key, preloads, timeouts, policy) =>
                 case checkout node of
                     NONE => NONE
@@ -225,24 +264,24 @@ fun render_tables (outputs : table_outputs) git (encoding as {text = encode, ...
             else (fn _ => NONE)
         | _ => (fn _ => NONE)
     fun dependency node =
-      (Proof.dependency_input_line keys node,
+      (Proof.dependency_input_line keys node ^ "\n",
        if is_theory node then SOME (Descriptor.dependency_timeout_line (node_policy node) node) else NONE)
     val dependencies = Vector.fromList (map dependency all)
-    fun fold (id, (lines, timeouts, libraries)) =
-      let val (line, timeout) = Vector.sub (dependencies, id)
+    fun dependency_chunk ids =
+      let val entries = map (fn id => Vector.sub (dependencies, id)) ids
       in
-        case timeout of
-            SOME value => (line :: lines, value :: timeouts, libraries)
-          | NONE => (line :: lines, timeouts, Vector.sub (records, id) :: libraries)
+        {lines = String.concat (map #1 entries),
+         timeouts = String.concat (List.mapPartial #2 entries),
+         libraries = List.mapPartial (fn id =>
+           if isSome (#2 (Vector.sub (dependencies, id))) then NONE else SOME (Vector.sub (records, id))) ids}
       end
-    val fold_dependencies = Plan.project_dependency_fold plan fold
-    fun theory node : Records.theory =
+    fun theory dependency_chunks node : Records.theory =
       let
         val policy = node_policy node
-        val (lines, timeouts, libraries) = fold_dependencies node ([], [], [])
-        val libraries = rev libraries
+        val chunks = dependency_chunks node
+        val libraries = List.concat (map #libraries chunks)
         val preloads = Proof.preload_order_lines plan node
-        val deps_key = Proof.dependency_input_digest_for_order theory_key (rev lines) preloads
+        val deps_key = Proof.dependency_input_digest_for_chunks theory_key (map #lines chunks) preloads
         val self = #self_input_key (Vector.sub (records, Plan.plan_node_id plan node))
       in
         {key = Plan.key node, id = Plan.logical_name node,
@@ -250,7 +289,7 @@ fun render_tables (outputs : table_outputs) git (encoding as {text = encode, ...
          input_key = Plan.input_key_for keys node,
          self_key = Records.self_key self (map (Records.library_line o #self_input_key) libraries),
          deps_key = deps_key,
-         descriptor = descriptor (node, deps_key, preloads, Descriptor.dependency_timeout_key (rev timeouts), policy),
+         descriptor = descriptor (node, deps_key, preloads, Descriptor.dependency_timeout_key (map #timeouts chunks), policy),
          preloads = preloads, libraries = map #key libraries,
          run_contract = Descriptor.run_contract policy, target = Binaryset.member (targets, Plan.key node),
          edges = direct node,
@@ -259,6 +298,8 @@ fun render_tables (outputs : table_outputs) git (encoding as {text = encode, ...
          proof_timeout = Proof.tactic_timeout policy, require_trace = Proof.trknl_enabled policy,
          extra_outputs = map relative (Base.source_extra_output_declarations plan node)}
       end
+    fun batch_theory () =
+      theory (closure_chunks (length all) (Plan.project_dependency_fold plan) dependency_chunk)
     val ids = map Plan.logical_name theories
     val _ =
       if length ids = length (Base.unique_strings ids) then ()
@@ -312,7 +353,8 @@ fun render_tables (outputs : table_outputs) git (encoding as {text = encode, ...
       let fun rows entries = Schema.array (map (fn (name, row) => Schema.array (map encode [name, row])) entries)
       in Schema.object [Schema.field "key" (encode key), Schema.field "modules" (rows modules),
                         Schema.field "owners" (rows owners)] end
-    val nodes = map (Records.theory encoding o theory) theories
+    val nodes = map (Records.theory encoding) (Proof.parallel_map jobs batch_theory theories)
+    val _ = List.app (ignore o Plan.source_hash plan) all
     val _ = if generator_runs () = runs_before_render then ()
             else raise Options.Error "a generator ran while rendering the machine plan"
     val _ = Option.app reject_changed_input (Plan.changed_input plan)
@@ -326,11 +368,12 @@ fun render_tables (outputs : table_outputs) git (encoding as {text = encode, ...
      Schema.field "entry_sources" (Schema.array (map (Records.facts encoding) extra_entries)),
      Schema.field "guards" (Schema.array (map (fn (path, reason) => Records.guard encode {path = path, reason = reason})
                                              (Binarymap.listItems guards))),
-     Schema.field "load_index" (Schema.nullable load_table load_index)] @
+     Schema.field "load_index"
+       (Schema.nullable load_table (if isSome (#load_index outputs) then NONE else load_index))] @
     table_keys (Option.map #key load_index) (Option.map PlanDeps.key deps_table)
   end
 
-fun render (outputs : table_outputs) request tc theories project exact_key planned =
+fun render jobs (outputs : table_outputs) request tc theories project exact_key planned =
   let
     val resolution = HolbuildCliProjectContext.resolution_for_toolchain tc
     val {git, rev} = hol_pin resolution project
@@ -358,7 +401,7 @@ fun render (outputs : table_outputs) request tc theories project exact_key plann
               table_keys (SOME (HolbuildHash.string_sha256 index_text)) (SOME (PlanDeps.key empty_deps))
             end
         | SOME (options, plan, keys, entry_plan) =>
-            render_tables outputs git encoding tc project options plan theory_key keys entry_plan
+            render_tables (HolbuildCliProjectContext.effective_jobs project jobs) outputs git encoding tc project options plan theory_key keys entry_plan
     val fields =
       [JSON.json_string_field "minimum_version" HolbuildVersion.version,
         Schema.field "request" (strings request),
@@ -547,37 +590,9 @@ fun dependency_chunks (boundary : (string, Records.ancestor) Binarymap.dict)
                     SOME keys => map (lookup ids) keys
                   | NONE => invalid ("missing ordered edges for " ^ HolbuildHash.quote key)
             in Array.update (adjacency, id, SOME edges); edges end
-    val joined = Array.array (Vector.length entries, ([], ""))
-    fun bytes end_id ids =
-      let val (prior_ids, prior_chunk) = Array.sub (joined, end_id)
-      in
-        if ids = prior_ids then prior_chunk
-        else
-          let val chunk = String.concat (List.foldl (fn (id, acc) => Vector.sub (lines, id) :: acc) [] ids)
-          in Array.update (joined, end_id, (ids, chunk)); chunk end
-      end
-    (* Split on IDs so overlapping traversals can reuse the same byte chunks
-       even when their earlier dependencies differ. *)
-    val pending = ref []
-    val count = ref 0
-    val chunks = ref []
-    fun flush id =
-      (chunks := bytes id (!pending) :: !chunks; pending := []; count := 0)
-    fun collect (id, ()) =
-      (pending := id :: !pending;
-       if id mod 64 = 0 orelse !count = 127 then flush id
-       else count := !count + 1)
-    val fold = Plan.closure_fold (Vector.length entries) successors collect
-    fun collect_chunks key =
-      let
-        val () = fold (successors (lookup ids key)) ()
-        val () = case !pending of [] => () | id :: _ => flush id
-        val result = rev (!chunks)
-      in
-        chunks := [];
-        result
-      end
-  in collect_chunks end
+    val chunks = closure_chunks (Vector.length entries) (Plan.closure_fold (Vector.length entries) successors)
+      (fn ids => String.concat (map (fn id => Vector.sub (lines, id)) ids))
+  in chunks o successors o lookup ids end
 
 fun refresh_nodes jobs theory_key boundary base_libraries updated rows nodes =
   let

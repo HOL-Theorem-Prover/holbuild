@@ -4,7 +4,7 @@ structure HolbuildTheoryDescriptor : sig
     policy : HolbuildBuildExecProofSetup.checkpoint_policy, resolve : string option -> t}
   exception Invalid of string
   type load_index = {key : string, modules : (string * string) list, owners : (string * string) list}
-  val plan_load_index : {root : string, holdir : string} -> HolbuildBuildPlan.t -> load_index
+  val plan_load_index : int -> {root : string, holdir : string} -> HolbuildBuildPlan.t -> load_index
   val load_index_key : t -> string
   val extra_output_paths : t -> string list
   val version : int
@@ -17,12 +17,14 @@ structure HolbuildTheoryDescriptor : sig
   val dependency_context : t -> {toolchain_key : string, preloads : string list, plan_deps_key : string option}
   val rekey : {input_key : string, deps_key : string, source_sha256 : string} -> string -> string
   val dependency_timeout_line : HolbuildBuildExecProofSetup.checkpoint_policy -> HolbuildBuildPlan.node -> string
+  val timeout_line : string -> string -> string
   val dependency_timeout_key : string list -> string
   val dependency_timeouts : t -> string
   val run_contract : HolbuildBuildExecProofSetup.checkpoint_policy -> string
   val install_dependencies_first : HolbuildBuildPlan.t -> HolbuildBuildPlan.node -> bool
   val from_plan : {project : HolbuildProject.t, plan : HolbuildBuildPlan.t, tc : HolbuildToolchain.t,
-                   toolchain_key : string, load_index_key : string, keys : (string, string) Binarymap.dict} ->
+                   toolchain_key : string, load_index_key : string, keys : (string, string) Binarymap.dict,
+                   source_hash : HolbuildBuildPlan.node -> string} ->
     {node : HolbuildBuildPlan.node, deps_key : string, preloads : string list, dependency_timeouts : string,
      plan_deps_key : string option,
      policy : HolbuildBuildExecProofSetup.checkpoint_policy} -> string option
@@ -93,11 +95,14 @@ struct
 
   fun run_contract policy = Hash.string_sha256 (HolbuildKVCodec.render (run_contract_lines policy))
 
+  (* With its newline, so that joined lines hash as the lines do. *)
+  fun timeout_line key timeout = String.concat [key, " ", timeout, "\n"]
+
   fun dependency_timeout_line policy node =
-    Plan.key node ^ " " ^ Cache.timeout_text (Proof.tactic_timeout policy)
+    timeout_line (Plan.key node) (Cache.timeout_text (Proof.tactic_timeout policy))
 
   fun dependency_timeout_key lines =
-    Hash.string_sha256 (HolbuildKVCodec.render ("holbuild-dependency-timeouts-v1" :: lines))
+    HolbuildToolchain.hash_chunks ("holbuild-dependency-timeouts-v1\n" :: lines)
 
   fun portable path =
     path <> "" andalso Path.mkCanonical path = path andalso not (Path.isAbsolute path) andalso
@@ -112,23 +117,36 @@ struct
 
   fun encode_path_with follow {root, holdir} =
     let
-      val physical_holdir = physical_path holdir
-      fun beneath base path =
-        let val rel = Path.mkRelative {path = Path.mkCanonical path, relativeTo = base}
-        in if portable rel orelse rel = "." then SOME rel else NONE end
+      fun beneath base =
+        let
+          val base = Path.mkCanonical base
+          val prefix = if base = "/" then base else base ^ "/"
+        in
+          fn path =>
+            if path = base then SOME "."
+            else if String.isPrefix prefix path then SOME (String.extract (path, size prefix, NONE)) else NONE
+        end
+      val beneath_holdir = beneath holdir
+      val beneath_physical_holdir = beneath (physical_path holdir)
+      val beneath_root = beneath root
       fun encode path =
-        case beneath holdir path of
-            SOME rel => SOME (holdir_prefix ^ rel)
-          | NONE =>
-              (case beneath physical_holdir (follow path) of
-                   SOME rel => SOME (holdir_prefix ^ rel)
-                 | NONE =>
-                     (case beneath root path of
-                          SOME rel => if is_toolchain_path rel then NONE else SOME rel
-                        | NONE => NONE))
+        let val lexical = Path.mkCanonical path
+        in
+          case beneath_holdir lexical of
+              SOME rel => SOME (holdir_prefix ^ rel)
+            | NONE =>
+                (case beneath_physical_holdir (Path.mkCanonical (follow path)) of
+                     SOME rel => SOME (holdir_prefix ^ rel)
+                   | NONE =>
+                       (case beneath_root lexical of
+                            SOME rel => if is_toolchain_path rel then NONE else SOME rel
+                          | NONE => NONE))
+        end
     in encode end
 
-  fun encode_path paths = encode_path_with physical_path paths
+  fun encode_path paths =
+    let val full_path = HolbuildFileUtil.full_paths ()
+    in encode_path_with (fn path => full_path path handle OS.SysErr _ => path) paths end
   fun encode_output_path paths = encode_path_with (fn path => path) paths
 
   fun resolve_path {root, holdir} value =
@@ -172,7 +190,7 @@ struct
     handle IO.Io _ => bad "load index is unavailable"
          | OS.SysErr _ => bad "load index is unavailable"
 
-  fun plan_load_index (paths as {root, ...}) plan : load_index =
+  fun plan_load_index jobs (paths as {root, ...}) plan : load_index =
     let
       val nodes = Plan.universe_nodes plan
       val names = Binaryset.listItems (Binaryset.addList (Binaryset.empty String.compare, map Base.logical_name nodes))
@@ -181,19 +199,22 @@ struct
           (Record.check_text name, Record.line "L" ("" :: map Record.check_text
             [Base.root_relative root stem, Int.toString tier, package, dir, file])))
           (Cache.plan_load_stem plan name)
-      val encode = encode_path paths
-      val encode_output = encode_output_path paths
-      fun owner (node, acc) =
-        if HolbuildNames.is_theory_source (Plan.source_of node) then
-          let
-            val row =
-              case (encode (Base.source_file node), encode_output (Plan.extra_output_path node ".")) of
-                  (SOME script, SOME dir) => Record.line "O" ("" :: map Record.check_text [script, dir])
-                | _ => "X\n"
-          in Binarymap.insert (acc, Base.extra_output_owner_key (Base.extra_output_owner node), row) end
-        else acc
-      val modules = List.mapPartial entry names
-      val owners = Binarymap.listItems (List.foldl owner (Binarymap.mkDict String.compare) nodes)
+      fun owner () =
+        let
+          val encode = encode_path paths
+          val encode_output = encode_output_path paths
+        in
+          fn node =>
+            (Base.extra_output_owner_key (Base.extra_output_owner node),
+             case (encode (Base.source_file node), encode_output (Plan.extra_output_path node ".")) of
+                 (SOME script, SOME dir) => Record.line "O" ("" :: map Record.check_text [script, dir])
+               | _ => "X\n")
+        end
+      val modules = List.mapPartial (fn row => row) (Proof.parallel_map jobs (fn () => entry) names)
+      val owners = Proof.parallel_map jobs owner
+        (List.filter (HolbuildNames.is_theory_source o Plan.source_of) nodes)
+      val owners = Binarymap.listItems
+        (List.foldl (fn ((key, row), acc) => Binarymap.insert (acc, key, row)) (Binarymap.mkDict String.compare) owners)
       val key = Hash.string_sha256 (index_text modules owners)
     in {key = key, modules = modules, owners = owners} end
 
@@ -246,7 +267,7 @@ struct
          "E\n"])
     end handle Nonportable => NONE | Record.Unencodable _ => NONE
 
-  fun from_plan {project, plan, tc, toolchain_key, load_index_key, keys} =
+  fun from_plan {project, plan, tc, toolchain_key, load_index_key, keys, source_hash} =
     let
       val root = Base.project_artifact_root project
       val exact_toolchain = Base.exact_toolchain_key tc
@@ -257,7 +278,7 @@ struct
           render {root = root, holdir = #holdir tc, checkout = #root project,
                   action = Actions.theory_action_from_planned_inputs root plan keys toolchain_key deps_key node,
                   toolchain_key = toolchain_key, exact_toolchain = exact_toolchain, heap_runtime = heap_runtime,
-                  source_sha256 = Plan.source_hash plan node, install_dependencies_first = install_dependencies_first plan node,
+                  source_sha256 = source_hash node, install_dependencies_first = install_dependencies_first plan node,
                   preload_order_lines = preloads, dependency_timeouts = dependency_timeouts,
                   load_index_key = load_index_key, plan_deps_key = plan_deps_key, policy = policy,
                   input_hash = Plan.snapshot_input_hash plan,

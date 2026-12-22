@@ -1,0 +1,449 @@
+# Machine interface
+
+This page is for programs that call holbuild: editors, build services and proof
+tools. `man holbuild` lists the options of each command.
+
+- [Exit statuses](#exit-statuses)
+- [JSON events of a build](#json-events-of-a-build)
+- [Plans](#plans)
+- [Running one theory](#running-one-theory)
+- [Probe points](#probe-points)
+- [Calling a solver](#calling-a-solver)
+- [Command records](#command-records)
+- [Checking a checkout from Python](#checking-a-checkout-from-python)
+
+`holbuild --version --json` prints the release and the versions of the plan
+(`machine_plan`) and of some internal formats. All formats grow: ignore events and
+fields you don't know.
+
+## Exit statuses
+
+| Status | Meaning |
+|---|---|
+| 0 | success |
+| 1 | a failure: a proof, the command line, the project, or an interrupt |
+| 75 | with `--remote-only` or `buildhol --restore-only`: something would have to be built here |
+
+These commands differ:
+
+| Command | Statuses |
+|---|---|
+| `check` | 0 if there is nothing to report, 1 if there is |
+| `cancel-batch` | 75 if the coordinator didn't confirm it |
+| `plan` | 3 if the HOL toolchain isn't ready, 4 if the request is wrong |
+| `run-theory`, `run-script` | 1 the proof or script failed, 2 out of memory, 3 try again or interrupted, 4 the request is wrong |
+| `run-action` | 0 [even if scripts failed](remote-builds.md#results), 75 if the coordinator couldn't finish |
+| `exec-action` | [its own](worker-formats.md#exit-statuses) |
+| `call` | 0 only if the solver returned |
+| `run`, `repl` | 1 for any failure, whatever HOL's own status was |
+
+## JSON events of a build
+
+`holbuild --json build` prints one JSON object per line on standard output. `check`
+takes `--json` too. Most other commands refuse it, as do `--dry-run`, `--watch`,
+`--trace-steps` and `--repl-on-failure`.
+
+| `event` | When | Fields |
+|---|---|---|
+| `node_started` | a theory or module starts | the node's |
+| `node_finished` | it is done | the node's, `outcome`, `finished`, `total`, and `built_remotely` if true |
+| `node_failed` | it failed | the node's, `failure`, `debug_artifacts` |
+| `node_skipped` | something it needs failed | the node's, `reason` |
+| `waiting_for_memory` | it waits for [memory](building.md#sharing-a-machines-memory) | the node's, `detail` |
+| `message` | other output, including that of remote builds | `stream`, `message` |
+| `error` | the command failed | `message`, `failure`, `debug_artifacts` |
+| `build_finished` | the end of a successful build | `elapsed_ms`, `total`, `built`, `from_cache`, `unchanged`, `from_remote` |
+| `check_finished` | the end of `check` | `ok` |
+
+- The node's fields are `key`, `target`, `package`, `source` (relative to the
+  package) and `source_path` (absolute). `package` and `source` may be missing.
+- `outcome` is `built`, `is up to date` or `restored from cache`.
+- `debug_artifacts` has the path of a `log`.
+- `from_cache` counts all theories restored from a cache, and `from_remote` those of
+  them that this build copied from the remote cache.
+
+### Failures
+
+`failure` always has a `kind`:
+
+- in local builds `proof_failure`, `tactic_timeout`, `termination_failure`,
+  `parse_error`, `type_error`, `child_failure`, `internal` or `unknown`
+- from a worker also [its classes](worker-formats.md#exit-statuses)
+
+It may have `theorem`, `source_file`, `source_line`, `plan_position`,
+`input_goal_count` and `top_goal_preview_bytes`. `top_goal_truncated` says that the
+goal was cut.
+
+With [`--scan-failures`](proofs.md#finding-more-than-one-failure) there is also an
+event `proof_failure` for each failure, as soon as it is found:
+
+| Field | Meaning |
+|---|---|
+| `source_file`, `source_line`, `source_column` | where it failed |
+| `theorem`, `declaration_line`, `declaration_start` | in which theorem, and where that starts |
+| `tactic`, `tactic_start`, `tactic_end` | the step |
+| `error`, `goal_log` | HOL's message, and the goals |
+| `exception` | `origin_structure`, `origin_function` and `message`, if HOL gave them |
+| `assumed` | failed theorems that were assumed |
+| `timestamp_us`, `elapsed_us` | when it was found, and after how long |
+
+Lines count from 1, and `_start` and `_end` are byte offsets. The final `failure` has
+the same rows in `additional_failures`, why the scan ended in `scan_stop`, and how many
+rows were left out in `additional_failures_omitted`. In a remote build each event also has
+`batch_id`, `input_key` and `attempt_token`.
+
+## Plans
+
+```sh
+holbuild plan --json MyTheory > plan.json
+```
+
+A plan lists the theories a build would involve, with their sources, dependencies
+and keys. It builds nothing, and HOL must have been built already (`buildhol`). The
+manual page describes its parts. Projects with
+[generators in the manifest](manifest.md#generated-sources) can't be planned this way.
+
+`api_version` is 3. To make a plan smaller, its tables refer to two arrays by
+position, counting from 0: `strings`, and `lists`, whose rows are positions in
+`strings`. The parts `request`, `config_environment` and `toolchain` have ordinary
+values.
+
+| Value | How to read it |
+|---|---|
+| text in `nodes`, `records`, `entry_sources`, `guards`, `load_index` | a position in `strings` |
+| an ordered list of texts there | a position in `lists` |
+| an edge of a node | a position in `nodes` |
+| the edges of a record | a position in `lists`; the texts are keys of records |
+| `facts.dependencies` of a source | an array of positions in `lists` |
+| an entry of `action.deps` | a position in `strings` for a dependency from outside, or two for the key and name of a record |
+
+`load_index` is null if `--load-index-out` writes it to a file.
+
+A node's `descriptor` is what `run-theory --descriptor` takes. To write it to a file,
+go through its rows:
+
+1. Look up the first element in `strings`.
+2. In a row that starts with `L`, look up each other element in `lists` and join that
+   list's texts with byte `0x02`. In any other row, look them up in `strings`.
+3. Join the fields of the row, the first included, with byte `0x01`, and add a
+   newline.
+
+### After an edit
+
+`plan --json --base-slice FILE` plans again from part of an earlier plan and the files
+that changed, which is quicker in a large project. The slice has expanded texts
+instead of positions, and so does the answer. An answer of type `fallback` means that
+a full plan is needed. `man holbuild` says what the slice must contain.
+
+## Running one theory
+
+`run-theory` runs a single theory from a plan and reports on a file descriptor of your
+choice:
+
+```sh
+holbuild run-theory --target MyTheory --input-key KEY --event-fd 3 3> events.jsonl
+```
+
+`KEY` is the theory's input key in the current plan. The theories it depends on must be in
+the project or the local cache. It never uses the network.
+
+Events have a `type`:
+
+| `type` | Meaning |
+|---|---|
+| `deps_loaded` | the dependencies are loaded |
+| `verdict` | whether the script passes |
+| `outputs` | the theory is stored and can be used |
+| `failed` | the run ended without storing it |
+| `proof_failure`, `point_ready` | from a scan, as in a build |
+| `outline_ready` | the theory can be loaded by its children before its proofs are checked |
+| `abandoned` | it was cancelled, or was started before its parents were ready and can't go on; `why` says which |
+| `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs. In `timings`, `rstmodrejn` counts the saved states refused for a missing or changed theory module |
+| `cone_index` | the index asked for with `--write-cone-index` is ready |
+| `modules_need` | [theory modules](#sharing-theory-modules) that the cache lacks |
+| `tool_cache_need`, `tool_cache_written` | files that you can keep elsewhere |
+
+**Wait for `outputs` before using the theory.** A passing `verdict` can still be
+followed by `failed`.
+
+A `verdict` has:
+
+| Field | Meaning |
+|---|---|
+| `ok` | whether it passed |
+| `failure` | null, `proof`, `tactic_timeout`, `timeout`, `memory`, `rejected`, `disk`, `publish` or `infra` |
+| `failure_kind` | only if `failure` is `proof`: `parse_error`, `type_error`, `termination_failure`, `proof_failure`, `child_failure` or `unknown`, as in [Failures](#failures) |
+| `detail` | a message |
+| `proof_failure` | the failed proof, with the fields above; texts over 256 KiB are cut |
+| `probe_points` | [handles](#probe-points) |
+| `resume_kind` | where it started: `deps`, `failed_prefix`, `context` or `probe` |
+| `hol_started_at_ms`, `hol_start_ms`, `replay_ms`, `proof_exec_us`, `required_steps_ms`, `timings` | times; null if HOL didn't run |
+
+`outputs` has `input_key`, `manifest_sha256`, `cutoff` with the digests of the outputs,
+`wall_ms`, `export_ms` and `peak_rss_mb`. `failed` has `kind`, `detail`, `missing` and
+`memory_cause`.
+
+### Editing a theory again and again
+
+- `--session-checkpoints DIR` keeps states in `DIR` for the next run. After a failure,
+  wait for `failed` before you start it, because states may still be written after the
+  `verdict`.
+- `--probes-may-follow` keeps the states of failed steps and puts their handles in the
+  verdict.
+- `--edit-base-sha SHA256` names the script you ran last, to resume from its states.
+  If they don't fit, the script runs from the start.
+- `--first-changed-byte N` says where the edit begins. `required_steps_ms` then counts
+  the steps after it. An offset beyond the end is refused.
+- `--descriptor FILE --cone-index PATH --holdir PATH` runs a script in a directory that
+  has only the script and its declared inputs. The index comes from an earlier full
+  run with `--write-cone-index`.
+- `--probe-point HANDLE --probe-script FILE` runs a script in a saved proof state.
+  Its output goes to standard error, and the verdict names the state in
+  `restored_probe_point`. If the state no longer fits, the status is 4 and the script
+  doesn't run. Give the same `--tool-cache-dir` and `--scratch-input`
+  as before.
+
+With `--control-fd`, you can also send lines to a run, for example `{"type":"cancel"}`.
+`run-script` runs a script in a theory's context and has its own events. `man holbuild`
+describes both.
+
+### Sharing theory modules
+
+HOL loads a theory faster from a module, a ready-made file in the cache. `run-theory`
+reads modules and writes none. If some are missing when it's about to load the
+theory's parents, it sends one `modules_need` event and goes on without them. The event
+has the cache's module `store`, the `key` and `name` of each missing module, the run's
+`holdir` and a `list` file. It may leave out a theory that is reached only through a
+library.
+
+After the run, write them in the same directory:
+
+```sh
+holbuild --holdir PATH write-modules --list FILE --event-fd 3 3> modules.jsonl
+```
+
+A `modules_written` event names each new file and its key. One call writes up to a
+limit. Keep the directory and HOL until it ends: if a file it needs is gone, it may
+write nothing, and the exit status is still 0. A key means the same module on every
+machine with exactly the same HOL at the same path, so you can copy the files between
+them.
+
+## Probe points
+
+`build --probes-may-follow` marks the targets, for a program that wants to try tactics
+where a proof failed or has a gap. For each failed step and each `cheat` it prints a
+**handle** on standard output:
+
+```text
+holbuild probe-point	theory=My	decl=my_theorem	decl_start=1042	…
+```
+
+After those words come `key=value` fields, separated by tabs:
+
+| Field | Meaning |
+|---|---|
+| `theory`, `decl`, `decl_start` | the theory's name without `Theory`, the declaration, and its byte offset in the script |
+| `path`, `span`, `visit` | the step, its range in the tactic's text, and which time it ran, from 1 |
+| `kind` | `failed`, `hole` (a `cheat`), `continuation`, `step` or `scan-failed` |
+| `goals`, `goal` | how many goals the step works on, and the first, with `\n`, `\t`, `\r` and `\\` escaped, up to 64 KiB |
+| `file`, `deps`, `runtime`, `family`, `action`, `attempt`, `lease` | which build it belongs to; `lease` only on a fleet |
+| `point`, `gen`, `state` | the point, its saved state, and `saved` or `none` |
+| `note` | more about where the state is |
+
+Keep the line as it is, since commands take the whole of it. The build's log has the
+handles too, between `holbuild probe-points:` and `holbuild probe-points-end`.
+
+- A `cheat` that is a step has a saved state each time it runs. One inside a larger
+  tactic has a handle without a state.
+- If a step fails inside `TRY` or a choice, there can also be a `continuation` handle for
+  the tactic around it.
+- `call` doesn't take a `continuation` handle.
+- A handle can be printed while its state is still being saved. `call` waits for it.
+- There are none for proofs inside `local`, or for `store_thm` and `prove`.
+- A marked build runs every proof. A theory from a cache runs none and has no handles.
+
+Marking is refused with `--no-checkpoint-saves`, `--skip-proof-steps`, `--trknl`,
+`--attach` and `--detach`, and for `impure` targets. In a remote build,
+holbuild fails if it can't get the handles of a marked target; it doesn't build it
+here. States stay in the
+[checkpoint store](proofs.md#sharing-between-checkouts) until it is cleaned.
+
+With `--scan-failures` and `--json`, an event `point_ready` gives the `handle` of each
+failure as soon as its state can be used, and its `failure_index`, counted from 0. The
+handles of failures after the first have the kind `scan-failed` and are only for `call`.
+
+## Calling a solver
+
+`holbuild call` starts HOL in a saved proof state and runs a compiled SML function
+there. Run it in the project that printed the handle:
+
+```sh
+holbuild call --request request.txt --results results.txt
+```
+
+For a handle from a fleet, add `--build-record FILE` with the build's
+[command record](#command-records), which names the coordinator and its credentials, or
+`--remote-exec URL`. The credentials file may hold only `header` lines. The fleet takes the files from the remote cache. A program that
+makes many calls can use the [HTTP protocol](../remote-exec/CALLS.md) directly.
+
+### Request
+
+The first line is `holbuild-call-request-v1`. Each other line is `KEY=VALUE`:
+
+| Key | Value |
+|---|---|
+| `invocation` | an identifier of your choice, repeated in the results |
+| `handle` | the whole handle |
+| `file`, `deps` | the same as in the handle, or as `checked-file` and `checked-deps` below |
+| `entry` | the function, as `Structure.function` |
+| `arguments` | SHA-256 of the text to pass to it |
+| `module`, `data` | `SHA256 NAME`, once for each file. They are put in `files/NAME`, and modules are loaded in this order |
+| `producer-module`, `producer-data` | `RUN_KEY OUTPUT NAME`: the same, for an output of `run-action` |
+| `cores` | how many cores it may use, 1 by default |
+| `limits` | a text of its own |
+| `wall` | seconds it may take, waiting included |
+| `checkout` | needed on a fleet for points of a scan |
+
+Files are named by content. Put them in the local cache as `blobs/SHA256`, or for a
+fleet in the remote cache. Names are single path components, all different.
+
+A handle without a saved state makes holbuild run the script up to that point first.
+Instead of a handle, you can name places in a script that a marked build has run:
+
+| Key | Value |
+|---|---|
+| `location` | `end`, `before BYTE`, `hole START PATH SPAN VISIT` or `step START PATH SPAN VISIT`, see [the protocol](../remote-exec/CALLS.md#submit) |
+| `action`, `attempt` | `input_key` and `proof_lease` from `local_actions[].action` in the build's command record |
+| `checked-file`, `checked-deps` | `file` and `deps` from `proof_source` there |
+| `statement` | SHA-256 of a term to prove instead |
+| `placeholders` | `true` to skip the earlier proofs |
+
+Only `before` can be repeated, in increasing order, and only `before` can be used
+with `statement` or `placeholders`. A location needs the build's cache entry, so it
+doesn't work after `--no-cache`.
+
+### The function
+
+It has the type `HolbuildCall.input -> unit`, from `sml/call_runtime.sml`:
+
+```sml
+type goal = {goal : Abbrev.goal, focused : bool}
+type result = {checked : bool, text : string}
+type input =
+  {goals : goal list, statement : Abbrev.goal, arguments : string,
+   emit : result -> unit}
+```
+
+- `focused` marks the goals that the step works on.
+- `emit` returns once the result is safely stored. Use `checked = true` only for a result
+  that the function has verified.
+- `HolbuildCall.cores ()` and `HolbuildCall.limits ()` return what the request said.
+- At a point of a scan, `HolbuildCall.scan_provenance ()` returns the theorems that were
+  assumed or skipped.
+
+Compile it against the same HOL. With `PolyML.SaveState.saveDependentModule`, list the
+base state's identifier from `PolyML.SaveState.showHierarchyWithIds ()` as a dependency
+with an empty path, so that its terms have the same type as HOL's.
+
+### Results
+
+The results file is a sequence of frames. Each is a line `TAG LENGTH`, then exactly
+`LENGTH` bytes:
+
+| Tag | Contents |
+|---|---|
+| `invocation` | the request's; always first |
+| `candidate`, `checked` | a result. At a point of a scan, it is JSON with `text` and `provenance` |
+| `saved` | the handle of a state saved on the way |
+| `replay-us` | microseconds spent getting to the point |
+| `refused` | an earlier theorem whose proof failed on the way |
+| `status` | how it ended; always last in a results file |
+
+| Status | Meaning |
+|---|---|
+| `completed` | the function returned |
+| `cancelled`, `interrupted`, `limit` | stopped by SIGTERM, by SIGINT, or after `wall` seconds |
+| `memory-refused` | not enough memory |
+| `unavailable WHY` | the state is gone or can't be used |
+| `stale` | the theory was checked again since the scan |
+| `refused NAME` | a theorem before the point failed |
+| `failed WHY` | the function raised an exception, or HOL ended |
+
+If you stop a call, it still writes what it has, for up to two seconds, and the status.
+A second call that uses the same results file fails.
+
+### From a program that starts calls
+
+These options work only for local calls:
+
+- `--results-fd N`, instead of `--results`, writes the frames to the open descriptor
+  `N`, 3 or above, and makes it non-blocking. After `status` comes a last frame
+  `phases`, a JSON list like `client_phases` in a [command record](#command-records).
+  The call writes a command record only if `HOLBUILD_COMMAND_RECORD` asks for one.
+- With `--results-fd`, `emit` returns once the result is written whole, so a slow reader
+  holds the function up. After a cancel or the `wall` limit, the reader has two seconds
+  to take a waiting frame. Then the call ends without its last frames, and its exit
+  status isn't 0.
+- `--session-checkpoints DIR` finds the state in the directory where
+  `run-theory --session-checkpoints DIR` saved it.
+- The global option `--holdir PATH` names a toolchain that is ready in the local cache.
+  The call then needs no project. Add `--trknl` if that toolchain traces proofs.
+
+## Command records
+
+Every build leaves a JSON file in `.holbuild/commands/`, and `call` leaves one in
+`RESULTS.command.json`. To choose the file yourself, set `HOLBUILD_COMMAND_RECORD`, and
+set `HOLBUILD_COMMAND_RECORD_PID` to the process ID that holbuild will have. Commands
+that holbuild starts don't match that and leave the file alone.
+
+| Field | Contents |
+|---|---|
+| `schema`, `version` | `holbuild-command-v1`, and holbuild's version |
+| `kind` | `call`, if it isn't a build |
+| `started_at_ms`, `ended_at_ms`, `exit_code` | the command |
+| `local_outcomes` | how many theories were `built`, `restored_local`, `restored_remote`, `up_to_date` |
+| `local_hol_starts` | how often HOL was started here |
+| `failures`, `first_failure_at_ms` | up to 20, with `theory`, `kind`, `theorem`, `line`, `error` |
+| `plans` | what changed since the last build in this checkout: `changed_sources`, `newly_observed_sources`, and for each changed source the number of `affected_theories_in_plan`; `source_hashes_complete` is false if a source's hash wasn't known |
+| `client_phases` | steps of the command, with start and end |
+| `local_actions` | marked theories, for `location` requests |
+| `fleet_submissions`, `fleet_follows`, `fleet_batches` | batches: when they were accepted, when they were followed, and their numbers |
+| `fleet_actions` | what the coordinator said about each action, with the worker's timings |
+| `fleet_history_complete` | false after a remote build, since retries can be missing |
+| `resubmit_shadow` | whether [the quick way](remote-builds.md#checking-one-theory-quickly) was used: `state` is `submitted`, or `declined` with a `reason`; `fast_ms` is the time it took to prepare |
+| `call_coordinator`, `call_curl_config` | for `call --build-record` |
+| `call_id`, `call_cursor` | a call on a fleet, to continue with the HTTP protocol |
+
+The times of a worker's phases overlap, so their sum isn't the time that passed.
+
+## Checking a checkout from Python
+
+A marked build of one theory keeps a record of all it depended on. A program can check
+in its own process that nothing but the script has changed since, without starting
+holbuild:
+
+```sh
+pip install ./python
+```
+
+```python
+from pathlib import Path
+from holbuild_checkout import validate_checkout
+
+record = validate_checkout(
+    Path("."),
+    script=Path("src/MyScript.sml"),
+    executable=Path("/usr/local/bin/holbuild"),
+    argv=["build", "--probes-may-follow", "MyTheory"],
+)
+```
+
+Give the exact arguments of that build. The result is `None` if something changed or
+can't be verified, for example because `poly` is a wrapper script. Then build as usual.
+Otherwise the record can go into an
+[edit check](../remote-exec/CALLS.md#edit-check-receipts), for which the module has
+`edit_check_request` and `validate_edit_check_result`.
+
+There is no record after `--no-cache`. As with
+[the plan record](caches.md#the-plan-record), files added by hand to a pinned
+dependency go unnoticed. The script's own dependencies aren't checked either.
