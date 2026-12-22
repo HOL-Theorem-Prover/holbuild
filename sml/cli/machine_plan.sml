@@ -223,22 +223,26 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
           HolbuildSourceIndex.TheoryScript => "theory"
         | HolbuildSourceIndex.Sml => "sml"
         | HolbuildSourceIndex.Sig => "sig"
+    (* A generator runs when a source is hashed, so workers get the hashes instead. *)
+    val source_hashes = Vector.fromList (map (Plan.source_hash plan) all)
+    fun source_hash node = Vector.sub (source_hashes, Plan.plan_node_id plan node)
     fun record node : Records.source =
       let
         val {inputs, ...} = Actions.planned_theory_inputs plan node
+        val template = Plan.action_template plan config theory_key node
+        val input_lines = Plan.action_extra_input_lines plan node
+        val {input_key, self_input_key} = Plan.action_keys_from_template template
+          {inputs = input_lines, source_hash = source_hash node, input_key_of = fn key => Binarymap.find (keys, key)}
       in
         {key = Plan.key node, kind = kind node, facts = node_facts node,
          extra_inputs = List.mapPartial (fn {from, ...} => file from (Plan.snapshot_input_hash plan from)) inputs,
          edges = map Plan.key (Plan.direct_project_deps plan node),
-         template = Plan.action_template plan config theory_key node,
-         input_lines = Plan.action_extra_input_lines plan node,
-         input_key = Plan.input_key_for keys node,
-         self_input_key = Plan.self_input_key plan config theory_key node}
+         template = template, input_lines = input_lines, input_key = input_key, self_input_key = self_input_key}
       end
     val records = Vector.fromList (Proof.parallel_map jobs (fn () => record) all)
     val node_policy = Actions.checkpoint_policy_for_node options project
     val plan_deps =
-      SOME (PlanDeps.from_plan {jobs = jobs, root = root, holdir = #holdir tc, plan = plan,
+      SOME (PlanDeps.from_plan {jobs = jobs, root = root, holdir = #holdir tc, plan = plan, source_hash = source_hash,
         source = fn node => Vector.sub (records, Plan.plan_node_id plan node),
         timeout = Cache.timeout_text o Proof.tactic_timeout o node_policy,
         trace = Proof.trknl_enabled o node_policy})
@@ -248,7 +252,8 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
           (SOME {key, ...}, SOME (_, checkout)) =>
             if PlanDeps.portable_git git then
               let val describe = Descriptor.from_plan
-                    {project = project, plan = plan, tc = tc, toolchain_key = theory_key, load_index_key = key, keys = keys}
+                    {project = project, plan = plan, tc = tc, toolchain_key = theory_key, load_index_key = key, keys = keys,
+                     source_hash = source_hash}
               in fn (node, deps_key, preloads, timeouts, policy) =>
                 case checkout node of
                     NONE => NONE
@@ -349,6 +354,7 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
       in Schema.object [Schema.field "key" (encode key), Schema.field "modules" (rows modules),
                         Schema.field "owners" (rows owners)] end
     val nodes = map (Records.theory encoding) (Proof.parallel_map jobs batch_theory theories)
+    val _ = List.app (ignore o Plan.source_hash plan) all
     val _ = if generator_runs () = runs_before_render then ()
             else raise Options.Error "a generator ran while rendering the machine plan"
     val _ = Option.app reject_changed_input (Plan.changed_input plan)
