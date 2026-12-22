@@ -222,6 +222,15 @@ val blob = {sha256 = digest, size = Int.toString (size text)};
 fun seed node manifest = RC.write_text (stored node "ac" theory_ac) (RC.metadata_text manifest [blob]);
 fun manifest_at node = #manifest (RC.metadata_manifest (HolbuildFileUtil.read_text (stored node "ac" theory_ac)));
 fun timed manifest = HolbuildBuildExecTheoryCache.manifest_timeout_satisfies false (SOME 10.0) manifest;
+val _ = RC.write_text (stored first "ac" theory_ac) "incomplete action metadata";
+val _ = seed second (theory_manifest "10.0");
+val _ = assert "an unreadable entry does not hide a readable replica"
+  (RC.get_action replicas theory_key = SOME (theory_manifest "10.0"));
+val _ = HolbuildFileUtil.remove_file (stored second "ac" theory_ac);
+val _ = clear first "no-cache-gets";
+val _ = assert "an entry unreadable everywhere is a miss" (RC.get_action replicas theory_key = NONE);
+val _ = assert "an entry unreadable everywhere is revalidated once"
+  (HolbuildFileUtil.read_text (control first "no-cache-gets") = theory_ac ^ "\n");
 val _ = seed first (theory_manifest "none");
 val _ = seed second (theory_manifest "none");
 val _ = seed third (theory_manifest "10.0");

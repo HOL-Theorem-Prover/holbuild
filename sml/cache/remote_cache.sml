@@ -965,7 +965,7 @@ fun metadata_text manifest blobs =
      map (fn {sha256, size} => "blob " ^ sha256 ^ " " ^ size) blobs @
      [manifest_marker ^ manifest])
 
-(* If a GET sees only unusable replicas, revalidate once in case the origin has a newer manifest. *)
+(* If a GET sees only unusable or unreadable replicas, revalidate once in case the origin has a newer manifest. *)
 fun fetch_action_using usable cache key =
   let
     val _ = Stats.manifest_read key
@@ -974,14 +974,12 @@ fun fetch_action_using usable cache key =
     val passed_over = ref false
     val parsed = ref NONE
     fun usable_body path =
-      (parsed := NONE;
-       (let
-          val action = metadata_manifest (File.read_text path)
-          val _ = parsed := SOME action
-        in
-          if usable (#manifest action) then true
-          else (passed_over := true; false)
-        end handle _ => true))
+      let val action = metadata_manifest (File.read_text path)
+      in
+        if usable (#manifest action) then (parsed := SOME action; true)
+        else (passed_over := true; false)
+      end
+      handle Error _ => (passed_over := true; false)
     val get = action_get ()
     fun again () = !passed_over andalso not (reads_revalidate ())
     fun revalidated () = Stats.retry (fn () => revalidating (fn () => fetch_action_using usable cache key))
