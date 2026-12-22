@@ -1,10 +1,12 @@
 structure HolbuildCallResults : sig
   type results
   exception ResultsBusy
+  val stop_grace : Time.time
   val write : results -> string -> string -> unit
   val can_write : results -> bool
   val with_file : {path : string, check : unit -> unit} -> (results -> 'a) -> 'a
   val descriptor : Posix.IO.file_desc -> results
+  val stop_when : results -> (unit -> bool) -> unit
 end =
 struct
 
@@ -12,19 +14,38 @@ exception ResultsBusy
 
 datatype results =
     File of {fd : Posix.IO.file_desc, offset : Position.int option ref}
-  | Descriptor of {fd : Posix.IO.file_desc, live : bool ref}
+  | Descriptor of {fd : Posix.IO.file_desc, live : bool ref, stopped : (unit -> bool) ref}
 
-fun put fd text =
+val stop_grace = Time.fromSeconds 2
+
+(* Without room in the pipe, a stopped call waits for its reader only this long. *)
+fun await_reader fd stopped =
+  let
+    val writable = OS.IO.pollOut (valOf (OS.IO.pollDesc (Posix.FileSys.fdToIOD fd)))
+    val until = ref NONE
+  in
+    fn () =>
+      (ignore (OS.IO.poll ([writable], SOME (Time.fromMilliseconds 20)));
+       case !until of
+           SOME at => if Time.>= (Time.now (), at) then raise Fail "the call results were not read" else ()
+         | NONE => if !stopped () then until := SOME (Time.+ (Time.now (), stop_grace)) else ())
+  end
+
+fun put fd wait text =
   let
     fun write_slice slice =
       if Word8VectorSlice.length slice = 0 then ()
       else
         let
           val count = Int.min (Word8VectorSlice.length slice, HolbuildBoundedOutput.max_write)
-          val written = Posix.IO.writeVec (fd, Word8VectorSlice.subslice (slice, 0, SOME count))
+          val written =
+            SOME (Posix.IO.writeVec (fd, Word8VectorSlice.subslice (slice, 0, SOME count)))
+            handle e as OS.SysErr (_, SOME error) => if error = Posix.Error.again then NONE else raise e
         in
-          if written = 0 then raise Fail "could not write call results"
-          else write_slice (Word8VectorSlice.subslice (slice, written, NONE))
+          case written of
+              NONE => (wait (); write_slice slice)
+            | SOME 0 => raise Fail "could not write call results"
+            | SOME count => write_slice (Word8VectorSlice.subslice (slice, count, NONE))
         end
   in write_slice (Word8VectorSlice.full (Byte.stringToBytes text)) end
 
@@ -33,9 +54,11 @@ fun write results tag text =
   in
     case results of
         File {fd, offset} =>
-          let val start = valOf (!offset)
+          let
+            val start = valOf (!offset)
+            val put = put fd (fn () => raise Fail "could not write call results")
           in
-            (put fd header; put fd text; Posix.IO.fsync fd;
+            (put header; put text; Posix.IO.fsync fd;
              offset := SOME (Position.+ (start, Position.fromInt (size header + size text))))
             handle e =>
               (offset := NONE;
@@ -44,14 +67,23 @@ fun write results tag text =
                offset := SOME start;
                raise e)
           end
-      | Descriptor {fd, live} =>
-          (put fd header; put fd text) handle e => (live := false; raise e)
+      | Descriptor {fd, live, stopped} =>
+          let val put = put fd (await_reader fd stopped)
+          in (put header; put text) handle e => (live := false; raise e) end
   end
 
 fun can_write (File {offset, ...}) = isSome (!offset)
   | can_write (Descriptor {live, ...}) = !live
 
-fun descriptor fd = Descriptor {fd = fd, live = ref true}
+fun descriptor fd =
+  let val (flags, _) = Posix.IO.getfl fd
+  in
+    Posix.IO.setfl (fd, Posix.IO.O.flags [flags, Posix.IO.O.nonblock]);
+    Descriptor {fd = fd, live = ref true, stopped = ref (fn () => false)}
+  end
+
+fun stop_when (File _) _ = ()
+  | stop_when (Descriptor {stopped, ...}) stop = stopped := stop
 
 fun with_file {path, check} use =
   let

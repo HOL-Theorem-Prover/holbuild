@@ -691,10 +691,12 @@ paths must be regular files. The call creates the results file if needed.
 A program that starts local calls itself can pass these options.
 
 - `--results-fd N` replaces `--results`. The call writes the same frames to
-  the open descriptor `N`, which must be 3 or above. `emit` returns once its
-  record is written whole, so a slow reader holds the solver back. After
-  `status` a last `phases` frame holds the `client_phases` list a command
-  record has. A command record is written only if
+  the open descriptor `N`, which must be 3 or above, and makes it non-blocking.
+  `emit` returns once its record is written whole, so a slow reader holds the
+  solver back. After a cancel or the wall limit, the reader has two seconds to
+  take a waiting record. Then the call ends without its last records and exits
+  nonzero. After `status` a last `phases` frame holds the `client_phases` list a
+  command record has. A command record is written only if
   `HOLBUILD_COMMAND_RECORD` asks for one.
 - `--session-checkpoints DIR` finds the point in the directory that
   `run-theory --session-checkpoints DIR` saved it to.

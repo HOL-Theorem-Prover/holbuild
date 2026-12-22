@@ -899,8 +899,10 @@ no_project.mkdir()
 
 
 @contextmanager
-def descriptor_call(mode: str) -> Iterator[tuple[subprocess.Popen[bytes], BinaryIO]]:
-    write_request(failed, mode)
+def descriptor_call(
+    mode: str, *options: str
+) -> Iterator[tuple[subprocess.Popen[bytes], BinaryIO]]:
+    write_request(failed, mode, *options)
     results.unlink(missing_ok=True)
     record.unlink(missing_ok=True)
     reader, writer = os.pipe()
@@ -945,13 +947,17 @@ assert last == "phases" and {phase["name"] for phase in json.loads(timings)} >= 
 }, timings
 assert not results.exists() and not record.exists()
 
-with descriptor_call("flood") as (child, stream):
 
+def wait_for_flood(process: subprocess.Popen[bytes], stream: BinaryIO) -> None:
     def flooded() -> bool:
         queued = fcntl.ioctl(stream, termios.FIONREAD, bytes(4))
         return unpack("i", queued)[0] > 4096
 
-    wait_until(flooded, child, root / "call.log")
+    wait_until(flooded, process, root / "call.log")
+
+
+with descriptor_call("flood") as (child, stream):
+    wait_for_flood(child, stream)
     child.send_signal(signal.SIGTERM)
     *captured, (last, _) = read_frames(stream)
     assert child.wait(timeout=10) != 0
@@ -967,14 +973,56 @@ with descriptor_call("two") as (child, stream):
     stream.close()
     assert child.wait(timeout=30) == 1, (root / "call.log").read_text()
 
-for options, message in (
-    (("--results-fd", "1"), "must not be a standard stream"),
-    (("--results-fd", "99"), "is not open"),
-    (("--results-fd", "3", "--results", str(results)), "usage: holbuild call"),
-    (("--results-fd", "3", "--remote-exec", "http://localhost"), "only for local calls"),
+# A reader that stops reading can't keep a call past its limit or a cancel.
+with descriptor_call("flood", "wall=5") as (child, stream):
+    wait_for_flood(child, stream)
+    assert child.wait(timeout=15) == 1, (root / "call.log").read_text()
+    assert read_frames(stream, partial=True) == [("invocation", "test"), candidate]
+with descriptor_call("flood") as (child, stream):
+    wait_for_flood(child, stream)
+    child.send_signal(signal.SIGTERM)
+    assert child.wait(timeout=10) == 1, (root / "call.log").read_text()
+with descriptor_call("flood") as (child, stream):
+    wait_for_flood(child, stream)
+    stream.close()
+    assert child.wait(timeout=10) == 1, (root / "call.log").read_text()
+
+write_request(failed, "once")
+saved_request = request.read_bytes()
+for prefix in (
+    (*supervisor[:-1], str(request)),
+    ("/usr/bin/env", f"HOLBUILD_TIMING_LOG={request}"),
+):
+    with results.open("wb") as sink:
+        refused = subprocess.run(
+            [
+                *(*prefix, binary, "call", "--request", str(request)),
+                *("--results-fd", str(sink.fileno())),
+            ],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            pass_fds=(sink.fileno(),),
+        )
+    assert refused.returncode != 0 and "must be separate" in refused.stderr, refused
+    assert request.read_bytes() == saved_request
+
+fleet = ("--remote-exec", "http://localhost")
+for driver_options, options, message in (
+    ((), ("--results-fd", "1"), "must not be a standard stream"),
+    ((), ("--results-fd", "99"), "is not open"),
+    ((), ("--results-fd", "3", "--results", str(results)), "usage: holbuild call"),
+    ((), ("--results-fd", "3", *fleet), "only for local calls"),
+    (
+        ("--holdir", str(holdir)),
+        ("--results", str(results), *fleet),
+        "only for local calls",
+    ),
 ):
     refused = subprocess.run(
-        [binary, "call", "--request", str(request), *options],
+        [binary, *driver_options, "call", "--request", str(request), *options],
         cwd=project,
         capture_output=True,
         text=True,

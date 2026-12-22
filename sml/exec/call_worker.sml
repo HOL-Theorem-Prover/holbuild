@@ -37,7 +37,7 @@ fun ending_text Completed = "completed"
   | ending_text Stale = "stale"
   | ending_text (Refused name) = "refused " ^ name
 
-val stop_grace = Time.fromSeconds 2
+val stop_grace = HolbuildCallResults.stop_grace
 val poll = Time.fromMilliseconds 20
 
 fun finally f cleanup =
@@ -46,8 +46,6 @@ fun finally f cleanup =
 fun phase name start finish =
   HolbuildToolchain.append_timing
     (HolbuildToolchain.phase_line {name = name, status = "ok", start = start, finish = finish})
-
-val write = HolbuildCallResults.write
 
 fun require_running stop =
   case stop () of NONE => () | SOME ending => raise Ended ending
@@ -406,7 +404,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
       in prepare dir run_in end
   in finally run (fn () => HolbuildRemoveTree.remove_untrusted scratch) end
 
-fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver can_write =
+fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect can_write =
   let
     val started = Time.now ()
     val deadline = Option.map (fn wall => Time.+ (started, wall)) (#wall request)
@@ -429,6 +427,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
             if Option.getOpt (Option.map (fn f => #lost f ()) fleet, false) then SOME Cancelled
             else Option.mapPartial (fn t => if Time.>= (Time.now (), t) then SOME Limit else NONE) deadline
     fun check () = require_running stop
+    val deliver = connect (isSome o stop)
     val reported = ref false
     fun report ending = (reported := true; deliver "status" (ending_text ending))
     fun classify (Ended ending) = ending
@@ -540,9 +539,10 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) deliver 
   in finally (fn () => run () handle e => report_error e) restore_signals end
 
 fun run toolchain request results =
-  execute toolchain NONE request NONE (write results) (fn () => HolbuildCallResults.can_write results)
+  let fun connect stop = (HolbuildCallResults.stop_when results stop; HolbuildCallResults.write results)
+  in execute toolchain NONE request NONE connect (fn () => HolbuildCallResults.can_write results) end
 
 fun run_fleet toolchain spec request (fleet : fleet) =
-  execute toolchain (SOME spec) request (SOME fleet) (#emit fleet) (not o #lost fleet)
+  execute toolchain (SOME spec) request (SOME fleet) (fn _ => #emit fleet) (not o #lost fleet)
 
 end

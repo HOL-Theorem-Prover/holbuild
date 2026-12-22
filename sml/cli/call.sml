@@ -1,6 +1,6 @@
 structure HolbuildCliCall : sig
   val selects : string list -> bool
-  val run : ((unit -> unit) -> HolbuildToolchain.t) -> string option -> string list -> unit
+  val run : bool -> ((unit -> unit) -> HolbuildToolchain.t) -> string option -> string list -> unit
 end =
 struct
 
@@ -17,6 +17,23 @@ fun aliases (first, second) =
   output_name first = output_name second orelse
   (OS.FileSys.compare (OS.FileSys.fileId first, OS.FileSys.fileId second) = EQUAL
    handle OS.SysErr _ => false)
+
+fun aliases_any files path = List.exists (fn file => aliases (file, path)) files
+
+fun check_record files path =
+  if aliases_any files path
+  then raise Error "the call command record must be separate from the call inputs and results"
+  else ()
+
+fun check_timing files path =
+  if aliases_any files path
+  then raise Error "the call timing log must be separate from the call inputs, results, and command record"
+  else
+    (if Posix.FileSys.ST.isReg (Posix.FileSys.stat path) then ()
+     else raise Error "the call timing log must be a regular file")
+    handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then () else raise e
+
+fun optional file = Option.getOpt (Option.map (fn path => [path]) file, [])
 
 fun append_timing path entries =
   let
@@ -52,6 +69,8 @@ fun run_to_descriptor run_local override request_path fd =
     val results_fd = Posix.FileSys.wordToFD (SysWord.fromInt fd)
     val _ = Posix.IO.setfd (results_fd, Posix.IO.FD.cloexec)
     val _ = Signal.signal (Posix.Signal.pipe, Signal.SIG_IGN)
+    val _ = Option.app (check_record [request_path]) override
+    val _ = Option.app (check_timing (request_path :: optional override)) (HolbuildToolchain.timing_log_path ())
     val _ = HolbuildCommandSummary.command_kind := SOME "call"
     val _ = HolbuildCommandSummary.destination := override
     val results = HolbuildCallResults.descriptor results_fd
@@ -66,26 +85,14 @@ fun run_to_file run_local override request_path results_path {url, build_record}
     val destination = HolbuildCommandSummary.destination
     val record_path = Option.getOpt (override, results_path ^ ".command.json")
     val config_path = ref NONE
-    fun aliases_config path = Option.getOpt (Option.map (fn file => aliases (file, path)) (!config_path), false)
-    fun aliases_call_file path = aliases (request_path, path) orelse aliases (results_path, path) orelse
-                                 Option.getOpt (Option.map (fn file => aliases (file, path)) build_record, false)
-    fun check_destination () =
-      if aliases_call_file record_path orelse aliases_config record_path
-      then raise Error "the call command record must be separate from the call inputs and results"
-      else ()
-    fun check_timing path =
-      if aliases_call_file path orelse aliases (record_path, path) orelse aliases_config path
-      then raise Error "the call timing log must be separate from the call inputs, results, and command record"
-      else
-        (if Posix.FileSys.ST.isReg (Posix.FileSys.stat path) then ()
-         else raise Error "the call timing log must be a regular file")
-        handle e as OS.SysErr (_, SOME code) => if code = Posix.Error.noent then () else raise e
+    fun inputs () = request_path :: optional build_record @ optional (!config_path)
+    fun check_destination () = check_record (results_path :: inputs ()) record_path
     fun check_outputs () =
-      if aliases (request_path, results_path) orelse
-         Option.getOpt (Option.map (fn file => aliases (file, results_path)) build_record, false) orelse
-         aliases_config results_path
+      if aliases_any (inputs ()) results_path
       then raise Error "the call inputs and results must be separate files"
-      else (check_destination (); Option.app check_timing (HolbuildToolchain.timing_log_path ()))
+      else
+        (check_destination ();
+         Option.app (check_timing (record_path :: results_path :: inputs ())) (HolbuildToolchain.timing_log_path ()))
     val _ = check_outputs ()
     val remote = HolbuildRemoteCall.configure (fn path => (config_path := SOME path; check_outputs ()))
       {url = url, build_record = build_record}
@@ -115,7 +122,7 @@ fun run_to_file run_local override request_path results_path {url, build_record}
       before finish_record ()
   in require_completed ending end
 
-fun run toolchain override args =
+fun run names_toolchain toolchain override args =
   let
     val url = ref NONE
     val build_record = ref NONE
@@ -139,8 +146,8 @@ fun run toolchain override args =
       HolbuildCliOptions.split_options option () (HolbuildCliOptions.split_switches [("--trknl", tracing)] args)
     val _ =
       if (isSome (!url) orelse isSome (!build_record)) andalso
-         (isSome (!results_fd) orelse isSome (!session_checkpoints) orelse !tracing)
-      then raise Error "--results-fd, --session-checkpoints and --trknl are only for local calls"
+         (isSome (!results_fd) orelse isSome (!session_checkpoints) orelse names_toolchain orelse !tracing)
+      then raise Error "--results-fd, --session-checkpoints, --holdir and --trknl are only for local calls"
       else ()
     fun resolve_toolchain check_running =
       toolchain check_running handle Error msg => raise HolbuildBuildExecBase.Error msg
