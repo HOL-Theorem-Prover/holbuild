@@ -46,6 +46,9 @@ from remote_exec.coordinator import sql
 from remote_exec.coordinator.locality import edit_key, theory_key
 from remote_exec.formats import parse_batch
 
+# Keep the query budgets on one seeded fleet with the original test order.
+pytestmark = pytest.mark.serial
+
 # The shape of a gate batch: its actions, the first ROOTS of which have no parents, and each later one up to FAN
 # parents among those before it (about 85,000 edges).
 ACTIONS, ROOTS, FAN = 5000, 1500, 48
