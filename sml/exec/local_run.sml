@@ -59,18 +59,9 @@ fun run check token with_chain tc (request : Client.run_request)
           {input_key = run_key, parent = Option.map #key (#context_theory spec), outputs = map output files}
       in
         check ();
-        let
-          val entry = {key = run_key, text = text}
-          val dangling = case cached_entry () of
-              SOME (resident, files) => resident <> text andalso not (complete files)
-            | NONE => false
-        in
-          if dangling then Cache.write_action cache entry
-          else
-            case Cache.put_action cache HolbuildCacheBackend.PutIfAbsentOrSame entry of
-                HolbuildCacheBackend.Conflict msg => raise Inputs.action_failed Inputs.PublishFailure msg
-              | _ => ()
-        end
+        case Cache.put_run_action check cache {key = run_key, text = text} of
+            HolbuildCacheBackend.Conflict msg => raise Inputs.action_failed Inputs.PublishFailure msg
+          | _ => ()
       end
     fun execute output_dir =
       let

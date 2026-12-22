@@ -2254,8 +2254,9 @@ action-text
 A *run* is an SML script run in the context of a built theory: HOL started
 from the toolchain, the theory's ancestry restorable, libraries loaded, and
 the script's declared output files kept. Its result is keyed by what it
-reads, so the same run is done once. `run-action --export-only` writes and
-uploads the run spec of each target, which a worker runs with `exec-action`
+reads and can be reused while the outputs are available.
+`run-action --export-only` writes and uploads the run spec of each target,
+which a worker runs with `exec-action`
 (below); `run-action --remote-exec` also submits them and fetches their
 outputs (see "Running scripts on remote workers").
 
@@ -3303,7 +3304,8 @@ timeout and `--closure` are those of `run-action --export-only` (see
 "Exporting script runs for remote execution"), as is the run key: the
 SHA-256 of the run text, which names the toolchain, the context theory and
 its input key, the script's and support files' hashes, the loads and the
-output names, so the same run is done once. The command:
+output names. A run can execute again under the same key to recover missing
+cached outputs. The command:
 
 1. Plans the targets and computes each run's key; it reads no build output
    and builds nothing.

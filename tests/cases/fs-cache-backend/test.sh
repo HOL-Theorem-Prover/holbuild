@@ -129,6 +129,52 @@ fun check_manifest_journal () =
     let val token = valOf (token_at generation)
     in remove Drop; expect_gap token end
   end
+
+fun check_run_replacement () =
+  let
+    val cache = Backend.filesystem (join (tmp, "run-cache"))
+    val key = HolbuildHash.string_sha256 "run action"
+    val source = join (tmp, "run-output")
+    fun output bytes =
+      let
+        val _ = write_text source bytes
+        val hash = HolbuildHash.string_sha256 bytes
+        val _ = assert "could not seed the run output" (Backend.publish_blob cache {hash = hash, src = source} = Published)
+        val text = HolbuildTheoryCacheManifest.run_manifest_text
+          {input_key = key, parent = NONE, outputs = [("output", hash)]}
+      in (hash, {key = key, text = text}) end
+    val (old_hash, old) = output "first result"
+    val (_, fresh) = output "second result"
+    fun publish check entry = Backend.put_run_action check cache entry
+    fun expect_conflict entry =
+      case publish (fn () => fail "conflict attempted publication") entry of
+          Conflict _ => ()
+        | _ => fail "accepted a different complete run"
+    exception Cancel
+    fun cancel_under_lock () =
+      let
+        val path = Backend.action_lock cache key
+        val excluded =
+          case Posix.Process.fork () of
+              NONE => Posix.Process.exit
+                (if isSome (HolbuildFileLock.try_acquire_removable {path = path}) then 0w1 else 0w0)
+            | SOME pid => #2 (Posix.Process.waitpid (Posix.Process.W_CHILD pid, [])) = Posix.Process.W_EXITED
+      in
+        assert "eviction could acquire the run's publication lock" excluded;
+        raise Cancel
+      end
+  in
+    assert "could not seed a run" (publish (fn () => ()) old = Published);
+    expect_conflict fresh;
+    OS.FileSys.remove (Backend.blob_path cache old_hash);
+    ((ignore (publish cancel_under_lock fresh); fail "cancelled run was published") handle Cancel => ());
+    assert "cancel replaced the dangling run" (Backend.get_action cache key = SOME (#text old));
+    assert "cancel left a staged manifest"
+      (HolbuildFileUtil.directory_names (OS.Path.dir (Backend.action_manifest cache key)) = ["manifest"]);
+    assert "could not repair the dangling run" (publish (fn () => ()) fresh = Published);
+    expect_conflict old;
+    assert "repair did not publish the new run" (Backend.get_action cache key = SOME (#text fresh))
+  end
 end
 
 local
@@ -462,6 +508,7 @@ val _ = case HolbuildFSCacheBackend.put_action cache HolbuildCacheBackend.PutIfA
 val _ = resident_is weak;
 in
   check_manifest_journal ();
+  check_run_replacement ();
   print "filesystem cache backend tests passed\n"
 end) handle e => fail (General.exnMessage e);
 SML

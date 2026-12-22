@@ -126,6 +126,8 @@ sig
      the action publication lock. *)
   val put_action_if : (unit -> bool) -> t -> HolbuildCacheBackend.action_publish_policy ->
                       {key : string, text : string} -> HolbuildCacheBackend.publish_result
+  val put_run_action : (unit -> unit) -> t -> {key : string, text : string} ->
+    HolbuildCacheBackend.publish_result
   (* Unlinks an action lock file under action_locks_dir unless a process or one
      of this process's threads holds it; true if it did. *)
   val remove_unheld_action_lock : string -> bool

@@ -386,15 +386,17 @@ fun settle_manifest_fence cache =
        | OS.SysErr _ => HolbuildCacheBackend.ManifestUnfenced "settle-io"
        | HolbuildFileLock.Error _ => HolbuildCacheBackend.ManifestUnfenced "settle-lock"
 
-fun install_manifest cache key {old, new} =
-  (Posix.FileSys.link {old = old, new = new}; remove_file old)
-  handle OS.SysErr _ =>
+fun install_manifest check cache key {old, new} =
+  (check ();
+   if ((Posix.FileSys.link {old = old, new = new}; true) handle OS.SysErr _ => false)
+   then remove_file old
+   else
     with_manifest_mutation cache {cause = HolbuildCacheBackend.Replace, entry = HolbuildCacheBackend.Key key}
-      (fn () => rename_replace {old = old, new = new})
+      (fn () => (check (); rename_replace {old = old, new = new})))
 
 (* A worker inventory must start before the blob refresh or after the manifest
    rename, so it sees either a recent blob or the manifest's reference. *)
-fun write_action_repair cache repair {key, text} =
+fun write_action_checked check cache repair {key, text} =
   let
     val path = action_manifest cache key
     val _ = ensure_parent path
@@ -416,10 +418,12 @@ fun write_action_repair cache repair {key, text} =
     (HolbuildBoundedOutput.text (output, text);
      TextIO.closeOut output;
      with_shared_action_commit cache (fn () =>
-       (List.app (Option.app refresh o blob_token) (HolbuildKVCodec.lines text); install_manifest cache key {old = tmp, new = path})))
+       (List.app (Option.app refresh o blob_token) (HolbuildKVCodec.lines text);
+        install_manifest check cache key {old = tmp, new = path})))
     handle e => (close_output (); remove_file tmp; raise e)
   end before add_growth cache manifest_growth_bytes
 
+fun write_action_repair cache = write_action_checked (fn () => ()) cache
 fun write_action cache = write_action_repair cache (fn _ => NONE)
 
 fun entry_present path =
@@ -732,5 +736,28 @@ fun put_action_if fits cache policy {key, text} =
         | NONE => (write_action cache {key = key, text = text}; HolbuildCacheBackend.Published))
 
 fun put_action cache policy entry = put_action_if (fn () => true) cache policy entry
+
+fun put_run_action check cache (entry as {key, text}) =
+  let
+    fun publish () =
+      (write_action_checked check cache (fn _ => NONE) entry; HolbuildCacheBackend.Published)
+    val path = action_manifest cache key
+    fun dangling old =
+      let
+        val resident = TheoryManifest.run_manifest_outputs key old
+        val expected = map #1 (TheoryManifest.run_manifest_outputs key text)
+      in
+        TheoryManifest.run_outputs_named expected resident andalso
+        List.exists (not o verify_blob cache o #2) resident
+      end handle TheoryManifest.Error _ => false
+  in
+    with_action_publish_lock_wait cache key (fn () =>
+      case get_action cache key of
+          SOME old =>
+            if old = text then HolbuildCacheBackend.AlreadyPresent
+            else if dangling old then publish ()
+            else HolbuildCacheBackend.Conflict path
+        | NONE => if entry_present path then HolbuildCacheBackend.Conflict path else publish ())
+  end
 
 end

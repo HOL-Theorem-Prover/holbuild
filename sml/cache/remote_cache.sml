@@ -1038,6 +1038,22 @@ fun get_action_checked cache key =
      | ActionCorrupt => raise Unavailable ("corrupt remote action entry " ^ key)
      | ActionUnreadable => raise Unavailable ("could not read remote action entry " ^ key))
 
+type run_entry = {text : string, outputs : (string * string) list}
+
+fun decode_run_entry key names text : run_entry =
+  let
+    val outputs = HolbuildTheoryCacheManifest.run_manifest_outputs key text
+    val _ = Option.app (fn expected =>
+      if HolbuildTheoryCacheManifest.run_outputs_named expected outputs then ()
+      else raise Unavailable ("unexpected outputs in remote run entry " ^ key)) names
+  in
+    {text = text, outputs = outputs}
+  end handle HolbuildTheoryCacheManifest.Error msg =>
+    raise Unavailable ("invalid remote run entry " ^ key ^ ": " ^ msg)
+
+fun get_run_entry cache key names =
+  Option.map (decode_run_entry key names) (get_action_checked cache key)
+
 fun action_metadata cache key text =
   let
     val refs = HolbuildCacheTransfer.unique_blobs text
@@ -1097,8 +1113,11 @@ fun repair_action_replicas cache {key, text, attempts, should_replace} =
              | OS.SysErr (detail, _) => (cleanup (); warn_restore_once detail)
     end
 
-fun repair_action_replicas_required cache {key, text, attempts, matches, lost_blob, conflict, begin_repair, check_cancelled} =
+fun repair_run_action_replicas cache
+    {key, entry = {text, outputs}, attempts, lost_blob, conflict, begin_repair, check_cancelled} =
   let
+    val decode = decode_run_entry key (SOME (map #1 outputs))
+    fun matches (resident : run_entry) = #outputs resident = outputs
     val download = temp_path "action-repair-get"
     val upload = temp_path "action-repair-put"
     val get = action_get ()
@@ -1109,7 +1128,7 @@ fun repair_action_replicas_required cache {key, text, attempts, matches, lost_bl
       case traced "GET" url download (fn () => get {url = url, dst = download, timeout = stall_timeout_seconds}) of
           HolbuildHttp.Response 404 => NONE
         | HolbuildHttp.Response 200 =>
-            (SOME (#manifest (metadata_manifest (File.read_text download)))
+            (SOME (decode (#manifest (metadata_manifest (File.read_text download))))
              handle Error detail => unavailable url detail)
         | HolbuildHttp.Response code => unavailable url ("GET returned HTTP " ^ Int.toString code)
         | HolbuildHttp.Failed detail => unavailable url detail
@@ -1118,17 +1137,17 @@ fun repair_action_replicas_required cache {key, text, attempts, matches, lost_bl
           NONE => NONE
         | SOME current =>
             if matches current then NONE
-            else if lost_blob current then SOME (url, current)
+            else if lost_blob (#outputs current) then SOME (url, current)
             else (conflict (); NONE)
     fun repair url old remaining =
       if matches old then ()
       else
-        let val lost = lost_blob old
+        let val lost = lost_blob (#outputs old)
         in
           case read url of
               NONE => ()
             | SOME current =>
-                if current <> old then
+                if #text current <> #text old then
                   if remaining = 0 then unavailable url "entry kept changing"
                   else repair url current (remaining - 1)
                 else if not lost then conflict ()
@@ -1247,8 +1266,9 @@ fun put_action_using get fits cache policy {key, text} =
 val put_action_if = put_action_using get_action
 fun put_action cache policy entry = put_action_if (fn () => true) cache policy entry
 
-fun put_action_checked check cache policy entry =
-  put_action_using get_action_checked (fn () => (check (); true)) cache policy entry
+fun put_run_action check cache names entry =
+  let fun get remote key = Option.map #text (get_run_entry remote key (SOME names))
+  in put_action_using get (fn () => (check (); true)) cache HolbuildCacheBackend.PutIfAbsentOrSame entry end
 
 fun has_blob cache sha256 = Option.isSome (lookup_blob cache sha256)
 

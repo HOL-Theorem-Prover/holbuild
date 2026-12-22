@@ -832,13 +832,19 @@ combine() {
   run_action "$label" 0 --script "$runner/combine.sml" --output combined \
     --input "$first" --input "$second" "$@" hol:bool
 }
-# The stale entry's marker is still available. Both inputs must come
-# from the repaired manifest even if the marker stages before the miss.
+# A surviving blob cannot tell a consumer that it resolved the current entry.
 cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
 touch "$tmpdir/control/ac-stale-keep-$one_ac"
+combine combine-survivor "$one:marker" "$two" --remote-exec "$coordinator"
+cmp "$out/HOL/boolTheory/combined" <(printf markertwo)
+rm "$tmpdir/control/ac-stale-$one_ac" "$tmpdir/control/ac-stale-keep-$one_ac"
+
+# A concurrent repair changes the entry after the worker's first read.
+# The following miss must restage even the marker that already downloaded.
+cp "$(ac_file "$one")" "$tmpdir/control/ac-then-$one_ac"
+cp "$stale/entry" "$(ac_file "$one")"
 combine combine-pair "$one:marker" "$one:piece" --remote-exec "$coordinator"
 cmp "$out/HOL/boolTheory/combined" <(printf markerone)
-rm "$tmpdir/control/ac-stale-$one_ac" "$tmpdir/control/ac-stale-keep-$one_ac"
 
 rm "$remote_root/cas/$one_blob"
 echo 200 > "$tmpdir/control/cas-head-status-$one_blob"

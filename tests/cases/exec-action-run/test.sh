@@ -290,6 +290,25 @@ expect_exec_action run-ring-conflict 3 status=failed failure=publish
 cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
 cmp "$live_root/ac/$ac" "$tmpdir/run-live"
 
+# The checksum can be correct while the inner manifest is invalid.
+python3 - "$tmpdir/run-live" "$tmpdir/run-bad-inner" <<'PYTEST'
+from hashlib import sha256
+from pathlib import Path
+from sys import argv
+
+wrapper, marker, manifest = Path(argv[1]).read_bytes().partition(b"manifest-text-v1\n")
+invalid = manifest.replace(b"kind=run\n", b"kind=bad\n")
+old_hash = sha256(manifest).hexdigest().encode()
+new_hash = sha256(invalid).hexdigest().encode()
+Path(argv[2]).write_bytes(wrapper.replace(old_hash, new_hash) + marker + invalid)
+PYTEST
+cp "$tmpdir/run-bad-inner" "$live_root/ac/$ac"
+run_exec_action_in_worker_dir run-ring-bad-inner "$spec"
+expect_exec_action run-ring-bad-inner 3 status=failed failure=unavailable
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-bad-inner"
+cp "$tmpdir/run-live" "$live_root/ac/$ac"
+
 # Rebuilding the preferred entry's exact bytes restores its CAS blob
 # but still conflicts with the backup's different result.
 run_exec_action_in_worker_dir run "$spec"
@@ -478,6 +497,9 @@ mv "$entry" "$tmpdir/producer-entry"
 printf 'broken manifest\n' > "$entry"
 run_exec_action_in_worker_dir producer-corrupt "$consumer_spec"
 expect_exec_action producer-corrupt 3 status=failed failure=unavailable
+cp "$tmpdir/run-bad-inner" "$entry"
+run_exec_action_in_worker_dir producer-bad-inner "$consumer_spec"
+expect_exec_action producer-bad-inner 3 status=failed failure=unavailable
 mv "$tmpdir/producer-entry" "$entry"
 require_no_file "$(ac_file "$consumer_key")"
 

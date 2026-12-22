@@ -90,6 +90,7 @@ fun try_evict_action_blobs root f = HolbuildFSCacheBackend.try_evict_action_blob
 
 fun get_action root key = HolbuildFSCacheBackend.get_action (filesystem_cache root) key
 fun put_action root policy request = HolbuildFSCacheBackend.put_action (filesystem_cache root) policy request
+fun put_run_action check root request = HolbuildFSCacheBackend.put_run_action check (filesystem_cache root) request
 fun write_action root request = HolbuildFSCacheBackend.write_action (filesystem_cache root) request
 fun write_action_repair root repair request =
   HolbuildFSCacheBackend.write_action_repair (filesystem_cache root) repair request

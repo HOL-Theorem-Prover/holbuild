@@ -1542,21 +1542,13 @@ fun run_entry get_action run_key outputs =
     | SOME text =>
         let val found = TheoryCache.run_manifest_outputs run_key text
         in
-          if Storage.sort_strings (map #1 found) = Storage.sort_strings outputs then SOME (text, found) else NONE
+          if HolbuildTheoryCacheManifest.run_outputs_named outputs found then SOME (text, found) else NONE
         end
         handle Base.Error _ => NONE
 
-fun remote_run_entry remote key outputs =
-  case HolbuildRemoteCache.get_action_checked remote key of
-      NONE => NONE
-    | SOME manifest =>
-        (case run_entry (fn _ => SOME manifest) key outputs of
-             SOME entry => SOME entry
-           | NONE => raise HolbuildRemoteCache.Unavailable ("invalid remote run entry " ^ key))
-
 fun use_remote_run_entry remote key outputs retry_missing use_outputs =
   let
-    fun read () = Option.map (use_outputs o #2) (remote_run_entry remote key outputs)
+    fun read () = Option.map (use_outputs o #outputs) (HolbuildRemoteCache.get_run_entry remote key (SOME outputs))
     fun retry () = HolbuildRemoteCache.revalidating (fn () => Option.join (read ()))
   in
     case read () of

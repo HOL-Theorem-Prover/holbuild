@@ -634,7 +634,6 @@ fun stage_run_inputs check remote fetch inputs =
     Scheduling.transfer_all (fn stage => stage ())
       (map (fn blob => fn () => fetch blob) blobs @ map (fn group => fn () => producer group) (Binarymap.listItems groups))
   end
-  handle HolbuildRunInputs.Error msg => raise action_failed (InputMissing []) msg
 fun fetch_spec_text remote = fetch_spec_text_from (SOME remote)
 
 (* Restores a theory the action depends on, or the action's own entry, into

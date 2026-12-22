@@ -43,13 +43,17 @@ fun resolve_outputs check remote key =
   let
     fun fetch get =
       (check ();
-       case get key of
+       case get () of
            NONE => raise Error ("no cached producer entry " ^ key)
-         | SOME manifest => HolbuildTheoryCacheManifest.run_manifest_outputs key manifest)
+         | SOME outputs => outputs)
   in
     case remote of
-        NONE => with_lock check key (fn () => fetch (HolbuildCache.get_action (HolbuildCache.cache_root ())))
-      | SOME cache => HolbuildRemoteCache.required (fn () => fetch (HolbuildRemoteCache.get_action_checked cache))
+        NONE => with_lock check key (fn () => fetch (fn () =>
+          Option.map (HolbuildTheoryCacheManifest.run_manifest_outputs key)
+            (HolbuildCache.get_action (HolbuildCache.cache_root ()) key)))
+      | SOME cache => HolbuildRemoteCache.required (fn () =>
+          HolbuildRemoteCache.revalidating (fn () =>
+            fetch (fn () => Option.map #outputs (HolbuildRemoteCache.get_run_entry cache key NONE))))
   end
 
 end

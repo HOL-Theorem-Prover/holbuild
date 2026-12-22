@@ -792,6 +792,7 @@ fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spe
     val _ = WorkerInputs.stage_run_inputs check_cancelled remote fetch_input
       (ListPair.mapEq (fn (i, input) => (input, Path.concat (input_dir, Int.toString (i + 1))))
         (List.tabulate (length run_inputs, fn i => i), run_inputs))
+      handle HolbuildRunInputs.Error msg => raise WorkerInputs.action_failed (WorkerInputs.InputMissing []) msg
     val _ = check_cancelled ()
     val theory_deps = run_deps spec
     fun theory_stem target = Base.in_root root (#stem (theory_for theory_deps target))
@@ -993,33 +994,33 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
           let
             val _ = check_cancelled ()
             val result =
-              HolbuildRemoteCache.put_action_checked check_cancelled remote HolbuildCacheBackend.PutIfAbsentOrSame
+              HolbuildRemoteCache.put_run_action check_cancelled remote (#outputs spec)
                 {key = key, text = manifest}
           in check_cancelled (); result end
-        fun read_back () = HolbuildRemoteCache.required (fn () => RemoteClient.remote_run_entry remote key (#outputs spec))
-        fun matches text = TheoryCache.cache_manifest_outputs_equal key manifest text
+        fun read_back () = HolbuildRemoteCache.required
+          (fn () => HolbuildRemoteCache.get_run_entry remote key (SOME (#outputs spec)))
         fun no_entry () = raise WorkerInputs.ActionFailed
           (WorkerInputs.PublishFailure, "the remote cache holds no entry for the run after publishing")
         fun conflict () = raise WorkerInputs.ActionFailed
           (WorkerInputs.PublishFailure, "the remote cache holds different outputs for the run")
-        fun lost_blob text =
-          List.exists (not o HolbuildRemoteCache.blob_served_required remote)
-            (HolbuildCacheTransfer.unique_blobs text)
+        fun lost_blob files =
+          List.exists (not o HolbuildRemoteCache.blob_served_required remote o #2)
+            (Base.unique_by #2 files)
         fun confirm_repair () =
           case read_back () of
               NONE => raise HolbuildRemoteCache.Unavailable ("could not read the repaired run cache entry " ^ key)
-            | SOME (text, _) =>
-                if lost_blob text then
+            | SOME resident =>
+                if lost_blob (#outputs resident) then
                   raise HolbuildRemoteCache.Unavailable
                     ("could not replace remote run cache entry " ^ key ^ ", whose blobs the cache lost")
-                else if matches text then () else conflict ()
+                else if #outputs resident = outputs then () else conflict ()
         fun reconcile () = HolbuildRemoteCache.revalidating (fn () =>
           case read_back () of
               NONE => (ignore (HolbuildRemoteCache.required put); confirm_repair ())
             | SOME _ =>
-                (HolbuildRemoteCache.repair_action_replicas_required remote
-                   {key = key, text = manifest, attempts = 3,
-                    matches = matches, lost_blob = lost_blob, conflict = conflict, check_cancelled = check_cancelled,
+                (HolbuildRemoteCache.repair_run_action_replicas remote
+                   {key = key, entry = {text = manifest, outputs = outputs}, attempts = 3,
+                    lost_blob = lost_blob, conflict = conflict, check_cancelled = check_cancelled,
                     begin_repair = fn () =>
                       (check_cancelled ();
                        Base.warn ("replacing remote run cache entry " ^ key ^ ": the cache no longer holds all of its blobs"))};
@@ -1029,7 +1030,7 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
             HolbuildCacheBackend.Published =>
               (case read_back () of
                    NONE => no_entry ()
-                 | SOME (resident, _) => if matches resident then () else reconcile ())
+                 | SOME resident => if #outputs resident = outputs then () else reconcile ())
           | _ => reconcile ()
       end)
   in
