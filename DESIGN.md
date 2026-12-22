@@ -517,7 +517,8 @@ can run against one checkout while no build does. They plan one at a time under 
 planner lock, run each theory under its own lock and claim extra outputs under the
 registry lock. `plan --json --base-slice` reads the supplied snapshot without
 taking either project lock and requires the snapshot to stay stable while it
-runs. `run-theory` runs offline: its
+runs. With the base plan's tables it resolves the snapshot's packages for a
+dependency edit, and takes both as a full plan does. `run-theory` runs offline: its
 dependencies come from the checkout and the local cache only. The default
 job count may come from local config or CPU detection because HOL/PolyML heaps can
 be memory-heavy and path-sensitive artifact installs need conservative discipline.
