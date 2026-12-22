@@ -576,9 +576,11 @@ checked script bytes to `--edit-base-sha`. If the matching state is
 unavailable or its dependencies changed, holbuild checks the edited
 script from its dependencies. To run a script at a saved point, pass
 the handle from `verdict.probe_points` to `--probe-point` together with
-`--probe-script FILE`. The script output streams to stderr. If the saved
-state's inputs no longer match the current run, the command exits with
-status 4 before executing the probe script.
+`--probe-script FILE`. The script output streams to stderr. A successful
+probe verdict reports `restored_probe_point`, the saved generation's
+`point` and `gen` fields joined with a period. If the saved state's inputs
+no longer match the current run, the command exits with status 4 before
+executing the probe script.
 Pass the same tool cache and scratch inputs with `--tool-cache-dir`
 and `--scratch-input` when probing a run that used them.
 Edit and probe requests with late parents wait for those parents' final
