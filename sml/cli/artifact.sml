@@ -119,7 +119,7 @@ fun build_image tc cli_jobs command args =
           handle e => (observe (#plan initial); raise e)
         val _ = observe plan
       in
-        build_plan already_ran plan;
+        ignore (build_plan already_ran plan);
         HolbuildBuildExecWorkerAction.export_heap tc project plan output_path kind
       end);
     HolbuildCliGc.automatic (fn () => SOME project)
