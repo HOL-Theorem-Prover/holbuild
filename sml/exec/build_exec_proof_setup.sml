@@ -684,13 +684,15 @@ fun batches size items =
   if length items <= size then [items]
   else List.take (items, size) :: batches size (List.drop (items, size))
 
-(* PREPARE () gives each batch a function of its own, with its own scratch. *)
-fun parallel_map width prepare items =
+fun parallel_batches width process items =
   let val work = map (fn batch => (batch, ref [])) (batches 256 items)
   in
-    parallel_all width (fn (batch, results) => results := map (prepare ()) batch) work;
+    parallel_all width (fn (batch, results) => results := process batch) work;
     List.concat (map (op ! o #2) work)
   end
+
+(* PREPARE () gives each batch a function of its own, with its own scratch. *)
+fun parallel_map width prepare = parallel_batches width (fn batch => map (prepare ()) batch)
 
 (* The files a node hands its dependents, by role, plus a line for what they
    don't show.  A theory hands over its generated files, its load manifests
@@ -813,17 +815,7 @@ fun files_sha256_in_parallel root files =
       in
         rev (#2 (List.foldl add (hashes, []) files))
       end
-    fun chunks [] _ = []
-      | chunks files remaining =
-          let val n = Int.min (256, remaining)
-          in List.take (files, n) :: chunks (List.drop (files, n)) (remaining - n) end
-    val chunks = chunks files (length files)
-    val hashes = Array.array (length chunks, [])
-  in
-    parallel_all 8 (fn (i, chunk) => Array.update (hashes, i, hash_chunk chunk))
-      (ListPair.zip (List.tabulate (length chunks, fn i => i), chunks));
-    List.concat (Array.foldr op:: [] hashes)
-  end
+  in parallel_batches 8 hash_chunk files end
 
 fun output_digests project toolchain_key plan nodes =
   let

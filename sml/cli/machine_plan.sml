@@ -153,7 +153,7 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
     val hol_prefix = Path.mkCanonical (#holdir tc) ^ "/"
     val config = Actions.build_config_lines_for_node options project
     val load_index =
-      SOME (Descriptor.plan_load_index {root = root, holdir = #holdir tc} plan)
+      SOME (Descriptor.plan_load_index jobs {root = root, holdir = #holdir tc} plan)
       handle HolbuildPlanRecord.Unencodable _ => NONE
     val pipeline = LocalBuild.pipeline_enabled options andalso LocalBuild.has_context_tactics tc
     val all = Plan.selected_nodes plan
@@ -368,7 +368,8 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
      Schema.field "entry_sources" (Schema.array (map (Records.facts encoding) extra_entries)),
      Schema.field "guards" (Schema.array (map (fn (path, reason) => Records.guard encode {path = path, reason = reason})
                                              (Binarymap.listItems guards))),
-     Schema.field "load_index" (Schema.nullable load_table load_index)] @
+     Schema.field "load_index"
+       (Schema.nullable load_table (if isSome (#load_index outputs) then NONE else load_index))] @
     table_keys (Option.map #key load_index) (Option.map PlanDeps.key deps_table)
   end
 

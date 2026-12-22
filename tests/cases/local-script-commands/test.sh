@@ -38,6 +38,8 @@ val _ = TextIO.output (TextIO.stdErr, "script stderr\n");
 val _ = if OS.Process.getEnv "RUN_SCRIPT_TEST_FAIL" = SOME "1"
         then OS.Process.exit OS.Process.failure else ();
 SML
+printf 'val _ = raise Fail "broken script";\n' > broken.sml
+printf 'val _ = OS.Process.sleep (Time.fromSeconds 60);\n' > slow.sml
 cat > project.sml <<'SML'
 val _ = load "ATheory";
 val _ = print (if null (Thm.hyp (DB.fetch "A" "a_thm")) then "loaded context\n" else "bad context\n");

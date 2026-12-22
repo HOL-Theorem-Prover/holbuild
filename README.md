@@ -505,7 +505,8 @@ fields keep their JSON values.
 
 - Text fields in `nodes`, `records`, `entry_sources`, `guards` and
   `load_index` are string references. This includes both columns of a
-  module or owner row in `load_index`.
+  module or owner row in `load_index`, which is null when
+  `--load-index-out` writes it to a file.
 - An ordered list of text values in those tables is a list reference.
   Theory scheduling edges remain indices into `nodes`. Record edges are
   a list reference whose decoded strings are record keys. A source's
@@ -545,6 +546,10 @@ A verdict for a run that recorded proof executions includes `run_id`, the
 identifier of its proof-executions block in the log. With session checkpoints,
 `execution_rows` contains the corresponding step timing rows and
 `toolchain_exact` identifies the HOL toolchain used for the run.
+When a verdict's `failure` is `proof`, `failure_kind` says what went wrong:
+`parse_error`, `type_error`, `termination_failure`, `proof_failure`,
+`child_failure` or `unknown`. These are the `failure.kind` values of
+`node_failed` in `build --json`.
 When HOL identifies a failed proof declaration, the verdict includes
 `proof_failure` with the same fields as a failure-scan row. It gives the
 theorem name, its 1-based `declaration_line` and the diagnostic location.
