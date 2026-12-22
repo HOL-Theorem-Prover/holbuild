@@ -43,6 +43,17 @@ def _items(text: str) -> list[str]:
     return text.split("\x02") if text else []
 
 
+def _path_text(text: str) -> str:
+    if (
+        text.startswith("/")
+        and "//" not in text
+        and "/./" not in text
+        and not text.endswith(("/", "/."))
+    ):
+        return text
+    return str(Path(text))
+
+
 @dataclass(frozen=True)
 class CheckoutRecord:
     path: Path
@@ -146,8 +157,8 @@ class _Stamp:
         )
 
     @classmethod
-    def read(cls, path: Path, *, regular: bool = False) -> _Stamp:
-        st = path.stat()
+    def read(cls, path: Path | str, *, regular: bool = False) -> _Stamp:
+        st = os.stat(path)
         if regular and not stat.S_ISREG(st.st_mode):
             raise _Decline(f"not a regular file: {path}")
         return cls.from_stat(st)
@@ -169,7 +180,7 @@ class _Stamp:
 
 @contextmanager
 def _open_regular(
-    path: Path, *, stamp: _Stamp | None = None
+    path: Path | str, *, stamp: _Stamp | None = None
 ) -> Generator[BufferedReader, None, None]:
     with open(
         path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)
@@ -241,7 +252,7 @@ class _Invocation:
 
 @dataclass(frozen=True)
 class _File:
-    path: Path
+    path: str
     stamp: _Stamp
     racy: bool
     digest: str
@@ -255,7 +266,7 @@ class _File:
         return digest == self.digest and stamp == _Stamp.read(self.path, regular=True)
 
 
-def _readable(path: Path) -> bool:
+def _readable(path: Path | str) -> bool:
     return os.access(path, os.R_OK)
 
 
@@ -284,14 +295,15 @@ def _entry(path: Path) -> str | None:
 
 @dataclass(frozen=True)
 class _Watch:
-    path: Path
+    path: str
     stamp: _Stamp
     racy: bool
     entries: tuple[str, ...]
 
-    def matches(self, kept: set[Path]) -> bool:
+    def matches(self, kept: set[str]) -> bool:
         stamp = _Stamp.read(self.path)
-        if not self.path.is_dir():
+        directory = Path(self.path)
+        if not directory.is_dir():
             # Declaration watches on cone files are covered by their own digest.
             return self.path in kept or (
                 not self.racy and stamp.matches_recorded(self.stamp)
@@ -300,17 +312,20 @@ class _Watch:
             actual = sorted(
                 (
                     entry
-                    for path in self.path.iterdir()
+                    for path in directory.iterdir()
                     if (entry := _entry(path)) is not None
                 ),
                 key=os.fsencode,
             )
             return tuple(actual) == self.entries and stamp == _Stamp.read(self.path)
         for entry in self.entries:
-            path = self.path / entry[1:]
-            if entry[0] in "DF" and _readable(path):
+            kind = entry[0]
+            if kind not in "DFf":
+                continue
+            path = _path_text(os.path.join(self.path, entry[1:]))
+            if kind in "DF" and _readable(path):
                 return False
-            if entry[0] == "f" and path not in kept and not _readable(path):
+            if kind == "f" and path not in kept and not _readable(path):
                 return False
         return True
 
@@ -389,7 +404,7 @@ class _Record:
                 case "D", [directory, stamp, racy, entries]:
                     watches.append(
                         _Watch(
-                            Path(directory),
+                            _path_text(directory),
                             _Stamp.parse(stamp),
                             racy == "1",
                             tuple(_items(entries)),
@@ -397,7 +412,9 @@ class _Record:
                     )
                 case ("f" | "u") as kind, [file, stamp, racy, digest]:
                     (files if kind == "f" else inputs).append(
-                        _File(Path(file), _Stamp.parse(stamp), racy == "1", digest)
+                        _File(
+                            _path_text(file), _Stamp.parse(stamp), racy == "1", digest
+                        )
                     )
                 case "d", [directory, stamp, racy]:
                     input_dirs.append(
@@ -475,6 +492,7 @@ class _Record:
     def matches(self, script: Path) -> bool:
         kept = {file.path for file in self.files}
         checked_script = self.checkout.script
+        checked_path = str(checked_script)
         return (
             bool(self.invocation.poly_runtime)
             and checked_script.resolve(strict=True) == script
@@ -486,16 +504,14 @@ class _Record:
             and all(
                 watch.matches(kept)
                 for watch in self.watches
-                if watch.path != checked_script
+                if watch.path != checked_path
             )
             and all(
                 not directory.racy
                 and _Stamp.read(directory.path).matches_recorded(directory.stamp)
                 for directory in self.input_dirs
             )
-            and all(
-                file.matches() for file in self.files if file.path != checked_script
-            )
+            and all(file.matches() for file in self.files if file.path != checked_path)
             and all(file.matches() for file in self.inputs)
         )
 
