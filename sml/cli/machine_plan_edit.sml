@@ -106,9 +106,12 @@ struct
              | NONE => full_plan ()
         end
 
-      (* A source to edit or drop, which must be where its key says. *)
+      val encode = Descriptor.encode_output_path {root = root, holdir = #holdir tc}
+      (* A source to edit or drop.  It must be where the base table has it, which
+         a generated source is not, nor any source of a base from another root. *)
       fun placed_source key =
-        (require (not (Binaryset.member (split_libraries, #logical_name (split_key key)))); base_source key)
+        let val source = base_source key
+        in require (encode (#source_path source) = SOME (#source_file (valOf (base_entry key)))); source end
 
       (* Extra inputs and outputs need the checks of a full plan. *)
       fun member (source : Index.source) sha256 (analysis as {deps = {extra_deps, extra_outputs, ...}, ...} : Deps.analysis) =

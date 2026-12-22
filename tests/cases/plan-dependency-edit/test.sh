@@ -93,14 +93,17 @@ class Project:
     def planner(self, *flags):
         return [*cmd, "plan", "--json", *self.flags, *map(str, flags), *self.targets]
 
-    def full(self, name):
-        table = self.dir / f"{name}.deps"
-        plan = load_plan(run_cli(self.planner("--plan-deps-out", table, "--load-index-out", self.dir / f"{name}.index"),
-                                 self.root))
-        return plan, table.read_text()
+    def run(self, args, project, cwd):
+        env = os.environ | ({} if cwd == project else {"HOLBUILD_SOURCE_DIR": str(project)})
+        return run_cli(args, cwd, env=env)
 
-    def start(self):
-        self.plan, self.table = self.full("base")
+    def full(self, name, cwd=None):
+        table = self.dir / f"{name}.deps"
+        args = self.planner("--plan-deps-out", table, "--load-index-out", self.dir / f"{name}.index")
+        return load_plan(self.run(args, self.root, cwd or self.root)), table.read_text()
+
+    def start(self, cwd=None):
+        self.plan, self.table = self.full("base", cwd)
         return self
 
     def incremental(self, paths, sources=(), tables=True):
@@ -114,8 +117,7 @@ class Project:
         if tables:
             flags += ["--base-plan-deps", self.dir / "base.deps", "--base-load-index", self.dir / "base.index"]
         with staged(self.root, self.sparse, [*paths, *sources, *(self.staged if tables else [])]):
-            env = os.environ | ({} if self.cwd == self.sparse else {"HOLBUILD_SOURCE_DIR": str(self.sparse)})
-            return json.loads(run_cli(self.planner(*flags), self.cwd, env=env))
+            return json.loads(self.run(self.planner(*flags), self.sparse, self.cwd))
 
     def edit(self, edits):
         """The answer to an edit, and the sources each pass asked for."""
@@ -264,6 +266,17 @@ def source_dir():
     p.same({TOP: script("Top", ["Middle", "Left"])})
     p.cwd = p.dir
     p.refused({TOP: script("Top", ["Middle", "Two"])})
+    p = Project("source-dir-base")
+    p.start(cwd=p.dir)
+    p.refused({TOP: script("Top", ["Middle", "Left"])})
+
+
+def split_library():
+    split = {"src/Split.sig": library("Split")["src/Split.sig"], "src/ml/Split.sml": library("Split")["src/Split.sml"]}
+    p = Project("split-library", {**split, SIDE: script("Side", libs=["Split"])}).start()
+    assert p.plan["split_libraries"] == ["Split"]
+    p.same({"src/ml/Split.sml": library("Split", "open Tool")["src/Split.sml"]})
+    p.same({SIDE: script("Side")})
 
 
 def undecodable_path():
@@ -423,7 +436,8 @@ def random_edits(seed):
 
 
 CASES = [parents, libraries, dropped_input, dropped_alias, listed_files, generated_source, script_signature, source_dir,
-         undecodable_path, selected_run, targets, git_dependency, overridden_dependency, aliased_source, older_plan, usage,
+         split_library, undecodable_path, selected_run, targets, git_dependency, overridden_dependency, aliased_source,
+         older_plan, usage,
          *map(policy, POLICIES), *REFUSED, *map(random_edits, range(4))]
 with ThreadPoolExecutor(int(os.environ.get("HOLBUILD_TEST_JOBS", "2"))) as pool:
     runs = [pool.submit(case) for case in reversed(CASES)]
