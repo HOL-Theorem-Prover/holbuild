@@ -38,6 +38,8 @@ structure HolbuildSourceIndex : sig
        source list -> HolbuildProject.t -> string list
   val describe_source: source -> unit
   val dirname: string -> string
+  (* Whether the package's `members` name the file at its relative path itself. *)
+  val names_member: HolbuildProject.package -> string -> bool
   (* Whether discovery of the package takes the file at its relative path, in a directory it scans. *)
   val discovers_file: HolbuildProject.package -> string -> bool
   val discover_package : (string * t) list -> HolbuildProject.package -> t
@@ -579,6 +581,13 @@ fun member_contains member path =
     val prefix = if has_suffix "/" member then member else member ^ "/"
   in
     path = member orelse String.isPrefix prefix path
+  end
+
+fun names_member package rel =
+  let val root = HolbuildProject.package_root package
+  in
+    List.exists (fn member => normalize_path (HolbuildProject.abs_under root member) = normalize_path (join root rel))
+      (HolbuildProject.package_members package)
   end
 
 fun discovers_file package rel =

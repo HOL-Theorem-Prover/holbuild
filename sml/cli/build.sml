@@ -705,9 +705,9 @@ fun machine_plan_command json holdir maxheap jobs args =
             else ()
     val _ = if isSome base_slice andalso isSome plan_out then
               raise Error "plan cannot combine --base-slice with --plan-out"
-            else if isSome tables andalso run_mode then
-              raise Error "base tables do not apply to --context, --load or --stage"
             else ()
+    (* The base tables don't tell which theories a run selects. *)
+    val tables = if run_mode then NONE else tables
     val transfer = case plan_out of NONE => PlanHere | SOME path => WritePlan path
     val (options, _) = BuildOptions.split_flags flags
   in

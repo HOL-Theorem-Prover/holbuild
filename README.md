@@ -536,17 +536,17 @@ An edit that changes dependencies falls back with
 `dependency_facts_changed`. To plan it as a delta, repeat the command
 with `--base-load-index FILE` and `--base-plan-deps FILE`, the tables the
 base plan wrote, beside `--plan-deps-delta-out`. The slice also needs the
-base plan's `roots` and `split_libraries`, and the snapshot needs the
-project manifests and configuration. If the edit brings in project files the snapshot
-lacks, the answer has type `need_sources` and their `paths`. Add the
-files that exist, name all requested paths in the slice's `sources` and
-run it again. The delta then also holds the records and nodes that are
+base plan's `roots`, `split_libraries` and every `source_alias_changed`
+guard, and the snapshot needs the project manifests and configuration.
+If the edit brings in project files the snapshot lacks, the answer has
+type `need_sources` and their `paths`. Add the files that exist, name
+all requested paths in the slice's `sources` and run it again. The delta then also holds the records and nodes that are
 new to the plan. To apply it, replace and add rows by key, order them by
 a depth-first walk of the record edges from `roots`, parents first, drop
 the rows the walk doesn't reach, and take each node's scheduling edges
-from the record edges, looking through libraries. The overlay from
-`--plan-deps-delta-out` covers added and dropped rows too. Edits this
-can't plan completely still fall back.
+from the record edges, looking through libraries. The guards stay as they
+are. The overlay from `--plan-deps-delta-out` covers added and dropped
+rows too. Edits this can't plan completely still fall back.
 
 `run-theory` uses the local cache and requires the input key from the current
 `plan --json`. The matching HOL toolchain must already be ready in the cache.

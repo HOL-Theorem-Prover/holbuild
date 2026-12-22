@@ -297,8 +297,7 @@ and
 The files supplied to the planner need only include the modified sources.
 Run from the snapshot root or set it with
 .BR \-\-source\-dir .
-The sparse planner takes no project lock. Keep the snapshot stable while it
-runs.
+Keep the snapshot stable while the planner runs.
 The output has type
 .B delta
 and contains replacement
@@ -318,7 +317,31 @@ with a machine-readable
 .B reason
 and optional
 .BR path .
-On fallback, plan again from the full snapshot. Changes to dependency facts,
+.PP
+To plan an edit that fell back with
+.BR dependency_facts_changed ,
+repeat the command with
+.BI \-\-base\-load\-index " FILE"
+and
+.BI \-\-base\-plan\-deps " FILE" ,
+the tables that the base plan wrote, beside
+.BR \-\-plan\-deps\-delta\-out .
+Add the base plan's
+.BR roots ,
+.B split_libraries
+and
+.B source_alias_changed
+guards to the slice, and the project manifests and configuration to the snapshot.
+An answer of type
+.B need_sources
+lists project
+.BR paths :
+add the files that exist, name all the paths in the slice's
+.B sources
+and run it again.
+Edits that this can't plan completely still fall back.
+.PP
+On other fallbacks, plan again from the full snapshot. Changes to
 source inventory, toolchain, manifests, generator files, declared extra
 inputs, external files, symlinked source members, the pipelining switch and
 environment bindings used by dependency overrides require a full plan.

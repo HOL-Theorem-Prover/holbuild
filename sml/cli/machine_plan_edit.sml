@@ -138,6 +138,9 @@ struct
             if Base.has_suffix "Theory" name
             then [(Index.drop_suffix "Theory" base ^ "Script.sml", Index.TheoryScript)]
             else [(base ^ ".sig", Index.Sig), (base ^ ".sml", Index.Sml)]
+          (* A scan that finds one file of a directory finds the other, unless
+             the manifest names a file itself. *)
+          val _ = require (length files = 1 orelse not (List.exists (Index.names_member (#1 package) o #1) files))
           fun missing (rel, _) =
             let
               val shown = display (Index.join (Project.package_root (#1 package)) rel)
@@ -340,11 +343,18 @@ struct
                 else SOME (PlanDeps.Keys {key = key, input_key = input_key, self_input_key = self_input_key,
                                           source_hash = NONE, literal_ml_dependencies = NONE})
               end
-      val dropped = List.filter (not o reached) (map #1 (Binarymap.listItems base_rows))
+      val aliases = set (List.mapPartial (fn {path, reason} : Records.guard =>
+        if reason = "source_alias_changed" then SOME path else NONE) (#guards slice))
+      (* Only a full plan can drop the guards of a source's inputs and links. *)
+      fun drop key =
+        (require (null (#paths (valOf (base_entry key))) andalso
+                  not (Binaryset.member (aliases, display (#source_path (base_source key)))));
+         PlanDeps.Dropped key)
+      val dropped = map drop (List.filter (not o reached) (map #1 (Binarymap.listItems base_rows)))
     in
       {records = map row changed,
        nodes = Proof.parallel_map (if length theories >= 128 then jobs else 1) batch_theory theories,
-       updates = List.mapPartial update changed @ map PlanDeps.Dropped dropped}
+       updates = List.mapPartial update changed @ dropped}
     end
 
   fun plan (request as {tc, path, slice, ...}) edited =

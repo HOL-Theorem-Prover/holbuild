@@ -193,7 +193,41 @@ def libraries():
 def dropped_input():
     p = Project("dropped-input", {SIDE: script("Side", ["Reads"])}).start()
     assert any(guard["path"] == "data/input" for guard in p.plan["guards"])
-    p.same({SIDE: script("Side")})
+    p.refused({SIDE: script("Side")})
+
+
+def dropped_alias():
+    members = manifest.replace('members = ["src"]', 'members = ["src", "links/FarScript.sml"]')
+    assert members != manifest
+    p = Project("dropped-alias", {"holproject.toml": members + ROOTS, "data/far": script("Far"), SIDE: script("Side", ["Far"])})
+    (p.root / "links").mkdir()
+    (p.root / "links/FarScript.sml").symlink_to("../data/far")
+    p.start()
+    assert {guard["path"] for guard in p.plan["guards"] if guard["reason"] == "source_alias_changed"} == {
+        "links/FarScript.sml", "data/far"}
+    p.same({TOP: script("Top", ["Middle", "Left"])})
+    p.refused({SIDE: script("Side")})
+
+
+def listed_files():
+    """A scan finds these modules' files by other rules than those beside them."""
+    members = manifest.replace('members = ["src"]', 'members = ["src", "src/ex/Pruned.sml", "lib/Linked.sml", "lib/Linked.sig"]')
+    pruned = members.replace("[build]\n", '[build]\nexclude_globs = ["*/ex"]\n')
+    assert manifest != members != pruned
+    p = Project("listed", {"holproject.toml": pruned + ROOTS, "src/ex/Pruned.sig": "signature Pruned = sig end\n",
+                           "src/ex/Pruned.sml": "structure Pruned = struct end\n", "data/linked": "signature Linked = sig end\n",
+                           "lib/Linked.sml": "structure Linked = struct end\n"})
+    (p.root / "lib/Linked.sig").symlink_to("../data/linked")
+    p.start()
+    for name in ("Pruned", "Linked"):
+        p.refused({TOP: script("Top", ["Middle"], [name])})
+        p.write(TOP, FILES[TOP])
+
+
+def selected_run():
+    p = Project("selected", flags=("--context", "TopTheory")).start()
+    p.same({LEFT: script("Left", body="(* content *)\n")})
+    p.refused({TOP: script("Top", ["Middle", "Left"])})
 
 
 POLICIES = [("--skip-proof-steps",), ("--check-only",), ("--no-checkpoint-saves",), ("--probes-may-follow",),
@@ -288,7 +322,7 @@ def usage():
     base = ["--base-slice", p.dir / "slice"]
     tables = ["--base-plan-deps", p.dir / "base.deps", "--base-load-index", p.dir / "base.index"]
     delta = ["--plan-deps-delta-out", p.dir / "delta"]
-    for flags in ([*base, *tables], [*base, *delta, *tables[:2]], tables, [*base, *delta, *tables, "--load", "TopTheory"]):
+    for flags in ([*base, *tables], [*base, *delta, *tables[:2]], tables):
         run_cli(p.planner(*flags), p.root, expected=4)
     # A table of another plan is not the slice's.
     (p.dir / "base.deps").write_text(p.table + "\n")
@@ -341,7 +375,7 @@ def random_edits(seed):
     return check
 
 
-CASES = [parents, libraries, dropped_input, targets, git_dependency, overridden_dependency, aliased_source, older_plan, usage,
+CASES = [parents, libraries, dropped_input, dropped_alias, listed_files, selected_run, targets, git_dependency, overridden_dependency, aliased_source, older_plan, usage,
          *map(policy, POLICIES), *REFUSED, *map(random_edits, range(4))]
 with ThreadPoolExecutor(int(os.environ.get("HOLBUILD_TEST_JOBS", "2"))) as pool:
     runs = [pool.submit(case) for case in reversed(CASES)]

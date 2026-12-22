@@ -154,7 +154,8 @@ def slice_for(base, changes, sources=()):
         records=dirty_rows,
         boundary=boundary_rows,
         libraries=[{name: records[key][name] for name in ("key", "self_input_key")} for key in libraries - dirty],
-        guards=[guard for guard in base["guards"] if guard["path"] in changed],
+        guards=[guard for guard in base["guards"]
+                if guard["path"] in changed or guard["reason"] == "source_alias_changed"],
         entry_sources=[row for row in base["entry_sources"] if row["file"]["path"] in changed],
         split_libraries=base["split_libraries"], sources=list(sources),
         **({"roots": base["roots"]} if "roots" in base else {}),
@@ -181,12 +182,8 @@ def patched(base, delta):
                                for ordinal in ([ordinals[edge]] if edge in nodes else parents[edge])})
     for node in delta["nodes"]:
         assert node["edges"] == parents[node["key"]], node["key"]
-    kept = {entry["path"] for key in order for entry in records[key]["extra_inputs"]}
-    dropped = {entry["path"] for key in records.keys() - order.keys()
-               for entry in records[key]["extra_inputs"]} - kept
     return dict(base, records=[records[key] for key in order],
-                nodes=[dict(nodes[key], edges=parents[key]) for key in order if key in nodes],
-                guards=[guard for guard in base["guards"] if guard["path"] not in dropped])
+                nodes=[dict(nodes[key], edges=parents[key]) for key in order if key in nodes])
 
 
 def table_rows(table: str, overlay: str = ""):
