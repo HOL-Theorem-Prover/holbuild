@@ -2836,12 +2836,18 @@ fun root_package_node project node =
 fun force_target_node targets node =
   List.exists (fn target => target = HolbuildBuildPlan.logical_name node) targets
 
-fun force_node ({force, force_targets, ...} : ProofSetup.build_options) project node =
-  case force of
-      ProofSetup.ForceNone => false
-    | ProofSetup.ForceTargets => force_target_node force_targets node
-    | ProofSetup.ForceProject => root_package_node project node
-    | ProofSetup.ForceAll => true
+fun already_ran (options : ProofSetup.build_options) node =
+  Binaryset.member (#already_ran options, HolbuildBuildPlan.key node)
+
+fun force_node (options as {force, force_targets, ...} : ProofSetup.build_options) project node =
+  not (already_ran options node) andalso
+  (case force of
+       ProofSetup.ForceNone => false
+     | ProofSetup.ForceTargets => force_target_node force_targets node
+     | ProofSetup.ForceProject => root_package_node project node
+     | ProofSetup.ForceAll => true)
+
+fun always_reexecute options node = Base.always_reexecute node andalso not (already_ran options node)
 
 fun effective_tactic_timeout proof_steps node_timeout =
   if proof_steps then node_timeout else NONE
@@ -2907,7 +2913,7 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       tactic_timeout = timeout,
                       heavy_tactic_timeout = heavy_budget heavy_tactic_timeout timeout,
                       scan_failures = #scan_failures options,
-                      trace_steps = proof_steps andalso trace_steps,
+                      trace_steps = proof_steps andalso trace_steps andalso not (already_ran options node),
                       repl_on_failure = repl_on_failure,
                       trknl = trknl,
                       promote_preload = promote_preload,

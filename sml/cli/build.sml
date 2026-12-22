@@ -98,14 +98,15 @@ fun run_once mode tc cli_jobs prepared
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure, retain_debug_artifacts,
       reachability, library_warnings, emit_output_hashes, allow_cache_timeout_discrepancy,
-      promote_preload, check_only, goal_differences, probes_may_follow}, targets) =
+      promote_preload, check_only, goal_differences, probes_may_follow, late_targets}, targets) =
   let
     val project =
       case prepared of
           SOME {project, index = _, components = _} => project
         | NONE => time "project.discover" Project.load
     val resolution = Project.resolution_for_toolchain tc
-    val saves_plan_record = case mode of UsePlan _ => false | _ => true
+    (* A record is found by the targets asked for, without the late ones. *)
+    val saves_plan_record = null late_targets andalso (case mode of UsePlan _ => false | _ => true)
     val trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)
     val debug_proof_steps =
       trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
@@ -177,10 +178,11 @@ fun run_once mode tc cli_jobs prepared
         else HolbuildTacticTimeoutPolicy.replace_timeouts
                (default_node_timeouts proof_scope project index entry_plan plan) node_local
       end
-    fun build_options_with_timeouts force_targets checkpoint_targets check_only_targets node_tactic_timeouts =
+    fun build_options_with_timeouts already_ran force_targets checkpoint_targets check_only_targets node_tactic_timeouts =
       {use_cache = use_cache,
        force = force,
        force_targets = force_targets,
+       already_ran = already_ran,
        checkpoint_targets = checkpoint_targets,
        check_only_targets = check_only_targets,
        fail_fast = fail_fast,
@@ -202,8 +204,9 @@ fun run_once mode tc cli_jobs prepared
        trknl = trknl,
        restore_only = (case mode of RemoteExec {remote_only, ...} => remote_only | _ => false),
        promote_preload = promote_preload}
-    fun build_options_for index entry_plan plan targets checkpoints check_only_targets =
-      build_options_with_timeouts targets checkpoints check_only_targets (resolve_node_timeouts index entry_plan plan)
+    fun build_options_for already_ran index entry_plan plan targets checkpoints check_only_targets =
+      build_options_with_timeouts already_ran targets checkpoints check_only_targets
+        (resolve_node_timeouts index entry_plan plan)
     val prepared_stale = ref false
     fun reset_extra_output_roots () =
       if Project.reset_extra_output_roots resolution project then prepared_stale := true else ()
@@ -218,8 +221,9 @@ fun run_once mode tc cli_jobs prepared
       if proof_steps then explicit_entry_plan project index make_plan else NONE
     fun prepare_plan targets {index, components} =
       let
+        val late = List.filter (Project.discovered resolution project index) late_targets
         val {targets, plan} =
-          Project.prepare_targets resolution components (#holdir tc) project index targets
+          Project.prepare_targets resolution components (#holdir tc) project index (targets @ late)
           handle error as HolbuildSourceIndex.Error msg =>
             (case mode of UsePlan _ => raise Error msg | _ => raise error)
         val entry_plan = entry_plan index (plan_entries tc components index)
@@ -270,7 +274,7 @@ fun run_once mode tc cli_jobs prepared
           case mode of UsePlan {check_only_targets, ...} => check_only_targets checked | _ => checked
         val options =
           time "build.options"
-            (fn () => build_options_with_timeouts targets checkpoints checked
+            (fn () => build_options_with_timeouts (Binaryset.empty String.compare) targets checkpoints checked
                         (timeouts index entry_plan plan))
         val known = ref NONE
         fun keys () =
@@ -486,18 +490,27 @@ fun run_once mode tc cli_jobs prepared
         fun view ({components, index, plan, ...} : HolbuildRemoteBuild.planned, _, _) =
           Option.map (fn components => {components = components, index = index, plan = plan}) components
         fun build ({index, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned,
-                   options : HolbuildBuildExecProofSetup.build_options, _) owner_plan =
-          build_owners (build_options_for index entry_plan owner_plan [] (#checkpoint_targets options) [],
-                        owner_plan, toolchain_key)
+                   options : HolbuildBuildExecProofSetup.build_options, _) owner_plan already_ran =
+          let
+            val keys = HolbuildRemoteBuild.build_input_keys tc project options owner_plan toolchain_key
+            val options = build_options_for (already_ran owner_plan keys) index entry_plan owner_plan
+                            (#force_targets options) (#checkpoint_targets options) []
+          in build_owners (options, owner_plan, toolchain_key, keys); keys end
         fun replan () =
           with_unreachable_warning
             (if use_prepared then with_options (prepare_plan targets (Project.prepare_source_index "build" resolution project))
              else plan_with_record defer_write true)
-        val (actual, rebuilt) =
-          Project.build_generated_input_owners (#holdir tc) {view = view, build = build, replan = replan} initial
+        val (actual as (planned as {plan, ...}, options, keys), already_ran, rebuilt) =
+          Project.build_generated_input_owners (#holdir tc)
+            {view = view, input_keys = fn (_, _, keys) => keys (), build = build, replan = replan} initial
+        val options =
+          if rebuilt then
+            build_options_with_timeouts (already_ran plan (keys ())) (#force_targets options)
+              (#checkpoint_targets options) (#check_only_targets options) (#node_tactic_timeouts options)
+          else options
       in
         deny_unreachable actual;
-        (actual, rebuilt)
+        ((planned, options, keys), rebuilt)
       end
     fun describe_dry_run () =
       let
@@ -526,14 +539,14 @@ fun run_once mode tc cli_jobs prepared
         val theory_plan = HolbuildBuildPlan.plan_targets components (#holdir tc) index [logical]
         val entry_plan = entry_plan index (HolbuildBuildPlan.plan_targets components (#holdir tc) index)
       in
-        execute (build_options_for index entry_plan theory_plan targets (#checkpoint_targets build_options)
-                   (#check_only_targets build_options)) theory_plan toolchain_key
+        execute (build_options_for (#already_ran build_options) index entry_plan theory_plan targets
+                   (#checkpoint_targets build_options) (#check_only_targets build_options)) theory_plan toolchain_key
       end
     fun execute_build before_execute () =
       let
         val initial as ({plan, ...}, _, _) = plan_build_with false
         val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, actual_keys), _) =
-          plan_after_input_owners false (fn (options, plan, key) => execute options plan key) initial
+          plan_after_input_owners false (fn (options, plan, key, keys) => execute_local options plan key keys) initial
           handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
         val _ = HolbuildCommandSummary.observe_plan project actual
         val keys = actual_keys ()
@@ -1007,7 +1020,8 @@ fun default_build_input_keys tc project index components plan =
         (default_node_timeouts HolbuildTacticTimeoutPolicy.ProofRoot project index entry_plan plan)
         (HolbuildTacticTimeoutPolicy.theory_timeouts project index plan)
     val options = BuildOptions.execution_defaults
-      {proof_steps = true, node_tactic_timeouts = node_tactic_timeouts, trknl = trknl}
+      {proof_steps = true, already_ran = Binaryset.empty String.compare,
+       node_tactic_timeouts = node_tactic_timeouts, trknl = trknl}
   in
     HolbuildBuildPlan.input_keys (HolbuildBuildExecTheoryActions.build_config_lines_for_node options project)
       action_toolchain_key plan

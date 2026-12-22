@@ -870,7 +870,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
         case (if forced then NONE else TheoryCache.checked_verdict input_key) of
             SOME outcome => outcome
           | NONE =>
-              if not forced andalso not (Base.always_reexecute node) andalso
+              if not forced andalso not (TheoryActions.always_reexecute options node) andalso
                  (Option.isSome (TheoryActions.up_to_date_metadata dat_hash_cache allow_timeout_discrepancy policy project plan
                                    input_key node) orelse
                   Option.isSome (early_cutoff_metadata ProofSetup.deps_output_key dat_hash_cache allow_timeout_discrepancy policy
@@ -889,7 +889,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
       end
     val status =
       if ProofSetup.checks_only policy then (Base.remove_tree stage; check_only_verdict ())
-      else if forced orelse Base.always_reexecute node then restore_or_build ()
+      else if forced orelse TheoryActions.always_reexecute options node then restore_or_build ()
       else if TheoryActions.up_to_date dat_hash_cache (#emit_output_hashes options) allow_timeout_discrepancy
                 policy project plan keys input_key toolchain_key node then
         (Base.remove_tree stage;
@@ -908,7 +908,7 @@ fun build_node speculated dat_hash_cache options tc project base_context plan ke
   let
     val input_key = HolbuildBuildPlan.input_key_for keys node
     fun build_module suffix =
-      if not (TheoryActions.force_node options project node) andalso not (Base.always_reexecute node) andalso
+      if not (TheoryActions.force_node options project node) andalso not (TheoryActions.always_reexecute options node) andalso
          TheoryActions.up_to_date dat_hash_cache (#emit_output_hashes options) (#allow_cache_timeout_discrepancy options)
            ProofSetup.no_checkpoint_policy project plan keys input_key toolchain_key node then
         HolbuildStatus.UpToDate
@@ -931,7 +931,7 @@ fun node_policy options project node =
     | _ => ProofSetup.no_checkpoint_policy
 
 fun node_is_up_to_date options project plan keys toolchain_key node =
-  not (TheoryActions.force_node options project node) andalso not (Base.always_reexecute node) andalso
+  not (TheoryActions.force_node options project node) andalso not (TheoryActions.always_reexecute options node) andalso
   not (ProofSetup.trace_steps (node_policy options project node)) andalso
   TheoryActions.up_to_date (Checkpoints.new_file_hash_cache ()) (#emit_output_hashes options) (#allow_cache_timeout_discrepancy options)
              (node_policy options project node) project plan keys (HolbuildBuildPlan.input_key_for keys node)

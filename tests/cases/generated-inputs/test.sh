@@ -35,6 +35,10 @@ read_input() {
   printf '%s\n' 'fun holbuild_extra_deps (_ : string list) = ();' "val () = holbuild_extra_deps [\"$1\"];"
 }
 
+copy_of() {
+  printf '%s' "let val f = TextIO.openIn \"$1\" in TextIO.inputAll f before TextIO.closeIn f end"
+}
+
 # SecondTheory reads FirstML and UseTheory reads SecondML without naming the
 # theories that write them, so only a build of the whole project runs those.
 make_chain() {
@@ -108,6 +112,20 @@ write_generator "$partial" Middle MiddleML.sml '"structure MiddleML = struct val
 write_generator "$partial" Last LastML.sml '"structure LastML = struct val n = " ^ Int.toString MiddleML.n ^ " end\n"'
 plan "$partial" > "$tmpdir/partial.json"
 
+# Own writes a file into the directory it reads.
+own=$tmpdir/own
+write_simple_project "$own" generated_own
+mkdir "$own/src/results"
+echo given > "$own/src/results/given.txt"
+mapfile -t reads < <(read_input results)
+write_generator "$own" Own results/own.txt '"own\n"' "${reads[@]}"
+write_generator "$own" Reader reader.txt '"reader\n"' "${reads[@]}"
+if plan "$own" > "$tmpdir/own.json" 2> "$tmpdir/own.log"; then
+  echo "a plan accepted a generator that reads its own missing output" >&2
+  exit 1
+fi
+require_grep "theories wait for each other's generated extra inputs: OwnTheory" "$tmpdir/own.log"
+
 # An extra input that is a directory or a glob skips .holbuild inside it.
 hidden=$tmpdir/hidden
 write_simple_project "$hidden" generated_hidden
@@ -124,7 +142,8 @@ plan "$hidden" > "$tmpdir/hidden.json"
 make_readers() {
   write_simple_project "$1" generated_readers
   write_generator "$1" Data results/data.txt '"generated\n"'
-  local copy='let val f = TextIO.openIn "results/data.txt" in TextIO.inputAll f before TextIO.closeIn f end'
+  local copy
+  copy=$(copy_of results/data.txt)
   mapfile -t reads < <(read_input results/data.txt)
   write_generator "$1" Named named.copy "$copy" "${reads[@]}"
   mapfile -t reads < <(read_input results)
@@ -156,6 +175,43 @@ val _ = export_theory ();
 SML
 cp -r "$loads" "$tmpdir/loads-stale"
 echo 'structure InputML = struct val n = 1 end' > "$tmpdir/loads-stale/src/InputML.sml"
+
+# MakeTheory writes the load that writes what CheckedTheory reads.
+late=$tmpdir/late
+write_simple_project "$late" generated_late
+printf '\n[run]\nloads = ["MakeTheory", "LoaderTheory"]\n' >> "$late/holproject.toml"
+write_generator "$late" Loader data.txt '"data\n"'
+loader=$(python3 -c 'import json, sys; print(json.dumps(open(sys.argv[1]).read()))' "$late/src/LoaderScript.sml")
+write_generator "$late" Make LoaderScript.sml "$loader"
+rm "$late/src/LoaderScript.sml"
+mapfile -t reads < <(read_input data.txt)
+write_generator "$late" Checked checked.txt '"checked\n"' "${reads[@]}"
+
+# Counter's file grows with each run.  Copy passes it on.
+make_counter() {
+  write_simple_project "$1" generated_counter
+  write_generator "$1" Counter count.txt "$(copy_of "$1/runs")" "val _ = OS.Process.system \"echo x >> $1/runs\";"
+  mapfile -t reads < <(read_input count.txt)
+  write_generator "$1" Copy copy.txt "$(copy_of count.txt)" "${reads[@]}"
+}
+make_counter "$tmpdir/forced"
+make_counter "$tmpdir/always"
+printf '\n[actions.CounterTheory]\nalways_reexecute = true\n' >> "$tmpdir/always/holproject.toml"
+
+# LeftTheory and RightTheory read each other's files, stale at first.
+make_circle() {
+  write_simple_project "$1" generated_circle
+  mapfile -t reads < <(read_input right.txt)
+  write_generator "$1" Left left.txt "$2" "${reads[@]}"
+  mapfile -t reads < <(read_input left.txt)
+  write_generator "$1" Right right.txt "$(copy_of left.txt)" "${reads[@]}"
+  echo old | tee "$1/src/left.txt" > "$1/src/right.txt"
+}
+make_circle "$tmpdir/settles" '"left\n"'
+make_circle "$tmpdir/grows" "\"x\" ^ ($(copy_of right.txt))"
+cp -r "$circle" "$tmpdir/seeded"
+echo left > "$tmpdir/seeded/src/left.txt"
+cp -r "$tmpdir/seeded" "$tmpdir/seeded-reverse"
 
 # A dependency package's generator writes into this project's own state.
 maker=$tmpdir/maker
@@ -331,6 +387,37 @@ for name, key, expected in ("stale", "0" * 64, "generated\n"), ("kept", data_key
 for name in "loads", "loads-stale":
     holbuild("check", "CheckedTheory", cwd=tmp / name)
     assert "val n = 2 end" in (tmp / name / "src/InputML.sml").read_text()
+
+late = tmp / "late"
+holbuild("check", "CheckedTheory", cwd=late)
+assert (late / "src/checked.txt").exists()
+
+
+def assert_up_to_date(cwd, *theories):
+    lines = holbuild("--json", "build", *theories, cwd=cwd).splitlines()
+    finished = [event for event in map(json.loads, lines) if event["event"] == "node_finished"]
+    assert finished and {event["outcome"] for event in finished} == {"is up to date"}, finished
+
+
+# A generator run again after its readers are keyed would rewrite their input.
+for name, force in ("forced", ["--force=theory"]), ("always", []):
+    project = tmp / name
+    build = "build", "CounterTheory", "CopyTheory"
+    holbuild(*build, cwd=project)
+    (project / "src/count.txt").write_text("edited\n")
+    holbuild(*build, *force, cwd=project)
+    runs = (project / "runs").read_text()
+    assert runs == (project / "src/count.txt").read_text() == (project / "src/copy.txt").read_text() == "x\n" * 2, (name, runs)
+assert_up_to_date(tmp / "forced", "CounterTheory", "CopyTheory")
+
+holbuild("build", cwd=tmp / "settles")
+assert_up_to_date(tmp / "settles")
+grows = subprocess.run([bin_path, "build"], cwd=tmp / "grows", capture_output=True, text=True, timeout=600)
+assert grows.returncode != 0 and "theories keep changing the files they read from each other" in grows.stderr, grows.stderr
+
+for name, order in ("seeded", ("LeftTheory", "RightTheory")), ("seeded-reverse", ("RightTheory", "LeftTheory")):
+    holbuild("build", *order, cwd=tmp / name)
+    assert (tmp / name / "src/right.txt").read_text() == "right\n"
 
 packaged = load("app")
 [pack] = packaged["generators"]

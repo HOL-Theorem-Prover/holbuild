@@ -162,6 +162,11 @@ fun default_build_targets resolution project index targets =
      HolbuildSourceIndex.expand_group_tokens index (HolbuildProject.project_package project)
        (HolbuildSourceIndex.resolve_path_targets index targets))
 
+fun discovered resolution project index target =
+  List.all (fn name => List.exists (fn source => #logical_name source = name) index)
+    (default_build_targets resolution project index [target])
+  handle Error _ => false | HolbuildSourceIndex.Error _ => false
+
 fun build_target_plan resolution components holdir project index requested_targets targets =
   if null requested_targets andalso null targets andalso not (project_has_default_targets resolution project) then
     HolbuildBuildPlan.plan_targets components holdir index (HolbuildSourceIndex.root_package_targets index project)
@@ -277,18 +282,54 @@ fun reset_extra_output_roots resolution project =
 
 (* Build the theories writing files that planning reads, planning again after
    each round so dependencies and keys use the generated files, which other
-   owners may read.  VIEW is NONE for a plan that already has them. *)
-fun build_generated_input_owners holdir {view, build, replan} initial =
+   owners may read.  An owner whose key has changed since it ran read a file
+   another has rewritten, so it runs again.  VIEW is NONE for a plan that
+   already has the files.  BUILD returns the input keys of the plan it ran.  It
+   and the caller get a function from a plan and its input keys to the nodes
+   that have run under those keys: running one again could rewrite a file its
+   readers are keyed on. *)
+fun build_generated_input_owners holdir {view, input_keys, build, replan} initial =
   let
-    fun settle built planned =
-      case view planned of
-          NONE => (planned, not (null built))
-        | SOME {components, index, plan} =>
-            case HolbuildBuildPlan.next_generated_input_owners plan built of
-                [] => (planned, not (null built))
-              | owners =>
-                  (build planned (HolbuildBuildPlan.plan_targets components holdir index owners);
-                   settle (owners @ built) (replan ()))
-  in settle [] initial end
+    val no_strings = Binaryset.empty String.compare
+    fun already_ran ran plan keys =
+      if Binaryset.isEmpty ran then no_strings
+      else
+        Binaryset.addList (no_strings,
+          map HolbuildBuildPlan.key
+            (List.filter (fn node => Binaryset.member (ran, HolbuildBuildPlan.input_key_for keys node))
+               (HolbuildBuildPlan.selected_nodes plan)))
+    fun settle {built, ran, extra_rounds} planned =
+      let
+        fun settled () = (planned, already_ran ran, not (null built))
+        fun changed keys owner = not (Binaryset.member (ran, HolbuildBuildPlan.input_key_for keys owner))
+        fun run {components, index, plan} waiting extra_rounds =
+          let
+            val owners = HolbuildBuildPlan.next_generated_input_owners plan waiting
+            val owner_plan = HolbuildBuildPlan.plan_targets components holdir index owners
+            val keys = build planned owner_plan (already_ran ran)
+            val ran = Binaryset.addList (ran,
+              map (HolbuildBuildPlan.input_key_for keys) (HolbuildBuildPlan.selected_nodes owner_plan))
+          in settle {built = owners @ built, ran = ran, extra_rounds = extra_rounds} (replan ()) end
+      in
+        case view planned of
+            NONE => settled ()
+          | SOME (viewed as {plan, ...}) =>
+              let
+                val owners = HolbuildBuildPlan.generated_input_owner_nodes plan
+                fun is_built owner = List.exists (fn name => name = HolbuildBuildPlan.logical_name owner) built
+              in
+                case (owners, List.filter (not o is_built) owners) of
+                    ([], _) => settled ()
+                  | (_, unbuilt as _ :: _) => run viewed unbuilt extra_rounds
+                  | _ =>
+                      case List.filter (changed (input_keys planned)) owners of
+                          [] => settled ()
+                        | stale =>
+                            if extra_rounds < 2 * length owners then run viewed stale (extra_rounds + 1)
+                            else raise Error ("theories keep changing the files they read from each other: " ^
+                                              String.concatWith ", " (map HolbuildBuildPlan.logical_name stale))
+              end
+      end
+  in settle {built = [], ran = no_strings, extra_rounds = 0} initial end
 
 end

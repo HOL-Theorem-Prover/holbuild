@@ -768,13 +768,13 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         handle Scheduling.RequiredMarkedLog e => raise e
       end
     (* The owner's batch must not publish the requested plan's record. *)
-    fun build_owners (options, owner_plan, toolchain_key) =
+    fun build_owners (options, owner_plan, toolchain_key, keys) =
       let val requested_write = !pending_plan_write
       in
         pending_plan_write := ignore;
         after_remote_build (fn () => pending_plan_write := requested_write) (fn () =>
-          remote_build_plan (options, owner_plan, build_input_keys tc project options owner_plan toolchain_key,
-                             toolchain_key) {rebuilt = false, attach = NONE, fast = NONE, record_verdict = false})
+          remote_build_plan (options, owner_plan, keys, toolchain_key)
+            {rebuilt = false, attach = NONE, fast = NONE, record_verdict = false})
       end
     val reason = "theories that write files planning reads build before the rest is planned"
     (* The batch's keys cannot be matched until the generated sources exist. *)

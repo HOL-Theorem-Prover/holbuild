@@ -221,7 +221,7 @@ fun run_status runner tc cli_jobs build_mode from subcommand user_args =
           [] => configured_project
         | targets =>
             (Build.prebuild build_mode tc cli_jobs
-               (HolbuildCliBuildOptions.prebuild_request {for_check = false} targets);
+               (HolbuildCliBuildOptions.prebuild_request {for_check = false, late_targets = []} targets);
              HolbuildToolchain.time_phase "run.project.rediscover" Project.load)
     val start = run_start tc project (fn () => prepare_from tc project) true from
     val packages = Project.resolved_packages (Project.resolution_for_toolchain tc) project

@@ -1336,8 +1336,10 @@ deps = ["GenTheory"]
 In the same way, a planned theory whose output another planned theory names in
 `extra_deps`, by path or through a directory or glob, runs before the rest is
 planned, so its reader is keyed on the file it writes and not on an old copy.
-Theories that name each other's outputs have no right order. They run one at a
-time.
+Such a theory runs only then, also under `--force` or `always_reexecute`: running
+it again later would rewrite the file under its readers' keys. Theories that name
+each other's outputs have no right order. They run one at a time, again when a
+file they read has changed, and the build fails if they never settle.
 
 ### Generated source
 

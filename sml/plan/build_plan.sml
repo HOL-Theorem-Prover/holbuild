@@ -68,11 +68,12 @@ structure HolbuildBuildPlan : sig
   (* What planning reads of the selected theories' extra outputs.  OUTPUTS are
      a theory's own, as declaration and path.  WAITS are the other theories
      whose outputs it, or anything it depends on, reads, and NEEDS those of
-     them read as extra inputs, without which it has no right key. *)
-  type generator = {node: node, outputs: (string * string) list, waits: node list, needs: node list}
+     them read as extra inputs, without which it has no right key.  A BLOCKED
+     one reads an extra input not written yet, its own output perhaps. *)
+  type generator = {node: node, outputs: (string * string) list, waits: node list, needs: node list, blocked: bool}
   (* MISSING are the theories that have yet to write an extra input. *)
   val generators: t -> {generators: generator list, missing: node list}
-  val next_generated_input_owners: t -> string list -> string list
+  val next_generated_input_owners: t -> node list -> string list
   val unblocked_generators: generator list -> node list -> generator list
   val is_generated_source: t -> node -> bool
   val indexed_key_id: (string * 'a) vector -> string -> 'a
@@ -1353,7 +1354,7 @@ fun extra_input_decls plan node =
     manifest @ declared
   end
 
-type generator = {node : node, outputs : (string * string) list, waits : node list, needs : node list}
+type generator = {node : node, outputs : (string * string) list, waits : node list, needs : node list, blocked : bool}
 
 fun theory_outputs plan node =
   if #kind (source_of node) <> HolbuildSourceIndex.TheoryScript then []
@@ -1441,6 +1442,8 @@ fun generators plan =
         (List.foldl (fn ((_, node), table) => Binarymap.insert (table, key node, node))
           (Binarymap.mkDict String.compare) files))
     val outputs_of = outputs_read plan extra_inputs
+    val unwritten = List.filter (not o HolbuildFileUtil.readable o #1) extra_inputs
+    val unwritten_paths = Redblackset.addList (Redblackset.empty String.compare, map #1 unwritten)
     fun generator node =
       case outputs_of node of
           [] => NONE
@@ -1451,11 +1454,11 @@ fun generators plan =
               val extra = List.concat (map inputs_of cone)
             in
               SOME {node = node, outputs = outputs, needs = others extra,
-                    waits = others (extra @ List.concat (map mentioned cone))}
+                    waits = others (extra @ List.concat (map mentioned cone)),
+                    blocked = List.exists (fn (path, _) => Redblackset.member (unwritten_paths, path)) extra}
             end
   in
-    {generators = List.mapPartial generator selected,
-     missing = writers (List.filter (not o HolbuildFileUtil.readable o #1) extra_inputs)}
+    {generators = List.mapPartial generator selected, missing = writers unwritten}
   end
 
 (* The keys of the GENERATORS that wait for one of PENDING, directly or
@@ -1486,29 +1489,33 @@ fun unblocked_generators generators pending =
   let
     fun by others_of =
       let val blocked = blocked_generators others_of generators pending
-      in List.filter (fn {node, ...} => not (Redblackset.member (blocked, key node))) generators end
+      in List.filter (fn {node, blocked = unready, ...} => not (unready orelse Redblackset.member (blocked, key node))) generators end
     val ready = by #waits
   in
     if List.exists (is_among pending) ready then ready
-    else map (fn {node, outputs, needs, ...} => {node = node, outputs = outputs, waits = needs, needs = needs}) (by #needs)
+    else map (fn {node, outputs, needs, blocked, ...} =>
+               {node = node, outputs = outputs, waits = needs, needs = needs, blocked = blocked}) (by #needs)
   end
 
-(* The theories writing files planning reads to run next, once those named in
-   BUILT have: the ones that wait for no other.  If each does, there is no
-   right order, so the one the most others wait for runs alone. *)
-fun next_generated_input_owners plan built =
-  case List.filter (fn node => not (member (logical_name node) built)) (generated_input_owner_nodes plan) of
-      [] => []
-    | waiting =>
-        let
-          val {generators, ...} = generators plan
-          fun readers node = Redblackset.numItems (blocked_generators #needs generators [node])
-          fun most_read (node, best) = if readers node > readers best then node else best
-        in
-          case List.filter (is_among waiting) (unblocked_generators generators waiting) of
-              [] => [logical_name (List.foldl most_read (hd waiting) (tl waiting))]
-            | ready => map (logical_name o #node) ready
-        end
+(* Those of WAITING, theories writing files planning reads, to run next: the
+   ones that wait for no other.  If each does, there is no right order, so one
+   runs alone: if possible one whose extra inputs are all there, and of those
+   the one the most others wait for. *)
+fun next_generated_input_owners plan waiting =
+  let
+    val {generators, ...} = generators plan
+    fun names generators = map (logical_name o #node) generators
+    fun rank {node, blocked, ...} =
+      (not blocked, Redblackset.numItems (blocked_generators #needs generators [node]))
+    fun better ((ready, readers), (ready', readers')) =
+      if ready = ready' then readers > readers' else ready
+    fun best (generator, chosen) = if better (rank generator, rank chosen) then generator else chosen
+  in
+    case List.filter (is_among waiting) (unblocked_generators generators waiting) of
+        [] => let val candidates = List.filter (is_among waiting) generators
+              in names [List.foldl best (hd candidates) (tl candidates)] end
+      | ready => names ready
+  end
 
 (* Watch the declaring scripts and nearest existing overlay ancestor for outputs not on disk yet. *)
 fun expand_input plan node (label, base, decl) : input_expansion =

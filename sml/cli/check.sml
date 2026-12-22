@@ -195,20 +195,17 @@ fun with_check_targets tc cli_jobs build_mode theories inspect =
     val resolution = Project.resolution_for_toolchain tc
     val {index, ...} = Project.prepare_source_index "check" resolution project
     val logical_names = map (#logical_name o HolbuildCliExecutionPlan.find_theory_source "check" index) theories
-    fun prebuild_and_rediscover targets =
-      (Build.prebuild build_mode tc cli_jobs (BuildOptions.prebuild_request {for_check = true} targets);
+    fun prebuild_and_rediscover late_targets targets =
+      (Build.prebuild build_mode tc cli_jobs
+         (BuildOptions.prebuild_request {for_check = true, late_targets = late_targets} targets);
        HolbuildToolchain.time_phase "check.project.rediscover" Project.load)
     (* One build, so that a theory only the loads need writes its files before
-       a checked theory reads them.  A load that such a theory writes is
-       discovered only after it. *)
+       a checked theory reads them, a load that another load writes included.
+       The second build reports a load nothing writes. *)
     val targets = HolbuildBuildPlan.unique_strings (logical_names @ #run_loads project)
-    fun discovered target =
-      List.all (fn name => List.exists (fn source => #logical_name source = name) index)
-        (Project.default_build_targets resolution project index [target])
-      handle Error _ => false | HolbuildSourceIndex.Error _ => false
-    val known = List.filter discovered targets
-    val project = prebuild_and_rediscover known
-    val project = if known = targets then project else prebuild_and_rediscover targets
+    val (known, late) = List.partition (Project.discovered resolution project index) targets
+    val project = prebuild_and_rediscover late known
+    val project = if null late then project else prebuild_and_rediscover [] targets
     val {index, components} = Project.prepare_source_index "check" resolution project
   in
     inspect {project = project, index = index, components = components,
@@ -286,7 +283,8 @@ fun remote_check tc {project, index, components, logical_names = _} cli_jobs {ur
             let
               val plan = HolbuildBuildPlan.plan_targets components (#holdir tc) index (Base.unique_strings names)
               val options = BuildOptions.execution_defaults
-                {proof_steps = false, node_tactic_timeouts = HolbuildTacticTimeoutPolicy.no_timeouts, trknl = false}
+                {proof_steps = false, already_ran = Binaryset.empty String.compare,
+                 node_tactic_timeouts = HolbuildTacticTimeoutPolicy.no_timeouts, trknl = false}
               val run_plan = {plan = plan, options = options, toolchain_key = HolbuildToolchain.toolchain_key tc}
             in planned := SOME run_plan; SOME run_plan end
     val dir = HolbuildTempPath.temporary "fingerprint"

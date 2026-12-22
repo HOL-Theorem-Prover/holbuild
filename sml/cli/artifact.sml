@@ -78,7 +78,7 @@ fun build_image tc cli_jobs command args =
         val _ = prepare_objects objects
       in
         Build.prebuild (Build.remote_prebuild_mode url remote_only 0) tc cli_jobs
-          (BuildOptions.prebuild_request {for_check = false} objects)
+          (BuildOptions.prebuild_request {for_check = false, late_targets = []} objects)
       end) url
   in
     HolbuildBuildExecCheckpointStorage.with_project_lock project (command ^ " " ^ target) (fn () =>
@@ -97,21 +97,29 @@ fun build_image tc cli_jobs command args =
         val _ = Project.reset_extra_output_roots (Project.resolution_for_toolchain tc) project
         val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
         val output_path = HolbuildProject.abs_under (#root project) output
-        fun build_plan plan =
-          HolbuildBuildExecScheduling.build
-            (BuildOptions.execution_defaults
-               {proof_steps = false, node_tactic_timeouts = HolbuildTacticTimeoutPolicy.no_timeouts,
-                trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)})
-            tc project plan toolchain_key jobs
+        fun options already_ran =
+          BuildOptions.execution_defaults
+            {proof_steps = false, already_ran = already_ran, node_tactic_timeouts = HolbuildTacticTimeoutPolicy.no_timeouts,
+             trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)}
+        fun input_keys plan =
+          HolbuildRemoteBuild.build_input_keys tc project (options (Binaryset.empty String.compare)) plan toolchain_key
+        fun build_plan already_ran plan =
+          let val keys = input_keys plan
+          in
+            HolbuildBuildExecScheduling.build_checked NONE [] (options (already_ran plan keys)) tc project plan keys
+              toolchain_key jobs (fn _ => NONE);
+            keys
+          end
         val initial = plan_heap ()
         fun observe plan = if Option.isSome url then () else HolbuildCommandSummary.observe_plan project plan
-        val ({plan, ...}, _) =
+        val ({plan, ...}, already_ran, _) =
           Project.build_generated_input_owners (#holdir tc)
-            {view = SOME, build = fn _ => build_plan, replan = plan_heap} initial
+            {view = SOME, input_keys = input_keys o #plan, replan = plan_heap,
+             build = fn _ => fn owner_plan => fn already_ran => build_plan already_ran owner_plan} initial
           handle e => (observe (#plan initial); raise e)
         val _ = observe plan
       in
-        build_plan plan;
+        build_plan already_ran plan;
         HolbuildBuildExecWorkerAction.export_heap tc project plan output_path kind
       end);
     HolbuildCliGc.automatic (fn () => SOME project)
