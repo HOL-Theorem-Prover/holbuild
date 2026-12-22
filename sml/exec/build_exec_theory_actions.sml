@@ -1570,7 +1570,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       else NONE
     val probe_attempt =
       if marked then Base.probe_attempt_id ()
-      else if isSome on_verdict andalso time_steps then HolbuildTempPath.new_token ()
+      else if time_steps then HolbuildTempPath.new_token ()
       else ""
     val probe_inputs = if checked_evidence then probe_run_inputs tc action else ""
     val plumbing = if probe_inputs = "" then [] else probe_plumbing ()

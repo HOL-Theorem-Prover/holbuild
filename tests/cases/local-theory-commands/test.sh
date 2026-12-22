@@ -1943,13 +1943,23 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
     assert "outline_ready" not in event_types(events) and not outline_path.exists(), events
     assert outline_path.parent.read_text() == "block outline publication"
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    assert verdict["run_id"] and "execution_rows" not in verdict, verdict
     outline_path.parent.unlink()
 
     parent_manifest.unlink()
-    code, events, details = streamed("ParentTheory", parent, react=miss)
+    code, events, details = streamed("ParentTheory", parent, "--no-checkpoint-saves",
+                                    "--session-checkpoints", str(temp / "pipeline-session"), react=miss)
     assert code == 0, (events, details)
     verdict, = [event for event in events if event["type"] == "verdict"]
     assert verdict["proof_exec_us"] > 0 and verdict["required_steps_ms"] == verdict["proof_exec_us"] // 1000, events
+    assert verdict["run_id"], verdict
+    marker = f"holbuild proof-executions-v1\t{verdict['run_id']}\n"
+    log_text = prior_log.read_text()
+    assert marker in log_text, verdict
+    rows = log_text.rsplit(marker, 1)[1].split("holbuild proof-executions-end", 1)[0]
+    assert rows and verdict["execution_rows"] == rows, verdict
+    assert verdict["toolchain_exact"] == json.loads((temp / "changed.json").read_text())["toolchain"]["exact_key"], verdict
     outline = next(event for event in events if event["type"] == "outline_ready")
     assert outline == {"type": "outline_ready", "outline_key": outline_key,
                        "manifest_sha256": hashlib.sha256(outline_path.read_bytes()).hexdigest()}, outline
