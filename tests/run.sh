@@ -298,6 +298,13 @@ select_test_shard() {
     echo "HOLBUILD_TEST_SHARD=$shard is out of range for $# test cases" >&2
     return 2
   fi
+  local name
+  for name; do
+    if [[ $name == *$'\n'* ]]; then
+      printf 'Cannot shard a test case containing a newline: %q\n' "$name" >&2
+      return 2
+    fi
+  done
 
   # Assign the longest cases first to the shard with the least assigned time.
   printf '%s\n' "$@" |
@@ -333,7 +340,8 @@ if [[ $# -gt 0 ]]; then
   done
 else
   for test_script in "$ROOT"/tests/cases/*/test.sh; do
-    selected_test_names+=("$(basename "$(dirname "$test_script")")")
+    case_dir=${test_script%/test.sh}
+    selected_test_names+=("${case_dir##*/}")
   done
   if [[ -v HOLBUILD_TEST_SHARD ]]; then
     shard_cases=$(select_test_shard "$HOLBUILD_TEST_SHARD" "${selected_test_names[@]}")
