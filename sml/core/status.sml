@@ -40,6 +40,7 @@ structure HolbuildStatus : sig
   val json_optional_int_field: string -> int option -> string list
   val json_optional_string_field: string -> string option -> string list
   val json_string_field: string -> string -> string
+  val local_failure_kind: {tactic_timed_out : bool, message : string} -> string
   val edit_check_timing: string -> LargeInt.int -> unit
   val edit_check_timed: string -> (unit -> 'a) -> 'a
   val message_stderr: string -> unit
@@ -370,29 +371,38 @@ val scan_omitted_marker = "holbuild scanned failures omitted: "
 val scan_stop_marker = "holbuild failure scan stopped: "
 val scan_prefix_marker = "holbuild first scan log bytes: "
 
-fun classify_failure ({scan, ...} : debug_artifacts) message =
-  if isSome scan then "proof_failure"
-  else if String.isSubstring "tactic timed out" message then "tactic_timeout"
+fun classify_local_failure infer_timeout ({scan, ...} : debug_artifacts) message =
+  if isSome scan then SOME "proof_failure"
+  else if infer_timeout andalso String.isSubstring "tactic timed out" message then SOME "tactic_timeout"
   else if String.isSubstring "termination condition goal" message orelse
           String.isSubstring "\ntermination: " message orelse String.isPrefix "termination: " message then
-    "termination_failure"
+    SOME "termination_failure"
   else if String.isSubstring "HOL source parse error" message orelse
           String.isSubstring ": parse error:" message then
-    "parse_error"
+    SOME "parse_error"
   else if String.isSubstring "static error:" message orelse String.isSubstring ": error:" message then
-    "type_error"
+    SOME "type_error"
   else if String.isSubstring "failed tactic top input goal:" message orelse
           String.isSubstring "\nfragment: " message orelse
           String.isSubstring "\nplan position: " message then
-    "proof_failure"
+    SOME "proof_failure"
   else if String.isSubstring "Preterm.type-analysis" message then
-    "type_error"
+    SOME "type_error"
   else if String.isSubstring "child failure:" message orelse
           String.isSubstring "child log:" message orelse
           String.isSubstring "Couldn't load HOL base-state" message orelse
           String.isSubstring "Uncaught exception" message then
-    "child_failure"
-  else Option.getOpt (remote_failure_kind message, "unknown")
+    SOME "child_failure"
+  else NONE
+
+fun classify_failure artifacts message =
+  case classify_local_failure true artifacts message of
+      SOME kind => kind
+    | NONE => Option.getOpt (remote_failure_kind message, "unknown")
+
+fun local_failure_kind {tactic_timed_out, message} =
+  if tactic_timed_out then "tactic_timeout"
+  else Option.getOpt (classify_local_failure false no_debug_artifacts (without_source_excerpts message), "unknown")
 
 fun combined_failure_kind confirmed message artifacts =
   let

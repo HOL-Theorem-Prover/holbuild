@@ -1010,7 +1010,22 @@ if plan["ParentTheory"]["pipeline"]:
     assert code == 0 and any(event["type"] == "outline_ready" for event in events), (events, diagnostics)
     verdict, = [event for event in events if event["type"] == "verdict"]
     assert verdict["ok"] and verdict["resume_kind"] is None and "rstdepskb" not in verdict["timings"], verdict
+    assert "fallbackms" not in verdict["timings"], verdict
     assert snapshot(heap.parent) == store_before
+
+    # The outline leaves first's proof reading the reference after the
+    # theorem has replaced it with its own stub.
+    second_script.write_text(passing.replace(
+        "Theorem first:", "val selected = ref parent_true;\nTheorem first:", 1
+    ).replace("ACCEPT_TAC parent_true\nQED", "ACCEPT_TAC (!selected)\nQED\nval _ = selected := first;", 1))
+    key = session_plan(second_root, second_cache, mark=False)
+    command[command.index("--input-key") + 1] = key
+    code, events, diagnostics = streamed("SessionTheory", key, command=command, cwd=second_root,
+                                         react=miss_session_module, env={**os.environ, "HOLBUILD_PIPELINE": "on"})
+    assert code == 0 and events[-1]["type"] == "outputs", (events, diagnostics)
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    timing = verdict["timings"]
+    assert verdict["ok"] and timing["fallback"] == 1 and 0 <= timing["fallbackadmit"] < timing["fallbackms"], verdict
 
 ordinary = fresh_run("ordinary-preload")
 assert ordinary["resume_kind"] == "deps" and ordinary["timings"]["rstdepskb"] > 0, ordinary
