@@ -1152,6 +1152,12 @@ reject_marked ancestor
 cp "$tmpdir/marked-A" "$project/src/AScript.sml"
 reset_marked_record
 
+cp "$project/holproject.toml" "$tmpdir/marked-config"
+printf '\n# changed project configuration\n' >> "$project/holproject.toml"
+python_marked decline
+cp "$tmpdir/marked-config" "$project/holproject.toml"
+python_marked accept
+
 cp "$project/src/lib/CheckoutLib.sml" "$project/src/CheckoutLib.sml"
 reject_marked shadow
 rm "$project/src/CheckoutLib.sml"

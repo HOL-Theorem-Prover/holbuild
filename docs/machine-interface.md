@@ -171,6 +171,7 @@ A `verdict` has:
 |---|---|
 | `ok` | whether it passed |
 | `failure` | null, `proof`, `tactic_timeout`, `timeout`, `memory`, `rejected`, `disk`, `publish` or `infra` |
+| `failure_kind` | only if `failure` is `proof`: `parse_error`, `type_error`, `termination_failure`, `proof_failure`, `child_failure` or `unknown`, as in [Failures](#failures) |
 | `detail` | a message |
 | `proof_failure` | the failed proof, with the fields above; texts over 256 KiB are cut |
 | `probe_points` | [handles](#probe-points) |

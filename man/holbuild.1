@@ -575,7 +575,9 @@ Results are written to
 The event descriptor receives a JSON line with type
 .B run_need
 and the run's
-.IR key .
+.I key
+and context
+.IR name .
 When
 .BI \-\-control\-fd " M"
 is supplied, send a JSON line with type
@@ -595,6 +597,9 @@ with
 and
 .I status
 (done, cached, held, missing or failed).
+When the cause of a failure is known,
+.I failure
+names it, such as script, timeout or memory.
 .B \-\-held
 takes a file of keys to skip.
 .B \-\-fetch\-only
