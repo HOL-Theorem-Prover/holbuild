@@ -1042,7 +1042,7 @@ if plan["ParentTheory"]["pipeline"]:
     key = session_plan(second_root, second_cache, mark=False)
     command[command.index("--input-key") + 1] = key
     code, events, diagnostics = streamed("SessionTheory", key, command=command, cwd=second_root,
-                                         react=miss_session_module, env={**os.environ, "HOLBUILD_PIPELINE": "on"})
+                                         react=ignore_event, env={**os.environ, "HOLBUILD_PIPELINE": "on"})
     assert code == 0 and events[-1]["type"] == "outputs", (events, diagnostics)
     verdict, = [event for event in events if event["type"] == "verdict"]
     timing = verdict["timings"]
