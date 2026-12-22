@@ -702,7 +702,10 @@ val _ = print "loaded saved goals\\n";
 result = subprocess.run(args("EditTheory", edit["input_key"], marked, "--probe-point", point,
                              "--probe-script", str(probe)), capture_output=True, text=True, timeout=30)
 assert result.returncode == 0 and "loaded saved goals" in result.stderr, result
-assert [json.loads(line)["type"] for line in result.stdout.splitlines()] == ["verdict"], result
+point_fields = dict(field.split("=", 1) for field in point.split("\t")[1:])
+[probe_verdict] = [json.loads(line) for line in result.stdout.splitlines()]
+assert probe_verdict["type"] == "verdict", probe_verdict
+assert probe_verdict["restored_probe_point"] == point_fields["point"] + "." + point_fields["gen"], probe_verdict
 
 aux_dir = temp / "probe-tools"
 aux_dir.mkdir()
@@ -745,6 +748,7 @@ probe.write_text('val _ = raise Fail "probe script failed";\n')
 events = run("EditTheory", edit["input_key"], marked, "--probe-point", point, "--probe-script", str(probe), expected=1)
 assert [event["type"] for event in events] == ["verdict", "failed"], events
 assert not events[0]["ok"] and events[1]["kind"] == "proof", events
+assert "restored_probe_point" not in events[0], events
 run("EditTheory", edit["input_key"], "--edit-base-sha", "broken", expected=4)
 run("EditTheory", edit["input_key"], "--probe-point", point, expected=4)
 run("EditTheory", edit["input_key"], "--probe-point", "broken", "--probe-script", str(probe), expected=4)
@@ -1369,7 +1373,9 @@ assert probe_verdict["resume_kind"] == handed_off_probe["resume_kind"] == "probe
 
 point_fields = dict(field.split("=", 1) for field in saved_point.split("\t")[1:])
 family = session / "checkpoint-store" / point_fields["family"]
-generation = family / (point_fields["point"] + "." + point_fields["gen"] + ".gen")
+reference = point_fields["point"] + "." + point_fields["gen"]
+assert probe_verdict["restored_probe_point"] == handed_off_probe["restored_probe_point"] == reference
+generation = family / (reference + ".gen")
 saved_generation = generation.read_text()
 assert any(line.startswith("parent listRange ") for line in saved_generation.splitlines()), saved_generation
 different_parent, count = re.subn(r"^parent Parent [0-9a-f]+$", "parent Parent " + "0" * 40,

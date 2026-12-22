@@ -280,7 +280,7 @@ local
           if isSome started then Diagnostics.merge_phases (Diagnostics.hol_log_phases early path started (Option.map #ended outcome))
           else []
         end
-      fun send_verdict record_verdict phases handles rows failed detail scan =
+      fun report fields record_verdict phases handles rows failed detail scan =
         let
           val {started, launched_at, ...} = !(!observation)
           fun resume [] = NONE
@@ -304,7 +304,7 @@ local
         in
           record_verdict ();
           send "verdict"
-            ([Status.json_bool_field "ok" (not (isSome failed)),
+            (fields @ [Status.json_bool_field "ok" (not (isSome failed)),
              Wire.field "failure" (Wire.nullable Wire.string (Option.map kind failed)),
              Status.json_string_field "detail" detail,
              Wire.field "probe_points" (Wire.array (map Wire.string handles)),
@@ -320,6 +320,9 @@ local
                  (Option.map (Status.limit_scan_summary (Base.fleet_scan_row_limit true 0 0)) scan));
           verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
         end
+      val send_verdict = report []
+      fun probe_verdict reference =
+        report [Status.json_string_field "restored_probe_point" reference] (fn () => ()) [] [] [] NONE "" NONE
       fun recorded_verdict record_verdict failure detail scan =
         let
           val log = if isSome (#started (!(!observation))) then attempt_log () else NONE
@@ -328,7 +331,8 @@ local
           send_verdict record_verdict (getOpt (Option.map (observed_phases false) log, [])) (getOpt (Base.probe_handle_block text, []))
             (getOpt (Base.proof_execution_rows text, [])) failure detail scan
         end
-    in {observed_phases = observed_phases, send_verdict = send_verdict, recorded_verdict = recorded_verdict} end
+    in {observed_phases = observed_phases, send_verdict = send_verdict,
+        recorded_verdict = recorded_verdict, probe_verdict = probe_verdict} end
 
   fun output_fields start key {sml_path, data_path, sig_path = _} verify manifest export_ms =
     let
@@ -483,7 +487,7 @@ local
                 handle e => (TextIO.closeOut log; raise e)) before TextIO.closeOut log
             in
               if OS.Process.isSuccess status andalso Storage.file_exists ready then
-                (passed (); 0)
+                (passed (#reference point); 0)
               else if Posix.Process.fromStatus status = Posix.Process.W_EXITSTATUS 0w4 andalso
                       not (Storage.file_exists ready)
               then raise Options.Error "the inputs or environment have changed since the probe point was saved"
@@ -566,7 +570,7 @@ local
           (event emit "deps_loaded" [Status.json_string_field "heap_key" (#deps_key action)]; notified := true))
       val finish_tools = Option.map (fn dir => prepare_tool_cache send control (Descriptor.tool_key descriptor (Path.file dir)) dir)
                                     (#tool_cache request)
-      val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter
+      val {observed_phases, send_verdict, recorded_verdict, ...} = verdict_reporter
         {send = send, observation = observation, metrics = metrics, attempt_log = fn () => SOME (Cache.stage_build_output stage),
          operation = #operation request, first_changed = #first_changed request, verdict = verdict}
       fun missing_state detail = raise IncrementalFallback (MissingState, detail)
@@ -898,7 +902,7 @@ local
       val _ = Base.tool_cache_dir := tool_cache
       fun probe point script =
         let
-          val {send_verdict, ...} = verdict_reporter
+          val {send_verdict, probe_verdict, ...} = verdict_reporter
             {send = event emit, observation = ref (ref Cache.unstarted_child), metrics = ref [],
              attempt_log = fn () => NONE, operation = operation, first_changed = NONE, verdict = ref AwaitingVerdict}
           fun verdict cause detail = send_verdict (fn () => ()) [] [] [] cause detail NONE
@@ -906,7 +910,7 @@ local
           run_probe {root = root, tc = tc, action = action, modules = SOME (Base.module_store tc),
                      deps_ready = fn () => true, source_digest = fn () => source_hash,
                      parents_match = Cone.parents_match tc index,
-                     check = check, tool_cache = tool_cache, scratch = scratch, passed = fn () => verdict NONE ""}
+                     check = check, tool_cache = tool_cache, scratch = scratch, passed = probe_verdict}
             point script
           handle Failure.ActionFailed (failure, detail) =>
             let
@@ -1159,7 +1163,7 @@ local
              load_index = valOf load_index, policy = Actions.checkpoint_policy_for_node options project}
         in send "cone_index" [Status.json_string_field "path" path,
                               Status.json_string_field "deps_output_key" deps_output_key] end) write_cone
-      val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter
+      val {observed_phases, send_verdict, recorded_verdict, probe_verdict} = verdict_reporter
         {send = send, observation = observation, metrics = restore_metrics, attempt_log = fn () => !attempt_log,
          operation = operation, first_changed = #first_changed request, verdict = verdict}
       fun outputs manifest export_ms =
@@ -1267,7 +1271,7 @@ local
           run_probe {root = root, tc = tc, action = action, modules = session_modules, deps_ready = deps_ready,
                      source_digest = fn () => HolbuildHash.file_sha256 (#source_file action),
                      parents_match = parents_match NONE, check = check_probe, scratch = scratch,
-                     tool_cache = tool_cache, passed = fn () => send_verdict (fn () => ()) [] [] [] NONE "" NONE}
+                     tool_cache = tool_cache, passed = probe_verdict}
             point script
         end
       fun plain edit_base cached replay checkpoint_root =
