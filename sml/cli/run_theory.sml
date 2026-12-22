@@ -272,7 +272,7 @@ local
 
   datatype verdict_state = AwaitingVerdict | PassingVerdict | FailingVerdict of Failure.action_failure
 
-  fun verdict_reporter {send, observation, metrics, attempt_log, operation, first_changed, verdict} =
+  fun verdict_reporter {send, observation, metrics, attempt_log, operation, first_changed, verdict, proof_failure} =
     let
       fun observed_phases early path =
         let val {started, outcome, ...} = !(!observation)
@@ -316,6 +316,10 @@ local
              Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
              Wire.field "timings" (Wire.object
                (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))]
+             @ (case (failed, !proof_failure) of
+                    (SOME Failure.ProofFailure, SOME row) =>
+                      [Wire.field "proof_failure" (Wire.object (Status.scan_failure_fields row))]
+                  | _ => [])
              @ Status.scan_summary_fields
                  (Option.map (Status.limit_scan_summary (Base.fleet_scan_row_limit true 0 0)) scan));
           verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
@@ -552,6 +556,7 @@ local
       val observation = ref (ref Cache.unstarted_child)
       fun observe child = observation := child
       val verdict = ref AwaitingVerdict
+      val proof_failure = ref NONE
       val export_start = ref NONE
       val validated = ref false
       val metrics = ref []
@@ -568,7 +573,8 @@ local
                                     (#tool_cache request)
       val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter
         {send = send, observation = observation, metrics = metrics, attempt_log = fn () => SOME (Cache.stage_build_output stage),
-         operation = #operation request, first_changed = #first_changed request, verdict = verdict}
+         operation = #operation request, first_changed = #first_changed request,
+         verdict = verdict, proof_failure = proof_failure}
       fun missing_state detail = raise IncrementalFallback (MissingState, detail)
       fun validate selected {log, parents, declaration_path, passed} =
         let
@@ -661,7 +667,8 @@ local
                LocalBuild.run_theory_action_checkpoints check
                  (fn () => if warm then missing_state "saved state could not be resumed" else ()) observe observer
                  (SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
-                        report = SOME proved, scan_report = NONE, point_ready = NONE, scan_log = NONE, replay_until = NONE,
+                        report = SOME proved, scan_report = NONE, proof_failure = SOME (fn row => proof_failure := row),
+                        point_ready = NONE, scan_log = NONE, replay_until = NONE,
                         validate = SOME (validate parents)}) NONE NONE false policy
                  tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
                  {original_source = source, script_source = source, completion_checkout = checkout} checkpoints
@@ -900,7 +907,8 @@ local
         let
           val {send_verdict, ...} = verdict_reporter
             {send = event emit, observation = ref (ref Cache.unstarted_child), metrics = ref [],
-             attempt_log = fn () => NONE, operation = operation, first_changed = NONE, verdict = ref AwaitingVerdict}
+             attempt_log = fn () => NONE, operation = operation, first_changed = NONE,
+             verdict = ref AwaitingVerdict, proof_failure = ref NONE}
           fun verdict cause detail = send_verdict (fn () => ()) [] [] [] cause detail NONE
         in
           run_probe {root = root, tc = tc, action = action, modules = SOME (Base.module_store tc),
@@ -1085,6 +1093,7 @@ local
       fun observe value = observation := value
       val notified = ref false
       val verdict = ref AwaitingVerdict
+      val proof_failure = ref NONE
       val locked_started = ref (0 : LargeInt.int)
       val event_lock = Mutex.mutex ()
       fun locked f =
@@ -1161,7 +1170,7 @@ local
                               Status.json_string_field "deps_output_key" deps_output_key] end) write_cone
       val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter
         {send = send, observation = observation, metrics = restore_metrics, attempt_log = fn () => !attempt_log,
-         operation = operation, first_changed = #first_changed request, verdict = verdict}
+         operation = operation, first_changed = #first_changed request, verdict = verdict, proof_failure = proof_failure}
       fun outputs manifest export_ms =
         let val fields = Base.theory_outputs node
         in
@@ -1396,6 +1405,7 @@ local
                   (SOME {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
                          report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
                          time_steps = true, report = SOME proved, scan_report = SOME (send "proof_failure"),
+                         proof_failure = SOME (fn row => proof_failure := row),
                          point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root (#root project) directory context resume action

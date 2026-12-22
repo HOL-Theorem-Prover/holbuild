@@ -1450,6 +1450,7 @@ type verdict_event =
    replay_timing_path : string, resumed_declaration : int option}
 type verdict_observer =
   {edit : bool, report_parents : bool, time_steps : bool, report : ((unit -> unit) -> verdict_event -> unit) option, scan_report : (string list -> unit) option,
+   proof_failure : (HolbuildStatus.proof_failure option -> unit) option,
    point_ready : (string list -> unit) option, replay_until : int option,
    scan_log : {row_limit : (Position.int -> Position.int -> int) option,
                ready : {primary_end : Position.int, trailer_start : Position.int} option -> unit} option,
@@ -1465,6 +1466,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val _ = check_cancelled ()
     val retained_scan = Option.mapPartial #scan_log on_verdict
     val _ = Option.app (fn {ready, ...} => ready NONE) retained_scan
+    val observe_failure = Option.mapPartial #proof_failure on_verdict
+    val _ = Option.app (fn observe => observe NONE) observe_failure
     val speculative = Option.isSome speculative_log
     val input_key = #input_key action
     val logical = #logical action
@@ -1498,6 +1501,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val parents_report = Path.concat(stage, "holbuild-theory-parents.txt")
     val mldeps_report = Path.concat(stage, "holbuild-theory-mldeps.txt")
     val timeout_marker = Path.concat(stage, "holbuild-tactic-timeout.txt")
+    val proof_failure_path = timeout_marker ^ ".proof-failure"
     val scan = not speculative andalso isSome (ProofSetup.scan_failures policy)
     val scan_primary_log = first_scan_failure_log stage
     val scan_dir = Path.dir scan_primary_log
@@ -1545,6 +1549,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         ensure_theorem_checkpoint_parents theorem_checkpoints
       else ()
     val _ = Base.remove_file timeout_marker
+    val _ = Base.remove_file proof_failure_path
     val _ = if scan then (Base.remove_tree scan_dir; Base.ensure_dir scan_dir) else ()
     val _ = if recording then (Base.remove_file script_active; Base.remove_file script_finished) else ()
     val probe_config = Path.concat(stage, Base.probe_config_file)
@@ -1958,7 +1963,52 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val scan_index = ref 0
     val point_index = ref 0
     exception ScanLimit
-    val scan_rows = ref ([] : string list)
+    val scan_rows = ref ([] : HolbuildStatus.proof_failure list)
+    val scan_primary = ref (NONE : HolbuildStatus.proof_failure option)
+    fun read_proof_failure path =
+      let
+        val lines = HolbuildKVCodec.lines (Base.read_text path)
+        val row = hd lines
+        val (decl, start, timestamp) =
+          case String.fields (fn c => c = #"\t") row of
+              _ :: decl :: left :: right :: tactic :: _ :: _ :: at :: _ =>
+                let val offset = valOf (Int.fromString decl)
+                    val step = valOf (Int.fromString left)
+                    val start =
+                      case List.find (fn (b : HolbuildTheoryCheckpoints.boundary) => #theorem_start b = offset) boundaries of
+                          SOME b => #offset (HolbuildTheoryDiagnostics.theorem_failure_span source_text b
+                                      (valOf (String.fromString tactic)) (step, valOf (Int.fromString right)))
+                        | NONE =>
+                            (case List.find (fn (t : HolbuildTheoryCheckpoints.termination) =>
+                                   #definition_start t = offset) termination_diagnostics of
+                                 SOME t => #tactic_start t + step
+                                 | NONE => offset)
+                in (offset, start, valOf (LargeInt.fromString at)) end
+            | _ => raise Base.Error "invalid proof failure report"
+        val hol_exception =
+          case tl lines of
+              [] => NONE
+            | [line] =>
+                (case map (valOf o String.fromString) (String.fields (fn c => c = #"\t") line) of
+                     [origin_structure, origin_function, message] =>
+                       SOME {origin_structure = origin_structure, origin_function = origin_function, message = message}
+                   | _ => raise Base.Error "invalid HOL exception report")
+            | _ => raise Base.Error "invalid proof failure report"
+        fun line_number offset = HolbuildTheoryDiagnostics.line_number_at source_text offset
+        val location = String.concatWith "\t"
+          [String.toString source_file, Int.toString (line_number start),
+           Int.toString (HolbuildTheoryDiagnostics.column_number_at source_text start)]
+      in
+        ({row = location ^ "\t" ^ row, declaration_line = SOME (line_number decl),
+          hol_exception = hol_exception} : HolbuildStatus.proof_failure, timestamp)
+      end
+    fun report_primary_failure () =
+      Option.app (fn observe =>
+        observe (case !scan_primary of
+                     SOME row => SOME row
+                   | NONE => if Storage.file_exists proof_failure_path
+                             then SOME (#1 (read_proof_failure proof_failure_path)) else NONE))
+        observe_failure
     fun report_scan_failure child_done =
       let
         val event = Path.concat (scan_dir, Int.toString (!scan_index))
@@ -1968,28 +2018,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         if not scan orelse not (Storage.file_exists path) then ()
         else
           let
-            val row = Base.read_text path
-            val (start, timestamp) =
-              case String.fields (fn c => c = #"\t") row of
-                  _ :: decl :: left :: right :: tactic :: _ :: _ :: at :: _ =>
-                    let val offset = valOf (Int.fromString decl)
-                        val step = valOf (Int.fromString left)
-                    in
-                      (case List.find (fn (b : HolbuildTheoryCheckpoints.boundary) => #theorem_start b = offset) boundaries of
-                          SOME b => #offset (HolbuildTheoryDiagnostics.theorem_failure_span source_text b
-                                      (valOf (String.fromString tactic)) (step, valOf (Int.fromString right)))
-                        | NONE =>
-                            (case List.find (fn (t : HolbuildTheoryCheckpoints.termination) =>
-                                   #definition_start t = offset) termination_diagnostics of
-                                 SOME t => #tactic_start t + step
-                                 | NONE => offset),
-                       valOf (LargeInt.fromString at))
-                    end
-                | _ => raise Base.Error "invalid failure scan report"
-            val location = String.concatWith "\t"
-              [String.toString source_file, Int.toString (HolbuildTheoryDiagnostics.line_number_at source_text start),
-               Int.toString (HolbuildTheoryDiagnostics.column_number_at source_text start)]
-            val record = location ^ "\t" ^ row
+            val (record, timestamp) = read_proof_failure path
             val fields = HolbuildStatus.scan_failure_fields record
             val _ =
               if !scan_index = 0 then
@@ -1998,6 +2027,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                   val budget = Real.toLargeInt IEEEReal.TO_ZERO whole * 1000000 +
                                Real.toLargeInt IEEEReal.TO_ZERO (frac * 1000000.0)
                 in
+                  scan_primary := SOME record;
                   Base.copy_binary build_log scan_primary_log;
                   HolbuildFileUtil.write_text_atomic scan_deadline (LargeInt.toString (timestamp + budget))
                 end
@@ -2090,6 +2120,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                     val _ = validate_attempt false (SOME parents)
                     val detail = failure_message_text (describe_failure NONE msg)
                     val (handles, executions) = failure_footer (SOME (marker ^ ".handles"))
+                    val _ = report_primary_failure ()
                   in
                     report record_verdict
                       {log = build_log, handles = handles, executions = executions,
@@ -2294,6 +2325,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
              let
                val detail = failure_message_text (describe_failure script_error msg)
                val (handles, executions) = failure_footer NONE
+               val _ = if isSome invalid_prefix then () else report_primary_failure ()
              in
                report record_verdict
                  {log = build_log, handles = handles, executions = executions,
@@ -2338,6 +2370,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         else
           let
             val failure_error = describe_failure script_error msg
+            val _ = report_primary_failure ()
             val _ = if ProofSetup.probe_points_enabled policy andalso
                        (script_failed () orelse Storage.file_exists timeout_marker)
                     then !script_failure (#package action, #relative_path action, logical) else ()

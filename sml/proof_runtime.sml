@@ -2232,7 +2232,7 @@ fun scan_terminal_reason e =
                  SOME ("termination", _, _, _, _, _, _, _, _, _) => "termination_failure"
                | _ => "ml_error"
 
-fun write_scan_failure name start e suffix ({at, tactic, span, goals} : scan_failure) =
+fun failure_row name start e ({at, tactic, span, goals} : scan_failure) =
   let
     val prior = rev (!scan_assumptions)
     val original = getOpt (!scan_started, at)
@@ -2244,13 +2244,61 @@ fun write_scan_failure name start e suffix ({at, tactic, span, goals} : scan_fai
       String.toString (if size text <= 32768 then text
                        else HolbuildDiagnosticLimits.utf8_prefix text 32752 ^ " ... (truncated)")
     val (left, right) = getOpt (span, (0, 0))
-  in
-    scan_write (Int.toString (length prior) ^ suffix) (String.concatWith "\t"
+    val row = String.concatWith "\t"
       (map field [name, Int.toString start, Int.toString left, Int.toString right, tactic, error] @
        [String.toString (#text goals)] @ map field
          ([LargeInt.toString (Time.toMicroseconds at),
-           LargeInt.toString (Time.toMicroseconds (Time.- (at, original)))] @ prior)))
+           LargeInt.toString (Time.toMicroseconds (Time.- (at, original)))] @ prior))
+    fun exception_line (Feedback.HOL_ERR err) =
+          (case rev (Feedback.origins_of err) of
+               {origin_structure, origin_function, ...} :: _ =>
+                 let val parts = [origin_structure, origin_function, Feedback.message_of err]
+                 in if List.all (fn text => size text <= 32768) parts
+                    then "\n" ^ String.concatWith "\t" (map String.toString parts) else "" end
+             | [] => "")
+      | exception_line _ = ""
+  in
+    row ^ exception_line e
   end
+
+fun capture_failure_diagnostic at pending diagnostic =
+  let
+    fun capture {tactic, span} =
+      let
+        fun report goals = {at = at, tactic = tactic, span = span, goals = goals}
+        val omitted = report
+          {text = "holbuild failed tactic top input goal omitted: goal rendering did not finish\n",
+           interrupted = false}
+      in
+        pending omitted;
+        scan_report := SOME omitted;
+        fn goals => scan_report := SOME (report goals)
+      end
+  in
+    scan_report := NONE;
+    scan_reporting := SOME capture;
+    (diagnostic () before scan_reporting := NONE) handle ex => (scan_reporting := NONE; raise ex)
+  end
+
+fun ordinary_failure_diagnostic e diagnostic =
+  case (!theorem_info_ref, !tactic_timeout_marker_ref) of
+      (SOME (_, name, _, _, _, _, _, _, _, start), SOME timeout_marker) =>
+        let val path = timeout_marker ^ ".proof-failure"
+        in
+          if reportable_proof_failure e andalso not (failure_marker_exists path) then
+            let
+              val at = Time.now ()
+              val _ = capture_failure_diagnostic at (fn _ => ()) diagnostic
+              val fallback = {at = at, tactic = "", span = NONE, goals = {text = "", interrupted = false}}
+              val row = failure_row name start e (getOpt (!scan_report, fallback))
+            in
+              scan_report := NONE;
+              (HolbuildCheckpointSaveRuntime.write_text_atomically path row
+                handle OS.SysErr _ => () | IO.Io _ => ())
+            end
+          else diagnostic ()
+        end
+    | _ => diagnostic ()
 
 fun print_first_scan_failure kind name e =
   let
@@ -2281,31 +2329,18 @@ fun scan_diagnostic e diagnostic =
           val _ = check_scan_limit at
           val terminal = scanning () andalso not (scan_candidate e)
           val _ = if terminal then scan_write "stop" (scan_terminal_reason e) else ()
-          val write = write_scan_failure name start e
+          fun write suffix report = scan_write (Int.toString (length (!scan_assumptions)) ^ suffix)
+            (failure_row name start e report)
           val event = OS.Path.concat (dir, Int.toString (length (!scan_assumptions)))
           fun await () =
             if failure_marker_exists event then (OS.Process.sleep (Time.fromMilliseconds 1); await ())
             else ()
-          fun capture {tactic, span} =
-            let
-              fun report goals = {at = at, tactic = tactic, span = span, goals = goals}
-              val omitted = report
-                {text = "holbuild failed tactic top input goal omitted: goal rendering did not finish\n",
-                 interrupted = false}
-              val _ = if scanning () then write ".pending" omitted else ()
-            in
-              scan_report := SOME omitted;
-              fn goals => scan_report := SOME (report goals)
-            end
         in
           (if scanning () then () else
              ((TextIO.flushOut TextIO.stdOut; TextIO.flushOut TextIO.stdErr;
                scan_write "diagnostic-start" (Position.toString (Posix.IO.lseek (Posix.FileSys.stderr, 0, Posix.IO.SEEK_CUR))))
               handle OS.SysErr _ => ()));
-          scan_report := NONE;
-          scan_reporting := SOME capture;
-          ((diagnostic () before scan_reporting := NONE)
-            handle ex => (scan_reporting := NONE; raise ex));
+          capture_failure_diagnostic at (fn omitted => if scanning () then write ".pending" omitted else ()) diagnostic;
           Option.app (fn report =>
             let
               val interrupted = scanning () andalso not terminal andalso #interrupted (#goals report)
@@ -2335,7 +2370,7 @@ fun save_with_failure_diagnostic e probe diagnostic =
       val _ = if streams then note_first_scan_failure () else ()
       val _ = probe ()
       fun report () =
-        ((if streams then scan_diagnostic e diagnostic else diagnostic ()); finish_scan_point true)
+        ((if streams then scan_diagnostic e diagnostic else ordinary_failure_diagnostic e diagnostic); finish_scan_point true)
         handle e => (finish_scan_point false; raise e)
       fun report_before_prefix () =
         case !theorem_info_ref of

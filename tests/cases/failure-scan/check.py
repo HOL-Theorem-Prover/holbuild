@@ -135,12 +135,12 @@ for blocker, reason, args in stops:
     assert verdict["scan_stop"] == reason, verdict
     assert elapsed < 4, (reason, elapsed)
 
-def run_theory_scan(limit, *flags):
+def run_theory(*flags):
     plan = load_plan(subprocess.check_output([binary, "plan", "--json", "ATheory"]))
     key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ATheory")
     result = subprocess.run(
         [binary, "run-theory", "--target", "ATheory", "--input-key", key, "--event-fd", "1",
-         "--force=theory", "--scan-failures", limit, *flags],
+         "--force=theory", *flags],
         text=True, capture_output=True, timeout=40,
     )
     events = [json.loads(line) for line in result.stdout.splitlines()]
@@ -150,13 +150,42 @@ def run_theory_scan(limit, *flags):
     return reports, verdict
 
 
-_, verdict = run_theory_scan("1")
+_, verdict = run_theory("--scan-failures", "1")
 assert verdict["scan_stop"] == "limit", verdict
+
+source.write_text(header + """val _ = print "placeholder message\\n";
+Theorem first':
+  T
+Proof
+  FAIL_TAC "placeholder message"
+QED
+
+Theorem second:
+  T
+Proof
+  (fn _ => raise Feedback.mk_HOL_ERR "Fixture" "fail" "placeholder message")
+QED
+""")
+_, verdict = run_theory()
+primary = verdict["proof_failure"]
+assert primary["theorem"] == "first'" and primary["declaration_line"] == 4, primary
+assert primary["exception"] == {
+    "origin_structure": "Tactical", "origin_function": "FAIL_TAC", "message": "placeholder message",
+}, primary
+
+reports, verdict = run_theory("--scan-failures", "5")
+assert verdict["proof_failure"]["exception"] == primary["exception"], verdict
+[additional] = verdict["additional_failures"]
+assert additional["theorem"] == "second" and additional["declaration_line"] == 10, additional
+assert additional["exception"] == {
+    "origin_structure": "Fixture", "origin_function": "fail", "message": "placeholder message",
+}, additional
+assert reports[1]["exception"] == additional["exception"], reports[1]
 
 names = [f"failure_{index}" for index in range(275)]
 source.write_text(header + 'val scan_error = String.implode (List.tabulate (40000, fn _ => #"x"));\n'
                   + ''.join(f"Theorem {name}:\n  T\nProof\n  FAIL_TAC scan_error\nQED\n" for name in names))
-reports, verdict = run_theory_scan("20", "--skip-checkpoints")
+reports, verdict = run_theory("--scan-failures", "20", "--skip-checkpoints")
 assert verdict["scan_stop"] == "end_of_file", verdict["scan_stop"]
 assert [row["theorem"] for row in reports] == names
 retained = verdict["additional_failures"]
