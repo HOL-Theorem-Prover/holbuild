@@ -1847,7 +1847,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               if not pipelined orelse ProofSetup.proof_steps_enabled policy then original_source
               else
                 LocalBuild.deferred_source (ProofSetup.has_suspension_pruning tc) original_source
-                  (ProofSetup.discover_theorem_boundaries_strict (#source_file action) original_source)
+                  (ProofSetup.discover_theorem_boundaries_strict (#source_file action) (#source_file action) original_source)
                 handle Base.Error msg => raise Inputs.ActionFailed (Inputs.ScriptFailure, "cannot defer the proofs: " ^ msg)
             val early = case !edit_scan of SOME scanned => SOME (fn () => scanned)
                                        | NONE => take_early_scan policy (#source_file action) source_text
@@ -2333,7 +2333,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                   val emit = report_build_scan (#sha256 (#source spec)) (#deps_key action)
                 in
                   SOME {edit = false, report_parents = false, time_steps = false, report = NONE, validate = NONE,
-                    replay_until = NONE, scan_report = SOME (emit "edit-failure"), proof_failure = NONE, before_publish = NONE,
+                    replay_until = NONE, scan_report = SOME (emit "edit-failure"), proof_failure = NONE, check_inputs = NONE,
                     scan_log = SOME {row_limit = SOME (Base.fleet_scan_row_limit (#probe_points spec)),
                                      ready = fn bounds => scan_log_bounds := bounds},
                     point_ready = SOME (fn fields => emit "edit-point-ready" (Json.json_bool_field "local_spec" true :: fields))}
@@ -2345,7 +2345,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 (case edit of NONE => scan_observer | SOME {emit, ...} =>
                   SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
                    replay_until = SOME (!first_changed),
-                   scan_report = SOME (emit "edit-failure" o Json.json_fields), proof_failure = NONE, before_publish = NONE,
+                   scan_report = SOME (emit "edit-failure" o Json.json_fields), proof_failure = NONE, check_inputs = NONE,
                    scan_log = SOME {row_limit = NONE, ready = fn bounds => scan_log_bounds := bounds},
                    point_ready =
                      if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"

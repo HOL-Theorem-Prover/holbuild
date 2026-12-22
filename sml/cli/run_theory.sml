@@ -714,6 +714,7 @@ local
               val _ = validate_export (Storage.staged_theory_file stage target ".dat")
               val _ = passing_verdict phases rows
               val export_started = Time.now ()
+              val _ = check_inputs ()
               val _ = Actions.install_theory_stage check false policy
                 {stage = stage, logical = target, source_file = #source_file action, input_key = key,
                  outputs = Actions.action_outputs root action, staged_extra_outputs = [],
@@ -937,7 +938,7 @@ local
                         report = SOME proved, scan_report = NONE, proof_failure = SOME (fn row => proof_failure := row),
                         point_ready = NONE, scan_log = NONE, replay_until = NONE,
                         validate = SOME (validate parents),
-                        before_publish = if warm then NONE else SOME check_inputs}) NONE NONE false policy
+                        check_inputs = if warm then NONE else SOME check_inputs}) NONE NONE false policy
                  tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
                  {original_source = source, script_source = source, completion_checkout = checkout} checkpoints
             in
@@ -1784,7 +1785,7 @@ local
                          time_steps = true, report = SOME proved, scan_report = SOME (send "proof_failure"),
                          proof_failure = SOME (fn row => proof_failure := row),
                          point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
-                         validate = Option.map validate cached, before_publish = NONE}) NONE NONE false policy
+                         validate = Option.map validate cached, check_inputs = NONE}) NONE NONE false policy
                   tc root (#root project) directory context resume action
                   {original_source = source, script_source = source, completion_checkout = checkout} selected)
               fun restore key directory selected =

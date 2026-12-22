@@ -205,7 +205,7 @@ fun build_speculative {check, observe_child, current_log_dir, tc, root, checkout
         val deferred =
           if ProofSetup.proof_steps_enabled policy then source_text
           else LocalBuild.deferred_source (ProofSetup.has_suspension_pruning tc) source_text
-                 (ProofSetup.discover_theorem_boundaries_strict snapshot source_text)
+                 (ProofSetup.discover_theorem_boundaries_strict snapshot (#source_file action) source_text)
         val _ = if ProofSetup.proof_steps_enabled policy orelse not (ProofSetup.timed_declarations policy)
                 then () else Base.write_text snapshot deferred
       in

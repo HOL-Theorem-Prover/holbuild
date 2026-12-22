@@ -226,6 +226,9 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
         "Theory Order\nAncestors bool\n\nTheorem ordered: T\nProof\n  simp[]\nQED\n")
     (pipeline_src / "ChildScript.sml").write_text(
         "Theory Child\nAncestors bool\nLibs SeedLib\n\n"
+        "fun wait_for_release name =\n"
+        "  case OS.Process.getEnv name of NONE => () | SOME path =>\n"
+        "    while not (OS.FileSys.access (path, [])) do OS.Process.sleep (Time.fromMilliseconds 10);\n"
         "Theorem child: T\nProof\n  ACCEPT_TAC SeedLib.result\nQED\n"
         "val _ = ();\n")
     (pipeline_src / "SeedLib.sig").write_text("signature SeedLib = sig val result : Thm.thm end\n")
@@ -234,7 +237,7 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
     (pipeline_src / "Detached.sig").write_text("signature Detached = sig end\n")
     pipeline_config = pipeline_root / "holproject.toml"
     with pipeline_config.open("a") as config:
-        config.write('\n[actions.ChildTheory]\ndeps = ["OrderTheory"]\n')
+        config.write('\n[actions.ChildTheory]\ndeps = ["OrderTheory"]\nloads = ["Detached"]\n')
         config.write('\n[actions.SeedLib]\ndeps = ["SeedTheory", "Detached"]\n')
         config.write('\n[actions.Detached]\ndeps = ["OrderTheory"]\n')
     pipeline_deps = work / "pipeline.deps"
@@ -563,6 +566,38 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
         pipeline_child.write_text(child_text)
         child_script.write_text(child_text)
 
+    retry_release = work / "release-failed-proof"
+    retry_loaded = work / "edited-library-loaded"
+    retry_text = child_text.replace(
+        "ACCEPT_TAC SeedLib.result",
+        'fn goal => (wait_for_release "HOLBUILD_TEST_FALLBACK_RELEASE"; NO_TAC goal)')
+    pipeline_child.write_text(retry_text)
+    child_script.write_text(retry_text)
+    retry_plan = child_plan("--skip-checkpoints")
+    retry_node = next(node for node in retry_plan["nodes"] if node["id"] == "ChildTheory")
+
+    def edit_before_retry(event, send):
+        if event["type"] == "outline_ready":
+            seed_lib.write_bytes(library_bytes + (
+                f"\nval _ = TextIO.closeOut (TextIO.openOut {json.dumps(str(retry_loaded))});\n"
+            ).encode())
+            retry_release.touch()
+        else:
+            answer_modules(event, send)
+
+    try:
+        code, events, log = controlled(
+            retry_node, *cold_args(retry_plan, work / "library-change-before-retry"),
+            cwd=minimal_pipeline, react=edit_before_retry,
+            env={**pipeline_env, "HOLBUILD_TEST_FALLBACK_RELEASE": str(retry_release)})
+    finally:
+        pipeline_child.write_text(child_text)
+        child_script.write_text(child_text)
+        seed_lib.write_bytes(library_bytes)
+    assert code == 3 and events[-1]["type"] == "abandoned", (events, log)
+    assert retry_release.is_file() and "SeedLib.sml" in events[-1]["why"], (events, log)
+    assert not retry_loaded.exists() and not any(event["type"] == "verdict" for event in events), events
+
     deferred = child_plan("--skip-checkpoints", "--skip-proof-steps")
     deferred_child = next(node for node in deferred["nodes"] if node["id"] == "ChildTheory")
     assert deferred_child["pipeline"]
@@ -645,6 +680,42 @@ QED
             assert code == 0 and events[-1]["ok"] and events[-1]["resume_kind"] == "probe", (events, log)
 
 
+    # Let the driver export after the verdict barrier. The Theory header
+    # makes the script itself export at EOF, before the barrier.
+    export_text = child_text.replace(
+        "Theory Child\nAncestors bool\nLibs SeedLib\n",
+        'open HolKernel Parse boolLib bossLib;\nval _ = new_theory "Child";\n')
+    export_text += (
+        'val _ = Theory.register_hook ("wait before export", fn TheoryDelta.ExportTheory "Child" =>\n'
+        '  wait_for_release "HOLBUILD_TEST_CHILD_EXPORT_RELEASE" | _ => ());\n')
+    pipeline_child.write_text(export_text)
+    child_script.write_text(export_text)
+    export_plan = child_plan("--skip-checkpoints")
+    export_node = next(node for node in export_plan["nodes"] if node["id"] == "ChildTheory")
+    export_release = work / "release-child-export"
+    outputs = sorted((minimal_pipeline / ".holbuild/obj").rglob("ChildTheory.*"))
+    assert {path.suffix for path in outputs} >= {".dat", ".sig", ".sml"}, outputs
+    prior_outputs = [(path.read_bytes(), path.stat().st_ino) for path in outputs]
+
+    def edit_after_verdict(event, send):
+        if event["type"] == "verdict":
+            assert event["ok"], event
+            change_library()
+            export_release.touch()
+        else:
+            answer_modules(event, send)
+
+    try:
+        code, events, log = controlled(
+            export_node, *cold_args(export_plan, work / "library-change-after-verdict"), "--force=theory",
+            cwd=minimal_pipeline, react=edit_after_verdict,
+            env={**pipeline_env, "HOLBUILD_TEST_CHILD_EXPORT_RELEASE": str(export_release)})
+    finally:
+        seed_lib.write_bytes(library_bytes)
+    assert code == 3 and events[-1]["type"] == "failed" and events[-1]["kind"] == "publish", (events, log)
+    assert [(path.read_bytes(), path.stat().st_ino) for path in outputs] == prior_outputs, events
+    assert not (cache / "actions" / export_node["input_key"] / "manifest").exists(), events
+
     malformed_child = """Theory Child
 Ancestors Seed
 
@@ -674,6 +745,26 @@ QED
         script = root / "src/ChildScript.sml"
         assert f"source: {script}:8:1" in diagnostic[1], log
         assert f"note: unclosed '[' opened at {script}:7:8" in diagnostic[1], log
+
+    for strict in (False, True):
+        flags = ("--skip-proof-steps",) if strict else ()
+        malformed_plan = child_plan("--skip-checkpoints", *flags)
+        malformed = next(node for node in malformed_plan["nodes"] if node["id"] == "ChildTheory")
+        assert malformed["pipeline"], malformed
+        late_args = ("--late-parent", "SeedTheory") if strict else ()
+        code, events, log = controlled(
+            malformed, *cold_args(malformed_plan, work / "malformed-pipeline-cones"), *late_args,
+            cwd=minimal_pipeline, react=answer_modules)
+        if strict:
+            assert code == 3 and events[-1]["type"] == "abandoned", (events, log)
+            diagnostic = events[-1]["why"]
+        else:
+            assert code == 1 and events[-1]["type"] == "failed", (events, log)
+            diagnostic = log
+        assert f"source: {child_script}:8:1" in diagnostic, diagnostic
+        assert f"note: unclosed '[' opened at {child_script}:7:8" in diagnostic, diagnostic
+        assert not any("/sources/" in line and "ChildScript.sml:" in line
+                       for line in diagnostic.splitlines()), diagnostic
 
 
 original_text = source.read_text()

@@ -298,14 +298,14 @@ fun run_hol_files_to_log_prepared {token, on_lease, child_time, tools, scratch, 
         ([error_message] @ exit_detail status log @ [child_log_detail detail_log]))
   end
 
-fun run_hol_files_to_log_with_failure ready monitor observation tc load_context oom_score stage workdir context files log_name current_log error_message =
+fun run_hol_files_to_log_with_failure ready monitor before_launch observation tc load_context oom_score stage workdir context files log_name current_log error_message =
   run_hol_files_to_log_prepared
     {token = NONE, on_lease = fn _ => (), child_time = fn (started, ended) => ended - started,
      tools = !Base.tool_cache_dir, scratch = !scratch_input_paths, ready = ready,
      missing_loads = !Base.report_missing_loads, monitor = monitor}
-    observation tc oom_score stage workdir (fn () => (load_context, context, files)) log_name current_log error_message
+    observation tc oom_score stage workdir (fn () => (before_launch (); (load_context, context, files))) log_name current_log error_message
 
-val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE NONE
+val run_hol_files_to_log = run_hol_files_to_log_with_failure NONE NONE (fn () => ())
 
 fun toolchain_base_context tc = HolState (HolbuildToolchain.base_state tc)
 

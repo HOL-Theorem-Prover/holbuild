@@ -3,7 +3,7 @@ structure HolbuildTheorySpans : sig
   val scan_boundaries_and_terminations_recovering_strict: string -> string ->
     {boundaries: HolbuildTheoryCheckpoints.boundary list, errors: string list,
      termination_error: string option, terminations: HolbuildTheoryCheckpoints.termination list}
-  val scan_strict: string -> string -> HolbuildTheoryCheckpoints.boundary list
+  val scan_strict_at: string -> string -> string -> HolbuildTheoryCheckpoints.boundary list
   val scan_terminations_strict: string -> string -> HolbuildTheoryCheckpoints.termination list
   val scan_declarations_at: string -> string -> string -> HolbuildTheoryCheckpoints.declaration_scan
   type proof_scan =
@@ -12,6 +12,7 @@ structure HolbuildTheorySpans : sig
      deps: HolbuildDependencies.t option, errors: string list, termination_error: string option,
      termination_plans: (string * string) option list, terminations: HolbuildTheoryCheckpoints.termination list}
   val scan_with_proof_ir_plans: bool -> string -> string -> proof_scan
+  val scan_proof_ir_at: bool -> string -> string -> string -> proof_scan
   val scan_cached_proof_ir: string -> string -> string -> (unit -> string) -> proof_scan
   val scan_with_recovery_at: string -> string -> string ->
     {boundaries: HolbuildTheoryCheckpoints.boundary list, errors: string list}
@@ -164,8 +165,8 @@ fun scan source_path source_text =
   let val (records, _) = response_records ["boundaries"] source_path source_text
   in map parse_boundary records end
 
-fun scan_strict source_path source_text =
-  let val (records, _) = response_records ["boundaries-strict"] source_path source_text
+fun scan_strict_at read_path source_path source_text =
+  let val (records, _) = response_records_at ["boundaries-strict"] read_path source_path source_text
   in map parse_boundary records end
 
 fun scan_with_recovery_at read_path source_path source_text =

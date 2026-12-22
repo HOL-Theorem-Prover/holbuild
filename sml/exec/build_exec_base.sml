@@ -645,7 +645,7 @@ fun project_preload_deps plan node =
     fun needed dep = List.exists (fn name => name = HolbuildBuildPlan.logical_name dep) load_names orelse
                      is_signature_companion node dep
   in
-    List.filter needed (HolbuildBuildPlan.direct_project_deps plan node)
+    List.filter needed (library_preload_deps node (HolbuildBuildPlan.direct_project_deps plan node))
   end
 
 (* A node's HOL loads and those of DEPS, in Holmake's load order, each

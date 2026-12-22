@@ -199,6 +199,28 @@ A `verdict` has:
 `wall_ms`, `export_ms` and `peak_rss_mb`. `failed` has `kind`, `detail`, `missing` and
 `memory_cause`.
 
+### Running from a theory descriptor
+
+Use `--descriptor FILE --cone-index-dir DIR --plan-deps-key KEY --holdir PATH`
+for a cold run without a project plan. Supply `--plan-deps FILE` and
+`--load-index FILE` when those files are missing from the index directory.
+Pass `--plan-deps-delta FILE` when the plan uses a dependency delta.
+Generate the descriptor and its tables with the same holbuild version as
+the runner.
+
+An eligible cold build with `--control-fd` can emit `outline_ready` even
+when its parents are already final. Pass `--late-parent THEORY` once for each
+dependency theory whose final export is pending. Send `parent_final` with its
+`input_key` when the final export is cached. Send `parent_outline` with
+`input_key` and `outline_key` if the outline is cached earlier. After all
+parents settle, the run checks any outlines it used and verifies the staged
+theory against the final parents before publishing. A mismatch emits
+`abandoned` and exits with status 3.
+
+With `--write-cone-index`, a cold run publishes a verified dependency index
+at the verdict, including for check-only runs and proof failures. A later
+run can pass the receipt's path in `--cone-index PATH` to reuse it.
+
 ### Editing a theory again and again
 
 - `--session-checkpoints DIR` keeps states in `DIR` for the next run. After a failure,
@@ -210,9 +232,6 @@ A `verdict` has:
   If they don't fit, the script runs from the start.
 - `--first-changed-byte N` says where the edit begins. `required_steps_ms` then counts
   the steps after it. An offset beyond the end is refused.
-- `--descriptor FILE --cone-index PATH --holdir PATH` runs a script in a directory that
-  has only the script and its declared inputs. The index comes from an earlier full
-  run with `--write-cone-index`.
 - `--probe-point HANDLE --probe-script FILE` runs a script in a saved proof state.
   Its output goes to standard error, and the verdict names the state in
   `restored_probe_point`. If the state no longer fits, the status is 4 and the script

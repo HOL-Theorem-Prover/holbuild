@@ -1454,7 +1454,7 @@ type verdict_observer =
    point_ready : (string list -> unit) option, replay_until : int option,
    scan_log : {row_limit : (Position.int -> Position.int -> int) option,
                ready : {primary_end : Position.int, trailer_start : Position.int} option -> unit} option,
-   before_publish : (unit -> unit) option,
+   check_inputs : (unit -> unit) option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
 
@@ -1762,7 +1762,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       end
     val build_log = Path.concat(stage, Base.script_build_log_file)
     val validate = Option.mapPartial #validate on_verdict
-    fun before_publish () = Option.app (fn f => f ()) (Option.mapPartial #before_publish on_verdict)
+    fun check_inputs () = Option.app (fn f => f ()) (Option.mapPartial #check_inputs on_verdict)
     val validated = ref false
     fun validate_attempt passed parents_path =
       Option.app (fn accept =>
@@ -1883,7 +1883,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       else if isSome (!prepared_probe_footer) then ([], "")
       else
         let
-          val _ = before_publish ()
+          val _ = check_inputs ()
           val saves = point_saves ()
           fun prepare () =
             let
@@ -1927,7 +1927,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
          else ();
          if isSome observe_checked andalso checked then
            let
-             val _ = before_publish ()
+             val _ = check_inputs ()
              val saves = point_saves ()
              val continuations = publish_continuations probe_store family publish_chain ancestry probe_points_dir
            in observe checked [] continuations saves end
@@ -2253,7 +2253,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         | NONE =>
           (case preloaded of
                SOME {ready, release, admission, child, observation, ...} =>
-                 (release ();
+                 (check_inputs ();
+                  release ();
                   track_child observation;
                   case ready of
                       SOME ready => observe_failure ready on_ready admission child
@@ -2263,7 +2264,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             val observation = ref TheoryCache.unstarted_child
             val _ = track_child observation
             fun run ready =
-              TheoryCache.run_hol_files_to_log_with_failure ready (if scan then SOME scan_expired else NONE) observation tc
+              TheoryCache.run_hol_files_to_log_with_failure ready (if scan then SOME scan_expired else NONE)
+              check_inputs observation tc
               (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
                  (if List.exists (fn file => file = preload) (#files run_spec) then "cold"
                   else if TheoryCache.hol_context_path (#context run_spec) = deps_loaded then "deps"
@@ -2416,7 +2418,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         val _ =
           if speculative then ()
           else
-            (if !passed andalso cache_allowed then
+            (check_inputs ();
+             if !passed andalso cache_allowed then
                HolbuildCache.remove_action (TheoryCache.cache_root ()) HolbuildCacheBackend.Rerun input_key
              else ();
              install_theory_stage check_cancelled cache_allowed policy

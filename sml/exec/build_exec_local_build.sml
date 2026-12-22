@@ -277,9 +277,9 @@ fun action_checkpoints_at read_path early tc policy checkpoint_root (action : Ba
                           (fn () =>
                               case early of
                                   SOME wait => wait ()
-                                | NONE => HolbuildTheorySpans.scan_with_proof_ir_plans
+                                | NONE => HolbuildTheorySpans.scan_proof_ir_at
                                     (ProofSetup.timed_declarations policy)
-                                    read_path source_text)))
+                                    read_path (#source_file action) source_text)))
         in
           (SOME scanned,
            {source_boundaries = SOME {boundaries = boundaries, errors = errors},
