@@ -373,8 +373,9 @@ These options work only for local calls:
 
 Every build leaves a JSON file in `.holbuild/commands/`, and `call --results`
 leaves one in `RESULTS.command.json`. To choose the file yourself, set
-`HOLBUILD_COMMAND_RECORD`, and set `HOLBUILD_COMMAND_RECORD_PID` to the process ID that holbuild will have. Commands
-that holbuild starts don't match that and leave the file alone.
+`HOLBUILD_COMMAND_RECORD`, and set `HOLBUILD_COMMAND_RECORD_PID` to the process ID that
+holbuild will have. Commands that holbuild starts don't match that and leave the file
+alone.
 
 | Field | Contents |
 |---|---|
