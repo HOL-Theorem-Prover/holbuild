@@ -297,6 +297,11 @@ local
           val required_ms =
             if isSome started then SOME (getOpt (required_us, 0) div 1000) else NONE
           val resumes = if isSome started then !Actions.resume_steps else []
+          val failure = Option.map kind failed
+          val failure_kind =
+            if failure <> SOME "proof" then NONE
+            else if isSome scan then SOME "proof_failure"
+            else SOME (Status.local_failure_kind {tactic_timed_out = false, message = detail})
           val timings = Diagnostics.merge_phases
             (phases @ resumes @ !metrics @
              List.mapPartial (fn (name, value) => if value > 0 then SOME (name, LargeInt.fromInt value) else NONE)
@@ -305,7 +310,7 @@ local
           record_verdict ();
           send "verdict"
             (fields @ [Status.json_bool_field "ok" (not (isSome failed)),
-             Wire.field "failure" (Wire.nullable Wire.string (Option.map kind failed)),
+             Wire.field "failure" (Wire.nullable Wire.string failure),
              Status.json_string_field "detail" detail,
              Wire.field "probe_points" (Wire.array (map Wire.string handles)),
              Wire.field "proof_exec_us" (Wire.nullable LargeInt.toString proof_us),
@@ -316,6 +321,7 @@ local
              Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
              Wire.field "timings" (Wire.object
                (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))]
+             @ Status.json_optional_string_field "failure_kind" failure_kind
              @ (case (failed, !proof_failure) of
                     (SOME Failure.ProofFailure, SOME row) =>
                       [Wire.field "proof_failure" (Wire.object (Status.scan_failure_fields row))]
@@ -1038,7 +1044,7 @@ local
       val policy = Actions.checkpoint_policy_for_node options project node
       val load_index =
         if isSome descriptor orelse isSome write_cone
-        then SOME (Descriptor.plan_load_index {root = root, holdir = discovery_holdir} plan)
+        then SOME (Descriptor.plan_load_index 1 {root = root, holdir = discovery_holdir} plan)
         else NONE
       val _ = Option.app (fn expected =>
         if Descriptor.run_contract (Descriptor.policy expected) = Descriptor.run_contract policy andalso
@@ -1808,7 +1814,7 @@ fun run interrupted holdir maxheap jobs args =
     val (event_fd, args) =
       Options.split_value "--event-fd" "--event-fd requires N" (SOME o Wire.parse_fd "--event-fd") NONE args
     val event_fd = required "--event-fd" event_fd
-    val _ = Wire.event_fd event_fd
+    val _ = Wire.output_fd "--event-fd" event_fd
     fun report emit classification detail code =
       (failed emit classification detail [] NONE; code)
     val code = (Wire.with_events event_fd (fn emit =>
