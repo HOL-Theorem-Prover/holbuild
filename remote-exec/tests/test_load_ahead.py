@@ -1133,6 +1133,8 @@ async def test_withdrawing_an_outline_releases_its_ahead_cone_without_ending_the
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, remote_exec_engine: AsyncEngine,
 ) -> None:
     coordinator.settings.ahead_depth = 0
+    # Keep all fixture leases live while the test acquires the entire cone without heartbeats.
+    coordinator.settings.lease_seconds = 3600
     leaves = [f"leaf{i}" for i in range(256)]
     descendants = ["branch", *leaves]
     batch_id = await submit(

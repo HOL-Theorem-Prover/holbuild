@@ -27,6 +27,7 @@ from helpers import (
 from remote_exec import coordinator as coordinator_module
 from remote_exec.app import ClaimRequest
 from remote_exec.coordinator import Claim, Coordinator, HostReport, holds as holds_module
+from remote_exec.coordinator.locality import theory_key
 from remote_exec.formats import FormatError, parse_result
 
 pytestmark = pytest.mark.usefixtures("fresh_rankings")
@@ -653,18 +654,22 @@ async def test_a_newer_saving_build_without_a_pending_upload_ends_the_hold_for_t
 async def test_a_build_of_another_checkout_is_not_held_for_an_upload_of_the_theory(
     http: httpx.AsyncClient, cache: FakeCache, coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
     coordinator.settings.warm_workers = 3
     a, b = "a" * 64, "b" * 64
-    await fail_together(http, cache, [("host-1", "b0", a, True), ("host-2", "b1", b, False)])
-    await submit_as(http, "b2", "b", checkout=b)
     loop = asyncio.get_running_loop()
-    started = loop.time()
+    tick, now = loop.time(), coordinator.clock()
+    with monkeypatch.context() as clock:
+        clock.setattr(loop, "time", lambda: tick)
+        clock.setattr(coordinator, "clock", lambda: now)
+        await fail_together(http, cache, [("host-1", "b0", a, True), ("host-2", "b1", b, False)])
+        batch = await submit_as(http, "b2", "b", checkout=b)
+        key = theory_key("pkg:b", a)
 
-    left = await coordinator.claim(["standard"], "host-1-w", 0, host_id="host-1")
-    claimed = await coordinator.claim(["standard"], "host-2-w", 30, host_id="host-2")
+        assert await coordinator.claim(["standard"], "host-1-w", host_id="host-1") is None
+        assert coordinator.holds.builds[(batch, "standard")].publication is None
+        claimed = await coordinator.claim(["standard"], "host-2-w", host_id="host-2")
 
-    assert left is None
-    assert claimed is not None and (claimed.theory, claimed.checkout, claimed.last_host) == ("pkg:b", b, True)
-    assert loop.time() - started < 1
-    assert_pending_counts(coordinator, registered=1)
+        assert claimed is not None and (claimed.theory, claimed.checkout, claimed.last_host) == ("pkg:b", b, True)
+        publication = coordinator.holds.prefix_publication(key)
+        assert publication is not None and publication.host == "host-1" and tick < publication.deadline
+        assert_pending_counts(coordinator, registered=1)
