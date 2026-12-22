@@ -26,11 +26,11 @@ local
       (Substring.dropr (fn c => c = #"\"" orelse c = #"'" orelse c = #":") name, rest)
     end
 in
-fun fallback_phases started admission failure =
+fun fallback_phases started admission kind =
   let
     val elapsed = LargeInt.max (0, Time.toMilliseconds (Time.- (Time.now (), started)))
     val cause =
-      case HolbuildStatus.failure_kind failure of
+      case kind of
           "tactic_timeout" => [("fallbacktimeout", 1)]
         | "type_error" => [("fallbackstatic", 1)]
         | "child_failure" => [("fallbackchild", 1)]

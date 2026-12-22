@@ -78,6 +78,19 @@ Proof
 QED
 val _ = r := r_thm;
 SML
+cat > "$project/src/FScript.sml" <<'SML'
+Theory F
+Ancestors bool
+
+val later = ref false;
+Theorem f_thm:
+  T
+Proof
+  (fn g => if !later then raise Fail "ordinary failure mentioning tactic timed out"
+           else ACCEPT_TAC TRUTH g)
+QED
+val _ = later := true;
+SML
 # S's deferred proof runs past the tactic timeout, though it ended in place:
 # its tactic waits while a reference the script sets after the theorem holds.
 cat > "$project/src/SScript.sml" <<'SML'
@@ -112,7 +125,7 @@ Proof
 QED
 SML
 # The build's target, which isn't pipelined: a target saves checkpoints.
-write_action_theorem "$project" Z 'B E P Q R S' z_thm 'ACCEPT_TAC b_thm'
+write_action_theorem "$project" Z 'B E F P Q R S' z_thm 'ACCEPT_TAC b_thm'
 
 declare -A worker_pid
 worker_start() {
@@ -145,16 +158,21 @@ outline_ac_of() { exec_action_cache_key "$(printf 'holbuild-outline-v1\n%s\n' "$
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 exec_action_client action-spec --upload ZTheory > "$tmpdir/batch.txt"
-for theory in A B E O P Q R S U Z; do
+for theory in A B E F O P Q R S U Z; do
   declare "spec_$theory=$(action_field "$tmpdir/batch.txt" "pipe:${theory}Theory" 4)"
   declare "key_$theory=$(action_field "$tmpdir/batch.txt" "pipe:${theory}Theory" 2)"
 done
-for spec in "$spec_A" "$spec_B" "$spec_O" "$spec_P" "$spec_Q" "$spec_R" "$spec_S"; do
+for spec in "$spec_A" "$spec_B" "$spec_F" "$spec_O" "$spec_P" "$spec_Q" "$spec_R" "$spec_S"; do
   require_grep '^option pipeline=true$' "$tmpdir/remote/cas/$spec"
 done
 for spec in "$spec_E" "$spec_Z"; do
   require_no_grep '^option pipeline=true$' "$tmpdir/remote/cas/$spec"
 done
+
+run_exec_action_in_worker_dir f "$spec_F" --pipeline
+expect f 0 "status=built"
+require_grep '^detail=pipelined attempt failed, built plain: .*ordinary failure mentioning tactic timed out' "$tmpdir/f.result"
+require_no_grep '^phase-ms=\(.*,\)\?fallbacktimeout:' "$tmpdir/f.result"
 
 # B starts on A's outline while A proves, and commits once A's final entry
 # passes the gate. Its preload of A already loads U.
@@ -352,6 +370,7 @@ require_no_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key_M")"
 
 memory_action plain-oom plain-oom
 expect plain-oom 2 status=failed failure=memory memory-cause=kernel-oom
+require_grep '^phase-ms=\(.*,\)\?fallback:1\(,\|$\)' "$tmpdir/plain-oom.result"
 require_grep '^phase-ms=.*fallbackmemory:1\(,\|$\)' "$tmpdir/plain-oom.result"
 require_no_grep '^peak-rss-mb=' "$tmpdir/plain-oom.result"
 # The fallback relaunches report again; the newest names the run the result describes.
@@ -361,6 +380,7 @@ require_no_file "$tmpdir/remote/ac/$(exec_action_cache_key "$key_M")"
 
 memory_action m ''
 expect m 0 status=built "input-key=$key_M"
+require_grep '^phase-ms=\(.*,\)\?fallback:1\(,\|$\)' "$tmpdir/m.result"
 require_grep '^phase-ms=.*fallbackmemory:1\(,\|$\)' "$tmpdir/m.result"
 require_grep '^peak-rss-mb=[1-9][0-9]*$' "$tmpdir/m.result"
 require_grep 'Run out of store' "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/m.result")"

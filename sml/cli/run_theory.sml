@@ -1705,7 +1705,8 @@ local
                      raise LocalBuild.AheadAbandoned ("speculative run failed: " ^ Schedule.build_error_message e)
                    else
                      (restore_metrics := Diagnostics.fallback_phases started
-                        (!Cache.hol_children_admission_ms - admission_before) (Schedule.build_failure e) @ !restore_metrics;
+                        (!Cache.hol_children_admission_ms - admission_before)
+                        (HolbuildStatus.failure_kind (Schedule.build_failure e)) @ !restore_metrics;
                       plain_build NONE))
               in speculative () handle e as Base.Error _ => fallback e
                                      | e as Base.BuildFailure _ => fallback e end
