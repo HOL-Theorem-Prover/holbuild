@@ -1337,6 +1337,22 @@ for steps, failing in (('FAIL_TAC "seed"', True),
                 intact.replace(module)
     previous_sha = source_sha
 
+# A damaged index is a cache miss for both selection and publication.
+index, = edit_session.glob("checkpoint-store/checked-index.lease/*/current")
+for text, expected, mode in ((passing, 0, 0o644), (passing.replace(">- simp[]", ">- NO_TAC"), 1, 0)):
+    index.write_bytes(b"")
+    index.chmod(mode)
+    second_script.write_text(text)
+    verdict = session_run(second_root, second_cache, "--edit-base-sha", previous_sha,
+                          session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, expected=expected)
+    assert verdict["resume_kind"] in (None, "deps"), verdict
+    if expected:
+        assert verdict["failure"] == "proof", verdict
+        failure = verdict["proof_failure"]
+        assert failure["theorem"] == "second" and "T" in failure["goal_log"].split(), failure
+    previous_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+    assert f"source={previous_sha}" in index.read_text().splitlines()
+
 # Simulate a resume-rejection diagnostic in the child, then succeed on replay.
 retry_session = temp / "rejected-resume"
 retry_marker = temp / "retried-prefix"
