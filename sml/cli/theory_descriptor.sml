@@ -37,6 +37,7 @@ structure HolbuildTheoryDescriptor : sig
   val checkout : t -> string
   val policy : t -> HolbuildBuildExecProofSetup.checkpoint_policy
   val requires_files : t -> bool
+  val validate_with : (string -> string) -> t -> HolbuildToolchain.t -> string -> unit
   val validate : t -> HolbuildToolchain.t -> string -> unit
   val heap_key : t -> string -> string
   val tool_key : t -> string -> string
@@ -433,10 +434,10 @@ struct
   fun load_index_key (descriptor : t) = #load_index_key descriptor
   fun extra_output_paths (descriptor : t) = map #2 (#destinations descriptor)
 
-  fun validate (descriptor : t) tc source_sha256 =
+  fun validate_with hash_input (descriptor : t) tc source_sha256 =
     let
       fun verify (path, expected) =
-        let val actual = Hash.file_sha256 path
+        let val actual = hash_input path
               handle IO.Io _ => raise Invalid "declared extra input is unavailable"
                    | OS.SysErr _ => raise Invalid "declared extra input is unavailable"
         in if actual = expected then () else raise Invalid "declared extra input changed" end
@@ -446,6 +447,8 @@ struct
       else if source_sha256 <> #source_sha256 descriptor then raise Invalid "theory descriptor source changed"
       else List.app verify (#input_digests descriptor)
     end
+
+  val validate = validate_with Hash.file_sha256
 
   fun heap_key (descriptor : t) output_key =
     Proof.dependency_output_digest (#toolchain_key descriptor) (#preloads descriptor) output_key

@@ -43,7 +43,9 @@ structure HolbuildPlanDeps : sig
   val warm_checkouts : {dir : string, key : string, seed : string option} ->
     HolbuildTheoryDescriptor.t -> checkout list
   val verified_closure : {root : string, holdir : string, descriptor : HolbuildTheoryDescriptor.t,
-                          validate : entry list -> 'a, materialize : checkout list -> unit} -> t ->
+                          validate : entry list -> 'a, materialize : checkout list -> unit,
+                          hash_input : string -> string,
+                          expand_input : (unit -> (string * string) list) -> (string * string) list} -> t ->
     {target : entry, dependencies : entry list, git_deps : checkout list, validation : 'a}
 end =
 struct
@@ -591,7 +593,7 @@ struct
     handle IO.Io _ => bad "cannot publish Git checkout recipes"
          | OS.SysErr _ => bad "cannot publish Git checkout recipes"
 
-  fun verified_closure {root, holdir, descriptor, materialize, validate} ({key, rows, git_deps, ...} : t) =
+  fun verified_closure {root, holdir, descriptor, materialize, validate, hash_input, expand_input} ({key, rows, git_deps, ...} : t) =
     let
       val nodes = Vector.fromList rows
       val ids = Vector.foldli (fn (id, {entry = {keys, ...}, ...}, acc) => add (#key keys) id acc) (dict ()) nodes
@@ -629,9 +631,13 @@ struct
         else (label, resolve base, decl)
       fun expand (_, base, decl) =
         let val path = Path.mkCanonical (Base.in_root base decl)
+            val glob = HolbuildManifestUtil.glob_like decl
         in
-          if HolbuildManifestUtil.glob_like decl orelse isSome (encode path)
-          then Plan.expand_extra_dep base decl
+          if glob orelse isSome (encode path)
+          then
+            if glob orelse FileUtil.is_dir path
+            then expand_input (fn () => Plan.expand_extra_dep base decl)
+            else Plan.expand_extra_dep base decl
           else bad "library extra input is outside the run root"
         end
       fun verify id =
@@ -647,8 +653,8 @@ struct
             case (library_inputs, source_hash) of
                 (SOME {template, input_lines, input_decls}, SOME expected) =>
                   let
-                    val actual = FileUtil.hash_regular (resolve source_file)
-                    val inputs = Plan.extra_input_lines_with expand FileUtil.hash_regular (map input_decl input_decls)
+                    val actual = hash_input (resolve source_file)
+                    val inputs = Plan.extra_input_lines_with expand hash_input (map input_decl input_decls)
                     val _ = if inputs = input_lines then () else bad "library extra inputs changed"
                     fun key_of key = #input_key (#keys (entry (lookup ids key)))
                     val computed = Plan.action_keys_from_template template

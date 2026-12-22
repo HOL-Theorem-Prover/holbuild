@@ -8,9 +8,11 @@ val key = env "KEY"
 val () = OS.FileSys.chDir root
 val descriptor = HolbuildTheoryDescriptor.read (SOME holdir) (OS.Path.concat (dir, "descriptor"))
 val table = HolbuildPlanDeps.read {dir = dir, key = key, seed = NONE, delta = NONE}
+val {hash = hash_input, expand = expand_input, ...} = HolbuildDescriptorDependencies.track_inputs (Time.now ())
 val {target, dependencies, git_deps, ...} =
   HolbuildPlanDeps.verified_closure
-    {root = root, holdir = holdir, descriptor = descriptor, materialize = fn _ => (), validate = fn _ => ()} table
+    {root = root, holdir = holdir, descriptor = descriptor, materialize = fn _ => (), validate = fn _ => (),
+     hash_input = hash_input, expand_input = expand_input} table
 
 fun require message condition = if condition then () else raise Fail message
 val sources = map (OS.Path.file o #source_file) dependencies

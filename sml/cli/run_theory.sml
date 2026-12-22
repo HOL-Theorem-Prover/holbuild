@@ -559,7 +559,7 @@ local
 
   fun run_speculative
       {root, cache, tc, checkout, policy, context, action : Base.theory_action, source, log_dir, control,
-       check, send, loaded, watch_log, observe, allow_timeout_discrepancy, prepare_aux}
+       check, check_inputs, send, loaded, watch_log, observe, allow_timeout_discrepancy, prepare_aux}
       {deps, pending, late_nodes, node_key, logical, stem, literal_mldeps, input_key, load_stem, theory,
        preload_loads, preload_deps, theory_deps, theory_contract, build_library, restore}
       {observed_phases, validate_export, passing_verdict, publish} =
@@ -662,6 +662,7 @@ local
       fun outline stage =
         let
           val _ = check ()
+          val _ = check_inputs ()
           val _ = loaded ()
           val cached =
             Modules.cache_outline key target policy stage (Path.concat (home, "own-outline"))
@@ -674,6 +675,7 @@ local
         handle e as Wire.EventOutput _ => (HolbuildToolchain.cleanup_active_children (); raise e)
       fun launch action stage log_dir run =
         let
+          val _ = check_inputs ()
           val _ = watch_log (Cache.stage_build_output stage)
           val f = if null late_nodes then run else fn () =>
             Schedule.load_ahead_locally {tc = tc, root = root, base_context = context,
@@ -751,7 +753,7 @@ local
                        parents_match : (string * string) list -> bool, index : unit -> unit}
 
   fun execute_descriptor_build root emit control (request : request)
-      {start, tc, descriptor, view, source, source_hash, action : Base.theory_action, check, edit_base, speculate} =
+      {start, tc, descriptor, view, source, source_hash, action : Base.theory_action, check, check_inputs, edit_base, speculate} =
     let
       val {input_key, package, logical, relative_path, source_file, outputs, ...} = action
       val policy = Descriptor.policy descriptor
@@ -777,6 +779,7 @@ local
             SavedCone _ => ()
           | RestoredCone {index, ...} =>
               (check ();
+               check_inputs ();
                if !settled then index ()
                else raise LocalBuild.AheadAbandoned "late parents have not settled")
       val marked = Proof.probe_points_enabled policy
@@ -831,6 +834,7 @@ local
       fun validate selected {log, parents, declaration_path, passed} =
         let
           val _ = check ()
+          val _ = check_inputs ()
           val _ = if warm andalso Diagnostics.log_names_missing_file (fn _ => true) log then
             raise IncrementalFallback (MissingLoad, "a load needs dependency files") else ()
           val actual =
@@ -913,12 +917,12 @@ local
           val theorem_checkpoints = #theorem_checkpoints checkpoints
           fun record evidence =
             if warm orelse !validated then
-              record_checked
+              (check_inputs (); record_checked
                 {checkpoint_cache = checkpoint_cache, checkout = checkout, identity = identity, action = action, tc = tc,
                  start = start, carry_previous = true, source = source,
                  declaration_ends = declaration_ends, theorem_checkpoints = theorem_checkpoints,
                  heap_key = checked_key, policy = policy, parents_match = parents_match, deps_output_key = deps_output_key ()}
-                evidence
+                evidence)
             else ()
           val observer = if not has_pending andalso (marked orelse (session andalso Proof.checkpoint_enabled policy andalso saves))
             then SOME record else NONE
@@ -932,7 +936,8 @@ local
                  (SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
                         report = SOME proved, scan_report = NONE, proof_failure = SOME (fn row => proof_failure := row),
                         point_ready = NONE, scan_log = NONE, replay_until = NONE,
-                        validate = SOME (validate parents)}) NONE NONE false policy
+                        validate = SOME (validate parents),
+                        before_publish = if warm then NONE else SOME check_inputs}) NONE NONE false policy
                  tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
                  {original_source = source, script_source = source, completion_checkout = checkout} checkpoints
             in
@@ -977,7 +982,7 @@ local
                 fun drop () = (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
                 fun retain () =
                   if !Actions.discarded_deps_heap orelse not (!validated) then ()
-                  else Session.retain dependency_heap
+                  else (check_inputs (); Session.retain dependency_heap)
                   handle IO.Io _ => () | OS.SysErr _ => ()
                        | Base.Error detail => Base.warn detail | HolbuildFileLock.Error detail => Base.warn detail
               in (retain () before drop ()) handle e => (drop (); raise e) end
@@ -1001,6 +1006,7 @@ local
         end handle Base.Error _ => ()
       fun publish stage metadata elapsed =
         let
+          val _ = check_inputs ()
           val paths = Actions.action_outputs root action
           val parents = verify_dat (#data_path paths)
           val _ = Base.materialize_extra_outputs_at root owner extra_scope extra_paths
@@ -1071,7 +1077,8 @@ local
                 (run_speculative
                   {root = root, cache = cache, tc = tc, checkout = Descriptor.checkout descriptor,
                    policy = policy, context = context, action = input_action, source = source,
-                   log_dir = log_dir, control = control, check = check, send = send, loaded = loaded_input,
+                   log_dir = log_dir, control = control, check = check, check_inputs = check_inputs,
+                   send = send, loaded = loaded_input,
                    watch_log = fn path => attempt_log := path, observe = observe,
                    allow_timeout_discrepancy = relaxed, prepare_aux = fn () => finish_aux}
                   dependencies
@@ -1083,7 +1090,8 @@ local
                      | e as Failure.ActionFailed _ => if has_pending then fallback e else raise e
               end
       fun build_or_restore locked_started =
-        case if warm orelse forced orelse has_late orelse Proof.checks_only policy orelse isSome edit_base then NONE else restore_target () of
+        (check_inputs ();
+         case if warm orelse forced orelse has_late orelse Proof.checks_only policy orelse isSome edit_base then NONE else restore_target () of
             NONE => build_target locked_started
           | SOME (paths, manifest) =>
               (check ();
@@ -1091,7 +1099,7 @@ local
                send_verdict (record_locked_verdict locked_started) [] [] [] NONE "" NONE;
                finish_aux ();
                send "outputs" (output_fields start input_key paths verify_dat manifest NONE);
-               0)
+               0))
       fun report_failure locked_started e =
         (check ();
          case e of
@@ -1099,6 +1107,11 @@ local
            | Control.Closed => raise Control.Closed
            | Options.Error _ => raise e
            | LocalBuild.AheadAbandoned why => (send "abandoned" [Status.json_string_field "why" why]; 3)
+           | HolbuildDescriptorDependencies.InputsChanged detail =>
+               if !verdict <> AwaitingVerdict then (failed emit "publish" detail [] NONE; 3)
+               else if isSome (#started (!(!observation))) then
+                 (send "abandoned" [Status.json_string_field "why" detail]; 3)
+               else raise IncrementalFallback (InvalidDescriptor, detail)
            | IncrementalFallback _ => if !verdict = AwaitingVerdict then raise e
                else (failed emit "publish" (General.exnMessage e) [] NONE; 3)
            | _ =>
@@ -1230,7 +1243,7 @@ local
         | Build edit_base =>
             execute_descriptor_build root emit control request
               {start = start, tc = tc, descriptor = descriptor, view = SavedCone index, source = source,
-               source_hash = source_hash, action = action, check = check, edit_base = edit_base, speculate = NONE}
+               source_hash = source_hash, action = action, check = check, check_inputs = fn () => (), edit_base = edit_base, speculate = NONE}
     end
 
   fun execute_cold root emit interrupted control (request : request) holdir maxheap
@@ -1256,6 +1269,8 @@ local
           (check (); ignore (HolbuildGitCache.materialize
             {name = name, git = git, rev = rev, artifact_root = root, shared = true}))) recipes
       val original = Descriptor.action descriptor
+      val {hash = hash_input, expand = expand_input, check = check_inputs} =
+        HolbuildDescriptorDependencies.track_inputs start
       val names = #late request
       fun node_key (dep : PlanDeps.entry) = #key (#keys dep)
       fun input_key (dep : PlanDeps.entry) = #input_key (#keys dep)
@@ -1272,7 +1287,8 @@ local
         else named_late_theories (#logical original) names deps theory logical require_cacheable
       val {target, dependencies, validation = named, ...} =
         (PlanDeps.verified_closure {root = root, holdir = discovery_holdir, descriptor = descriptor,
-                                   materialize = materialize, validate = validate}
+                                   materialize = materialize, validate = validate,
+                                   hash_input = hash_input, expand_input = expand_input}
           (PlanDeps.read {dir = directory, key = plan_deps_key, seed = plan_deps, delta = delta}))
         handle PlanDeps.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
              | HolbuildGitCache.Error detail => raise IncrementalFallback (InvalidDescriptor, detail)
@@ -1281,7 +1297,7 @@ local
         handle IO.Io _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
              | OS.SysErr _ => raise IncrementalFallback (InvalidDescriptor, "theory source is unavailable")
       val source_hash = HolbuildHash.string_sha256 source
-      val _ = Descriptor.validate descriptor tc source_hash
+      val _ = Descriptor.validate_with hash_input descriptor tc source_hash
         handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
       val index_key = Descriptor.load_index_key descriptor
       val resolver =
@@ -1383,7 +1399,7 @@ local
         {start = start, tc = tc, descriptor = descriptor,
          view = RestoredCone {resolver = resolver, parents_match = parents_match,
                               output_key = #deps_output_key o cone, index = index_cone},
-         source = source, source_hash = source_hash, action = action, check = check, edit_base = edit_base,
+         source = source, source_hash = source_hash, action = action, check = check, check_inputs = check_inputs, edit_base = edit_base,
          speculate = speculate}
     end
     handle Failure.ActionFailed (failure, detail) =>
@@ -1768,7 +1784,7 @@ local
                          time_steps = true, report = SOME proved, scan_report = SOME (send "proof_failure"),
                          proof_failure = SOME (fn row => proof_failure := row),
                          point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
-                         validate = Option.map validate cached}) NONE NONE false policy
+                         validate = Option.map validate cached, before_publish = NONE}) NONE NONE false policy
                   tc root (#root project) directory context resume action
                   {original_source = source, script_source = source, completion_checkout = checkout} selected)
               fun restore key directory selected =
@@ -1882,7 +1898,7 @@ local
           run_speculative
             {root = root, cache = cache, tc = tc, checkout = #root project, policy = policy, context = context,
              action = action, source = source, log_dir = log_dir, control = control, check = check, send = send,
-             loaded = fn () => loaded heap_key, watch_log = fn path => attempt_log := SOME path,
+             check_inputs = fn () => (), loaded = fn () => loaded heap_key, watch_log = fn path => attempt_log := SOME path,
              observe = observe, allow_timeout_discrepancy = allow_timeout_discrepancy, prepare_aux = prepare_aux}
             {deps = deps, pending = pending, late_nodes = late_nodes, node_key = Plan.key,
              logical = Base.logical_name, stem = Base.load_stem, input_key = input_key,
@@ -2132,6 +2148,7 @@ fun run interrupted holdir maxheap jobs args =
                                                    Status.json_string_field "detail" detail]; 3)
             | Control.Closed => (event emit "abandoned" [Status.json_string_field "why" "control fd closed"]; 3)
             | Control.Cancelled => (event emit "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
+            | LocalBuild.AheadAbandoned why => (event emit "abandoned" [Status.json_string_field "why" why]; 3)
             | Control.Rejected msg => report emit "rejected" msg 4
             | Options.Error msg => report emit "rejected" msg 4
             | Descriptor.Invalid msg => report emit "rejected" msg 4

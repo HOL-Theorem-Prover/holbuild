@@ -172,14 +172,14 @@ def command(node, *args, cache_dir=cache, run_holdir=holdir):
     return [binary, "--cache-dir", str(cache_dir), *common, "--holdir", run_holdir, "--descriptor", str(descriptor), *args]
 
 
-def run_saved(node, *args, cone_path=None, cone_receipt=None, cache_dir=cache, cwd=None):
+def run_saved(node, *args, cone_path=None, cone_receipt=None, cache_dir=cache, cwd=None, env=None):
     if cone_receipt is None:
         cone_flags = ["--cone-index", str(cone_path or cone)]
     else:
         cone_flags = ["--cone-index-dir", str(Path(cone_receipt["path"]).parent),
                       "--deps-output-key", cone_receipt["deps_output_key"]]
     result = subprocess.run(command(node, *cone_flags, *args, cache_dir=cache_dir),
-                            text=True, capture_output=True, timeout=60, cwd=cwd or minimal)
+                            text=True, capture_output=True, timeout=60, cwd=cwd or minimal, env=env)
     return result.returncode, [json.loads(line) for line in result.stdout.splitlines()], result.stderr
 
 
@@ -243,9 +243,11 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
     pipeline_plan = [*base, "plan", "--json", "--plan-deps-out", str(pipeline_deps),
                      "--load-index-out", str(pipeline_loads), "--plan-out", str(pipeline_handoff)]
 
+    pipeline_env = {**os.environ, "HOLBUILD_PIPELINE": "on"}
+
     def child_plan(*flags):
         return load_plan(subprocess.check_output(
-            [*pipeline_plan, *flags, "ChildTheory"], cwd=pipeline_root))
+            [*pipeline_plan, *flags, "ChildTheory"], cwd=pipeline_root, env=pipeline_env))
 
     def cold_args(plan, directory):
         return ["--cone-index-dir", str(directory), "--plan-deps-key", plan["plan_deps_key"], "--plan-deps",
@@ -262,7 +264,7 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
     def controlled(node, *args, cwd=pipeline_root, early=(), react=None, on_start=None, env=None):
         descriptor.write_text(node["descriptor"])
         return stream_run([*stream_base, "--descriptor", str(descriptor), *args],
-                          cwd=cwd, early=early, react=react, on_start=on_start, env=env)
+                          cwd=cwd, early=early, react=react, on_start=on_start, env=env or pipeline_env)
 
     def answer_modules(event, send):
         if event["type"] == "module_need":
@@ -322,8 +324,98 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
         for field in ("input_key", "cutoff", "manifest_sha256"):
             assert events[-1][field] == full[-1][field], (events, full)
         assert emitted_cone(events)["deps_output_key"] == emitted_cone(full)["deps_output_key"]
+        assert loaded_heap(events) == loaded_heap(full)
     assert {parent["name"] for parent in settled[-1]["cutoff"]["dat_parents"]} >= {"Seed"}
     assert "Order" not in {parent["name"] for parent in settled[-1]["cutoff"]["dat_parents"]}
+
+    own_outline = next(event["outline_key"] for event in zero_late if event["type"] == "outline_ready")
+    outline_action = cache / "actions" / own_outline / "manifest"
+    assert outline_action.is_file()
+
+    def wait_for_marker(process, directory, marker):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and process.poll() is None:
+            if next(directory.rglob(marker), None) is not None:
+                return
+            time.sleep(0.01)
+        raise AssertionError(f"{marker} missing (run status {process.poll()})")
+
+    seed_lib = minimal_pipeline / "src/SeedLib.sml"
+    library_bytes = seed_lib.read_bytes()
+
+    def change_library():
+        seed_lib.write_bytes(library_bytes + b"\n(* Library edited during the build. *)\n")
+
+    def reply_after_edit(event, send):
+        if event["type"] == "tool_cache_need":
+            change_library()
+            send("tool_cache_ready", key=event["key"], found=False)
+        else:
+            answer_modules(event, send)
+
+    def assert_no_publication(events, directory):
+        assert all(event["type"] not in ("outline_ready", "cone_index", "verdict", "outputs") for event in events), events
+        assert not list(directory.rglob("keys")), events
+        assert not child_action.exists() and not outline_action.exists(), events
+
+    child_action.unlink()
+    outline_action.unlink()
+    for flags in ((), ("--force=theory",)):
+        directory = work / "library-change-before-launch"
+        try:
+            code, events, log = controlled(
+                child_node, *cold_args(pipeline, directory), "--write-cone-index", *flags,
+                "--tool-cache-dir", str(work / "library-tool-cache"), cwd=minimal_pipeline, react=reply_after_edit)
+        finally:
+            seed_lib.write_bytes(library_bytes)
+        assert code == 3 and events[-1].get("reason") == "invalid_descriptor", (events, log)
+        assert_no_publication(events, directory)
+
+    def finish_seed(event, send):
+        if event["type"] == "outline_ready":
+            send("parent_final", input_key=seed_node["input_key"])
+
+    for edited in (True, False):
+        directory = work / ("library-change-after-launch" if edited else "library-unchanged-after-launch")
+
+        def send_waiting_outline(process, send):
+            wait_for_marker(process, minimal_pipeline / ".holbuild" / "run-theory", "waiting-SeedTheory")
+            if edited:
+                change_library()
+            kind, fields = parent_outline
+            send(kind, **fields)
+
+        try:
+            code, events, log = controlled(
+                child_node, *cold_args(pipeline, directory), "--write-cone-index", "--late-parent", "SeedTheory",
+                cwd=minimal_pipeline, react=finish_seed, on_start=send_waiting_outline,
+                env={**pipeline_env, "HOLBUILD_REMOTE_PREPARATION_RECHECK": "1"})
+        finally:
+            if edited:
+                seed_lib.write_bytes(library_bytes)
+        if edited:
+            assert code == 3 and events[-1]["type"] == "abandoned", (events, log)
+            assert "SeedLib.sml" in events[-1]["why"], events
+            assert_no_publication(events, directory)
+        else:
+            assert code == 0 and events[-1]["cutoff"] == settled[-1]["cutoff"], (events, log)
+            assert outline_action.is_file() and child_action.is_file(), events
+            child_action.unlink()
+
+    def close_during_tool_request(process, _send):
+        close_during_tool_request.close = process.stdin.close
+
+    def close_on_tool_request(event, _send):
+        if event["type"] == "tool_cache_need":
+            close_during_tool_request.close()
+
+    directory = work / "closed-during-tool-cache"
+    code, events, log = controlled(
+        child_node, *cold_args(pipeline, directory), "--write-cone-index",
+        "--tool-cache-dir", str(work / "closed-tool-cache"), cwd=minimal_pipeline,
+        react=close_on_tool_request, on_start=close_during_tool_request)
+    assert code == 3 and events[-1]["type"] == "abandoned", (events, log)
+    assert not list(directory.rglob("keys")), events
 
     mismatch_cones = work / "mismatched-cones"
     final_manifest = seed_action.read_bytes()
@@ -479,6 +571,109 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
         deferred_child, *cold_args(deferred, work / "deferred-timing-cones"), cwd=minimal_pipeline,
         react=answer_modules, env={**os.environ, "HOLBUILD_REMOTE_PREPARATION_RECHECK": "1"})
     assert code == 0 and any(event["type"] == "outline_ready" for event in events), (events, log)
+
+    checked_plan = child_plan("--check-only")
+    checked_child = next(node for node in checked_plan["nodes"] if node["id"] == "ChildTheory")
+    seed_final = ("parent_final", {"input_key": seed_node["input_key"]})
+    code, events, log = controlled(
+        checked_child, *cold_args(checked_plan, work / "check-only-late-cones"), "--write-cone-index",
+        "--late-parent", "SeedTheory", cwd=minimal_pipeline, early=(seed_final,))
+    assert code == 0 and [event["type"] for event in events] == ["deps_loaded", "cone_index", "verdict"], (events, log)
+    assert emitted_cone(events)["deps_output_key"] == emitted_cone(full)["deps_output_key"], events
+
+    # The marked path uses the settled output key for its saved state, even
+    # when the request mentions a late dependency.
+    marked_text = child_text + """
+Theorem probe_here: T /\\ T
+Proof
+  conj_tac
+  >- simp[]
+  >- cheat
+QED
+"""
+    pipeline_child.write_text(marked_text)
+    child_script.write_text(marked_text)
+    marked_plan = child_plan("--probes-may-follow")
+    marked = next(node for node in marked_plan["nodes"] if node["id"] == "ChildTheory")
+    marked_action = cache / "actions" / marked["input_key"] / "manifest"
+    heaps = cache / "checkpoint-store"
+    old_heaps = set(heaps.glob("probe-deps-*/deps_loaded.save"))
+    for edited in (True, False):
+        name = "library-change-during-capture" if edited else "library-unchanged-during-capture"
+        capture_pause = work / name / "capture"
+        capture_pause.mkdir(parents=True)
+        capture_session = work / name / "session"
+        directory = work / name / "cones"
+        capture_env = {**pipeline_env, "HOLBUILD_TEST_CAPTURE_PAUSE": str(capture_pause)}
+
+        def release_capture(process, _send):
+            try:
+                wait_for_marker(process, capture_pause, "reached")
+                if edited:
+                    change_library()
+            finally:
+                (capture_pause / "release").touch()
+
+        try:
+            code, events, log = controlled(
+                marked, *cold_args(marked_plan, directory), "--write-cone-index", "--late-parent", "SeedTheory",
+                "--session-checkpoints", str(capture_session),
+                cwd=minimal_pipeline, early=(seed_final,), on_start=release_capture,
+                env=capture_env)
+        finally:
+            if edited:
+                seed_lib.write_bytes(library_bytes)
+        store = capture_session / "checkpoint-store"
+        states = list(store.glob("checked-index.lease/*/current"))
+        generations = list(store.glob("*/*.gen"))
+        captured = set(heaps.glob("probe-deps-*/deps_loaded.save")) - old_heaps
+        if edited:
+            assert code == 3 and events[-1]["type"] == "abandoned", (events, log)
+            assert not (states or generations or captured or marked_action.exists()), events
+            assert all(event["type"] not in ("verdict", "cone_index", "outputs") for event in events), events
+            assert not list(directory.rglob("keys")), events
+        else:
+            assert code == 0 and states and generations and captured, (events, log)
+            point, = [handle for event in events if event["type"] == "verdict"
+                      for handle in event["probe_points"] if "\tstate=saved" in handle]
+            probe_script = work / "late-probe.sml"
+            probe_script.write_text("val SOME _ = HolbuildProbePoints.saved_point ();\n")
+            code, events, log = run_saved(
+                marked, "--probe-point", point, "--probe-script", str(probe_script),
+                "--session-checkpoints", str(capture_session), cone_receipt=emitted_cone(events),
+                cwd=minimal_pipeline, env=capture_env)
+            assert code == 0 and events[-1]["ok"] and events[-1]["resume_kind"] == "probe", (events, log)
+
+
+    malformed_child = """Theory Child
+Ancestors Seed
+
+Theorem broken:
+  T
+Proof
+  simp [TRUTH
+QED
+
+Theorem later:
+  T
+Proof
+  simp[]
+QED
+"""
+    pipeline_child.write_text(malformed_child)
+    child_script.write_text(malformed_child)
+    malformed_plan = child_plan("--skip-proof-steps")
+    malformed = next(node for node in malformed_plan["nodes"] if node["id"] == "ChildTheory")
+    for root, flags in (
+            (pipeline_root, ("--plan", str(pipeline_handoff), "--skip-proof-steps")),
+            (minimal_pipeline, cold_args(malformed_plan, work / "malformed-cones"))):
+        code, events, log = controlled(malformed, *flags, "--force=theory", cwd=root, react=answer_modules)
+        assert code == 1 and events[-1]["type"] == "failed", (events, log)
+        diagnostic = log.split("HOL source parser recovered while instrumenting theorem boundaries", 1)
+        assert len(diagnostic) == 2, log
+        script = root / "src/ChildScript.sml"
+        assert f"source: {script}:8:1" in diagnostic[1], log
+        assert f"note: unclosed '[' opened at {script}:7:8" in diagnostic[1], log
 
 
 original_text = source.read_text()

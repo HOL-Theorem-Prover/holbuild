@@ -1454,6 +1454,7 @@ type verdict_observer =
    point_ready : (string list -> unit) option, replay_until : int option,
    scan_log : {row_limit : (Position.int -> Position.int -> int) option,
                ready : {primary_end : Position.int, trailer_start : Position.int} option -> unit} option,
+   before_publish : (unit -> unit) option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
 
@@ -1761,6 +1762,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       end
     val build_log = Path.concat(stage, Base.script_build_log_file)
     val validate = Option.mapPartial #validate on_verdict
+    fun before_publish () = Option.app (fn f => f ()) (Option.mapPartial #before_publish on_verdict)
     val validated = ref false
     fun validate_attempt passed parents_path =
       Option.app (fn accept =>
@@ -1881,6 +1883,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       else if isSome (!prepared_probe_footer) then ([], "")
       else
         let
+          val _ = before_publish ()
           val saves = point_saves ()
           fun prepare () =
             let
@@ -1924,6 +1927,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
          else ();
          if isSome observe_checked andalso checked then
            let
+             val _ = before_publish ()
              val saves = point_saves ()
              val continuations = publish_continuations probe_store family publish_chain ancestry probe_points_dir
            in observe checked [] continuations saves end

@@ -1,4 +1,9 @@
 structure HolbuildDescriptorDependencies : sig
+  exception InputsChanged of string
+  val track_inputs : Time.time ->
+    {hash : string -> string,
+     expand : (unit -> (string * string) list) -> (string * string) list,
+     check : unit -> unit}
   val prepare :
     {root : string, tc : HolbuildToolchain.t, discovery_holdir : string,
      resolver : HolbuildTheoryCone.resolver, allow_timeout_discrepancy : bool, check : unit -> unit} ->
@@ -16,6 +21,60 @@ struct
   structure Descriptor = HolbuildTheoryDescriptor
   structure PlanDeps = HolbuildPlanDeps
   structure Path = OS.Path
+  structure Stat = HolbuildStatCache
+
+  exception InputsChanged of string
+
+  fun track_inputs started =
+    let
+      val started_ns = Time.toNanoseconds started
+      val files = ref (Binarymap.mkDict String.compare)
+      val expansions = ref []
+      val failure = ref NONE
+      fun changed detail = (failure := SOME detail; raise InputsChanged detail)
+      fun check_failure () = Option.app (fn detail => raise InputsChanged detail) (!failure)
+      fun read path =
+        let val (st, digest) = HolbuildFileUtil.hash_regular_with_stat path
+        in (Stat.ident_of_stat st, digest) end
+      fun hash path =
+        case Binarymap.peek (!files, path) of
+            SOME (_, digest) => digest
+          | NONE =>
+              let val result as (_, digest) = read path
+              in files := Binarymap.insert (!files, path, result); digest end
+      fun sorted_paths files =
+        HolbuildBuildPlan.sort_strings (map (fn (rel, path) => rel ^ "\000" ^ path) files)
+      fun expand f =
+        let val observed = f ()
+        in expansions := (f, sorted_paths observed) :: !expansions; observed end
+      fun matches path ident =
+        case Stat.regular_ident path of SOME current => Stat.same_ident (ident, current) | NONE => false
+      fun verify_file (path, (ident, expected)) =
+        let
+          fun invalid () = changed ("declared source or input changed: " ^ path)
+          val _ = if matches path ident then () else invalid ()
+        in
+          if Stat.racy_at started_ns ident then
+            let
+              val (opened, digest) = read path
+                handle IO.Io _ => invalid () | OS.SysErr _ => invalid ()
+            in
+              if digest = expected andalso Stat.same_ident (opened, ident) andalso matches path ident
+              then () else invalid ()
+            end
+          else ()
+        end
+      fun verify_expansion (expand, expected) =
+        let val actual = expand ()
+              handle HolbuildBuildPlan.Error detail => changed detail
+                   | IO.Io _ => changed "library extra inputs are unavailable"
+                   | OS.SysErr _ => changed "library extra inputs are unavailable"
+        in if sorted_paths actual = expected then () else changed "library extra inputs changed" end
+      fun check () =
+        (check_failure ();
+         List.app verify_expansion (!expansions);
+         Binarymap.app verify_file (!files))
+    in {hash = hash, expand = expand, check = check} end
 
   fun prepare {root, tc, discovery_holdir, resolver = {load_stem, owner_declares, extra_output_dir},
                allow_timeout_discrepancy, check} =

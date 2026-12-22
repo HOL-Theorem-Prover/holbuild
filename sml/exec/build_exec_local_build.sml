@@ -119,9 +119,9 @@ fun reject_unenforced_tactic_timeout policy (action : Base.theory_action) detail
                      #logical action ^ " because theorem instrumentation is unavailable\n" ^
                      detail)
 
-fun source_boundaries_for_action policy (action : Base.theory_action) source_path source_text =
+fun source_boundaries_for_action policy (action : Base.theory_action) read_path source_text =
   SOME (Base.detail_time_phase "build.exec.node.analyse_boundaries"
-          (fn () => ProofSetup.discover_theorem_boundaries_recovering source_path source_text))
+          (fn () => ProofSetup.discover_theorem_boundaries_recovering read_path (#source_file action) source_text))
   handle Base.Error msg =>
     (reject_unenforced_tactic_timeout policy action msg;
      Base.warn ("could not safely instrument theorem boundaries for " ^ #logical action ^
@@ -262,7 +262,7 @@ fun declaration_checkpoints_for_action policy checkpoint_root (action : Base.the
              "; building without termination-definition checkpoints for this theory\n" ^ msg);
        [])
 
-fun action_checkpoints_at source_path early tc policy checkpoint_root (action : Base.theory_action) source_text =
+fun action_checkpoints_at read_path early tc policy checkpoint_root (action : Base.theory_action) source_text =
   let
     (* On a failed combined scan, retrying either request would reread the same source. *)
     val (scanned, source_spans) =
@@ -279,14 +279,14 @@ fun action_checkpoints_at source_path early tc policy checkpoint_root (action : 
                                   SOME wait => wait ()
                                 | NONE => HolbuildTheorySpans.scan_with_proof_ir_plans
                                     (ProofSetup.timed_declarations policy)
-                                    source_path source_text)))
+                                    read_path source_text)))
         in
           (SOME scanned,
            {source_boundaries = SOME {boundaries = boundaries, errors = errors},
             termination_diagnostics = available_termination_diagnostics policy action termination_error terminations})
         end
         handle HolbuildTheoryCheckpoints.Error msg => (NONE, source_spans_unavailable policy action msg)
-      else (NONE, source_spans_for_action policy action source_path source_text)
+      else (NONE, source_spans_for_action policy action read_path source_text)
     val theorem_checkpoints =
       case #source_boundaries source_spans of
           NONE => []
@@ -303,7 +303,7 @@ fun action_checkpoints_at source_path early tc policy checkpoint_root (action : 
       case scanned of SOME scan => #declarations scan
       | NONE =>
           if ProofSetup.proof_steps_enabled policy orelse not (ProofSetup.timed_declarations policy) then no_declarations
-          else HolbuildTheorySpans.scan_declarations source_path source_text
+          else HolbuildTheorySpans.scan_declarations_at read_path (#source_file action) source_text
                handle HolbuildTheoryCheckpoints.Error _ => no_declarations
     val termination_checkpoints =
       if null declaration_checkpoints orelse not (ProofSetup.has_staged_termination tc) then []

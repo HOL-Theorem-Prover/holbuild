@@ -5,7 +5,7 @@ structure HolbuildTheorySpans : sig
      termination_error: string option, terminations: HolbuildTheoryCheckpoints.termination list}
   val scan_strict: string -> string -> HolbuildTheoryCheckpoints.boundary list
   val scan_terminations_strict: string -> string -> HolbuildTheoryCheckpoints.termination list
-  val scan_declarations: string -> string -> HolbuildTheoryCheckpoints.declaration_scan
+  val scan_declarations_at: string -> string -> string -> HolbuildTheoryCheckpoints.declaration_scan
   type proof_scan =
     {boundaries: HolbuildTheoryCheckpoints.boundary list,
      boundary_plans: (string * string) option list, declarations: HolbuildTheoryCheckpoints.declaration_scan,
@@ -13,7 +13,7 @@ structure HolbuildTheorySpans : sig
      termination_plans: (string * string) option list, terminations: HolbuildTheoryCheckpoints.termination list}
   val scan_with_proof_ir_plans: bool -> string -> string -> proof_scan
   val scan_cached_proof_ir: string -> string -> string -> (unit -> string) -> proof_scan
-  val scan_with_recovery: string -> string ->
+  val scan_with_recovery_at: string -> string -> string ->
     {boundaries: HolbuildTheoryCheckpoints.boundary list, errors: string list}
 end =
 struct
@@ -168,8 +168,8 @@ fun scan_strict source_path source_text =
   let val (records, _) = response_records ["boundaries-strict"] source_path source_text
   in map parse_boundary records end
 
-fun scan_with_recovery source_path source_text =
-  let val (records, errors) = response_records ["boundaries-recovering"] source_path source_text
+fun scan_with_recovery_at read_path source_path source_text =
+  let val (records, errors) = response_records_at ["boundaries-recovering"] read_path source_path source_text
   in {boundaries = map parse_boundary (List.filter boundary_record records),
       errors = errors} end
 
@@ -199,8 +199,8 @@ fun declaration_scan records =
         | _ => NONE) records
   in {spans = spans, line_pragmas = line_pragmas} end
 
-fun scan_declarations source_path source_text =
-  declaration_scan (#1 (response_records ["declarations"] source_path source_text))
+fun scan_declarations_at read_path source_path source_text =
+  declaration_scan (#1 (response_records_at ["declarations"] read_path source_path source_text))
 
 (* As scan_boundaries_and_terminations_recovering_strict, with each
    boundary's and termination's proof-IR plan expression and factories, in

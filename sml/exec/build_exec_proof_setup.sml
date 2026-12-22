@@ -34,8 +34,8 @@ fun has_staged_termination (tc : HolbuildToolchain.t) =
 fun discover_theorem_boundaries source_path source_text =
   HolbuildTheorySpans.scan source_path source_text
 
-fun discover_theorem_boundaries_recovering source_path source_text =
-  HolbuildTheorySpans.scan_with_recovery source_path source_text
+fun discover_theorem_boundaries_recovering read_path source_path source_text =
+  HolbuildTheorySpans.scan_with_recovery_at read_path source_path source_text
   handle HolbuildTheoryCheckpoints.Error msg => raise Base.Error msg
 
 fun discover_theorem_boundaries_strict source_path source_text =
