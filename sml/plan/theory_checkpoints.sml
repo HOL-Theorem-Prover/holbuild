@@ -273,7 +273,8 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
      ", plan_theorem = NONE : string option" ^
      ", goal_differences = " ^ Bool.toString goal_differences ^
      ", trace_all = " ^ (if trace_all then "true" else "false") ^
-     ", plan_only_marker = NONE : string option};"] @
+     ", plan_only_marker = NONE : string option};",
+   "val _ = HolbuildScriptPhaseClock := SOME (HolbuildProofRuntime.hol_part_end_ref, HolbuildProofRuntime.hol_phases_ref);"] @
   (case (scan_failures, timeout_marker) of
        (SOME ({directory, groups, ...} : scan), SOME path) =>
          let

@@ -1251,7 +1251,87 @@ fun write_script_error_recorder stage_dir =
      "end;"]
   end
 
-fun write_theory_script_start scan edit_parents time_declarations record_script_error path source_file =
+(* Observe the proof clock outside the checkpointed runtime. The generated
+   prelude supplies it after install, including when replaying a saved prefix. *)
+val script_gap_clock =
+  "val HolbuildScriptPhaseClock = ref (NONE : (LargeInt.int ref * (string * LargeInt.int) list ref) option);"
+
+fun script_gap_timing_lines sig_path =
+  ["  type phrase = {first : int, last : int, ms : LargeInt.int}",
+   "  type stretch = {first : int, last : int, ms : LargeInt.int, slow : phrase option}",
+   "  val stretch = ref (NONE : stretch option)",
+   "  val longest = ref ([] : stretch list)",
+   "  val export = ref (NONE : LargeInt.int option)",
+   "  fun ms_now () = Time.toMilliseconds (Time.now ())",
+   "  fun nonnegative n = LargeInt.max (0, n)",
+   "  fun phase () = Option.map (fn (part, phases) =>",
+   "      (!part, case List.find (fn (name, _) => name = \"holgap\") (!phases) of",
+   "          NONE => 0 | SOME (_, ms) => ms)) (!HolbuildScriptPhaseClock)",
+   "  fun add first last ms phrase =",
+   "    if ms <= 0 then ()",
+   "    else stretch := SOME (case !stretch of",
+   "        NONE => {first = first, last = last, ms = ms, slow = phrase}",
+   "      | SOME old =>",
+   "          {first = Int.min (first, #first old), last = Int.max (last, #last old),",
+   "           ms = ms + #ms old,",
+   "           slow = case (phrase, #slow old) of",
+   "               (SOME p, SOME q) => if #ms p > #ms q then phrase else #slow old",
+   "             | (NONE, keep) => keep | (candidate, NONE) => candidate})",
+   "  fun close () =",
+   "    let",
+   "      fun insert 0 _ rows = rows",
+   "        | insert _ (row : stretch) [] = [row]",
+   "        | insert budget row (head :: rest) =",
+   "            if #ms row > #ms head then row :: head :: rest",
+   "            else head :: insert (budget - 1) row rest",
+   "      fun retain row =",
+   "        let val rows = insert 4 row (!longest)",
+   "        in longest := List.take (rows, Int.min (length rows, 4)) end",
+   "    in Option.app retain (!stretch); stretch := NONE end",
+   "  fun timed compile =",
+   "    let",
+   "      val first = line ()",
+   "      val before_phase = phase ()",
+   "      val started = ms_now ()",
+   "      val _ = compile ()",
+   "      val ended = ms_now ()",
+   "      val after_phase = phase ()",
+   "      val last = line ()",
+   "      val source_end = !HolbuildScriptLastLine",
+   "      val first = if first > source_end then last else first",
+   "      val last = if last > source_end then first else last",
+   "      val (first, last) = (Int.min (first, last), Int.max (first, last))",
+   "      fun source_time ms phrase = if last <= source_end then add first last ms phrase else ()",
+   "      fun whole ms = source_time ms (SOME {first = first, last = last, ms = ms})",
+   "    in",
+   "      if not (isSome (!export)) andalso",
+   "         (HolbuildRuntime.readable " ^ HolbuildToolchain.sml_string sig_path ^ " handle OS.SysErr _ => false)",
+   "      then export := SOME (nonnegative (ended - started))",
+   "      else case (before_phase, after_phase) of",
+   "          (NONE, NONE) => whole (ended - started)",
+   "        | (SOME (previous, old_gap), SOME (latest, new_gap)) =>",
+   "            if previous = latest then whole (ended - started)",
+   "            else (source_time (nonnegative (new_gap - old_gap - nonnegative (started - previous))) NONE;",
+   "                  close (); source_time (nonnegative (ended - latest)) NONE)",
+   "        | _ => stretch := NONE",
+   "    end",
+   "  fun report () =",
+   "    let",
+   "      fun range first last = Int.toString first ^ \"-\" ^ Int.toString last",
+   "      fun seconds ms = Time.fmt 3 (Time.fromMilliseconds ms)",
+   "      fun row kind ({first, last, ms, slow} : stretch) =",
+   "        String.concat [\"holbuild script-timing kind=\", kind, \" seconds=\", seconds ms,",
+   "          \" lines=\", range first last,",
+   "          case slow of NONE => \"\" | SOME p =>",
+   "            \" longest-phrase=\" ^ range (#first p) (#last p) ^ \" phrase-seconds=\" ^ seconds (#ms p), \"\\n\"]",
+   "      val rows = map (row \"gap\") (!longest) @",
+   "        (case !stretch of NONE => [] | SOME tail => [row \"tail\" tail]) @",
+   "        (case !export of NONE => [] | SOME ms => [\"holbuild script-timing kind=export seconds=\" ^ seconds ms ^ \"\\n\"])",
+   "    in",
+   "      if null rows then () else HolbuildBoundedOutput.text (TextIO.stdErr, \"\\n\" ^ String.concat rows)",
+   "    end handle IO.Io _ => () | OS.SysErr _ => ()"]
+
+fun write_theory_script_start scan edit_parents time_declarations record_script_error path source_file sig_path =
   (* QUse checks for parse errors after evaluating the translated declaration.
      A recovered proof can run indefinitely before that check. *)
   let
@@ -1277,6 +1357,8 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
   write_text path (String.concatWith "\n" (
     [phase_mark_line "holscriptstart",
      "val _ = HolbuildRuntime.on_edit_script_failure := (fn () => (" ^ getOpt (failure_report, "()") ^ "));",
+     script_gap_clock,
+     "val HolbuildScriptLastLine = ref (valOf Int.maxInt);",
      "val HolbuildQUseFailOnError = ref false;"] @
     ["val _ = Listener.remove_listener Theory.delta_hook \"holbuild verdict\";"] @
     (if !mark_deps_loaded then
@@ -1293,11 +1375,13 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
      "  val input = HOLFileSys.openIn " ^ HolbuildToolchain.sml_string generated_script_file,
      "  val _ = if marked then TextIO.closeOut (TextIO.openOut active) else ()",
      "  val {read, fileline, eof} = HOLSource.streamToReader {quietOpen = false, print = parse_error} file input",
-     "  fun line () = #line (fileline ()) + 1",
+     "  fun line () = #line (fileline ()) + 1"] @
+    script_gap_timing_lines sig_path @
+    [
      "in",
      (* HOL's uncaught exception can otherwise share the last line of script output. *)
      "  (while not (eof ()) do (",
-     "    " ^ compile_one ^ ";",
+     "    timed (fn () => " ^ compile_one ^ ");",
      "    " ^ clear_error ^ "if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
        (if time_declarations then "(" ^ abort ^ failure_event ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^
        " else ())",
@@ -1306,7 +1390,8 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
      "       TextIO.flushOut TextIO.stdErr) handle IO.Io _ => () | OS.SysErr _ => ());",
      "     " ^ clear_error ^ scan_interrupt ^ pending_failure ^ failure_event ^ "PolyML.Exception.reraise e));",
      "  if marked then OS.FileSys.rename {old = active, new = " ^ HolbuildToolchain.sml_string script_finished_file ^ "} else ();",
-     "  HOLFileSys.closeIn input",
+     "  HOLFileSys.closeIn input;",
+     "  report ()",
      "end;", ""]))
   end
 

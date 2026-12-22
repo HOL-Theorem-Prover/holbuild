@@ -903,6 +903,10 @@ fun write_theory_script capture defer_proofs policy completion_checkout root che
     val source_name = #source_name action
     val logical = #logical action
     val generated_script = Path.concat (Path.dir script_start, Base.generated_script_file)
+    val last_line = HolbuildTheoryDiagnostics.line_number_at source_text (size source_text)
+    fun write_source text =
+      Base.write_text generated_script
+        ("val () = HolbuildScriptLastLine := " ^ Int.toString last_line ^ ";\n" ^ text)
     val load_lines = map (Base.theory_load_line root) (#loads action)
     fun proof_record _ =
       let
@@ -919,7 +923,7 @@ fun write_theory_script capture defer_proofs policy completion_checkout root che
   in
   if not (ProofSetup.checkpoint_enabled policy) then
     ((if ProofSetup.promotes_preload policy then Base.write_promoting_preload else Base.write_plain_preload) load_lines preload;
-     Base.write_text generated_script (ProofSetup.instrumented_source defer_proofs policy scan false (SOME timeout_marker) source_name source_text 0 checkpoints [] terminations declarations);
+     write_source (ProofSetup.instrumented_source defer_proofs policy scan false (SOME timeout_marker) source_name source_text 0 checkpoints [] terminations declarations);
      {context = base_context, files = [preload, script_start], failure_checkpoints = [],
       failed_prefix_context = NONE, resume_before = 0, prefix_complete = true})
   else
@@ -935,7 +939,7 @@ fun write_theory_script capture defer_proofs policy completion_checkout root che
            List.app (fn {context_path, ...} => Base.ensure_parent context_path) declaration_checkpoints)
       fun run_from_deps_checkpoint () =
         (ensure_source_checkpoint_parents ();
-         Base.write_text generated_script (ProofSetup.instrumented_source NONE policy scan false (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
+         write_source (ProofSetup.instrumented_source NONE policy scan false (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
          ProofSetup.checkpoint_resume_message logical ["from: deps-loaded checkpoint"];
          resume_steps := [("resdepsn", 1)];
          {context = TheoryCache.HolState deps_loaded, files = [script_start], failure_checkpoints = [deps_loaded],
@@ -947,12 +951,12 @@ fun write_theory_script capture defer_proofs policy completion_checkout root che
          ensure_source_checkpoint_parents ();
          if ProofSetup.saves_progress policy then Base.write_preload capture load_lines deps_loaded deps_ok preload
          else Base.write_plain_preload load_lines preload;
-         Base.write_text generated_script (ProofSetup.instrumented_source NONE policy scan (not (ProofSetup.saves_progress policy)) (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
+         write_source (ProofSetup.instrumented_source NONE policy scan (not (ProofSetup.saves_progress policy)) (SOME timeout_marker) source_name source_text 0 checkpoints declaration_checkpoints terminations declarations);
          {context = base_context, files = [preload, script_start], failure_checkpoints = [],
           failed_prefix_context = NONE, resume_before = 0, prefix_complete = true})
       fun write_prefix_script origin contexts checkpoint =
         (ensure_source_checkpoint_parents ();
-         Base.write_text generated_script (ProofSetup.failed_prefix_resume_source origin policy scan contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations declarations checkpoint))
+         write_source (ProofSetup.failed_prefix_resume_source origin policy scan contexts timeout_marker source_name source_text checkpoints declaration_checkpoints terminations declarations checkpoint))
       fun run_from_failed_prefix {checkpoint, step_count} =
         let
           val path = #failed_prefix_path checkpoint
@@ -970,7 +974,7 @@ fun write_theory_script capture defer_proofs policy completion_checkout root che
       fun run_from_replay {boundary, path, safe_name, kind, failure_checkpoints} =
         let
           val _ = ensure_source_checkpoint_parents ()
-          val _ = Base.write_text generated_script (ProofSetup.instrumented_source NONE policy scan false (SOME timeout_marker) source_name source_text boundary checkpoints declaration_checkpoints terminations declarations)
+          val _ = write_source (ProofSetup.instrumented_source NONE policy scan false (SOME timeout_marker) source_name source_text boundary checkpoints declaration_checkpoints terminations declarations)
           val _ = ProofSetup.checkpoint_resume_message logical
             ["from: " ^ kind ^ " checkpoint after " ^ safe_name,
              "continuing at: " ^ ProofSetup.source_location_text (#source_file action) source_text boundary]
@@ -1158,6 +1162,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_scr
   let
     val stage_root = Storage.stage_root_at root (#input_key action)
     val stage = action_stage root action
+    val sig_path = Storage.staged_theory_file stage (#logical action) ".sig"
     fun stage_input {path, from} =
       let val dst = Base.normalize_path (Base.in_root stage_root path)
       in Base.ensure_parent dst; Base.copy_binary from dst end
@@ -1177,9 +1182,9 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_scr
     Base.write_child_policy_with {module_cache = not speculative orelse !Base.speculative_module_cache orelse HolbuildActionSandbox.active ()} tc
       (Path.concat(stage, "holbuild-child-policy.sml"));
     Base.write_theory_script_start scan edit_parents time_declarations record_script_error
-      (Path.concat(stage, Base.script_start_file)) (#source_file action);
+      (Path.concat(stage, Base.script_start_file)) (#source_file action) sig_path;
     Base.write_theory_exporter
-      {sig_path = Storage.staged_theory_file stage (#logical action) ".sig",
+      {sig_path = sig_path,
        path = Path.concat(stage, "holbuild-export-theory.sml"),
        parents_report = SOME (Path.concat(stage, "holbuild-theory-parents.txt")),
        mldeps_report = SOME (Path.concat(stage, "holbuild-theory-mldeps.txt")),
@@ -1533,7 +1538,9 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val _ =
       if isSome attached orelse isSome preloaded then
         (* An ahead child is still waiting for the parent to release it. *)
-        if record_script_error then Base.write_theory_script_start scan edit_parents recording true script_start source_file
+        if record_script_error then
+          Base.write_theory_script_start scan edit_parents recording true script_start source_file
+            (Storage.staged_theory_file stage logical ".sig")
         else ()
       else prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_script_error speculative
              (ProofSetup.checks_only policy) recording tc root action
