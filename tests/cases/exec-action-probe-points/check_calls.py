@@ -373,6 +373,44 @@ def check_input_cache(
     assert cached.read_bytes() == b"call input"
 
 
+def check_before_saved(
+    call: Callable[[Point, str, str | None, str], None], worker: CallCoordinator,
+    base: Point, boundary: str, start: int, statement: str, cache: Path, remote: Path,
+) -> None:
+    call(base, "fail", statement + boundary, "FleetTest.observe")
+    assert worker.outcome == "done" and worker.candidate() == "2:¬F".encode(), worker.frames
+    saved_before, = (
+        Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved"
+    )
+    assert saved_before.field("kind") == "before"
+    assert saved_before.field("decl_start") == str(start)
+    assert saved_before.field("goals") == "1" and saved_before.field("goal") == "¬F"
+    assert saved_before.generation(cache).is_file()
+
+    call(saved_before, "find", None, "FleetTest.observe")
+    assert worker.outcome == "done" and worker.candidate() == "2:¬F".encode(), worker.frames
+    assert not worker.replayed and all(kind != "replay-us" for kind, _ in worker.frames), worker.frames
+
+    other = put_blob(remote / "cas", br"F \/ T")
+    call(base, "find", f"statement={other}\n" + boundary, "FleetTest.describe")
+    different, = (Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved")
+    assert different.field("point") != saved_before.field("point")
+
+    call(base, "find", boundary, "FleetTest.describe")
+    assert worker.outcome == "done" and worker.candidate() == b"0:T", worker.frames
+
+    saved_before.generation(cache).unlink()
+    saved_before.published(remote).unlink()
+    call(saved_before, "find", None, "FleetTest.run")
+    assert worker.outcome == "unavailable" and not worker.replayed, worker.frames
+
+
+def kept_context_at(evidence: list[str], before: int) -> str:
+    saved_context, = (fields[5] for line in evidence
+                      if line.startswith("context ") and int((fields := line.split())[3]) <= before)
+    return saved_context
+
+
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
     retained_spec: str, passing_spec: str,
@@ -499,6 +537,10 @@ def main(
         assert worker.outcome == "done" and worker.replayed and worker.saved, worker.frames
         call(pins, Point(changed_spec, unrelated.handle), "find", selector=location(unrelated, hole))
         assert worker.outcome == "stale_handle", worker.outcome
+        before_stale = location(unrelated, f"before {unrelated.field('decl_start')}")
+        call(pins, Point(changed_spec, unrelated.handle), "find", selector=before_stale)
+        assert worker.outcome == "stale_handle", worker.frames
+        assert not worker.replayed, worker.frames
         call(pins, unrelated, "find",
              selector=location(unrelated, f"step {unrelated.field('decl_start')} step:999 - 1"))
         assert worker.outcome == "unavailable" and all(kind != "refused" for kind, _ in worker.frames), worker.frames
@@ -534,10 +576,10 @@ def main(
         call(pins, base, "find", selector=location(base, inner))
         assert worker.outcome == "unavailable", worker.frames
         assert ("refused", b"changes_state") not in worker.frames, worker.frames
-        # Stop at a real declaration boundary before the failing tactic changes the ref.
-        call(pins, base, "find", selector=header + location(base, f"before {before_changes}"),
-             entry="FleetTest.observe")
-        assert worker.outcome == "done" and ("candidate", "2:¬F".encode()) in worker.frames, worker.frames
+        check_before_saved(
+            lambda point, arguments, selector, entry: call(pins, point, arguments, selector=selector, entry=entry),
+            worker, base, location(base, f"before {before_changes}"), before_changes, header, cache, remote,
+        )
 
         call(pins, base, "find", selector=header + location(base, f"before {before_after}"),
              entry="FleetTest.observe")
@@ -583,9 +625,11 @@ def main(
             assert worker.outcome == outcome and worker.replayed, worker.frames
             return timing.read_text()
 
-        phases = replay_retained("end", "done")
-        assert "name=call-replay-context\tstatus=ok" in phases, phases
         recall = (root / "project" / "src" / "RecallScript.sml").read_bytes()
+        before = recall.index(b"Theorem recall_after:")
+        place = f"before {before}"
+        phases = replay_retained(place, "done")
+        assert "name=call-replay-context\tstatus=ok" in phases, phases
         miss = span_visit(recall, "recall", b"cheat", count=2)
         phases = replay_retained(miss, "unavailable")
         assert "name=call-replay-deps\tstatus=ok" in phases, phases
@@ -593,14 +637,18 @@ def main(
         store = kept / "checkpoint-store"
         index, = (store / "checked-index.lease").glob("checked-*/current")
         evidence = index.read_text().splitlines()
-        saved_context, = (line.split()[5] for line in evidence if line.startswith("context "))
+        saved_context = kept_context_at(evidence, before)
         preload_family, = (line.removeprefix("preload_family=") for line in evidence if line.startswith("preload_family="))
         context_file = store / retained.field("family") / saved_context
         # A readable state with the wrong parent passes module inspection but cannot load in the hierarchy.
         context_file.unlink()
         context_file.hardlink_to(store / preload_family / "deps_loaded.save")
-        phases = replay_retained("end", "done")
+        phases = replay_retained(place, "done")
         assert "name=call-replay-context\tstatus=fail" in phases, phases
+        assert "name=call-replay-deps\tstatus=ok" in phases, phases
+        context_file.unlink(missing_ok=True)
+        phases = replay_retained(place, "done")
+        assert "name=call-replay-context\t" not in phases, phases
         assert "name=call-replay-deps\tstatus=ok" in phases, phases
 
     worker.close()

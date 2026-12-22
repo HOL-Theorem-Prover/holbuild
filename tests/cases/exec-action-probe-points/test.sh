@@ -84,7 +84,10 @@ for mode in ordinary marked; do
   exec_action_client action-spec --upload "${options[@]}" LocationTheory > "$tmpdir/location-$mode.batch"
   worker "location-$mode" "$(action_field "$tmpdir/location-$mode.batch" marked:LocationTheory 4)"
   expect_exec_action "location-$mode" 0 "status=built"
-  if [[ $mode == ordinary ]]; then require_no_grep '^toolchain-exact=' "$tmpdir/location-$mode.result"; fi
+  if [[ $mode == ordinary ]]; then
+    require_no_grep '^toolchain-exact=' "$tmpdir/location-$mode.result"
+    [[ ! -e $tmpdir/location-$mode.result.prepare ]]
+  fi
   require_grep '^script-lines: 101,101,200,0$' <(log_of "location-$mode")
 done
 
@@ -135,6 +138,12 @@ Theory Replay
 Ancestors bool
 
 val probe_replay_state = ref 0;
+
+Theorem earlier_hole:
+  T
+Proof
+  cheat
+QED
 
 Theorem repeated:
   T /\ T
@@ -241,6 +250,12 @@ Theorem recall:
 Proof
   cheat
 QED
+
+Theorem recall_after:
+  T
+Proof
+  simp[]
+QED
 SML
 exec_action_client action-spec --upload --check-only --probes-may-follow RecallTheory > "$tmpdir/retained.batch"
 spec_retained=$(action_field "$tmpdir/retained.batch" marked:RecallTheory 4)
@@ -282,6 +297,10 @@ struct
       val text = ref (explode "val _ = (FleetTest.observation := !probe_replay_state; probe_replay_state := 100);")
       fun read () = case !text of [] => NONE | c :: rest => (text := rest; SOME c)
       val _ = PolyML.compiler (read, []) ()
+      val _ =
+        if arguments = "fail" then
+          (ignore (Tactical.NO_TAC ([], term)) handle Feedback.HOL_ERR _ => ())
+        else ()
     in emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term} end
   fun run ({goals, arguments, emit, ...} : HolbuildCall.input) =
     let

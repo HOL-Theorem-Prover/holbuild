@@ -468,6 +468,8 @@ sig
   val assemble : inputs -> {source_hash : string, source_size : Position.int} ->
                  {input_key : string, action_text : string, spec : string}
   val with_record : slot -> (record -> 'a) -> 'a option
+  val offer_preparation : slot -> {attempt : string, spec : string} ->
+    (string -> unit) -> unit
   val with_retained_paths : slot -> (string list -> 'a) -> 'a option
   val replay_contexts : slot -> record ->
     {action : Base.theory_action, source : string, first_changed : int, deps_output_key : string,
@@ -702,6 +704,14 @@ struct
 
   fun with_record slot f =
     Option.mapPartial (fn record => with_record_family slot (#family record) (fn () => f record)) (read slot)
+
+  fun offer_preparation slot {attempt, spec} emit =
+    ignore (with_record slot (fn current =>
+      if #attempt current <> attempt orelse null (#declarations current) then ()
+      else
+        let val field = HolbuildStatus.json_string_field
+        in emit ("{" ^ String.concatWith ","
+          [field "file" (#source_hash current), field "attempt" attempt, field "spec" spec] ^ "}") end))
 
   fun edit_dependencies slot {input_key, source_hash} =
     Option.mapPartial (fn lines =>

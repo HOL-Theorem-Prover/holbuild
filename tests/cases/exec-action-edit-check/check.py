@@ -399,6 +399,17 @@ val _ =
     offers = []
     before = os.environ.pop("HOLBUILD_CHECKPOINT_EVERY_CONTEXT", None)
     try:
+        ordinary = PASSED.replace(
+            b"Theorem first:", b"val _ = OS.Process.sleep (Time.fromMilliseconds 160);\n\nTheorem first:",
+        )
+        SCRIPT.write_bytes(ordinary)
+        result = ROOT / "prepare-build.result"
+        build_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+        build(build_seed, "prepare-build", options=("--result", str(result)))
+        build_offer = json.loads(result.with_suffix(".result.prepare").read_text())
+        assert build_offer["spec"] == build_seed.spec
+        assert replay_preparation(build_offer, "prepare-build")[:-1]
+
         SCRIPT.write_bytes(previous)
         scratch = ROOT / "prepare-scratch-input"
         scratch.write_text("preparation scratch input")

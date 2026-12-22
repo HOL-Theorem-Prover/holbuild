@@ -487,7 +487,8 @@ def main() -> None:
                 else:
                     assert action is not None
                     unavailable = runner.run_one(
-                        coordinator, args, releases, protection, action, phases, claimed=started, reaper=reaper
+                        coordinator, args, releases, protection, action, phases, claimed=started, reaper=reaper,
+                        preparations=preparations,
                     )
             except Exception as error:  # noqa: BLE001
                 print(f"action failed in the worker: {error}", file=sys.stderr)

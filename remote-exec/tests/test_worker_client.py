@@ -37,7 +37,7 @@ def test_a_claim_that_finds_nothing_tells_whether_the_host_is_one_claims_fill_af
 def test_retries_completion_during_coordinator_restart(server: Server, disconnect: bool) -> None:
     server.disconnect_complete = disconnect
     server.unavailable = int(not disconnect)
-    Coordinator(server.url, "w").complete("t1", RECORD, 4)
+    assert Coordinator(server.url, "w").complete("t1", RECORD, 4)
     assert server.lease_posts == ["complete", "complete"]
     assert server.completed == [RECORD]
 
@@ -53,7 +53,7 @@ def test_a_result_is_given_up_on_when_the_lease_would_run_out(server: Server) ->
 def test_a_result_the_coordinator_turns_down_is_not_reported_again(server: Server, status: int, raised: bool) -> None:
     server.complete_status = status
     with pytest.raises(RuntimeError) if raised else contextlib.nullcontext():
-        Coordinator(server.url, "w").complete("t1", RECORD, 4)
+        assert Coordinator(server.url, "w").complete("t1", RECORD, 4) is False
     assert server.lease_posts == ["complete"] and not server.completed
 
 

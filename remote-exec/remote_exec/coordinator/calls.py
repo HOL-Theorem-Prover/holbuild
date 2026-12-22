@@ -13,7 +13,7 @@ from uuid import UUID, uuid4, uuid5
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from remote_exec.call_work import CallClaim, ClaimTrace, EditDecline, PreparationUpdate
+from remote_exec.call_work import CallClaim, ClaimTrace, EditDecline, PreparationUpdate, theory_key
 from remote_exec.formats import ProofSource, WorkerKind, action_cache_key
 
 from . import call_queries as q
@@ -47,7 +47,7 @@ from .call_timing import ClaimAdmissionTimer, PendingClaimTimings
 from .database import BatchTurns
 from .holds import Holds
 from .hosts import HostLease, HostTracker
-from .locality import edit_key, theory_key
+from .locality import edit_key
 from .models import HostReport, QueueCounts, Settings
 from .producers import ProducerUnavailable, RunProducers
 

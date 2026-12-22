@@ -1535,7 +1535,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                     in
                       Option.app (fn deps =>
                         if !cancelled orelse not (Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec) parents) then ()
-                        else if #check_only spec andalso Checkpoints.file_exists stored then
+                        else if Checkpoints.file_exists stored then
                           Checkpoints.with_store_family_lease store heap
                             (fn () => publish deps (if Checkpoints.file_exists stored then SOME heap else NONE))
                         else publish deps NONE) (#deps checkpoints)
@@ -1868,12 +1868,14 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
             val base_context = Cache.toolchain_base_context tc
             val deps_loaded = Checkpoints.deps_loaded_path (Actions.action_checkpoint_base checkpoint_root action) (#deps_key action)
             val local_heap =
-              if retains_checked andalso marked_check_only andalso ProofSetup.saves_progress policy then
+              if retains_checked andalso ProofSetup.saves_progress policy then
                 SOME (LocalBuild.host_heap_location (Checkpoints.share_store cache)
                         (Shared.checked_preload_family (checked_heap_key ())))
               else NONE
-            val placed = Option.mapPartial (fn location =>
-              LocalBuild.restore_local_heap (fn () => ()) location base_context checkpoint_root action) local_heap
+            val placed =
+              if marked_check_only then Option.mapPartial (fn location =>
+                LocalBuild.restore_local_heap (fn () => ()) location base_context checkpoint_root action) local_heap
+              else NONE
             val _ = Actions.capture_deps_heap := (retains_checked orelse (isSome shared andalso not marked_check_only))
             val _ = if retains_checked then Actions.captured_deps_heap := NONE else ()
             (* Loading ahead found no heap to restore before it went on. *)
@@ -2131,6 +2133,16 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                           case restored_deps of
                               SOME {sha, link} => retain_heap (restored_source link) placed sha
                             | NONE => if Checkpoints.path_exists deps_loaded then NONE else SOME NONE
+                fun offer_build_preparation slot =
+                  Option.app (fn result =>
+                    if isSome edit orelse not (ProofSetup.context_checkpoints_enabled policy andalso
+                                               Actions.checkpoint_source_reusable policy action) then ()
+                    else Shared.Checked.offer_preparation slot {attempt = attempt_id, spec = spec_sha256} (fn offer =>
+                      case HolbuildCache.publish_blob cache
+                             {hash = spec_sha256, src = OS.Path.concat (root, ".holbuild/action-spec")} of
+                          HolbuildCacheBackend.Published => HolbuildFileUtil.write_text_atomic (result ^ ".prepare") offer
+                        | HolbuildCacheBackend.AlreadyPresent => HolbuildFileUtil.write_text_atomic (result ^ ".prepare") offer
+                        | _ => Base.warn "could not store the marked build's action spec for preparation")) result_file
                 fun publish slot =
                   case cutoff of
                       NONE => ()
@@ -2157,6 +2169,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
                                    timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family};
+                                   offer_build_preparation slot;
                                    Option.app (fn ({request, emit, ...} : Edit.observer) =>
                                      if not (#prepare request andalso ProofSetup.context_checkpoints_enabled policy andalso
                                              Actions.checkpoint_source_reusable policy action) orelse

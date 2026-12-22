@@ -618,7 +618,7 @@ class Coordinator:
         drain = self.drain.deadline
         return deadline if drain is None else min(deadline, drain + self.drain.publish_seconds + 7)
 
-    def _complete_once(self, token: str, payload: str, timeout: float) -> str | None:
+    def _complete_once(self, token: str, payload: str, timeout: float) -> bool | str:
         try:
             reply = self._post(
                 f"/v1/work/{token}/complete",
@@ -630,10 +630,10 @@ class Coordinator:
         except COORDINATOR_ERRORS as error:
             return f"complete failed: {error}"
         if reply.status == 200:
-            return None
+            return True
         if reply.status == 409:
             print(f"result dropped as stale: {reply.body}", file=sys.stderr)
-            return None
+            return False
         failure = f"complete answered {reply.status}: {reply.body}"
         if reply.status < 500:
             raise RuntimeError(failure)
@@ -646,23 +646,24 @@ class Coordinator:
         retry_s: float,
         *,
         start_sample: StartSample | None = None,
-    ) -> None:
+    ) -> bool:
         # Retry outages only while the lease and drain deadlines permit it.
         deadline = time.monotonic() + retry_s
         delays = itertools.chain(COMPLETE_RETRY_DELAYS, itertools.repeat(COMPLETE_RETRY_DELAYS[-1]))
         for delay in delays:
             payload = record if start_sample is None else start_sample.report(record, time.monotonic())
             timeout = min(REQUEST_TIMEOUT_S, max(0.1, self._completion_deadline(deadline) - time.monotonic()))
-            failure = self._complete_once(token, payload, timeout)
-            if failure is None:
-                return
+            outcome = self._complete_once(token, payload, timeout)
+            if isinstance(outcome, bool):
+                return outcome
             if time.monotonic() + delay > self._completion_deadline(deadline):
-                raise RuntimeError(failure)
-            print(f"{failure}; retrying in {delay:g} s", file=sys.stderr)
+                raise RuntimeError(outcome)
+            print(f"{outcome}; retrying in {delay:g} s", file=sys.stderr)
             if self.drain.stop.is_set():
                 time.sleep(delay)
             else:
                 self.drain.stop.wait(delay)
+        raise AssertionError("completion retries ended")
 
 
 def refresh_cache_members(coordinator: Coordinator, membership: Membership, url: str, now: float) -> list[str]:

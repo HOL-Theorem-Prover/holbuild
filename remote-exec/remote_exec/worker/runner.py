@@ -34,6 +34,7 @@ from .admission import AdmissionWait
 from .client import COMPLETE_RETRY_DELAYS, COORDINATOR_ERRORS, Claim, Coordinator
 from .directory_watch import IN_CREATE, IN_MOVED_TO, DirectoryWatch
 from .lifecycle import Drain, DrainStopped, stop_group
+from .preparation import PreparationQueue, PreparationSource
 from .preparation_trace import WorkerTrace, now_us
 from .protection import Protection
 from .releases import RELEASE, CacheUnavailable, MissingSpec, Releases, SpecHead, Unreleased, exec_action_env
@@ -624,6 +625,12 @@ def read_result(path: str) -> str | None:
         return None
 
 
+@dataclass(frozen=True)
+class _ActionExecution:
+    record: str | None
+    preparation: PreparationSource | None = None
+
+
 def execute(
     args: argparse.Namespace,
     releases: Releases,
@@ -633,7 +640,7 @@ def execute(
     report: Callable[[str], None],
     *,
     reaper: Reaper | None = None,
-) -> str | None:
+) -> _ActionExecution:
     """Report a result as soon as it arrives, even if exec-action stays alive.
     A record written while stopping for a lost lease still reports its log.
     """
@@ -641,28 +648,30 @@ def execute(
     drain = releases.drain
     drain.publish_seconds = 0.0
     if drain.stop.is_set():
-        return failed_record(spec, "unavailable", DRAINING)
+        return _ActionExecution(failed_record(spec, "unavailable", DRAINING))
     try:
         with phases.timed("release"):
             head = releases.read_spec(spec, claim.inline)
             lease.spec_head = head
             version = head.version
             if drain.stop.is_set():
-                return failed_record(spec, "unavailable", DRAINING)
+                return _ActionExecution(failed_record(spec, "unavailable", DRAINING))
             if claim.ahead_parents and RELEASE.fullmatch(version) and tuple(map(int, version.split("."))) < MIN_AHEAD_RELEASE:
-                return failed_record(spec, "ahead-abandoned", f"holbuild {version} predates loading ahead")
+                return _ActionExecution(
+                    failed_record(spec, "ahead-abandoned", f"holbuild {version} predates loading ahead")
+                )
             holbuild = releases.holbuild(version)
     except DrainStopped:
-        return failed_record(spec, "unavailable", DRAINING)
+        return _ActionExecution(failed_record(spec, "unavailable", DRAINING))
     except Unreleased as error:
         print(f"refusing {spec}: {error}", file=sys.stderr)
-        return failed_record(spec, "spec-rejected", f"the worker refuses the action: {error}")
+        return _ActionExecution(failed_record(spec, "spec-rejected", f"the worker refuses the action: {error}"))
     if not lease.protected(phases):
-        return declined_record(spec)
+        return _ActionExecution(declined_record(spec))
     if lease.check():
-        return None
+        return _ActionExecution(None)
     if drain.stop.is_set():
-        return failed_record(spec, "unavailable", DRAINING)
+        return _ActionExecution(failed_record(spec, "unavailable", DRAINING))
     cooperate_dir = None if args.cooperate_dir is None else os.path.realpath(args.cooperate_dir)
     admission = None if args.checks_only or cooperate_dir is None else AdmissionWait(
         cooperate_dir, telemetry.child_charge(args.max_heap), claim, args.name,
@@ -672,11 +681,28 @@ def execute(
         try:
             with telemetry.legacy_preparation_wait(version, cooperate_dir, drain):
                 action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
-                return _watch_action(action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission)
+                record = _watch_action(
+                    action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission,
+                )
+                return _ActionExecution(record, _build_preparation(record, action.result))
         except DrainStopped:
-            return failed_record(spec, "unavailable", DRAINING)
+            return _ActionExecution(failed_record(spec, "unavailable", DRAINING))
         except _CheckMemoryRefused as refusal:
-            return failed_record(spec, "memory_refused", str(refusal))
+            return _ActionExecution(failed_record(spec, "memory_refused", str(refusal)))
+
+
+def _build_preparation(record: str | None, result: str) -> PreparationSource | None:
+    if record is None or "\nproof-source=" not in record:
+        return None
+    source = PreparationSource.from_result(result)
+    if source is None:
+        return None
+    receipt = parse_result(record)
+    if receipt.proof_source is not None and (receipt.proof_source.file, receipt.proof_attempt) == (
+        source.file, source.attempt,
+    ):
+        return source
+    return None
 
 
 class _CheckMemoryRefused(Exception):
@@ -1225,6 +1251,14 @@ def with_claim_fields(
     return f"{record}{separator}{added}"
 
 
+def _execution_failure(spec: str, error: Exception) -> str:
+    # The coordinator can refund cache and disk outages so another worker can retry.
+    detail = str(error) if isinstance(error, CacheUnavailable) else full_disk(error)
+    if detail is not None:
+        return failed_record(spec, "unavailable", detail)
+    return failed_record(spec, "internal", str(error) if isinstance(error, MissingSpec) else None)
+
+
 def run_one(
     coordinator: Coordinator,
     args: argparse.Namespace,
@@ -1235,6 +1269,7 @@ def run_one(
     *,
     claimed: float | None = None,
     reaper: Reaper | None = None,
+    preparations: PreparationQueue | None = None,
 ) -> bool:
     """Run and report one claim. True tells the claim loop to wait before retrying."""
     token = claim.attempt_token
@@ -1249,15 +1284,16 @@ def run_one(
         report_busy_drain=lambda: coordinator.report([args.tier, *args.also_claim], args.name, idle=False),
     ).held(phases) as lease:
         completed = False
+        accepted = False
 
         def report(record: str) -> None:
             # Keep the heartbeat alive through completion retries.
-            nonlocal completed
+            nonlocal completed, accepted
             completed = True
             lease.completing.set()
             try:
                 with phases.timed("complete"):
-                    coordinator.complete(
+                    accepted = coordinator.complete(
                         token,
                         with_claim_fields(
                             record, lease.spec_head, effective_max_heap(args, claim.max_heap_mb), lease.memory,
@@ -1273,24 +1309,20 @@ def run_one(
             return declined_record(spec) if refused else record
 
         try:
-            record = execute(args, releases, lease, claim, phases, report, reaper=reaper)
+            execution = execute(args, releases, lease, claim, phases, report, reaper=reaper)
         except Exception as error:
             if not completed:
-                detail = str(error) if isinstance(error, CacheUnavailable) else full_disk(error)
-                # The coordinator can refund cache and disk outages so another worker can retry.
-                if detail is None:
-                    failure = "internal"
-                    match error:
-                        case MissingSpec():
-                            detail = str(error)
-                else:
-                    failure = "unavailable"
-                report(given_back(failed_record(spec, failure, detail)))
+                report(given_back(_execution_failure(spec, error)))
             raise
-        if record is None:
-            return False
-        if not completed:
+        record = execution.record
+        if record is not None and not completed:
             record = given_back(record)
             report(record)
+        if accepted and preparations is not None and execution.preparation is not None:
+            preparations.offer_build(
+                claim, execution.preparation, effective_max_heap(args, claim.max_heap_mb),
+            )
+        if record is None:
+            return False
         lines = record.splitlines()
         return "failure=unavailable" in lines or "failure=declined" in lines

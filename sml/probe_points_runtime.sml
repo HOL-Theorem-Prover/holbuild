@@ -37,7 +37,7 @@ datatype address = ExactPath of string * string | SourceSpan of int * int
 datatype replay_location = Visit of int * address * int * string | Before of int | End
 type replay =
   {locations : replay_location list ref, placeholders : bool, serving_visit : bool ref,
-   covered : string option ref, solve : saved option -> unit, finish : unit -> unit,
+   covered : string option ref, solve : replay_location -> saved option -> unit, finish : unit -> unit,
    unavailable : unit -> unit, refuse : string -> unit}
 val replay : replay option ref = ref NONE
 
@@ -58,7 +58,7 @@ fun replay_at location state =
                if next = location then
                  (locations := rest;
                   covered := NONE;
-                  solve state;
+                  solve location state;
                   if null rest then finish () else ())
                else ()
            | [] => ())
@@ -513,10 +513,8 @@ fun prepare_failure_points capture =
     val prepared = rev (!points)
   in (String.concat (map #1 prepared), fn () => List.app (fn (_, persist) => persist ()) prepared) end
 
-fun record_point config (point : point) visit selected {save, continuation_ok, state} =
+fun persist_point config (point : point) identity visit selected {save, continuation_ok, state} =
   let
-    val save = if skips_proofs () orelse (#note point = "nested" andalso not (isSome selected)) then NONE else save
-    val identity = identity config point visit
     val (gen, save_state) = prepare_generation config (#points_dir config) identity continuation_ok [] save
     val line = handle_line config (#family config) point visit identity (getOpt (gen, "")) (if isSome gen then "saved" else "none")
     fun persist () =
@@ -529,6 +527,39 @@ fun record_point config (point : point) visit selected {save, continuation_ok, s
     case !deferred_points of
         NONE => persist ()
       | SOME points => points := (line, persist) :: !points
+  end
+
+fun awaiting_before () =
+  case !replay of
+      SOME {locations, ...} => (case !locations of Before _ :: _ => true | _ => false)
+    | NONE => false
+
+fun record_point config (point : point) visit selected {save, continuation_ok, state} =
+  let
+    val save =
+      if skips_proofs () orelse awaiting_before () orelse (#note point = "nested" andalso not (isSome selected))
+      then NONE else save
+  in
+    persist_point config point (identity config point visit) visit selected
+      {save = save, continuation_ok = continuation_ok, state = state}
+  end
+
+(* Called in the isolated solver before it loads modules or invokes a tactic. *)
+fun save_before start statement_hash =
+  let
+    val config = valOf (!config_ref)
+    val {goals, ...} = valOf (!saved_ref)
+    val point = {kind = "before", decl = "", decl_start = start, path = "", span = NONE,
+                 goal_count = length goals, goal = String.concatWith "\n" (map (Parse.term_to_string o #2) goals),
+                 note = ""}
+    val id = identity config point 1
+    val bound = case statement_hash of NONE => id
+              | SOME hash => HolbuildSha256.string_hex (id ^ hash)
+    fun save (path, ok_text) = HolbuildCheckpointSaveRuntime.save_checkpoint
+      {label = "probe_point", default_share = false, path = path, ok_text = ok_text,
+       depth = HolbuildRuntime.save_hierarchy_depth ()}
+  in
+    persist_point config point bound 1 NONE {save = SOME save, continuation_ok = NONE, state = NONE}
   end
 
 fun visit_at decl path span kind =

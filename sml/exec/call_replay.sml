@@ -134,8 +134,20 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         let val path = Path.concat (dir, "statement")
         in Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; path end) statement
     fun handlers opened =
-      "(fn saved => (HolbuildCallEntry.replay_ready (); HolbuildCallEntry.solve (" ^ opened ^ "))) " ^
-      "HolbuildCallEntry.finish_replay HolbuildCallEntry.unavailable_replay HolbuildCallEntry.refuse_replay"
+      let
+        val fork = "(HolbuildCallEntry.replay_ready (); HolbuildCallEntry.solve (" ^ opened ^ "))"
+        val solve =
+          if placeholders then fork
+          else
+            let val digest = case statement of NONE => "NONE" | SOME sha => "(SOME " ^ TC.sml_string sha ^ ")"
+            in "(case location of HolbuildProbePoints.Before start => " ^
+               "HolbuildCallEntry.solve (fn () => ((" ^ opened ^ ") (); " ^
+               "HolbuildProbePoints.save_before start " ^ digest ^ "; HolbuildCallEntry.replay_ready ()))" ^
+               " | _ => " ^ fork ^ ")" end
+      in
+        "(fn location => fn saved => " ^ solve ^ ") " ^
+        "HolbuildCallEntry.finish_replay HolbuildCallEntry.unavailable_replay HolbuildCallEntry.refuse_replay"
+      end
     fun kept () =
       let
         val cache = HolbuildCache.cache_root ()

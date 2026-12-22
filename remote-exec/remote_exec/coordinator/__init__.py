@@ -30,7 +30,7 @@ from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from remote_exec.cache import cache_nodes, node_identity, ranked_nodes
-from remote_exec.call_work import CallClaim
+from remote_exec.call_work import CallClaim, theory_key
 from remote_exec.formats import PHASE_FIELDS, AheadParent, Batch, DepsHeapReport, Result, WorkerKind
 
 from . import call_queries, records, sql
@@ -63,7 +63,7 @@ from .hosts import (
     RoomAdmission,
     revoked_room_ttl,
 )
-from .locality import LocalityIndex, remember_recent, theory_key
+from .locality import LocalityIndex, remember_recent
 from .memory import RESUME_PHASES, MemoryLog, memory_attempt, withhold_cap
 from .models import (
     ACTION_STATUS,
