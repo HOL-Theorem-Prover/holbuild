@@ -124,6 +124,7 @@ fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
         "once" => ()
       | "two" => emit {checked = true, text = "second"}
       | "hang" => hang ()
+      | "flood" => (emit {checked = true, text = CharVector.tabulate (1024 * 1024, fn _ => #"x")}; hang ())
       | "stubborn" => stubborn ()
       | "kill" => Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill)
       | "fifo-log" =>

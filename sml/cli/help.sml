@@ -306,7 +306,8 @@ fun command_text "build" =
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "call" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] call --request FILE --results FILE [--remote-exec URL] [--build-record FILE]\n\n\
+    \  holbuild [GLOBAL OPTIONS] call --request FILE --results FILE [--remote-exec URL] [--build-record FILE]\n\
+    \  holbuild [GLOBAL OPTIONS] call --request FILE --results-fd N\n\n\
     \Run a compiled solver function in a fresh HOL process started on the state saved\n\
     \at a proof point, and write each result it emits to the results file as it is\n\
     \found. The request names the point by the handle a `build --probes-may-follow`\n\
@@ -314,7 +315,11 @@ fun command_text "build" =
     \(blobs of the cache), the entry `Structure.function`, an arguments blob, the\n\
     \solver's cores and limits, an optional wall limit and an invocation id. Exits\n\
     \zero only when the solver returned; the last frame of the results file says how\n\
-    \the call ended. A local call needs the project that printed the handle.\n\
+    \the call ended. A local call needs the project that printed the handle, or\n\
+    \--holdir PATH naming a ready toolchain in the cache (--trknl if it traces).\n\
+    \Use --session-checkpoints DIR for states that run-theory saved there.\n\
+    \Use --results-fd N to write the frames to an open descriptor and end with one\n\
+    \of phase times. These options are for local calls.\n\
     \Use --remote-exec URL or --build-record FILE to call a fleet. The build record\n\
     \supplies the coordinator and header file from the marked build.\n\
     \See README.md, \"Calls at proof points\".\n\n\
