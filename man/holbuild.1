@@ -162,7 +162,9 @@ set to JSON null.
 The shared
 .B load_index
 contains the module and output-owner tables referenced by descriptors.
-Its rows contain pairs of string indices. A descriptor is a sequence
+Its rows contain pairs of string indices. It is JSON null when
+.B \-\-load\-index\-out
+writes the tables to a file. A descriptor is a sequence
 of rows. Decode each field as a string index, except for the fields
 following the
 .B L
