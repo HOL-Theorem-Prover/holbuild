@@ -1188,19 +1188,11 @@ fun write_listed_modules list root tc =
       fun theory line =
         let val (name, stem) = Substring.splitl (fn c => c <> #" ") (Substring.full line)
         in (Substring.string name, Substring.string (Substring.triml 1 stem)) end
-      fun readable (_, stem) = isSome (HolbuildHash.all_files_sha256 [stem ^ ".dat"])
-      (* A theory's .dat may go at any time: the others still count. *)
-      fun wanted theories =
-        let
-          val cone = refresh_base_theories tc
-            {theories = theories, expected = module_names root theories, base_theories = NONE}
-          val stored = map OS.Path.file (HolbuildCache.children (Base.module_store tc))
-        in (cone, module_remote_keys root tc (missing_modules stored (#expected cone))) end
-        handle Thread.Interrupt => raise Thread.Interrupt
-             | e =>
-                 let val left = List.filter readable theories
-                 in if length left < length theories then wanted left else raise e end
-      val (cone, keys) = wanted (map theory (String.tokens (fn c => c = #"\n") (Base.read_text list)))
+      val theories = map theory (String.tokens (fn c => c = #"\n") (Base.read_text list))
+      val cone = refresh_base_theories tc
+        {theories = theories, expected = module_names root theories, base_theories = NONE}
+      val stored = map OS.Path.file (HolbuildCache.children (Base.module_store tc))
+      val keys = module_remote_keys root tc (missing_modules stored (#expected cone))
       val _ = write_missing_modules NONE root tc cone (Time.+ (Time.now (), module_writer_budget))
     in stored_module_keys tc keys end
   else []

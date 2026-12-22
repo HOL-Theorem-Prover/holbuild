@@ -560,6 +560,8 @@ are the arguments for
 A
 .I key
 names the same module on every machine with this exact HOL.
+A theory reached only through a library may be left out of the event and the
+list; it loads from its ordinary files.
 The run itself writes no module.
 .TP
 .B write\-modules \-\-holdir \fIPATH\fR \-\-list \fIFILE\fR \-\-event\-fd \fIN\fR [\fB\-\-trknl\fR]
@@ -581,6 +583,8 @@ give the
 and
 .I path
 of each new file.
+Keep the artifact root and the HOL directory until it ends. If a file it needs
+is gone, it may write nothing, and still exits 0.
 .TP
 .B run\-script \-\-context \fITHEORY\fR \-\-script \fIFILE\fR \-\-cache\-dir \fIDIR\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
 Run one HOL script offline in a theory context using ready artifacts in the local cache.

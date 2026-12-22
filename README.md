@@ -566,11 +566,14 @@ A `run-theory` child reads theory modules from the cache and writes none.
 If some are missing when it is about to load its parents, the run sends one
 `modules_need` event and goes on. The event has the cache's module `store`,
 the `key` and `name` of each missing module, the run's `holdir` and a `list`
-file. After the run, `holbuild --holdir PATH write-modules --list FILE
---event-fd N` in the same artifact root writes the missing modules, up to a
-limit per call, and names each new file and its key in a `modules_written`
-event. A key names the same module on every machine with that exact HOL, so
-the files can be shared between them.
+file. A theory reached only through a library may be left out; it loads from
+its `.dat` file. After the run, `holbuild --holdir PATH write-modules --list
+FILE --event-fd N` in the same artifact root writes the missing modules, up to
+a limit per call, and names each new file and its key in a `modules_written`
+event. Keep the artifact root and the HOL directory until it ends: if a file
+it needs is gone, it may write nothing, and still exits 0. A key names the
+same module on every machine with that exact HOL, so the files can be shared
+between them.
 
 Pass `--first-changed-byte N` to bound saved-state selection and compute
 `required_steps_ms` from accepted execution intervals ending after that

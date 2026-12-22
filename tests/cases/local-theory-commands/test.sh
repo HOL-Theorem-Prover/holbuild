@@ -2154,8 +2154,9 @@ if has_modules:
     modules = write_modules(wanted, Path.cwd(), cache)
     assert {"Parent", "Middle"} <= set(modules), modules
     modules["Parent"].unlink()
-    with open(wanted["list"], "a") as names:
-        names.write(f"Gone {temp / 'GoneTheory'}\n")
+    gone = temp / "gone-list"
+    gone.write_text(Path(wanted["list"]).read_text() + f"Gone {temp / 'GoneTheory'}\n")
+    assert not write_modules({**wanted, "list": str(gone)}, Path.cwd(), cache)
     assert "Parent" in write_modules(wanted, Path.cwd(), cache)
     assert not write_modules({**wanted, "list": str(temp / "no-list")}, Path.cwd(), cache)
     assert not write_modules({**wanted, "holdir": str(temp / "no-toolchain")}, Path.cwd(), cache)
