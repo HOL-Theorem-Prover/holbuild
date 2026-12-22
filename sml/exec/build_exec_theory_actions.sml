@@ -271,6 +271,14 @@ fun load_hierarchy_code failure chain =
     " | e as OS.SysErr _ => raise Fail (" ^ prefix ^ " ^ General.exnMessage e));\n"
   end
 
+(* A state saved in a session serves only runs with the same inputs and environment. *)
+fun session_state_check failure probe_inputs plumbing =
+  if isSome (Base.session_checkpoints ()) then
+    "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
+    HolbuildToolchain.sml_string probe_inputs ^ " " ^ HolbuildToolchain.sml_list plumbing ^
+    " then () else raise Fail (" ^ HolbuildToolchain.sml_string (failure ^ ": inputs or environment changed") ^ ");\n"
+  else ""
+
 fun native_checkpoint_load_rejected leaf message =
   String.isSubstring ("Couldn't load HOL base-state " ^ leaf ^ ":") message
 
@@ -1609,12 +1617,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               val restore = Path.concat (stage, "holbuild-resume-point.sml")
               val load = if isSome direct_leaf then "" else
                 load_hierarchy_code point_load_failure resumed_chain
-              val prefix = HolbuildToolchain.sml_string (point_load_failure ^ ": ")
-              val validate = if isSome (Base.session_checkpoints ()) then
-                  "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
-                    HolbuildToolchain.sml_string probe_inputs ^ " " ^ HolbuildToolchain.sml_list plumbing ^
-                    " then () else raise Fail (" ^ prefix ^ " ^ \"inputs or environment changed\");\n"
-                  else ""
+              val validate = session_state_check point_load_failure probe_inputs plumbing
             in if load = "" andalso validate = "" then []
                else (Base.write_text restore (load ^ validate); [restore])
             end

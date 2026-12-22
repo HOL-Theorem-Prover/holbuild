@@ -56,7 +56,7 @@ fun command name : command =
            ("--base-plan-deps-delta", Nothing), ("--plan-deps-delta-out", Nothing)],
          operands = Targets}
     | "run-theory" =>
-        {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
+        {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy", "--prepare"] @ theory_run_flags,
          valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing), ("--plan", Nothing),
                    ("--event-fd", Nothing), ("--control-fd", Nothing), ("--late-parent", Theories),
                    ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),

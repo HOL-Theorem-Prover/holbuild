@@ -283,6 +283,8 @@ fun command_text "build" =
     \Use --first-changed-byte N to count only proof steps reaching past the edit.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
     \Use --probe-point HANDLE --probe-script FILE to run a script at a saved point.\n\
+    \Use --prepare on a saved run with --session-checkpoints to save more checked\n\
+    \states for the next edit instead of checking.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-script" =

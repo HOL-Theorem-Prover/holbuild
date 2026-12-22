@@ -588,6 +588,16 @@ probe verdict reports `restored_probe_point`, the saved generation's
 `point` and `gen` fields joined with a period. If the saved state's inputs
 no longer match the current run, the command exits with status 4 before
 executing the probe script.
+After a check, the same saved run with `--prepare` in place of the edit
+options replays the checked script from its saved states and saves more
+of them where replay takes longest. A later edit then resumes closer to
+its change. It gives no verdict. Each `prepared_state` event names a
+state's `boundary`, its size in `bytes`, the time to replay and save it,
+and the `pending` file whose rename adds it. The closing `preparation`
+event's `result` is `finished`, `unused` when nothing was worth saving,
+or `stale` when no saved state matches the script or a newer check
+replaced it. It can be killed at any time: a state is added whole or
+not at all.
 Pass the same tool cache and scratch inputs with `--tool-cache-dir`
 and `--scratch-input` when probing a run that used them.
 Edit and probe requests with late parents wait for those parents' final

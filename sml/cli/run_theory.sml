@@ -28,12 +28,13 @@ local
   structure Cone = HolbuildTheoryCone
   structure PlanDeps = HolbuildPlanDeps
   structure Session = HolbuildSessionCheckpoints
+  structure Replay = HolbuildReplay
   structure Toolchain = HolbuildToolchain
   structure Path = OS.Path
 
   exception RestoreDependencies of bool
 
-  datatype operation = Build of string option | Probe of HolbuildCallRequest.point * string
+  datatype operation = Build of string option | Probe of HolbuildCallRequest.point * string | Prepare
 
   datatype cone_source = ConePath of string
     | ConeRoot of {directory : string, deps_output_key : string, load_index : string option, plan_deps : string option}
@@ -76,6 +77,7 @@ local
       val edit_base = ref NONE
       val probe_point = ref NONE
       val probe_script = ref NONE
+      val prepare = ref false
       fun path name set = Options.read_operand (name ^ " requires a value") (fn text => set text)
       val (flags, args) = HolbuildCliMachinePlan.build_flags args
       val directory_mode = List.exists (fn arg => arg = "--cone-index-dir" orelse
@@ -106,6 +108,7 @@ local
           | ("--edit-base-sha", _) => path name (fn text => (edit_base := SOME text; flags))
           | ("--probe-point", _) => path name (fn text => (probe_point := SOME text; flags))
           | ("--probe-script", _) => path name (fn text => (probe_script := SOME text; flags))
+          | ("--prepare", NONE) => (prepare := true; Options.Consume flags)
           | ("--checkpoint-target", NONE) => (checkpoint_target := true; Options.Consume flags)
           | ("--force", SOME "theory") => Options.Consume (raw :: flags)
           | ("--allow-cache-timeout-discrepancy", NONE) => Options.Consume (raw :: flags)
@@ -124,9 +127,15 @@ local
         else raise Options.Error ("invalid " ^ flag ^ ": expected a SHA-256 digest")
       val edit_base = Option.map (digest "--edit-base-sha") (!edit_base)
       val operation =
-        case (!probe_point, !probe_script) of
-            (NONE, NONE) => Build edit_base
-          | (SOME handle_text, SOME filename) =>
+        case (!prepare, !probe_point, !probe_script) of
+            (false, NONE, NONE) => Build edit_base
+          | (true, NONE, NONE) =>
+              if isSome edit_base orelse isSome (!first_changed) orelse isSome (!plan_deps_key) orelse
+                 not (isSome (!cone_dir) andalso isSome (!session_checkpoints))
+              then raise Options.Error "--prepare requires a saved run with --cone-index-dir and --session-checkpoints, and takes no edit options"
+              else Prepare
+          | (true, _, _) => raise Options.Error "--prepare cannot be used with --probe-point or --probe-script"
+          | (false, SOME handle_text, SOME filename) =>
               let
                 val _ = if isSome edit_base then raise Options.Error "--edit-base-sha cannot be used with --probe-point" else ()
                 val point = HolbuildCallRequest.probe_point handle_text
@@ -291,7 +300,7 @@ local
           fun phase name = Option.map #2 (List.find (fn (n, _) => n = name) phases)
           val resumed =
             case operation of Probe _ => SOME "probe"
-            | Build _ => Option.mapPartial (fn _ => resume (!Actions.resume_steps)) started
+            | _ => Option.mapPartial (fn _ => resume (!Actions.resume_steps)) started
           val proof_us = proof_time 0 rows
           val required_us = proof_time (getOpt (first_changed, 0)) rows
           val required_ms =
@@ -511,6 +520,84 @@ local
     in
       (SavedPoint.wait check point; SavedPoint.with_state check modules point run)
       handle SavedPoint.Unavailable msg => unavailable msg
+    end
+
+  fun with_theory_run root check ({package, relative_path, ...} : Base.theory_action) =
+    HolbuildFileLock.with_exclusive_path_wait_checked check
+      {path = Base.build_metadata_path_at root {package = package, source = relative_path} ^ ".run.lock"}
+
+  fun execute_preparation root emit check tc policy cone (action : Base.theory_action) source source_hash =
+    let
+      val {package, relative_path, source_file, input_key, ...} = action
+      val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
+      val checkout = checked_checkout true (Proof.probe_points_enabled policy) root
+      val checkpoint_cache = Base.checkpoint_cache_root ()
+      val heap_key = session_heap_key tc action
+      val deps_output_key = Cone.deps_output_key cone
+      val stage = Actions.action_stage root action
+      fun accepted (record : Checked.record) =
+        if #source_hash record = source_hash andalso #heap_key record = SOME heap_key andalso
+           #deps_key record = #deps_key action andalso #deps_output_key record = deps_output_key
+        then SOME deps_output_key else NONE
+      fun replay generation checkpoint_root =
+        let
+          val analysis = LocalBuild.action_checkpoints_with
+            (SOME (fn () => HolbuildTheorySpans.scan_cached_proof_ir source_file source source_hash))
+            tc policy checkpoint_root action source
+          val _ = Actions.prepare_theory_stage false true true tc root action
+          val _ = Base.write_text (Path.concat (stage, Path.file source_file)) source
+          val dependency_heap = Session.preload tc (HolbuildCache.cache_root ()) checkpoint_root action heap_key
+          fun with_dependencies run =
+            case Session.with_restored_preload check dependency_heap (Cache.toolchain_base_context tc) checkpoint_root action
+                   {update_store = false, rejected = fn () => ()}
+                   (fn {heap, modules} => run {heap = SOME heap, modules = modules}) of
+                SOME result => result
+              | NONE => run {heap = NONE, modules = []}
+          fun retain slot {declaration, path, restored, deps_heap, parents} {replay_us, save_us} =
+            let
+              fun report {boundary, bytes, pending, ...} =
+                event emit "prepared_state"
+                  [Status.json_int_field "boundary" boundary,
+                   Wire.field "bytes" (Position.toString bytes),
+                   Wire.field "replayed_us" (LargeInt.toString replay_us),
+                   Wire.field "save_us" (LargeInt.toString save_us),
+                   Status.json_string_field "pending" pending]
+            in
+              isSome (Checked.retain_prepared slot
+                {attempt = "", generation = SOME generation, action = action, source = source,
+                 base = Toolchain.base_state tc, restored = restored, deps_heap = deps_heap, declaration = declaration,
+                 path = path, parents = parents, timeouts = Proof.proof_timeouts policy, staging = stage, report = report})
+            end
+        in
+          HolbuildMachineMemory.with_reservation (fn lease => HolbuildProcessGroup.with_parent_group lease (fn () =>
+            Replay.save_contexts check tc
+              {root = root, stage = stage, checkpoints = checkpoint_root, store = Storage.share_store checkpoint_cache,
+               environment = Cache.theory_input_env {tools = !Base.tool_cache_dir, scratch = !Cache.scratch_input_paths},
+               action = action, policy = Proof.without_checkpoints policy, source = source,
+               source_hash = source_hash, analysis = analysis}
+              {probe_inputs = Actions.probe_run_inputs tc action, plumbing = Actions.probe_plumbing (),
+               probe_attempt = "", lease = ""}
+              {cache = checkpoint_cache, checkout = checkout, heap_key = heap_key, accepted = accepted,
+               with_dependencies = with_dependencies}
+              {from_start = false, oom_score = SOME Cache.ahead_child_oom_score,
+               parents_match = Cone.parents_match tc cone, retain = retain}))
+          handle Replay.Stale => Replay.Stopped
+        end
+      fun run () =
+        (* A script with extra outputs never resumes from a saved context. *)
+        case if null (#extra_outputs action)
+             then Checked.with_slot checkpoint_cache checkout {package = package, relative_path = relative_path} Checked.generation
+             else NONE of
+            NONE => Replay.Unused
+          | SOME generation => with_temporary_checkpoints root (replay generation)
+      val stage_root = Storage.stage_root_at root input_key
+      val result = with_theory_run root check action (fn () =>
+        (run () handle e => (Base.remove_tree stage_root; raise e)) before Base.remove_tree stage_root)
+    in
+      event emit "preparation"
+        [Status.json_string_field "result"
+           (case result of Replay.Finished => "finished" | Replay.Unused => "unused" | Replay.Stopped => "stale")];
+      0
     end
 
   datatype dependency_view =
@@ -834,9 +921,8 @@ local
                              (Actions.scan_family (Descriptor.checkout descriptor) {package = package, relative_path = relative_path}) locked_started)
                            (SOME failure) detail NONE else ()
                in failed emit (kind failure) detail [] (!Diagnostics.memory_cause); code end)
-      val lock = metadata_path ^ ".run.lock"
     in
-      HolbuildFileLock.with_exclusive_path_wait_checked check {path = lock} (fn () =>
+      with_theory_run root check action (fn () =>
         let val locked_started = Time.toMicroseconds (Time.now ())
         in
           ((build_or_restore locked_started handle e => report_failure locked_started e) before Base.remove_tree stage_root)
@@ -861,7 +947,7 @@ local
       val operation = #operation request
       val _ =
         case operation of Probe _ => ()
-        | Build _ => if Descriptor.requires_files descriptor
+        | _ => if Descriptor.requires_files descriptor
                      then raise IncrementalFallback (ChangedDependencies, "install_dependencies_first is set")
                      else ()
       val index_key = Descriptor.load_index_key descriptor
@@ -882,7 +968,8 @@ local
              | Descriptor.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ =
         case (operation, cone, #plan_deps_key (Descriptor.dependency_context descriptor)) of
-            (Build _, ConeRoot {directory, plan_deps, ...}, SOME key) =>
+            (Probe _, _, _) => ()
+          | (_, ConeRoot {directory, plan_deps, ...}, SOME key) =>
               (List.app (fn {name, git, rev} =>
                  (check (); ignore (HolbuildGitCache.materialize
                    {name = name, git = git, rev = rev, artifact_root = root, shared = true})))
@@ -931,6 +1018,7 @@ local
     in
       case operation of
           Probe (point, script) => probe point script
+        | Prepare => execute_preparation root emit check tc policy index action source source_hash
         | Build edit_base =>
             execute_descriptor_build root emit control request
               {start = start, tc = tc, descriptor = descriptor, view = SavedCone index, source = source,
@@ -1000,7 +1088,7 @@ local
       val _ = Cache.scratch_input_paths := scratch
       val _ = Cache.tool_cache_name := Option.map Path.file tool_cache
       val _ = Base.tool_cache_dir := tool_cache
-      val edit_base = case #operation request of Build base => base | Probe _ => raise Options.Error "expected a theory build"
+      val edit_base = case #operation request of Build base => base | _ => raise Options.Error "expected a theory build"
     in
       execute_descriptor_build root emit control request
         {start = start, tc = tc, descriptor = descriptor, view = RestoredCone {resolver = resolver, snapshot = snapshot},
@@ -1163,7 +1251,7 @@ local
       fun record_locked_verdict () =
         case operation of
             Build _ => Actions.record_local_scan_verdict project node (!locked_started)
-          | Probe _ => ()
+          | _ => ()
       fun index_cone () = Option.app (fn directory =>
         let
           val _ = check ()
@@ -1790,7 +1878,8 @@ local
          check ();
          case operation of
              Build edit_base => build edit_base
-           | Probe (point, script) => (restore_deps (); probe point script))
+           | Probe (point, script) => (restore_deps (); probe point script)
+           | Prepare => raise Options.Error "--prepare requires --descriptor")
         handle e => report_failure e)
     end
 in
