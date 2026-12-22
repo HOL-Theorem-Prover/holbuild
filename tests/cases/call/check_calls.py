@@ -533,7 +533,10 @@ def queued_verdict_expires_scan(*, force: bool, session: bool = False) -> None:
         fcntl.lockf(gate, fcntl.LOCK_EX)
         with subprocess.Popen(command, cwd=project, stdout=output) as run:
             def waiting_for(path: Path) -> bool:
-                return any(fd.resolve() == path for fd in Path(f"/proc/{run.pid}/fd").iterdir())
+                try:
+                    return any(fd.resolve() == path for fd in Path(f"/proc/{run.pid}/fd").iterdir())
+                except FileNotFoundError:  # it closed one of them meanwhile
+                    return False
 
             try:
                 wait_until(lambda: waiting_for(run_lock), run, event_log)
