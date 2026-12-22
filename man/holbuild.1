@@ -1061,8 +1061,12 @@ Every run's outputs are installed under
 for a toolchain theory), beside
 .I KEY
 (the run key) and
-.IR CONTEXT .
-For each run a line is printed:
+.I CONTEXT
+.RI ( PACKAGE:THEORY@INPUT\-KEY ,
+or
+.RI HOL: THEORY
+for a toolchain theory).
+For each run a line is printed, with the context without its input key:
 .IR "CONTEXT RUN\-KEY" " done|cached|failed " "CLASS|missing" .
 A target is a project theory (a logical name as
 .B build

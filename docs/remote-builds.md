@@ -171,10 +171,11 @@ Each target gets a directory, `out/<package>/<theory>/` or `out/HOL/<theory>/`:
 |---|---|
 | each `--output` | what the script wrote |
 | `KEY` | the key of the run |
-| `CONTEXT` | the theory it ran for |
+| `CONTEXT` | the theory it ran for: `<package>:<theory>@<input_key>`, or `HOL:<theory>` for one of HOL's |
 | `LOG` | if it failed, the worker's log |
 
-There is also one line per target on standard output, in the order you gave them:
+There is also one line per target on standard output, in the order you gave them.
+Its `<context>` is the same without `@<input_key>`:
 
 ```text
 <context> <run key> done

@@ -45,6 +45,7 @@ also has the Poly/ML sources the programs were built with, as
 make
 bin/holbuild --version
 make install
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 Three settings choose a Poly/ML that isn't on your `PATH`:
@@ -55,7 +56,7 @@ Three settings choose a Poly/ML that isn't on your `PATH`:
 | `make POLY=/path/to/poly` | the `poly` used while building it, by default the one beside `POLYC` |
 | `HOLBUILD_POLY=/path/to/poly` | the `poly` that holbuild builds and runs HOL with |
 
-`make install` installs to `~/.local`. `PREFIX`, `BINDIR`, `MANDIR`, `DATADIR` and
+`make install` installs to `~/.local`, with the program in `~/.local/bin`. `PREFIX`, `BINDIR`, `MANDIR`, `DATADIR` and
 `DESTDIR` change that. If you move an installation, keep `bin` and `share`
 together. With your own `BINDIR` or `DATADIR`, the program is rebuilt to look for
 its files there and can't be moved.

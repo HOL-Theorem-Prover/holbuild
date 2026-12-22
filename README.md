@@ -50,6 +50,7 @@ git clone https://github.com/HOL-Theorem-Prover/holbuild.git
 cd holbuild
 make
 make install      # to ~/.local; set PREFIX to change it
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 Either way you need Git, [Poly/ML](https://github.com/polyml/polyml) with `poly` and
