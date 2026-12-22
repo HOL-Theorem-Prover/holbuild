@@ -171,10 +171,15 @@ fun run_files check emit token input fetch_only held probe tc project planned re
     val dir = Path.concat (Base.project_artifact_root project, ".holbuild/run-output")
     fun event kind fields = emit (Wire.object (Wire.field "type" (Wire.string kind) :: fields))
     val _ = event "run_need" [Wire.field "key" (Wire.string run_key), Wire.field "name" (Wire.string name)]
+    (* Cancelling kills the child, which reads as an internal failure. *)
+    fun known_cause (SOME Inputs.InternalFailure) =
+          ((check (); SOME Inputs.InternalFailure) handle Cancelled => NONE | Thread.Interrupt => NONE)
+      | known_cause cause = cause
     fun finish (status, cause, code) =
       (event "run_status" ([Wire.field "name" (Wire.string name), Wire.field "run_key" (Wire.string run_key),
                             Wire.field "status" (Wire.string status)] @
-                           HolbuildStatus.json_optional_string_field "failure" (Option.map Inputs.failure_name cause));
+                           HolbuildStatus.json_optional_string_field "failure"
+                             (Option.map Inputs.failure_name (known_cause cause)));
        code)
     fun run_after found =
       let
