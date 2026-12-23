@@ -31,6 +31,8 @@ Theory A
 Ancestors bool
 Libs appLib
 
+datatype script_stage = compile | phrase | finish | reader | generated;
+
 Theorem before_shadow:
   T
 Proof

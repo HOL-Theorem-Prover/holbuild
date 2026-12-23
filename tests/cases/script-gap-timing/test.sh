@@ -97,19 +97,29 @@ build_timing CompoundTheory
 compound_log=$project/.holbuild/logs/current/timings/CompoundTheory/build.log
 require_grep '^holbuild script-timing kind=gap seconds=.* longest-phrase=9-9 ' "$compound_log"
 
+expect_timing_failure() {
+  if (cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints --retain-debug-artifacts TimingTheory) > "$tmpdir/failure.jsonl"; then
+    echo "expected TimingTheory to fail" >&2
+    exit 1
+  fi
+  require_grep "\"event\":\"error\".*$1" "$tmpdir/failure.jsonl"
+  local failure_log=${log%/*}/instrumented-failure.log
+  require_grep '^holbuild script-timing kind=gap seconds=.* longest-phrase=12-12 ' "$failure_log"
+  require_no_grep '^holbuild script-timing kind=tail ' "$failure_log"
+}
+
+sed -i '/^Theorem second: T$/,/^QED$/s/simp\[\]/FAIL_TAC "timing proof failure"/' "$project/src/TimingScript.sml"
+expect_timing_failure 'timing proof failure'
+replace_once "$project/src/TimingScript.sml" 'FAIL_TAC "timing proof failure"' 'simp[]'
+
 for failure in \
   'raise Fail "timing test failure"' \
   'Feedback.render_exn (mk_HOL_ERR "Timing" "fixture" "timing test failure")'
 do
   sed -i '$d' "$project/src/TimingScript.sml"
   printf 'val _ = %s;\n' "$failure" >> "$project/src/TimingScript.sml"
-  if (cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints --retain-debug-artifacts TimingTheory) > "$tmpdir/failure.jsonl"; then
-    echo "expected TimingTheory to fail" >&2
-    exit 1
-  fi
-  require_grep '"event":"error".*timing test failure' "$tmpdir/failure.jsonl"
+  expect_timing_failure 'timing test failure'
   if [[ $failure == Feedback.* ]]; then
     require_grep 'child failure:\\nException raised at Timing\.fixture:' "$tmpdir/failure.jsonl"
   fi
-  require_grep '^holbuild script-timing kind=gap seconds=.* longest-phrase=12-12 ' "${log%/*}/instrumented-failure.log"
 done
