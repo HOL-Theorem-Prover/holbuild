@@ -365,14 +365,19 @@ fun command_text "build" =
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "buildhol" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl] [--remote-only | --restore-only]\n\n\
+    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl] [--remote-only] [--archive-out FILE]\n\
+    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl] --restore-only [--archive FILE]\n\
+    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl] --archive-id\n\n\
     \Build/reuse the declared HOL tree and print its path. Use --trknl to select\n\
     \the tracing kernel. A configured remote cache restores toolchains and\n\
     \publishes successful local builds automatically. A global -j N is passed to\n\
     \HOL's bin/build when the toolchain is built here. --remote-only prints\n\
     \the path to a ready toolchain in the local cache or exits 75.\n\
     \--restore-only reuses a ready toolchain or restores an archive from the\n\
-    \remote cache. It exits 75 if no usable archive is available.\n\n\
+    \remote cache. It exits 75 if no usable archive is available.\n\
+    \--archive-out writes the toolchain to FILE, and --restore-only --archive\n\
+    \restores it from there on a machine with the same cache path. --archive-id\n\
+    \prints the name of the archive this machine can use, without building.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "heap" =
     "Usage:\n\
