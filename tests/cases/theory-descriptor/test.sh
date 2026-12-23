@@ -253,11 +253,14 @@ def run_cold(node, *args, expected=0, flags=cold_flags, cwd=cold_root, cache_dir
 
 
 library_input = cold_root / "data/library-value"
-library_input.write_text("changed library input\n")
-rejected = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
-                    "--write-cone-index", expected=3)
-assert rejected[-1]["reason"] == "invalid_descriptor", rejected
-assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
+library_input.unlink()
+for contents in (None, "changed library input\n"):
+    if contents is not None:
+        library_input.write_text(contents)
+    rejected = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
+                        "--write-cone-index", expected=3)
+    assert rejected[-1]["type"] == "incremental_fallback" and rejected[-1]["reason"] == "invalid_descriptor", rejected
+    assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
 library_input.write_bytes(Path("data/library-value").read_bytes())
 
 for added in (cold_root / "src/library-dir/added", cold_root / "src/library-glob/added.txt"):
