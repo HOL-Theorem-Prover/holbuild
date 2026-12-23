@@ -178,6 +178,16 @@ that changed, which is quicker in a large project. The slice has expanded texts
 instead of positions, and so does the answer. An answer of type `fallback` means that
 a full plan is needed. `man holbuild` says what the slice must contain.
 
+An edit of a file that isn't in the earlier plan can be skipped, if that plan has
+`unplanned_edits` set to true. Then add `"planned": false` to the file's entry in
+`changes`. The answer is still a `fallback` without it, for a file that was added or
+deleted, and for manifests, configuration, files of generators, links and anything
+under `.holbuild` or HOLDIR. The field is false when a dependency could read files of
+your project, for example one that you replaced with a local path.
+
+A file that couldn't be read for the earlier plan counts as added, and one that can't
+be read now as deleted.
+
 If the edit changes dependencies, the `reason` is `dependency_facts_changed`. Run the
 command again from the root of the snapshot. Give it the tables that the earlier plan
 wrote as `--base-load-index` and `--base-plan-deps`, and add `--plan-deps-delta-out`.
@@ -235,6 +245,9 @@ A `verdict` has:
 | `probe_points` | [handles](#probe-points) |
 | `resume_kind` | where it started: `deps`, `failed_prefix`, `context` or `probe` |
 | `hol_started_at_ms`, `hol_start_ms`, `replay_ms`, `proof_exec_us`, `required_steps_ms`, `timings` | times; null if HOL didn't run |
+| `run_id` | identifier of the recorded proof-executions block in the log, when one exists |
+| `execution_rows` | the corresponding step timing rows, with `--session-checkpoints` and a `run_id` |
+| `toolchain_exact` | the exact HOL toolchain used for the recorded execution, with `--session-checkpoints` and a `run_id` |
 
 `outputs` has `input_key`, `manifest_sha256`, `cutoff` with the digests of the outputs,
 `wall_ms`, `export_ms` and `peak_rss_mb`. `failed` has `kind`, `detail`, `missing` and

@@ -89,15 +89,15 @@ fun link_or_copy_file src dst =
 val read_text = HolbuildFileUtil.read_text
 
 (* Doubling keeps the total copied prefix length linear. *)
-fun read_prefix enough path =
+fun read_prefix parse path =
   let
     val input = TextIO.openIn path
     fun loop text =
       case TextIO.inputN (input, Int.max (65536, size text)) of
-          "" => text
+          "" => NONE
         | chunk =>
             let val text = text ^ chunk
-            in if enough text then text else loop text end
+            in case parse text of NONE => loop text | result => result end
   in loop "" before TextIO.closeIn input
      handle e => (TextIO.closeIn input; raise e)
   end
@@ -579,19 +579,23 @@ fun proof_execution_block run_id rows =
 fun last_log_block opens close log =
   let
     fun step (line, (open_block, done)) =
-      if opens line then (SOME [], done)
+      if opens line then (SOME (line, []), done)
       else if String.isPrefix "... [holbuild: truncated" line then (NONE, done)
-      else if line = close then (NONE, case open_block of SOME block => SOME (rev block) | NONE => done)
+      else if line = close then (NONE, case open_block of SOME (header, rows) => SOME (header, rev rows) | NONE => done)
       else
         (case open_block of
-             SOME block => (SOME (line :: block), done)
+             SOME (header, rows) => (SOME (header, line :: rows), done)
            | NONE => (open_block, done))
   in
     #2 (List.foldl step (NONE, NONE) (String.fields (fn c => c = #"\n") log))
   end
 
-val probe_handle_block = last_log_block (fn line => line = probe_block_marker) probe_block_end
-val proof_execution_rows = last_log_block (String.isPrefix proof_execution_marker) proof_execution_end
+fun probe_handle_block log =
+  Option.map #2 (last_log_block (fn line => line = probe_block_marker) probe_block_end log)
+
+fun proof_execution_run log =
+  Option.map (fn (header, rows) => (String.extract (header, size proof_execution_marker, NONE), rows))
+    (last_log_block (String.isPrefix proof_execution_marker) proof_execution_end log)
 
 val proof_log_row_prefixes = [probe_handle_prefix, "holbuild proof-execution\t", proof_execution_marker]
 val proof_log_delimiters = [probe_block_marker, probe_block_end, proof_execution_end]
@@ -1234,6 +1238,11 @@ fun edit_parent_event path =
   edit_parent_writer path ^
   " (map (fn thy => thy ^ \" \" ^ Theory.hash thy) (Theory.parents \"-\"))"
 
+fun edit_failure_parent_event path =
+  "let " ^ with_structure_values "HolbuildProbePoints" ["failure_parents"]
+    ("val _ = " ^ edit_parent_writer path ^ " (HolbuildProbePoints.failure_parents ());")
+    (edit_parent_event path) ^ " in () end"
+
 val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
 
 fun write_script_error_recorder stage_dir =
@@ -1303,7 +1312,7 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
      A recovered proof can run indefinitely before that check. *)
   let
     val abort = if time_declarations then "(!HolbuildAbortDeclaration) (); " else ""
-    val failure_report = Option.map (fn path => edit_parent_event path ^ "; " ^ phase_mark_expression "holscriptend") edit_parents
+    val failure_report = Option.map (fn path => edit_failure_parent_event path ^ "; " ^ phase_mark_expression "holscriptend") edit_parents
     val failure_event = if isSome edit_parents then edit_failure_event ^ "; " else ""
     val pending_failure = if isSome edit_parents then "(!HolbuildRuntime.on_edit_exception) e; " else ""
     val scan_interrupt =

@@ -117,7 +117,8 @@ def plan(file):
     graph = decode_plan(wire)
     assert set(graph) == {"api_version", "type", "minimum_version", "toolchain", "request",
                           "nodes", "records", "entry_sources", "guards", "load_index", "pipeline_switch", "config_environment",
-                          "slice_compatible", "load_index_key", "plan_deps_key", "roots", "split_libraries"}
+                          "slice_compatible", "load_index_key", "plan_deps_key", "roots", "split_libraries",
+                          "unplanned_edits"}
     assert graph["api_version"] == 3 and graph["type"] == "plan" and graph["slice_compatible"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", graph["minimum_version"])
     for name in ("load_index_key", "plan_deps_key"):
@@ -976,7 +977,11 @@ if has_modules:
     assert not list(worker_cache.glob("theory-modules/*/*.pmo")), "a run-theory child wrote a module"
     assert "Parent" in write_modules(need, first_root, first_cache)
 first_script.write_text(passing)
+# A changed ctime voids a module's stamp, and the next checks read it whole.
+module_ctimes = {path: path.stat().st_ctime_ns for path in worker_cache.glob("theory-modules/*/*.pmo")}
+assert bool(module_ctimes) == has_modules
 seed = session_run(first_root, first_cache, "--checkpoint-target", session_dir=None, mark=False)
+assert {path: path.stat().st_ctime_ns for path in module_ctimes} == module_ctimes, "keeping the dependency heap touched its modules"
 assert not seed["probe_points"] and "rstdepskb" not in seed["timings"], seed
 heap, = worker_cache.glob("checkpoint-store/probe-deps-*/deps_loaded.save")
 heap_stat = heap.stat()
@@ -1361,6 +1366,46 @@ for steps, failing in (('FAIL_TAC "seed"', True),
                     else:
                         intact.replace(module)
     previous_sha = source_sha
+
+# A damaged index is a cache miss for both selection and publication.
+index, = edit_session.glob("checkpoint-store/checked-index.lease/*/current")
+for text, expected, mode in ((passing, 0, 0o644), (passing.replace(">- simp[]", ">- NO_TAC"), 1, 0)):
+    index.write_bytes(b"")
+    index.chmod(mode)
+    second_script.write_text(text)
+    verdict = session_run(second_root, second_cache, "--edit-base-sha", previous_sha,
+                          session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, expected=expected)
+    assert verdict["resume_kind"] in (None, "deps"), verdict
+    if expected:
+        assert verdict["failure"] == "proof", verdict
+        failure = verdict["proof_failure"]
+        assert failure["theorem"] == "second" and "T" in failure["goal_log"].split(), failure
+    previous_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+    assert f"source={previous_sha}" in index.read_text().splitlines()
+
+damaged = re.sub(rb"^run=.*$", b"run=z", index.read_bytes(), flags=re.MULTILINE)
+assert b"\nrun=z\n" in damaged
+index.write_bytes(damaged)
+second_script.write_text(passing + "\n(* After a damaged generation. *)\n")
+verdict = session_run(second_root, second_cache, "--edit-base-sha", previous_sha,
+                      session_dir=edit_session, selected_holdir=str(second_holdir), mark=False)
+previous_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+assert f"source={previous_sha}" in index.read_text().splitlines(), "damaged generation blocked replacement"
+assert verdict["resume_kind"] in (None, "deps"), verdict
+
+# A nonempty directory at the index path prevents even an atomic replacement.
+index.unlink()
+index.mkdir()
+(index / "block-replacement").touch()
+second_script.write_text(passing + "\n(* Index publication cannot rename over a directory. *)\n")
+target_key = session_plan(second_root, second_cache, mark=False)
+result = session_command(second_root, second_cache, "run-theory", "--holdir", str(second_holdir),
+                         "--target", "SessionTheory", "--input-key", target_key, "--event-fd", "1",
+                         "--session-checkpoints", str(edit_session), "--edit-base-sha", previous_sha)
+assert result.returncode == 0, result
+verdict, = [event for event in map(json.loads, result.stdout.splitlines()) if event["type"] == "verdict"]
+assert verdict["ok"], verdict
+assert "warning: could not retain checked states:" in result.stderr, result.stderr
 
 # Simulate a resume-rejection diagnostic in the child, then succeed on replay.
 retry_session = temp / "rejected-resume"
@@ -1974,13 +2019,23 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
     assert "outline_ready" not in event_types(events) and not outline_path.exists(), events
     assert outline_path.parent.read_text() == "block outline publication"
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    assert verdict["run_id"] and "execution_rows" not in verdict, verdict
     outline_path.parent.unlink()
 
     parent_manifest.unlink()
-    code, events, details = streamed("ParentTheory", parent, react=ignore_event)
+    code, events, details = streamed("ParentTheory", parent, "--no-checkpoint-saves",
+                                    "--session-checkpoints", str(temp / "pipeline-session"), react=ignore_event)
     assert code == 0, (events, details)
     verdict, = [event for event in events if event["type"] == "verdict"]
     assert verdict["proof_exec_us"] > 0 and verdict["required_steps_ms"] == verdict["proof_exec_us"] // 1000, events
+    assert verdict["run_id"], verdict
+    marker = f"holbuild proof-executions-v1\t{verdict['run_id']}\n"
+    log_text = prior_log.read_text()
+    assert marker in log_text, verdict
+    rows = log_text.rsplit(marker, 1)[1].split("holbuild proof-executions-end", 1)[0]
+    assert rows and verdict["execution_rows"] == rows, verdict
+    assert verdict["toolchain_exact"] == json.loads((temp / "changed.json").read_text())["toolchain"]["exact_key"], verdict
     outline = next(event for event in events if event["type"] == "outline_ready")
     assert outline == {"type": "outline_ready", "outline_key": outline_key,
                        "manifest_sha256": hashlib.sha256(outline_path.read_bytes()).hexdigest()}, outline

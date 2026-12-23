@@ -285,7 +285,7 @@ local
   fun timings_field timings =
     Wire.field "timings" (Wire.object (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))
 
-  fun verdict_reporter {send, observation, metrics, attempt_log, operation, first_changed, verdict, proof_failure} =
+  fun verdict_reporter tc {send, observation, metrics, attempt_log, operation, first_changed, verdict, proof_failure} =
     let
       fun observed_phases early path =
         let val {started, outcome, ...} = !(!observation)
@@ -340,16 +340,25 @@ local
                  (Option.map (Status.limit_scan_summary (Base.fleet_scan_row_limit true 0 0)) scan));
           verdict := (case failed of NONE => PassingVerdict | SOME cause => FailingVerdict cause)
         end
-      val send_verdict = report []
+      fun send_verdict run_id record_verdict phases handles rows failed detail scan =
+        let
+          val fields = if run_id = "" then [] else
+            Status.json_string_field "run_id" run_id ::
+              (if isSome (Base.session_checkpoints ()) then
+                 [Status.json_string_field "execution_rows" (String.concat (map (fn row => row ^ "\n") rows)),
+                  Status.json_string_field "toolchain_exact" (Base.exact_toolchain_key tc)]
+               else [])
+        in report fields record_verdict phases handles rows failed detail scan end
       fun probe_verdict reference =
         report [Status.json_string_field "restored_probe_point" reference] (fn () => ()) [] [] [] NONE "" NONE
       fun recorded_verdict record_verdict failure detail scan =
         let
           val log = if isSome (#started (!(!observation))) then attempt_log () else NONE
           val text = getOpt (Option.map (fn path => Base.read_text path handle IO.Io _ => "") log, "")
+          val (run_id, rows) = getOpt (Base.proof_execution_run text, ("", []))
         in
-          send_verdict record_verdict (getOpt (Option.map (observed_phases false) log, [])) (getOpt (Base.probe_handle_block text, []))
-            (getOpt (Base.proof_execution_rows text, [])) failure detail scan
+          send_verdict run_id record_verdict (getOpt (Option.map (observed_phases false) log, [])) (getOpt (Base.probe_handle_block text, []))
+            rows failure detail scan
         end
     in {observed_phases = observed_phases, send_verdict = send_verdict,
         recorded_verdict = recorded_verdict, probe_verdict = probe_verdict} end
@@ -464,7 +473,8 @@ local
                preload_family = NONE})
         else ()
       end
-      handle IO.Io _ => () | OS.SysErr _ => ()
+      handle e as IO.Io _ => Base.warn ("could not retain checked states: " ^ General.exnMessage e)
+           | e as OS.SysErr _ => Base.warn ("could not retain checked states: " ^ General.exnMessage e)
            | Base.Error msg => Base.warn ("could not retain checked states: " ^ msg)
            | HolbuildFileLock.Error msg => Base.warn ("could not retain checked states: " ^ msg)
 
@@ -621,7 +631,7 @@ local
           (event emit "deps_loaded" [Status.json_string_field "heap_key" (#deps_key action)]; notified := true))
       val finish_tools = Option.map (fn dir => prepare_tool_cache send control (Descriptor.tool_key descriptor (Path.file dir)) dir)
                                     (#tool_cache request)
-      val {observed_phases, send_verdict, recorded_verdict, ...} = verdict_reporter
+      val {observed_phases, send_verdict, recorded_verdict, ...} = verdict_reporter tc
         {send = send, observation = observation, metrics = metrics, attempt_log = fn () => SOME (Cache.stage_build_output stage),
          operation = #operation request, first_changed = #first_changed request,
          verdict = verdict, proof_failure = proof_failure}
@@ -645,7 +655,7 @@ local
                 else raise IncrementalFallback (InvalidCone, "saved or current HOL parents changed")
             | NONE => if warm then missing_state "HOL did not report its parents" else ()
         end
-      fun proved record_verdict ({log, executions, handles, failure, ...} : Actions.verdict_event) =
+      fun proved record_verdict ({log, run_id, executions, handles, failure, ...} : Actions.verdict_event) =
           let
             val _ = check ()
             val (failed, detail) =
@@ -661,7 +671,7 @@ local
                                | Base.Error detail => raise IncrementalFallback (ChangedDependencies, detail))
           in
             loaded ();
-            send_verdict record_verdict (observed_phases true log) handles (String.tokens (fn c => c = #"\n") executions) failed detail NONE;
+            send_verdict run_id record_verdict (observed_phases true log) handles (String.tokens (fn c => c = #"\n") executions) failed detail NONE;
             if installs then (OS.FileSys.remove metadata_path
                               handle e => if HolbuildFileUtil.missing_entry e then () else raise e) else ();
             if isSome failed then () else export_start := SOME (Time.now ())
@@ -765,17 +775,15 @@ local
             else if warm then missing_state "checkpoint loading is disabled"
             else from_deps (Option.map Actions.ResumeAtOrBefore (#first_changed request))
           fun finish_capture () =
-            if !Actions.capture_deps_heap then
-              let
-                fun drop () = (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
-                fun retain () =
-                  if !Actions.discarded_deps_heap orelse not (!validated) then ()
-                  else Session.retain dependency_heap
-                  handle IO.Io _ => () | OS.SysErr _ => ()
-                       | Base.Error detail => Base.warn detail | HolbuildFileLock.Error detail => Base.warn detail
-              in (retain () before drop ()) handle e => (drop (); raise e) end
-            else ()
-          val _ = Actions.capture_deps_heap := (not warm andalso preload andalso Proof.saves_progress policy)
+            if !Actions.capture_deps_heap = Actions.NoCapture orelse !Actions.discarded_deps_heap orelse
+               not (!validated)
+            then ()
+            else Session.retain dependency_heap
+              handle IO.Io _ => () | OS.SysErr _ => ()
+                   | Base.Error detail => Base.warn detail | HolbuildFileLock.Error detail => Base.warn detail
+          val _ = Actions.capture_deps_heap :=
+            (if not warm andalso preload andalso Proof.saves_progress policy
+             then Actions.CaptureHeap else Actions.NoCapture)
         in
           (build () handle e => (finish_capture (); raise e)) before finish_capture ()
         end
@@ -847,7 +855,7 @@ local
           | SOME (paths, manifest) =>
               (check ();
                loaded ();
-               send_verdict (record_locked_verdict locked_started) [] [] [] NONE "" NONE;
+               send_verdict "" (record_locked_verdict locked_started) [] [] [] NONE "" NONE;
                Option.app (fn finish => finish ()) finish_tools;
                send "outputs" (output_fields start input_key paths verify_dat manifest NONE);
                0)
@@ -961,11 +969,11 @@ local
       val _ = Base.tool_cache_dir := tool_cache
       fun probe point script =
         let
-          val {send_verdict, probe_verdict, ...} = verdict_reporter
+          val {send_verdict, probe_verdict, ...} = verdict_reporter tc
             {send = event emit, observation = ref (ref Cache.unstarted_child), metrics = ref [],
              attempt_log = fn () => NONE, operation = operation, first_changed = NONE,
              verdict = ref AwaitingVerdict, proof_failure = ref NONE}
-          fun verdict cause detail = send_verdict (fn () => ()) [] [] [] cause detail NONE
+          fun verdict cause detail = send_verdict "" (fn () => ()) [] [] [] cause detail NONE
         in
           run_probe {root = root, tc = tc, action = action, modules = SOME (Base.module_store tc),
                      deps_ready = fn () => true, source_digest = fn () => source_hash,
@@ -1228,7 +1236,7 @@ local
              load_index = valOf load_index, policy = Actions.checkpoint_policy_for_node options project}
         in send "cone_index" [Status.json_string_field "path" path,
                               Status.json_string_field "deps_output_key" deps_output_key] end) write_cone
-      val {observed_phases, send_verdict, recorded_verdict, probe_verdict} = verdict_reporter
+      val {observed_phases, send_verdict, recorded_verdict, probe_verdict} = verdict_reporter tc
         {send = send, observation = observation, metrics = restore_metrics, attempt_log = fn () => !attempt_log,
          operation = operation, first_changed = #first_changed request, verdict = verdict, proof_failure = proof_failure}
       fun outputs manifest export_ms =
@@ -1367,7 +1375,7 @@ local
           val saves = Proof.checkpoint_saves_enabled policy
           fun preload_at directory = Session.preload tc cache directory action
           fun retain_preload () =
-            if !Actions.capture_deps_heap andalso not (!Actions.discarded_deps_heap)
+            if !Actions.capture_deps_heap <> Actions.NoCapture andalso not (!Actions.discarded_deps_heap)
             then Option.app (Session.retain o preload_at checkpoint_root) preload_key else ()
             handle IO.Io _ => () | OS.SysErr _ => ()
                  | Base.Error msg => Base.warn msg
@@ -1417,7 +1425,7 @@ local
                 then () else need_dependencies ()
               val _ = if passed then prepare_export parents else ()
             in Deps.refresh view; verified := true end
-          fun proved record_verdict ({log, handles, executions, parents, failure, scan, ...} : Actions.verdict_event) =
+          fun proved record_verdict ({log, handles, run_id, executions, parents, failure, scan, ...} : Actions.verdict_event) =
             let
               val _ = check ()
               val _ = if !verified orelse (marked andalso not (isSome cached) andalso isSome failure) orelse
@@ -1434,7 +1442,7 @@ local
                         let val (cause, msg) = Diagnostics.classify_run_failure_with_status (true, NONE) root log [] detail
                         in (SOME cause, msg) end
             in
-              send_verdict record_verdict (observed_phases true log) handles
+              send_verdict run_id record_verdict (observed_phases true log) handles
                 (String.tokens (fn c => c = #"\n") executions) failed detail scan;
               if isSome failed then () else export_start := SOME (Time.now ())
             end
@@ -1484,13 +1492,8 @@ local
                   handle SavedPoint.Unavailable _ =>
                     (count_if_module_rejected resume; execute (SOME Actions.ReplayEdit))
                 end
-          val _ = Actions.capture_deps_heap := (isSome preload_key andalso Proof.saves_progress policy)
-          fun release_capture () =
-            if !Actions.capture_deps_heap then
-              (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
-            else ()
-          fun finish_capture () =
-            (retain_preload () handle e => (release_capture (); raise e)) before release_capture ()
+          val _ = Actions.capture_deps_heap :=
+            (if isSome preload_key andalso Proof.saves_progress policy then Actions.CaptureHeap else Actions.NoCapture)
           fun reset_load_policy () =
             (Base.report_missing_loads := false; Base.checked_load_wrappers := Base.DefaultWrappers)
           val metadata =
@@ -1518,12 +1521,12 @@ local
              before reset_load_policy ())
             handle e =>
               (reset_load_policy ();
-               finish_capture ();
+               retain_preload ();
                case e of
                    RestoreDependencies _ => raise e
                  | _ => (if !verified then () else require_restored ();
                          raise script_failure e))
-          val _ = finish_capture ()
+          val _ = retain_preload ()
           val _ = if Proof.checkpoint_saves_enabled policy
                   then Proof.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ()
           val _ = publish_tools ()
@@ -1677,8 +1680,8 @@ local
                   val phases = observed_phases false attempt_log
                   val hol_export = getOpt (Option.map #2 (List.find (fn (name, _) => name = "holexport") phases), 0)
                   val _ = if has_pending_parents then index_cone () else ()
-                  val rows = getOpt (Base.proof_execution_rows (Base.read_text attempt_log), [])
-                  val _ = send_verdict record_locked_verdict phases [] rows NONE "" NONE
+                  val (run_id, rows) = getOpt (Base.proof_execution_run (Base.read_text attempt_log), ("", []))
+                  val _ = send_verdict run_id record_locked_verdict phases [] rows NONE "" NONE
                   val export_started = Time.now ()
                   val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
                   val _ = Actions.install_theory_stage check false policy

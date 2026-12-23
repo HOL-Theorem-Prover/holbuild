@@ -14,7 +14,7 @@ structure HolbuildMachinePlanRecords : sig
   type toolchain =
     {git : string, rev : string, exact_key : string, theory_key : string, runtime : string, analysis_key : string,
      install_key : string option}
-  datatype change = Modified of string | Added of string | Deleted of string
+  datatype change = Modified of {path : string, planned : bool} | Added of string | Deleted of string
   type ancestor = {key : string, input_key : string, edges : string list option}
   type guard = {path : string, reason : string}
   type slice =
@@ -109,7 +109,7 @@ struct
   type toolchain =
     {git : string, rev : string, exact_key : string, theory_key : string, runtime : string, analysis_key : string,
      install_key : string option}
-  datatype change = Modified of string | Added of string | Deleted of string
+  datatype change = Modified of {path : string, planned : bool} | Added of string | Deleted of string
   type ancestor = {key : string, input_key : string, edges : string list option}
   type guard = {path : string, reason : string}
   type slice =
@@ -240,9 +240,10 @@ struct
   fun parse_change item =
     let val get = member item
         val path = text (get "path")
+        fun planned () = getOpt (Option.map boolean (find item "planned"), true)
     in
       case text (get "kind") of
-          "modified" => Modified path
+          "modified" => Modified {path = path, planned = planned ()}
         | "added" => Added path
         | "deleted" => Deleted path
         | _ => bad "expected modified, added or deleted"

@@ -272,6 +272,7 @@ fun with_store_family_lease store heap f =
    before release_store_family store heap)
 
 val checked_index_prefix = "checked-"
+val checked_index_header = "holbuild-checked-theory-v1"
 
 (* Older workers skip entries ending in .lease when evicting families. *)
 fun checked_index_store store = Path.concat (store, "checked-index.lease")
@@ -285,6 +286,19 @@ fun local_record_key index_key NONE = index_key
 fun checked_index_identity checkout {package, relative_path} =
   local_record_key (HolbuildHash.string_sha256 (KV.render ["package=" ^ package, "path=" ^ relative_path])) checkout
 
+local
+  fun valid_stamp stamp = size stamp = 24 andalso CharVector.all Char.isDigit stamp
+  fun valid_generation generation =
+    case String.fields (fn c => c = #".") generation of
+        [run] => valid_stamp run
+      | [created, leased] => valid_stamp created andalso valid_stamp leased
+      | _ => false
+in
+fun parse_checked_generation header line =
+  if header = checked_index_header
+  then Option.mapPartial (Option.filter valid_generation) (KV.value "run" line)
+  else NONE
+
 fun checked_generation strict dir =
   let val path = Path.concat (dir, "current")
   in
@@ -293,14 +307,18 @@ fun checked_generation strict dir =
       let
         val input = TextIO.openIn path
         fun read () =
-          (ignore (TextIO.inputLine input);
-           Option.mapPartial (KV.value "run" o drop_trailing_newline) (TextIO.inputLine input))
+          case TextIO.inputLine input of
+              SOME header =>
+                Option.mapPartial (parse_checked_generation (drop_trailing_newline header) o drop_trailing_newline)
+                  (TextIO.inputLine input)
+            | NONE => NONE
       in (read () before TextIO.closeIn input) handle e => (TextIO.closeIn input; raise e) end
   end
 
 fun evicted_checked_generation strict dir =
   let val path = dir ^ ".generation"
-  in if File.entry_exists strict path then SOME (Base.read_text path) else NONE end
+  in if File.entry_exists strict path then Option.filter valid_generation (Base.read_text path) else NONE end
+end
 
 fun is_checked_index_family dir = String.isPrefix checked_index_prefix (Path.file dir)
 
@@ -1063,7 +1081,7 @@ fun theory_sml_hash_literal text =
   end
 
 fun read_theory_sml_hash_literal path =
-  theory_sml_hash_literal (Base.read_prefix (Option.isSome o theory_sml_hash_literal) path)
+  Base.read_prefix theory_sml_hash_literal path
 
 (* A theory's .dat is known by the hash its Theory.sml carries, which is
    what its children record for it and what HOL's link_parents compares:

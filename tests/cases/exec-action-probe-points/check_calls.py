@@ -373,6 +373,38 @@ def check_input_cache(
     assert cached.read_bytes() == b"call input"
 
 
+def check_large_input_copy(
+    cache: Path, remote: Path, worker: CallCoordinator, tactic: bytes, call: Callable[[str], None],
+) -> None:
+    length = 17 * 1024 * 1024
+    prefix = b"call input"
+    digest = put_blob(remote / "cas", prefix.ljust(length, b"\0"))
+    original = remote / "cas" / digest
+    cached = cache / "blobs" / digest
+
+    def use_verified_input() -> None:
+        call(digest)
+        assert worker.outcome == "done" and worker.frames == [("candidate", tactic)], worker.detail
+        assert sha256(cached.read_bytes()).hexdigest() == digest
+
+    with patch.dict(os.environ, HOLBUILD_NO_BLOB_HARDLINKS="1"):
+        use_verified_input()
+        hidden = original.with_suffix(".hidden")
+        original.rename(hidden)
+        try:
+            use_verified_input()
+            cached.unlink()
+            with cached.open("wb") as corrupt:
+                corrupt.write(prefix)
+                corrupt.seek(length - 1)
+                corrupt.write(b"x")
+            call(digest)
+            assert worker.outcome == "failed" and not worker.frames, worker.detail
+        finally:
+            hidden.rename(original)
+        use_verified_input()
+
+
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
     retained_spec: str, passing_spec: str,
@@ -429,6 +461,8 @@ def main(
                                   lambda: check_default_timing(worker, lambda: call(pins, point, "find"), tactic))
         assert generation.is_file()
         check_input_cache(cache, remote, data, worker, tactic, lambda arguments: call(pins, point, arguments))
+        check_large_input_copy(cache, remote, worker, tactic,
+                               lambda digest: call(pins, point, "write-large-input", input_sha=digest))
         worker_args.cache_limit_gb = 0
         # Subsequent calls must use this worker's saved copy.
         published.unlink()

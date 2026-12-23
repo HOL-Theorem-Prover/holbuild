@@ -332,6 +332,18 @@ assert replacement != first_parent
 parent.write_bytes(first_parent)
 build(b, expected=1)
 
+# A cut inside the dependency rows sends the edit back to the seed scan.
+build(b, "damaged-index", expected=1)
+damaged_store = ROOT / "damaged-index" / "checkpoint-store"
+damaged_index, = damaged_store.glob("checked-index.lease/*/current")
+prefix, marker, _ = damaged_index.read_bytes().partition(b"\nholdep-mention ")
+assert marker and b"\nspec-deps=" in prefix, prefix
+damaged_index.write_bytes(prefix + b"\n")
+recovered_source = PASSED + b"\n(* recover a truncated index *)\n"
+recovered = edit(recovered_source, b, "damaged-index")
+assert recovered["verdict"] == "passed", recovered
+assert f"source={sha256(recovered_source).hexdigest()}" in damaged_index.read_text().splitlines()
+
 
 def replay_preparation(offer, cache, work_root=ROOT):
     with tempfile.TemporaryDirectory(dir=work_root, prefix="preparation-") as directory:
@@ -841,6 +853,19 @@ def check_new_parent(result):
     assert sorted(parent_reads()) == sorted([ac, cc])
 
 edit(loads_c, Seed(result["action"], b.spec), previous=after, on_verdict=check_new_parent)
+
+# A failure after loading C must revalidate C as well as A, even though the
+# edited source previously checked against A alone. Exercise both verdict paths.
+for suffix, detail in (
+    (b'\nTheorem after_parent_load:\n  T\nProof\n  FAIL_TAC "proof after parent load"\nQED\n',
+     "proof after parent load"),
+    (b'\nval _ = raise Fail "ML after parent load";\n', "ML after parent load"),
+):
+    READS.unlink(missing_ok=True)
+    failed_with_c = edit(loads_c + suffix, Seed(result["action"], b.spec), previous=after)
+    assert failed_with_c["verdict"] == "failed" and detail in failed_with_c["detail"], failed_with_c
+    assert sorted(parent_reads()) == sorted([ac, cc]), parent_reads()
+
 assert edit(PASSED.replace(b"Ancestors A", b"Ancestors bool"), b)["reason"] == "dependencies_changed"
 
 # Lose both paths to C's signature after hydration. The first run catches the
