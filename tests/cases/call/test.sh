@@ -45,6 +45,7 @@ cat > "$project/src/FailScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib ParentTheory;
 val _ = new_theory "Fail";
 structure Socket = struct end;
+structure CallTestMeta = Meta;
 
 Theorem failing:
   T /\ T
@@ -58,6 +59,8 @@ SML
 cat > "$project/src/HoleScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Hole";
+structure CallTestMeta = Meta;
+structure Meta = struct end;
 
 Theorem holey:
   T /\ T
@@ -78,11 +81,11 @@ SML
   cat > "$tmpdir/load-theory.sml" <<SML
 val _ =
   let
-    val _ = if List.exists (fn name => name = "expModTheory") (Meta.loaded ())
+    val _ = if List.exists (fn name => name = "expModTheory") (CallTestMeta.loaded ())
             then raise Fail "expModTheory already loaded at the point" else ()
     val {hits, misses, writes} = TheoryModules.statistics ();
-    val limit = !Meta.theoryModuleWriteLimit;
-    val _ = Meta.load "expModTheory";
+    val limit = !CallTestMeta.theoryModuleWriteLimit;
+    val _ = CallTestMeta.load "expModTheory";
     val thm = DB.fetch "expMod" "exp_mod_binary_eqn";
     val _ = if Theory.uptodate_thm thm andalso null (Thm.hyp thm) then ()
             else raise Fail "invalid modular exponentiation theorem";

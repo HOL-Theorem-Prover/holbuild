@@ -263,6 +263,7 @@ val _ = Meta.load "expModTheory";
         }
 
     def observe_module_load() -> list[int]:
+        os.utime(store, (1, 1))
         (root / "theory-module-result").unlink(missing_ok=True)
         with call(hole, "theory-module") as child:
             assert wait_for_exit(child, timeout=30) == 0, (
@@ -272,6 +273,7 @@ val _ = Meta.load "expModTheory";
             [_, (tag, stats), _] = frames()
             assert tag == "checked", frames()
             check(child, "completed", (tag, stats))
+            assert store.stat().st_mtime > 1, "call did not refresh the theory module store"
             return [int(value) for value in stats.split()]
 
     warm_files = module_files()
@@ -1007,6 +1009,7 @@ assert not results.exists() and not record.exists()
 
 if module_heaps:
     before = module_files()
+    os.utime(store, (1, 1))
     (root / "theory-module-result").unlink(missing_ok=True)
     with descriptor_call("theory-module") as (child, stream):
         *captured, (last, _) = read_frames(stream)
@@ -1017,6 +1020,7 @@ if module_heaps:
         ("status", "completed"),
     ], captured
     assert last == "phases" and module_files() == before
+    assert store.stat().st_mtime > 1, "descriptor call did not refresh the theory module store"
 
 
 def wait_for_flood(process: subprocess.Popen[bytes], stream: BinaryIO) -> None:
