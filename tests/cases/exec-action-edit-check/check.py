@@ -332,6 +332,18 @@ assert replacement != first_parent
 parent.write_bytes(first_parent)
 build(b, expected=1)
 
+# A cut inside the dependency rows sends the edit back to the seed scan.
+build(b, "damaged-index", expected=1)
+damaged_store = ROOT / "damaged-index" / "checkpoint-store"
+damaged_index, = damaged_store.glob("checked-index.lease/*/current")
+prefix, marker, _ = damaged_index.read_bytes().partition(b"\nholdep-mention ")
+assert marker and b"\nspec-deps=" in prefix, prefix
+damaged_index.write_bytes(prefix + b"\n")
+recovered_source = PASSED + b"\n(* recover a truncated index *)\n"
+recovered = edit(recovered_source, b, "damaged-index")
+assert recovered["verdict"] == "passed", recovered
+assert f"source={sha256(recovered_source).hexdigest()}" in damaged_index.read_text().splitlines()
+
 
 def replay_preparation(offer, cache, work_root=ROOT):
     with tempfile.TemporaryDirectory(dir=work_root, prefix="preparation-") as directory:

@@ -224,7 +224,7 @@ checked_cache = cache.parent / "checked-fence"
 checked = checked_cache / "checkpoint-store" / "checked-index.lease" / "checked-old"
 checked.mkdir(parents=True)
 generation_token = "012345678901234567890123"
-(checked / "current").write_text(f"holbuild-checked-index\nrun={generation_token}\n")
+(checked / "current").write_text(f"holbuild-checked-theory-v1\nrun={generation_token}\n")
 os.utime(checked, (1, 1))
 action = checked_cache / "actions" / "younger"
 sparse_artifact(action / "data", 1 << 30)
@@ -368,7 +368,7 @@ if sys.platform == "linux":
     # A checked family whose live generation cannot be inspected keeps its fence and fails the sweep.
     unreadable_checked = cache.parent / "checked-eio" / "checkpoint-store" / "checked-index.lease" / "checked-old"
     unreadable_checked.mkdir(parents=True)
-    (unreadable_checked / "current").write_text(f"holbuild-checked-index\nrun={generation_token}\n")
+    (unreadable_checked / "current").write_text(f"holbuild-checked-theory-v1\nrun={generation_token}\n")
     os.utime(unreadable_checked, (1, 1))
     oversized_action(cache.parent / "checked-eio")
     result = probe_failure(cache.parent / "checked-eio", unreadable_checked / "current")
