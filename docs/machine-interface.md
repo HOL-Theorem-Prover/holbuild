@@ -421,7 +421,8 @@ The descriptor must come from a plan with `--probes-may-follow`. The request nam
 with `location`, and has no `action` or `attempt`. Its `file` and `deps`, and
 `checked-file` and `checked-deps`, are those of `proof_source` in the verdict of the run
 that checked the script. Give the same `--tool-cache-dir` and `--scratch-input` as in that
-run. The call saves no states on the way.
+run, and the same environment: a saved state keeps what the script has read from it. The
+call saves no states on the way.
 
 With `--deps-output-key` or `--cone-index`, the run has only the script and its declared
 inputs. If that isn't enough, it writes no results, and the status is `fallback` with
@@ -429,9 +430,9 @@ what is missing:
 
 | `KIND` | Missing |
 |---|---|
-| `cone` | the index of the dependencies, or it doesn't fit |
+| `cone` | the index of the dependencies, or it doesn't fit, or a parent theory has changed |
 | `state` | a saved state to start from |
-| `replay` | possibly a dependency's file: HOL ended or failed before it reached the place |
+| `replay` | possibly a dependency's file: HOL ended or failed before it reached the place, or a `load` found no file, even if the script handled that |
 
 Then make the same call with `--plan-deps-key KEY` instead, which restores the
 dependencies from the cache.

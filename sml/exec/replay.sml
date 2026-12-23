@@ -134,9 +134,14 @@ fun write_config policy ({stage, store, action, source_hash, analysis, ...} : st
      boundaries = #boundaries analysis, termination_diagnostics = #termination_diagnostics analysis,
      probe_attempt = probe_attempt, lease = lease}
 
-fun write_preload ({root, stage, action, ...} : staged) =
+(* A script can read its own source even when the child runs only a part of it. *)
+fun write_inputs ({root, stage, action, source, ...} : staged) =
   let val preload = Path.concat (stage, "holbuild-preload.sml")
-  in Base.write_plain_preload (map (Base.theory_load_line root) (#loads action)) preload; preload end
+  in
+    Base.write_text (Path.concat (stage, Path.file (#source_file action))) source;
+    Base.write_plain_preload (map (Base.theory_load_line root) (#loads action)) preload;
+    preload
+  end
 
 fun with_slot ({cache, checkout, ...} : 'a kept) (action : Base.theory_action) =
   Checked.with_slot cache checkout {package = #package action, relative_path = #relative_path action}
@@ -194,7 +199,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
       ("val _ = HolbuildProbePoints.install_replay {locations = [" ^
        String.concatWith ", " (map location_code locations) ^
        "], placeholders = " ^ Bool.toString placeholders ^ ", save_points = " ^ Bool.toString save_points ^ "} " ^
-       "(fn saved => (HolbuildCallEntry.replay_ready (); HolbuildCallEntry.solve (" ^ opened_point (statement ()) ^ "))) " ^
+       "(fn saved => (HolbuildCallEntry.replay_ready (HolbuildProbePoints.parents ()); HolbuildCallEntry.solve (" ^ opened_point (statement ()) ^ "))) " ^
        "HolbuildCallEntry.finish_replay HolbuildCallEntry.unavailable_replay HolbuildCallEntry.refuse_replay;\n")
     val child_policy = Path.concat (stage, "holbuild-child-policy.sml")
     val start = Path.concat (stage, Base.script_start_file)
@@ -203,7 +208,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
     fun run {boundary, restored, deps_heap, modules} =
       let
         val _ = check ()
-        val preload = write_preload staged
+        val preload = write_inputs staged
         val _ = Base.write_text generated
           (Setup.instrumented_source NONE policy NONE true (SOME timeout) (#source_name action)
              source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations)
@@ -277,7 +282,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
     val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
     val generated = Path.concat (stage, Base.generated_script_file)
     val start_script = Path.concat (stage, Base.script_start_file)
-    val preload = write_preload staged
+    val preload = write_inputs staged
     val _ = Base.ensure_dir points
     val _ = Base.ensure_dir checkpoints
     val _ = write_config (Setup.without_probes policy) staged points identity

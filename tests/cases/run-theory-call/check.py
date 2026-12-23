@@ -53,6 +53,7 @@ class Run:
     cold: list[str]
     points: list[str]
     passed: bool
+    cached: bool
 
 
 def run_theory(run_descriptor: str, *args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -93,6 +94,7 @@ def check(text: str, *flags: str) -> Run:
         cold=cold,
         points=verdict["probe_points"],
         passed=verdict["ok"],
+        cached=verdict["hol_start_ms"] is None,
     )
 
 
@@ -154,6 +156,8 @@ seed = check(original, marked)
 assert seed.passed and len(seed.points) == 2, seed
 hole = point_fields(seed.points[1])
 assert seed.source == {"file": hole["file"], "deps": hole["deps"]}, seed
+again = check(original, marked)
+assert again.cached and not seed.cached and again.source == seed.source, again
 
 # At a hole, and before declarations: with a statement, and two in one replay.
 kept = states()
@@ -214,6 +218,16 @@ for where in ("warm", "cold"):
     write_request(broken, *before(broken, "third"), "placeholders=true")
     assert records(call(broken, where, "completed")) == ["T | "]
 
+# A script that handles a missing library may do without one that only a warm run lacks.
+handled = check(original.replace(
+    "Theorem third:",
+    'val find = load;\nval _ = find ("noSuch" ^ "Lib") handle _ => ();\n\nTheorem third:'), marked)
+write_request(handled, *before(handled, "third"))
+assert call(handled, "warm", "fallback replay ") == []
+assert records(call(handled, "cold", "completed")) == ["T | "]
+write_request(handled, *before(handled, "first", "third"))
+assert records(call(handled, "warm", "failed ")) == ["T | "]
+
 # Only a run that keeps proof points names the source they belong to.
 plain = check(original)
 assert plain.passed and plain.source is None and plain.points == [], plain
@@ -241,6 +255,13 @@ for path in moved:
 # States that name another parent aren't used.
 assert records(call(seed, "warm", "completed")) == ["T | "]
 assert "call-replay-context" not in phases() and "call-replay-deps" in phases()
+# The dependency heap doesn't list its parents. The HOL that starts from it does.
+write_request(seed, *before(seed, "second"))
+parent_index, = cones.rglob("parents/Parent")
+parent_hash = parent_index.read_text()
+parent_index.write_text("0" * 40)
+assert call(seed, "warm", "fallback cone ") == [] and "call-replay-deps" in phases()
+parent_index.write_text(parent_hash)
 for store in (session, cache):
     shutil.rmtree(store / "checkpoint-store", ignore_errors=True)
 call(seed, "warm", "fallback state ")

@@ -40,6 +40,7 @@ Proof
   >- cheat
 QED
 
+val _ = TextIO.closeIn (TextIO.openIn "TargetScript.sml");
 val _ = Option.app (TextIO.closeIn o TextIO.openIn) (OS.Process.getEnv "HOLBUILD_TEST_LATE_FILE");
 
 Theorem third: T

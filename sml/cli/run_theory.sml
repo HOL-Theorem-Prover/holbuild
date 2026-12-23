@@ -971,6 +971,17 @@ local
       val cache = Base.checkpoint_cache_root ()
       val policy = Proof.without_checkpoints (Descriptor.policy descriptor)
       val module_store = Base.module_store tc
+      val _ = Base.read_only_module_store := true
+      val _ = Base.report_missing_loads := warm
+      val _ = Base.checked_load_wrappers := (if warm then Base.RequireWrappers else Base.DefaultWrappers)
+      val environment =
+        Cache.theory_input_env {tools = #tool_cache request, scratch = #scratch request} @
+        (if warm then [Base.report_missing_loads_env ^ "=1"] else [])
+      fun refusal {log, parents} =
+        if warm andalso Diagnostics.log_names_missing_file (fn _ => true) log then
+          SOME (HolbuildCallWorker.Replay, "a load needs dependency files")
+        else if parents_match parents then NONE
+        else SOME (HolbuildCallWorker.Cone, "saved or current HOL parents changed")
       fun run checkpoint_root =
         let
           val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
@@ -982,8 +993,7 @@ local
           val staged : HolbuildReplay.staged =
             {root = root, stage = Actions.action_stage root action, checkpoints = checkpoint_root,
              store = Storage.share_store cache,
-             environment = Cache.theory_input_env {tools = #tool_cache request, scratch = #scratch request},
-             action = action, policy = policy, source = source, source_hash = source_hash, analysis = analysis}
+             environment = environment, action = action, policy = policy, source = source, source_hash = source_hash, analysis = analysis}
           val heap_key = session_heap_key tc action
           val heap = Session.preload tc (HolbuildCache.cache_root ()) checkpoint_root action heap_key
           fun with_dependencies run =
@@ -999,7 +1009,7 @@ local
                if #source_hash record = source_hash andalso #deps_output_key record = deps_output_key
                then SOME deps_output_key else NONE}
         in
-          use tc (fn directory => fn launch =>
+          use tc refusal (fn directory => fn launch =>
             HolbuildReplay.to_locations check tc staged
               {probe_inputs = Base.probe_attempt_id (), plumbing = [], probe_attempt = "", lease = ""}
               {directory = directory, locations = locations, placeholders = placeholders,
@@ -1197,6 +1207,7 @@ local
         in send "cone_index" [Status.json_string_field "path" path,
                               Status.json_string_field "deps_output_key" deps_output_key] end) write_cone
       val proof_source = ref NONE
+      fun name_source file deps = if marked then proof_source := SOME {file = file, deps = deps} else ()
       val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter
         {send = send, observation = observation, metrics = restore_metrics, attempt_log = fn () => !attempt_log,
          first_changed = #first_changed request, verdict = verdict, proof_failure = proof_failure,
@@ -1287,8 +1298,7 @@ local
           val marker = Path.concat (stage, Base.deps_loaded_marker)
           val _ = Base.remove_file marker
           val source = Base.read_text (#source_file action)
-          val _ = if marked then proof_source := SOME {file = HolbuildHash.string_sha256 source, deps = #deps_key action}
-                  else ()
+          val _ = name_source (HolbuildHash.string_sha256 source) (#deps_key action)
           val _ = prepare_tools ()
           val checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action source
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
@@ -1716,7 +1726,9 @@ local
             case restored of
                 Cache.CacheMiss => (Proof.tactic_timeout policy, build ())
               | Cache.CacheRestored {proof_timeout, manifest_text} =>
-                  (loaded (Proof.dependency_input_context_key toolchain_key plan keys node);
+                  (name_source (Plan.source_hash plan node)
+                     (Proof.dependency_context_key project toolchain_key plan keys node);
+                   loaded (Proof.dependency_input_context_key toolchain_key plan keys node);
                    (proof_timeout, SOME (manifest_text, NONE)))
           val outputs = Option.map (fn (manifest, export_ms) => outputs manifest export_ms) published
           val _ = if isSome published then () else check ()

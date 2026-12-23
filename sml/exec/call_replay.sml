@@ -199,7 +199,6 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
           stage_source (fn () => ()) (SOME remote) tc {spec = text, file = file, deps = NONE, parents = []} dir root resident
             {scratch_path = Cache.action_scratch_path root, scratch_ready = read_only, tool_path = Cache.action_tool_path root,
              load_base = Worker.base_loaded_modules_reserved (fn run => run lease)}
-        val _ = Base.write_text (Path.concat (stage, Path.file (#source_file action))) source
         val _ = Base.write_text (Path.concat (root, ".holbuild/resident")) ""
         val heap_key = Shared.shared_heap_key tc root action
         fun accepted (record : Checked.record) =
