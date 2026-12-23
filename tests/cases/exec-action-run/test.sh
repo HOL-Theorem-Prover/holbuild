@@ -382,9 +382,17 @@ cmp "$live_root/ac/$ac" "$tmpdir/run-live"
 rm "$lost_control/ac-put-status"
 
 cp "$tmpdir/run-dangling" "$live_root/ac/$ac"
-echo 507 > "$live_control/ac-put-status"
-run_exec_action_in_worker_dir run-repair "$spec"
+echo 503 > "$live_control/ac-put-status"
+printf 'retry = 1\n' > "$tmpdir/curl-retry.conf"
+put_count() {
+  awk -v path="/ac/$ac" '$1 == "PUT" && $2 == path { count++ } END { print count+0 }' \
+    "$tmpdir/server/requests.log" "$tmpdir/server-two/requests.log"
+}
+before=$(put_count)
+HOLBUILD_REMOTE_CACHE_CURL_CONFIG=$tmpdir/curl-retry.conf run_exec_action_in_worker_dir run-repair "$spec"
 expect_exec_action run-repair 3 status=failed failure=unavailable
+require_grep 'using the curl command' "$tmpdir/run-repair.log"
+[[ $(put_count) == "$((before + 1))" ]] || { echo "curl retried the repair PUT" >&2; exit 1; }
 cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
 cmp "$live_root/ac/$ac" "$tmpdir/run-dangling"
 rm "$live_control/ac-put-status"
@@ -419,6 +427,18 @@ run_exec_action_in_worker_dir run-repair "$spec"
 expect_exec_action run-repair 0 status=built "input-key=$run_key"
 cmp "$entry" "$tmpdir/run-live"
 rm "$control/ac-stale-$ac" "$control/ac-stale-keep-$ac"
+
+# Restore an identical result when the backup cannot serve the action entry.
+cp "$tmpdir/run-live" "$lost_root/ac/$ac"
+cp "$tmpdir/run-live" "$live_root/ac/$ac"
+rm -f "$lost_root/cas/${repaired_first##*/}" "$live_root/cas/${repaired_first##*/}"
+echo 503 > "$live_control/ac-get-status-$ac"
+remote_url=$main_url,$second_url run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 0 status=built "input-key=$run_key"
+cmp "$lost_root/ac/$ac" "$tmpdir/run-live"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+require_file "$repaired_first"
+rm "$live_control/ac-get-status-$ac"
 
 # A changed context is a new run.
 cat >> "$project/src/CScript.sml" <<'SML'

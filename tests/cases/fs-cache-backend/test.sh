@@ -166,7 +166,14 @@ fun check_run_replacement () =
   in
     assert "could not seed a run" (publish (fn () => ()) old = Published);
     expect_conflict fresh;
-    OS.FileSys.remove (Backend.blob_path cache old_hash);
+    let val blob = Backend.blob_path cache old_hash
+    in
+      OS.FileSys.remove blob;
+      OS.FileSys.mkDir blob;
+      expect_conflict fresh;
+      assert "unreadable blob allowed replacement" (Backend.get_action cache key = SOME (#text old));
+      OS.FileSys.rmDir blob
+    end;
     ((ignore (publish cancel_under_lock fresh); fail "cancelled run was published") handle Cancel => ());
     assert "cancel replaced the dangling run" (Backend.get_action cache key = SOME (#text old));
     assert "cancel left a staged manifest"

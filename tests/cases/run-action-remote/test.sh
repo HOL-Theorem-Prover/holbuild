@@ -235,6 +235,16 @@ for response in 403 503 corrupt; do
   fi
 done
 [[ $(posts) == "$((before + 1))" ]]
+
+before=$(posts)
+blob=$(awk '$1 == "blob" && $2 == "output:first" { print $3 }' "$unreadable")
+[[ -n "$blob" ]]
+blob_status=$tmpdir/control/cas-get-status-$blob
+echo 403 > "$blob_status"
+run unreadable-blob 75 --remote-exec "$coordinator" --script "$runner/run.sml" rr:CTheory
+[[ $(line unreadable-blob rr:CTheory missing) == "$c_run" ]]
+[[ $(posts) == "$before" ]]
+rm "$blob_status"
 out=$tmpdir/out
 
 # --fetch-only fetches what the cache holds and submits nothing, without a

@@ -742,14 +742,22 @@ fun put_run_action check cache (entry as {key, text}) =
     fun publish () =
       (write_action_checked check cache (fn _ => NONE) entry; HolbuildCacheBackend.Published)
     val path = action_manifest cache key
+    fun missing_or_mismatched ((_, hash), dangling) =
+      let val blob = blob_path cache hash
+      in
+        not (entry_present blob) orelse
+        Stats.timed Stats.Hash (fn () => HolbuildHash.file_sha256 blob) <> hash orelse dangling
+      end
     fun dangling old =
       let
         val resident = TheoryManifest.run_manifest_outputs key old
         val expected = map #1 (TheoryManifest.run_manifest_outputs key text)
       in
         TheoryManifest.run_outputs_named expected resident andalso
-        List.exists (not o verify_blob cache o #2) resident
+        List.foldl missing_or_mismatched false resident
       end handle TheoryManifest.Error _ => false
+               | IO.Io _ => false
+               | OS.SysErr _ => false
   in
     with_action_publish_lock_wait cache key (fn () =>
       case get_action cache key of

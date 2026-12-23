@@ -1017,9 +1017,10 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
         fun reconcile () = HolbuildRemoteCache.revalidating (fn () =>
           case read_back () of
               NONE => (ignore (HolbuildRemoteCache.required put); confirm_repair ())
-            | SOME _ =>
+            | SOME resident =>
                 (HolbuildRemoteCache.repair_run_action_replicas remote
                    {key = key, entry = {text = manifest, outputs = outputs}, attempts = 3,
+                    allow_unreachable = #outputs resident = outputs,
                     lost_blob = lost_blob, conflict = conflict, check_cancelled = check_cancelled,
                     begin_repair = fn () =>
                       (check_cancelled ();

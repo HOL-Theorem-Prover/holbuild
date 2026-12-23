@@ -175,9 +175,11 @@ An entry for a [script run](remote-builds.md#running-a-script-on-workers) can
 outlive its output files. After a missing output, readers revalidate the entry
 to pick up repairs behind a cache proxy. A rerun repairs remote entries only
 where a referenced file is confirmed missing. A complete conflicting result
-blocks repair. Unreadable entries and failed repairs report cache unavailability.
-The local cache also replaces run entries with missing or corrupt files while
-preserving complete results.
+blocks repair. A matching result whose files are available can be accepted
+when another replica is temporarily unavailable and no entry needs repair.
+An unreadable result or a failed repair reports cache unavailability.
+The local cache preserves the old entry if an output cannot be read. It can
+replace the entry when a file is missing or its digest differs.
 
 ## What you trust
 

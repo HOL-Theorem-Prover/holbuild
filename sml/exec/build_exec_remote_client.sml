@@ -1548,17 +1548,18 @@ fun run_entry get_action run_key outputs =
 
 fun use_remote_run_entry remote key outputs retry_missing use_outputs =
   let
-    fun read () = Option.map (use_outputs o #outputs) (HolbuildRemoteCache.get_run_entry remote key (SOME outputs))
-    fun retry () = HolbuildRemoteCache.revalidating (fn () => Option.join (read ()))
+    fun read revalidated =
+      Option.map (use_outputs revalidated o #outputs) (HolbuildRemoteCache.get_run_entry remote key (SOME outputs))
+    fun retry () = HolbuildRemoteCache.revalidating (fn () => Option.join (read true))
   in
-    case read () of
+    case read false of
         SOME (SOME found) => SOME found
       | SOME NONE => retry ()
       | NONE => if retry_missing then retry () else NONE
   end
 
 fun run_already_done remote run_key outputs =
-  Option.isSome (use_remote_run_entry remote run_key outputs false (fn found =>
+  Option.isSome (use_remote_run_entry remote run_key outputs false (fn _ => fn found =>
     if List.all (HolbuildRemoteCache.blob_served_required remote o #2) found
     then SOME () else NONE))
 
@@ -2011,13 +2012,20 @@ val lock_fetched_run = with_run_output_lock (fn () => ())
 fun fetch_run_outputs dir run fetch = with_run_outputs lock_fetched_run dir run fetch
 
 fun prefetch_run remote dir outputs (run : run) =
-  use_remote_run_entry remote (#run_key run) outputs (HolbuildRemoteCache.reads_required ()) (fn found =>
-    Option.map #2 (stage_run_outputs lock_fetched_run dir run (fn tmp =>
-      if HolbuildRemoteCache.required (fn () =>
-           List.all (fn (output, hash) =>
-             HolbuildRemoteCache.fetch_blob remote {hash = hash, dst = Path.concat (tmp, output)} =
-             HolbuildCacheBackend.Hit) found)
-      then SOME () else NONE)))
+  let
+    fun fetch tmp (output, hash) =
+      case HolbuildRemoteCache.fetch_blob remote {hash = hash, dst = Path.concat (tmp, output)} of
+          HolbuildCacheBackend.Hit => true
+        | HolbuildCacheBackend.Miss => false
+        | HolbuildCacheBackend.Corrupt detail => raise HolbuildRemoteCache.Unavailable detail
+    fun stage revalidated found =
+      Option.map #2 (stage_run_outputs lock_fetched_run dir run (fn tmp =>
+        if HolbuildRemoteCache.required (fn () => List.all (fetch tmp) found)
+        then SOME () else NONE))
+      handle e as HolbuildRemoteCache.Unavailable _ => if revalidated then raise e else NONE
+  in
+    use_remote_run_entry remote (#run_key run) outputs (HolbuildRemoteCache.reads_required ()) stage
+  end
 
 fun fetch_run remote dir outputs run =
   case prefetch_run remote dir outputs run of
