@@ -546,6 +546,8 @@ fun probe_all probe urls =
     start slots;
     work ();
     with_mutex mutex wait;
+    (* A cancelled probe is recorded above as a failure. *)
+    Option.app HolbuildProcessGroup.require_uncancelled (HolbuildProcessGroup.current_cancellation_token ());
     Array.foldr (op ::) [] results
   end
 
