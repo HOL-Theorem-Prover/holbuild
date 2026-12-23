@@ -231,7 +231,7 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
         "    while not (OS.FileSys.access (path, [])) do OS.Process.sleep (Time.fromMilliseconds 10);\n"
         "fun block_until_cancelled () =\n"
         '  case OS.Process.getEnv "HOLBUILD_TEST_CHILD_PROOF_RELEASE" of NONE => () | SOME _ =>\n'
-        "    (Thread.Thread.setAttributes [Thread.Thread.InterruptState Thread.Thread.InterruptDefer];\n"
+        "    (Thread.setAttributes [Thread.InterruptState Thread.InterruptDefer];\n"
         '     wait_for_release "HOLBUILD_TEST_CHILD_PROOF_RELEASE");\n'
         "Theorem child: T\nProof\n"
         "  fn goal => (block_until_cancelled (); (ACCEPT_TAC SeedLib.result) goal)\n"
