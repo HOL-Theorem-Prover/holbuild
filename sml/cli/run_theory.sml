@@ -250,6 +250,18 @@ local
 
   datatype verdict_state = AwaitingVerdict | PassingVerdict | FailingVerdict of Failure.action_failure
 
+  fun count_rejected_module () = Actions.rejected_heap_modules := !Actions.rejected_heap_modules + 1
+
+  fun count_if_module_rejected resume =
+    if SavedPoint.readable (Actions.resume_chain resume) then count_rejected_module () else ()
+
+  fun restore_counts () =
+    List.mapPartial (fn (name, value) => if value > 0 then SOME (name, LargeInt.fromInt value) else NONE)
+      [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)]
+
+  fun timings_field timings =
+    Wire.field "timings" (Wire.object (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))
+
   fun verdict_reporter {send, observation, metrics, attempt_log, first_changed, verdict, proof_failure, proof_source} =
     let
       fun observed_phases early path =
@@ -279,9 +291,7 @@ local
             else if isSome scan then SOME "proof_failure"
             else SOME (Status.local_failure_kind {tactic_timed_out = false, message = detail})
           val timings = Diagnostics.merge_phases
-            (phases @ resumes @ !metrics @
-             List.mapPartial (fn (name, value) => if value > 0 then SOME (name, LargeInt.fromInt value) else NONE)
-               [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)])
+            (phases @ resumes @ !metrics @ restore_counts ())
         in
           record_verdict ();
           send "verdict"
@@ -297,8 +307,7 @@ local
              Wire.field "replay_ms" (Wire.nullable LargeInt.toString (phase "holreplay")),
              Wire.field "required_steps_ms" (Wire.nullable LargeInt.toString required_ms),
              Wire.field "resume_kind" (Wire.nullable Wire.string resumed),
-             Wire.field "timings" (Wire.object
-               (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))]
+             timings_field timings]
              @ Status.json_optional_string_field "failure_kind" failure_kind
              @ (case (failed, !proof_failure) of
                     (SOME Failure.ProofFailure, SOME row) =>
@@ -351,6 +360,34 @@ local
       fn () => send "tool_cache_written" [Status.json_string_field "key" key,
         Wire.field "files" (Wire.array (map Wire.string
           (List.filter (fn name => HolbuildCache.is_regular_entry (Path.concat (dir, name))) (files ()))))]
+    end
+
+  (* Module files only speed up loads, so a failure here loses no output.
+     A run that loads its parents again after a failed try reports once. *)
+  fun report_missing_modules send count log_dir root tc wanted =
+    let
+      val reported = ref false
+      fun report () =
+        let
+          val list = Path.concat (log_dir, "theory-modules.list")
+          val _ = Base.ensure_dir log_dir
+          val missing = Modules.module_key_inventory list root tc wanted
+          fun row (name, key) =
+            Wire.object [Status.json_string_field "key" key, Status.json_string_field "name" name]
+        in
+          count "modstoremissn" (length missing);
+          if null missing then ()
+          else send "modules_need"
+                 [Status.json_string_field "store" (Path.file (Base.module_store tc)),
+                  Status.json_string_field "holdir" (#holdir tc),
+                  Status.json_string_field "list" list,
+                  Wire.field "modules" (Wire.array (map row missing))]
+        end
+        handle Thread.Interrupt => raise Thread.Interrupt
+             | e as Wire.EventOutput _ => raise e
+             | e => Base.warn ("theory modules not checked: " ^ General.exnMessage e)
+    in
+      fn () => if !reported then () else (reported := true; report ())
     end
 
   fun publish_outputs key policy target source_file {sig_path, sml_path, data_path} parents extras metadata =
@@ -423,7 +460,7 @@ local
 
   datatype dependency_view =
       SavedCone of Cone.t
-    | RestoredCone of {resolver : Cone.resolver, snapshot : Cone.snapshot}
+    | RestoredCone of {theories : (string * string) list, resolver : Cone.resolver, snapshot : Cone.snapshot}
 
   type resolved =
     {start : Time.time, tc : Toolchain.t, descriptor : Descriptor.t, view : dependency_view,
@@ -482,6 +519,7 @@ local
       val export_start = ref NONE
       val validated = ref false
       val metrics = ref []
+      fun count name value = metrics := (name, LargeInt.fromInt value) :: !metrics
       val event_lock = Mutex.mutex ()
       fun locked f =
         (Mutex.lock event_lock; (f () before Mutex.unlock event_lock)
@@ -548,13 +586,18 @@ local
       val _ = Base.report_missing_loads := warm
       val _ = Base.checked_load_wrappers := (if warm then Base.RequireWrappers else
                     if Proof.checkpoint_enabled policy then Base.InstallWrappers else Base.DefaultWrappers)
-      val _ = if warm then
+      val _ = Base.read_only_module_store := true
+      val _ = case view of
+          RestoredCone {theories, ...} =>
+            Base.before_fresh_preload :=
+              report_missing_modules send count (Storage.current_log_dir root package logical) root tc
+                {project = theories, loads = #loads action}
+        | SavedCone _ =>
         (Base.after_child_passed := (fn log =>
           if Diagnostics.log_names_missing_file (fn _ => true) log then
             publication "a dependency file was missing during theory export"
           else ());
          Base.before_fresh_preload := (fn () => missing_state "a cold load needs dependency files"))
-        else ()
       val session = isSome (Base.session_checkpoints ())
       val checkout = checked_checkout session marked root
       val identity = {package = #package action, relative_path = #relative_path action}
@@ -604,9 +647,9 @@ local
           fun from_deps resume =
             case if warm orelse preload then
                    Session.with_restored_preload check dependency_heap context checkpoint_root action
-                     {update_store = saves, rejected = fn () => ()}
+                     {update_store = saves, rejected = count_rejected_module}
                      (fn {heap, ...} =>
-                        (metrics := [("rstdepskb", Shared.file_kb heap)]; execute (SOME Actions.ReplayEdit) []))
+                        (metrics := ("rstdepskb", Shared.file_kb heap) :: !metrics; execute (SOME Actions.ReplayEdit) []))
                  else NONE of
                 SOME metadata => metadata
               | NONE => if warm then missing_state "no usable saved dependency or script state" else execute resume []
@@ -614,10 +657,11 @@ local
             | resume (SOME ({resume, modules = saved_modules, parents, ...} : Checked.edit_state)) =
                 SavedPoint.with_modules check modules (Actions.resume_chain resume) saved_modules
                   (fn () =>
-                    (Option.app (fn heap => metrics := [("rstdepskb", Shared.file_kb heap)]) (Actions.resume_deps_heap resume);
+                    (Option.app (fn heap => metrics := ("rstdepskb", Shared.file_kb heap) :: !metrics) (Actions.resume_deps_heap resume);
                      execute (SOME resume) parents))
                 handle SavedPoint.Unavailable detail =>
-                  if warm then missing_state detail else from_deps (SOME Actions.ReplayEdit)
+                  (count_if_module_rejected resume;
+                   if warm then missing_state detail else from_deps (SOME Actions.ReplayEdit))
           val base = getOpt (edit_base, source_hash)
           fun build () =
             if Proof.checkpoint_enabled policy andalso (warm orelse isSome edit_base) then
@@ -877,8 +921,12 @@ local
           SOME (Cone.write_snapshot directory {deps_key = deps_key,
                   timeout_key = Descriptor.dependency_timeouts descriptor, snapshot = snapshot})
         else NONE
+      fun theory_path ({stem, ...} : PlanDeps.theory) =
+        let val stem = Descriptor.resolve_path {root = root, holdir = SOME discovery_holdir} stem
+        in (Actions.theory_name_from_logical (Path.file stem), stem) end
+      val theories = List.mapPartial (Option.map theory_path o #theory) dependencies
       val resolved : resolved =
-        {start = start, tc = tc, descriptor = descriptor, view = RestoredCone {resolver = resolver, snapshot = snapshot},
+        {start = start, tc = tc, descriptor = descriptor, view = RestoredCone {theories = theories, resolver = resolver, snapshot = snapshot},
          source = source, source_hash = source_hash, action = action}
     in (resolved, receipt) end
 
@@ -1161,7 +1209,12 @@ local
         end
       val _ = Cache.publish_builds_remotely := false
       val _ = Base.mark_deps_loaded := true
-      val _ = Base.speculative_module_cache := null late_nodes
+      val _ = Base.read_only_module_store := true
+      val _ = Base.before_fresh_preload :=
+        report_missing_modules send count log_dir root tc
+          {project = map (fn dep => (Actions.theory_name_from_logical (Base.logical_name dep), Base.load_stem dep))
+                         (List.filter (not o is_late) theory_deps),
+           loads = List.concat (map (Base.preload_loads root plan) (late_nodes @ [node]))}
       val _ = use_inputs request
       fun drop_cached text =
         ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key text)
@@ -1181,44 +1234,15 @@ local
           publish_outputs key policy target (Base.source_file node)
             {sig_path = sig_path, sml_path = sml_path, data_path = data_path} dat_parents extras generated_metadata
         end
-      val expected_modules = ref NONE
       val finish_tools = ref NONE
-      fun restored_heap heap modules =
-        (metric "rstdepskb" (Shared.file_kb heap);
-         Option.app (fn expected => count "depsmissn" (length (Modules.unstored_modules modules expected)))
-           (!expected_modules))
-      fun aux module_cache action_deps loads =
+      fun restored_heap heap = metric "rstdepskb" (Shared.file_kb heap)
+      fun prepare_tools () =
         let
-          fun dep n = {target = Base.package n ^ ":" ^ Base.logical_name n, stem = Base.load_stem n, key = input_key n}
-          (* The module store only speeds up later loads: a failure there loses no output. *)
-          fun inventory what f =
-            f () handle Thread.Interrupt => raise Thread.Interrupt
-                      | e => (Base.warn ("theory modules not " ^ what ^ ": " ^ General.exnMessage e); [])
-          val missing =
-            if check_only orelse not module_cache then []
-            else inventory "checked" (fn () =>
-              let val {missing, expected} =
-                Modules.module_key_inventory root tc {deps = map dep action_deps, loads = loads}
-              in
-                expected_modules := expected;
-                count "modstoremissn" (length missing);
-                missing
-              end)
-          val _ = List.app (fn (name, key) =>
-                    send "module_need" [Status.json_string_field "key" key, Status.json_string_field "name" name]) missing
-          fun await select = if Control.present control then Control.await control select else false
-          fun answered wanted (Control.ModuleReady {key, found}) = if key = wanted then SOME found else NONE
-            | answered _ _ = NONE
-          fun modules unresolved =
-            List.app (fn (key, path) =>
-              send "module_written" [Status.json_string_field "key" key, Status.json_string_field "path" path])
-              (inventory "listed" (fn () => Modules.stored_module_keys tc unresolved))
-          fun tool_dir dir =
+          fun prepare dir =
             let val deps_key = Proof.dependency_input_context_key toolchain_key plan keys node
             in prepare_tool_cache send control (Keys.tool_cache_key toolchain_key deps_key (Path.file dir)) dir end
-          val _ = if isSome (!finish_tools) then () else finish_tools := Option.map tool_dir tool_cache
-          val unresolved = List.filter (fn (_, key) => not (await (answered key))) missing
-        in fn () => (check (); Option.app (fn publish => publish ()) (!finish_tools); modules unresolved) end
+        in if isSome (!finish_tools) then () else finish_tools := Option.map prepare tool_cache end
+      fun publish_tools () = (check (); Option.app (fn publish => publish ()) (!finish_tools))
       val parent_index = ref NONE
       fun project_parents () =
         case !parent_index of
@@ -1265,7 +1289,7 @@ local
           val source = Base.read_text (#source_file action)
           val _ = if marked then proof_source := SOME {file = HolbuildHash.string_sha256 source, deps = #deps_key action}
                   else ()
-          val finish_aux = aux (!deps_restored) theory_deps (#loads action)
+          val _ = prepare_tools ()
           val checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action source
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
           val checked = Proof.checked_evidence_enabled policy orelse isSome edit_base
@@ -1381,8 +1405,8 @@ local
                   {original_source = source, script_source = source, completion_checkout = checkout} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
-                  {update_store = saves, rejected = fn () => count "rstmodrejn" 1}
-                  (fn {heap, modules} => (restored_heap heap modules; run directory (selected ())))
+                  {update_store = saves, rejected = count_rejected_module}
+                  (fn {heap, ...} => (restored_heap heap; run directory (selected ())))
               fun try_preload key =
                 if saves orelse session then restore key checkpoint_root (fn () => checkpoints)
                 else if LocalBuild.has_local_checkpoint checkpoint_root action then NONE
@@ -1405,12 +1429,12 @@ local
                 let
                   val _ = selected_parents := SOME parents
                   fun run () =
-                    (Option.app (fn file => restored_heap file (map #file modules)) (Actions.resume_deps_heap resume);
+                    (Option.app restored_heap (Actions.resume_deps_heap resume);
                      execute (SOME resume))
                 in
                   SavedPoint.with_modules check session_modules (Actions.resume_chain resume) modules run
                   handle SavedPoint.Unavailable _ =>
-                    (count "rstmodrejn" 1; execute (SOME Actions.ReplayEdit))
+                    (count_if_module_rejected resume; execute (SOME Actions.ReplayEdit))
                 end
           val _ = Actions.capture_deps_heap := (isSome preload_key andalso Proof.saves_progress policy)
           fun release_capture () =
@@ -1454,7 +1478,7 @@ local
           val _ = finish_capture ()
           val _ = if Proof.checkpoint_saves_enabled policy
                   then Proof.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ()
-          val _ = finish_aux ()
+          val _ = publish_tools ()
           val _ = LocalBuild.finish_theory project plan node action policy metadata
           fun clean_stage () = Base.remove_tree (Storage.stage_root_at root (#input_key action))
           fun publish_stage () =
@@ -1573,19 +1597,17 @@ local
           fun launch action stage log_dir run =
             let
               val _ = attempt_log := SOME (Cache.stage_build_output stage)
-              val f = if null late_nodes then run else fn () =>
+              val f = if null late_nodes then run else fn () => (!Base.before_fresh_preload ();
                 Schedule.load_ahead_locally {tc = tc, root = root, plan = plan, base_context = context,
                   view = view, dir = ahead_dir, late = late_nodes, stand_in = stem_at ahead_dir,
-                  arrived = arrive, check = check, observe_child = observe} action stage log_dir run
+                  arrived = arrive, check = check, observe_child = observe} action stage log_dir run)
             in with_marker (Path.concat (stage, Base.deps_loaded_marker)) (fn () => loaded heap_key) (fn _ => f ()) end
           fun run () =
             let
               val _ = List.app (fn dep =>
                 if not (theory dep) andalso isSome (Binarymap.peek (library_views, Base.load_stem dep))
                 then LocalBuild.build_outline project plan view library_dir dep else ()) deps
-              val loads = Base.ordered_loads plan node (Base.root_relative root o Base.load_stem)
-                            (List.filter (not o is_late) (Base.project_preload_deps plan node))
-              val finish_aux = aux (null late_nodes) (List.filter (not o is_late) theory_deps) loads
+              val _ = prepare_tools ()
               val result =
                 Schedule.build_speculative {check = check, observe_child = observe, current_log_dir = SOME log_dir}
                   options tc project context plan keys toolchain_key home view attempt outline (SOME launch) node
@@ -1614,7 +1636,7 @@ local
                     {stage = stage, logical = target, source_file = Base.source_file node, input_key = key,
                      outputs = {sig_path = sig_path, sml_path = sml_path, data_path = data_path},
                      staged_extra_outputs = [], generated_metadata = generated_metadata, log_dir = log_dir}
-                  val _ = finish_aux ()
+                  val _ = publish_tools ()
                 in
                   Cache.write_local_theory_manifests plan node generated_metadata;
                   SOME (publish NONE (Base.staged_extra_output_path stage) generated_metadata,
@@ -1891,7 +1913,8 @@ fun run_events interrupted holdir maxheap jobs args =
        handle e as Wire.EventOutput _ => raise e
             | IncrementalFallback (reason, detail) =>
                 (event emit "incremental_fallback" [Status.json_string_field "reason" (fallback_reason reason),
-                                                   Status.json_string_field "detail" detail]; 3)
+                                                   Status.json_string_field "detail" detail,
+                                                   timings_field (restore_counts ())]; 3)
             | Control.Closed => (event emit "abandoned" [Status.json_string_field "why" "control fd closed"]; 3)
             | Control.Cancelled => (event emit "abandoned" [Status.json_string_field "why" "cancelled"]; 3)
             | Control.Rejected msg => report emit "rejected" msg 4

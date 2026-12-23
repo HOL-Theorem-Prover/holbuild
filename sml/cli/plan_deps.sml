@@ -631,5 +631,6 @@ struct
     handle IO.Io _ => bad "library source or input unavailable"
          | OS.SysErr _ => bad "library source or input unavailable"
          | Plan.Error detail => bad detail
+         | HolbuildProject.Error detail => bad detail
          | Descriptor.Invalid detail => bad detail
 end

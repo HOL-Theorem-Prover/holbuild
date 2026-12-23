@@ -225,6 +225,7 @@ use "sml/remote/call.sml";
 use "sml/cli/call.sml";
 use "sml/cli/run_theory.sml";
 use "sml/cli/run_script.sml";
+use "sml/cli/write_modules.sml";
 use "sml/cli/archive.sml";
 use "sml/cli/session.sml";
 use "sml/cli/check.sml";

@@ -4,6 +4,8 @@ structure HolbuildSavedPoint : sig
   val ready : HolbuildCallRequest.point -> bool
   val wait : (unit -> unit) -> HolbuildCallRequest.point -> unit
   type state = {chain : string list, parents : (string * string) list, source_name_key : string}
+  (* Tells a state whose modules `with_modules` refuses from one that can't be read itself. *)
+  val readable : string list -> bool
   val with_state : (unit -> unit) -> string option -> HolbuildCallRequest.point -> (state -> 'a) -> 'a
   val with_call_state : (unit -> unit) -> HolbuildCallRequest.point ->
     (state * HolbuildBuildExecTheoryActions.scan_provenance option -> 'a) -> 'a
@@ -71,14 +73,20 @@ fun read_state store ({family, reference, scan, file, deps, runtime, ...} : Holb
     else unavailable ()
   end
 
+fun chain_modules chain =
+  SOME (Actions.chain_module_ids chain) handle Fail _ => NONE | OS.SysErr _ => NONE
+
+val readable = isSome o chain_modules
+
 fun with_modules_using check expected_store remote chain modules launch =
   let
     fun unavailable () =
       (check (); raise Unavailable "the saved state's theory modules are missing or changed")
     val _ = check ()
     val loaded =
-      Actions.chain_module_ids chain
-      handle Fail _ => unavailable () | OS.SysErr _ => unavailable ()
+      case chain_modules chain of
+          SOME loaded => loaded
+        | NONE => (check (); raise Unavailable "the saved state can't be read")
     val root = Base.module_stores ()
     fun per_module f = HolbuildBuildExecProofSetup.parallel_map 4 (fn () => f) loaded
     fun store (_, path) =

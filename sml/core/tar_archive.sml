@@ -1,5 +1,7 @@
 structure HolbuildTar : sig
   exception Error of string
+  (* Fails unless `tar` is GNU tar, whose options `create` and `extract` use. *)
+  val require_gnu: unit -> unit
   val checked_names: string -> string list
   val create: {archive_path: string, excludes: string list, hard_dereference: bool, sources: (string * string list) list} -> unit
   val extract: {archive_path: string, destination: string} -> unit
@@ -15,6 +17,14 @@ fun quote text = HolbuildHash.quote text
 fun run command failure =
   if OS.Process.isSuccess (OS.Process.system command) then () else die failure
 
+fun require_gnu () =
+  run "tar --version 2>/dev/null | grep -q 'GNU tar'"
+    "archive files need GNU tar, and the `tar` on PATH is missing or another one"
+
+(* tar takes a relative name with a colon for a file on another host. *)
+fun archive_argument path =
+  quote (if OS.Path.isAbsolute path then path else "./" ^ path)
+
 fun source_arguments (directory, members) =
   " -C " ^ quote directory ^
   String.concat (map (fn member => " " ^ quote member) members)
@@ -28,7 +38,7 @@ fun create {archive_path, sources, excludes, hard_dereference} =
       "--sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner" ^
       (if hard_dereference then " --hard-dereference" else "") ^
       String.concat (map exclude_argument excludes) ^
-      " -cf " ^ quote archive_path ^
+      " -cf " ^ archive_argument archive_path ^
       String.concat (map source_arguments sources)
   in
     run command ("could not create tar archive: " ^ archive_path)
@@ -37,7 +47,7 @@ fun create {archive_path, sources, excludes, hard_dereference} =
 (* Extracts the named members and what is under them; no names extracts all. *)
 fun extract_members {archive_path, destination, members} =
   run
-    ("umask 022; TAR_OPTIONS= tar -xf " ^ quote archive_path ^ " -C " ^ quote destination ^
+    ("umask 022; TAR_OPTIONS= tar -xf " ^ archive_argument archive_path ^ " -C " ^ quote destination ^
      " --no-same-owner --no-same-permissions --delay-directory-restore" ^
      (if null members then ""
       else " --no-wildcards --anchored" ^ String.concat (map (fn member => " " ^ quote member) members)))
@@ -67,7 +77,7 @@ fun list_listing archive_path =
     val listing = HolbuildTempPath.temporary "tar-list"
     fun cleanup () = HolbuildFileUtil.remove_file listing
   in
-    (run ("TAR_OPTIONS= tar -tvf " ^ quote archive_path ^
+    (run ("TAR_OPTIONS= tar -tvf " ^ archive_argument archive_path ^
           " --numeric-owner --quoting-style=escape > " ^ quote listing)
          ("could not list tar archive: " ^ archive_path);
      HolbuildFileUtil.read_text listing before cleanup ())

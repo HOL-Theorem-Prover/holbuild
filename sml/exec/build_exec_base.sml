@@ -937,19 +937,23 @@ val module_serial_line =
      "in Word8Vector.foldl (fn (byte, n) => n * 256 + Word8.toInt byte) 0 (BinIO.inputN (input, 6)) " ^
      "before BinIO.closeIn input end);")
 
-(* The child policy's theory-module lines.  A remote action only reads the
-   host's modules: the worker writes them (fill_module_store).  quietbind
+val write_no_modules =
+  if_structure_has "Meta" ["theoryModuleWriteLimit"] "val _ = Meta.theoryModuleWriteLimit := 0;"
+
+(* The child policy's theory-module lines.  A remote action or a run-theory
+   child only reads the host's modules: a separate writer adds them
+   (write_missing_modules).  quietbind
    runs only the first declaration of its code, so each policy is one
    declaration; the loader's runs once the configuration has loaded HOL's
    module helper. *)
-fun module_policy {remote, store, base_state} =
+fun module_policy {read_only, store, base_state} =
   let
     val configure =
       "Meta.configureTheoryModuleCache {directory = " ^
       HolbuildToolchain.sml_string store ^ ", base_state = " ^
       HolbuildToolchain.sml_string base_state ^ "}"
   in
-    (if remote then
+    (if read_only then
        if_structure_has "Meta" ["configureTheoryModuleCache", "theoryModuleWriteLimit"]
          ("val _ = (Meta.theoryModuleWriteLimit := 0; " ^ configure ^ ");")
      else if_structure_has "Meta" ["configureTheoryModuleCache"] ("val _ = " ^ configure ^ ";")) ^ "\n" ^
@@ -1091,15 +1095,16 @@ fun artifact_layout_line tc stage =
 
 (* The policy file PATH of a child run in the stage holding it.  A
    speculative child (pipelined builds) configures no theory module cache,
-   so nothing it compiles is published there; a remote one only reads
-   it (module_policy). *)
-val speculative_module_cache = ref false
+   so nothing it compiles is published there, unless it only reads it
+   (module_policy). *)
+val read_only_module_store = ref false
+fun reads_module_store () = !read_only_module_store orelse HolbuildActionSandbox.active ()
 
 fun write_child_policy_with {module_cache = use_module_cache} tc path =
   let
     val store = module_store tc
     val module_cache =
-      module_policy {remote = HolbuildActionSandbox.active (), store = store,
+      module_policy {read_only = reads_module_store (), store = store,
                      base_state = HolbuildToolchain.base_state tc}
   in
     (* The cache sweeps evict the stores used least recently, and reading

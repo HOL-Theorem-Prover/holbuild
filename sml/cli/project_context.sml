@@ -134,14 +134,30 @@ fun buildhol holdir jobs args =
   let
     val remote_only = ref false
     val restore_only = ref false
-    val flags = HolbuildCliOptions.split_switches
-                  [("--remote-only", remote_only), ("--restore-only", restore_only)] args
+    val archive_id = ref false
+    val archive = ref NONE
+    val archive_out = ref NONE
+    fun read_file name target =
+      HolbuildCliOptions.read_operand (name ^ " requires FILE") (fn path => target := SOME path)
+    fun parse () (name, value, _) =
+      case (name, value) of
+          ("--remote-only", NONE) => HolbuildCliOptions.set_flag remote_only
+        | ("--restore-only", NONE) => HolbuildCliOptions.set_flag restore_only
+        | ("--archive-id", NONE) => HolbuildCliOptions.set_flag archive_id
+        | ("--archive", _) => read_file name archive
+        | ("--archive-out", _) => read_file name archive_out
+        | _ => HolbuildCliOptions.Keep ()
+    val ((), flags) = HolbuildCliOptions.split_options parse () args
     val kernel = parse_kernel_variant "buildhol" flags
     val acquire =
-      if !restore_only then
-        if !remote_only then raise Error "buildhol --restore-only conflicts with --remote-only"
-        else HolbuildHolSharedCache.restore_only_with_kernel
-      else acquire_toolchain (!remote_only) jobs
+      case (!archive_id, !restore_only, !remote_only, !archive, !archive_out) of
+          (true, false, false, NONE, NONE) => HolbuildHolSharedCache.archive_id
+        | (false, true, false, archive, NONE) => HolbuildHolSharedCache.restore_only_with_kernel archive
+        | (false, false, remote_only, NONE, NONE) => acquire_toolchain remote_only jobs
+        | (false, false, remote_only, NONE, SOME path) =>
+            HolbuildHolSharedCache.write_archive path (acquire_toolchain remote_only jobs)
+        | _ => raise Error ("use buildhol with [--remote-only] [--archive-out FILE], " ^
+                            "--restore-only [--archive FILE] or --archive-id")
   in
     print (project_hol_holdir acquire kernel (load_without_holdir holdir) ^ "\n")
   end

@@ -172,7 +172,7 @@ fun serve stop dir channel deliver report report_error fallback admitted reap_wr
     val status = ref NONE
     fun launch_output () =
       ((let
-          val input = Unix.textInstreamOf process
+          val input = Group.output_of process
           fun parse line =
             Option.map (P.wordToPid o #1) (SysWord.scan StringCvt.DEC Substring.getc (Substring.full line))
         in

@@ -553,6 +553,21 @@ fun fetch_blob_using install cache {hash, dst} =
         then (Stats.timed Stats.Place (fn () => write_binary_using install dst bytes); hit ())
         else raise BlobMismatch
       end
+    else if HolbuildHash.uses_libcrypto () then
+      let
+        val _ = ensure_parent dst
+        val tmp = temp_near dst
+        fun copy () =
+          let val digest = Stats.timed Stats.Hash (fn () =>
+                HolbuildFileUtil.checked_regular_sha256 (fn () => ()) {source = blob, copy_to = SOME tmp})
+          in
+            if digest = hash then Stats.timed Stats.Place (fn () => install {old = tmp, new = dst})
+            else raise BlobMismatch
+          end
+      in
+        (copy () handle e => (remove_file tmp; raise e));
+        hit ()
+      end
     else
       (copy_binary_using (Stats.timed Stats.Place) checked_install blob dst; hit ())
   end

@@ -1131,6 +1131,7 @@ fun sort_strings xs =
 fun expand_input plan node decl =
   #files (HolbuildBuildPlan.expand_input plan node decl)
   handle HolbuildBuildPlan.Error msg => raise Base.Error msg
+       | HolbuildProject.Error msg => raise Base.Error msg
 
 fun extra_dep_lines plan node (decl as (label, _, name)) =
   let val expanded = sort_strings (map (fn (rel, abs) => rel ^ "@" ^ HolbuildHash.file_sha256 abs) (expand_input plan node decl))
