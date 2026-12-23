@@ -769,7 +769,8 @@ fun curl_get_urls_by active get usable {urls, dst, timeout} =
       | SOME (_, HolbuildHttp.Response 404) => HolbuildCacheBackend.Miss
       | SOME (url, HolbuildHttp.Response code) =>
           HolbuildCacheBackend.Corrupt ("HTTP " ^ Int.toString code ^ " from " ^ redact_userinfo url))
-  handle e as Unavailable _ => raise e
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | e as Unavailable _ => raise e
        | e => (HolbuildCacheBackend.Corrupt (General.exnMessage e))
 
 fun curl_get_urls_using usable {urls, dst} =
@@ -994,7 +995,8 @@ fun fetch_action_using usable cache key =
       | HolbuildCacheBackend.Corrupt message =>
           if again () then revalidated () else (warn_restore_once message; NONE)
   end
-  handle e as Unavailable _ => raise e
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | e as Unavailable _ => raise e
        | _ => NONE
 
 fun remember_action cache {blobs, manifest} =
@@ -1025,7 +1027,8 @@ fun probe_action cache key =
   in
     File.remove_file tmp; result
   end
-  handle e as Unavailable _ => raise e
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | e as Unavailable _ => raise e
        | _ => ActionUnreadable
 
 fun action_metadata cache key text =
@@ -1259,7 +1262,8 @@ fun fetch_cas_blob active get cache {hash, dst, timeout, size} =
      | result as HolbuildCacheBackend.Corrupt message =>
          (Option.app (fn _ => warn_restore_once message) size; result)
      | other => other)
-  handle e as Unavailable _ => raise e
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | e as Unavailable _ => raise e
        | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
 
 fun fetch_blob_using active cache {hash, dst} =
