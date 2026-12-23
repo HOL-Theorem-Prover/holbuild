@@ -186,6 +186,7 @@ Events have a `type`:
 | `failed` | the run ended without storing it |
 | `proof_failure`, `point_ready` | from a scan, as in a build |
 | `outline_ready` | the theory can be loaded by its children before its proofs are checked |
+| `failed_prefix_saved` | with `--failed-prefix-only`, a failed proof's state is ready for the next run |
 | `abandoned` | it was cancelled, or was started before its parents were ready and can't go on; `why` says which |
 | `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs. In `timings`, `rstmodrejn` counts the saved states refused for a missing or changed theory module |
 | `cone_index` | the index asked for with `--write-cone-index` is ready |
@@ -220,6 +221,11 @@ A `verdict` has:
 - `--session-checkpoints DIR` keeps states in `DIR` for the next run. After a failure,
   wait for `failed` before you start it, because states may still be written after the
   `verdict`.
+- `--failed-prefix-only` with `--session-checkpoints DIR` resumes from the states in
+  `DIR` but saves only a failed proof, for a theory that you don't expect to edit
+  next. A run that passes saves nothing and leaves `DIR` as it was. If a failed proof's
+  state was saved, `failed_prefix_saved` comes before `failed`, and its `source_sha256`
+  is the `--edit-base-sha` for the next run. Otherwise keep the one you have.
 - `--probes-may-follow` keeps the states of failed steps and puts their handles in the
   verdict.
 - `--edit-base-sha SHA256` names the script you ran last, to resume from its states.

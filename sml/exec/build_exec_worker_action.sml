@@ -1522,7 +1522,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                       val store = Checkpoints.share_store cache
                       val {heap, stored, ...} = LocalBuild.host_heap_location store (Shared.checked_preload_family heap_key)
                       fun publish deps preload_family =
-                        Shared.Checked.write slot
+                        ignore (Shared.Checked.write slot
                           {generation = generation, carry_previous = true, attempt = attempt_id,
                            inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE} (!marked_spec) spec deps),
                            action = action, base_state = HolbuildToolchain.base_state tc,
@@ -1531,7 +1531,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                            declaration_ends = map #2 (#spans (#declarations checkpoints)),
                            theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
                            points = [], deps_output_key = deps_output_key, heap_key = heap_key, timeouts = ProofSetup.proof_timeouts policy,
-                           preload_family = preload_family}
+                           preload_family = preload_family})
                     in
                       Option.app (fn deps =>
                         if !cancelled orelse not (Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec) parents) then ()
@@ -2148,7 +2148,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                           then
                             case retain_preload () of
                                 SOME preload_family =>
-                                  (Shared.Checked.write slot
+                                  (ignore (Shared.Checked.write slot
                                   {generation = checked_generation, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE}
                                                     (!marked_spec) spec (valOf (#deps checkpoints))),
@@ -2158,7 +2158,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
-                                   timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family};
+                                   timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family});
                                    Option.app (fn ({request, emit, ...} : Edit.observer) =>
                                      if not (#prepare request andalso ProofSetup.context_checkpoints_enabled policy andalso
                                              Actions.checkpoint_source_reusable policy action) orelse

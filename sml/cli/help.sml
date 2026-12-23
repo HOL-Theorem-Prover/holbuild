@@ -285,6 +285,7 @@ fun command_text "build" =
     \Use --load-index FILE or --plan-deps FILE to seed missing planner tables.\n\
     \Use --first-changed-byte N to count only proof steps reaching past the edit.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
+    \With --failed-prefix-only it reads DIR and saves only a failed proof there.\n\
     \Use --probe-point HANDLE --probe-script FILE to run a script at a saved point.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
