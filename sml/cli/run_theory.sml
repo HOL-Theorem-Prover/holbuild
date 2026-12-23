@@ -719,17 +719,15 @@ local
             else if warm then missing_state "checkpoint loading is disabled"
             else from_deps (Option.map Actions.ResumeAtOrBefore (#first_changed request))
           fun finish_capture () =
-            if !Actions.capture_deps_heap then
-              let
-                fun drop () = (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
-                fun retain () =
-                  if !Actions.discarded_deps_heap orelse not (!validated) then ()
-                  else Session.retain dependency_heap
-                  handle IO.Io _ => () | OS.SysErr _ => ()
-                       | Base.Error detail => Base.warn detail | HolbuildFileLock.Error detail => Base.warn detail
-              in (retain () before drop ()) handle e => (drop (); raise e) end
-            else ()
-          val _ = Actions.capture_deps_heap := (not warm andalso preload andalso Proof.saves_progress policy)
+            if !Actions.capture_deps_heap = Actions.NoCapture orelse !Actions.discarded_deps_heap orelse
+               not (!validated)
+            then ()
+            else Session.retain dependency_heap
+              handle IO.Io _ => () | OS.SysErr _ => ()
+                   | Base.Error detail => Base.warn detail | HolbuildFileLock.Error detail => Base.warn detail
+          val _ = Actions.capture_deps_heap :=
+            (if not warm andalso preload andalso Proof.saves_progress policy
+             then Actions.CaptureHeap else Actions.NoCapture)
         in
           (build () handle e => (finish_capture (); raise e)) before finish_capture ()
         end
@@ -1336,7 +1334,7 @@ local
           val saves = Proof.checkpoint_saves_enabled policy
           fun preload_at directory = Session.preload tc cache directory action
           fun retain_preload () =
-            if !Actions.capture_deps_heap andalso not (!Actions.discarded_deps_heap)
+            if !Actions.capture_deps_heap <> Actions.NoCapture andalso not (!Actions.discarded_deps_heap)
             then Option.app (Session.retain o preload_at checkpoint_root) preload_key else ()
             handle IO.Io _ => () | OS.SysErr _ => ()
                  | Base.Error msg => Base.warn msg
@@ -1453,13 +1451,8 @@ local
                   handle SavedPoint.Unavailable _ =>
                     (count "rstmodrejn" 1; execute (SOME Actions.ReplayEdit))
                 end
-          val _ = Actions.capture_deps_heap := (isSome preload_key andalso Proof.saves_progress policy)
-          fun release_capture () =
-            if !Actions.capture_deps_heap then
-              (Actions.capture_deps_heap := false; Actions.drop_heap_snapshot ())
-            else ()
-          fun finish_capture () =
-            (retain_preload () handle e => (release_capture (); raise e)) before release_capture ()
+          val _ = Actions.capture_deps_heap :=
+            (if isSome preload_key andalso Proof.saves_progress policy then Actions.CaptureHeap else Actions.NoCapture)
           fun reset_load_policy () =
             (Base.report_missing_loads := false; Base.checked_load_wrappers := Base.DefaultWrappers)
           val metadata =
@@ -1487,12 +1480,12 @@ local
              before reset_load_policy ())
             handle e =>
               (reset_load_policy ();
-               finish_capture ();
+               retain_preload ();
                case e of
                    RestoreDependencies _ => raise e
                  | _ => (if !verified then () else require_restored ();
                          raise script_failure e))
-          val _ = finish_capture ()
+          val _ = retain_preload ()
           val _ = if Proof.checkpoint_saves_enabled policy
                   then Proof.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ()
           val _ = finish_aux ()

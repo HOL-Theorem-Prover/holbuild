@@ -951,7 +951,11 @@ if has_modules:
     first_script.write_text("(* Populate theory modules. *)\n" + passing)
     session_run(first_root, first_cache, "--skip-checkpoints", session_dir=None, mark=False)
 first_script.write_text(passing)
+# A changed ctime voids a module's stamp, and the next checks read it whole.
+module_ctimes = {path: path.stat().st_ctime_ns for path in worker_cache.glob("theory-modules/*/*.pmo")}
+assert bool(module_ctimes) == has_modules
 seed = session_run(first_root, first_cache, "--checkpoint-target", session_dir=None, mark=False)
+assert {path: path.stat().st_ctime_ns for path in module_ctimes} == module_ctimes, "keeping the dependency heap touched its modules"
 assert not seed["probe_points"] and "rstdepskb" not in seed["timings"], seed
 heap, = worker_cache.glob("checkpoint-store/probe-deps-*/deps_loaded.save")
 heap_stat = heap.stat()
