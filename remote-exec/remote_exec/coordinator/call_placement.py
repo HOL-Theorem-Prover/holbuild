@@ -160,6 +160,12 @@ class CallPlacement:
         now: datetime,
     ) -> Offer:
         host = report.id
+        if (
+            not self.hosts.has_sightings(target, "check")
+            and self.hosts.quarantine(target, self.clock, kind="check") is None
+        ):
+            # A restored base can have waiting check workers on another coordinator.
+            return Offer(kind == "ordinary" and (host == target or control.released or now >= ready_at + CALL_HOLD))
         check = ReadyCheck(call_id, q.TIER, r.CALL_ACTION, r.CALL_ACTION, ready_at)
         route = self.holds.route_check(
             check,

@@ -2715,6 +2715,30 @@ async def test_foreign_held_proof_skips_the_grant_lock(http, point, coordinator:
         sa.event.remove(coordinator.engine.sync_engine, "before_cursor_execute", count_locks)
 
 
+@pytest.mark.parametrize("expires", [False, True])
+async def test_restored_base_without_check_sightings_keeps_proof_hold(
+    http,
+    point,
+    coordinator: Coordinator,
+    expires: bool,
+) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.hosts.restore(
+        [], [], [records.CheckHostBase(host="saver", host_workers=32, started_at=now)], now, timedelta(seconds=60)
+    )
+    call_id = await start_call(http, point.request("restored-base-hold"))
+    assert (await call_claim(http, "elsewhere")).status_code == 204
+    if expires:
+        after_expiry = datetime.now(UTC) + timedelta(seconds=1)
+        coordinator.clock = lambda: after_expiry
+        grant = await call_claim(http, "elsewhere")
+    else:
+        grant = await call_claim(http, kind="check")
+    assert grant.status_code == 200 and grant.json()["call_id"] == call_id
+    assert grant.json()["off_host"] == expires
+
+
 async def test_saver_new_claim_within_hold_beats_parked_foreign_worker(http, point, coordinator: Coordinator) -> None:
     async with asyncio.TaskGroup() as tasks:
         listener = tasks.create_task(coordinator.calls.listen())
