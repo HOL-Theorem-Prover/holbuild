@@ -166,6 +166,7 @@ use "sml/exec/build_exec_proof_setup.sml";
 use "sml/exec/build_exec_theory_actions.sml";
 use "sml/exec/run_theory_dependencies.sml";
 use "sml/exec/build_exec_local_build.sml";
+use "sml/exec/build_schedule.sml";
 use "sml/exec/build_exec_scheduling.sml";
 use "sml/exec/run_inputs.sml";
 use "sml/exec/build_exec_remote_client.sml";
