@@ -225,6 +225,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         return True
 
+    def encode_blob(self, path: pathlib.Path) -> tuple[bytes, str | None]:
+        data = path.read_bytes()
+        if "/cas/" in self.path:
+            if control is not None and (control / f"cas-gzip-{path.name}").exists():
+                return gzip.compress(data), "gzip"
+            if "zstd" in self.headers.get("Accept-Encoding", ""):
+                return zstd_encode(data), "zstd"
+        return data, None
+
     def do_GET(self):
         self.record_request()
         self.meet_action_and_cas_gets()
@@ -289,15 +298,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         self.gate_download()
-        data = path.read_bytes()
-        encoding = None
-        if "/cas/" in self.path:
-            if control is not None and (control / f"cas-gzip-{path.name}").exists():
-                data = gzip.compress(data)
-                encoding = "gzip"
-            elif "zstd" in self.headers.get("Accept-Encoding", ""):
-                data = zstd_encode(data)
-                encoding = "zstd"
+        data, encoding = self.encode_blob(path)
         self.send_response(200)
         if encoding is not None:
             self.send_header("Content-Encoding", encoding)
