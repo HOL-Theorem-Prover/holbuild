@@ -215,9 +215,11 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
         'val _ = (TextIO.output (out, "payload"); TextIO.closeOut out);\n'
     )
     produced = subprocess.run(
-        [binary, "run-action", "--script", producer, "--output", "data", "hol:bool"],
-        cwd=project, env=env, capture_output=True, text=True, timeout=30, check=True,
+        [binary, "run-action", "--outputs-dir", root / "local-produced",
+         "--script", producer, "--output", "data", "hol:bool"],
+        cwd=project, env=env, capture_output=True, text=True, timeout=30, check=False,
     )
+    assert produced.returncode == 0, produced.stdout + produced.stderr
     _, producer_key, status = produced.stdout.split()
     assert status == "done", produced.stdout
     assert not call(f"producer-data={producer_key} unknown input\n{first}", b"failed no cached producer output ")
