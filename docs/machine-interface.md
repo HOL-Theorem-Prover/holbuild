@@ -111,13 +111,16 @@ values.
 | Value | How to read it |
 |---|---|
 | text in `nodes`, `records`, `entry_sources`, `guards`, `load_index` | a position in `strings` |
+| an entry of `roots` or `split_libraries` | a position in `strings` |
 | an ordered list of texts there | a position in `lists` |
 | an edge of a node | a position in `nodes` |
 | the edges of a record | a position in `lists`; the texts are keys of records |
 | `facts.dependencies` of a source | an array of positions in `lists` |
 | an entry of `action.deps` | a position in `strings` for a dependency from outside, or two for the key and name of a record |
 
-`load_index` is null if `--load-index-out` writes it to a file.
+`load_index` is null if `--load-index-out` writes it to a file. `roots` has the keys of
+the records you asked for, in order. `split_libraries` names the libraries whose `.sml`
+and `.sig` are in different directories, and the modules that a built theory generated.
 
 A node's `descriptor` is what `run-theory --descriptor` takes. To write it to a file,
 go through its rows:
@@ -134,6 +137,20 @@ go through its rows:
 that changed, which is quicker in a large project. The slice has expanded texts
 instead of positions, and so does the answer. An answer of type `fallback` means that
 a full plan is needed. `man holbuild` says what the slice must contain.
+
+If the edit changes dependencies, the `reason` is `dependency_facts_changed`. Run the
+command again from the root of the snapshot. Give it the tables that the earlier plan
+wrote as `--base-load-index` and `--base-plan-deps`, and add `--plan-deps-delta-out`.
+An answer of type `need_sources` has the `paths` of files that the slice lacks: add
+them and run it again.
+The answer then also has the records and nodes that are new to the plan. To apply it:
+
+1. Replace and add rows by their keys.
+2. Put the records in order by walking their edges depth first from `roots`, with
+   dependencies first. Drop the rows that the walk doesn't reach.
+3. Take the edges of each node from those of its record, looking through libraries.
+
+The guards stay as they are.
 
 ## Running one theory
 

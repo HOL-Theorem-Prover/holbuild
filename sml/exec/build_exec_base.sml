@@ -932,6 +932,15 @@ fun module_loader_line release =
      "((if OS.Path.ext file <> SOME \"sig\" andalso String.isSuffix \"Theory.sml\" file " ^
      "then release (OS.Path.base file) else ()); loader use file)) end;")
 
+(* HOL writes a module as tmp-PID-SERIAL in the shared store before giving it
+   its name.  Children in different PID namespaces can have the same pid, so
+   each starts the serial at random. *)
+val module_serial_line =
+  if_theory_modules_has ["serial"]
+    ("val _ = TheoryModules.serial := (let val input = BinIO.openIn \"/dev/urandom\" " ^
+     "in Word8Vector.foldl (fn (byte, n) => n * 256 + Word8.toInt byte) 0 (BinIO.inputN (input, 6)) " ^
+     "before BinIO.closeIn input end);")
+
 (* The child policy's theory-module lines.  A remote action only reads the
    host's modules: the worker writes them (fill_module_store).  quietbind
    runs only the first declaration of its code, so each policy is one
@@ -948,6 +957,7 @@ fun module_policy {remote, store, base_state} =
        if_structure_has "Meta" ["configureTheoryModuleCache", "theoryModuleWriteLimit"]
          ("val _ = (Meta.theoryModuleWriteLimit := 0; " ^ configure ^ ");")
      else if_structure_has "Meta" ["configureTheoryModuleCache"] ("val _ = " ^ configure ^ ";")) ^ "\n" ^
+    module_serial_line ^ "\n" ^
     unreleased_modules_line ^ "\n" ^
     module_loader_line
       (* Tests make it fail (HOLBUILD_TEST_RELEASE_MODULE_FAILS). *)
