@@ -257,6 +257,7 @@ struct
           val policy = policy_of node
           val preloads = Proof.preload_order_lines plan node
           val deps_key = digest lines preloads
+          val extra_outputs = Base.source_extra_output_declarations plan node
         in
           {key = key, id = Plan.logical_name node, stem = relative (Base.root_relative root (Base.load_stem node)),
            input_key = input_key, self_key = self_key self_input_key libraries, deps_key = deps_key,
@@ -264,9 +265,9 @@ struct
            preloads = preloads, libraries = map #1 libraries, run_contract = Descriptor.run_contract policy,
            target = Binaryset.member (targets, key), edges = edges,
            pipeline = pipeline andalso not (isSome (Base.cache_only_restriction node)) andalso
-             LocalBuild.pipelinable_machine_theory policy plan node,
+             LocalBuild.pipelinable_machine_theory policy extra_outputs,
            proof_timeout = Proof.tactic_timeout policy, require_trace = Proof.trknl_enabled policy,
-           extra_outputs = map relative (Base.source_extra_output_declarations plan node)}
+           extra_outputs = map relative extra_outputs}
         end
     end
 end
