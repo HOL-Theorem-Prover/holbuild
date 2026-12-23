@@ -1206,6 +1206,11 @@ fun edit_parent_event path =
   edit_parent_writer path ^
   " (map (fn thy => thy ^ \" \" ^ Theory.hash thy) (Theory.parents \"-\"))"
 
+fun edit_failure_parent_event path =
+  "let " ^ with_structure_values "HolbuildProbePoints" ["failure_parents"]
+    ("val _ = " ^ edit_parent_writer path ^ " (HolbuildProbePoints.failure_parents ());")
+    (edit_parent_event path) ^ " in () end"
+
 val edit_failure_event = "(!HolbuildRuntime.on_edit_script_failure) ()"
 
 fun write_script_error_recorder stage_dir =
@@ -1275,7 +1280,7 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
      A recovered proof can run indefinitely before that check. *)
   let
     val abort = if time_declarations then "(!HolbuildAbortDeclaration) (); " else ""
-    val failure_report = Option.map (fn path => edit_parent_event path ^ "; " ^ phase_mark_expression "holscriptend") edit_parents
+    val failure_report = Option.map (fn path => edit_failure_parent_event path ^ "; " ^ phase_mark_expression "holscriptend") edit_parents
     val failure_event = if isSome edit_parents then edit_failure_event ^ "; " else ""
     val pending_failure = if isSome edit_parents then "(!HolbuildRuntime.on_edit_exception) e; " else ""
     val scan_interrupt =

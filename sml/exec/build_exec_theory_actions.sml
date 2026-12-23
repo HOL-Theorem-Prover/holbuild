@@ -1460,6 +1460,7 @@ fun write_probe_config policy time_steps (action : Base.theory_action)
   end
 
 exception ScriptFailure of string
+exception RetryMissingLoad
 
 type verdict_event =
   {log : string, handles : string list, run_id : string, executions : string, parents : (string * string) list,
@@ -2104,10 +2105,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       end
     fun report_scan child_done =
       (report_scan_failure child_done; if isSome publish_scan_chain then report_scan_points child_done else ())
-    fun await_child watch child =
-      let
-        val _ = watch () handle e => (#stop child (); ignore (#wait child () handle _ => ((), Time.zeroTime)); raise e)
-      in ignore (#wait child ()) end
+    fun watch_child watch child =
+      watch () handle e => (#stop child (); ignore (#wait child () handle _ => ((), Time.zeroTime)); raise e)
     fun await_scan child =
       let
         fun watch () =
@@ -2116,29 +2115,33 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             report_scan done;
             if done then () else (check_cancelled (); OS.Process.sleep (Time.fromMilliseconds 1); watch ())
           end
-      in await_child watch child end
+      in watch_child watch child; ignore (#wait child ()) end
     fun scan_failed () = scan andalso (Storage.file_exists scan_running orelse Storage.file_exists scan_stop)
     fun await_verdict ready failure_ready report child =
       let
+        fun acknowledge marker f =
+          (f (); Base.remove_file marker; false)
+          handle RetryMissingLoad => (OS.FileSys.remove marker; true)
         fun watch () =
           let val done = #done child ()
           in
           report_scan done;
-          if done then ()
+          if done then false
           else if Storage.file_exists ready then
-            let
+            acknowledge ready (fn () => let
               val _ = validate_attempt true edit_parents
               val (handles, executions) = prepare_probe_footer ()
               val _ = report record_verdict
                 {log = build_log, handles = handles, run_id = probe_attempt, executions = executions,
                  replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
                  parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE, scan = NONE}
-            in passed := true; Base.remove_file ready end
+            in passed := true end)
           else if Option.isSome failure_ready andalso Storage.file_exists (valOf failure_ready) then
             let
               val marker = valOf failure_ready
               val msg = failure_message ^ "\n" ^ TheoryCache.child_log_detail build_log
-              val _ =
+            in
+              acknowledge marker (fn () =>
                 if (scan andalso !scan_index > 0) orelse retryable_failure msg then ()
                 else
                   let
@@ -2153,12 +2156,16 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                        replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
                        parents = current_parents parents, failure = SOME detail, scan = NONE};
                     failed_reported := true
-                  end
-            in Base.remove_file marker end
+                  end)
+            end
           else (OS.Process.sleep (Time.fromMilliseconds 1); watch ())
           end
       in
-        await_child watch child;
+        (* Killing the launcher can leave HOL alive. Let HOL finish while
+           its stage is intact before the worker clears it for the retry. *)
+        if watch_child watch child then
+          ((ignore (#wait child ()) handle Base.Error _ => ()); raise RetryMissingLoad)
+        else ignore (#wait child ());
         if !passed orelse !scan_index > 0 orelse scan_failed () then ()
         else (finish_probe_points false; raise ScriptFailure "HOL exited before reaching the end of the script")
       end
