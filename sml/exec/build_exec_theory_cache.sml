@@ -170,6 +170,17 @@ val scratch_input_files : string list ref = ref []
 val scratch_input_bindings : (string * string) list ref = ref []
 val scratch_input_paths : string list ref = ref []
 
+(* What a script can read besides its action's own inputs. *)
+type script_inputs = {tool_cache : {name : string, dir : string} option, scratch : string list}
+
+val no_script_inputs : script_inputs = {tool_cache = NONE, scratch = []}
+
+fun script_inputs () : script_inputs =
+  {tool_cache = case (!tool_cache_name, !Base.tool_cache_dir) of
+                    (SOME name, SOME dir) => SOME {name = name, dir = dir}
+                  | _ => NONE,
+   scratch = !scratch_input_paths}
+
 val tool_cache_env = "HOLBUILD_TOOL_CACHE_DIR"
 val scratch_input_env = "HOLBUILD_SCRATCH_INPUT"
 

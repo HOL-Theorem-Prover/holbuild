@@ -93,12 +93,9 @@ fun plan_entries (tc : HolbuildToolchain.t) components index entries =
     (fn () => HolbuildBuildPlan.plan_targets components (#holdir tc) index entries)
 
 fun run_once mode tc cli_jobs prepared
-    (flags as {dry_run, watch, force, use_cache, skip_checkpoints,
-      no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
-      proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
-      heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure, retain_debug_artifacts,
-      reachability, library_warnings, emit_output_hashes, allow_cache_timeout_discrepancy,
-      promote_preload, check_only, goal_differences, probes_may_follow}, targets) =
+    (flags as {dry_run, watch, fail_fast, proof_scope, tactic_timeout, tactic_timeout_set,
+               repl_on_failure, retain_debug_artifacts, reachability, library_warnings,
+               check_only, probes_may_follow, ...}, targets) =
   let
     val project =
       case prepared of
@@ -114,53 +111,9 @@ fun run_once mode tc cli_jobs prepared
     val _ = HolbuildBuildExecBase.show_probe_handles := probes_may_follow
     val jobs = if repl_on_failure then 1 else Project.effective_jobs project cli_jobs
     val _ = HolbuildDependencies.set_analyser_jobs jobs
-    val _ =
-      if HolbuildStatus.json_mode () andalso dry_run then
-        raise Error "--json does not support build --dry-run yet"
-      else if HolbuildStatus.json_mode () andalso trace_steps then
-        raise Error "--json does not support --trace-steps until structured proof-step trace events exist"
-      else if dry_run andalso trace_steps then
-        raise Error "--trace-steps requires build execution; remove --dry-run"
-      else if dry_run andalso repl_on_failure then
-        raise Error "--repl-on-failure requires build execution"
-      else if HolbuildStatus.json_mode () andalso repl_on_failure then
-        raise Error "--json does not support --repl-on-failure"
-      else if skip_checkpoints andalso repl_on_failure then
-        raise Error "--repl-on-failure requires checkpoints; remove --skip-checkpoints"
-      else if no_checkpoint_saves andalso repl_on_failure then
-        raise Error "--repl-on-failure starts from the checkpoints a failure saves; remove --no-checkpoint-saves"
-      else if isSome scan_failures andalso (not proof_steps orelse repl_on_failure orelse trknl) then
-        raise Error "--scan-failures requires standard-kernel proof steps without --repl-on-failure"
-      else if isSome scan_failures andalso isSome (!HolbuildBuildExecBase.tool_cache_dir) then
-        raise Error "--scan-failures cannot be combined with --tool-cache: a scan cannot write to a persistent tool cache"
-      else if not proof_steps andalso tactic_timeout_set then
-        raise Error "--tactic-timeout requires proof steps; remove --skip-proof-steps"
-      else if not proof_steps andalso Option.isSome heavy_tactic_timeout then
-        raise Error "--heavy-tactic-timeout requires proof steps; remove --skip-proof-steps"
-      else if not proof_steps andalso proof_scope = HolbuildTacticTimeoutPolicy.ProofAll then
-        raise Error "--proof-scope=all requires proof steps; remove --skip-proof-steps"
-      else if not proof_steps andalso trace_steps then
-        raise Error "--trace-steps requires proof steps; remove --skip-proof-steps"
-      else if not proof_steps andalso repl_on_failure then
-        raise Error "--repl-on-failure requires proof steps; remove --skip-proof-steps"
-      else if probes_may_follow andalso trknl then
-        raise Error "--probes-may-follow needs the standard kernel, not the tracing one"
-      else if probes_may_follow andalso not proof_steps then
-        raise Error "--probes-may-follow requires proof steps; remove --skip-proof-steps"
-      else if probes_may_follow andalso no_checkpoint_saves then
-        raise Error "--probes-may-follow saves the states it reports; remove --no-checkpoint-saves"
-      else if check_only andalso emit_output_hashes then
-        raise Error "--check-only writes no outputs to hash; remove --emit-output-hashes"
-      else if check_only andalso trknl then
-        raise Error "--check-only writes no proof traces; remove --trknl"
-      else if check_only andalso repl_on_failure then
-        raise Error "--check-only saves no checkpoints for a REPL to start from; remove --repl-on-failure"
-      else ()
-    val _ =
-      if proof_scope = HolbuildTacticTimeoutPolicy.ProofAll andalso
-         (force <> HolbuildBuildExecProofSetup.ForceAll orelse use_cache) then
-        HolbuildBuildExecBase.warn "proof-scope=all only checks actions that execute; up-to-date and cache-restored actions are not checked; use --force=full --no-cache for a full audit"
-      else ()
+    val _ = BuildOptions.validate
+      {json = HolbuildStatus.json_mode (), trknl = trknl,
+       tool_cache = isSome (!HolbuildBuildExecBase.tool_cache_dir)} flags
     fun resolve_node_timeouts index entry_plan plan =
       let
         (* CLI overrides still validate manifest timeout entries. *)

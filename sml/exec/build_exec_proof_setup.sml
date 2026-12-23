@@ -549,6 +549,17 @@ fun probe_points_enabled (CheckpointPolicy {probe_points, ...}) = probe_points
 fun checked_evidence_enabled policy =
   probe_points_enabled policy orelse (checkpoint_enabled policy andalso isSome (Base.session_checkpoints ()))
 
+fun session_records_nothing policy =
+  isSome (Base.session_checkpoints ()) andalso not (checkpoint_saves_enabled policy) andalso
+  not (probe_points_enabled policy) andalso not (isSome (scan_failures policy))
+
+(* A state can remember the tool cache and scratch files its script was given,
+   so a state made with them is only for a run that is given the same ones.
+   One made without them suits any run.  A session run that records nothing
+   looks for those alone: its own states never reach a later run. *)
+fun resume_inputs policy =
+  if session_records_nothing policy then TheoryCache.no_script_inputs else TheoryCache.script_inputs ()
+
 fun preparation_recheck () = OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_RECHECK" = SOME "1"
 fun timed_declarations policy = checked_evidence_enabled policy orelse preparation_recheck ()
 
