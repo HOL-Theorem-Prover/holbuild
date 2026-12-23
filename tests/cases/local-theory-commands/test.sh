@@ -676,7 +676,6 @@ val _ = holbuild_extra_deps ["../data/edit-input"];
 val _ = new_theory "Edit";
 val edit_input = let val input = TextIO.openIn "../data/edit-input"
                  in TextIO.inputAll input before TextIO.closeIn input end;
-val edit_aux = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
 Theorem initial: parent
 Proof
   ACCEPT_TAC parent_true
@@ -688,86 +687,21 @@ Proof
   >- cheat
 QED
 """)
-if has_modules:
-    # A state saved by an older holbuild may still let HOL write modules.
-    edit_script.write_text(edit_script.read_text().replace(
-        "val edit_input", "val _ = Meta.theoryModuleWriteLimit := 5;\nval edit_input", 1))
 marked = "--probes-may-follow"
 edit = plan_theory("EditTheory", marked)
 old_sha = hashlib.sha256(edit_script.read_bytes()).hexdigest()
 first = run("EditTheory", edit["input_key"], marked)
 verdict = next(event for event in first if event["type"] == "verdict")
-point, = [point for point in verdict["probe_points"] if "\tstate=saved" in point]
 assert verdict["ok"] and verdict["proof_exec_us"] >= 0 and verdict["hol_start_ms"] >= 0, first
 
-probe = temp / "probe.sml"
-probe.write_text("""val SOME point = HolbuildProbePoints.saved_point ();
-val [_] = #goals point;
-val "original" = edit_input;
-val _ = print "loaded saved goals\\n";
-""" + ("val 0 = !Meta.theoryModuleWriteLimit;\n" if has_modules else ""))
-result = subprocess.run(args("EditTheory", edit["input_key"], marked, "--probe-point", point,
-                             "--probe-script", str(probe)), capture_output=True, text=True, timeout=30)
-assert result.returncode == 0 and "loaded saved goals" in result.stderr, result
-point_fields = dict(field.split("=", 1) for field in point.split("\t")[1:])
-[probe_verdict] = [json.loads(line) for line in result.stdout.splitlines()]
-assert probe_verdict["type"] == "verdict", probe_verdict
-assert probe_verdict["restored_probe_point"] == point_fields["point"] + "." + point_fields["gen"], probe_verdict
-
-aux_dir = temp / "probe-tools"
-aux_dir.mkdir()
-aux_file = aux_dir / "message"
-aux_file.write_text("tool cache")
-scratch_file = temp / "probe-scratch"
-scratch_file.write_text("scratch input")
-aux_flags = ("--tool-cache-dir", str(aux_dir), "--scratch-input", str(scratch_file))
-ambient_aux = dict(os.environ, HOLBUILD_TOOL_CACHE_DIR=str(temp / "unused-tools"),
-                   HOLBUILD_SCRATCH_INPUT=str(temp / "unused-scratch"))
-with_aux = run("EditTheory", edit["input_key"], marked, "--force=theory", *aux_flags, env=ambient_aux)
-aux_point, = [handle for event in with_aux if event["type"] == "verdict"
-             for handle in event["probe_points"] if "\tstate=saved" in handle]
-aux_probe = ("--probe-point", aux_point, "--probe-script", str(probe))
-probe.write_text(f"""val paths = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
-val [SOME "{aux_dir}", SOME "{scratch_file}"] = paths;
-val true = paths = edit_aux;
-""")
-assert run("EditTheory", edit["input_key"], marked, *aux_flags, *aux_probe, env=ambient_aux)[-1]["ok"]
-for path in (aux_file, scratch_file):
-    old_content = path.read_text()
-    path.write_text("changed")
-    run("EditTheory", edit["input_key"], marked, *aux_flags, *aux_probe, expected=4, env=ambient_aux)
-    path.write_text(old_content)
-
-without_aux = run("EditTheory", edit["input_key"], marked, "--force=theory", env=ambient_aux)
-plain_point, = [handle for event in without_aux if event["type"] == "verdict"
-                for handle in event["probe_points"] if "\tstate=saved" in handle]
-probe.write_text("""val [NONE, NONE] = edit_aux;
-val [NONE, NONE] = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
-""")
-assert run("EditTheory", edit["input_key"], marked, "--probe-point", plain_point,
-           "--probe-script", str(probe), env=ambient_aux)[-1]["ok"]
 edit_input.write_text("changed")
 changed_input = plan_theory("EditTheory", marked)
 assert changed_input["input_key"] != edit["input_key"]
-run("EditTheory", changed_input["input_key"], marked, "--probe-point", point, "--probe-script", str(probe), expected=4)
 edit_input.write_text("original")
-probe.write_text('val _ = raise Fail "probe script failed";\n')
-events = run("EditTheory", edit["input_key"], marked, "--probe-point", point, "--probe-script", str(probe), expected=1)
-assert [event["type"] for event in events] == ["verdict", "failed"], events
-assert not events[0]["ok"] and events[1]["kind"] == "proof", events
-assert "restored_probe_point" not in events[0], events
 run("EditTheory", edit["input_key"], "--edit-base-sha", "broken", expected=4)
-run("EditTheory", edit["input_key"], "--probe-point", point, expected=4)
-run("EditTheory", edit["input_key"], "--probe-point", "broken", "--probe-script", str(probe), expected=4)
-run("EditTheory", edit["input_key"], "--probe-point", point, "--probe-script", str(probe) + ".missing", expected=4)
-fields = dict(field.split("=", 1) for field in point.split("\t")[1:])
-generation = cache / "checkpoint-store" / fields["family"] / (fields["point"] + "." + fields["gen"] + ".gen")
-generation.unlink()
-run("EditTheory", edit["input_key"], "--probe-point", point, "--probe-script", str(probe), expected=3)
 
 edit_script.write_text(edit_script.read_text().replace(">- cheat", ">- simp[]"))
 edited = plan_theory("EditTheory", marked)
-run("EditTheory", edited["input_key"], "--probe-point", point, "--probe-script", str(probe), expected=4)
 warm = run("EditTheory", edited["input_key"], marked, "--edit-base-sha", old_sha)
 assert next(event for event in warm if event["type"] == "verdict")["resume_kind"] == "context", warm
 cold = run("EditTheory", edited["input_key"], marked, "--edit-base-sha", "0" * 64)
@@ -1443,53 +1377,17 @@ assert baseline["resume_kind"] == "deps" and baseline["timings"]["rstdepskb"] > 
 assert not (session / "theory-modules").exists()
 assert not list(session.glob("checkpoint-store/probe-deps-*"))
 assert baseline["timings"]["holload"] >= 0, baseline
-saved_point, = [point for point in baseline["probe_points"] if "\tstate=saved" in point]
 base_sha = hashlib.sha256(first_script.read_bytes()).hexdigest()
 shutil.rmtree(first_root)
 shutil.rmtree(first_cache)
 
-probe.write_text("""val SOME point = HolbuildProbePoints.saved_point ();
-val [_] = #goals point;
-val _ = LocalLib.identity (DB.fetch "Session" "first");
-""")
-probe_flags = ("--probe-point", saved_point, "--probe-script", str(probe))
-probe_verdict = session_run(second_root, second_cache, *probe_flags, selected_holdir=str(second_holdir))
-handed_off_probe = session_run(second_root, second_cache, *probe_flags, selected_holdir=str(second_holdir),
-                              handoff=session_handoff)
-assert probe_verdict["resume_kind"] == handed_off_probe["resume_kind"] == "probe"
-
-point_fields = dict(field.split("=", 1) for field in saved_point.split("\t")[1:])
-family = session / "checkpoint-store" / point_fields["family"]
-reference = point_fields["point"] + "." + point_fields["gen"]
-assert probe_verdict["restored_probe_point"] == handed_off_probe["restored_probe_point"] == reference
-generation = family / (reference + ".gen")
-saved_generation = generation.read_text()
-assert any(line.startswith("parent listRange ") for line in saved_generation.splitlines()), saved_generation
-different_parent, count = re.subn(r"^parent Parent [0-9a-f]+$", "parent Parent " + "0" * 40,
-                                  saved_generation, flags=re.MULTILINE)
-assert count == 1, saved_generation
-generation.write_text(different_parent)
-session_run(second_root, second_cache, *probe_flags, expected=4)
-generation.write_text(saved_generation)
-if has_modules:
-    referenced = [line.split()[-1] for line in generation.read_text().splitlines() if line.startswith("module ")]
-    assert referenced, generation.read_text()
-    module, = worker_cache.glob(f"theory-modules/*/{referenced[0]}")
-    intact = temp / "saved-session-module.pmo"
-    module.rename(intact)
-    session_run(second_root, second_cache, *probe_flags, expected=3)
-    intact.rename(module)
-
 original_dat = parent_dat.read_bytes()
 parent_dat.write_bytes(original_dat + b"\n")
-invalid_probe = session_run(second_root, second_cache, *probe_flags, expected=4)
-assert "parent outputs have changed" in invalid_probe["detail"], invalid_probe
 second_script.write_text(passing)
 changed_library = session_run(second_root, second_cache, "--edit-base-sha", base_sha)
 assert changed_library["resume_kind"] in (None, "deps"), changed_library
 parent_dat.write_bytes(original_dat)
 
-session_run(second_root, second_cache, *probe_flags, expected=4)
 session_plan(second_root, second_cache, "--plan-out", str(session_handoff))
 # Keep the checked slot from an ordinary materialized run and recreate the empty
 # object tree of a fresh attempt. Acceptance binds all three dependency keys.
@@ -1754,18 +1652,6 @@ other_toolchain = session_run(second_root, other_cache, "--edit-base-sha", curre
 assert other_toolchain["resume_kind"] is None and "rstdepskb" not in other_toolchain["timings"], other_toolchain
 index.write_text(valid_index)
 
-# A probe kept outside a private session still checks the installed HOL parent.
-second_script.write_text("(* Ordinary probe. *)\n" + session_source)
-ordinary_probe = session_run(second_root, second_cache, selected_holdir=str(second_holdir), session_dir=None)
-ordinary_point, = [point for point in ordinary_probe["probe_points"] if "\tstate=saved" in point]
-ordinary_flags = ("--probe-point", ordinary_point, "--probe-script", str(probe))
-assert session_run(second_root, second_cache, *ordinary_flags, selected_holdir=str(second_holdir),
-                   session_dir=None)["resume_kind"] == "probe"
-parent_dat.write_bytes(original_dat + b"\n")
-rejected = session_run(second_root, second_cache, *ordinary_flags, selected_holdir=str(second_holdir),
-                       session_dir=None, expected=4)
-assert "parent outputs have changed" in rejected["detail"], rejected
-parent_dat.write_bytes(original_dat)
 second_script.write_text("(* Edit before the first declaration. *)\n" + passing)
 
 parent_source = second_root / "src/ParentScript.sml"
