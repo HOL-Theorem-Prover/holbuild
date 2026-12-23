@@ -1610,10 +1610,12 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               val load = if isSome direct_leaf then "" else
                 load_hierarchy_code point_load_failure resumed_chain
               val prefix = HolbuildToolchain.sml_string (point_load_failure ^ ": ")
+              val resume_inputs =
+                if ProofSetup.session_records_nothing policy
+                then probe_run_inputs TheoryCache.no_script_inputs tc action else probe_inputs
               val validate = if isSome (Base.session_checkpoints ()) then
                   "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
-                    HolbuildToolchain.sml_string (probe_run_inputs (ProofSetup.resume_inputs policy) tc action) ^ " " ^
-                    HolbuildToolchain.sml_list plumbing ^
+                    HolbuildToolchain.sml_string resume_inputs ^ " " ^ HolbuildToolchain.sml_list plumbing ^
                     " then () else raise Fail (" ^ prefix ^ " ^ \"inputs or environment changed\");\n"
                   else ""
             in if load = "" andalso validate = "" then []
