@@ -73,6 +73,10 @@ fun positive_int label text =
   let val n = Option.getOpt (Int.fromString text, 0)
   in if n >= 1 then n else raise Error (label ^ " must be a positive integer") end
 
+fun lowercase_sha256 label text =
+  if HolbuildHash.valid_sha256 text andalso String.map Char.toLower text = text then text
+  else raise Error (label ^ " requires a lowercase SHA-256")
+
 fun read_gb name set =
   ReadValue (name ^ " requires N", fn text =>
     let val n = Option.getOpt (Int.fromString text, ~1)

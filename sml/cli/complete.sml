@@ -71,7 +71,7 @@ fun command name : command =
         {flags = ["--streams", "--fetch-only"],
          valued = [("--context", Theories), ("--stage", Theories)] @
                   map (fn option => (option, Nothing))
-                    ["--script", "--support", "--load", "--output", "--timeout", "--held",
+                    ["--script", "--support", "--input", "--load", "--output", "--toolchain-exact", "--timeout", "--held",
                      "--probe-point", "--event-fd", "--control-fd"], operands = Nothing}
     | "action-spec" =>
         {flags = ["--upload", "--remote-only"] @ build_cache_flags, valued = build_cache_valued, operands = Targets}

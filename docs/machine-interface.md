@@ -47,18 +47,20 @@ takes `--json` too. Most other commands refuse it, as do `--dry-run`, `--watch`,
 |---|---|---|
 | `node_started` | a theory or module starts | the node's |
 | `node_finished` | it is done | the node's, `outcome`, `finished`, `total`, and `built_remotely` if true |
-| `node_failed` | it failed | the node's, `failure`, `debug_artifacts` |
+| `node_failed` | it failed | the node's, `failure`, and `debug_artifacts` if kept |
 | `node_skipped` | something it needs failed | the node's, `reason` |
 | `waiting_for_memory` | it waits for [memory](building.md#sharing-a-machines-memory) | the node's, `detail` |
 | `message` | other output, including that of remote builds | `stream`, `message` |
-| `error` | the command failed | `message`, `failure`, `debug_artifacts` |
-| `build_finished` | the end of a successful build | `elapsed_ms`, `total`, `built`, `from_cache`, `unchanged`, `from_remote` |
+| `error` | the command failed | `message`, `failure`, and `debug_artifacts` if kept |
+| `build_finished` | the end of the build, even if it failed | `elapsed_ms`, `total`, `built`, `from_cache`, `unchanged`, `from_remote` |
 | `check_finished` | the end of `check` | `ok` |
 
 - The node's fields are `key`, `target`, `package`, `source` (relative to the
   package) and `source_path` (absolute). `package` and `source` may be missing.
 - `outcome` is `built`, `is up to date` or `restored from cache`.
-- `debug_artifacts` has the path of a `log`.
+- `debug_artifacts` has the path of a `log`. It appears only with
+  `--retain-debug-artifacts`.
+- The exit status says whether the build succeeded.
 - `from_cache` counts all theories restored from a cache, and `from_remote` those of
   them that this build copied from the remote cache.
 
@@ -349,8 +351,8 @@ type input =
 ```
 
 - `focused` marks the goals that the step works on.
-- `emit` returns once the result is safely stored. Use `checked = true` only for a result
-  that the function has verified.
+- `emit` returns once the result is safely stored in the results file. Use
+  `checked = true` only for a result that the function has verified.
 - `HolbuildCall.cores ()` and `HolbuildCall.limits ()` return what the request said.
 - At a point of a scan, `HolbuildCall.scan_provenance ()` returns the theorems that were
   assumed or skipped.
@@ -396,8 +398,8 @@ These options work only for local calls:
   The call writes a command record only if `HOLBUILD_COMMAND_RECORD` asks for one.
 - With `--results-fd`, `emit` returns once the result is written whole, so a slow reader
   holds the function up. After a cancel or the `wall` limit, the reader has two seconds
-  to take a waiting frame. Then the call ends without its last frames, and its exit
-  status isn't 0.
+  to take a waiting frame. Then the call ends without its last frames, possibly in the
+  middle of one, and its exit status isn't 0.
 - `--session-checkpoints DIR` finds the state in the directory where
   `run-theory --session-checkpoints DIR` saved it.
 - The global option `--holdir PATH` names a toolchain that is ready in the local cache.
@@ -405,10 +407,11 @@ These options work only for local calls:
 
 ## Command records
 
-Every build leaves a JSON file in `.holbuild/commands/`, and `call` leaves one in
-`RESULTS.command.json`. To choose the file yourself, set `HOLBUILD_COMMAND_RECORD`, and
-set `HOLBUILD_COMMAND_RECORD_PID` to the process ID that holbuild will have. Commands
-that holbuild starts don't match that and leave the file alone.
+Every build leaves a JSON file in `.holbuild/commands/`, and `call --results`
+leaves one in `RESULTS.command.json`. To choose the file yourself, set
+`HOLBUILD_COMMAND_RECORD`, and set `HOLBUILD_COMMAND_RECORD_PID` to the process ID that
+holbuild will have. Commands that holbuild starts don't match that and leave the file
+alone.
 
 | Field | Contents |
 |---|---|
