@@ -1550,7 +1550,8 @@ fun use_remote_run_entry remote key outputs retry_missing use_outputs =
   let
     fun read revalidated =
       Option.map (use_outputs revalidated o #outputs) (HolbuildRemoteCache.get_run_entry remote key (SOME outputs))
-    fun retry () = HolbuildRemoteCache.revalidating (fn () => Option.join (read true))
+    fun retry () = HolbuildRemoteCache.revalidating (fn () =>
+      HolbuildRemoteCache.required (fn () => Option.join (read true)))
   in
     case read false of
         SOME (SOME found) => SOME found
@@ -2014,10 +2015,15 @@ fun fetch_run_outputs dir run fetch = with_run_outputs lock_fetched_run dir run 
 fun prefetch_run remote dir outputs (run : run) =
   let
     fun fetch tmp (output, hash) =
-      case HolbuildRemoteCache.fetch_blob remote {hash = hash, dst = Path.concat (tmp, output)} of
-          HolbuildCacheBackend.Hit => true
-        | HolbuildCacheBackend.Miss => false
-        | HolbuildCacheBackend.Corrupt detail => raise HolbuildRemoteCache.Unavailable detail
+      let
+        val download = if HolbuildRemoteCache.has_blob remote hash then HolbuildRemoteCache.fetch_blob
+                       else HolbuildRemoteCache.fetch_unlisted_blob
+      in
+        case download remote {hash = hash, dst = Path.concat (tmp, output)} of
+            HolbuildCacheBackend.Hit => true
+          | HolbuildCacheBackend.Miss => false
+          | HolbuildCacheBackend.Corrupt detail => raise HolbuildRemoteCache.Unavailable detail
+      end
     fun stage revalidated found =
       Option.map #2 (stage_run_outputs lock_fetched_run dir run (fn tmp =>
         if HolbuildRemoteCache.required (fn () => List.all (fetch tmp) found)

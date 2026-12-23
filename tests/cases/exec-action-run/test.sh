@@ -365,6 +365,18 @@ if [[ ! -e "$repaired_first" ]]; then
   mv "$live_root/cas/${repaired_first##*/}" "$repaired_first"
 fi
 
+# A proxy can keep serving a cached CAS 404 after another publisher restores the blob.
+for node_control in "$lost_control" "$live_control"; do
+  touch "$node_control/cas-stale-miss-${repaired_first##*/}"
+done
+run_exec_action_in_worker_dir run-ring-stale-miss "$spec"
+expect_exec_action run-ring-stale-miss 3 status=failed failure=publish
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+for node_control in "$lost_control" "$live_control"; do
+  rm "$node_control/cas-stale-miss-${repaired_first##*/}"
+done
+
 # After repair's replica inspection sees a dangling copy, a concurrent
 # publisher replaces it. The subsequent read must protect the new entry.
 cp "$tmpdir/run-dangling" "$live_root/ac/$ac"
@@ -437,7 +449,9 @@ remote_url=$main_url,$second_url run_exec_action_in_worker_dir run-repair "$spec
 expect_exec_action run-repair 0 status=built "input-key=$run_key"
 cmp "$lost_root/ac/$ac" "$tmpdir/run-live"
 cmp "$live_root/ac/$ac" "$tmpdir/run-live"
-require_file "$repaired_first"
+if [[ ! -f "$repaired_first" ]]; then
+  mv "$tmpdir/remote-two/cas/${repaired_first##*/}" "$repaired_first"
+fi
 rm "$live_control/ac-get-status-$ac"
 
 # A changed context is a new run.

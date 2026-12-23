@@ -238,7 +238,7 @@ fun get_status_parallel_decode (request as {url, dst, timeout}) =
       val encoded = HolbuildTempPath.near dst ".zstd-get"
       fun remove () = File.remove_file encoded
       val (result, encoding) =
-        observe_request url (fn () => HolbuildHttp.get_zstd {url = url, dst = encoded, timeout = timeout})
+        observe_request url (fn () => HolbuildHttp.get_zstd {url = url, dst = encoded, headers = [], timeout = timeout})
         handle e => (remove (); raise e)
     in
       case (result, encoding) of
@@ -409,11 +409,12 @@ fun reads_revalidate () = Option.getOpt (Thread.getLocal revalidating_tag, false
 
 fun revalidating f = with_thread_local revalidating_tag false true f
 
-fun action_get () =
-  if reads_revalidate () then get_status_with_headers NONE ["Cache-Control: no-cache"] else get_status
+fun revalidation_headers revalidate = if revalidate then ["Cache-Control: no-cache"] else []
+
+fun action_get () = get_status_with_headers NONE (revalidation_headers (reads_revalidate ()))
 
 fun head_status_with revalidate url =
-  let val headers = if revalidate then ["Cache-Control: no-cache"] else []
+  let val headers = revalidation_headers revalidate
   in
     if HolbuildRemoteCacheConfig.uses_libcurl () then
       observe_request url (fn () => HolbuildHttp.head {url = url, headers = headers, timeout = stall_timeout_seconds})
@@ -1331,13 +1332,16 @@ fun blob_probe cache sha256 =
 
 (* A node can answer HEAD for a blob its store lost. *)
 fun blob_get_status cache sha256 =
-  let val timeout = blob_stall_timeout cache sha256
+  let
+    val timeout = blob_stall_timeout cache sha256
+    val headers = revalidation_headers (reads_revalidate ())
   in
     send_urls "GET" (cas_urls cache sha256) "" (fn url =>
       if HolbuildRemoteCacheConfig.uses_libcurl () then
-        #1 (observe_request url (fn () => HolbuildHttp.get_zstd {url = url, dst = "/dev/null", timeout = timeout}))
+        #1 (observe_request url (fn () =>
+          HolbuildHttp.get_zstd {url = url, dst = "/dev/null", headers = headers, timeout = timeout}))
       else
-        cli_status timeout ["-H", "Accept-Encoding: zstd", "-o", "/dev/null"] url)
+        cli_status timeout (curl_headers ("Accept-Encoding: zstd" :: headers) @ ["-o", "/dev/null"]) url)
   end
 
 fun blob_served cache sha256 =

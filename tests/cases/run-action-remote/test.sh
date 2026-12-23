@@ -15,7 +15,7 @@ source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  cleanup_pids TERM "${run_pid:-}" "${server_pid:-}" "${coordinator_pid:-}"
+  cleanup_pids TERM "${run_pid:-}" "${server_pid:-}" "${backup_pid:-}" "${coordinator_pid:-}"
   cleanup_temp_dir "$tmpdir" "$1"
 }
 trap 'cleanup "$?"' EXIT
@@ -825,6 +825,31 @@ cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
 run_action repaired-fetch 0 --fetch-only --output marker --output piece --script "$runner/produce-one.sml" hol:bool
 [[ $(line repaired-fetch HOL:boolTheory cached) == "$one" ]]
 cmp "$out/HOL/boolTheory/piece" <(printf one)
+
+main_url=$remote_url main_pid=$server_pid
+backup_root=$tmpdir/backup
+start_remote_cache_server "$backup_root" "$tmpdir/backup-server"
+backup_url=$remote_url backup_pid=$server_pid
+remote_url=$main_url server_pid=$main_pid
+mkdir -p "$backup_root/ac"
+mv "$(ac_file "$one")" "$backup_root/ac/$one_ac"
+cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
+HOLBUILD_REMOTE_CACHE_PREFERRED_URLS=$main_url remote_url=$main_url,$backup_url \
+  run_action repaired-backup 0 --remote-exec "$coordinator" --output marker --output piece \
+    --script "$runner/produce-one.sml" hol:bool
+[[ $(line repaired-backup HOL:boolTheory cached) == "$one" ]]
+[[ $(posts) == "$before" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+mv "$backup_root/ac/$one_ac" "$(ac_file "$one")"
+
+mv "$(ac_file "$one")" "$tmpdir/listed-entry"
+sed "/^blob $one_blob /d" "$tmpdir/listed-entry" > "$(ac_file "$one")"
+run_action unlisted-output 0 --remote-exec "$coordinator" --output marker --output piece \
+  --script "$runner/produce-one.sml" hol:bool
+[[ $(line unlisted-output HOL:boolTheory cached) == "$one" ]]
+[[ $(posts) == "$before" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+mv "$tmpdir/listed-entry" "$(ac_file "$one")"
 
 for damage in missing corrupt; do
   cp "$stale/actions/$one/manifest" "$one_entry"

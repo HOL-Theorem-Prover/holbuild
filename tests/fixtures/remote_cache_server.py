@@ -208,8 +208,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.gate_download(digest)
         status = control / f"cas-get-status-{digest}"
         restored = control / f"cas-then-{digest}"
+        stale_miss = control / f"cas-stale-miss-{digest}"
+        no_cache = "no-cache" in self.headers.get("Cache-Control", "").lower()
         if status.exists():
             code = int(status.read_text())
+        elif stale_miss.exists() and not no_cache:
+            code = 404
         elif restored.exists():
             # A publisher restores the blob after this miss.
             os.replace(restored, root / "cas" / digest)
