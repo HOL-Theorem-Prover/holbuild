@@ -525,6 +525,13 @@ unsaved = fallback(edited, "missing_saved_state", "--session-checkpoints", str(w
 assert unsaved["timings"] == {}, unsaved
 
 if (Path(holdir) / "tools-poly/poly/theory_modules.ML").is_file():
+    # The saved dependency heap predates the modules; save one that loads them.
+    for heap in (cache / "checkpoint-store").glob("probe-deps-*/deps_loaded.save"):
+        shutil.rmtree(heap.parent)
+    manifest.unlink()
+    assert run_full(edited)[-1]["type"] == "outputs"
+    heap_modules, = (cache / "checkpoint-store").glob("probe-deps-*/deps_loaded.save.modules")
+    assert "-Parent-" in heap_modules.read_text()
     modules = cache / "theory-modules"
     kept_modules = work / "kept-modules"
     modules.rename(kept_modules)
