@@ -113,6 +113,10 @@ class CallCoordinator(Coordinator):
         body, = (body for kind, body in self.frames if kind == "candidate")
         return body
 
+    def saved_point(self, spec: str) -> Point:
+        handle, = (body for kind, body in self.frames if kind == "saved")
+        return Point(spec, handle.decode().strip())
+
     def call_pins_to_release(self, call_ids: list[UUID]) -> list[UUID]:
         return []
 
@@ -383,9 +387,7 @@ def check_before_saved(
     call(base, "fail", statement + boundary, "FleetTest.observe")
     assert worker.outcome == "failed", worker.frames
     assert worker.detail is not None and "NO_TAC" in worker.detail, worker.detail
-    saved_before, = (
-        Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved"
-    )
+    saved_before = worker.saved_point(base.spec)
     assert saved_before.field("kind") == "before"
     assert saved_before.field("decl_start") == str(start)
     assert saved_before.field("goals") == "1" and saved_before.field("goal") == ""
@@ -398,7 +400,7 @@ def check_before_saved(
     other = put_blob(remote / "cas", b"~(F)")
     call(base, "find", f"statement={other}\n" + boundary, "FleetTest.describe")
     assert worker.candidate() == "1:¬F".encode(), worker.frames
-    different, = (Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved")
+    different = worker.saved_point(base.spec)
     assert different.field("point") != saved_before.field("point")
 
     call(base, "find", boundary, "FleetTest.describe")
@@ -443,9 +445,11 @@ def check_nearest_context(
     assert "name=call-replay-deps\tstatus=ok" in phases, phases
 
 
-def check_scratch_context(
-    store: Path, family: str, read_input: int, before: int, replay: Callable[[str, str], str],
+def check_staged_input_context(
+    store: Path, family: str, input_receipt: Path, read_input: int, before: int, replay: Callable[[str, str], str],
 ) -> None:
+    captured = input_receipt.read_text().strip()
+    assert captured and not Path(captured).exists(), captured
     contexts = context_files(kept_index(store), store / family)
     assert any(boundary <= read_input for boundary in contexts), contexts
     for boundary, path in contexts.items():
@@ -482,6 +486,25 @@ def check_publication_at_wall_limit(root: Path, worker: CallCoordinator, run: Ca
         worker.on_candidate = lambda: None
         for path in (enable, count, release):
             path.unlink(missing_ok=True)
+
+
+def check_stopped_replay_saves(
+    root: Path, worker: CallCoordinator, base: Point, boundary: str, two_boundaries: str,
+    call: Callable[[Point, str, str | None, int | None], None],
+) -> None:
+    call(base, "until-limit", boundary, 10)
+    assert worker.outcome == "failed" and worker.detail is None, worker.frames
+    assert worker.saved_point(base.spec).generation(Path(os.environ["HOLBUILD_CACHE"])).is_file()
+
+    call(base, "find", two_boundaries, None)
+    assert worker.outcome == "failed" and ("refused", b"changes_state") in worker.frames, worker.frames
+    call(worker.saved_point(base.spec), "find", None, None)
+    assert worker.outcome == "done" and not worker.replayed, worker.frames
+
+    check_publication_at_wall_limit(root, worker, lambda: call(base, "find", boundary, 5))
+    assert worker.outcome == "failed" and worker.detail is None, worker.frames
+    call(worker.saved_point(base.spec), "find", None, None)
+    assert worker.outcome == "done" and not worker.replayed, worker.frames
 
 
 def main(
@@ -653,29 +676,13 @@ def main(
             lambda point, arguments, selector, entry: call(pins, point, arguments, selector=selector, entry=entry),
             worker, base, location(base, f"before {before_changes}"), before_changes, header, cache, remote,
         )
-        call(pins, base, "until-limit", selector=header + location(base, f"before {before_changes}"),
-             wall_s=10, entry="FleetTest.observe")
-        assert worker.outcome == "failed", worker.frames
-        assert worker.detail is None, worker.detail
-        saved_after_limit, = (Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved")
-        assert saved_after_limit.generation(cache).is_file()
-
-        combined = header + location(base, f"before {before_changes}", f"before {before_after}")
-        call(pins, base, "find", selector=combined,
-             entry="FleetTest.observe")
-        assert worker.outcome == "failed" and ("refused", b"changes_state") in worker.frames, worker.frames
-        first_saved, = (Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved")
-        call(pins, first_saved, "find", entry="FleetTest.observe")
-        assert worker.outcome == "done" and not worker.replayed, worker.frames
-
-        check_publication_at_wall_limit(root, worker, lambda: call(
-            pins, base, "find", selector=header + location(base, f"before {before_changes}"),
-            wall_s=5, entry="FleetTest.observe",
-        ))
-        assert worker.outcome == "failed" and worker.detail is None, worker.frames
-        saved_on_limit, = (Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved")
-        call(pins, saved_on_limit, "find", entry="FleetTest.observe")
-        assert worker.outcome == "done" and not worker.replayed, worker.frames
+        check_stopped_replay_saves(
+            root, worker, base, header + location(base, f"before {before_changes}"),
+            header + location(base, f"before {before_changes}", f"before {before_after}"),
+            lambda point, arguments, selector, wall: call(
+                pins, point, arguments, selector=selector, wall_s=wall, entry="FleetTest.observe",
+            ),
+        )
 
         # Skipping proofs leaves the script's initial value intact. The first solver
         # sets it to 100 in its own process, which the second must never observe.
@@ -728,26 +735,22 @@ def main(
 
     scratch = root / "worker-retained-scratch"
     retained_scratch = Point(retained_scratch_spec, (root / "retained-scratch.handles").read_text().splitlines()[0])
-    captured = (root / "retained-scratch.path").read_text().strip()
-    assert captured and not Path(captured).exists(), captured
-    scratch_store = scratch / "checkpoint-store"
     read_input = recall.index(b"val _ = case recall_input")
     with patch.dict(os.environ, HOLBUILD_CACHE=str(scratch)), closing(CallPins(scratch, worker)) as pins:
-        check_scratch_context(scratch_store, retained_scratch.field("family"), read_input, before,
-                              lambda place, outcome: replay_at(pins, retained_scratch, place, outcome))
+        check_staged_input_context(scratch / "checkpoint-store", retained_scratch.field("family"),
+                                   root / "retained-scratch.path", read_input, before,
+                                   lambda place, outcome: replay_at(pins, retained_scratch, place, outcome))
         phases = replay_at(pins, retained, f"before {before}", "done")
         assert "name=call-replay-context\t" not in phases and "name=call-replay-deps\tstatus=ok" in phases, phases
 
     extra = root / "worker-retained-extra"
     retained_extra = Point(retained_extra_spec, (root / "retained-extra.handles").read_text().splitlines()[0])
-    captured = (root / "retained-extra.path").read_text().strip()
-    assert captured and not Path(captured).exists(), captured
     extra_source = (root / "project" / "src" / "ExtraRecallScript.sml").read_bytes()
     with patch.dict(os.environ, HOLBUILD_CACHE=str(extra)), closing(CallPins(extra, worker)) as pins:
-        check_scratch_context(extra / "checkpoint-store", retained_extra.field("family"),
-                              extra_source.index(b"val _ = case recall_input"),
-                              extra_source.index(b"Theorem recall_after:"),
-                              lambda place, outcome: replay_at(pins, retained_extra, place, outcome))
+        check_staged_input_context(extra / "checkpoint-store", retained_extra.field("family"),
+                                   root / "retained-extra.path", extra_source.index(b"val _ = case recall_input"),
+                                   extra_source.index(b"Theorem recall_after:"),
+                                   lambda place, outcome: replay_at(pins, retained_extra, place, outcome))
 
     worker.close()
     check_local_replay(binary, root, locations, (step, hole_result))
