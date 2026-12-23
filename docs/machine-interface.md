@@ -221,6 +221,9 @@ A `verdict` has:
 - `--session-checkpoints DIR` keeps states in `DIR` for the next run. After a failure,
   wait for `failed` before you start it, because states may still be written after the
   `verdict`.
+  A run resumes only from states made with the same `--tool-cache-dir` and
+  `--scratch-input`. A run with `--no-checkpoint-saves`, and without `--probes-may-follow`
+  or `--scan-failures`, resumes only from states made with neither, whatever it has itself.
 - `--probes-may-follow` keeps the states of failed steps and puts their handles in the
   verdict.
 - `--edit-base-sha SHA256` names the script you ran last, to resume from its states.
