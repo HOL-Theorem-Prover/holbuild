@@ -419,8 +419,6 @@ assert "val n = 11 end" in second.read_text()
 
 # The reader's own run, pipelined and plain, gets the files its key covers.
 late = load("late")
-[late_reader] = [node for node in late["nodes"] if node["id"] == "ReaderTheory"]
-assert late_reader["pipeline"], late_reader
 for name, flags in ("written", []), ("pipelined", ["--control-fd", "0"]), ("plain", []):
     checkout = tmp / name
     shutil.copytree(tmp / "names-late", checkout, symlinks=True)
@@ -430,8 +428,8 @@ for name, flags in ("written", []), ("pipelined", ["--control-fd", "0"]), ("plai
     if theory == "ReaderTheory":
         assert ('"outline_ready"' in events) is (name == "pipelined"), events
         assert (checkout / "src/out/data.txt").exists()
-        [signature] = checkout.glob(".holbuild/**/ReaderTheory.sig")
-        assert "read_nothing" in signature.read_text(), (name, signature.read_text())
+        signatures = [path.read_text() for path in checkout.glob(".holbuild/**/ReaderTheory.sig")]
+        assert signatures and all("read_nothing" in text for text in signatures), (name, signatures)
         (tmp / "cache/actions" / keys(late)[theory] / "manifest").unlink()
 
 

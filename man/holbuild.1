@@ -471,7 +471,7 @@ and
 .BR \-\-holdir .
 This option is mutually exclusive with
 .BR \-\-cone\-index .
-Saved builds and probes require the cone's proof timeout certificate unless
+Saved builds and calls require the cone's proof timeout certificate unless
 .B \-\-allow\-cache\-timeout\-discrepancy
 is set.
 Alternatively supply
@@ -574,22 +574,38 @@ outputs have changed, the runner replays the source.
 keeps checked states, saved proof points and their theory modules in DIR.
 Use the same trusted directory when capturing states with
 .B \-\-probes\-may\-follow
-and when resuming an edit or running a probe. The project root and cache
+and when resuming an edit or running a call. The project root and cache
 directory can differ across runs that use the same installed toolchain.
 The package, relative source path, dependency outputs and project object
 paths relative to the project root must match the saved state.
-.BI \-\-probe\-point " HANDLE"
+.BI \-\-call " FILE"
 and
-.BI \-\-probe\-script " FILE"
-must be used together. Run the script in a saved local proof state and
-stream its output to standard error. A mismatched generation is rejected
-before the script runs.
-With
+.BI \-\-results\-fd " N"
+must be used together. Instead of checking the theory, replay its script to the
+locations that the request in
+.I FILE
+names and run a solver there, as
+.B holbuild call
+does. The results go to descriptor
+.IR N ,
+and no events are written. This needs a
 .B \-\-descriptor
+planned with
+.BR \-\-probes\-may\-follow ,
+.B \-\-holdir
 and
-.BR \-\-cone\-index\-dir ,
-the probe uses the saved state without planning or restoring dependencies.
-Edit and probe requests wait for the final outputs of any late parents
+.BR \-\-session\-checkpoints .
+With
+.B \-\-deps\-output\-key
+or
+.BR \-\-cone\-index ,
+the replay starts from saved states without restoring dependencies. If it can't,
+the status is
+.BR fallback ,
+and the same call with
+.B \-\-plan\-deps\-key
+restores them.
+Edit requests wait for the final outputs of any late parents
 before starting HOL.
 The
 .B verdict

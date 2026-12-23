@@ -1695,7 +1695,7 @@ fun write_ahead_preload {load_lines, dir, share, path} =
 
 fun speculative_action make_action root plan keys toolchain_key view key node : Base.theory_action =
   let
-    val action = make_action root plan keys toolchain_key
+    val action : Base.theory_action = make_action root plan keys toolchain_key
                    (ProofSetup.dependency_input_context_key toolchain_key plan keys node) node
     fun load (Base.LoadObject stem) = Base.LoadObject (view_stem view (Base.in_root root stem))
       | load other = other

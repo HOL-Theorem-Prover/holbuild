@@ -66,7 +66,7 @@ fun command name : command =
                    ("--cone-index-dir", Nothing), ("--deps-output-key", Nothing),
                    ("--load-index", Nothing), ("--plan-deps", Nothing),
                    ("--plan-deps-key", Nothing), ("--plan-deps-delta", Nothing),
-                   ("--probe-point", Nothing), ("--probe-script", Nothing)], operands = Nothing}
+                   ("--call", Nothing), ("--results-fd", Nothing)], operands = Nothing}
     | "run-script" =>
         {flags = ["--streams", "--fetch-only", "--generated-inputs"],
          valued = [("--context", Theories), ("--stage", Theories)] @

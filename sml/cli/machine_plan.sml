@@ -8,10 +8,8 @@ structure HolbuildCliMachinePlan : sig
      tables : HolbuildMachinePlanEdit.tables option, delta : delta_output, explicit_targets : bool,
      options : HolbuildToolchain.t -> HolbuildMachinePlanEdit.options} -> string
   (* The theories in the plan whose files planning reads.  An incomplete plan
-     covers only the ones that can run while an extra input is missing.  CHECK
-     raises if the plan reads such a file under another name. *)
-  type generated = {complete : bool, generators : HolbuildGeneratedInputs.generator list,
-                    check : HolbuildBuildPlan.t -> unit}
+     covers only the ones that can run while an extra input is missing. *)
+  type generated = {complete : bool, generators : HolbuildGeneratedInputs.generator list}
   val render : int option -> table_outputs -> string list -> HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
                {options : HolbuildBuildExecProofSetup.build_options, plan : HolbuildBuildPlan.t,
                 keys : (string, string) Binarymap.dict, entry_plan : HolbuildBuildPlan.t option,

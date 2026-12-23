@@ -243,7 +243,8 @@ A `verdict` has:
 | `detail` | a message |
 | `proof_failure` | the failed proof, with the fields above; texts over 256 KiB are cut |
 | `probe_points` | [handles](#probe-points) |
-| `resume_kind` | where it started: `deps`, `failed_prefix`, `context` or `probe` |
+| `proof_source` | `file` and `deps`, which name the checked script in a [call](#calls-without-a-saved-state); null without `--probes-may-follow` |
+| `resume_kind` | where it started: `deps`, `failed_prefix` or `context` |
 | `hol_started_at_ms`, `hol_start_ms`, `replay_ms`, `proof_exec_us`, `required_steps_ms`, `timings` | times; null if HOL didn't run |
 | `run_id` | identifier of the recorded proof-executions block in the log, when one exists |
 | `execution_rows` | the corresponding step timing rows, with `--session-checkpoints` and a `run_id` |
@@ -267,11 +268,8 @@ A `verdict` has:
 - `--descriptor FILE --cone-index PATH --holdir PATH` runs a script in a directory that
   has only the script and its declared inputs. The index comes from an earlier full
   run with `--write-cone-index`.
-- `--probe-point HANDLE --probe-script FILE` runs a script in a saved proof state.
-  Its output goes to standard error, and the verdict names the state in
-  `restored_probe_point`. If the state no longer fits, the status is 4 and the script
-  doesn't run. Give the same `--tool-cache-dir` and `--scratch-input`
-  as before.
+- `--call FILE --results-fd N` runs a [solver](#calls-without-a-saved-state) at places
+  in the script instead of checking it.
 
 With `--control-fd`, you can also send lines to a run, for example `{"type":"cancel"}`.
 `run-script` runs a script in a theory's context and has its own events. `man holbuild`
@@ -438,6 +436,7 @@ The results file is a sequence of frames. Each is a line `TAG LENGTH`, then exac
 | `stale` | the theory was checked again since the scan |
 | `refused NAME` | a theorem before the point failed |
 | `failed WHY` | the function raised an exception, or HOL ended |
+| `fallback KIND WHY` | only from `run-theory`: saved states aren't enough, see [below](#calls-without-a-saved-state) |
 
 If you stop a call, it still writes what it has, for up to two seconds, and the status.
 A second call that uses the same results file fails.
@@ -458,6 +457,36 @@ These options work only for local calls:
   `run-theory --session-checkpoints DIR` saved it.
 - The global option `--holdir PATH` names a toolchain that is ready in the local cache.
   The call then needs no project. Add `--trknl` if that toolchain traces proofs.
+
+### Calls without a saved state
+
+`run-theory` can run a call at places that a checked script has no saved state for. It
+needs no project, build record or cache entry of the build:
+
+```sh
+holbuild run-theory --descriptor FILE --holdir PATH --session-checkpoints DIR \
+  --cone-index-dir CONES --deps-output-key KEY --call request.txt --results-fd 3
+```
+
+The descriptor must come from a plan with `--probes-may-follow`. The request names places
+with `location`, and has no `action` or `attempt`. Its `file` and `deps`, and
+`checked-file` and `checked-deps`, are those of `proof_source` in the verdict of the run
+that checked the script. Give the same `--tool-cache-dir` and `--scratch-input` as in that
+run, and the same environment: a saved state keeps what the script has read from it. The
+call saves no states on the way.
+
+With `--deps-output-key` or `--cone-index`, the run has only the script and its declared
+inputs. If that isn't enough, it writes no results, and the status is `fallback` with
+what is missing:
+
+| `KIND` | Missing |
+|---|---|
+| `cone` | the index of the dependencies, or it doesn't fit, or a parent theory has changed |
+| `state` | a saved state to start from |
+| `replay` | possibly a dependency's file: HOL ended or failed before it reached the place, or a `load` found no file, even if the script handled that |
+
+Then make the same call with `--plan-deps-key KEY` instead, which restores the
+dependencies from the cache.
 
 ## Command records
 
