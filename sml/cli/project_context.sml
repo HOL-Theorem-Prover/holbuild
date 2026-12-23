@@ -87,15 +87,21 @@ fun toolchain_for_command holdir maxheap jobs args =
     effective_toolchain (acquire_toolchain remote_only jobs) (command_kernel args) holdir maxheap
   end
 
-fun call_toolchain holdir maxheap check_running : HolbuildToolchain.t =
+fun call_toolchain kernel_variant holdir maxheap check_running : HolbuildToolchain.t =
   let
-    val _ = reject_holdir holdir
-    val _ = HolbuildManifestUtil.track_checkout_reads ()
-    val resolution = HolbuildProject.standard_resolution
-    val kernel_variant = #kernel_variant resolution
-    val dependency = HolbuildProject.local_hol_dependency check_running resolution (HolbuildProject.discover ())
-    val root = acquire_project_hol (HolbuildHolSharedCache.require_call_runtime check_running)
-                 kernel_variant dependency
+    fun project_root () =
+      let
+        val _ = HolbuildManifestUtil.track_checkout_reads ()
+        val dependency = HolbuildProject.local_hol_dependency check_running
+                           {kernel_variant = kernel_variant} (HolbuildProject.discover ())
+      in
+        acquire_project_hol (HolbuildHolSharedCache.require_call_runtime check_running)
+          kernel_variant dependency
+      end
+    val root =
+      case holdir of
+          SOME path => #physical (HolbuildHolSharedCache.require_ready_holdir check_running path)
+        | NONE => project_root ()
   in
     {holdir = root, maxheap = maxheap, kernel_variant = kernel_variant}
   end
@@ -128,14 +134,30 @@ fun buildhol holdir jobs args =
   let
     val remote_only = ref false
     val restore_only = ref false
-    val flags = HolbuildCliOptions.split_switches
-                  [("--remote-only", remote_only), ("--restore-only", restore_only)] args
+    val archive_id = ref false
+    val archive = ref NONE
+    val archive_out = ref NONE
+    fun read_file name target =
+      HolbuildCliOptions.read_operand (name ^ " requires FILE") (fn path => target := SOME path)
+    fun parse () (name, value, _) =
+      case (name, value) of
+          ("--remote-only", NONE) => HolbuildCliOptions.set_flag remote_only
+        | ("--restore-only", NONE) => HolbuildCliOptions.set_flag restore_only
+        | ("--archive-id", NONE) => HolbuildCliOptions.set_flag archive_id
+        | ("--archive", _) => read_file name archive
+        | ("--archive-out", _) => read_file name archive_out
+        | _ => HolbuildCliOptions.Keep ()
+    val ((), flags) = HolbuildCliOptions.split_options parse () args
     val kernel = parse_kernel_variant "buildhol" flags
     val acquire =
-      if !restore_only then
-        if !remote_only then raise Error "buildhol --restore-only conflicts with --remote-only"
-        else HolbuildHolSharedCache.restore_only_with_kernel
-      else acquire_toolchain (!remote_only) jobs
+      case (!archive_id, !restore_only, !remote_only, !archive, !archive_out) of
+          (true, false, false, NONE, NONE) => HolbuildHolSharedCache.archive_id
+        | (false, true, false, archive, NONE) => HolbuildHolSharedCache.restore_only_with_kernel archive
+        | (false, false, remote_only, NONE, NONE) => acquire_toolchain remote_only jobs
+        | (false, false, remote_only, NONE, SOME path) =>
+            HolbuildHolSharedCache.write_archive path (acquire_toolchain remote_only jobs)
+        | _ => raise Error ("use buildhol with [--remote-only] [--archive-out FILE], " ^
+                            "--restore-only [--archive FILE] or --archive-id")
   in
     print (project_hol_holdir acquire kernel (load_without_holdir holdir) ^ "\n")
   end

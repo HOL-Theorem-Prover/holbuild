@@ -1,0 +1,20 @@
+from typing import BinaryIO
+
+
+def point_fields(point: str) -> dict[str, str]:
+    return dict(field.split("=", 1) for field in point.split("\t")[1:])
+
+
+def read_frames(stream: BinaryIO, *, partial: bool = False) -> list[tuple[str, str]]:
+    seen: list[tuple[str, str]] = []
+    while line := stream.readline():
+        if not line.endswith(b"\n") and partial:
+            break
+        tag, length = line.split()
+        size = int(length)
+        payload = stream.read(size)
+        if len(payload) != size and partial:
+            break
+        assert len(payload) == size, (tag, length, payload)
+        seen.append((tag.decode(), payload.decode()))
+    return seen

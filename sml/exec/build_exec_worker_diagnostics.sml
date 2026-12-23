@@ -138,6 +138,13 @@ fun child_reports_no_space path =
         | lines state (line :: rest) = has_error state line orelse lines (true, false) rest
     in scan ("", (true, false)) end)
 
+fun out_of_store logs text =
+  let val message = "Run out of store"
+  in
+    String.isSubstring message text orelse
+    List.exists (log_contains_with_tail (size message) (fn _ => String.isSubstring message)) logs
+  end
+
 (* What the latest classify_run_failure found behind a memory failure:
    "kernel-oom" (the cgroup's OOM kill count rose), "poly-out-of-store"
    (Poly/ML ran out of store) or "both"; NONE for another failure.  A
@@ -173,9 +180,7 @@ fun classify_run_failure_with_logs (child_failed, signal) stage logs oom_before 
            | NONE => []
        else [])
     val diagnostic = HolbuildStatus.without_source_excerpts msg
-    val out_of_store = String.isSubstring "Run out of store" diagnostic orelse
-                       List.exists (log_contains_with_tail (size "Run out of store")
-                         (fn _ => String.isSubstring "Run out of store")) logs
+    val out_of_store = out_of_store logs diagnostic
     val _ =
       memory_cause :=
         (case (Option.isSome oom_kills, out_of_store) of

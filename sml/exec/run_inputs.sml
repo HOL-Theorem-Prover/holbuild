@@ -15,7 +15,7 @@ datatype t = Blob of string | Output of {key : string, name : string}
 
 fun parse input =
   let
-    fun key value = if HolbuildHash.valid_sha256 value then value
+    fun key value = if HolbuildHash.valid_sha256 value then String.map Char.toLower value
                     else raise Error ("expected a SHA-256 digest: " ^ value)
   in
     case String.fields (fn c => c = #":") input of

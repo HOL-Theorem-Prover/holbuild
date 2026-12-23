@@ -138,3 +138,34 @@ fi
 for i in 1 2 3; do
   require_file "$exit_project/.holbuild/obj/src/Exit${i}Theory.dat"
 done
+
+# Checkpoint maintenance that fails, here because its warning can't be written,
+# ends the build, whether or not a theory depends on the one it ran for.
+exit_checkpoint="$exit_project/.holbuild/checkpoints/parallel_exit/src/Exit1Script.sml.deps/old/deps_loaded.save"
+cat >> "$exit_project/src/Exit1Script.sml" <<SML
+
+val _ = OS.Process.system "mkdir -p $(dirname "$exit_checkpoint") && truncate -s 2G $exit_checkpoint && printf ok > $exit_checkpoint.ok";
+SML
+cat > "$exit_project/src/Exit4Script.sml" <<'SML'
+Theory Exit4
+Ancestors Exit1
+
+Theorem exit4_thm:
+  T
+Proof
+  ACCEPT_TAC TRUTH
+QED
+SML
+for goals in "Exit1Theory Exit2Theory Exit3Theory" "Exit1Theory Exit2Theory Exit3Theory Exit4Theory"; do
+  rm -rf "$exit_project/.holbuild"
+  status=0
+  # shellcheck disable=SC2086
+  (cd "$exit_project" && timeout 60 "$HOLBUILD_BIN" -j3 build --no-cache $goals) \
+    > "$tmpdir/unwritable.log" 2> /dev/full || status=$?
+  require_file "$exit_project/.holbuild/obj/src/Exit1Theory.dat"
+  if [[ $status == 0 || $status == 124 ]]; then
+    echo "expected unwritable checkpoint warnings to fail the build of $goals, not status $status" >&2
+    cat "$tmpdir/unwritable.log" >&2
+    exit 1
+  fi
+done

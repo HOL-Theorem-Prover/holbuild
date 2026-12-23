@@ -210,11 +210,11 @@ fun validate_extra_output_decl node path =
     val context = "holbuild_extra_outputs in " ^ #source_path source
   in
     case HolbuildSourceIndex.extra_output_decl_problem path of
-        SOME problem => raise Error (context ^ " " ^ problem)
+        SOME problem => raise HolbuildProject.Error (context ^ " " ^ problem)
       | NONE =>
       case #kind source of
           HolbuildSourceIndex.TheoryScript => ()
-        | _ => raise Error (context ^ " is only supported for theory-script actions")
+        | _ => raise HolbuildProject.Error (context ^ " is only supported for theory-script actions")
   end
 
 fun extra_output_path ({extra_output_dir, ...} : node) declaration =
@@ -230,7 +230,7 @@ fun validate_extra_output_ownership analysis selected =
           let val path = extra_output_path node declaration
           in
             if HolbuildFileUtil.is_dir path then
-              raise Error ("holbuild_extra_outputs path is a directory: " ^ path)
+              raise HolbuildProject.Error ("holbuild_extra_outputs path is a directory: " ^ path)
             else (path, node)
           end
       in
@@ -241,8 +241,8 @@ fun validate_extra_output_ownership analysis selected =
           NONE => Binarymap.insert(owners, path, owner)
         | SOME existing =>
             if key existing = key owner then owners
-            else raise Error ("extra output has multiple owners: " ^ path ^ " (" ^
-                              logical_name existing ^ " and " ^ logical_name owner ^ ")")
+            else raise HolbuildProject.Error ("extra output has multiple owners: " ^ path ^ " (" ^
+                                             logical_name existing ^ " and " ^ logical_name owner ^ ")")
     val _ = List.foldl insert (Binarymap.mkDict String.compare)
               (List.concat (map outputs selected))
   in
@@ -533,9 +533,9 @@ fun reject_source_uses analysis plan =
       case #uses (deps_of analysis node) of
           [] => ()
         | used :: _ =>
-            raise Error ("unsupported use " ^ used ^ " in " ^
-                         package node ^ ":" ^ relative_path node ^
-                         "; declare a project module and load it instead")
+            raise HolbuildProject.Error ("unsupported use " ^ used ^ " in " ^
+                                         package node ^ ":" ^ relative_path node ^
+                                         "; declare a project module and load it instead")
   in
     List.app check plan
   end
@@ -911,12 +911,12 @@ fun reject_graph_unresolved (graph : resolved_dependency_graph) selected =
             raise HolbuildProject.Error ("unresolved action dependency " ^ name ^ " in " ^
                                         package node ^ ":" ^ relative_path node)
         | {name, reason = ExtractedHoldepMention, ...} :: _ =>
-            raise Error ("unknown theory " ^ name ^ " in " ^
-                         package node ^ ":" ^ relative_path node ^
-                         ": no source in the project, its packages or HOL provides it")
+            raise HolbuildProject.Error ("unknown theory " ^ name ^ " in " ^
+                                         package node ^ ":" ^ relative_path node ^
+                                         ": no source in the project, its packages or HOL provides it")
         | {name, ...} :: _ =>
-            raise Error ("unresolved load " ^ name ^ " in " ^
-                         package node ^ ":" ^ relative_path node)
+            raise HolbuildProject.Error ("unresolved load " ^ name ^ " in " ^
+                                         package node ^ ":" ^ relative_path node)
   in List.app check selected end
 
 fun write_test_dependency_graph (graph : resolved_dependency_graph) =
@@ -1096,10 +1096,19 @@ fun kind_name source = HolbuildSourceIndex.kind_string (#kind source)
 
 val readable = HolbuildFileUtil.readable
 
+fun unavailable_extra_input path =
+  let
+    val exists = HolbuildFileUtil.entry_exists true path
+      handle OS.SysErr (msg, _) => raise Error msg
+  in
+    if exists then raise Error ("cannot read extra dependency: " ^ path)
+    else raise HolbuildProject.Error ("extra dependency not found: " ^ path)
+  end
+
 fun file_hash path =
   if readable path then (HolbuildFileUtil.hash_regular path
                          handle IO.Io {cause, ...} => raise Error (General.exnMessage cause))
-  else raise Error ("extra dependency not found: " ^ path)
+  else unavailable_extra_input path
 
 val is_dir = HolbuildFileUtil.is_dir
 
@@ -1167,7 +1176,7 @@ fun expand_extra_dep_walk base decl : input_expansion =
     in
       if is_dir abs then walked_files_under abs decl
       else if readable abs then {files = [(decl, abs)], dirs = []}
-      else raise Error ("extra dependency not found: " ^ abs)
+      else unavailable_extra_input abs
     end
 
 fun expand_extra_dep base decl = #files (expand_extra_dep_walk base decl)
@@ -1400,7 +1409,7 @@ fun expand_input plan node (label, base, decl) : input_expansion =
             if Path.isAbsolute decl then expand_extra_dep_walk base decl
             else if base = overlay then
               if current then expand_extra_dep_walk base decl
-              else raise Error ("extra dependency not found: " ^ normalize_path (Path.concat(base, decl)))
+              else raise HolbuildProject.Error ("extra dependency not found: " ^ normalize_path (Path.concat(base, decl)))
             else
               let
                 fun existing path =
@@ -1487,10 +1496,11 @@ fun changed_input (plan as {changed_input, ...} : t) =
   then !changed_input
   else
     let
-      fun changed_hash (path, hash) = (file_hash path <> hash handle Error _ => true)
+      fun changed_hash (path, hash) =
+        (file_hash path <> hash handle Error _ => true | HolbuildProject.Error _ => true)
       fun changed_expansion node decl =
         (sort_input_files (#files (expand_input plan node decl)) <> snapshot_input_files plan node decl
-         handle Error _ => true)
+         handle Error _ => true | HolbuildProject.Error _ => true)
       fun first_changed_expansion [] = NONE
         | first_changed_expansion (node :: rest) =
             case List.find (changed_expansion node) (extra_input_decls plan node) of

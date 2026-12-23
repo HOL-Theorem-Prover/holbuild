@@ -34,6 +34,7 @@ __all__ = [
     "EDIT_METRICS",
     "END_EDIT_BUILD",
     "FRAME_CURSOR",
+    "GRANT_CHANNEL",
     "LAST_CLAIM",
     "LEASE_END",
     "LEASE_CURRENT",
@@ -69,6 +70,7 @@ ACTIVE = r.CALL_BATCH_MARK
 COLLECTED = "call-collected"
 CHANNEL = "holbuild_call_results"
 READY_CHANNEL = "holbuild_call_ready"
+GRANT_CHANNEL = "holbuild_call_granted"
 PAGE_SIZE = 16
 TIER = "standard"
 
@@ -159,7 +161,12 @@ COUNT_OPEN = (
 PRODUCER_WAITERS = sa.select(r.batch_id).select_from(_call).where(_active, _pending, _blocked)
 _ready_key = (_rank, r.action_ready, r.batch_id)
 CALLS_READY = (
-    sa.select(_rank.label("rank"), r.action_ready.label("ready_at"), r.batch_id.label("call_id"))
+    sa.select(
+        _rank.label("rank"),
+        r.action_ready.label("ready_at"),
+        r.batch_id.label("call_id"),
+        sa.case((_home, sa.null()), else_=_control).label("control"),
+    )
     .select_from(_call)
     .where(
         _active,
@@ -504,17 +511,21 @@ STORE_SOURCE = (
         )
     )
 )
-CREATE_CARRIER = r.actions.insert().values(
-    batch_id=_id,
-    input_key=sa.bindparam("carrier", type_=r.string),
-    ac_key=sa.bindparam("request_sha", type_=r.string),
-    spec_sha256=sa.bindparam("request_sha", type_=r.string),
-    theory=sa.bindparam("theory", type_=r.string),
-    remaining_deps=1,
-    state="waiting",
-    tier=TIER,
-    ready_at=sa.func.statement_timestamp(),
-    display_timings=_control_write,
+CREATE_CARRIER = (
+    r.actions.insert()
+    .values(
+        batch_id=_id,
+        input_key=sa.bindparam("carrier", type_=r.string),
+        ac_key=sa.bindparam("request_sha", type_=r.string),
+        spec_sha256=sa.bindparam("request_sha", type_=r.string),
+        theory=sa.bindparam("theory", type_=r.string),
+        remaining_deps=1,
+        state="waiting",
+        tier=TIER,
+        ready_at=sa.func.statement_timestamp(),
+        display_timings=_control_write,
+    )
+    .returning(r.action_ready)
 )
 _build_key = sa.bindparam("build_key", type_=r.string)
 _build_spec = sa.bindparam("spec_sha256", type_=r.string)
@@ -554,7 +565,7 @@ SET_CONTROL = (
         display_timings=_control_write,
     )
 )
-REQUEUE = SET_CONTROL.values(ready_at=sa.func.statement_timestamp())
+REQUEUE = SET_CONTROL.values(ready_at=sa.func.statement_timestamp()).returning(r.action_ready)
 LAST_CLAIM = (
     r.actions.update()
     .where(r.action_batch == _id, r.action_key.in_(r.CALL_ACTIONS))
@@ -566,7 +577,7 @@ LAST_CLAIM = (
 PROOF_CLAIM = LAST_CLAIM.values(
     attempts=r.action_attempts + 1,
     worker=sa.bindparam("worker", type_=r.string),
-)
+).returning(sa.func.pg_notify(sa.literal(GRANT_CHANNEL), sa.cast(_id, r.string)))
 _held = (r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
 LEASE_CURRENT = sa.select(r.lease_token).where(*_held).with_for_update()
 LEASE_END = r.leases.delete().where(*_held).returning(r.lease_token)

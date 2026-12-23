@@ -167,7 +167,7 @@ fun child refused () =
     wait ()
   end;
 fun capture refused =
-  (TheoryActions.with_deps_heap_capture store heap (child refused);
+  (TheoryActions.with_deps_heap_capture (SOME store) heap (child refused);
    check "the refused modules' list stayed" (not (exists (heap ^ ".refused")));
    Option.isSome (!TheoryActions.captured_deps_heap));
 fun snapshots () = modules ".heap-snapshot";

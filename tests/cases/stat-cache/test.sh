@@ -63,7 +63,7 @@ fun resolve f path = SOME (f path) handle OS.SysErr _ => NONE;
 val full_path = HolbuildFileUtil.full_paths ();
 val () = List.app (fn path =>
     if resolve full_path path = resolve FS.fullPath path then () else raise Fail ("full path of " ^ path))
-  ["top", "real/plain", "real/filelink", "real/dangling", "real/gone", "gone/plain", "dirlink", "dirlink/plain",
+  ["top", "real/plain", "real/filelink", "real/dangling", "real/gone", "gone/plain", "dirlink", "dirlink/plain", "dirlink/gone",
    "dirlink/..", "dirlink/../plain", "real/./plain", "real/", "/", "", ".", "..", OS.Path.concat (tmp, "dirlink/plain")];
 SML
 )

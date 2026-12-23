@@ -48,7 +48,7 @@ holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol)
 HOLBUILD_PLAN_RECORD=off HOLBUILD_PIPELINE=on python3 - "$HOLBUILD_BIN" "$tmp" "$holdir" <<'PY'
 import hashlib
 import json
-from machine_plan import load_plan
+from machine_plan import load_plan, run_cli, slice_for, staged
 import os
 from pathlib import Path
 import subprocess
@@ -65,12 +65,8 @@ base_path = work / "base.json"
 descriptor = work / "descriptor"
 project = Path.cwd()
 
-def cli(args, *, cwd=project, expected=0, env=None, input_text=None):
-    run = subprocess.run(
-        args, cwd=cwd, capture_output=True, text=True, timeout=120, env=env, input=input_text,
-    )
-    assert run.returncode == expected, (args, run.returncode, run.stdout, run.stderr)
-    return run.stdout
+def cli(args, *, cwd=project, **options):
+    return run_cli(args, cwd, **options)
 
 def plan(*targets, source_dir=None, env=None):
     args = [*planner, *targets] if source_dir is None else [
@@ -78,88 +74,19 @@ def plan(*targets, source_dir=None, env=None):
     ]
     return load_plan(cli(args, env=env))
 
-def slice_for(base, changes):
-    changed = {change["path"] for change in changes}
-    records = {record["key"]: record for record in base["records"]}
-    dirty = set()
-    deps_dirty = set()
-    for key, record in records.items():
-        if any(parent in dirty for parent in record["edges"]):
-            deps_dirty.add(key)
-            dirty.add(key)
-        if record["facts"] and record["facts"]["file"]["path"] in changed:
-            dirty.add(key)
-
-    nodes = [node for node in base["nodes"] if node["key"] in dirty]
-    boundary = {}
-    libraries = set()
-    def add_ancestors(key):
-        if key in boundary and "edges" in boundary[key]:
-            return
-        record = records[key]
-        if key not in dirty:
-            boundary[key] = {name: record[name] for name in ("key", "input_key", "edges")}
-        for parent in record["edges"]:
-            add_ancestors(parent)
-
-    for key in dirty:
-        for parent in records[key]["edges"]:
-            if parent not in dirty:
-                boundary[parent] = {name: records[parent][name] for name in ("key", "input_key")}
-    for node in nodes:
-        libraries.update(node["libraries"])
-        if node["key"] in deps_dirty:
-            for parent in records[node["key"]]["edges"]:
-                add_ancestors(parent)
-
-    dirty_rows = [record for key, record in records.items() if key in dirty]
-    boundary_rows = list(boundary.values())
-    source_index = {row["key"]: index for index, row in enumerate(boundary_rows + dirty_rows)}
-    for row in boundary_rows:
-        if "edges" in row:
-            row["edges"] = [source_index[key] for key in row["edges"]]
-
-    return dict(
-        api_version=base["api_version"], minimum_version=base["minimum_version"], request=base["request"],
-        toolchain=base["toolchain"], changes=changes, nodes=nodes,
-        load_index_key=base["load_index_key"], plan_deps_key=base["plan_deps_key"],
-        pipeline_switch=base["pipeline_switch"],
-        slice_compatible=base["slice_compatible"],
-        config_environment=base["config_environment"],
-        records=dirty_rows,
-        boundary=boundary_rows,
-        libraries=[{name: records[key][name] for name in ("key", "self_input_key")} for key in libraries - dirty],
-        guards=[guard for guard in base["guards"] if guard["path"] in changed],
-        entry_sources=[row for row in base["entry_sources"] if row["file"]["path"] in changed],
-    )
-
 def incremental(base, changes, *targets, env=None, ensure_ascii=True, stdin=False, table_flags=()):
     sparse = project / "sparse"
     sparse.mkdir(exist_ok=True)
     base_slice = slice_for(base, changes)
     payload = json.dumps(base_slice, ensure_ascii=ensure_ascii)
     base_path.write_text(payload, encoding="utf-8")
-    paths = []
-    for change in changes:
-        path = Path(change["path"])
-        if not path.is_absolute() and (path.is_symlink() or path.is_file()):
-            dest = sparse / path
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if path.is_symlink():
-                dest.symlink_to(path.resolve())
-            else:
-                dest.write_bytes(path.read_bytes())
-            paths.append(dest)
-    try:
+    with staged(project, sparse, [change["path"] for change in changes]):
         path = "/dev/stdin" if stdin else str(base_path)
         result = cli(
             [*planner, "--base-slice", path, *table_flags, *targets], cwd=sparse, env=env,
             input_text=payload if stdin else None,
         )
         return json.loads(result), base_slice
-    finally:
-        for path in paths:
-            path.unlink()
 
 def edited(*paths):
     return [dict(path=path, kind="modified") for path in paths]
@@ -676,8 +603,12 @@ for i in range(300):
 (wide / "linked").symlink_to(Path(holdir) / "examples/finite-test-set", target_is_directory=True)
 
 
+def wide_plan(*args):
+    return load_plan(cli([*planner, *args], cwd=wide))
+
+
 def wide_nodes(*targets):
-    return by_name(load_plan(cli([*planner, *targets], cwd=wide)))
+    return by_name(wide_plan(*targets))
 
 
 def closure_facts(node):
@@ -686,7 +617,17 @@ def closure_facts(node):
     return [node[name] for name in names], keys
 
 
-nodes = wide_nodes()
+plan = wide_plan()
+nodes = by_name(plan)
+index = plan["load_index"]
+modules, owners = dict(index["modules"]), [row for _, row in index["owners"]]
+for i in range(300):
+    assert f"\x01src/T{i}Script.sml\x01" in "".join(owners) and f"T{i}Theory" in modules, i
+index_file = work / "wide-index"
+written = wide_plan("--load-index-out", str(index_file))
+assert written["load_index"] is None
+assert written["load_index_key"] == index["key"] == hashlib.sha256(index_file.read_bytes()).hexdigest()
+assert wide_plan("--jobs", "1")["load_index"] == wide_plan("--jobs", "8")["load_index"] == index
 assert "\x01$HOLDIR/examples/finite-test-set/finite_test_setScript.sml\x01" in nodes["finite_test_setTheory"]["descriptor"]
 for name in list(nodes)[256::20]:
     assert nodes[name]["libraries"] and closure_facts(nodes[name]) == closure_facts(wide_nodes(name)[name]), name

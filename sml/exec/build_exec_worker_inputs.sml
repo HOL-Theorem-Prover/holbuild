@@ -883,8 +883,6 @@ fun resident_manifests root (spec : spec_deps) (lookups : (string -> Resident.th
       else NONE
   end
 
-(* Removes what an entry of the action root's records stands for, and the
-   directories that leaves empty, which a cold root wouldn't have. *)
 (* The files an entry of the action root's records stands for, its extra
    outputs aside. *)
 fun resident_files (path, entry) =
@@ -897,19 +895,26 @@ fun resident_files (path, entry) =
       | _ => List.concat (map (fn suffix => objects (path ^ suffix)) theory_suffixes)
   end
 
-fun remove_resident root (entry as (_, kind)) =
+fun remove_residents root entries =
   let
-    fun remove_empty dir =
-      if dir = root orelse not (String.isPrefix (root ^ "/") dir) then ()
-      else (OS.FileSys.rmDir dir; remove_empty (OS.Path.dir dir)) handle OS.SysErr _ => ()
-    fun remove path = (Base.remove_file path; remove_empty (OS.Path.dir path))
+    val files = map resident_files entries
+    fun add_dir dir seen =
+      if not (String.isPrefix (root ^ "/") dir) orelse Binaryset.member (seen, dir) then seen
+      else add_dir (OS.Path.dir dir) (Binaryset.add (seen, dir))
+    fun add_parent (path, seen) = add_dir (OS.Path.dir path) seen
+    val dirs = List.foldl (fn (paths, seen) => List.foldl add_parent seen paths)
+                          (Binaryset.empty String.compare) files
+    fun extra_key (_, Resident.Theory {key, ...}) = SOME key
+      | extra_key (_, Resident.Scratch key) = SOME key
+      | extra_key _ = NONE
+    val keys = Binaryset.addList (Binaryset.empty String.compare, List.mapPartial extra_key entries)
+    fun remove_empty dir = OS.FileSys.rmDir dir handle OS.SysErr _ => ()
     fun remove_extra key = Base.remove_tree (Base.in_root root (OS.Path.concat (".holbuild/action-extra", key)))
   in
-    List.app remove (resident_files entry);
-    case kind of
-        Resident.Theory {key, ...} => remove_extra key
-      | Resident.Scratch key => remove_extra key
-      | _ => ()
+    Scheduling.transfer_all (List.app Base.remove_file) files;
+    (* Once unlinks finish, reverse path order puts descendants before parents. *)
+    List.app remove_empty (rev (Binaryset.listItems dirs));
+    List.app remove_extra (Binaryset.listItems keys)
   end
 
 (* Step 3: the caller's files, given as {hash, dst}, the spec's libraries
@@ -1035,9 +1040,9 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
       let val remapped = Base.hfs_remapped_path path
       in present (List.concat (map (fn suffix => [path ^ suffix, remapped ^ suffix]) [".sig", ".sml", ".dat", ".ui", ".uo"]))
       end
-    fun remove_old {stem, ...} =
-      let val path = Base.in_root root stem
-      in Option.app (fn entry => remove_resident root (path, entry)) (Resident.find resident path) end
+    fun remove_old paths =
+      remove_residents root (List.mapPartial
+        (fn path => Option.map (fn entry => (path, entry)) (Resident.find resident path)) paths)
     fun install hint local_only {target, stem, key} =
       let
         val path = Base.in_root root stem
@@ -1130,7 +1135,7 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
       in
         hydrate_count "hydinstn" (length stale);
         hydrate_step "hydinst" (fn () =>
-          (List.app (restorable remove_old) stale;
+          (remove_old (map (Base.in_root root o #stem) stale);
            restorable_all (restore_local_then_remote install_remote_miss_width (install hint)) stale))
       end
     (* The dependencies whose .dat doesn't fit their parents', from the records. *)
@@ -1233,9 +1238,8 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
       in
         hydrate_count "hydlightn" (length stale);
         hydrate_step "hydforget" (fn () =>
-          List.app (fn dep as {stem, ...} =>
-                      (restorable remove_old dep; Resident.forget resident (Base.in_root root stem)))
-                   stale);
+          let val paths = map (Base.in_root root o #stem) stale
+          in remove_old paths; List.app (Resident.forget resident) paths end);
         if eager then
           (hydrate_step "hydlight" walk_records;
            if !unknown then (NONE, !hints)
@@ -1261,7 +1265,7 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
         val pruned = ref 0
       in
         hydrate_step "hydprune" (fn () =>
-          (Resident.prune resident (fn entry => (pruned := !pruned + 1; remove_resident root entry));
+          (Resident.prune resident (fn entries => (remove_residents root entries; pruned := length entries));
            (* Extra outputs lie under their theory's key, so a directory there
               for no recorded key (an early cutoff restores the action's own
               under its earlier key) is nobody's. *)
@@ -1316,7 +1320,7 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
           Binaryset.member (claimed, path) orelse Binaryset.member (above, path) orelse
           List.exists (fn dir => Binaryset.member (claimed, dir)) (dirs path)
       in
-        Resident.prune_where resident (List.exists conflicts o resident_files) (remove_resident root)
+        Resident.prune_where resident (List.exists conflicts o resident_files) (remove_residents root)
       end
     fun install_deps reads hints =
       let
@@ -1359,12 +1363,13 @@ fun hydrate_spec_deps_from trace cache_stats fetch_blob remote root resident scr
        Resident.want_all resident
          (map #dst files @ map (fn {stem, suffix, ...} => Base.in_root root (stem ^ suffix)) (#libs spec) @
           map (Base.in_root root o #stem) (#deps spec));
-       List.app (fn (stem, key) =>
-                   let val path = Base.in_root root stem
-                   in remove_resident root (path, getOpt (Resident.find resident path, Resident.Scratch key));
-                      Resident.put resident path (Resident.Scratch key)
-                   end)
-                scratch));
+       let
+         val paths = map (fn (stem, key) => (Base.in_root root stem, key)) scratch
+         fun old (path, key) = (path, getOpt (Resident.find resident path, Resident.Scratch key))
+       in
+         remove_residents root (map old paths);
+         List.app (fn (path, key) => Resident.put resident path (Resident.Scratch key)) paths
+       end));
     if light then hydrate_step "hydconflict" clear_conflicts else prune ();
     write_files ();
     let
