@@ -182,7 +182,7 @@ def test_a_lease_the_process_itself_holds_is_not_a_hol_child(tmp_path: Path) -> 
 
 def test_process_tree_sums_only_anonymous_rss(monkeypatch: pytest.MonkeyPatch) -> None:
     children = {1: [2], 2: [3, 4], 3: [], 4: []}
-    monkeypatch.setattr(telemetry_module, "child_pids", children.__getitem__)
+    monkeypatch.setattr(telemetry_module, "child_pids", lambda pid, *, strict: children[pid])
 
     def status(path: str, **_: object) -> io.StringIO:
         pid = int(path.split("/")[2])
@@ -192,6 +192,38 @@ def test_process_tree_sums_only_anonymous_rss(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(telemetry_module, "open", status, raising=False)
     assert telemetry_module.process_tree_anon_kib(telemetry_module.process_tree_pids(1), 7200) == (7200, ("proc-3", 3, 3600))
+
+
+@pytest.mark.parametrize(("fault", "expected"), [("zombie", 256), ("reaped", 256), ("denied", "unreadable")])
+def test_starting_tree_omits_exited_descendants_but_rejects_unreadable_branches(
+    monkeypatch: pytest.MonkeyPatch, fault: str, expected: int | str,
+) -> None:
+    def tasks(path: str) -> list[str]:
+        pid = path.split("/")[2]
+        if pid == "2" and fault == "reaped":
+            raise FileNotFoundError(path)
+        return [pid]
+
+    def proc(path: str, mode: str = "r", **_options: str) -> io.StringIO | io.BytesIO:
+        if path == "/proc/1/task/1/children":
+            return io.StringIO("2")
+        if path == "/proc/2/task/2/children":
+            if fault == "denied":
+                raise PermissionError(path)
+            return io.StringIO("")
+        if path == "/proc/1/status":
+            return io.StringIO("Name:\troot\nRssAnon:\t256 kB\n")
+        if path == "/proc/2/status" and fault == "zombie":
+            return io.StringIO("Name:\tzombie\n")
+        if path == "/proc/2/stat" and fault == "zombie":
+            assert mode == "rb"
+            return io.BytesIO(b"2 (zombie) Z")
+        raise FileNotFoundError(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(telemetry_module.os, "listdir", tasks)
+        patch.setattr(telemetry_module, "open", proc, raising=False)
+        assert telemetry_module._starting_anon_kib(1) == expected
 
 
 # In vfork mode, the FIFO blocks the child before execve in its parent's memory.
@@ -336,9 +368,11 @@ def test_final_check_memory_decision_logs_recent_jobs_after_unlock(
     root = os.getpid()
     with subprocess.Popen([sys.executable, "-c", "pass"]) as exited:
         assert exited.wait() == 0
+    live_child = max(root, exited.pid) + 1
     hold(f"lease-{root:X}-0", 3 * GIB, 1)
     hold(f"lease-{exited.pid:X}-0", 3 * GIB, 2)
     hold(f"lease-{root:X}-1", 3 * GIB, 30)
+    hold(f"lease-{root:X}-2", 3 * GIB, 8)
     hold("lease-preparation-0", 3 * GIB, 3)
     hold("lease-invalid-0", 3 * GIB, 4)
     hold("pending-start-no-pid", 0, 5)
@@ -346,15 +380,16 @@ def test_final_check_memory_decision_logs_recent_jobs_after_unlock(
     hold("pending-start-old", root + 100_000, 31)
     hold("pending-start-unreadable", root + 200_000, 7)
 
-    def tree(pid: int) -> set[int]:
+    def tree(pid: int, *, strict: bool) -> set[int]:
+        assert strict
         with (host.dir / "lock").open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return {root, root + 1} if pid == root else {pid}
+        return {root, live_child} if pid == root else {pid}
 
     def sample(pid: int) -> tuple[str, int] | None:
         if pid == root + 200_000:
             raise PermissionError
-        if pid in (root, root + 1, root + 100_000):
+        if pid in (root, live_child, root + 100_000):
             return "private-process-name", 256
         return None
 
@@ -375,8 +410,11 @@ def test_final_check_memory_decision_logs_recent_jobs_after_unlock(
     prefix, data = line.split(" ", 1)
     assert prefix == "holbuild-check-start-memory-v1"
     record = json.loads(data)
-    assert sorted(record.pop("jobs"), key=lambda job: job["age_seconds"]) == [
-        {"kind": "lease", "age_seconds": 1, "charge_bytes": 3 * GIB, "anon_kib": 512},
+    jobs = {job["age_seconds"]: job for job in record.pop("jobs")}
+    shared_leases = [jobs.pop(1), jobs.pop(8)]
+    assert {job["anon_kib"] for job in shared_leases} == {512, "shared_tree"}
+    assert all(job["kind"] == "lease" and job["charge_bytes"] == 3 * GIB for job in shared_leases)
+    assert sorted(jobs.values(), key=lambda job: job["age_seconds"]) == [
         {"kind": "lease", "age_seconds": 2, "charge_bytes": 3 * GIB, "anon_kib": "exited"},
         {"kind": "pending", "age_seconds": 5, "charge_bytes": 3 * GIB, "anon_kib": "no_pid"},
         {"kind": "pending", "age_seconds": 7, "charge_bytes": 3 * GIB, "anon_kib": "unreadable"},
@@ -387,7 +425,7 @@ def test_final_check_memory_decision_logs_recent_jobs_after_unlock(
         "caller": "repeat_check",
         "decision": refusal or "pass",
         "available_bytes": available_gib * GIB,
-        "starting_bytes": 21 * GIB,
+        "starting_bytes": 24 * GIB,
     }
 
 

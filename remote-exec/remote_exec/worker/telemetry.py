@@ -289,6 +289,7 @@ def legacy_preparation_wait(version: str, cooperate_dir: str | None, drain: life
 
 _CheckCaller = Literal["repeat_check", "call"]
 _StartingKind = Literal["lease", "pending"]
+_StartingAnon = int | Literal["no_pid", "exited", "unreadable", "shared_tree"]
 
 
 @dataclass(frozen=True)
@@ -304,7 +305,7 @@ class _StartingMemory:
     kind: _StartingKind
     age_seconds: float
     charge_bytes: int
-    anon_kib: int | Literal["no_pid", "exited", "unreadable"]
+    anon_kib: _StartingAnon
 
 
 @dataclass(frozen=True)
@@ -600,18 +601,29 @@ class ExecSpans:
             self.before_hol += seconds
 
 
-def child_tasks(pid: int) -> list[tuple[int, int]]:
+def child_tasks(pid: int, *, strict: bool = False) -> list[tuple[int, int]]:
     """``(thread, child)`` for each child of process ``pid`` and the thread that created it, none once it's gone."""
     children: list[tuple[int, int]] = []
-    with contextlib.suppress(OSError):
-        for task in os.listdir(f"/proc/{pid}/task"):
-            with contextlib.suppress(OSError), open(f"/proc/{pid}/task/{task}/children") as file:
+    directory = f"/proc/{pid}/task"
+    try:
+        tasks = os.listdir(directory)
+    except OSError as error:
+        if strict and (not isinstance(error, (FileNotFoundError, ProcessLookupError)) or not _process_exited(pid)):
+            raise
+        return children
+    for task in tasks:
+        thread = f"{directory}/{task}"
+        try:
+            with open(f"{thread}/children") as file:
                 children += [(int(task), int(child)) for child in file.read().split()]
+        except OSError as error:
+            if strict and (not isinstance(error, (FileNotFoundError, ProcessLookupError)) or os.path.exists(thread)):
+                raise
     return children
 
 
-def child_pids(pid: int) -> list[int]:
-    return [child for _, child in child_tasks(pid)]
+def child_pids(pid: int, *, strict: bool = False) -> list[int]:
+    return [child for _, child in child_tasks(pid, strict=strict)]
 
 
 def process_anon_kib(pid: int) -> tuple[str, int] | None:
@@ -626,7 +638,7 @@ def process_anon_kib(pid: int) -> tuple[str, int] | None:
     return None
 
 
-def process_tree_pids(pid: int) -> set[int]:
+def process_tree_pids(pid: int, *, strict: bool = False) -> set[int]:
     pending = [pid]
     seen: set[int] = set()
     while pending:
@@ -634,7 +646,7 @@ def process_tree_pids(pid: int) -> set[int]:
         if current in seen:
             continue
         seen.add(current)
-        pending += child_pids(current)
+        pending += child_pids(current, strict=strict)
     return seen
 
 
@@ -652,6 +664,13 @@ def proc_stat_fields(path: str) -> list[bytes]:
     with open(path, "rb") as file:
         data = file.read()
     return data[data.rindex(b")") + 2:].split()
+
+
+def _process_exited(pid: int) -> bool:
+    try:
+        return proc_stat_fields(f"/proc/{pid}/stat")[0] in (b"Z", b"X")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
 
 
 # Zombies can retain PF_FORKNOEXEC after giving up their memory.
@@ -715,33 +734,43 @@ def sum_anon_kib(
     return total, largest
 
 
-def _starting_anon_kib(pid: int) -> int | Literal["no_pid", "exited", "unreadable"]:
+def _starting_anon_kib(pid: int) -> _StartingAnon:
     if pid == 0:
         return "no_pid"
     try:
-        pids = process_tree_pids(pid)
-        samples = {child: process_anon_kib(child) for child in pids}
-        if samples[pid] is None and proc_stat_fields(f"/proc/{pid}/stat")[0] in (b"Z", b"X"):
-            return "exited"
-        if None not in samples.values():
-            return sum_anon_kib(pids, samples.__getitem__)[0]
-    except (FileNotFoundError, ProcessLookupError):
-        return "exited"
+        pids = process_tree_pids(pid, strict=True)
+        root = process_anon_kib(pid)
+        if root is None:
+            return "exited" if _process_exited(pid) else "unreadable"
+        samples = {pid: root}
+        for child in pids - {pid}:
+            sample = process_anon_kib(child)
+            if sample is not None:
+                samples[child] = sample
+            elif not _process_exited(child):
+                return "unreadable"
+        return sum_anon_kib(set(samples), samples.__getitem__)[0]
     except (OSError, ValueError, IndexError):
-        pass
-    return "unreadable"
+        return "unreadable"
 
 
 def _log_check_start_memory(
     attempt: str, caller: _CheckCaller, admission: _CheckAdmission, jobs: list[_StartingJob],
 ) -> None:
+    sampled: set[int] = set()
+    memory: list[_StartingMemory] = []
+    for job in jobs:
+        anon_kib = "shared_tree" if job.pid in sampled else _starting_anon_kib(job.pid)
+        if job.pid:
+            sampled.add(job.pid)
+        memory.append(_StartingMemory(job.kind, round(job.age, 3), job.charge_bytes, anon_kib))
     record = _CheckStartMemory(
         attempt,
         caller,
         admission.decision,
         admission.available_bytes,
         admission.starting_bytes,
-        [_StartingMemory(job.kind, round(job.age, 3), job.charge_bytes, _starting_anon_kib(job.pid)) for job in jobs],
+        memory,
     )
     line = "holbuild-check-start-memory-v1 " + json.dumps(record, default=vars, separators=(",", ":")) + "\n"
     with contextlib.suppress(OSError):
