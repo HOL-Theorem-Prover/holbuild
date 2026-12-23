@@ -63,9 +63,7 @@ fun parse (tc : HolbuildToolchain.t) args =
     fun once flag r value =
       if isSome (!r) then raise Error ("run-action takes one " ^ flag) else r := SOME value
     fun set_toolchain_exact text =
-      if HolbuildHash.valid_sha256 text andalso String.map Char.toLower text = text
-      then once "--toolchain-exact" toolchain_exact text
-      else raise Error "run-action: --toolchain-exact requires a lowercase SHA-256"
+      once "--toolchain-exact" toolchain_exact (Options.lowercase_sha256 "run-action: --toolchain-exact" text)
     fun timeout_option text =
       let
         val value = if String.isPrefix "timeout=" text then String.extract (text, size "timeout=", NONE) else ""

@@ -130,7 +130,7 @@ are always there. The others appear only if they differ from the default.
 | `no-checkpoint-saves=true` | use them, but save and publish none |
 | `force=true` | run even if the result is cached |
 | `trace-steps=true` | `force`, and trace the proof steps |
-| `check-only=true` | run the theory for its result only, and export and publish nothing |
+| `check-only=true` | run the theory for its result only, and export nothing; if it is also marked and fails, its state before the failure can be published |
 | `probes-may-follow=true` | [mark the build](machine-interface.md#probe-points) |
 | `scan-failures=SECONDS` | [go on after a failure](proofs.md#finding-more-than-one-failure) |
 | `goal-differences=true` | how to print goals |
@@ -145,7 +145,7 @@ know.
 
 ## Runs
 
-A run is a script executed with a theory loaded, as
+A run is a script executed for a theory, which the script loads itself, as
 [`run-action`](remote-builds.md#running-a-script-on-workers) does.
 `run-action --export-only` writes and uploads the specs, and prints a line for each
 target:
@@ -172,17 +172,17 @@ support=<path>@<sha256>
 run-input=<sha256, or run_key:output>
 load=<library>@<input_key>
 output=<name>
-stage=<name>
+stage=<theory>@<input_key>
 streams=true
 ```
 
-- The context is `HOL:<name>` for a theory of HOL, and a library of HOL is just
-  `load=<name>`. They need no key, because `toolchain` covers them.
+- The context or a `stage` is `HOL:<name>` for a theory of HOL, and a library of HOL
+  is just `load=<name>`. They need no key, because `toolchain` covers them.
 - `toolchain-exact` and `streams` appear only with those options, and
   `context-input-layout` only if the context has extra inputs.
 - `support` and `output` lines are sorted. `run-input` and `load` lines are in the
   order given.
-- A `stage` that isn't available appears as `stage-omitted=<name>`.
+- A `stage` that isn't available appears as `stage-omitted=<theory>`, without a key.
 - The time limit isn't part of the key.
 
 Runs that holbuild makes for its own fingerprint checks and probes have further
@@ -242,12 +242,14 @@ A run with `streams` has no entry. Its result names a file in the cache instead:
 ```text
 holbuild-run-streams-v1
 run-key=<run_key>
-status=<exit N, timeout or queued-timeout>
+status=<exit N, or timeout>
 stdout=<sha256>
 stderr=<sha256>
 ```
 
-It can also have the worker's paths, as `root=<path>` and `holdir=<path>`.
+It can also have the worker's paths, as `root=<path>` and `holdir=<path>`. A run that
+timed out before it started has no such file; `run-action` then writes
+`queued-timeout` to `STATUS` itself.
 
 ## exec-action
 
