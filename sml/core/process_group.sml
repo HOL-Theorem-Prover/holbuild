@@ -3,7 +3,11 @@ struct
 
 exception Error of string
 
-type child_process = (TextIO.instream, unit) Unix.proc
+(* pipe: the read end of the child's stdout and the /dev/null that replaces it,
+   until reap_status closes both. *)
+type child_pipe = {read : Posix.IO.file_desc, null : Posix.IO.file_desc}
+type child_process = {pid : Posix.Process.pid, output : TextIO.instream,
+                      pipe : child_pipe option ref, status : OS.Process.status option ref}
 (* owner: the thread that launched the child, so a scheduler can stop the
    children of one piece of work (kill_thread_children).  reaped: set, under
    the registry lock, once the child is reaped; nothing signals it after,
@@ -61,7 +65,7 @@ fun register_child_group_checked token launch =
         let
           val _ = require_uncancelled_locked
             (case token of NONE => current_cancellation_token () | SOME _ => token)
-          (* Unix.execute briefly owns pipe ends that must not leak through
+          (* spawn_child briefly owns pipe ends that must not leak through
              another concurrent fork/exec.  Serialize only this short launch
              window, then release the registry lock while the child runs. *)
           val process = HolbuildSpawn.with_launch_lock launch
@@ -81,7 +85,8 @@ fun unregister_child_group id =
 
 fun active_child_group_snapshot () = with_active_child_lock (fn () => !active_child_groups)
 
-fun kill_child signal process = Unix.kill (process, signal) handle OS.SysErr _ => ()
+fun kill_child signal ({pid, ...} : child_process) =
+  Posix.Process.kill (Posix.Process.K_PROC pid, signal) handle OS.SysErr _ => ()
 
 fun kill_process_forcefully process =
   (kill_child Posix.Signal.term process;
@@ -131,10 +136,18 @@ fun pid_text pid = LargeInt.toString (SysWord.toLargeInt (Posix.Process.pidToWor
    are absent.  POSIX::setsid reports failure as -1, which is truthy in Perl,
    hence the explicit comparison. *)
 
+(* Starting a shell for `command -v` costs over 10 ms.  As there, an empty PATH
+   entry is the current directory. *)
 fun have_command name =
-  OS.Process.isSuccess
-    (OS.Process.system ("command -v " ^ HolbuildHash.quote name ^ " >/dev/null 2>&1"))
-  handle _ => false
+  let
+    fun executable dir =
+      let val file = OS.Path.concat (dir, name)
+      in OS.FileSys.access (file, [OS.FileSys.A_EXEC]) andalso not (OS.FileSys.isDir file) end
+      handle OS.SysErr _ => false
+  in
+    List.exists executable
+      (String.fields (fn c => c = #":") (Option.getOpt (OS.Process.getEnv "PATH", "/usr/bin:/bin")))
+  end
 
 (* Probes are deterministic, so a racing second probe is harmless. *)
 fun probed probe =
@@ -148,11 +161,12 @@ fun probed probe =
   end
 
 val perl_session_leader =
-  "perl -MPOSIX -e 'POSIX::setsid() != -1 or die \"setsid: $!\\n\"; " ^
-  "exec(\"/bin/sh\", \"-c\", $ARGV[0]) or die \"exec: $!\\n\"' --"
+  ("perl", ["-MPOSIX", "-e",
+            "POSIX::setsid() != -1 or die \"setsid: $!\\n\"; " ^
+            "exec(\"/bin/sh\", \"-c\", $ARGV[0]) or die \"exec: $!\\n\"", "--"])
 
 val session_leader = probed (fn () =>
-  if have_command "setsid" then "setsid /bin/sh -c"
+  if have_command "setsid" then ("setsid", ["/bin/sh", "-c"])
   else if have_command "perl" then perl_session_leader
   else raise Error ("cannot start a process-group leader: neither setsid " ^
                     "nor perl is available on PATH"))
@@ -218,9 +232,11 @@ fun parent_watch_script parent_pid mutation_lease script =
       "trap 'holbuild_status=$?; kill \"$holbuild_parent_watch\" 2>/dev/null; exit $holbuild_status' EXIT",
       script])
 
+fun output_of ({output, ...} : child_process) = output
+
 fun consume_child_output process output =
   let
-    val input = Unix.textInstreamOf process
+    val input = output_of process
     fun loop () =
       let val text = TextIO.input input
       in if text = "" then () else (output text; loop ()) end
@@ -235,17 +251,72 @@ fun copy_child_stdout process =
       handle e => (Mutex.unlock child_output_mutex; raise e)
   in consume_child_output process output end
 
-fun launch_shell parent_pid mutation_lease script : child_process =
+fun close_on_exec fd = Posix.IO.setfd (fd, Posix.IO.FD.cloexec)
+
+(* Runs script in program's shell, with its stdout on a pipe.  Called with the
+   launch lock held.  /dev/null is opened here so that reaping the child needs
+   no new descriptor, which the process may not have by then. *)
+fun spawn_child (program, args) script : child_process =
   let
-    (* Poly/ML implements Unix.execute in the runtime so the child reaches
-       execve without returning to SML or allocating in a post-fork heap.
-       The session leader makes the eventual shell its process-group leader. *)
-    val grouped =
-      "exec " ^ session_leader () ^ " " ^
-      HolbuildHash.quote (parent_watch_script parent_pid mutation_lease script)
+    fun fail (reason, error) = raise OS.SysErr ("failed to start " ^ program ^ reason, error)
+    fun start () =
+      let
+        val null = Posix.FileSys.openf ("/dev/null", Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
+        val {infd, outfd} = Posix.IO.pipe () handle e => (Posix.IO.close null; raise e)
+        val pid =
+          (List.app close_on_exec [null, infd, outfd];
+           HolbuildSpawn.spawn []
+             {program = program, args = args @ ["exec </dev/null\n" ^ script],
+              stderr = HolbuildSpawn.Inherit} outfd)
+          handle e => (List.app Posix.IO.close [null, infd, outfd]; raise e)
+        val _ = Posix.IO.close outfd
+      in
+        if isSome pid then () else List.app Posix.IO.close [null, infd];
+        (pid, {read = infd, null = null})
+      end
   in
-    Unix.execute ("/bin/sh", ["-c", grouped])
+    case start () handle OS.SysErr (reason, error) => fail (": " ^ reason, error) of
+        (NONE, _) => fail ("", NONE)
+      | (SOME pid, pipe as {read, ...}) =>
+          {pid = pid, pipe = ref (SOME pipe), status = ref NONE,
+           output = TextIO.mkInstream (TextIO.StreamIO.mkInstream
+             (Posix.IO.mkTextReader {fd = read, name = "child stdout", initBlkMode = true}, ""))}
   end
+
+(* The session leader makes the eventual shell its process-group leader. *)
+fun launch_shell parent_pid mutation_lease script =
+  spawn_child (session_leader ()) (parent_watch_script parent_pid mutation_lease script)
+
+(* The inverse of Posix.Process.fromStatus, as in Poly/ML's Unix structure.
+   The Basis library has none. *)
+val os_specific : int * (int * int) -> OS.Process.status =
+  RunCall.rtsCallFull2 "PolyOSSpecificGeneral"
+fun to_status Posix.Process.W_EXITED = os_specific (16, (1, 0))
+  | to_status (Posix.Process.W_EXITSTATUS code) = os_specific (16, (1, Word8.toInt code))
+  | to_status (Posix.Process.W_SIGNALED signal) =
+      os_specific (16, (2, SysWord.toInt (Posix.Signal.toWord signal)))
+  | to_status (Posix.Process.W_STOPPED signal) =
+      os_specific (16, (3, SysWord.toInt (Posix.Signal.toWord signal)))
+
+(* Another thread can be blocked reading the output, holding its stream's lock.
+   Putting /dev/null in the pipe's place ends its read, so the close can take
+   the lock, and keeps the descriptor's number from going to another child's
+   pipe while that thread still uses it. *)
+fun close_output output {read, null} =
+  (HolbuildSpawn.with_launch_lock (fn () =>
+     (Posix.IO.dup2 {old = null, new = read}; close_on_exec read));
+   Posix.IO.close null;
+   TextIO.closeIn output)
+
+(* Once reaped, the pid can be another child's. *)
+fun reap_status (process as {pid, output, pipe, status} : child_process) =
+  case !status of
+      SOME known => known
+    | NONE =>
+        (Option.app (close_output output) (!pipe before pipe := NONE);
+         case HolbuildSpawn.reap pid of
+             Posix.Process.W_STOPPED _ => reap_status process
+           | ended => let val known = to_status ended in status := SOME known; known end)
 
 (* The launch lock is held here, so clearing close-on-exec hands this one
    descriptor to this child and to no child another thread launches through
@@ -295,10 +366,10 @@ fun run_shell_group_checked token mutation_lease inherit script consume =
                     (fn () => launch_shell (Posix.ProcEnv.getpid ()) mutation_lease script))
     fun cleanup () = unregister_child_group id
     fun mark_reaped () = with_active_child_lock (fn () => reaped := true)
-    fun reap () = (Unix.reap process handle e => (mark_reaped (); raise e)) before mark_reaped ()
+    fun reap () = (reap_status process handle e => (mark_reaped (); raise e)) before mark_reaped ()
     fun abort () =
-      (if with_active_child_lock (fn () => !reaped) then () else kill_process_forcefully process;
-       ignore (reap ()) handle OS.SysErr _ => ();
+      (if with_active_child_lock (fn () => !reaped) then ()
+       else (kill_process_forcefully process; ignore (reap ()) handle OS.SysErr _ => ());
        cleanup ())
   in
     (consume (process, reap) before cleanup ()) handle e => (abort (); raise e)
@@ -316,9 +387,9 @@ fun run_shell_process_checked token mutation_lease inherit script consume =
           val process = HolbuildSpawn.with_launch_lock (fn () =>
             with_inherited inherit (fn () =>
               with_inherited (SOME lease)
-                (fn () => Unix.execute ("/bin/sh", ["-c", script]))))
+                (fn () => spawn_child ("/bin/sh", ["-c"]) script)))
           val reaped = ref false
-          fun reap () = (Unix.reap process before reaped := true)
+          fun reap () = (reap_status process before reaped := true)
             handle e => (reaped := true; raise e)
         in
           consume (process, reap)
@@ -333,7 +404,7 @@ fun run_shell_process mutation_lease inherit script consume =
 
 fun reap_with_output (process, reap) =
   let
-    val output = TextIO.inputAll (Unix.textInstreamOf process)
+    val output = TextIO.inputAll (output_of process)
     val status = reap ()
   in
     {status = status, output = output}
@@ -413,7 +484,7 @@ fun run_shell_output_checking check script =
           else ()
         val _ = Thread.fork (watch, [])
         fun finish () = locked (fn () => (finished := true; !stopped))
-        val input = Unix.textInstreamOf process
+        val input = output_of process
         fun read chunks =
           (check ();
            case TextIO.canInput (input, 4096) of
