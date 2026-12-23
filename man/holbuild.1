@@ -971,9 +971,10 @@ theory script ran.
 As
 .BR \-\-share\-heaps ,
 but share only deps-loaded heaps and save no theorem or definition
-checkpoint, so that no script can change what other workers resume from.
-This doesn't confine the script itself: workers for users who don't trust each
-other need separate hosts and caches.
+checkpoint, so that what a worker publishes is as it was before the script ran.
+This doesn't confine the script itself, which can change any heap file that the
+worker's user can write: workers for users who don't trust each other need
+separate hosts and caches.
 Without either, the action saves no checkpoint, since its checkpoint tree is
 emptied after it; proof steps and their timeouts run as the spec says.
 It restores any heap the remote cache holds under the key, and releases
@@ -1957,7 +1958,6 @@ Built HOL toolchains and analysers.
 or when a remote-only build or
 .B run\-action
 stopped where a local build would go on.
-.BR plan ,
 .BR run\-theory ,
 .B run\-script
 and
@@ -1965,6 +1965,8 @@ and
 also use 2 to 4: 2 out of memory, 3 for a failure that says nothing about the
 proof, such as an unready toolchain or an interruption, and 4 for a rejected
 request.
+.B plan
+uses 3 for an unready toolchain and 4 for a rejected request.
 .
 .SH EXAMPLES
 .nf
