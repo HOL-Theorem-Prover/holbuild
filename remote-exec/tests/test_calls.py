@@ -1699,8 +1699,13 @@ async def test_edit_ready_wake_passes_to_reconnecting_worker(coordinator: Coordi
             listener.cancel()
 
 
-async def test_pinned_probe_retries_its_target_after_a_missed_wake(coordinator: Coordinator) -> None:
-    ready = ReadyCall(host="saver", call_id=uuid4(), edit=False)
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_proof_retries_its_target_after_a_missed_wake(coordinator: Coordinator, pinned: bool) -> None:
+    coordinator.hosts.host_bases["saver"] = 32
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    hold_until = None if pinned else now + timedelta(milliseconds=500)
+    ready = ReadyCall(host="saver", call_id=uuid4(), edit=False, hold_until=hold_until)
     async with asyncio.TaskGroup() as tasks:
         listener = tasks.create_task(coordinator.calls.listen())
         try:
@@ -1723,7 +1728,7 @@ async def test_pinned_probe_retries_its_target_after_a_missed_wake(coordinator: 
                 target.begin_scan()
                 target.finish_scan(None)
                 await asyncio.wait_for(target.future, timeout=2)
-                assert not foreign.future.done()
+                assert foreign.future.done() == (not pinned)
         finally:
             listener.cancel()
 
@@ -2674,6 +2679,9 @@ async def test_proof_ready_wakes_only_the_healthy_saver(
     coordinator: Coordinator,
     target_kind: str,
 ) -> None:
+    # Isolate the initial wake from hold expiry even when the test process is delayed.
+    now = coordinator.clock() - timedelta(minutes=1)
+    coordinator.clock = lambda: now
     previous = await notify_backend(coordinator)
     async with asyncio.TaskGroup() as tasks:
         listener = tasks.create_task(coordinator.calls.listen())
@@ -2785,17 +2793,24 @@ async def test_saver_new_claim_within_hold_beats_parked_foreign_worker(http, poi
                 foreign.cancel()
 
 
-async def test_direct_grant_cancels_expiry_on_receiving_replica(http, point, coordinator: Coordinator) -> None:
+@pytest.mark.parametrize("scanning", [False, True])
+async def test_direct_grant_cancels_wake_on_receiving_replica(
+    http,
+    point,
+    coordinator: Coordinator,
+    scanning: bool,
+) -> None:
     receiver = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
     receiver.clock = lambda: datetime.now(UTC) - timedelta(seconds=1)
+    receiver.hosts.host_bases["saver"] = 32
     async with asyncio.TaskGroup() as tasks:
         listener = tasks.create_task(receiver.calls.listen())
         try:
             await notify_backend(receiver)
             with (
                 receiver.calls.waiting(
-                    make_host_report("saver"), "target", "ordinary", accept_edits=False, accept_goal_differences=False
-                ) as target,
+                    make_host_report("saver"), "sibling", "ordinary", accept_edits=False, accept_goal_differences=False
+                ) as sibling,
                 receiver.calls.waiting(
                     make_host_report("elsewhere"),
                     "foreign",
@@ -2803,12 +2818,24 @@ async def test_direct_grant_cancels_expiry_on_receiving_replica(http, point, coo
                     accept_edits=False,
                     accept_goal_differences=False,
                 ) as foreign,
+                ExitStack() as target_stack,
             ):
+                target = target_stack.enter_context(
+                    receiver.calls.waiting(
+                        make_host_report("saver"), "target", "check", accept_edits=False, accept_goal_differences=False
+                    )
+                )
                 call_id = await start_call(http, point.request("late-notify-grant"))
-                await take_call(http, call_id)
                 await asyncio.wait_for(target.future, timeout=2)
-                done, _ = await asyncio.wait((foreign.future,), timeout=2)
+                if scanning:
+                    target.begin_scan()
+                await take_call(http, call_id)
+                done, _ = await asyncio.wait((foreign.future, sibling.future), timeout=2)
                 assert not done
+                if scanning:
+                    target.finish_scan(None)
+                target_stack.close()
+                assert not sibling.future.done()
         finally:
             listener.cancel()
 

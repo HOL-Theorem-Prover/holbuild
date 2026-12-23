@@ -106,6 +106,12 @@ class CallWaiter:
         if self._pending is not None and self._pending.call.call_id == claimed:
             self._pending = None
 
+    def retire(self, call_id: UUID) -> None:
+        if self._pending is not None and self._pending.call.call_id == call_id:
+            self._pending = None
+        if self._scanning is not None and self._scanning.call.call_id == call_id:
+            self._scanning = None
+
     @contextmanager
     def parked(self) -> Generator[None]:
         self.busy = False
@@ -184,10 +190,14 @@ class CallNotifications:
 
     def _expire(self, ready: ReadyCall) -> None:
         self._expiry.pop(ready.call_id, None)
-        if ready.hold_until is None:
-            self._dispatch(_Wake(ready))
-        else:
+        self._dispatch(_Wake(ready))
+        if ready.hold_until is not None:
             self._wake_ordinary()
+
+    def _received_grant(self, call_id: UUID) -> None:
+        self._cancel_expiry(call_id)
+        for waiter in self._waiters:
+            waiter.retire(call_id)
 
     def _compatible(self, waiter: CallWaiter, wake: _Wake) -> bool:
         if not waiter.accepts(wake) or not self._placement.worker_available(waiter.host, waiter.worker, waiter.kind):
@@ -273,7 +283,7 @@ class CallNotifications:
             )
             await conn.add_listener(
                 q.GRANT_CHANNEL,
-                lambda _c, _pid, _ch, payload: self._cancel_expiry(UUID(cast(str, payload))),
+                lambda _c, _pid, _ch, payload: self._received_grant(UUID(cast(str, payload))),
             )
             await conn.execute(str(q.LISTENER_READY.compile(compile_kwargs={"literal_binds": True})))
             self._wake_ready()
