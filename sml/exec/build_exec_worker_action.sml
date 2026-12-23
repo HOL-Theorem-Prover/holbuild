@@ -1520,7 +1520,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                       val parents = Binarymap.listItems
                         (Actions.read_dat_parent_hashes (Base.in_root root (#data_path (#outputs spec))))
                       val store = Checkpoints.share_store cache
-                      val {heap, stored, ...} = LocalBuild.host_heap_location store (Shared.checked_preload_family heap_key)
+                      val portable_inputs = Inputs.replay_portable_inputs spec
+                      val {heap, stored, ...} =
+                        LocalBuild.host_heap_location store (Shared.checked_preload_family_for portable_inputs heap_key)
                       fun publish deps preload_family =
                         Shared.Checked.write slot
                           {generation = generation, carry_previous = true, attempt = attempt_id,
@@ -1864,14 +1866,15 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
             val marked = ProofSetup.probe_points_enabled policy
             val marked_check_only = ProofSetup.checks_only policy andalso marked
             val retains_checked = marked andalso isSome cutoff andalso not (isSome ahead)
+            val portable_inputs = Inputs.replay_portable_inputs spec
             fun checked_heap_key () =
               case shared of SOME ctx => #heap_key ctx | NONE => Shared.shared_heap_key tc root action
             val base_context = Cache.toolchain_base_context tc
             val deps_loaded = Checkpoints.deps_loaded_path (Actions.action_checkpoint_base checkpoint_root action) (#deps_key action)
             val local_heap =
-              if retains_checked andalso ProofSetup.saves_progress policy then
+              if retains_checked andalso (portable_inputs orelse marked_check_only) andalso ProofSetup.saves_progress policy then
                 SOME (LocalBuild.host_heap_location (Checkpoints.share_store cache)
-                        (Shared.checked_preload_family (checked_heap_key ())))
+                        (Shared.checked_preload_family_for portable_inputs (checked_heap_key ())))
               else NONE
             val placed =
               if marked_check_only then Option.mapPartial (fn location =>
@@ -2134,7 +2137,6 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                           case restored_deps of
                               SOME {sha, link} => retain_heap (restored_source link) placed sha
                             | NONE => if Checkpoints.path_exists deps_loaded then NONE else SOME NONE
-                val portable_inputs = Inputs.replay_portable_inputs spec
                 fun offer_build_preparation slot =
                   Option.app (fn result =>
                     if isSome edit orelse not (portable_inputs andalso ProofSetup.context_checkpoints_enabled policy andalso

@@ -457,7 +457,7 @@ def check_staged_input_context(
             path.unlink()
     phases = replay(f"before {before}", "done")
     assert "name=call-replay-context\t" not in phases, phases
-    assert "name=call-replay-deps\tstatus=ok" in phases, phases
+    assert "name=call-replay-deps\t" not in phases, phases
 
 
 def check_publication_at_wall_limit(root: Path, worker: CallCoordinator, run: Callable[[], None]) -> None:
@@ -488,6 +488,36 @@ def check_publication_at_wall_limit(root: Path, worker: CallCoordinator, run: Ca
             path.unlink(missing_ok=True)
 
 
+def check_each_publication(root: Path, worker: CallCoordinator, spec: str, run: Callable[[], None]) -> Point:
+    requests = (root / "server" / "requests.log").read_text().splitlines()
+    second_put = sum(line.startswith("PUT /ac/") for line in requests) + 2
+    gate = root / "cache-control" / f"action-put-{second_put}-before"
+    enable = Path(f"{gate}-enable")
+    event = Path(f"{gate}-event")
+    release = Path(f"{gate}-release")
+    enable.touch()
+    try:
+        with ThreadPoolExecutor(1) as executor:
+            running = executor.submit(run)
+            try:
+                until = time.monotonic() + 15
+                while not running.done() and time.monotonic() < until:
+                    if event.exists() and any(kind == "saved" for kind, _ in worker.frames):
+                        first = worker.saved_point(spec)
+                        break
+                    time.sleep(0.01)
+                else:
+                    raise AssertionError("the first handle was not sent while the second publication was blocked")
+            finally:
+                release.touch()
+            running.result()
+    finally:
+        for path in (enable, event, release):
+            path.unlink(missing_ok=True)
+    assert worker.outcome == "done" and sum(kind == "saved" for kind, _ in worker.frames) == 2, worker.frames
+    return first
+
+
 def check_stopped_replay_saves(
     root: Path, worker: CallCoordinator, base: Point, boundary: str, two_boundaries: str,
     call: Callable[[Point, str, str | None, int | None], None],
@@ -509,7 +539,7 @@ def check_stopped_replay_saves(
 
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
-    retained_spec: str, retained_scratch_spec: str, retained_extra_spec: str, passing_spec: str,
+    retained_spec: str, retained_scratch_spec: str, retained_extra_spec: str, passing_spec: str, built_scratch_spec: str,
 ) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
@@ -687,6 +717,13 @@ def main(
         # Skipping proofs leaves the script's initial value intact. The first solver
         # sets it to 100 in its own process, which the second must never observe.
         earlier = source.index(b"Theorem repeated:")
+        first = check_each_publication(root, worker, base.spec, lambda: call(
+            pins, base, "find", selector=header + location(base, f"before {earlier}", f"before {before_changes}"),
+            entry="FleetTest.observe",
+        ))
+        assert first.field("decl_start") == str(earlier), first
+        call(pins, first, "find", entry="FleetTest.observe")
+        assert worker.outcome == "done" and not worker.replayed, worker.frames
         combined = header + "placeholders=true\n" + location(base, f"before {earlier}", f"before {before_after}")
         call(pins, base, "private", selector=combined, entry="FleetTest.observe")
         assert worker.outcome == "done" and not worker.saved, worker.frames
@@ -740,8 +777,15 @@ def main(
         check_staged_input_context(scratch / "checkpoint-store", retained_scratch.field("family"),
                                    root / "retained-scratch.path", read_input, before,
                                    lambda place, outcome: replay_at(pins, retained_scratch, place, outcome))
+        assert not worker.saved, worker.frames
         phases = replay_at(pins, retained, f"before {before}", "done")
-        assert "name=call-replay-context\t" not in phases and "name=call-replay-deps\tstatus=ok" in phases, phases
+        assert "name=call-replay-context\t" not in phases and "name=call-replay-deps\t" not in phases, phases
+
+    built_scratch = root / "worker-built-scratch"
+    scratch_point = Point(built_scratch_spec, (root / "built-scratch.handles").read_text().splitlines()[0])
+    with patch.dict(os.environ, HOLBUILD_CACHE=str(built_scratch)), closing(CallPins(built_scratch, worker)) as pins:
+        phases = replay_at(pins, scratch_point, f"before {before}", "done")
+        assert "name=call-replay-deps\t" not in phases and not worker.saved, (phases, worker.frames)
 
     extra = root / "worker-retained-extra"
     retained_extra = Point(retained_extra_spec, (root / "retained-extra.handles").read_text().splitlines()[0])
@@ -751,6 +795,7 @@ def main(
                                    root / "retained-extra.path", extra_source.index(b"val _ = case recall_input"),
                                    extra_source.index(b"Theorem recall_after:"),
                                    lambda place, outcome: replay_at(pins, retained_extra, place, outcome))
+        assert not worker.saved, worker.frames
 
     worker.close()
     check_local_replay(binary, root, locations, (step, hole_result))
@@ -758,6 +803,6 @@ def main(
 
 if __name__ == "__main__":
     (binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec, retained_spec,
-     retained_scratch_spec, retained_extra_spec, passing_spec) = sys.argv[1:]
+     retained_scratch_spec, retained_extra_spec, passing_spec, built_scratch_spec) = sys.argv[1:]
     main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle),
-         replay_spec, changed_spec, retained_spec, retained_scratch_spec, retained_extra_spec, passing_spec)
+         replay_spec, changed_spec, retained_spec, retained_scratch_spec, retained_extra_spec, passing_spec, built_scratch_spec)

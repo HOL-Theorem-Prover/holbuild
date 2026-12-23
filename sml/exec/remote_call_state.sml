@@ -1,6 +1,7 @@
 structure HolbuildRemoteCallState : sig
   val publish_for_attempt : HolbuildRemoteCache.t -> HolbuildToolchain.t ->
-    string list -> {store : string, family : string, handles : string list, stop : unit -> unit} -> string -> unit
+    string list -> {store : string, family : string, handles : string list, stop : unit -> unit} ->
+    string -> (string -> (unit -> unit) -> unit) -> unit
   val publish : bool -> HolbuildRemoteCache.t -> HolbuildToolchain.t ->
     {store : string, family : string, handles : string list, stop : unit -> unit} -> unit
   val restore : HolbuildRemoteCache.t ->
@@ -61,7 +62,7 @@ fun verified_size stop inspect ({id, path, digest} : module_source) =
       | NONE => direct ()
   end handle IO.Io _ => NONE | OS.SysErr _ => NONE
 
-fun publish_using traced on_error remote tc pinned_stores {store, family, handles, stop} attempt =
+fun publish_using traced on_error remote tc pinned_stores {store, family, handles, stop} attempt around_point =
   let
     fun phase event f =
       if not traced then f ()
@@ -163,7 +164,7 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
     fun point attempt line =
       let val fields = String.fields (fn c => c = #"\t") line in
         if KV.find "state" fields <> SOME "saved" then ()
-        else
+        else around_point line (fn () =>
           let
             val reference = Actions.probe_generation_reference fields
             val generation = Actions.probe_generation_path store family reference
@@ -200,18 +201,19 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
                 Backend.Published => ()
               | Backend.AlreadyPresent => ()
               | _ => raise Base.Error "could not publish a saved proof point generation"
-          end
+          end)
       end
   in List.app (fn line => point attempt line handle e => on_error e) handles end
 
-fun publish_for_attempt remote tc pinned_stores request attempt =
-  publish_using false (fn e => raise e) remote tc pinned_stores request attempt
+fun publish_for_attempt remote tc pinned_stores request attempt around_point =
+  publish_using false (fn e => raise e) remote tc pinned_stores request attempt around_point
 
 fun publish traced remote tc request =
   let
     fun warn Thread.Interrupt = raise Thread.Interrupt
       | warn e = (#stop request (); Base.warn ("could not publish a saved proof point: " ^ General.exnMessage e))
-  in Option.app (publish_using traced warn remote tc [] request) (OS.Process.getEnv "HOLBUILD_PROBE_LEASE") end
+    fun publish attempt = publish_using traced warn remote tc [] request attempt (fn _ => fn upload => upload ())
+  in Option.app publish (OS.Process.getEnv "HOLBUILD_PROBE_LEASE") end
 
 exception Missing
 

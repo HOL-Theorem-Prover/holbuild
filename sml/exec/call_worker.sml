@@ -372,8 +372,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                   (fn () => materialize stop remote call_dir chain request)
                 val channel = listen_in call_dir
                 fun publish_saved before_only check =
-                  let val lines = publish {before_only = before_only, check = check}
-                  in check (); List.app (deliver "saved") lines end
+                  (publish {before_only = before_only, check = check, emit = deliver "saved"}; check ())
                 fun report_end ending = (report ending; ending)
                 fun report_after_replay ending =
                   let
@@ -525,7 +524,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
              (send provenance) report report_error (fn dir => fn run =>
                (Option.app (fn _ => HolbuildActionSandbox.enable (dir, dir)) fleet;
                 run {directory = dir, env = [], chain = #chain state, replay = NONE, provenance = provenance,
-                     publish = fn _ => []})))
+                     publish = fn _ => ()})))
       in
         (case fleet of
              NONE => HolbuildSavedPoint.with_call_state check point

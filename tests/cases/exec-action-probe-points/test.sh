@@ -241,11 +241,21 @@ HOLBUILD_PROBE_LEASE=2048d81c-1c07-4cb9-93f4-ae07fbf10e12 worker passing "$spec_
 expect_exec_action passing 0 "status=built"
 block_of passing > "$tmpdir/passing.handles"
 
+cat > "$project/src/RecallInputLib.sig" <<'SML'
+signature RecallInputLib = sig val path : string option end
+SML
+cat > "$project/src/RecallInputLib.sml" <<'SML'
+structure RecallInputLib :> RecallInputLib =
+struct
+  val path = OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT"
+end
+SML
 cat > "$project/src/RecallScript.sml" <<'SML'
 Theory Recall
 Ancestors A
+Libs RecallInputLib
 
-val recall_input = OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT"
+val recall_input = RecallInputLib.path
 
 Theorem recall:
   T
@@ -290,8 +300,18 @@ expect_exec_action retained-scratch 0 "status=built"
 printf '%s\n' "$(block_of retained-scratch)" > "$tmpdir/retained-scratch.handles"
 log_of retained-scratch | sed -n 's/^recall scratch: //p' > "$tmpdir/retained-scratch.path"
 
+exec_action_client action-spec --upload --probes-may-follow \
+  --scratch-input "$tmpdir/recall-input" RecallTheory > "$tmpdir/built-scratch.batch"
+spec_built_scratch=$(action_field "$tmpdir/built-scratch.batch" marked:RecallTheory 4)
+HOLBUILD_PROBE_LEASE=122123cd-b710-4862-8798-465e5a3a3bf1 worker built-scratch "$spec_built_scratch" --checkout kept
+expect_exec_action built-scratch 0 "status=built"
+printf '%s\n' "$(block_of built-scratch)" > "$tmpdir/built-scratch.handles"
+built_scratch_path=$(log_of built-scratch | sed -n 's/^recall scratch: //p')
+[[ -n $built_scratch_path && ! -e $built_scratch_path ]]
+require_no_grep '^preload_family=' "$tmpdir/worker-built-scratch/$checked_indexes"/checked-*/current
+
 sed -e 's/^Theory Recall$/Theory ExtraRecall/' \
-  -e 's/OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT"/SOME (OS.FileSys.fullPath "recall-data.txt")/' \
+  -e 's/RecallInputLib.path/SOME (OS.FileSys.fullPath "recall-data.txt")/' \
   "$project/src/RecallScript.sml" > "$project/src/ExtraRecallScript.sml"
 printf 'recall input' > "$project/src/recall-data.txt"
 cat >> "$project/holproject.toml" <<'TOML'
@@ -391,7 +411,7 @@ link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" \
-    "$spec_retained" "$spec_retained_scratch" "$spec_retained_extra" "$spec_passing"
+    "$spec_retained" "$spec_retained_scratch" "$spec_retained_extra" "$spec_passing" "$spec_built_scratch"
 
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"

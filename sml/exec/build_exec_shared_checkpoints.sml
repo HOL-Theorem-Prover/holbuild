@@ -92,6 +92,11 @@ fun shared_heap_key tc root (action : Base.theory_action) =
 
 fun checked_preload_family heap_key = CheckpointStorage.probe_family_prefix ^ "deps-" ^ heap_key
 
+(* A dependency library can capture a staged input path while loading. *)
+fun checked_preload_family_for portable heap_key =
+  if portable then CheckpointStorage.probe_family_prefix ^ "portable-deps-" ^ heap_key
+  else checked_preload_family heap_key
+
 fun shared_checkpoint_key heap_key kind checkpoint_key =
   HolbuildHash.string_sha256
     (KV.render ["holbuild-shared-checkpoint-v1", "heap=" ^ heap_key, "kind=" ^ kind,

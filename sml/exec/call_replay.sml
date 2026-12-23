@@ -1,7 +1,7 @@
 structure HolbuildCallReplay : sig
   type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
-                 publish : {before_only : bool, check : unit -> unit} -> string list}
+                 publish : {before_only : bool, check : unit -> unit, emit : string -> unit} -> unit}
   val with_source : (unit -> unit) -> HolbuildRemoteCache.t option -> HolbuildToolchain.t ->
     {spec : string, attempt : string, checkout : string option, file : string, deps : string,
      parents : HolbuildBuildExecRemoteClient.replay_parent_file list,
@@ -30,12 +30,12 @@ structure Path = OS.Path
 
 type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
-                 publish : {before_only : bool, check : unit -> unit} -> string list}
+                 publish : {before_only : bool, check : unit -> unit, emit : string -> unit} -> unit}
 
-fun with_dependencies check tc ({checkpoints, store, action, ...} : Replay.staged) heap_key run =
+fun with_dependencies check tc ({checkpoints, store, action, ...} : Replay.staged) portable_inputs heap_key run =
   let
     val path = Storage.deps_loaded_path (Actions.action_checkpoint_base checkpoints action) (#deps_key action)
-    val location = Local.host_heap_location store (Shared.checked_preload_family heap_key)
+    val location = Local.host_heap_location store (Shared.checked_preload_family_for portable_inputs heap_key)
     val base = Cache.toolchain_base_context tc
     val module_store = Base.module_store tc
   in
@@ -125,6 +125,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         {scratch_path = fn sha => Path.concat (dir, "scratch/" ^ sha), scratch_ready = ignore,
          tool_path = fn _ => Path.concat (dir, "tools"),
          load_base = Worker.base_loaded_modules}
+    val portable_inputs = Inputs.replay_portable_inputs spec
     val generation = Base.probe_attempt_id ()
     val identity =
       {probe_inputs = generation, plumbing = [], probe_attempt = if isSome remote then generation else attempt,
@@ -137,7 +138,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
       let
         val fork = "(HolbuildCallEntry.replay_ready (); HolbuildCallEntry.solve (" ^ opened ^ "))"
         val solve =
-          if placeholders then fork
+          if placeholders orelse not portable_inputs then fork
           else
             let val digest = case statement of NONE => "NONE" | SOME sha => "(SOME " ^ TC.sml_string sha ^ ")"
             in "(case location of HolbuildProbePoints.Before start => " ^
@@ -153,22 +154,21 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         val cache = HolbuildCache.cache_root ()
         val resident_root = Path.concat (cache, "action")
         val present = OS.FileSys.isDir resident_root handle OS.SysErr _ => false
-        (* Earlier declarations can keep paths into an action root that the worker has replaced. *)
-        val reusable_context = Inputs.replay_portable_inputs spec
         fun from_cone cone =
           let val heap_key = Shared.shared_heap_key tc resident_root action
           in
             {cache = cache, checkout = checkout, heap_key = heap_key,
              accepted = fn (record : Checked.record) =>
-               if reusable_context andalso #source_hash record = file then SOME (#deps_output_key cone) else NONE,
+               if #source_hash record = file then SOME (#deps_output_key cone) else NONE,
              use_context = #portable,
-             with_dependencies = with_dependencies check tc staged heap_key}
+             with_dependencies = with_dependencies check tc staged portable_inputs heap_key}
           end
-      in if present then Option.map from_cone cutoff else NONE end
+      in if present andalso portable_inputs then Option.map from_cone cutoff else NONE end
     fun run {chain, script, setup, points, restored, deps_heap, modules} =
       let
-        fun publish {before_only, check} =
-          if placeholders then []
+        val sent = ref (Redblackset.empty String.compare)
+        fun publish {before_only, check, emit} =
+          if placeholders then ()
           else
             let
               val family = Actions.probe_family deps file
@@ -176,15 +176,24 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
               fun saved line =
                 let val fields = String.fields (fn c => c = #"\t") line
                     fun has field = List.exists (fn value => value = field) fields
-                in has "state=saved" andalso (not before_only orelse has "kind=before") end
+                in has "state=saved" andalso (not before_only orelse has "kind=before") andalso
+                   not (Redblackset.member (!sent, line)) end
               val lines = if Storage.file_exists handles then List.filter saved (Base.probe_handles
                 (Base.read_probe_sidecar handles Base.proof_log_footer_limit Base.proof_log_footer_overflow)) else []
               val publish_chain = Actions.checkpoint_publisher store family (TC.base_state tc)
               val ancestry = {restored = restored, deps_heap = deps_heap}
-              val _ = List.app (Actions.publish_probe_handle store family publish_chain ancestry points) lines
-              val _ = Option.app (fn cache => HolbuildRemoteCallState.publish_for_attempt cache tc modules
-                {store = store, family = family, handles = lines, stop = check} attempt) remote
-            in lines end
+              fun publish_one line upload =
+                (check ();
+                 Actions.publish_probe_handle store family publish_chain ancestry points line;
+                 upload ();
+                 emit line;
+                 sent := Redblackset.add (!sent, line))
+            in
+              case remote of
+                  NONE => List.app (fn line => publish_one line (fn () => ())) lines
+                | SOME cache => HolbuildRemoteCallState.publish_for_attempt cache tc modules
+                    {store = store, family = family, handles = lines, stop = check} attempt publish_one
+            end
       in launch {directory = stage, state = TC.base_state tc, chain = chain,
                  environment = environment, script = script, setup = setup, publish = publish} end
   in
@@ -237,7 +246,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
                {probe_inputs = attempt, plumbing = [], probe_attempt = attempt, lease = ""}
                {cache = cache, checkout = checkout, heap_key = heap_key, accepted = accepted,
                 use_context = fn context => not portable_inputs orelse #portable context,
-                with_dependencies = with_dependencies (fn () => ()) tc staged heap_key}
+                with_dependencies = with_dependencies (fn () => ()) tc staged portable_inputs heap_key}
                {from_start = true, oom_score = SOME Cache.theory_child_oom_score,
                 parents_match = Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec),
                 retain = retain} of
