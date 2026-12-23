@@ -749,23 +749,23 @@ fun tree_digest dir =
    that name a path of this run or are read only to run a build.  Poly stamps every save, so
    equal runs never give equal bytes; a point is one generation for as long
    as this is the same. *)
-fun probe_inputs tc (action : Base.theory_action) =
+fun probe_inputs ({tool_cache, scratch} : TheoryCache.script_inputs) tc (action : Base.theory_action) =
   let
     val local_cache =
-      case Storage.local_tool_cache_key () of
+      case Storage.local_tool_cache_key (Option.map #dir tool_cache) of
           SOME key => ["tool-cache-dir=" ^ key]
         | NONE => []
   in
     String.concatWith ","
       ("holbuild-probe-inputs-v1" :: Base.exact_toolchain_key tc :: FS.fullPath (#holdir tc) ::
        Option.getOpt (#inputs_key action, "") ::
-       Option.getOpt (!TheoryCache.tool_cache_name, "") ::
-       String.concatWith ";" (case !Base.tool_cache_dir of SOME dir => tree_digest dir | NONE => []) ::
-       map HolbuildHash.file_sha256 (!TheoryCache.scratch_input_paths) @ local_cache)
+       Option.getOpt (Option.map #name tool_cache, "") ::
+       String.concatWith ";" (case tool_cache of SOME {dir, ...} => tree_digest dir | NONE => []) ::
+       map HolbuildHash.file_sha256 scratch @ local_cache)
   end
 
-fun probe_run_inputs tc (action : Base.theory_action) =
-  let val inputs = probe_inputs tc action
+fun probe_run_inputs script_inputs tc (action : Base.theory_action) =
+  let val inputs = probe_inputs script_inputs tc action
   in
     if isSome (Base.session_checkpoints ()) then
       inputs ^ "," ^ HolbuildHash.string_sha256 (HolbuildKVCodec.render
@@ -1590,7 +1590,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       if marked then Base.probe_attempt_id ()
       else if time_steps then HolbuildTempPath.new_token ()
       else ""
-    val probe_inputs = if checked_evidence then probe_run_inputs tc action else ""
+    val probe_inputs = if checked_evidence then probe_run_inputs (TheoryCache.script_inputs ()) tc action else ""
     val plumbing = if probe_inputs = "" then [] else probe_plumbing ()
     val _ = Base.proof_source := NONE
     fun state_depth path depth =
@@ -1631,9 +1631,12 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               val load = if isSome direct_leaf then "" else
                 load_hierarchy_code point_load_failure resumed_chain
               val prefix = HolbuildToolchain.sml_string (point_load_failure ^ ": ")
+              val resume_inputs =
+                if ProofSetup.session_records_nothing policy
+                then probe_run_inputs TheoryCache.no_script_inputs tc action else probe_inputs
               val validate = if isSome (Base.session_checkpoints ()) then
                   "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
-                    HolbuildToolchain.sml_string probe_inputs ^ " " ^ HolbuildToolchain.sml_list plumbing ^
+                    HolbuildToolchain.sml_string resume_inputs ^ " " ^ HolbuildToolchain.sml_list plumbing ^
                     " then () else raise Fail (" ^ prefix ^ " ^ \"inputs or environment changed\");\n"
                   else ""
             in if load = "" andalso validate = "" then []

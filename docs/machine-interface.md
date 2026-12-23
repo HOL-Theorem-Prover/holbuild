@@ -222,6 +222,9 @@ A `verdict` has:
 - `--session-checkpoints DIR` keeps states in `DIR` for the next run. After a failure,
   wait for `failed` before you start it, because states may still be written after the
   `verdict`.
+  A run resumes only from states made with the same `--tool-cache-dir` and
+  `--scratch-input`. A run with `--no-checkpoint-saves`, and without `--probes-may-follow`
+  or `--scan-failures`, resumes only from states made with neither, whatever it has itself.
 - `--failed-prefix-only` with `--session-checkpoints DIR` resumes from the states in
   `DIR` but saves only a failed proof, for a theory that you don't expect to edit
   next. A run that passes saves nothing and leaves `DIR` as it was. If a failed proof's
