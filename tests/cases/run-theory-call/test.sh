@@ -16,6 +16,11 @@ use_case_cache "$tmpdir/cache"
 write_simple_project "$tmpdir/project" run-theory-call
 cd "$tmpdir/project"
 write_action_theorem "$PWD" Parent bool parent_true 'simp[]'
+cat > src/ReplayLib.sml <<'SML'
+structure ReplayLib = struct
+  val _ = Option.app (TextIO.closeOut o TextIO.openOut) (OS.Process.getEnv "HOLBUILD_TEST_CALL_LIBRARY_LOADED")
+end
+SML
 cat > src/TargetScript.sml <<'SML'
 Theory Target
 Ancestors Parent
@@ -41,7 +46,9 @@ Proof
 QED
 
 val _ = TextIO.closeIn (TextIO.openIn "TargetScript.sml");
-val _ = Option.app (TextIO.closeIn o TextIO.openIn) (OS.Process.getEnv "HOLBUILD_TEST_LATE_FILE");
+val _ = Option.app (fn path =>
+  let val input = TextIO.openIn path in ignore (TextIO.input1 input); TextIO.closeIn input end)
+  (OS.Process.getEnv "HOLBUILD_TEST_LATE_FILE");
 
 Theorem third: T
 Proof

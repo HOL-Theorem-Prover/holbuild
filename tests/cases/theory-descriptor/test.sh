@@ -229,11 +229,22 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
         "fun wait_for_release name =\n"
         "  case OS.Process.getEnv name of NONE => () | SOME path =>\n"
         "    while not (OS.FileSys.access (path, [])) do OS.Process.sleep (Time.fromMilliseconds 10);\n"
-        "Theorem child: T\nProof\n  ACCEPT_TAC SeedLib.result\nQED\n"
+        "fun block_until_cancelled () =\n"
+        '  case OS.Process.getEnv "HOLBUILD_TEST_CHILD_PROOF_RELEASE" of NONE => () | SOME _ =>\n'
+        "    (Thread.Thread.setAttributes [Thread.Thread.InterruptState Thread.Thread.InterruptDefer];\n"
+        '     wait_for_release "HOLBUILD_TEST_CHILD_PROOF_RELEASE");\n'
+        "Theorem child: T\nProof\n"
+        "  fn goal => (block_until_cancelled (); (ACCEPT_TAC SeedLib.result) goal)\n"
+        "QED\n"
         "val _ = ();\n")
     (pipeline_src / "SeedLib.sig").write_text("signature SeedLib = sig val result : Thm.thm end\n")
     (pipeline_src / "SeedLib.sml").write_text(
-        "structure SeedLib :> SeedLib = struct val result = boolTheory.TRUTH end\n")
+        "structure SeedLib :> SeedLib = struct\n"
+        "  fun holbuild_extra_deps (_ : string list) = ();\n"
+        '  val _ = holbuild_extra_deps ["seed-data"];\n'
+        "  val result = boolTheory.TRUTH\nend\n")
+    (pipeline_src / "seed-data").mkdir()
+    (pipeline_src / "seed-data/value").touch()
     (pipeline_src / "Detached.sig").write_text("signature Detached = sig end\n")
     pipeline_config = pipeline_root / "holproject.toml"
     with pipeline_config.open("a") as config:
@@ -366,6 +377,27 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
         assert code == 3 and events[-1].get("reason") == "invalid_descriptor", (events, log)
         assert_no_publication(events, directory)
 
+    library_directory = minimal_pipeline / "src/seed-data"
+    removed_directory = work / "removed-seed-data"
+
+    def remove_library_directory(event, send):
+        if event["type"] == "tool_cache_need":
+            library_directory.rename(removed_directory)
+            send("tool_cache_ready", key=event["key"], found=False)
+
+    directory = work / "library-directory-removed"
+    try:
+        code, events, log = controlled(
+            child_node, *cold_args(pipeline, directory), "--write-cone-index",
+            "--tool-cache-dir", str(work / "library-tool-cache"),
+            cwd=minimal_pipeline, react=remove_library_directory)
+    finally:
+        if removed_directory.exists():
+            removed_directory.rename(library_directory)
+    assert code == 3 and events[-1].get("reason") == "invalid_descriptor", (events, log)
+    assert "seed-data" in events[-1]["detail"], events
+    assert_no_publication(events, directory)
+
     memory = work / "launch-memory"
     memory.mkdir()
     (memory / "memory.max").write_text(str(8 * 1024**3))
@@ -413,6 +445,9 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
 
     for edited in (True, False):
         directory = work / ("library-change-after-launch" if edited else "library-unchanged-after-launch")
+        child_env = {**pipeline_env, "HOLBUILD_REMOTE_PREPARATION_RECHECK": "1"}
+        if edited:
+            child_env["HOLBUILD_TEST_CHILD_PROOF_RELEASE"] = str(work / "blocked-invalidated-proof")
 
         def send_waiting_outline(process, send):
             wait_for_marker(process, minimal_pipeline / ".holbuild" / "run-theory", "waiting-SeedTheory")
@@ -425,7 +460,7 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
             code, events, log = controlled(
                 child_node, *cold_args(pipeline, directory), "--write-cone-index", "--late-parent", "SeedTheory",
                 cwd=minimal_pipeline, react=finish_seed, on_start=send_waiting_outline,
-                env={**pipeline_env, "HOLBUILD_REMOTE_PREPARATION_RECHECK": "1"})
+                env=child_env)
         finally:
             if edited:
                 seed_lib.write_bytes(library_bytes)
@@ -800,6 +835,47 @@ QED
         assert f"note: unclosed '[' opened at {child_script}:7:8" in diagnostic, diagnostic
         assert not any("/sources/" in line and "ChildScript.sml:" in line
                        for line in diagnostic.splitlines()), diagnostic
+
+    # Relay's generated object loads SeedLib, but Relay's script does not.
+    (pipeline_src / "RelayScript.sml").write_text(
+        'Theory Relay\nAncestors bool\n\nval _ = Theory.add_ML_dependency "SeedLib";\n'
+        "Theorem relay: T\nProof\n  simp[]\nQED\n")
+    routed_source = pipeline_src / "RoutedScript.sml"
+    routed_source.write_text(
+        "Theory Routed\nAncestors Relay\n\nTheorem routed: T\nProof\n  ACCEPT_TAC RelayTheory.relay\nQED\n")
+    with pipeline_config.open("a") as config:
+        config.write('\n[actions.RelayTheory]\ndeps = ["SeedLib"]\n')
+    routed_plan = load_plan(subprocess.check_output(
+        [*pipeline_plan, "--skip-checkpoints", "RoutedTheory"], cwd=pipeline_root, env=pipeline_env))
+    routed_nodes = {node["id"]: node for node in routed_plan["nodes"]}
+    relay_node, routed_node = (routed_nodes[name] for name in ("RelayTheory", "RoutedTheory"))
+    routed_args = cold_args(routed_plan, work / "relay-cones")
+    code, events, log = controlled(relay_node, *routed_args)
+    assert code == 0, (events, log)
+    relay_outline, = [event["outline_key"] for event in events if event["type"] == "outline_ready"]
+    code, direct, log = controlled(routed_node, *routed_args)
+    assert code == 0, (direct, log)
+    routed_action = cache / "actions" / routed_node["input_key"] / "manifest"
+    for late_relay in (False, True):
+        routed_action.unlink()
+        sparse = work / f"routed-{late_relay}"
+        shutil.copytree(pipeline_src, sparse / "src", ignore=shutil.ignore_patterns(
+            "SeedScript.sml", "OrderScript.sml", "RelayScript.sml"))
+        names = ["--late-parent", "SeedTheory"]
+        early = [parent_outline]
+        if late_relay:
+            names.extend(("--late-parent", "RelayTheory"))
+            early.append(("parent_outline", {"input_key": relay_node["input_key"], "outline_key": relay_outline}))
+
+        def finish_routed(event, send):
+            if event["type"] == "outline_ready":
+                send("parent_final", input_key=seed_node["input_key"])
+                if late_relay:
+                    send("parent_final", input_key=relay_node["input_key"])
+
+        code, events, log = controlled(routed_node, *routed_args, *names, cwd=sparse, early=early, react=finish_routed)
+        assert code == 0 and any(event["type"] == "outline_ready" for event in events), (events, log)
+        assert events[-1]["cutoff"] == direct[-1]["cutoff"], (events, direct)
 
 
 original_text = source.read_text()

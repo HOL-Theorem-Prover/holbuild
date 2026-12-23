@@ -17,7 +17,8 @@ structure HolbuildCallWorker : sig
      before the first requested place, and as Failed after it. *)
   val run_replay : {fallback : bool} ->
     ((unit -> unit) -> HolbuildCallRequest.replay ->
-     (HolbuildToolchain.t -> (arrival -> (fallback * string) option) -> (string -> (HolbuildCallReplay.launch -> ending) -> ending) -> ending) -> ending) ->
+     (HolbuildToolchain.t -> {before_launch : unit -> unit, refusal : arrival -> (fallback * string) option} ->
+      (string -> (HolbuildCallReplay.launch -> ending) -> ending) -> ending) -> ending) ->
     HolbuildCallRequest.t -> HolbuildCallResults.results -> ending
   val run_fleet : ((unit -> unit) -> HolbuildToolchain.t) -> string -> HolbuildCallRequest.t -> fleet -> ending
 end =
@@ -376,7 +377,7 @@ fun admit stop launch =
 
 val any_arrival = {fallback = false, refusal = fn (_ : arrival) => NONE}
 
-fun start tc request stop remote before_admit deliver report report_error prepare =
+fun start tc request stop remote {before_admit, before_launch} deliver report report_error prepare =
   let
     val scratch = HolbuildTempPath.temporary "call"
     val _ = OS.FileSys.mkDir scratch
@@ -423,6 +424,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                     | _ => report ending
                 fun launch lease admitted =
                   let
+                    val _ = before_launch ()
                     val _ = HolbuildHolSharedCache.note_hol_start ()
                     fun launch_child run = with_child_tree call_dir lease (fn prefix => fn reap_writers =>
                       let
@@ -538,7 +540,8 @@ fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check
               end
         fun run_pinned (state : HolbuildSavedPoint.state, provenance, stores) =
           (pinned "ok"; check ();
-           start (toolchain check) request stop (Option.map #remote fleet) (before_admit stores)
+           start (toolchain check) request stop (Option.map #remote fleet)
+             {before_admit = before_admit stores, before_launch = fn () => ()}
              (send provenance) report report_error (fn dir => fn run =>
                (Option.app (fn _ => HolbuildActionSandbox.enable (dir, dir)) fleet;
                 run {directory = dir, env = [], chain = #chain state, replay = NONE, provenance = provenance,
@@ -568,7 +571,8 @@ fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check
                        if isSome remote then raise e else raise Ended (Unavailable msg)
                    | e as Inputs.ActionFailed (Inputs.SpecRejected, msg) =>
                        if isSome remote then raise e else raise Ended (Unavailable msg)
-          in start tc request stop remote (before_admit tc) deliver report report_error prepare end
+          in start tc request stop remote {before_admit = before_admit tc, before_launch = fn () => ()}
+               deliver report report_error prepare end
         fun unavailable () = raise Ended (Unavailable "no local source build for the requested action and attempt")
       in
         case (spec, fleet) of
@@ -600,8 +604,8 @@ fun run_replay {fallback} with_stage request results =
     case #target request of
         Request.Saved _ => raise Ended (Failed "the request names a saved state, not a place to replay to")
       | Request.Replay (replay as {locations, ...}) =>
-          with_stage check replay (fn tc => fn refusal => fn prepare =>
-            start tc request stop NONE ignore deliver report report_error
+          with_stage check replay (fn tc => fn {before_launch, refusal} => fn prepare =>
+            start tc request stop NONE {before_admit = ignore, before_launch = before_launch} deliver report report_error
               (fn dir => fn run => prepare dir (run_launch {fallback = fallback, refusal = refusal} locations run))))
 
 fun run_fleet toolchain spec request (fleet : fleet) =

@@ -67,6 +67,7 @@ struct
       fun verify_expansion (expand, expected) =
         let val actual = expand ()
               handle HolbuildBuildPlan.Error detail => changed detail
+                   | HolbuildProject.Error detail => changed detail
                    | IO.Io _ => changed "library extra inputs are unavailable"
                    | OS.SysErr _ => changed "library extra inputs are unavailable"
         in if sorted_paths actual = expected then () else changed "library extra inputs changed" end

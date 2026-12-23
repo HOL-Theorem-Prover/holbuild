@@ -1,3 +1,5 @@
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -5,6 +7,8 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -112,16 +116,28 @@ def write_request(run: Run, *lines: str, arguments: str = "", entry: str = "Prob
         "invocation=test", *fields, ""]))
 
 
-def call(run: Run, where: str, status: str) -> Frames:
+def call(run: Run, where: str, status: str, *,
+         driver_flags: tuple[str, ...] = (),
+         after_start: Callable[[subprocess.Popen[str]], None] | None = None) -> Frames:
     """The frames between the invocation and the status, which starts with STATUS."""
     root = work / where
     (root / source).write_text(run.text)
     with results.open("wb") as stream:
         fd = stream.fileno()
         descriptor.write_text(run.descriptor)
-        done = subprocess.run(
-            [*command, *(run.warm if where == "warm" else run.cold), "--call", str(request), "--results-fd", str(fd)],
-            cwd=root, env=env, pass_fds=(fd,), capture_output=True, text=True, timeout=60)
+        argv = [binary, *driver_flags, *command[1:], *(run.warm if where == "warm" else run.cold),
+                "--call", str(request), "--results-fd", str(fd)]
+        with subprocess.Popen(argv, cwd=root, env=env, pass_fds=(fd,), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as child:
+            try:
+                if after_start is not None:
+                    after_start(child)
+                stdout, stderr = child.communicate(timeout=60)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    child.wait(timeout=10)
+        done = subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
     with results.open("rb") as stream:
         frames = read_frames(stream)
     assert [frames[0], frames[-2][0], frames[-1][0]] == [("invocation", "test"), "status", "phases"], (frames, done)
@@ -147,6 +163,8 @@ def states() -> set[Path]:
 # A warm run has only the script. A cold run restores the dependencies itself.
 for where in ("warm", "cold"):
     (work / where / "src").mkdir(parents=True)
+library = work / "cold/src/ReplayLib.sml"
+shutil.copyfile("src/ReplayLib.sml", library)
 (work / "tool").mkdir()
 (work / "scratch").touch()
 
@@ -270,3 +288,86 @@ for store in (session, cache):
     shutil.rmtree(store / "checkpoint-store", ignore_errors=True)
 call(seed, "warm", "fallback state ")
 assert records(call(seed, "cold", "completed")) == ["T | "]
+
+# Check the declared library again after admission and before accepting a replay.
+guarded = check(original.replace("Ancestors Parent\n", "Ancestors Parent\nLibs ReplayLib\n"), marked)
+assert guarded.passed, guarded
+library_bytes = library.read_bytes()
+
+
+def wait_for(child: subprocess.Popen[str], ready: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 20
+    while child.poll() is None and time.monotonic() < deadline:
+        if ready():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"call did not reach its barrier (status {child.poll()})")
+
+
+memory = work / "call-memory"
+memory.mkdir()
+(memory / "memory.max").write_text(str(8 * 1024**3))
+current = memory / "memory.current"
+current.write_text(str(15 * 1024**3 // 2))
+waiters = work / "call-waiters"
+waiters.mkdir()
+preparing = work / "call-preparation.lock"
+loaded_library = work / "call-library-loaded"
+admission_env = {
+    "HOLBUILD_TEST_CGROUP": str(memory),
+    "HOLBUILD_REMOTE_PREPARATION_RUNNING_LOCK": str(preparing),
+    "HOLBUILD_REMOTE_PREPARATION_WAITER_DIR": str(waiters),
+    "HOLBUILD_TEST_CALL_LIBRARY_LOADED": str(loaded_library),
+}
+
+
+def edit_while_waiting(child: subprocess.Popen[str]) -> None:
+    wait_for(child, lambda: next(waiters.glob("preparation-wait-*"), None) is not None)
+    library.write_bytes(library_bytes + b"\n(* changed during admission *)\n")
+    current.write_text("0")
+
+
+write_request(guarded, *before(guarded, "first"))
+env.update(admission_env)
+try:
+    with preparing.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert call(guarded, "cold", "failed declared source or input changed", after_start=edit_while_waiting,
+                    driver_flags=("--cooperate-dir", str(work / "call-cooperate"),
+                                  "--machine-max-mem", "8192", "--child-charge", "1024")) == []
+    assert not loaded_library.exists()
+finally:
+    library.write_bytes(library_bytes)
+    for name in admission_env:
+        del env[name]
+
+replay_fifo = work / "replay-input"
+os.mkfifo(replay_fifo)
+
+
+def edit_before_acceptance(child: subprocess.Popen[str]) -> None:
+    def release_when_reading() -> bool:
+        try:
+            writer = os.open(replay_fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            if error.errno == errno.ENXIO:
+                return False
+            raise
+        try:
+            library.write_bytes(library_bytes + b"\n(* changed during replay *)\n")
+        finally:
+            os.close(writer)
+        return True
+
+    wait_for(child, release_when_reading)
+
+
+env["HOLBUILD_TEST_LATE_FILE"] = str(replay_fifo)
+write_request(guarded, *before(guarded, "third"))
+try:
+    assert records(call(guarded, "cold", "failed declared source or input changed",
+                        after_start=edit_before_acceptance)) == []
+finally:
+    library.write_bytes(library_bytes)
+    del env["HOLBUILD_TEST_LATE_FILE"]
+assert records(call(guarded, "cold", "completed")) == ["T | "]
