@@ -10,7 +10,7 @@ source "$SCRIPT_DIR/../../lib.sh"
 # Linux sizes the page-cache folio of a buffered write by the write's length,
 # so no single write(2) or pwrite64(2) of a file may exceed 64 KiB: multi-MiB
 # text through the whole-text writers, a multi-MiB cache blob restored by
-# fetch_blob, and a decoded zstd blob of 1 MiB frames.
+# fetch_blob, a decoded zstd blob of 1 MiB frames, and plain/zstd fixture PUTs.
 if [[ $(uname -s) != Linux ]]; then
   echo 'SKIP bounded-writes (traces Linux write sizes with strace)'
   exit 0
@@ -21,19 +21,110 @@ tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 mkdir -p "$tmpdir"/out/{file-util,remote-cache,blob,zstd} "$tmpdir/cache"
 
-python3 - "$SCRIPT_DIR/../../fixtures" "$tmpdir" <<'PY'
+check_writes() {
+  python3 - "$tmpdir/out" "$@" <<'PY'
+import re
+import sys
+
+out, log, *groups = sys.argv[1:]
+call = re.compile(r'^(?:\d+\s+)?(write|pwrite64)\(\d+<([^>]*)>, ""\.*, (\d+)')
+largest = {}
+written = {}
+with open(log) as trace:
+    for line in trace:
+        match = call.match(line)
+        if not match or not match.group(2).startswith(out + "/"):
+            continue
+        group = match.group(2)[len(out) + 1:].split("/")[0]
+        size = int(match.group(3))
+        largest[group] = max(largest.get(group, 0), size)
+        written[group] = written.get(group, 0) + size
+failed = False
+for group in groups:
+    if written.get(group, 0) < 3 << 20:
+        print(f"{group}: traced only {written.get(group, 0)} bytes of writes", file=sys.stderr)
+        failed = True
+    elif largest[group] > 65536:
+        print(f"{group}: a write of {largest[group]} bytes", file=sys.stderr)
+        failed = True
+sys.exit(1 if failed else 0)
+PY
+}
+
+strace -f -qq -s 0 -y -e trace=write,pwrite64 -o "$tmpdir/fixture-strace.log" \
+  python3 - "$SCRIPT_DIR/../../fixtures" "$tmpdir" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.client import HTTPConnection
 import os
 import pathlib
+import subprocess
 import sys
+import time
 
 fixtures, out = map(pathlib.Path, sys.argv[1:3])
 sys.path.insert(0, str(fixtures))
 from zstd_frames import zstd_encode  # noqa: E402
 
-data = os.urandom(3 << 20)
+data = os.urandom((3 << 20) + 17)
 (out / "blob").write_bytes(data)
-(out / "blob.zst").write_bytes(zstd_encode(data))
+compressed = zstd_encode(data)
+(out / "blob.zst").write_bytes(compressed)
+
+
+def wait_for(path: pathlib.Path) -> None:
+    deadline = time.monotonic() + 10
+    while not path.is_file() or not path.stat().st_size:
+        assert time.monotonic() < deadline, f"timed out waiting for {path}"
+        time.sleep(0.01)
+
+
+def check_put(name: str, payload: bytes, *, encoded: bool) -> None:
+    state = out / name
+    state.mkdir()
+    port_file = state / "port"
+    control = state / "control"
+    control.mkdir()
+    with subprocess.Popen([
+        sys.executable, str(fixtures / "remote_cache_server.py"),
+        str(out / "out" / name), str(port_file), str(state / "requests"), str(control),
+    ]) as server:
+        try:
+            wait_for(port_file)
+            port = int(port_file.read_text())
+
+            def request(method: str, status: int, body: bytes | None = None,
+                        *, zstd: bool = False) -> bytes:
+                headers = {"Content-Encoding": "zstd"} if zstd else {}
+                with closing(HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
+                    conn.request(method, "/cas/object", body, headers)
+                    response = conn.getresponse()
+                    assert response.status == status, response.status
+                    return response.read()
+
+            previous = b"old object"
+            request("PUT", 201, previous)
+            (control / "cas-put-enable").touch()
+            release = control / "cas-put-release"
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                put = executor.submit(request, "PUT", 201, payload, zstd=encoded)
+                try:
+                    wait_for(control / "cas-put-count")
+                    assert request("GET", 200) == previous
+                finally:
+                    release.touch()
+                while not put.done():
+                    assert request("GET", 200) in (previous, data)
+                assert put.result() == b""
+            assert request("GET", 200) == data
+        finally:
+            server.terminate()
+
+
+check_put("fixture-plain", data, encoded=False)
+check_put("fixture-zstd", compressed, encoded=True)
 PY
+check_writes "$tmpdir/fixture-strace.log" fixture-plain fixture-zstd
 
 cat > "$tmpdir/bounded-writes.sml" <<'SML'
 val root = valOf (OS.Process.getEnv "HOLBUILD_ROOT");
@@ -96,29 +187,4 @@ if grep -q "^SKIP" "$tmpdir/check.log"; then
 fi
 require_grep "bounded writes wrote" "$tmpdir/check.log"
 
-python3 - "$tmpdir/out" "$tmpdir/strace.log" <<'PY'
-import re
-import sys
-
-out, log = sys.argv[1:3]
-call = re.compile(r'^(?:\d+\s+)?(write|pwrite64)\(\d+<([^>]*)>, ""\.*, (\d+)')
-largest = {}
-written = {}
-for line in open(log):
-    match = call.match(line)
-    if not match or not match.group(2).startswith(out + "/"):
-        continue
-    group = match.group(2)[len(out) + 1:].split("/")[0]
-    size = int(match.group(3))
-    largest[group] = max(largest.get(group, 0), size)
-    written[group] = written.get(group, 0) + size
-failed = False
-for group in ["build-exec", "file-util", "remote-cache", "blob", "zstd"]:
-    if written.get(group, 0) < 3 << 20:
-        print(f"{group}: traced only {written.get(group, 0)} bytes of writes", file=sys.stderr)
-        failed = True
-    elif largest[group] > 65536:
-        print(f"{group}: a write of {largest[group]} bytes", file=sys.stderr)
-        failed = True
-sys.exit(1 if failed else 0)
-PY
+check_writes "$tmpdir/strace.log" build-exec file-util remote-cache blob zstd
