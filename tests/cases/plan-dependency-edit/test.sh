@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A dependency edit planned as a delta gives the plan and the dependency table of a full plan.
+# An edit planned as a delta gives the plan and the dependency table of a full plan.
 set -euo pipefail
 
 HOLBUILD_BIN=$1
@@ -20,7 +20,25 @@ printf 'Theory Far\nAncestors bool\n' > "$tmp/remote/FarScript.sml"
 printf 'Theory Farther\nAncestors Far\n' > "$tmp/remote/FartherScript.sml"
 remote_rev=$(init_git_repo "$tmp/remote")
 
-HOLBUILD_PLAN_RECORD=off HOLBUILD_PIPELINE=on python3 - "$HOLBUILD_BIN" "$tmp" "$remote_rev" <<'PY'
+# A pinned package with a theory in the project that uses it, and one with a theory that its own build replaces.
+mkdir "$tmp/linking" "$tmp/replacing"
+printf '[project]\nname = "linking"\n[build]\nmembers = ["LinkedScript.sml"]\n' > "$tmp/linking/holproject.toml"
+ln -s "$tmp/linked/project/data/linked" "$tmp/linking/LinkedScript.sml"
+linking_rev=$(init_git_repo "$tmp/linking")
+printf '[project]\nname = "replacing"\n[build]\nmembers = ["."]\n' > "$tmp/replacing/holproject.toml"
+printf 'Theory Replaced\nAncestors bool\n' > "$tmp/replacing/ReplacedScript.sml"
+cat > "$tmp/replacing/MakerScript.sml" <<'SML'
+Theory Maker
+Ancestors bool
+fun holbuild_extra_outputs (_ : string list) = ();
+val _ = holbuild_extra_outputs ["ReplacedScript.sml"];
+val out = TextIO.openOut "ReplacedScript.sml";
+val _ = TextIO.output (out, "Theory Replaced\nAncestors bool\n(* built *)\n");
+val _ = TextIO.closeOut out;
+SML
+replacing_rev=$(init_git_repo "$tmp/replacing")
+
+HOLBUILD_PLAN_RECORD=off HOLBUILD_PIPELINE=on python3 - "$HOLBUILD_BIN" "$tmp" "$remote_rev" "$linking_rev" "$replacing_rev" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import json
 from machine_plan import load_plan, patched, run_cli, slice_for, staged, table_rows
@@ -29,7 +47,7 @@ from pathlib import Path
 import random
 import sys
 
-binary, tmp, remote_rev = sys.argv[1:]
+binary, tmp, remote_rev, linking_rev, replacing_rev = sys.argv[1:]
 work = Path(tmp)
 cmd = [binary, "--cache-dir", str(work / "cache")]
 manifest = (work / "project/holproject.toml").read_text()
@@ -106,30 +124,36 @@ class Project:
         self.plan, self.table = self.full("base", cwd)
         return self
 
-    def incremental(self, paths, sources=(), tables=True):
+    def incremental(self, kinds, sources=(), tables=True):
         """One pass, on the files the coordinator would stage for it."""
         (self.dir / "slice").write_text(json.dumps(
-            slice_for(self.plan, [dict(path=path, kind="modified") for path in paths], sources)))
+            slice_for(self.plan, [dict(path=path, kind=kind) for path, kind in kinds.items()], sources)))
         flags = ["--base-slice", self.dir / "slice", "--plan-deps-delta-out", self.dir / "delta"]
         if self.overlay is not None:
             (self.dir / "overlay").write_text(self.overlay)
             flags += ["--base-plan-deps-delta", self.dir / "overlay"]
         if tables:
             flags += ["--base-plan-deps", self.dir / "base.deps", "--base-load-index", self.dir / "base.index"]
-        with staged(self.root, self.sparse, [*paths, *sources, *(self.staged if tables else [])]):
+        with staged(self.root, self.sparse, [*kinds, *sources, *(self.staged if tables else [])]):
             return json.loads(self.run(self.planner(*flags), self.sparse, self.cwd))
 
     def edit(self, edits):
-        """The answer to an edit, and the sources each pass asked for."""
+        """The answer to an edit, and the sources each pass asked for. No text deletes the file."""
+        kinds = {}
         for path, text in edits.items():
-            assert (self.root / path).read_text() != text, path
-            self.write(path, text)
-        first = self.incremental(edits, tables=False)
+            file = self.root / path
+            kinds[path] = "deleted" if text is None else "modified" if file.exists() else "added"
+            if text is None:
+                file.unlink()
+            else:
+                assert kinds[path] == "added" or file.read_text() != text, path
+                self.write(path, text)
+        first = self.incremental(kinds, tables=False)
         if first["type"] != "fallback" or first["reason"] != "dependency_facts_changed":
             return first, None
         asked = []
         while True:
-            answer = self.incremental(edits, [path for paths in asked for path in paths])
+            answer = self.incremental(kinds, [path for paths in asked for path in paths])
             if answer["type"] != "need_sources":
                 return answer, asked
             assert len(asked) < 10
@@ -198,6 +222,105 @@ def libraries():
     p.same({SIDE: script("Side", libs=["numLib"])})  # in the HOL base only
     p.same({SIDE: script("Side", body="val _ = List.map; val _ = stringSyntax.mk_char;\n")})
     p.same({SIDE: script("Side"), TOP: script("Top", ["Middle"])})
+
+
+def unplanned():
+    """Edits of files that no root reaches."""
+    p = Project("unplanned", targets=["TopTheory"]).start()
+    p.same({SIDE: script("Side", ["Two"])})
+    p.same({"src/Helper.sml": library("Helper")["src/Helper.sml"], "data/input": "other\n"})
+    p.same({"src/TwoScript.sml": script("Two", body=extra("holbuild_extra_outputs", "made"))})
+    p.same({"src/TwoScript.sml": script("Two"), LEFT: script("Left", body="(* content *)\n")})
+    # One comes into the plan with the edit that needs it, and leaves it again.
+    p.same({"src/TwoScript.sml": script("Two", body="(* edited *)\n"), TOP: script("Top", ["Middle", "Two"])}, None)
+    p.same({"src/TwoScript.sml": script("Two")})
+    p.same({TOP: script("Top", ["Middle"])})
+    p.same({"src/TwoScript.sml": script("Two", ["string"])})
+
+
+def unplanned_refused(name, edits, reason, files=None):
+    def check():
+        p = Project("unplanned-" + name, files, targets=["TopTheory"]).start()
+        assert p.plan["unplanned_edits"]
+        p.refused(edits, reason)
+    return check
+
+
+OUTSIDE = {SIDE: script("Side", ["Two"])}
+UNPLANNED_REFUSED = [
+    unplanned_refused("shadow", OUTSIDE | {"src/new/LeftScript.sml": script("Left")}, "file_added"),
+    unplanned_refused("added", {"data/new": "new\n"}, "file_added"),
+    unplanned_refused("deleted", {SIDE: None}, "file_deleted"),
+    unplanned_refused("manifest", {"holproject.toml": manifest}, "manifest_changed"),
+    unplanned_refused("other-manifest", {"near/holproject.toml": "# changed\n"}, "manifest_changed",
+                      {"near/holproject.toml": "\n"}),
+    unplanned_refused("input", {"data/input": "other\n"}, "extra_input_changed", {TOP: script("Top", ["Middle", "Reads"])}),
+    unplanned_refused("own-files", {".holbuild/notes": "other\n"}, "unindexed_file_changed", {".holbuild/notes": "\n"}),
+]
+
+
+def unmarked():
+    p = Project("unmarked", targets=["TopTheory"]).start()
+    p.plan["unplanned_edits"] = False
+    p.refused(OUTSIDE, "unindexed_file_changed")
+
+
+def unplanned_link():
+    p = Project("unplanned-link", targets=["TopTheory"]).start()
+    p.write("data/side", script("Side", ["Two"]))
+    (p.root / SIDE).unlink()
+    (p.root / SIDE).symlink_to("../data/side")
+    answer = p.incremental({SIDE: "modified"}, tables=False)
+    assert (answer["type"], answer.get("reason")) == ("fallback", "file_kind_changed"), answer
+
+
+def unplanned_unreadable():
+    p = Project("unplanned-unreadable", targets=["TopTheory"]).start()
+    (p.root / SIDE).chmod(0)
+    if os.access(p.root / SIDE, os.R_OK):
+        return  # root reads everything
+    (p.dir / "slice").write_text(json.dumps(slice_for(p.plan, [dict(path=SIDE, kind="modified")])))
+    answer = json.loads(p.run(p.planner("--base-slice", p.dir / "slice"), p.root, p.root))
+    assert (answer["type"], answer.get("reason")) == ("fallback", "file_kind_changed"), answer
+
+
+def unplanned_artifacts():
+    """A command run in a folder of the project keeps its artifacts there."""
+    notes = "work/.holbuild/notes"
+    p = Project("unplanned-artifacts", {notes: "\n"}, targets=["TopTheory"])
+    p.start(cwd=p.root / "work")
+    assert p.plan["unplanned_edits"]
+    p.refused({notes: "other\n"}, "unindexed_file_changed")
+
+
+def readable_edits():
+    """Packages that can read a file of the project outside the plan."""
+    def pinned(name, rev):
+        return f'\n[dependencies.{name}]\ngit = "file://{work}/{name}"\nrev = "{rev}"\n'
+
+    def reads(p, edits=OUTSIDE, reason="unindexed_file_changed"):
+        p.start()
+        assert not p.plan["unplanned_edits"]
+        p.refused(edits, reason)
+
+    inside = Project("override-inside", {**overridden, "near/NearScript.sml": script("Near")}, targets=["TopTheory"])
+    reads(inside)
+    reads(inside, {"near/holproject.toml": overridden["near/holproject.toml"] + "# changed\n"}, "manifest_changed")
+    reads(Project("override-outside", with_manifest(pinned("remote", remote_rev)) | {
+        ".holconfig.toml": f'[overrides.remote]\npath = "{work}/remote"\n'}, targets=["TopTheory"]))
+    reads(Project("linked", with_manifest(pinned("linking", linking_rev)) | {"data/linked": script("Linked")},
+                  targets=["TopTheory"]),
+          {"data/linked": script("Linked", body=extra("holbuild_extra_outputs", "made"))})
+    p = Project("replaced", with_manifest(pinned("replacing", replacing_rev)), targets=["TopTheory"]).start()
+    assert p.plan["unplanned_edits"]
+    p.run([*cmd, "build", "--skip-checkpoints", "MakerTheory"], p.root, p.root)
+    reads(p)
+
+
+def no_plan():
+    p = Project("no-plan", targets=("--context", "hol:bool"))
+    plan, _ = p.full("base")
+    assert not plan["nodes"] and not plan["unplanned_edits"]
 
 
 def dropped_input():
@@ -317,6 +440,7 @@ def git_dependency():
     dependency = f'\n[dependencies.remote]\ngit = "file://{work}/remote"\nrev = "{remote_rev}"\n'
     files = {"holproject.toml": manifest + ROOTS + dependency, SIDE: script("Side", ["Far"])}
     p = Project("git", files).start()
+    assert p.plan["unplanned_edits"]
     p.same({TOP: script("Top", ["Middle", "Far"])})
     p.refused({TOP: script("Top", ["Middle", "Farther"])})  # a new theory in a checkout
 
@@ -391,7 +515,7 @@ def usage():
 
 
 def random_edits(seed):
-    """25 dependency edits in a row, each on the plan the last one made."""
+    """25 dependency edits in a row, some beside an edit outside the plan, each on the plan the last one made."""
     def check():
         rng = random.Random(seed)
         names = [f"N{i}" for i in range(24)]
@@ -424,7 +548,9 @@ def random_edits(seed):
         for step in range(25):
             planned = {row["key"].split("\0")[2].removesuffix("Theory") for row in p.plan["records"]} & set(names)
             edits = {}
-            for name in rng.sample(sorted(planned), min(len(planned), rng.choice((1, 1, 2)))):
+            outside = sorted(set(names) - planned)
+            for name in (rng.sample(sorted(planned), min(len(planned), rng.choice((1, 1, 2))))
+                         + rng.sample(outside, min(len(outside), rng.choice((0, 1))))):
                 if rng.random() < 0.9:
                     toggle(name)
                 edits |= files(name)
@@ -435,10 +561,11 @@ def random_edits(seed):
     return check
 
 
-CASES = [parents, libraries, dropped_input, dropped_alias, listed_files, generated_source, script_signature, source_dir,
+CASES = [parents, libraries, unplanned, unmarked, unplanned_link, unplanned_unreadable, unplanned_artifacts,
+         readable_edits, no_plan, dropped_input, dropped_alias, listed_files, generated_source, script_signature, source_dir,
          split_library, undecodable_path, selected_run, targets, git_dependency, overridden_dependency, aliased_source,
          older_plan, usage,
-         *map(policy, POLICIES), *REFUSED, *map(random_edits, range(4))]
+         *map(policy, POLICIES), *REFUSED, *UNPLANNED_REFUSED, *map(random_edits, range(4))]
 with ThreadPoolExecutor(int(os.environ.get("HOLBUILD_TEST_JOBS", "2"))) as pool:
     runs = [pool.submit(case) for case in reversed(CASES)]
 failures = [run.exception() for run in runs if run.exception()]
