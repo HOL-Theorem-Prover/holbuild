@@ -117,7 +117,8 @@ def plan(file):
     graph = decode_plan(wire)
     assert set(graph) == {"api_version", "type", "minimum_version", "toolchain", "request",
                           "nodes", "records", "entry_sources", "guards", "load_index", "pipeline_switch", "config_environment",
-                          "slice_compatible", "load_index_key", "plan_deps_key", "roots", "split_libraries"}
+                          "slice_compatible", "load_index_key", "plan_deps_key", "roots", "split_libraries",
+                          "unplanned_edits"}
     assert graph["api_version"] == 3 and graph["type"] == "plan" and graph["slice_compatible"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", graph["minimum_version"])
     for name in ("load_index_key", "plan_deps_key"):
