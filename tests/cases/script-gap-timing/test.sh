@@ -34,8 +34,13 @@ QED
 val slow_evaluation = (pause 0.3; EVAL ``2 + 3 : num``);
 SML
 
-(cd "$project" && "$HOLBUILD_BIN" build --skip-checkpoints TimingTheory) > "$tmpdir/build.log" 2>&1 ||
-  { cat "$tmpdir/build.log" >&2; exit 1; }
+build_timing() {
+  local target=$1
+  (cd "$project" && "$HOLBUILD_BIN" build --skip-checkpoints "$target") > "$tmpdir/$target.log" 2>&1 ||
+    { cat "$tmpdir/$target.log" >&2; exit 1; }
+}
+
+build_timing TimingTheory
 log=$project/.holbuild/logs/current/timings/TimingTheory/build.log
 python3 - "$project/src/TimingScript.sml" "$log" <<'PY'
 from pathlib import Path
@@ -62,3 +67,49 @@ assert sum(row["kind"] == "gap" for row in rows) <= 4, rows
 assert sum(row["kind"] == "export" for row in rows) == 1, rows
 assert "holgap=" in log and "holpartend=" in log and "holexitmark=" in log
 PY
+
+sed -i '/^val slow_evaluation/i #(LINE=100)' "$project/src/TimingScript.sml"
+build_timing TimingTheory
+require_grep '^holbuild script-timing kind=tail seconds=.* longest-phrase=[0-9][0-9]*-101 ' "$log"
+sed -i '/^#(LINE=100)$/d' "$project/src/TimingScript.sml"
+
+cat > "$project/src/CompoundScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Compound";
+
+Theorem first: T
+Proof
+  simp[]
+QED
+
+val slow = OS.Process.sleep (Time.fromMilliseconds 300);
+local
+Theorem second: T
+Proof
+  simp[]
+QED
+in
+val _ = export_theory ();
+end;
+SML
+
+build_timing CompoundTheory
+compound_log=$project/.holbuild/logs/current/timings/CompoundTheory/build.log
+require_grep '^holbuild script-timing kind=gap seconds=.* longest-phrase=9-9 ' "$compound_log"
+
+for failure in \
+  'raise Fail "timing test failure"' \
+  'Feedback.render_exn (mk_HOL_ERR "Timing" "fixture" "timing test failure")'
+do
+  sed -i '$d' "$project/src/TimingScript.sml"
+  printf 'val _ = %s;\n' "$failure" >> "$project/src/TimingScript.sml"
+  if (cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints --retain-debug-artifacts TimingTheory) > "$tmpdir/failure.jsonl"; then
+    echo "expected TimingTheory to fail" >&2
+    exit 1
+  fi
+  require_grep '"event":"error".*timing test failure' "$tmpdir/failure.jsonl"
+  if [[ $failure == Feedback.* ]]; then
+    require_grep 'child failure:\\nException raised at Timing\.fixture:' "$tmpdir/failure.jsonl"
+  fi
+  require_grep '^holbuild script-timing kind=gap seconds=.* longest-phrase=12-12 ' "${log%/*}/instrumented-failure.log"
+done

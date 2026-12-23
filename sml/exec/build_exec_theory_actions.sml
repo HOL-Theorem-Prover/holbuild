@@ -903,10 +903,13 @@ fun write_theory_script capture defer_proofs policy completion_checkout root che
     val source_name = #source_name action
     val logical = #logical action
     val generated_script = Path.concat (Path.dir script_start, Base.generated_script_file)
-    val last_line = HolbuildTheoryDiagnostics.line_number_at source_text (size source_text)
-    fun write_source text =
-      Base.write_text generated_script
-        ("val () = HolbuildScriptLastLine := " ^ Int.toString last_line ^ ";\n" ^ text)
+    (* Compiler lookahead can land on inserted scaffolding beyond EOF.
+       A script that may renumber its lines cannot use a physical bound. *)
+    val line_limit =
+      if String.isSubstring "LINE" source_text then ""
+      else "val _ = HolbuildPhysicalLineLimit := " ^
+           Int.toString (HolbuildTheoryDiagnostics.line_number_at source_text (size source_text)) ^ ";\n"
+    fun write_source text = Base.write_text generated_script (line_limit ^ text)
     val load_lines = map (Base.theory_load_line root) (#loads action)
     fun proof_record _ =
       let

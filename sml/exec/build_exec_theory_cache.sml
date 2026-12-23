@@ -441,7 +441,9 @@ fun script_error_excerpt stage =
         fun natural value = value <> "" andalso CharVector.all Char.isDigit value
         fun timing_field field =
           case KV.pair field of SOME (name, value) => name <> "" andalso natural value | NONE => false
-        fun named_time key field = Option.getOpt (Option.map natural (KV.value key field), false)
+        fun matches key valid field =
+          Option.getOpt (Option.map valid (KV.value key field), false)
+        fun named_time key field = matches key natural field
         fun phase_footer fields =
           case (fields, rev fields) of
               (load_end :: _, ending :: part_end :: _ :: _) =>
@@ -452,12 +454,27 @@ fun script_error_excerpt stage =
         fun source_totals fields =
           ListPair.allEq (fn (key, field) => named_time key field)
             (["srclib", "srclibn", "srcrt", "srcrtn", "srcthy", "srcthyn"], fields)
-        fun is_label key field =
-          Option.getOpt (Option.map (fn value => value <> "") (KV.value key field), false)
+        fun is_label key field = matches key (fn value => value <> "") field
+        fun seconds value =
+          case String.fields (fn c => c = #".") value of
+              [whole, fraction] => natural whole andalso size fraction = 3 andalso natural fraction
+            | _ => false
+        fun line_range value =
+          case String.fields (fn c => c = #"-") value of
+              [first, last] => natural first andalso natural last
+            | _ => false
+        fun stretch kind elapsed range =
+          (kind = "kind=gap" orelse kind = "kind=tail") andalso
+          matches "seconds" seconds elapsed andalso matches "lines" line_range range
         (* These are the timing reports written by the child's exit hooks. *)
         fun exit_report line =
           case String.tokens Char.isSpace line of
               "holbuild" :: "hol-phases" :: fields => phase_footer fields orelse source_totals fields
+            | ["holbuild", "script-timing", "kind=export", elapsed] => matches "seconds" seconds elapsed
+            | ["holbuild", "script-timing", kind, elapsed, range] => stretch kind elapsed range
+            | ["holbuild", "script-timing", kind, elapsed, range, longest, phrase_time] =>
+                stretch kind elapsed range andalso matches "longest-phrase" line_range longest andalso
+                matches "phrase-seconds" seconds phrase_time
             | ["holbuild", "source-load", context, kind, name, count, total, self] =>
                 is_label "ctx" context andalso is_label "kind" kind andalso is_label "name" name andalso
                 named_time "n" count andalso named_time "total_us" total andalso named_time "self_us" self
