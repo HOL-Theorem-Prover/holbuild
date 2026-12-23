@@ -75,7 +75,7 @@ class Holds:
 
     def route_check(
         self, check: ReadyCheck, host_tracker: HostTracker, saver: str | None,
-        first_hosts: Callable[[], frozenset[str]], now: datetime, tick: float, *, deps: str | None = None,
+        first_hosts: Callable[[str | None], frozenset[str]], now: datetime, tick: float, *, deps: str | None = None,
         include_pending: bool = False, memory_report: HostReport | None = None,
     ) -> CheckRouting:
         refused = self.refusing_hosts.get(check.key)
@@ -106,7 +106,7 @@ class Holds:
 
     @staticmethod
     def _check_hold(
-        check: ReadyCheck, first_hosts: Callable[[], frozenset[str]], now: datetime, route: CheckRouting,
+        check: ReadyCheck, first_hosts: Callable[[str | None], frozenset[str]], now: datetime, route: CheckRouting,
     ) -> CheckRouting:
         if check.at is None:
             return route
@@ -115,9 +115,7 @@ class Holds:
             return route
         if route.saver is not None and route.released is None and route.refusing_host != route.saver:
             return replace(route, hosts=frozenset({route.saver}), until=until)
-        hosts = first_hosts()
-        if route.refusing_host is not None:
-            hosts -= {route.refusing_host}
+        hosts = first_hosts(route.refusing_host)
         return replace(route, hosts=hosts, until=until, ordinary_hold=True) if hosts else route
 
     def after_last_grant(self, check: ReadyCheck) -> bool:

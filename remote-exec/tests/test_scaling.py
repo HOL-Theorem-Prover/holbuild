@@ -2152,12 +2152,13 @@ async def test_released_check_placement(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, path: str, state: str,
 ) -> None:
     coordinator.settings.warm_workers = 4 if state == "refused" else 2
+    prefer_burst = state in ("idle", "refused")
     warm = asdict(make_host_report("warm"))
     await save_repeat(http, cache, host_id="burst" if state == "refused" else "warm")
 
     def add_burst(host: HostReport, *, base: int = 16) -> None:
         coordinator.report_host(host)
-        coordinator.report_worker(host.id, f"{host.id}-ordinary", ["high", "standard"])
+        coordinator.report_worker(host.id, f"{host.id}-ordinary", ["high", "standard"], idle=True)
         coordinator.report_worker(host.id, f"{host.id}-check", ["standard"], kind="check", host_workers=base)
 
     burst = make_host_report("burst", rank=1, memory_short=state == "short")
@@ -2171,7 +2172,6 @@ async def test_released_check_placement(
     if state == "refused":
         target = make_host_report("alternate", rank=2)
         add_burst(target)
-        add_burst(make_host_report("tail", rank=3))
         batch = await submit_as(http, "edit", "repeat")
         leased = await claim(http, worker="burst-check", host=asdict(burst), kind="check", host_workers=16)
         assert leased is not None and leased["batch_id"] == str(batch)
@@ -2179,10 +2179,16 @@ async def test_released_check_placement(
 
     tasks = []
     try:
-        warm_task = asyncio.create_task(claim(http, worker="warm-ordinary", host=warm, wait_s=10))
-        tasks.append(warm_task)
-        await wait_until(lambda: any(w.worker == "warm-ordinary" for w in coordinator.claim_waiters), 2)
-        warm_waiter = next(w for w in coordinator.claim_waiters if w.worker == "warm-ordinary")
+        warm_task = None
+        warm_waiter = None
+        if path == "push" or prefer_burst:
+            warm_task = asyncio.create_task(claim(http, worker="warm-ordinary", host=warm, wait_s=10))
+            tasks.append(warm_task)
+            await wait_until(lambda: any(w.worker == "warm-ordinary" for w in coordinator.claim_waiters), 2)
+            warm_waiter = next(w for w in coordinator.claim_waiters if w.worker == "warm-ordinary")
+        else:
+            coordinator.report_worker("warm", "warm-ordinary", ["standard"], idle=True)
+            coordinator.report_worker("warm", "warm-spare", ["standard"])
         target_task = None
         if path == "push" and state in ("idle", "short", "refused"):
             for candidate in (burst, target) if state == "refused" else (target,):
@@ -2202,20 +2208,29 @@ async def test_released_check_placement(
                 http, refusal_token, result("edit", "failed", "memory_refused"),
             )).is_success
 
-        if state in ("idle", "refused"):
-            assert not warm_waiter.wake.done()
-            if target_task is None:
+        if prefer_burst:
+            assert warm_waiter is not None and not warm_waiter.wake.done()
+        if path == "push" and state in ("short", "refused"):
+            assert any(w.worker == "burst-ordinary" for w in coordinator.claim_waiters)
+        if path == "pull":
+            if state == "busy":
+                # A new standard-capable burst poll would add an idle worker to the host.
+                assert await claim(http, "high", "burst-high-only", host=asdict(burst)) is None
+            elif state != "idle":
+                assert await claim(
+                    http, "high", "burst-poll", host=asdict(burst), also_claim=["standard"],
+                ) is None
+            if prefer_burst:
                 picked = await claim(
-                    http, worker=f"{target.id}-ordinary", host=asdict(target), tier="high", also_claim=["standard"],
+                    http, "high", f"{target.id}-ordinary", host=asdict(target), also_claim=["standard"],
                 )
             else:
-                picked = await asyncio.wait_for(asyncio.shield(target_task), 1)
-            assert picked is not None and picked["batch_id"] == str(batch)
-            assert all(task is target_task or not task.done() for task in tasks)
+                picked = await claim(http, worker="warm-ordinary", host=warm)
         else:
-            picked = await asyncio.wait_for(asyncio.shield(warm_task), 1)
-            assert picked is not None and picked["batch_id"] == str(batch)
-            assert all(task is warm_task or not task.done() for task in tasks)
+            selected_task = target_task if prefer_burst else warm_task
+            assert selected_task is not None
+            picked = await asyncio.wait_for(asyncio.shield(selected_task), 1)
+        assert picked is not None and picked["batch_id"] == str(batch)
     finally:
         for task in tasks:
             task.cancel()
@@ -2312,6 +2327,8 @@ async def test_check_placement_scans_kept_hosts_once_per_tier_while_holds_are_li
         for n in range(3):
             check = coordinator_module.ReadyCheck(uuid4(), tier, str(n), "pkg:repeat", now)
             coordinator.holds.checks[check.key] = check
+            if n == 0:
+                coordinator.holds.refusing_hosts[check.key] = "warm"
 
     assert coordinator._held_for(["high", "standard"], "burst") == {"high", "standard"}
     assert scans == ["high", "standard"]

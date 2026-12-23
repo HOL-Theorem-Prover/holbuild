@@ -473,7 +473,7 @@ class _BuildChoice:
     only_held: bool
 
 
-_CheckHosts = Callable[[str, bool], frozenset[str]]
+_CheckHosts = Callable[[str, bool, str | None], frozenset[str]]
 
 
 @dataclass
@@ -2212,7 +2212,11 @@ class Coordinator:
             check,
             self.hosts,
             saver,
-            lambda: (check_hosts or self._check_hosts_by_tier(now))(check.tier, include_pending),
+            lambda refusing_host: (check_hosts or self._check_hosts_by_tier(now))(
+                check.tier,
+                include_pending,
+                refusing_host,
+            ),
             now,
             loop.time(),
             deps=self.locality_index.deps_key(check.theory),
@@ -2225,10 +2229,17 @@ class Coordinator:
             return self._kept_hosts(1, tier)
 
         @functools.cache
-        def eligible(tier: str, include_pending: bool) -> frozenset[str]:
+        def eligible(tier: str, include_pending: bool) -> tuple[str, ...]:
             return self._first_check_hosts(tier, now, kept, include_pending=include_pending)
 
-        return eligible
+        @functools.cache
+        def preferred(tier: str, include_pending: bool, refusing_host: str | None) -> frozenset[str]:
+            hosts = eligible(tier, include_pending)
+            if refusing_host is not None:
+                hosts = tuple(host for host in hosts if host != refusing_host)
+            return frozenset(hosts[: (len(hosts) + 1) // 2])
+
+        return preferred
 
     def _first_check_hosts(
         self,
@@ -2237,14 +2248,14 @@ class Coordinator:
         kept: Callable[[str], set[str]],
         *,
         include_pending: bool,
-    ) -> frozenset[str]:
+    ) -> tuple[str, ...]:
         hosts = sorted(
             self._waiter_rank(["high"], host, self.hosts.reports[host].report.rank)
             for host in kept(tier) & self.hosts.host_bases.keys() & self.hosts.reports.keys()
             if not self.hosts.memory_short(host, self.clock)
             and self.hosts.first_check_workers_present(host, tier, now, include_pending=include_pending)
         )
-        return frozenset(rank.host_id for rank in hosts[: (len(hosts) + 1) // 2])
+        return tuple(rank.host_id for rank in hosts)
 
     def _usable_check(
         self,
