@@ -60,7 +60,7 @@ struct
                            location context checkpoint_root action
           in Option.map (fn _ => modules) placed end)
         handle IO.Io _ => NONE | OS.SysErr _ => NONE | HolbuildFileLock.Error _ => NONE
-             | HolbuildSavedPoint.Unavailable _ => (rejected (); NONE)
+             | HolbuildSavedPoint.Unavailable _ => NONE
     in
       case place () of
           NONE => NONE
@@ -68,6 +68,7 @@ struct
             HolbuildSavedPoint.with_modules check (SOME module_store) [deps_loaded] modules
               (fn () => SOME (run {heap = deps_loaded, modules = map #file modules}))
             handle HolbuildSavedPoint.Unavailable _ =>
-              (Base.remove_checkpoint deps_loaded; rejected (); NONE)
+              (if HolbuildSavedPoint.readable [deps_loaded] then rejected () else ();
+               Base.remove_checkpoint deps_loaded; NONE)
     end
 end

@@ -27,6 +27,7 @@ fun show_global () = print
   \  plan --json [TARGET ...]     Print a machine-readable theory plan\n\
   \  run-theory --target THEORY  Execute one planned theory locally\n\
   \  run-script --context T     Execute a HOL script locally\n\
+  \  write-modules --list FILE  Write the theory modules a run-theory load lacked\n\
   \  execution-plan T:[KIND:]NAME Inspect proof-step execution plan\n\
   \  check SELECTOR ...          Check for cheats, oracles, axioms and hypotheses\n\
   \  call --request F --results F  Run a solver entry at a proof point\n\
@@ -297,6 +298,14 @@ fun command_text "build" =
     \Run offline in the selected theory context using the local cache.\n\
     \Write JSON events on N and optionally read cache readiness and cancellation on M.\n\
     \Results go under .holbuild/run-output/PACKAGE/THEORY.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "write-modules" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] --holdir PATH write-modules --list FILE --event-fd N\n\
+    \    [--trknl]\n\n\
+    \Run offline from the run-theory artifact root. Write theory modules named by the\n\
+    \list from its modules_need event to the local cache. One call writes a limited\n\
+    \number; later calls continue. The modules_written event names each new file.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "execution-plan" =
     "Usage:\n\

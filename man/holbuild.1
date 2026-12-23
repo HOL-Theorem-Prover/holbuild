@@ -416,7 +416,10 @@ and
 .B \-\-holdir
 to resume with only the script and its declared inputs.
 .B incremental_fallback
-and exit status 3 ask the caller to retry with the full dependencies.
+and exit status 3 ask the caller to retry with the full dependencies. Its
+.B timings
+count the saved states refused for a missing or changed module
+.RB ( rstmodrejn ).
 .TP
 .BI \-\-cone\-index\-dir " DIR"
 Select a saved cone under
@@ -474,23 +477,17 @@ Read JSON lines on a separate readable descriptor. Each line has a
 field. A
 .B cancel
 line stops the run and gives exit status 3.
-The optional cache requests
-.B module_need
-and
+The optional cache request
 .B tool_cache_need
-wait for
-.B module_ready
-and
+waits for
 .B tool_cache_ready
-respectively, with the same
+with the same
 .B key
 and a
 .B found
-boolean. A miss uses the ordinary load or an empty tool cache.
-Without a control descriptor, the need events are informational.
-The run reports added theory modules with
-.B module_written
-and lists the tool directory's files with
+boolean. A miss uses an empty tool cache.
+Without a control descriptor, the event is informational.
+The run lists the tool directory's files with
 .BR tool_cache_written .
 .TP
 .BI \-\-late\-parent " THEORY"
@@ -569,6 +566,53 @@ milliseconds as
 Exit status is 0 for success, 1 for a final failure, 2 for HOL heap exhaustion,
 3 for a retryable failure or an interrupted run, and 4 for a rejected request.
 A child killed without a diagnostic gives exit status 3.
+.PP
+When a run is about to load its parents and the cache lacks some of their
+theory modules, it sends one
+.B modules_need
+event and continues with those parents' ordinary files.
+Its
+.I store
+is the cache's module directory for this HOL,
+.I modules
+lists the
+.I key
+and
+.I name
+of each missing module, parents first, and
+.I holdir
+and
+.I list
+are the arguments for
+.BR write\-modules .
+A
+.I key
+names the same module on every machine with this exact HOL.
+A theory reached only through a library may be left out of the event and the
+list; it loads from its ordinary files.
+The run itself writes no module.
+.TP
+.B write\-modules \-\-holdir \fIPATH\fR \-\-list \fIFILE\fR \-\-event\-fd \fIN\fR [\fB\-\-trknl\fR]
+Write theory modules that a
+.B run\-theory
+load lacked, so that later loads are faster. Run it offline in the same
+artifact root with the
+.I list
+from the
+.B modules_need
+event. It writes at most 512 modules, for at most a minute. Later calls
+continue where it stopped.
+It sends one
+.B modules_written
+event whose
+.I modules
+give the
+.I key
+and
+.I path
+of each new file.
+Keep the artifact root and the HOL directory until it ends. If a file it needs
+is gone, it may write nothing, and still exits 0.
 .TP
 .B run\-script \-\-context \fITHEORY\fR \-\-script \fIFILE\fR \-\-cache\-dir \fIDIR\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
 Run one HOL script offline in a theory context using ready artifacts in the local cache.
