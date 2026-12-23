@@ -16,6 +16,15 @@ link_hol_toolchain_cache "$tmp/cache"
 write_simple_project "$tmp/project" failed-prefix-only
 write_action_theorem "$tmp/project" Parent "bool" parent_true "ACCEPT_TAC TRUTH"
 write_action_theorem "$tmp/project" Target "Parent" placeholder "ACCEPT_TAC TRUTH"
+write_simple_project "$tmp/library" library
+write_action_theorem "$tmp/library" Library "bool" library_true "FAIL_TAC \"no\""
+library_rev=$(init_git_repo "$tmp/library")
+cat >> "$tmp/project/holproject.toml" <<TOML
+
+[dependencies.library]
+git = "$tmp/library"
+rev = "$library_rev"
+TOML
 (cd "$tmp/project" && "$HOLBUILD_BIN" --cache-dir "$tmp/cache" build --tactic-timeout 1 ParentTheory) > "$tmp/parent.log" 2>&1 ||
   { cat "$tmp/parent.log" >&2; exit 1; }
 holdir=$(cd "$tmp/project" && "$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol)
@@ -194,16 +203,36 @@ assert_saved(events, failed)
 events, _ = run(full, session, script("ALL_TAC >> ACCEPT_TAC TRUTH"), resume=failed)
 resumed(events, "context")
 
-# A run that can't save a failed prefix is refused.
-marked = work / "marked"
-marked_plan = load_plan(holbuild("plan", "--json", "--tactic-timeout", "1", "--probes-may-follow", "TargetTheory", expected=0))
-marked.write_text(next(node["descriptor"] for node in marked_plan["nodes"] if node["id"] == "TargetTheory"))
-node = planned()[1]
-directory = ["--session-checkpoints", str(session)]
-for flags in ([], [*directory, "--checkpoint-target"], [*directory, "--probes-may-follow"],
-              [*directory, "--skip-checkpoints"], [*directory, "--no-checkpoint-saves"],
-              [*directory, "--descriptor", str(marked)]):
-    out = holbuild("run-theory", "--holdir", holdir, "--event-fd", "1", "--failed-prefix-only",
-                   *full(None, node), *flags, expected=4)
+
+def descriptor_of(theory, *flags):
+    plan = load_plan(holbuild("plan", "--json", "--tactic-timeout", "1", *flags, theory, expected=0))
+    node, = [node for node in plan["nodes"] if node["id"] == theory]
+    descriptor_file.write_text(node["descriptor"])
+    return ["--target", theory, "--input-key", node["input_key"], "--tactic-timeout", "1",
+            "--descriptor", str(descriptor_file)]
+
+
+# A dependency package's theory takes no checkpoints. It runs and saves nothing.
+session = work / "session-library"
+out = holbuild("run-theory", "--holdir", holdir, "--event-fd", "1", "--session-checkpoints", str(session),
+               "--failed-prefix-only", *descriptor_of("LibraryTheory"), expected=1)
+kinds = [json.loads(line)["type"] for line in out.splitlines()]
+assert "failed" in kinds and "failed_prefix_saved" not in kinds, out
+assert states(session) == {}, states(session)
+
+
+def refused(*args):
+    out = holbuild("run-theory", "--holdir", holdir, "--event-fd", "1", "--failed-prefix-only", *args, expected=4)
     assert "--failed-prefix-only" in json.loads(out.splitlines()[-1])["detail"], out
+
+
+# A run asked to save something else, or nothing, is refused.
+target = full(*planned())
+directory = ["--session-checkpoints", str(session)]
+refused(*target)
+for flags in (["--checkpoint-target"], ["--probes-may-follow"], ["--skip-checkpoints"], ["--no-checkpoint-saves"],
+              ["--scan-failures", "5"]):
+    refused(*target, *directory, *flags)
+for flag in ("--probes-may-follow", "--no-checkpoint-saves"):
+    refused(*descriptor_of("TargetTheory", flag), *directory)
 PY

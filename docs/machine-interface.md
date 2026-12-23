@@ -225,7 +225,8 @@ A `verdict` has:
   `DIR` but saves only a failed proof, for a theory that you don't expect to edit
   next. A run that passes saves nothing and leaves `DIR` as it was. If a failed proof's
   state was saved, `failed_prefix_saved` comes before `failed`, and its `source_sha256`
-  is the `--edit-base-sha` for the next run. Otherwise keep the one you have.
+  is the `--edit-base-sha` for the next run. Otherwise keep the one you have. A theory that
+  takes no checkpoints, like those of a dependency package by default, never saves one.
 - `--probes-may-follow` keeps the states of failed steps and puts their handles in the
   verdict.
 - `--edit-base-sha SHA256` names the script you ran last, to resume from its states.

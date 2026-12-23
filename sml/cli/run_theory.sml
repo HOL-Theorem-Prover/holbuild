@@ -123,8 +123,9 @@ local
         else if not (isSome (!session_checkpoints)) then
           raise Options.Error "--failed-prefix-only requires --session-checkpoints"
         else if !checkpoint_target orelse isSome (!probe_point) orelse List.exists (fn flag =>
-          flag = "--probes-may-follow" orelse flag = "--skip-checkpoints" orelse flag = "--no-checkpoint-saves") flags
-        then raise Options.Error "--failed-prefix-only cannot be combined with --checkpoint-target, --probes-may-follow, --probe-point, --skip-checkpoints or --no-checkpoint-saves"
+          flag = "--probes-may-follow" orelse flag = "--skip-checkpoints" orelse flag = "--no-checkpoint-saves" orelse
+          flag = "--scan-failures") flags
+        then raise Options.Error "--failed-prefix-only cannot be combined with --checkpoint-target, --probes-may-follow, --probe-point, --skip-checkpoints, --no-checkpoint-saves or --scan-failures"
         else ()
       val _ =
         if null (!late) orelse isSome (!control_fd) then ()
@@ -203,8 +204,9 @@ local
       val _ =
         case descriptor of
             SOME {policy, ...} =>
-              if !failed_prefix_only andalso Proof.probe_points_enabled policy
-              then raise Options.Error "--failed-prefix-only cannot be used with a descriptor that marks probe points"
+              if !failed_prefix_only andalso
+                 (Proof.probe_points_enabled policy orelse not (Proof.checkpoint_saves_enabled policy))
+              then raise Options.Error "--failed-prefix-only cannot be used with a descriptor that marks probe points or disables checkpoint saves"
               else ()
           | NONE => ()
       val checkpoint_target =

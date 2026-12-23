@@ -577,7 +577,13 @@ Pass that digest as
 to resume there. Without the event, the directory is as it was before the run.
 This option requires
 .B \-\-session\-checkpoints
-and can't be combined with marked probe points or with disabled checkpoints.
+and can't be combined with marked probe points,
+.BR \-\-skip\-checkpoints ,
+.B \-\-no\-checkpoint\-saves
+or
+.BR \-\-scan\-failures .
+A theory whose descriptor says that it takes no checkpoints, like every theory
+of a dependency package by default, runs and saves nothing.
 .BI \-\-probe\-point " HANDLE"
 and
 .BI \-\-probe\-script " FILE"
