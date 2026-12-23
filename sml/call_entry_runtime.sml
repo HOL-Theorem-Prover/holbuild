@@ -14,6 +14,7 @@ struct
 
 structure Mutex = Thread.Mutex
 structure Thread = Thread.Thread
+structure FS = Posix.FileSys
 
 fun send sock text =
   let
@@ -43,7 +44,14 @@ fun copy_file source destination =
 
 fun private_inputs source destination =
   let
-    fun copy name = copy_file (OS.Path.concat (source, name)) (OS.Path.concat (destination, name))
+    fun copy name =
+      let
+        val src = OS.Path.concat (source, name)
+        val dst = OS.Path.concat (destination, name)
+      in
+        if FS.ST.isLink (FS.lstat src) then FS.symlink {old = FS.readlink src, new = dst}
+        else copy_file src dst
+      end
     val _ = OS.FileSys.mkDir destination
     val _ = List.app copy ["arguments", "modules"]
     val _ = OS.FileSys.mkDir (OS.Path.concat (destination, "files"))
@@ -109,6 +117,17 @@ fun unavailable_replay () = !unavailable_ref ()
 fun refuse_replay name = !refuse_ref name
 
 exception StateUnavailable of string
+exception ModuleUnavailable of string
+
+fun module_identity path =
+  let val st = FS.stat path
+  in
+    if FS.ST.isReg st then
+      SOME (SysWord.toString (FS.devToWord (FS.ST.dev st)) ^ ":" ^
+            SysWord.toString (FS.inoToWord (FS.ST.ino st)))
+    else NONE
+  end
+  handle OS.SysErr _ => NONE
 
 fun load_state base =
   let
@@ -158,8 +177,24 @@ fun run () =
     fun invoke cwd =
       let
         fun input name = OS.Path.concat (cwd, name)
-        val names = String.tokens (fn c => c = #"\n") (read_file (input "modules"))
-        val _ = List.app (fn name => ignore (PolyML.SaveState.loadModule (input (OS.Path.concat ("files", name))))) names
+        fun load name = ignore (PolyML.SaveState.loadModule (input (OS.Path.concat ("files", name))))
+        fun load_module line =
+          case String.fields (fn c => c = #"\t") line of
+              [name] => load name
+            | [name, id] =>
+                let
+                  val path = input (OS.Path.concat ("files", name))
+                  fun check () =
+                    if module_identity path = SOME id then ()
+                    else raise ModuleUnavailable ("call module left the cache: " ^ name)
+                in
+                  check ();
+                  (load name handle Thread.Interrupt => raise Thread.Interrupt | e => (check (); raise e));
+                  check ()
+                end
+            | _ => raise Fail "invalid call module entry"
+        val modules = String.tokens (fn c => c = #"\n") (read_file (input "modules"))
+        val _ = List.app load_module modules
         val _ = send_frame "loaded" ""
         val _ = bind (valOf (OS.Process.getEnv "HOLBUILD_CALL_ENTRY"))
         val arguments = read_file (input "arguments")
@@ -185,6 +220,7 @@ fun run () =
               NONE =>
                 ((prepare (); in_dir cwd (fn () => invoke cwd); Posix.Process.exit 0w0)
                  handle Thread.Interrupt => Posix.Process.exit 0w2
+                      | ModuleUnavailable msg => (finish "unavailable" msg; Posix.Process.exit 0w1)
                       | e => (finish "error" (General.exnMessage e); Posix.Process.exit 0w1))
             | SOME pid =>
                 (case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
@@ -212,6 +248,7 @@ fun run () =
   in
     (run_entry ()
      handle Thread.Interrupt => finish "interrupted" ""
+          | ModuleUnavailable msg => finish "unavailable" msg
           | StateUnavailable msg =>
               send_frame "unavailable" ("could not restore saved call state: " ^ msg)
           | e => finish "error" (General.exnMessage e));

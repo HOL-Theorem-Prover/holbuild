@@ -80,6 +80,7 @@ class CallCoordinator(Coordinator):
         self.outcome: FinishOutcome | None = None
         self.phase_ms: dict[str, int] | None = None
         self.should_cancel: Callable[[], bool] = lambda: False
+        self.on_candidate: Callable[[], None] = lambda: None
 
     def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
         assert seq == len(self.frames)
@@ -89,6 +90,8 @@ class CallCoordinator(Coordinator):
             assert self.sweep.generation.is_file(), "sweep removed the first call's pinned generation"
             assert self.sweep.active.is_file(), "sweep removed the active call's pinned generation"
         self.frames.append((kind, content))
+        if kind == "candidate":
+            self.on_candidate()
         return True
 
     def heartbeat_call(self, claim: CallClaim, *, draining: bool = False) -> bool | None:
@@ -456,6 +459,7 @@ def main(
     tactic = b"ACCEPT_TAC TRUTH"
     evictable = cache / "actions" / "unused-call-cache-entry"
     sweep = Sweep(binary, generation, unrelated.generation(cache), evictable)
+    cached_module = cache / "blobs" / module
     with closing(CallPins(cache, worker)) as pins:
         check_waiting_reservation(root, worker_args,
                                   lambda: check_default_timing(worker, lambda: call(pins, point, "find"), tactic))
@@ -463,6 +467,42 @@ def main(
         check_input_cache(cache, remote, data, worker, tactic, lambda arguments: call(pins, point, arguments))
         check_large_input_copy(cache, remote, worker, tactic,
                                lambda digest: call(pins, point, "write-large-input", input_sha=digest))
+        tmpfs = Path("/dev/shm")
+        scratch_parent = tmpfs if tmpfs.is_dir() and os.access(tmpfs, os.W_OK) else root
+        with TemporaryDirectory(prefix="call-modules-", dir=scratch_parent) as scratch:
+            staging = Path(scratch)
+
+            def check_module(*, linked: bool) -> None:
+                staged, = staging.glob("holbuild-*/call-*/launch-*/files/FleetTest.pmo")
+                assert staged.is_symlink() == linked
+                if linked:
+                    assert staged.readlink() == cached_module
+                    assert staged.stat().st_mode & 0o777 == 0o444
+                else:
+                    assert not staged.samefile(cached_module)
+
+            with patch.dict(os.environ, TMPDIR=scratch):
+                cached_module.unlink()
+                with patch.object(worker, "on_candidate", lambda: check_module(linked=False)):
+                    call(pins, point, "find")
+                    assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
+                with patch.object(worker, "on_candidate", lambda: check_module(linked=True)):
+                    call(pins, point, "write-input")
+                    assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
+                assert (cache / "blobs" / data).read_bytes() == b"call input"
+
+                # Admission removes the only action naming the module, then the
+                # worker must replace its dangling link with a verified copy.
+                evictable.mkdir(parents=True)
+                manifest = evictable / "manifest"
+                manifest.write_text(f"holbuild-cache-action-v2\nblob sig {module}\n")
+                os.utime(manifest, (1, 1))
+                worker_args.cache_limit_gb = 0
+                with patch.object(worker, "on_candidate", lambda: check_module(linked=False)):
+                    call(pins, point, "find")
+                assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
+                assert not evictable.exists()
+
         worker_args.cache_limit_gb = 0
         # Subsequent calls must use this worker's saved copy.
         published.unlink()
@@ -581,9 +621,29 @@ def main(
         # sets it to 100 in its own process, which the second must never observe.
         earlier = source.index(b"Theorem repeated:")
         combined = header + "placeholders=true\n" + location(base, f"before {earlier}", f"before {before_after}")
-        call(pins, base, "private", selector=combined, entry="FleetTest.observe")
-        assert worker.outcome == "done" and not worker.saved, worker.frames
-        assert [value for kind, value in worker.frames if kind == "candidate"] == ["0:¬F".encode(), "0:¬F".encode()], worker.frames
+        worker_args.cache_limit_gb = 4
+        with TemporaryDirectory(prefix="replay-modules-", dir=root) as scratch:
+            def check_replay_modules() -> None:
+                count = sum(kind == "candidate" for kind, _ in worker.frames)
+                staged = sorted(Path(scratch).glob("holbuild-*/call-*/launch-*/solver-*/files/FleetTest.pmo"))
+                assert len(staged) == count
+                assert all(path.readlink() == cached_module for path in staged)
+
+            def evict_after_result() -> None:
+                check_replay_modules()
+                cached_module.unlink()
+
+            with patch.dict(os.environ, TMPDIR=scratch):
+                with patch.object(worker, "on_candidate", check_replay_modules):
+                    call(pins, base, "private", selector=combined, entry="FleetTest.observe")
+                assert worker.outcome == "done" and not worker.saved, worker.frames
+                assert [value for kind, value in worker.frames if kind == "candidate"] == ["0:¬F".encode()] * 2
+
+                with patch.object(worker, "on_candidate", evict_after_result):
+                    call(pins, base, "private", selector=combined, entry="FleetTest.observe")
+                assert worker.outcome == "unavailable", worker.frames
+                assert worker.detail is not None and "FleetTest.pmo" in worker.detail
+                assert worker.candidate() == "0:¬F".encode()
         call(pins, base, "find", selector=location(base, f"step {base.field('decl_start')} step:0 - 1"),
              entry="FleetTest.describe")
         assert worker.outcome == "done" and worker.saved, worker.frames

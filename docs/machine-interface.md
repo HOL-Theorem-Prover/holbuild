@@ -325,6 +325,8 @@ The first line is `holbuild-call-request-v1`. Each other line is `KEY=VALUE`:
 
 Files are named by content. Put them in the local cache as `blobs/SHA256`, or for a
 fleet in the remote cache. Names are single path components, all different.
+Keep fleet module files read-only. A worker may read them directly from its blob
+cache. Each call receives its own writable copies of `data` and `producer-data`.
 
 A handle without a saved state makes holbuild run the script up to that point first.
 Instead of a handle, you can name places in a script that a marked build has run:
@@ -383,7 +385,7 @@ The results file is a sequence of frames. Each is a line `TAG LENGTH`, then exac
 | `completed` | the function returned |
 | `cancelled`, `interrupted`, `limit` | stopped by SIGTERM, by SIGINT, or after `wall` seconds |
 | `memory-refused` | not enough memory |
-| `unavailable WHY` | the state is gone or can't be used |
+| `unavailable WHY` | the state or a cached module was lost or can't be used |
 | `stale` | the theory was checked again since the scan |
 | `refused NAME` | a theorem before the point failed |
 | `failed WHY` | the function raised an exception, or HOL ended |
