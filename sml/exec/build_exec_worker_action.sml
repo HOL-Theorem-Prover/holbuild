@@ -1525,6 +1525,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                         Shared.Checked.write slot
                           {generation = generation, carry_previous = true, attempt = attempt_id,
                            inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE} (!marked_spec) spec deps),
+                           portable_inputs = false,
                            action = action, base_state = HolbuildToolchain.base_state tc,
                            source = source, source_hash = #sha256 (#source spec), context_paths = [],
                            resumed = NONE, resume_before = size source, prefix_complete = true,
@@ -2133,9 +2134,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                           case restored_deps of
                               SOME {sha, link} => retain_heap (restored_source link) placed sha
                             | NONE => if Checkpoints.path_exists deps_loaded then NONE else SOME NONE
+                val portable_inputs = Inputs.replay_portable_inputs spec
                 fun offer_build_preparation slot =
                   Option.app (fn result =>
-                    if isSome edit orelse not (ProofSetup.context_checkpoints_enabled policy andalso
+                    if isSome edit orelse not (portable_inputs andalso ProofSetup.context_checkpoints_enabled policy andalso
                                                Actions.checkpoint_source_reusable policy action) then ()
                     else Shared.Checked.offer_preparation slot {attempt = attempt_id, spec = spec_sha256} (fn offer =>
                       case HolbuildCache.publish_blob cache
@@ -2162,6 +2164,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                   {generation = checked_generation, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE}
                                                     (!marked_spec) spec (valOf (#deps checkpoints))),
+                                   portable_inputs = portable_inputs,
                                    action = action, base_state = HolbuildToolchain.base_state tc,
                                    source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,

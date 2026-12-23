@@ -297,7 +297,7 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
             replay_us := !replay_us + Time.toMicroseconds (Time.- (Time.now (), start))) (!replay_start);
         if !replay_us > 0 then deliver "replay-us" (LargeInt.toString (!replay_us)) else ();
         (case ending of Refused name => deliver "refused" name | _ => ());
-        report (!restored) ending; ending
+        report (!restored) ending
       end
     fun failed error =
       ((ignore (reap_launch true) handle cleanup => (ignore (report_error error); raise cleanup));
@@ -372,7 +372,9 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                   (fn () => materialize stop remote call_dir chain request)
                 val channel = listen_in call_dir
                 fun publish_saved before_only check =
-                  List.app (deliver "saved") (publish {before_only = before_only, check = check})
+                  let val lines = publish {before_only = before_only, check = check}
+                  in check (); List.app (deliver "saved") lines end
+                fun report_end ending = (report ending; ending)
                 fun report_after_replay ending =
                   let
                     fun retain () =
@@ -390,16 +392,22 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                       end
                   in
                     (* The fleet bridge keeps reading until EOF after a status frame. *)
-                    if isSome remote then (report ending; retain ()) else (retain (); report ending)
+                    if isSome remote then (report ending; retain (); ending) else (retain (); report_end ending)
                   end
+                fun report_replay_end ending =
+                  if isSome replay then report_after_replay ending else report_end ending
+                fun publish_completed () =
+                  (publish_saved false (fn () => require_running stop); report_end Completed)
+                  handle Ended Limit => report_replay_end Limit
                 fun report_result restored ending =
                   case ending of
                       Unavailable _ =>
-                        if retry_restore andalso not restored then restore_failed := true else report ending
-                    | Completed => (publish_saved false (fn () => require_running stop); report ending)
-                    | Failed _ => if isSome replay then report_after_replay ending else report ending
-                    | Limit => if isSome replay then report_after_replay ending else report ending
-                    | _ => report ending
+                        if retry_restore andalso not restored then (restore_failed := true; ending) else report_end ending
+                    | Completed => publish_completed ()
+                    | Refused _ => report_replay_end ending
+                    | Failed _ => report_replay_end ending
+                    | Limit => report_replay_end ending
+                    | _ => report_end ending
                 fun launch lease admitted =
                   let
                     val _ = HolbuildHolSharedCache.note_hol_start ()

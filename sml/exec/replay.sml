@@ -22,6 +22,7 @@ structure HolbuildReplay : sig
   type 'a kept =
     {cache : string, checkout : string option, heap_key : string,
      accepted : HolbuildBuildExecSharedCheckpoints.Checked.record -> string option,
+     use_context : HolbuildBuildExecSharedCheckpoints.Checked.state -> bool,
      with_dependencies : ({heap : string option, modules : string list} -> 'a) -> 'a}
   type launch =
     {chain : string list, script : string, setup : string, points : string,
@@ -74,6 +75,7 @@ type staged =
 type identity = {probe_inputs : string, plumbing : string list, probe_attempt : string, lease : string}
 type 'a kept =
   {cache : string, checkout : string option, heap_key : string, accepted : Checked.record -> string option,
+   use_context : Checked.state -> bool,
    with_dependencies : ({heap : string option, modules : string list} -> 'a) -> 'a}
 type launch =
   {chain : string list, script : string, setup : string, points : string,
@@ -208,12 +210,13 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
            "val _ = HolbuildProbePoints.replay_ended ();\n")
       in launch {chain = rev restored, script = script, setup = setup, points = points,
                  restored = restored, deps_heap = deps_heap, modules = modules} end
-    fun from_kept (kept as {heap_key, accepted, ...}) =
+    fun from_kept (kept as {heap_key, accepted, use_context, ...}) =
       let
         fun retained slot (record : Checked.record) =
           Option.mapPartial (fn deps_output_key =>
             from_contexts check store (#family record)
-              (replay_contexts slot record staged heap_key (location_limit source (hd locations)) deps_output_key)
+              (List.filter use_context
+                (replay_contexts slot record staged heap_key (location_limit source (hd locations)) deps_output_key))
               (fn from => TC.time_phase "call-replay-context" (fn () => run from)))
             (accepted record)
         fun from_deps () =
@@ -255,7 +258,7 @@ fun next_target contexts (rows : Checked.declaration list) =
   in choose 0 rows end
 
 fun save_contexts check tc (staged as {stage, checkpoints, store, environment, action, policy, source, analysis, ...} : staged)
-      identity (kept as {heap_key, accepted, ...}) {from_start, oom_score, parents_match, retain} =
+      identity (kept as {heap_key, accepted, use_context, ...}) {from_start, oom_score, parents_match, retain} =
   let
     val {theorem_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val base = TC.base_state tc
@@ -348,7 +351,8 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
       end
     fun prepare slot (record : Checked.record) completed deps_output_key =
       let
-        val contexts = List.filter (Checked.context_modules_available store (#family record))
+        val usable = Checked.context_modules_available store (#family record)
+        val contexts = List.filter (fn context => use_context context andalso usable context)
           (replay_contexts slot record staged heap_key (size source) deps_output_key)
         fun run (declaration : Checked.declaration) =
           case from_contexts check store (#family record)

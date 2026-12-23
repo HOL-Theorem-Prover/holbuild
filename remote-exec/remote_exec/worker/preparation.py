@@ -236,9 +236,13 @@ class PreparationQueue:
         for path in (self.pending, self._build_pending, self.latest, self.updates):
             path.mkdir(parents=True, exist_ok=True)
 
+    @staticmethod
+    def _jobs_in(directory: Path, pattern: str = "*") -> Generator[Path]:
+        yield from (path for path in directory.glob(pattern) if not path.name.startswith("."))
+
     def _pending_paths(self, pattern: str = "*") -> Generator[Path]:
         for directory in (self.pending, self._build_pending):
-            yield from (path for path in directory.glob(pattern) if not path.name.startswith("."))
+            yield from self._jobs_in(directory, pattern)
 
     @staticmethod
     def _key(claim: CallClaim) -> str | None:
@@ -541,6 +545,8 @@ class PreparationQueue:
             return "newer_request"
         if preparation_waiting(self.directory / "waiters") or preparation_waiting(cooperate):
             return "memory"
+        if active.job.call is None and next(self._jobs_in(self.pending), None) is not None:
+            return "edit_waiting"
         return None
 
     def _run(self, active: _Running, releases: Releases, cooperate: Path) -> None:

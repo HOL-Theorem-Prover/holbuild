@@ -80,6 +80,7 @@ class CallCoordinator(Coordinator):
         self.outcome: FinishOutcome | None = None
         self.phase_ms: dict[str, int] | None = None
         self.should_cancel: Callable[[], bool] = lambda: False
+        self.on_candidate: Callable[[], None] = lambda: None
 
     def call_frame(self, claim: CallClaim, seq: int, kind: FrameKind, content: bytes, timeout: float) -> bool:
         assert seq == len(self.frames)
@@ -89,6 +90,8 @@ class CallCoordinator(Coordinator):
             assert self.sweep.generation.is_file(), "sweep removed the first call's pinned generation"
             assert self.sweep.active.is_file(), "sweep removed the active call's pinned generation"
         self.frames.append((kind, content))
+        if kind == "candidate":
+            self.on_candidate()
         return True
 
     def heartbeat_call(self, claim: CallClaim, *, draining: bool = False) -> bool | None:
@@ -453,9 +456,37 @@ def check_scratch_context(
     assert "name=call-replay-deps\tstatus=ok" in phases, phases
 
 
+def check_publication_at_wall_limit(root: Path, worker: CallCoordinator, run: Callable[[], None]) -> None:
+    control = root / "cache-control"
+    enable = control / "cas-put-enable"
+    count = control / "cas-put-count"
+    release = control / "cas-put-release"
+    count.unlink(missing_ok=True)
+    worker.on_candidate = enable.touch
+    try:
+        with TemporaryDirectory(prefix="hb-wall-") as scratch, patch("tempfile.tempdir", scratch), ThreadPoolExecutor(1) as executor:
+            running = executor.submit(run)
+            try:
+                until = time.monotonic() + 15
+                while not running.done() and time.monotonic() < until:
+                    if next(Path(scratch).glob("holbuild-call-*/call-wall-expired"), None) is not None:
+                        assert count.is_file(), "wall expired before publishing the saved state"
+                        break
+                    time.sleep(0.01)
+                else:
+                    raise AssertionError("wall limit did not interrupt state publication")
+            finally:
+                release.touch()
+            running.result()
+    finally:
+        worker.on_candidate = lambda: None
+        for path in (enable, count, release):
+            path.unlink(missing_ok=True)
+
+
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
-    retained_spec: str, retained_scratch_spec: str, passing_spec: str,
+    retained_spec: str, retained_scratch_spec: str, retained_extra_spec: str, passing_spec: str,
 ) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
@@ -629,9 +660,22 @@ def main(
         saved_after_limit, = (Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved")
         assert saved_after_limit.generation(cache).is_file()
 
-        call(pins, base, "find", selector=header + location(base, f"before {before_after}"),
+        combined = header + location(base, f"before {before_changes}", f"before {before_after}")
+        call(pins, base, "find", selector=combined,
              entry="FleetTest.observe")
         assert worker.outcome == "failed" and ("refused", b"changes_state") in worker.frames, worker.frames
+        first_saved, = (Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved")
+        call(pins, first_saved, "find", entry="FleetTest.observe")
+        assert worker.outcome == "done" and not worker.replayed, worker.frames
+
+        check_publication_at_wall_limit(root, worker, lambda: call(
+            pins, base, "find", selector=header + location(base, f"before {before_changes}"),
+            wall_s=5, entry="FleetTest.observe",
+        ))
+        assert worker.outcome == "failed" and worker.detail is None, worker.frames
+        saved_on_limit, = (Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved")
+        call(pins, saved_on_limit, "find", entry="FleetTest.observe")
+        assert worker.outcome == "done" and not worker.replayed, worker.frames
 
         # Skipping proofs leaves the script's initial value intact. The first solver
         # sets it to 100 in its own process, which the second must never observe.
@@ -691,6 +735,19 @@ def main(
     with patch.dict(os.environ, HOLBUILD_CACHE=str(scratch)), closing(CallPins(scratch, worker)) as pins:
         check_scratch_context(scratch_store, retained_scratch.field("family"), read_input, before,
                               lambda place, outcome: replay_at(pins, retained_scratch, place, outcome))
+        phases = replay_at(pins, retained, f"before {before}", "done")
+        assert "name=call-replay-context\t" not in phases and "name=call-replay-deps\tstatus=ok" in phases, phases
+
+    extra = root / "worker-retained-extra"
+    retained_extra = Point(retained_extra_spec, (root / "retained-extra.handles").read_text().splitlines()[0])
+    captured = (root / "retained-extra.path").read_text().strip()
+    assert captured and not Path(captured).exists(), captured
+    extra_source = (root / "project" / "src" / "ExtraRecallScript.sml").read_bytes()
+    with patch.dict(os.environ, HOLBUILD_CACHE=str(extra)), closing(CallPins(extra, worker)) as pins:
+        check_scratch_context(extra / "checkpoint-store", retained_extra.field("family"),
+                              extra_source.index(b"val _ = case recall_input"),
+                              extra_source.index(b"Theorem recall_after:"),
+                              lambda place, outcome: replay_at(pins, retained_extra, place, outcome))
 
     worker.close()
     check_local_replay(binary, root, locations, (step, hole_result))
@@ -698,6 +755,6 @@ def main(
 
 if __name__ == "__main__":
     (binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec, retained_spec,
-     retained_scratch_spec, passing_spec) = sys.argv[1:]
+     retained_scratch_spec, retained_extra_spec, passing_spec) = sys.argv[1:]
     main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle),
-         replay_spec, changed_spec, retained_spec, retained_scratch_spec, passing_spec)
+         replay_spec, changed_spec, retained_spec, retained_scratch_spec, retained_extra_spec, passing_spec)

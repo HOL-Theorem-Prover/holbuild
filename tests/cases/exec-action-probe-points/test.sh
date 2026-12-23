@@ -290,6 +290,22 @@ expect_exec_action retained-scratch 0 "status=built"
 printf '%s\n' "$(block_of retained-scratch)" > "$tmpdir/retained-scratch.handles"
 log_of retained-scratch | sed -n 's/^recall scratch: //p' > "$tmpdir/retained-scratch.path"
 
+sed -e 's/^Theory Recall$/Theory ExtraRecall/' \
+  -e 's/OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT"/SOME (OS.FileSys.fullPath "recall-data.txt")/' \
+  "$project/src/RecallScript.sml" > "$project/src/ExtraRecallScript.sml"
+printf 'recall input' > "$project/src/recall-data.txt"
+cat >> "$project/holproject.toml" <<'TOML'
+
+[actions.ExtraRecallTheory]
+extra_deps = ["src/recall-data.txt"]
+TOML
+exec_action_client action-spec --upload --check-only --probes-may-follow ExtraRecallTheory > "$tmpdir/retained-extra.batch"
+spec_retained_extra=$(action_field "$tmpdir/retained-extra.batch" marked:ExtraRecallTheory 4)
+HOLBUILD_PROBE_LEASE=f6544741-a446-48ae-8b96-cc8640da07b2 worker retained-extra "$spec_retained_extra" --checkout kept
+expect_exec_action retained-extra 0 "status=built"
+printf '%s\n' "$(block_of retained-extra)" > "$tmpdir/retained-extra.handles"
+log_of retained-extra | sed -n 's/^recall scratch: //p' > "$tmpdir/retained-extra.path"
+
 # A different revision of the same script must not reuse the old location.
 cp "$project/src/AScript.sml" "$tmpdir/A.original"
 printf '\n(* A changed revision. *)\n' >> "$project/src/AScript.sml"
@@ -375,7 +391,7 @@ link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" \
-    "$spec_retained" "$spec_retained_scratch" "$spec_passing"
+    "$spec_retained" "$spec_retained_scratch" "$spec_retained_extra" "$spec_passing"
 
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"

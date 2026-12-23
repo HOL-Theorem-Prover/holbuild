@@ -154,13 +154,14 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         val resident_root = Path.concat (cache, "action")
         val present = OS.FileSys.isDir resident_root handle OS.SysErr _ => false
         (* Earlier declarations can keep paths into an action root that the worker has replaced. *)
-        val reusable_context = null (#scratch_inputs spec) andalso not (isSome (#tool_cache spec))
+        val reusable_context = Inputs.replay_portable_inputs spec
         fun from_cone cone =
           let val heap_key = Shared.shared_heap_key tc resident_root action
           in
             {cache = cache, checkout = checkout, heap_key = heap_key,
              accepted = fn (record : Checked.record) =>
                if reusable_context andalso #source_hash record = file then SOME (#deps_output_key cone) else NONE,
+             use_context = #portable,
              with_dependencies = with_dependencies check tc staged heap_key}
           end
       in if present then Option.map from_cone cutoff else NONE end
@@ -219,6 +220,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
         val _ = Base.write_text (Path.concat (stage, Path.file (#source_file action))) source
         val _ = Base.write_text (Path.concat (root, ".holbuild/resident")) ""
         val heap_key = Shared.shared_heap_key tc root action
+        val portable_inputs = Inputs.replay_portable_inputs spec
         fun accepted (record : Checked.record) =
           if #attempt record = attempt andalso #source_hash record = file andalso
              #heap_key record = SOME heap_key andalso #deps_key record = #deps_key action andalso
@@ -226,13 +228,15 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
           then SOME (#deps_output_key record) else NONE
         fun retain slot {declaration, path, restored, deps_heap, parents} _ =
           isSome (Checked.retain_prepared slot
-            {attempt = attempt, action = action, source = source, base = TC.base_state tc, restored = restored,
+            {attempt = attempt, portable_inputs = portable_inputs, action = action, source = source,
+             base = TC.base_state tc, restored = restored,
              deps_heap = deps_heap, declaration = declaration, path = path, parents = parents,
              timeouts = Setup.proof_timeouts policy, staging = dir, report = report})
       in
         case Replay.save_contexts (fn () => ()) tc staged
                {probe_inputs = attempt, plumbing = [], probe_attempt = attempt, lease = ""}
                {cache = cache, checkout = checkout, heap_key = heap_key, accepted = accepted,
+                use_context = fn context => not portable_inputs orelse #portable context,
                 with_dependencies = with_dependencies (fn () => ()) tc staged heap_key}
                {from_start = true, oom_score = SOME Cache.theory_child_oom_score,
                 parents_match = Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec),

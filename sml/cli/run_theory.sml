@@ -417,7 +417,7 @@ local
           Checked.with_slot checkpoint_cache checkout identity (fn slot =>
             Checked.write slot
               {generation = Actions.run_stamp start, carry_previous = carry_previous,
-               attempt = "", inputs = NONE, action = action, base_state = Toolchain.base_state tc,
+               attempt = "", inputs = NONE, portable_inputs = false, action = action, base_state = Toolchain.base_state tc,
                source = source, source_hash = source_hash, context_paths = context_paths,
                resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                declaration_ends = declaration_ends,

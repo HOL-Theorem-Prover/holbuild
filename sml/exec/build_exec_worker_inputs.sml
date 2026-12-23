@@ -78,6 +78,9 @@ type action_spec =
    pipeline : bool, tool_cache : string option, scratch_inputs : string list, source_load_timing : bool,
    install_dependencies_first : bool, action_text : string}
 
+fun replay_portable_inputs (spec : action_spec) =
+  null (#inputs spec) andalso null (#scratch_inputs spec) andalso not (isSome (#tool_cache spec))
+
 fun split_spec_text section text =
   let val marker = "\n" ^ section ^ "\n"
       val (head, rest) = Substring.position marker (Substring.full text)

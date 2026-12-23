@@ -97,9 +97,13 @@ def test_completed_build_supersedes_queued_edit_and_prepares_without_receipts(
     assert {invocation for invocation, _ in h.sink.preparations} == {str(edit.call_id)}
 
 
-def test_idle_worker_prepares_a_queued_edit_before_a_build(preparation_host: PreparationHost) -> None:
+@pytest.mark.parametrize("build_started", [False, True])
+def test_edit_preparation_goes_before_build_preparation(
+    preparation_host: PreparationHost,
+    build_started: bool,
+) -> None:
     h = preparation_host
-    loop = h.queue("preparing")
+    first, second = h.queue("first"), h.queue("second")
     edit = h.edit()
     assert edit.trace is not None
     build = Claim(
@@ -110,11 +114,18 @@ def test_idle_worker_prepares_a_queued_edit_before_a_build(preparation_host: Pre
         lease_s=60,
         trace=replace(edit.trace, file=None, created_us=None),
     )
-    loop.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec), 3072)
-    h.enqueue(loop, edit)
-    loop.start(h.releases)
+    first.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec), 3072)
+    if build_started:
+        first.start(h.releases)
+        wait_for_file(h.started)
+        h.started.unlink()
+    h.enqueue(second, edit)
+    deadline = time.monotonic() + 5
+    while not h.started.exists() and time.monotonic() < deadline:
+        second.start(h.releases)
+        time.sleep(0.01)
     wait_for_file(h.started)
-    loop.stop_for_claim(None)
+    second.stop_for_claim(None)
     assert h.terminal(edit)["reason"] == "foreground"
 
 
