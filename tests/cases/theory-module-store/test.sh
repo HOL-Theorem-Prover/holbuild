@@ -19,16 +19,31 @@ structure Base = HolbuildBuildExecBase;
 structure Modules = HolbuildBuildExecWorkerModules;
 fun check message condition = if condition then () else raise Fail message;
 
-fun policy remote = Base.module_policy {remote = remote, store = "/s", base_state = "/b"};
+fun policy read_only = Base.module_policy {read_only = read_only, store = "/s", base_state = "/b"};
 fun has text s = String.isSubstring text s;
 val limit = "Meta.theoryModuleWriteLimit := 0";
-val _ = check "a remote action can write modules" (has limit (policy true));
-val _ = check "a remote action's limit is not capability-checked"
+val _ = check "a read-only child can write modules" (has limit (policy true));
+val _ = check "a read-only child's limit is not capability-checked"
           (has "[\"configureTheoryModuleCache\", \"theoryModuleWriteLimit\"] then" (policy true));
-val _ = check "a local child cannot write modules" (not (has limit (policy false)));
+val _ = check "a writing child cannot write modules" (not (has limit (policy false)));
 val _ = check "the store is not configured"
           (List.all (fn s => has "configureTheoryModuleCache {directory = \\\"/s\\\", base_state = \\\"/b\\\"}" s)
                     [policy true, policy false]);
+
+structure CompilerSpecific = struct
+  fun quietbind text =
+    let
+      val rest = ref (String.explode text)
+      fun next () = case !rest of [] => NONE | c :: cs => (rest := cs; SOME c)
+    in while not (null (!rest)) do PolyML.compiler (next, []) () end
+end;
+structure TheoryModules = struct val serial = ref 0 end;
+fun first_serial () =
+  (TheoryModules.serial := 0;
+   CompilerSpecific.quietbind (policy false);
+   !TheoryModules.serial);
+val _ = check "two children can write a module under the same temporary name"
+          (first_serial () <> first_serial ());
 
 (* The HOL directories h1 and h2 sit beside the cache. *)
 val tmpdir = OS.Path.dir (valOf (OS.Process.getEnv "HOLBUILD_CACHE"));

@@ -627,7 +627,7 @@ for family in live + expired:
     family.mkdir()
     family.with_suffix(".lease").touch()
 generation = "012345678901234567890123"
-(expired[-1] / "current").write_text(f"holbuild-checked-index\nrun={generation}\n")
+(expired[-1] / "current").write_text(f"holbuild-checked-theory-v1\nrun={generation}\n")
 for family in expired:
     os.utime(family, (1, 1))
 fence = expired[-1].with_suffix(".generation")

@@ -285,15 +285,22 @@ struct
     in emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term} end
   fun run ({goals, arguments, emit, ...} : HolbuildCall.input) =
     let
-      val input = TextIO.openIn "files/input.save"
-      val text = TextIO.inputAll input before TextIO.closeIn input
-      val _ = if text = "call input" then () else raise Fail "wrong call input"
+      val path = "files/input.save"
+      val expected = "call input"
+      val large = arguments = "write-large-input"
+      val input = TextIO.openIn path
+      val text = (if large then TextIO.inputN (input, size expected) else TextIO.inputAll input)
+                 before TextIO.closeIn input
+      val _ = if text = expected andalso (not large orelse OS.FileSys.fileSize path >= 16777216)
+              then () else raise Fail "wrong call input"
       fun found () = emit {checked = false, text = "ACCEPT_TAC TRUTH"}
+      fun rewrite () =
+        let val output = TextIO.openOut path
+        in TextIO.output (output, "changed"); TextIO.closeOut output; found () end
     in case arguments of
         "find" => found ()
-      | "write-input" =>
-          let val output = TextIO.openOut "files/input.save"
-          in TextIO.output (output, "changed"); TextIO.closeOut output; found () end
+      | "write-input" => rewrite ()
+      | "write-large-input" => rewrite ()
       | "wait" => (found (); OS.Process.sleep (Time.fromSeconds 30))
       | "exit" => (TextIO.output (TextIO.stdErr, "fixture child failed\n");
                    TextIO.flushOut TextIO.stdErr; OS.Process.exit OS.Process.failure)

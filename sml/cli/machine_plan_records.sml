@@ -14,7 +14,7 @@ structure HolbuildMachinePlanRecords : sig
   type toolchain =
     {git : string, rev : string, exact_key : string, theory_key : string, runtime : string, analysis_key : string,
      install_key : string option}
-  datatype change = Modified of string | Added of string | Deleted of string
+  datatype change = Modified of {path : string, planned : bool} | Added of string | Deleted of string
   type ancestor = {key : string, input_key : string, edges : string list option}
   type guard = {path : string, reason : string}
   type slice =
@@ -22,10 +22,11 @@ structure HolbuildMachinePlanRecords : sig
      slice_compatible : bool, config_environment : {names : string list, key : string}, changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
      boundary : ancestor list, libraries : (string * string) list,
-     load_index_key : string option, plan_deps_key : string option}
+     load_index_key : string option, plan_deps_key : string option,
+     roots : string list option, split_libraries : string list, sources : string list}
   val version : int
   type encoding = {text : string -> string, texts : string list -> string, descriptor : string -> string}
-  val inline : unit -> encoding
+  val inline : (string -> string) -> encoding
   val compact : (string -> string) -> encoding * (unit -> string list)
   val source : encoding -> source -> string
   val theory : encoding -> theory -> string
@@ -47,16 +48,16 @@ struct
 
   type encoding = {text : string -> string, texts : string list -> string, descriptor : string -> string}
 
-  fun inline () : encoding =
+  fun inline encode : encoding =
     let
       val escaped = ref (Binarymap.mkDict String.compare)
       fun text value =
         case Binarymap.peek (!escaped, value) of
             SOME json => json
           | NONE =>
-              let val json = Out.string value
+              let val json = encode value
               in escaped := Binarymap.insert (!escaped, value, json); json end
-    in {text = text, texts = arr o map text, descriptor = Out.string} end
+    in {text = text, texts = arr o map text, descriptor = encode} end
 
   fun compact encode =
     let
@@ -107,7 +108,7 @@ struct
   type toolchain =
     {git : string, rev : string, exact_key : string, theory_key : string, runtime : string, analysis_key : string,
      install_key : string option}
-  datatype change = Modified of string | Added of string | Deleted of string
+  datatype change = Modified of {path : string, planned : bool} | Added of string | Deleted of string
   type ancestor = {key : string, input_key : string, edges : string list option}
   type guard = {path : string, reason : string}
   type slice =
@@ -115,7 +116,8 @@ struct
      slice_compatible : bool, config_environment : {names : string list, key : string}, changes : change list,
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
      boundary : ancestor list, libraries : (string * string) list,
-     load_index_key : string option, plan_deps_key : string option}
+     load_index_key : string option, plan_deps_key : string option,
+     roots : string list option, split_libraries : string list, sources : string list}
 
   fun file encode ({path, sha256} : file) = Out.object [str encode "path" path, str encode "sha256" sha256]
   fun facts ({text, texts, ...} : encoding) ({file = input, dependencies} : facts) =
@@ -236,9 +238,10 @@ struct
   fun parse_change item =
     let val get = member item
         val path = text (get "path")
+        fun planned () = getOpt (Option.map boolean (find item "planned"), true)
     in
       case text (get "kind") of
-          "modified" => Modified path
+          "modified" => Modified {path = path, planned = planned ()}
         | "added" => Added path
         | "deleted" => Deleted path
         | _ => bad "expected modified, added or deleted"
@@ -309,6 +312,7 @@ struct
       val _ = if integer (get "api_version") = version then () else bad "unsupported api_version"
       val tc = member (get "toolchain")
       fun optional_key item name = Option.mapPartial (optional digest) (find item name)
+      val optional_texts = Option.map texts o find json
       val env = member (get "config_environment")
       val records = map parse_source (array (get "records"))
       val boundary = array (get "boundary")
@@ -325,6 +329,8 @@ struct
        entry_sources = map parse_facts (array (get "entry_sources")),
        records = records, nodes = map parse_theory (array (get "nodes")),
        boundary = map (parse_ancestor source_keys) boundary, libraries = map parse_library (array (get "libraries")),
-       load_index_key = optional_key json "load_index_key", plan_deps_key = optional_key json "plan_deps_key"}
+       load_index_key = optional_key json "load_index_key", plan_deps_key = optional_key json "plan_deps_key",
+       roots = optional_texts "roots", split_libraries = getOpt (optional_texts "split_libraries", []),
+       sources = getOpt (optional_texts "sources", [])}
     end
 end

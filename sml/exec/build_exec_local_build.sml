@@ -373,10 +373,10 @@ fun local_heap_context dat_hash_cache toolchain_key plan keys node =
     else NONE
   end
 
-fun local_heap_key tc heap_context (action : Base.theory_action) =
+fun local_heap_key ({tool_cache, ...} : TheoryCache.script_inputs) tc heap_context (action : Base.theory_action) =
   let
     val tools =
-      case Checkpoints.local_tool_cache_key () of
+      case Checkpoints.local_tool_cache_key (Option.map #dir tool_cache) of
           SOME key => ["tool-cache-dir=" ^ key]
         | NONE => []
   in
@@ -559,7 +559,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     val heap_location =
       if cache_allowed andalso ProofSetup.checkpoint_enabled policy andalso ProofSetup.checkpoint_saves_enabled policy then
         (Option.map (fn context => host_heap_location (Checkpoints.share_store (HolbuildCache.cache_root ()))
-                        (local_heap_key tc context action))
+                        (local_heap_key (TheoryCache.script_inputs ()) tc context action))
            (local_heap_context dat_hash_cache toolchain_key plan keys node)
          handle e => (Base.warn ("could not find the host store's deps heap: " ^ General.exnMessage e); NONE))
       else NONE

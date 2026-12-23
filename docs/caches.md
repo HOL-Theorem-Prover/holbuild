@@ -155,13 +155,21 @@ and 5xx all count as no answer.
 | read of something that must exist, such as a worker's inputs or the result of a finished action | all servers in order; after two say "not found", the others are asked together with `HEAD` |
 | write | the first, then the second; further ones only if neither sent any HTTP response |
 
+A server that refuses to store a file under `/cas/` with status 403 or 405 is
+skipped: the write goes on to the next one, and it isn't counted as the first or
+second.
+
 If some servers say "not found" and the others don't answer, an ordinary read
 counts as "not found", so the theory is built and published again. A read of
 something that must exist fails instead, because a server that didn't answer may
 have it.
 
 A cached theory whose [time limit](#when-a-cached-theory-is-reused) wasn't strict
-enough makes holbuild look for a better entry on the other servers.
+enough makes holbuild look for a better entry on the other servers. A worker that
+publishes or confirms a theory with a stricter limit also replaces entries with a
+weaker one on the servers it can reach. It does so only if their outputs are the
+same, or differ just in the `.dat` file, and never adds an entry to a server that has
+none.
 
 ## What you trust
 
