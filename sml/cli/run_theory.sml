@@ -101,6 +101,7 @@ local
               (first_changed := SOME (Wire.parse_fd name text); flags))
           | ("--edit-base-sha", _) => path name (fn text => (edit_base := SOME text; flags))
           | ("--checkpoint-target", NONE) => (checkpoint_target := true; Options.Consume flags)
+          | ("--generated-inputs", NONE) => (HolbuildSourceIndex.take_generated_inputs (); Options.Consume flags)
           | ("--force", SOME "theory") => Options.Consume (raw :: flags)
           | ("--allow-cache-timeout-discrepancy", NONE) => Options.Consume (raw :: flags)
           | _ => raise Options.Error ("unknown run-theory option: " ^ raw)
@@ -1289,6 +1290,11 @@ local
                         List.all (fn dep => Storage.cached_file_hash hashes (#data_path (Base.theory_outputs dep))
                                              = SOME hash) deps
         in List.all matches recorded end
+      (* Preparing the dependencies can write a file that the input key doesn't
+         cover, so expanding the extra inputs again could find more of them. *)
+      val make_action =
+        if HolbuildSourceIndex.takes_generated_inputs () then Actions.theory_action_from_planned_inputs
+        else Actions.theory_action
       fun plain edit_base cached replay checkpoint_root =
         let
           val selected_parents = ref NONE
@@ -1300,7 +1306,7 @@ local
             case cached_key of
                 SOME _ => Proof.dependency_context_key_for_outputs toolchain_key plan keys node cached_key
               | NONE => Proof.dependency_context_key project toolchain_key plan keys node
-          val action = Actions.theory_action root plan keys toolchain_key heap_key node
+          val action = make_action root plan keys toolchain_key heap_key node
           val stage = Actions.action_stage root action
           val _ = attempt_log := SOME (Cache.stage_build_output stage)
           val marker = Path.concat (stage, Base.deps_loaded_marker)
@@ -1622,7 +1628,8 @@ local
                 then LocalBuild.build_outline project plan view library_dir dep else ()) deps
               val _ = prepare_tools ()
               val result =
-                Schedule.build_speculative {check = check, observe_child = observe, current_log_dir = SOME log_dir}
+                Schedule.build_speculative {check = check, observe_child = observe, current_log_dir = SOME log_dir,
+                                            make_action = make_action}
                   options tc project context plan keys toolchain_key home view attempt outline (SOME launch) node
                 handle e as Wire.EventOutput _ => raise e
                      | e => (check ();

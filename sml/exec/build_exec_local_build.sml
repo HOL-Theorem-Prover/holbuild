@@ -542,7 +542,7 @@ fun finish_theory project plan node (action : Base.theory_action) policy generat
      Base.materialize_extra_outputs project node extra_output_paths (fn () =>
        List.app
          (fn declaration =>
-           Base.install_staged_extra_output (Base.staged_extra_output_path stage declaration)
+           Base.install_staged_extra_output (#input_key action) (Base.staged_extra_output_path stage declaration)
              (HolbuildBuildPlan.extra_output_path node declaration))
          (#extra_outputs action));
      TheoryCache.write_local_theory_manifests plan node generated_metadata)
@@ -643,9 +643,9 @@ fun commit_speculative dat_hash_cache (options : ProofSetup.build_options) proje
     TheoryCache.cache_trace ("pipeline: committed: " ^ logical)
   end
 
-fun early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy project plan toolchain_key node =
+fun early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy project plan input_key toolchain_key node =
   if List.all (TheoryActions.output_exists_for_node node) (TheoryActions.output_paths policy plan node) andalso
-     List.all Checkpoints.file_exists (Base.source_extra_output_paths plan node) then
+     Base.extra_outputs_stand plan input_key node then
     case Checkpoints.current_metadata (TheoryCache.metadata_path project node) of
         NONE => NONE
       | SOME text =>
@@ -658,8 +658,8 @@ fun early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy pr
           else NONE
   else NONE
 
-fun early_cutoff_metadata deps_key dat_hash_cache allow_timeout_discrepancy policy project plan toolchain_key node =
-  case early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy project plan toolchain_key node of
+fun early_cutoff_metadata deps_key dat_hash_cache allow_timeout_discrepancy policy project plan input_key toolchain_key node =
+  case early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy project plan input_key toolchain_key node of
       NONE => NONE
     | SOME text =>
         if (case deps_key project toolchain_key plan node of
@@ -874,7 +874,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                  (Option.isSome (TheoryActions.up_to_date_metadata dat_hash_cache allow_timeout_discrepancy policy project plan
                                    input_key node) orelse
                   Option.isSome (early_cutoff_metadata ProofSetup.deps_output_key dat_hash_cache allow_timeout_discrepancy policy
-                                   project plan toolchain_key node))
+                                   project plan input_key toolchain_key node))
               then (TheoryCache.note_checked_verdict input_key HolbuildStatus.UpToDate; HolbuildStatus.UpToDate)
               else if cache_restore_allowed andalso cached_entry_fits () then HolbuildStatus.Restored
               else if #restore_only options then
@@ -896,7 +896,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
          HolbuildStatus.UpToDate)
       else
         case early_cutoff_metadata ProofSetup.deps_output_key dat_hash_cache allow_timeout_discrepancy policy project plan
-               toolchain_key node of
+               input_key toolchain_key node of
             SOME text => reuse_outputs text
           | NONE => restore_or_build ()
   in
@@ -1693,9 +1693,9 @@ fun write_ahead_preload {load_lines, dir, share, path} =
     Base.write_text path (String.concatWith "\n" lines ^ "\n")
   end
 
-fun speculative_action root plan keys toolchain_key view key node : Base.theory_action =
+fun speculative_action make_action root plan keys toolchain_key view key node : Base.theory_action =
   let
-    val action = TheoryActions.theory_action root plan keys toolchain_key
+    val action : Base.theory_action = make_action root plan keys toolchain_key
                    (ProofSetup.dependency_input_context_key toolchain_key plan keys node) node
     fun load (Base.LoadObject stem) = Base.LoadObject (view_stem view (Base.in_root root stem))
       | load other = other

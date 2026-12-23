@@ -5,6 +5,7 @@ structure Options = HolbuildCliOptions
 structure BuildOptions = HolbuildCliBuildOptions
 structure Project = HolbuildCliProjectContext
 structure BP = HolbuildBuildPlan
+structure GeneratedInputs = HolbuildGeneratedInputs
 structure RunClient = HolbuildBuildExecRemoteClient
 structure Handoff = HolbuildTheoryHandoff
 exception Error = Options.Error
@@ -59,7 +60,8 @@ datatype build_mode =
                 run_targets : {staged : (HolbuildSourceIndex.t -> string list) option,
                                empty : HolbuildProject.t -> string -> unit} option,
                 run : HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options -> BP.t -> string ->
-                      (string, string) Binarymap.dict -> BP.t option -> unit}
+                      (string, string) Binarymap.dict ->
+                      {entry_plan : BP.t option, generated : HolbuildCliMachinePlan.generated option} -> unit}
   | RemoteExec of HolbuildRemoteBuild.request
 
 fun remote_prebuild_mode url remote_only priority =
@@ -178,13 +180,15 @@ fun run_once mode tc cli_jobs prepared
         val _ =
           case mode of
               UsePlan _ =>
-                (case BP.generated_source_owners plan of
-                     [] =>
-                       Option.app (fn node =>
-                         raise Error ("machine plan cannot key theory-generated extra inputs for " ^ BP.logical_name node))
-                         (BP.generated_extra_input_consumer plan)
-                   | names => raise Error ("machine plan cannot include theories that generate SML sources: " ^
-                                           String.concatWith ", " names))
+                if HolbuildSourceIndex.takes_generated_inputs () then ()
+                else
+                  (case BP.generated_source_owners plan of
+                       [] =>
+                         Option.app (fn node =>
+                           raise Error ("machine plan cannot key theory-generated extra inputs for " ^ BP.logical_name node))
+                           (BP.generated_extra_input_consumer plan)
+                     | names => raise Error ("machine plan cannot include theories that generate SML sources: " ^
+                                             String.concatWith ", " names))
             | _ => ()
         val checkpoints = checkpoint_targets_for index targets
         val checkpoints =
@@ -505,13 +509,35 @@ fun run_once mode tc cli_jobs prepared
                          graph = HolbuildProjectGraph.resolve {project = project, resolution = resolution},
                          toolchain_key = toolchain_key, options = handoff_options, planned = planned})
                 | _ => ()
-            fun finish (({index, plan, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned), options, keys) =
+            fun finish_with generated check
+                  (({index, plan, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned), options, keys) =
               let
                 val keys = keys ()
+                val _ = check plan
                 val _ = write_handoff toolchain_key
                   (SOME {index = index, plan = plan, entry_plan = entry_plan,
                          timeouts = #node_tactic_timeouts options})
-              in fn () => run project options plan toolchain_key keys entry_plan end
+              in fn () => run project options plan toolchain_key keys {entry_plan = entry_plan, generated = generated} end
+            (* A node with a missing extra input has no key, so plan only the
+               generators that can run without it. *)
+            fun finish (planned as ({plan, ...} : HolbuildRemoteBuild.planned, _, _)) =
+              if not (HolbuildSourceIndex.takes_generated_inputs ()) then finish_with NONE ignore planned
+              else
+                let
+                  val found as {generators, ready, lacking} = GeneratedInputs.find plan
+                  fun finish_generated complete generators =
+                    finish_with (SOME {complete = complete, generators = generators})
+                      (fn part => GeneratedInputs.check {root = #root project, whole = plan, plan = part} found)
+                  val names = map BP.logical_name
+                in
+                  (* Without generators, computing the keys reports the missing file. *)
+                  if null lacking orelse null generators then finish_generated true generators planned
+                  else if null ready then
+                    raise Error ("extra inputs are missing, and no theory that writes files can run without them: " ^
+                                 String.concatWith ", " (names lacking))
+                  else finish_generated false ready
+                         (with_options (prepare_plan (names (map #node ready)) (prepared_sources ())))
+                end
             fun empty_plan empty =
               let
                 val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
@@ -531,7 +557,7 @@ fun run_once mode tc cli_jobs prepared
                           toolchain_key = toolchain_key, options = handoff_options, target = target})
                        val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
                      in
-                       finish (with_plan_options (fn _ => fn _ => fn _ => timeouts)
+                       finish_with NONE ignore (with_plan_options (fn _ => fn _ => fn _ => timeouts)
                          {index = index, targets = [target], entry_plan = NONE, plan = plan,
                           toolchain_key = toolchain_key, components = NONE})
                      end
@@ -639,6 +665,9 @@ fun machine_plan_command json holdir maxheap jobs args =
                     raise Error "plan dependency deltas require --base-slice"
                   else ()
     val request = args
+    val generated_inputs = ref false
+    val args = Options.split_switches [("--generated-inputs", generated_inputs)] args
+    val _ = if !generated_inputs then HolbuildSourceIndex.take_generated_inputs () else ()
     fun parse (contexts, loads, stages) (flag, _, _) =
       let fun read f = Options.read_operand (flag ^ " requires a value") f
       in
@@ -705,11 +734,14 @@ fun machine_plan_command json holdir maxheap jobs args =
                   end
           end
         val targets = case selection of SOME selected => RunClient.run_planning_targets selected | NONE => targets
-        fun run project options plan key keys entry_plan =
-          (validate_library_targets plan;
-           (Option.app (RunClient.validate_run_selection plan) selection
-            handle HolbuildBuildExecBase.Error msg => raise Error msg);
-           write project key (SOME (options, plan, keys, entry_plan)))
+        fun run project options plan key keys {entry_plan, generated} =
+          (if getOpt (Option.map #complete generated, true) then
+             (validate_library_targets plan;
+              Option.app (RunClient.validate_run_selection plan) selection
+              handle HolbuildBuildExecBase.Error msg => raise Error msg)
+           else ();
+           write project key
+             (SOME {options = options, plan = plan, keys = keys, entry_plan = entry_plan, generated = generated}))
       in
         prebuild (UsePlan {transfer = transfer, checkpoint_targets = fn targets => targets,
                            check_only_targets = fn targets => targets, run_targets = run_targets, run = run})
