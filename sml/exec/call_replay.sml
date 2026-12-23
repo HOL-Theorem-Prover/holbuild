@@ -2,6 +2,7 @@ structure HolbuildCallReplay : sig
   type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
                  publish : unit -> string list}
+  val statement_file : HolbuildRemoteCache.t option -> string -> string option -> string option
   val with_source : (unit -> unit) -> HolbuildRemoteCache.t option -> HolbuildToolchain.t ->
     {spec : string, attempt : string, checkout : string option, file : string, deps : string,
      parents : HolbuildBuildExecRemoteClient.replay_parent_file list,
@@ -116,6 +117,11 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir root res
        environment = environment, action = action, policy = policy, source = source, source_hash = file, analysis = analysis}
   in {staged = staged, spec = spec, cutoff = cutoff} end
 
+fun statement_file remote dir =
+  Option.map (fn sha =>
+    let val path = Path.concat (dir, "statement")
+    in Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; path end)
+
 fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement} dir launch =
   let
     val root = Path.concat (dir, "action")
@@ -129,13 +135,6 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
     val identity =
       {probe_inputs = generation, plumbing = [], probe_attempt = if isSome remote then generation else attempt,
        lease = if isSome remote then attempt else ""}
-    fun statement_file () =
-      Option.map (fn sha =>
-        let val path = Path.concat (dir, "statement")
-        in Inputs.fetch_spec_blob_from remote {hash = sha, dst = path}; path end) statement
-    fun handlers opened =
-      "(fn saved => (HolbuildCallEntry.replay_ready (); HolbuildCallEntry.solve (" ^ opened ^ "))) " ^
-      "HolbuildCallEntry.finish_replay HolbuildCallEntry.unavailable_replay HolbuildCallEntry.refuse_replay"
     fun kept () =
       let
         val cache = HolbuildCache.cache_root ()
@@ -144,7 +143,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         fun from_cone cone =
           let val heap_key = Shared.shared_heap_key tc resident_root action
           in
-            {cache = cache, checkout = checkout, heap_key = heap_key,
+            {cache = cache, checkout = checkout, heap_key = heap_key, module_store = NONE, parents_match = fn _ => true,
              accepted = fn (record : Checked.record) =>
                if #source_hash record = file then SOME (#deps_output_key cone) else NONE,
              with_dependencies = with_dependencies check tc staged heap_key}
@@ -172,8 +171,8 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                  environment = environment, script = script, setup = setup, publish = publish} end
   in
     Replay.to_locations check tc staged identity
-      {directory = dir, locations = locations, placeholders = placeholders, statement = statement_file,
-       handlers = handlers, kept = kept} run
+      {directory = dir, locations = locations, placeholders = placeholders,
+       statement = fn () => statement_file remote dir statement, save_points = true, from_start = true, kept = kept} run
   end
 
 (* A completed save is private until the driver verifies it and appends it
@@ -216,11 +215,10 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
       in
         case Replay.save_contexts (fn () => ()) tc staged
                {probe_inputs = attempt, plumbing = [], probe_attempt = attempt, lease = ""}
-               {cache = cache, checkout = checkout, heap_key = heap_key, accepted = accepted,
-                with_dependencies = with_dependencies (fn () => ()) tc staged heap_key}
-               {from_start = true, oom_score = SOME Cache.theory_child_oom_score,
+               {cache = cache, checkout = checkout, heap_key = heap_key, module_store = NONE, accepted = accepted,
                 parents_match = Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec),
-                retain = retain} of
+                with_dependencies = with_dependencies (fn () => ()) tc staged heap_key}
+               {from_start = true, oom_score = SOME Cache.theory_child_oom_score, retain = retain} of
             Replay.Finished => "finished"
           | Replay.Unused => "unused"
           | Replay.Stopped => "stale"

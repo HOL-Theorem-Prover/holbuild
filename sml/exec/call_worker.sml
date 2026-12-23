@@ -1,11 +1,21 @@
 structure HolbuildCallWorker : sig
+  (* What a staged run without its dependency files lacked. *)
+  datatype fallback = Cone | State | Replay
   datatype ending = Completed | Cancelled | Interrupted | Limit | MemoryRefused | Unavailable of string | Failed of string | Stale | Refused of string
+                  | Fallback of fallback * string
+  exception Ended of ending
   type fleet =
     {remote : HolbuildRemoteCache.t, attempt : string, checkout : string option, lost : unit -> bool,
      admit : {scratch : string, module_stores : string list} -> bool,
      emit : string -> string -> unit}
   val ending_text : ending -> string
   val run : ((unit -> unit) -> HolbuildToolchain.t) -> HolbuildCallRequest.t -> HolbuildCallResults.results -> ending
+  (* Replays in a stage that the caller prepares. With [fallback], HOL failing
+     before the first requested place ends as Fallback. *)
+  val run_replay : {fallback : bool} ->
+    ((unit -> unit) -> HolbuildCallRequest.replay ->
+     (HolbuildToolchain.t -> (string -> (HolbuildCallReplay.launch -> ending) -> ending) -> ending) -> ending) ->
+    HolbuildCallRequest.t -> HolbuildCallResults.results -> ending
   val run_fleet : ((unit -> unit) -> HolbuildToolchain.t) -> string -> HolbuildCallRequest.t -> fleet -> ending
 end =
 struct
@@ -16,10 +26,13 @@ structure Storage = HolbuildBuildExecCheckpointStorage
 structure Request = HolbuildCallRequest
 structure Channel = HolbuildCallChannel
 structure Group = HolbuildProcessGroup
+structure Diagnostics = HolbuildBuildExecWorkerDiagnostics
 structure Path = OS.Path
 structure P = Posix.Process
 
+datatype fallback = Cone | State | Replay
 datatype ending = Completed | Cancelled | Interrupted | Limit | MemoryRefused | Unavailable of string | Failed of string | Stale | Refused of string
+                | Fallback of fallback * string
 exception Ended of ending
 
 type fleet =
@@ -36,6 +49,8 @@ fun ending_text Completed = "completed"
   | ending_text (Failed why) = "failed " ^ why
   | ending_text Stale = "stale"
   | ending_text (Refused name) = "refused " ^ name
+  | ending_text (Fallback (kind, why)) =
+      "fallback " ^ (case kind of Cone => "cone " | State => "state " | Replay => "replay ") ^ why
 
 val stop_grace = HolbuildCallResults.stop_grace
 val poll = Time.fromMilliseconds 20
@@ -146,7 +161,7 @@ fun with_child_tree dir lease launch =
          finally (fn () => launch ("exec " ^ slot ^ ">" ^ HolbuildHash.quote path ^ ";\n") NONE) wait)
     in finally run (fn () => Posix.IO.close reader) end
 
-fun serve stop dir channel deliver report report_error admitted reap_writers (process, reap) =
+fun serve stop dir channel deliver report report_error fallback admitted reap_writers (process, reap) =
   let
     val output_closed = ref false
     val group = ref NONE
@@ -186,6 +201,7 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
     val last_mark = ref admitted
     val replay_us = ref (0 : LargeInt.int)
     val replay_start = ref NONE
+    val replayed = ref false
     val first_result = ref NONE
     val last_result = ref NONE
     fun mark name =
@@ -221,7 +237,7 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
               in phase "call-replay" start now;
                  last_mark := now;
                  replay_us := !replay_us + Time.toMicroseconds (Time.- (now, start));
-                 replay_start := NONE
+                 replay_start := NONE; replayed := true
               end) (!replay_start)
         | "loaded" => mark "call-load-modules"
         | "entered" => (mark "call-enter"; entered := SOME (!last_mark))
@@ -287,16 +303,25 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
           | (NONE, SOME ending) => ending
           | _ => Failed (failure ())
       end
+    fun replay_failure (Failed why) =
+          if fallback andalso !restored andalso not (!replayed) andalso
+             not (Diagnostics.out_of_store [Path.concat (dir, "hol.log")] why)
+          then Fallback (Replay, why) else Failed why
+      | replay_failure ending = ending
+    fun record_replay ending =
+      (Option.app (fn start =>
+         if ending = Completed then () else
+           replay_us := !replay_us + Time.toMicroseconds (Time.- (Time.now (), start))) (!replay_start);
+       if !replay_us > 0 then deliver "replay-us" (LargeInt.toString (!replay_us)) else ())
     fun answer () =
       let
         val _ = Thread.fork (launch_output, [])
-        val ending = finally drain_ending result_phases
+        val ending = replay_failure (finally drain_ending result_phases)
       in
-        Option.app (fn start =>
-          if ending = Completed then () else
-            replay_us := !replay_us + Time.toMicroseconds (Time.- (Time.now (), start))) (!replay_start);
-        if !replay_us > 0 then deliver "replay-us" (LargeInt.toString (!replay_us)) else ();
-        (case ending of Refused name => deliver "refused" name | _ => ());
+        (case ending of
+             Fallback _ => ()
+           | Refused name => (record_replay ending; deliver "refused" name)
+           | _ => record_replay ending);
         report (!restored) ending; ending
       end
     fun failed error =
@@ -349,12 +374,13 @@ fun start tc request stop remote before_admit deliver report report_error prepar
             val _ = launches := !launches + 1
             val _ = OS.FileSys.mkDir call_dir
             val retry_restore = Option.getOpt (Option.map (not o #base) replay, false)
+            val fallback = Option.getOpt (Option.map #fallback replay, false)
             val restore_failed = ref false
             fun run_child () =
               let
                 val replay_env = case replay of
                     NONE => []
-                  | SOME {script, setup, base, isolate} =>
+                  | SOME {script, setup, base, isolate, fallback = _} =>
                       ["HOLBUILD_CALL_DIR=" ^ call_dir, "HOLBUILD_CALL_REPLAY=" ^ script,
                        "HOLBUILD_CALL_SETUP=" ^ setup] @ (if base then ["HOLBUILD_CALL_BASE=1"] else []) @
                       (if isolate then ["HOLBUILD_CALL_ISOLATE=1"] else [])
@@ -390,7 +416,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                           "\nstatus=$?; printf '\\n'; exit \"$status\""
                       in
                         Group.run_shell_process_checked NONE NONE lease script
-                          (serve stop call_dir channel deliver report_result report_error admitted reap_writers)
+                          (serve stop call_dir channel deliver report_result report_error fallback admitted reap_writers)
                       end)
                   in HolbuildActionSandbox.launch argv launch_child #status end
                 val ending = finally (fn () => (before_admit dir; #ending (admit stop launch)))
@@ -404,7 +430,13 @@ fun start tc request stop remote before_admit deliver report report_error prepar
       in prepare dir run_in end
   in finally run (fn () => HolbuildRemoveTree.remove_untrusted scratch) end
 
-fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect can_write =
+fun run_launch fallback locations run
+      ({directory, state, chain, environment, script, setup, publish} : HolbuildCallReplay.launch) =
+  run {directory = directory, chain = if null chain then [state] else chain, publish = publish, provenance = NONE,
+       env = environment, replay = SOME
+         {script = script, setup = setup, base = null chain, isolate = length locations > 1, fallback = fallback}}
+
+fun execute (request : Request.t) lost connect can_write operate =
   let
     val started = Time.now ()
     val deadline = Option.map (fn wall => Time.+ (started, wall)) (#wall request)
@@ -424,7 +456,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
       case !signalled of
           SOME ending => SOME ending
         | NONE =>
-            if Option.getOpt (Option.map (fn f => #lost f ()) fleet, false) then SOME Cancelled
+            if lost () then SOME Cancelled
             else Option.mapPartial (fn t => if Time.>= (Time.now (), t) then SOME Limit else NONE) deadline
     fun check () = require_running stop
     val deliver = connect (isSome o stop)
@@ -447,6 +479,13 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
           else
             let val ending = case !signalled of SOME ending => ending | NONE => classify e
             in report ending; ending end
+    fun run () =
+      (deliver "invocation" (#invocation request);
+       operate {check = check, stop = stop, deliver = deliver, report = report, report_error = report_error})
+  in finally (fn () => run () handle e => report_error e) restore_signals end
+
+fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check, stop, deliver, report, report_error} =
+  let
     fun saved point =
       let
         val ready = HolbuildToolchain.time_phase "call-find-state" (fn () => HolbuildSavedPoint.ready point)
@@ -494,7 +533,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
                HolbuildSavedPoint.with_fleet_state check remote attempt point run_pinned)
         handle e => (if !pin_recorded then () else pinned "fail"; raise e)
       end
-    fun replay {file, deps, locations, placeholders, statement, origin} =
+    fun replay ({file, deps, locations, placeholders, statement, origin} : Request.replay) =
       let
         fun launch remote attempt checkout before_admit load =
           let
@@ -505,10 +544,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
                 HolbuildCallReplay.with_source check remote tc
                   {spec = spec, parents = parents, attempt = attempt, checkout = checkout, file = file, deps = deps,
                    locations = locations, placeholders = placeholders, statement = statement} dir
-                  (fn {directory, state, chain, environment, script, setup, publish} =>
-                    run {directory = directory, chain = if null chain then [state] else chain, publish = publish, provenance = NONE,
-                         env = environment, replay = SOME
-                           {script = script, setup = setup, base = null chain, isolate = length locations > 1}})
+                  (run_launch false locations run)
               end
               handle e as Inputs.ActionFailed (Inputs.InputMissing _, msg) =>
                        if isSome remote then raise e else raise Ended (Unavailable msg)
@@ -533,16 +569,25 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
                              {spec = Inputs.fetch_spec_text_from NONE {hash = spec, dst = Path.concat (dir, "spec")},
                               parents = parents}))
       end
-    fun run () =
-      (deliver "invocation" (#invocation request);
-       case #target request of Request.Saved point => saved point | Request.Replay location => replay location)
-  in finally (fn () => run () handle e => report_error e) restore_signals end
+  in case #target request of Request.Saved point => saved point | Request.Replay location => replay location end
 
-fun run toolchain request results =
+fun execute_local request results =
   let fun connect stop = (HolbuildCallResults.stop_when results stop; HolbuildCallResults.write results)
-  in execute toolchain NONE request NONE connect (fn () => HolbuildCallResults.can_write results) end
+  in execute request (fn () => false) connect (fn () => HolbuildCallResults.can_write results) end
+
+fun run toolchain request results = execute_local request results (requested toolchain NONE request NONE)
+
+fun run_replay {fallback} with_stage request results =
+  execute_local request results (fn {check, stop, deliver, report, report_error} =>
+    case #target request of
+        Request.Saved _ => raise Ended (Failed "the request names a saved state, not a place to replay to")
+      | Request.Replay (replay as {locations, ...}) =>
+          with_stage check replay (fn tc => fn prepare =>
+            start tc request stop NONE ignore deliver report report_error
+              (fn dir => fn run => prepare dir (run_launch fallback locations run))))
 
 fun run_fleet toolchain spec request (fleet : fleet) =
-  execute toolchain (SOME spec) request (SOME fleet) (fn _ => #emit fleet) (not o #lost fleet)
+  execute request (#lost fleet) (fn _ => #emit fleet) (not o #lost fleet)
+    (requested toolchain (SOME spec) request (SOME fleet))
 
 end

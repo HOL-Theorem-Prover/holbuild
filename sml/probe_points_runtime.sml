@@ -36,17 +36,20 @@ fun saved_point () = !saved_ref
 datatype address = ExactPath of string * string | SourceSpan of int * int
 datatype replay_location = Visit of int * address * int * string | Before of int | End
 type replay =
-  {locations : replay_location list ref, placeholders : bool, serving_visit : bool ref,
+  {locations : replay_location list ref, placeholders : bool, save_points : bool, serving_visit : bool ref,
    covered : string option ref, solve : saved option -> unit, finish : unit -> unit,
    unavailable : unit -> unit, refuse : string -> unit}
 val replay : replay option ref = ref NONE
 
 fun replaying () = isSome (!replay)
 fun skips_proofs () = Option.getOpt (Option.map #placeholders (!replay), false)
+fun saves_points () =
+  Option.getOpt (Option.map (fn {placeholders, save_points, ...} => save_points andalso not placeholders) (!replay), true)
 fun serving_visit () = Option.getOpt (Option.map (fn state => !(#serving_visit state)) (!replay), false)
 
-fun install_replay locations placeholders solve finish unavailable refuse =
-  replay := SOME {locations = ref locations, placeholders = placeholders, serving_visit = ref false, solve = solve,
+fun install_replay {locations, placeholders, save_points} solve finish unavailable refuse =
+  replay := SOME {locations = ref locations, placeholders = placeholders, save_points = save_points,
+                  serving_visit = ref false, solve = solve,
                   covered = ref NONE, finish = finish, unavailable = unavailable, refuse = refuse}
 
 fun replay_at location state =
@@ -515,7 +518,7 @@ fun prepare_failure_points capture =
 
 fun record_point config (point : point) visit selected {save, continuation_ok, state} =
   let
-    val save = if skips_proofs () orelse (#note point = "nested" andalso not (isSome selected)) then NONE else save
+    val save = if not (saves_points ()) orelse (#note point = "nested" andalso not (isSome selected)) then NONE else save
     val identity = identity config point visit
     val (gen, save_state) = prepare_generation config (#points_dir config) identity continuation_ok [] save
     val line = handle_line config (#family config) point visit identity (getOpt (gen, "")) (if isSome gen then "saved" else "none")

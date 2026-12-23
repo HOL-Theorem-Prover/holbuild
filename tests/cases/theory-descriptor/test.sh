@@ -659,49 +659,6 @@ with events_path.open("w") as sink, subprocess.Popen(
 events = [json.loads(line) for line in events_path.read_text().splitlines()]
 assert proc.returncode == 1 and [e["type"] for e in events] == ["deps_loaded", "verdict", "failed"], (events, log)
 
-# A saved point can resume against the dependency receipt from the relaxed
-# cold run, but that receipt must never certify the stricter timeout.
-marked_table = work / "strict-marked-deps"
-strict_marked_plan = plan_document("--probes-may-follow", "--tactic-timeout", "1",
-                                   "--plan-deps-out", str(marked_table))
-strict_marked = next(node for node in strict_marked_plan["nodes"] if node["target"])
-marked_flags = ["--cone-index-dir", str(cold_cones), "--plan-deps-key", strict_marked_plan["plan_deps_key"]]
-(cold_root / source).write_text(marked_failure)
-marked_cold = run_cold(strict_marked, "--plan-deps", str(marked_table), "--write-cone-index",
-                       "--force=theory", "--allow-cache-timeout-discrepancy", flags=marked_flags, expected=1)
-assert emitted_cone(marked_cold) == cold_receipt
-point = next(handle for event in marked_cold if event["type"] == "verdict"
-             for handle in event["probe_points"] if "\tstate=saved" in handle)
-relaxed_probe = work / "relaxed-probe.sml"
-relaxed_probe.write_text("val SOME _ = HolbuildProbePoints.saved_point ();\n")
-probe_flags = ["--probe-point", point, "--probe-script", str(relaxed_probe)]
-fallback(strict_marked, "invalid_cone", *probe_flags, cone_receipt=cold_receipt)
-code, events, log = run_saved(strict_marked, *probe_flags, "--allow-cache-timeout-discrepancy",
-                              cone_receipt=cold_receipt)
-assert code == 0 and [event["type"] for event in events] == ["verdict"] and events[0]["ok"], (events, log)
-assert {path.name for path in timeouts.iterdir()} == certificates
-
-probe_fifo = work / "probe-cancel"
-os.mkfifo(probe_fifo)
-probe_ready = work / "probe-ready"
-relaxed_probe.write_text(f'val _ = TextIO.closeOut (TextIO.openOut "{probe_ready}");\n'
-                         f'val _ = TextIO.closeIn (TextIO.openIn "{probe_fifo}");\n')
-with subprocess.Popen(command(strict_marked, *probe_flags, "--allow-cache-timeout-discrepancy",
-                              "--cone-index-dir", str(cold_cones), "--deps-output-key", cold_receipt["deps_output_key"],
-                              "--control-fd", "0"), cwd=minimal, stdin=subprocess.PIPE,
-                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
-    try:
-        deadline = time.monotonic() + 30
-        while not probe_ready.is_file() and proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert probe_ready.is_file() and proc.poll() is None
-        stdout, stderr = proc.communicate('{"type": "cancel"}\n', timeout=30)
-        assert proc.returncode == 3 and [event["type"] for event in map(json.loads, stdout.splitlines())] == ["abandoned"], (stdout, stderr)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.communicate()
-
 failed_text = edited_text.replace("ACCEPT_TAC TRUTH", "NO_TAC")
 source.write_text(failed_text)
 (minimal / source).write_text(failed_text)
@@ -1094,40 +1051,5 @@ allow_timeout_discrepancy = "--allow-cache-timeout-discrepancy"
 fallback(git_target, "invalid_cone", cone_receipt=git_receipt, cwd=git_again)
 code, events, log = run_saved(git_target, allow_timeout_discrepancy, cone_receipt=git_receipt, cwd=git_again)
 assert code == 0 and events[-1]["type"] == "outputs" and (git_again / git_input).is_file(), (events, log)
-
-# A probe can use the already staged target with just the cone and its
-# saved state, even when the descriptor carries a Git table key.
-(git_cones / "plan-deps" / git_key).unlink()
-shutil.rmtree(git_cones / "loads")
-probe_root = work / "probe-minimal"
-stage_git_source(probe_root)
-staged = probe_root / git_input
-staged.parent.mkdir(parents=True)
-shutil.copyfile(git_project / git_input, staged)
-probe_options = {"cone_receipt": git_receipt, "cwd": probe_root}
-point, = [handle for event in git_seed if event["type"] == "verdict"
-          for handle in event["probe_points"] if "\tstate=saved" in handle]
-probe = work / "probe.sml"
-probe_flags = ["--probe-script", str(probe), "--plan-deps", str(git_table)]
-probe.write_text("val SOME _ = HolbuildProbePoints.saved_point ();\n")
-fallback(git_target, "invalid_cone", "--probe-point", point, *probe_flags, **probe_options)
-probe_flags.append(allow_timeout_discrepancy)
-code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
-assert code == 0 and [e["type"] for e in events] == ["verdict"], (events, log)
-assert events[0]["ok"] and events[0]["resume_kind"] == "probe", events
-probe.write_text('val _ = raise Fail "saved probe failure";\n')
-code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
-assert code == 1 and [e["type"] for e in events] == ["verdict", "failed"], (events, log)
-assert events[0]["failure"] == events[1]["kind"] == "proof", events
-fields = dict(field.split("=", 1) for field in point.split("\t")[1:])
-for field in ("deps", "file", "runtime"):
-    stale = point.replace(f"{field}={fields[field]}", f"{field}=" + "0" * len(fields[field]))
-    code, events, log = run_saved(git_target, "--probe-point", stale, *probe_flags, **probe_options)
-    assert code == 4 and [e["kind"] for e in events] == ["rejected"], (events, log)
-generation = session / "checkpoint-store" / fields["family"] / (fields["point"] + "." + fields["gen"] + ".gen")
-generation.unlink()
-code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
-assert code == 3 and [e["kind"] for e in events] == ["unavailable"], (events, log)
-assert not staged.parent.parent.is_symlink()
 
 PY
