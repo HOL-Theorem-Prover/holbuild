@@ -40,23 +40,28 @@ val trivial = Q.store_thm ("trivial", `T`, rw []);
 val _ = export_theory ();
 SML
 echo v1 > "$project/data/table.txt"
-echo v1 > "$project/extra/table.txt"
 
 watch_log=$tmpdir/watch.log
 (cd "$project" && exec "$WATCH_HOLBUILD_BIN" build --watch ATheory) >"$watch_log" 2>&1 &
 watch_pid=$!
 
 wait_for_log_count "waiting for changes" "$watch_log" 1 90 "$watch_pid"
+require_grep "build failed: extra dependency not found: .*extra/table.txt" "$watch_log"
+sleep 1
+
+echo v1 > "$project/extra/table.txt"
+wait_for_log_count "waiting for changes" "$watch_log" 2 45 "$watch_pid"
+require_grep "ATheory built" "$watch_log"
 sleep 1
 
 echo v2 > "$project/data/table.txt"
-wait_for_log_count "waiting for changes" "$watch_log" 2 45 "$watch_pid"
+wait_for_log_count "waiting for changes" "$watch_log" 3 45 "$watch_pid"
 sleep 1
 
 echo v2 > "$project/extra/table.txt"
-wait_for_log_count "waiting for changes" "$watch_log" 3 45 "$watch_pid"
+wait_for_log_count "waiting for changes" "$watch_log" 4 45 "$watch_pid"
 sleep 1
 
 mkdir "$project/more/tables"
 echo v1 > "$project/more/tables/table.txt"
-wait_for_log_count "waiting for changes" "$watch_log" 4 45 "$watch_pid"
+wait_for_log_count "waiting for changes" "$watch_log" 5 45 "$watch_pid"

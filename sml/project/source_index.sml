@@ -499,9 +499,9 @@ fun by_logical (sources : source list) =
                  NONE => Binarymap.insert(seen, #logical_name source,
                                           source :: same_name)
                | SOME other =>
-                   raise Error ("duplicate logical name " ^ #logical_name source ^ ": " ^
-                                #package other ^ ":" ^ #relative_path other ^ " and " ^
-                                #package source ^ ":" ^ #relative_path source))
+                   raise HolbuildProject.Error ("duplicate logical name " ^ #logical_name source ^ ": " ^
+                                                #package other ^ ":" ^ #relative_path other ^ " and " ^
+                                                #package source ^ ":" ^ #relative_path source))
   in
     ignore (List.foldl insert (Binarymap.mkDict String.compare) sources);
     sources
@@ -780,8 +780,8 @@ fun discover_package_observing observe scans package =
                 in
                   if paths next = paths admitted then (next, scripts)
                   else if rounds = 0 then
-                    raise Error ("the extra-output sources of " ^ name ^
-                                 " that its theories declare depend on one another without settling, under " ^ root)
+                    raise HolbuildProject.Error ("the extra-output sources of " ^ name ^
+                                                 " that its theories declare depend on one another without settling, under " ^ root)
                   else admit (rounds - 1, next)
                 end
               fun under dir path = dir = "" orelse String.isPrefix (dir ^ "/") path

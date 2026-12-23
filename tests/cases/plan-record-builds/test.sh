@@ -328,6 +328,42 @@ PY
   fi
 }
 
+generator_removes_input() {
+  local p=$tmpdir/generator-removes-input
+  make_project "$p" '
+[actions.ATheory]
+extra_inputs = ["old"]
+
+[actions.BTheory]
+extra_inputs = ["generated.txt"]
+
+[[generate]]
+name = "replace-input"
+command = ["sh", "-c", "rm -r old && cp in.txt generated.txt"]
+inputs = ["in.txt"]
+outputs = ["generated.txt"]'
+  echo generated > "$p/in.txt"
+  echo original > "$p/old"
+  local shape status
+  # A file has a digest to recheck. An empty directory has only an expansion.
+  for shape in file directory; do
+    status=0
+    (cd "$p" && "$HOLBUILD_BIN" plan --json BTheory) \
+      > "$tmpdir/$shape.json" 2> "$tmpdir/$shape.log" || status=$?
+    if [[ $status != 4 || -s "$tmpdir/$shape.json" ]]; then
+      cat "$tmpdir/$shape.log" >&2
+      fail "expected plan to reject a disappearing input $shape with exit 4, got $status"
+    fi
+    require_grep 'plan read different versions of .*[/]old' "$tmpdir/$shape.log"
+    require_file "$p/generated.txt"
+    require_no_file "$p/old"
+    if [[ $shape == file ]]; then
+      rm "$p/generated.txt"
+      mkdir "$p/old"
+    fi
+  done
+}
+
 machine_plans_do_not_save_records() {
   local p=$tmpdir/machine mode
   make_project "$p" ""
@@ -344,6 +380,15 @@ machine_plans_do_not_save_records() {
   cmp "$tmpdir/machine-on-no.json" "$tmpdir/machine-off-no.json"
   cmp "$tmpdir/machine-on-yes.json" "$tmpdir/machine-off-yes.json"
   require_no_file "$p/.holbuild/plan"
+  mkdir "$tmpdir/blocked-index"
+  local status=0
+  (cd "$p" && "$HOLBUILD_BIN" plan --json --load-index-out "$tmpdir/blocked-index" ATheory) \
+    > "$tmpdir/blocked-index.json" 2> "$tmpdir/blocked-index.log" || status=$?
+  if [[ $status != 1 || -s "$tmpdir/blocked-index.json" ]]; then
+    cat "$tmpdir/blocked-index.log" >&2
+    fail "expected plan to fail writing the load index with exit 1, got $status"
+  fi
+  require_grep 'Is a directory' "$tmpdir/blocked-index.log"
   expect_build "full (no plan record" "$p" "$tmpdir/machine-local-first.log" --dry-run ATheory
   expect_build "from record" "$p" "$tmpdir/machine-local-next.log" --dry-run ATheory
 }
@@ -357,3 +402,4 @@ root_tactic_timeouts
 generated_extra_input
 generated_text_input
 generator_rewrites_input
+generator_removes_input
