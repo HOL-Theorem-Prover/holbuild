@@ -20,3 +20,5 @@ val () = require "postorder across signatures, theories and libraries"
 val () = require "extra output in the verified target" (List.exists (String.isSuffix "/portable.out") (#paths target))
 val () = require "checkout for the selected Git dependency" (map #name git_deps = ["retrieved"])
 val () = require "literal dependency with an SML string gap" (#literal_ml_dependencies (#keys target) = SOME ["permLib"])
+val () = require "a project rooted at the filesystem root"
+  (map (HolbuildTheoryDescriptor.encode_path {root = "/", holdir = holdir}) ["/", "/src"] = [SOME ".", SOME "src"])

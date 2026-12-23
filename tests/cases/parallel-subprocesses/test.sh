@@ -33,8 +33,18 @@ val _ = stagePathLib.check ();
 fun append msg =
   let val out = TextIO.openAppend "$child_log"
   in TextIO.output(out, msg ^ "\\n"); TextIO.closeOut out end;
+fun await_three_starts deadline =
+  let
+    val input = TextIO.openIn "$child_log"
+    val lines = String.tokens (fn c => c = #"\\n") (TextIO.inputAll input)
+    val _ = TextIO.closeIn input
+  in
+    if length (List.filter (String.isPrefix "START ") lines) >= 3 then ()
+    else if Time.>= (Time.now (), deadline) then raise Fail "timed out waiting for three subprocesses"
+    else (OS.Process.sleep (Time.fromMilliseconds 50); await_three_starts deadline)
+  end;
 val _ = append "START T${i}";
-val _ = OS.Process.system "sleep $((i + 1))";
+val _ = await_three_starts (Time.+ (Time.now (), Time.fromSeconds 60));
 val _ = append "END T${i}";
 val _ = stagePathLib.check ();
 val _ = new_theory "T${i}";

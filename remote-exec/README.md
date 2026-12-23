@@ -7,7 +7,8 @@ cache (bazel-remote) and hands the coordinator a *batch*: the theories to build
 and which of them depend on which. Workers ask the coordinator for work, build
 one theory at a time with `holbuild exec-action`, and publish the result to the
 same cache, where the client's normal cache restore picks it up. The client
-side is `holbuild build --remote-exec` (see the top-level README).
+side is `holbuild build --remote-exec` (see
+[Building on remote workers](../docs/remote-builds.md)).
 
 This directory holds the coordinator, its Postgres schema, the worker loop and
 a container image with both.
@@ -247,8 +248,9 @@ node hostnames and paths as the clients:
 coordinator reads and worker bootstrap spec downloads use holbuild's digest
 ranking and second-node fallback, including a read's 404 during handoff; both
 look up entries that must exist, so a 404 beside a node's failure is
-unavailable rather than missing. See the top-level README's remote-cache
-configuration for the routing contract.
+unavailable rather than missing. See
+[How a server is chosen](../docs/caches.md#how-a-server-is-chosen) for the routing
+contract.
 
 Before enabling multiple cache nodes, upgrade the coordinator, workers and
 submitting clients to a release that supports cache rings, and drain batches
@@ -477,8 +479,8 @@ digest and refuses (400) a bad one, a repeated file, a fifth file, and inline
 files in a run batch or a batch of more than one action. It stores the files with the batch,
 deleted with it, and hands them to the worker in every claim, so the worker
 doesn't fetch them from the remote cache; an older worker ignores them.
-holbuild sends them only on its fast path (see the top-level README), after
-uploading them to the remote cache as well.
+holbuild sends them only on its
+[fast path](../docs/remote-builds.md#checking-one-theory-quickly), after uploading them to the remote cache as well.
 
 The client sends its `--max-heap MB` as the optional positive integer query
 parameter `max_heap_mb` on `POST /v1/batches`. The coordinator stores it with
@@ -1563,6 +1565,13 @@ coordinator that uses the table, so that its rollback image already knows
 downgrade to `0022` using the migration image. The downgrade drops the table
 and any rows in it.
 
+Migration `0024` builds a covering index for unfinished actions by batch and a
+separate index for ready and running actions. It creates both concurrently
+before dropping the indexes they replace. Running coordinators can still
+serve requests during the swap. Before starting a coordinator image whose
+migration code predates `0024`, run `alembic downgrade 0023` with the new image
+to restore the previous indexes.
+
 [Proof calls over HTTP](CALLS.md) documents the versioned call protocol.
 
 ### Rolling out edit-check goal differences
@@ -1810,6 +1819,6 @@ GET/HEAD, from clients, workers and the coordinator's completion check alike,
 ask every member before reporting a miss, so an object a node has not yet
 uploaded to the shared store is still found on that node. Writes keep the
 two-node bound unless neither node gave an HTTP response. Then they go on until
-one does. Workers pass `HOLBUILD_REMOTE_CACHE_PREFERRED_URLS` (see the main
-README) to their builds and use it for spec downloads, so a deployment spread
+one does. Workers pass `HOLBUILD_REMOTE_CACHE_PREFERRED_URLS` (see
+[Several servers](../docs/caches.md#several-servers)) to their builds and use it for spec downloads, so a deployment spread
 over several data centers can point each worker at its nearest members.

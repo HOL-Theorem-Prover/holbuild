@@ -286,7 +286,43 @@ wait_one() {
   return "$status"
 }
 
-declare -a selected_test_scripts=()
+select_test_shard() {
+  local shard=$1
+  shift
+  if [[ ! $shard =~ ^(0|[1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+    echo "HOLBUILD_TEST_SHARD must be a zero-based index and count (for example 0/5)" >&2
+    return 2
+  fi
+  local index=${BASH_REMATCH[1]} count=${BASH_REMATCH[2]}
+  if ((index >= count || count > $#)); then
+    echo "HOLBUILD_TEST_SHARD=$shard is out of range for $# test cases" >&2
+    return 2
+  fi
+  local name
+  for name; do
+    if [[ $name == *$'\n'* ]]; then
+      printf 'Cannot shard a test case containing a newline: %q\n' "$name" >&2
+      return 2
+    fi
+  done
+
+  # Assign the longest cases first to the shard with the least assigned time.
+  printf '%s\n' "$@" |
+    awk 'FILENAME == ARGV[1] { if ($1 ~ /^[0-9]+$/) weight[$2] = $1; next }
+         { print ($0 in weight ? weight[$0] : 17), $0 }' "$ROOT/tests/ci-case-weights" - |
+    LC_ALL=C sort -k1,1nr -k2 |
+    awk -v selected="$index" -v count="$count" '
+      {
+        shard = 0
+        for (i = 1; i < count; i++)
+          if (total[i] + 0 < total[shard] + 0)
+            shard = i
+        total[shard] += $1
+        if (shard == selected)
+          print substr($0, length($1) + 2)
+      }'
+}
+
 declare -a selected_test_names=()
 
 if [[ $# -gt 0 ]]; then
@@ -300,22 +336,23 @@ if [[ $# -gt 0 ]]; then
       done
       exit 2
     fi
-    selected_test_scripts+=("$test_script")
     selected_test_names+=("$name")
   done
 else
   for test_script in "$ROOT"/tests/cases/*/test.sh; do
-    selected_test_scripts+=("$test_script")
-    selected_test_names+=("$(basename "$(dirname "$test_script")")")
+    case_dir=${test_script%/test.sh}
+    selected_test_names+=("${case_dir##*/}")
   done
+  if [[ -v HOLBUILD_TEST_SHARD ]]; then
+    shard_cases=$(select_test_shard "$HOLBUILD_TEST_SHARD" "${selected_test_names[@]}")
+    mapfile -t selected_test_names <<< "$shard_cases"
+  fi
 fi
 
 selected_count=0
-for i in "${!selected_test_scripts[@]}"; do
-  test_script=${selected_test_scripts[$i]}
-  name=${selected_test_names[$i]}
+for name in "${selected_test_names[@]}"; do
   selected_count=$((selected_count + 1))
-  start_case "$test_script" "$name"
+  start_case "$ROOT/tests/cases/$name/test.sh" "$name"
   if [[ ${#running_pids[@]} -ge "$HOLBUILD_TEST_JOBS" ]] && ! wait_one; then
     echo "stopping after first failed test, waiting for running cases" >&2
     break

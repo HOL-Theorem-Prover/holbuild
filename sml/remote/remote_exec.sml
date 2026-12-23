@@ -9,7 +9,7 @@ struct
    followed and cancelled through the remote cache's libcurl client when it
    is loaded and the config holds only headers. Other requests use the curl
    command, as does cancellation while the libcurl pool is full.
-   See README, "Building on remote workers". *)
+   See docs/remote-builds.md. *)
 
 (* A step that yields text (a batch, a batch id) or says why it couldn't,
    with the coordinator's HTTP status when it answered one. *)

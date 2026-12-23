@@ -44,8 +44,8 @@ Proof
 QED
 SML
 
-"$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol
-HOLBUILD_PLAN_RECORD=off HOLBUILD_PIPELINE=on python3 - "$HOLBUILD_BIN" "$tmp" <<'PY'
+holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol)
+HOLBUILD_PLAN_RECORD=off HOLBUILD_PIPELINE=on python3 - "$HOLBUILD_BIN" "$tmp" "$holdir" <<'PY'
 import hashlib
 import json
 from machine_plan import load_plan
@@ -55,7 +55,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-binary, tmp = sys.argv[1:]
+binary, tmp, holdir = sys.argv[1:]
 work = Path(tmp)
 cache = work / "cache"
 cmd = [binary, "--cache-dir", str(cache)]
@@ -661,4 +661,46 @@ after = by_name(plan("ParentTheory"))["ParentTheory"]
 assert before["input_key"] == after["input_key"]
 assert after["reuse"]["proof_timeout"] == 2.5
 assert result == dict(api_version=3, type="fallback", reason="dependency_facts_changed", path=middle), result
+
+# Theory rows are rendered in batches of 256.  A theory in a later batch gets the
+# row a plan of it alone gives, however its ancestors spread over the batches.
+wide = work / "wide"
+(wide / "src").mkdir(parents=True)
+(wide / "holproject.toml").write_text(original_manifest.split("roots =")[0].replace('["src"]', '["src", "linked"]'))
+(wide / "src/WideLib.sml").write_text("structure WideLib = struct val _ = T0Theory.T0_def end\n")
+for i in range(300):
+    parents = sorted({f"T{i // 2}", f"T{i // 3}"}) if i > 1 else ["bool"]
+    libs = "Libs WideLib\n" if i in (2, 3) else ""
+    (wide / f"src/T{i}Script.sml").write_text(f"Theory T{i}\nAncestors {' '.join(parents)}\n{libs}")
+# A linked member is named by the HOL file it resolves to.
+(wide / "linked").symlink_to(Path(holdir) / "examples/finite-test-set", target_is_directory=True)
+
+
+def wide_plan(*args):
+    return load_plan(cli([*planner, *args], cwd=wide))
+
+
+def wide_nodes(*targets):
+    return by_name(wide_plan(*targets))
+
+
+def closure_facts(node):
+    names = ("input_key", "self_key", "deps_key", "libraries", "preload_order_lines")
+    keys = [line for line in node["descriptor"].splitlines() if line.startswith("K\x01")]
+    return [node[name] for name in names], keys
+
+
+plan = wide_plan()
+nodes = by_name(plan)
+index = plan["load_index"]
+modules, owners = dict(index["modules"]), [row for _, row in index["owners"]]
+for i in range(300):
+    assert f"\x01src/T{i}Script.sml\x01" in "".join(owners) and f"T{i}Theory" in modules, i
+index_file = work / "wide-index"
+written = wide_plan("--load-index-out", str(index_file))
+assert written["load_index"] is None
+assert written["load_index_key"] == index["key"] == hashlib.sha256(index_file.read_bytes()).hexdigest()
+assert "\x01$HOLDIR/examples/finite-test-set/finite_test_setScript.sml\x01" in nodes["finite_test_setTheory"]["descriptor"]
+for name in list(nodes)[256::20]:
+    assert nodes[name]["libraries"] and closure_facts(nodes[name]) == closure_facts(wide_nodes(name)[name]), name
 PY

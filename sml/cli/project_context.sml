@@ -87,15 +87,21 @@ fun toolchain_for_command holdir maxheap jobs args =
     effective_toolchain (acquire_toolchain remote_only jobs) (command_kernel args) holdir maxheap
   end
 
-fun call_toolchain holdir maxheap check_running : HolbuildToolchain.t =
+fun call_toolchain kernel_variant holdir maxheap check_running : HolbuildToolchain.t =
   let
-    val _ = reject_holdir holdir
-    val _ = HolbuildManifestUtil.track_checkout_reads ()
-    val resolution = HolbuildProject.standard_resolution
-    val kernel_variant = #kernel_variant resolution
-    val dependency = HolbuildProject.local_hol_dependency check_running resolution (HolbuildProject.discover ())
-    val root = acquire_project_hol (HolbuildHolSharedCache.require_call_runtime check_running)
-                 kernel_variant dependency
+    fun project_root () =
+      let
+        val _ = HolbuildManifestUtil.track_checkout_reads ()
+        val dependency = HolbuildProject.local_hol_dependency check_running
+                           {kernel_variant = kernel_variant} (HolbuildProject.discover ())
+      in
+        acquire_project_hol (HolbuildHolSharedCache.require_call_runtime check_running)
+          kernel_variant dependency
+      end
+    val root =
+      case holdir of
+          SOME path => #physical (HolbuildHolSharedCache.require_ready_holdir check_running path)
+        | NONE => project_root ()
   in
     {holdir = root, maxheap = maxheap, kernel_variant = kernel_variant}
   end
