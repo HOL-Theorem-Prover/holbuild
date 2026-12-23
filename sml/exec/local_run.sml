@@ -42,6 +42,8 @@ fun run check token with_chain tc (request : Client.run_request)
     val cache = Cache.cache_root ()
     val {outputs, streams, ...} = request
     val output_path = Client.run_output_dir dir name
+    fun cached_entry () = Client.run_entry (Cache.get_action cache) run_key outputs
+    fun complete files = List.all (Cache.verify_blob cache o #2) files
     fun with_outputs install = Client.with_run_outputs (fn _ => fn finish => (check (); finish ())) dir run install
     fun publish (spec : Runner.run_spec) files =
       let
@@ -57,7 +59,7 @@ fun run check token with_chain tc (request : Client.run_request)
           {input_key = run_key, parent = Option.map #key (#context_theory spec), outputs = map output files}
       in
         check ();
-        case Cache.put_action cache HolbuildCacheBackend.PutIfAbsentOrSame {key = run_key, text = text} of
+        case Cache.put_run_action check cache {key = run_key, text = text} of
             HolbuildCacheBackend.Conflict msg => raise Inputs.action_failed Inputs.PublishFailure msg
           | _ => ()
       end
@@ -83,16 +85,16 @@ fun run check token with_chain tc (request : Client.run_request)
         val log = Path.concat (root, "run.log")
         val wrote_streams = ref false
         fun on_streams status {stdout, stderr} =
-          (Base.copy_binary stdout (Path.concat (output_dir, "STDOUT"));
-           Base.copy_binary stderr (Path.concat (output_dir, "STDERR"));
-           Base.write_text (Path.concat (output_dir, "STATUS")) (Client.stream_status_text status ^ "\n");
+          (Base.copy_binary_in_directory stdout (Path.concat (output_dir, "STDOUT"));
+           Base.copy_binary_in_directory stderr (Path.concat (output_dir, "STDERR"));
+           HolbuildFileUtil.write_text_atomic (Path.concat (output_dir, "STATUS")) (Client.stream_status_text status ^ "\n");
            wrote_streams := true)
         fun on_outputs files =
           (publish spec files;
-           List.app (fn (name, path) => Base.link_or_copy_file path (Path.concat (output_dir, name))) files)
+           List.app (fn (name, path) => Base.link_or_copy_in_directory path (Path.concat (output_dir, name))) files)
         fun launch chain =
           Runner.execute_run (fn f => f ()) check (Inputs.hydrate_local_run fetch) NONE root tc spec log
-            {output_dir = Base.in_root root ".holbuild/run-output", chain = chain, token = token,
+            {fetch_input = fetch, output_dir = Base.in_root root ".holbuild/run-output", chain = chain, token = token,
              record_usage = fn _ => (), on_streams = on_streams, on_outputs = on_outputs}
         fun start () =
           (with_chain launch;
@@ -105,7 +107,7 @@ fun run check token with_chain tc (request : Client.run_request)
             in
               if !wrote_streams then SOME ("failed", SOME failure)
               else if report_log andalso Inputs.failure_exit_code failure = 1 then
-                (if has_log then Base.copy_binary log (Path.concat (output_dir, "LOG")) else ();
+                (if has_log then Base.copy_binary_in_directory log (Path.concat (output_dir, "LOG")) else ();
                  SOME ("failed", SOME failure))
               else raise e
             end
@@ -117,23 +119,20 @@ fun run check token with_chain tc (request : Client.run_request)
       else
         let
           fun use_cache files =
-            if fetch_only andalso not write_fetched then List.all (Cache.verify_blob cache o #2) files
+            if fetch_only andalso not write_fetched then complete files
             else isSome (with_outputs (fn tmp =>
-              if List.all (fn (file, hash) => Cache.fetch_blob cache {hash = hash, dst = Path.concat (tmp, file)} =
+              if List.all (fn (file, hash) => Cache.fetch_blob_in_directory cache {hash = hash, dst = Path.concat (tmp, file)} =
                                              HolbuildCacheBackend.Hit) files
               then (check (); SOME ()) else NONE))
           fun perform () =
             if streams then (Base.remove_tree output_path; valOf (with_outputs execute))
             else
-              let val entry = Client.run_entry (Cache.get_action cache) run_key outputs
-              in
-                if Option.getOpt (Option.map (use_cache o #2) entry, false) then ("cached", NONE)
-                else if fetch_only then ("missing", NONE)
-                else if expect_hit then
-                  raise Inputs.action_failed (Inputs.InputMissing ["run " ^ run_key])
-                    "run_ready reported a hit without readable cached outputs"
-                else valOf (with_outputs execute)
-              end
+              if Option.getOpt (Option.map (use_cache o #2) (cached_entry ()), false) then ("cached", NONE)
+              else if fetch_only then ("missing", NONE)
+              else if expect_hit then
+                raise Inputs.action_failed (Inputs.InputMissing ["run " ^ run_key])
+                  "run_ready reported a hit without readable cached outputs"
+              else valOf (with_outputs execute)
           fun locked () =
             if fetch_only then perform ()
             else HolbuildRunInputs.with_lock check run_key (fn () => (check (); perform ()))

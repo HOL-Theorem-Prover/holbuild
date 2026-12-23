@@ -171,6 +171,16 @@ weaker one on the servers it can reach. It does so only if their outputs are the
 same, or differ just in the `.dat` file, and never adds an entry to a server that has
 none.
 
+An entry for a [script run](remote-builds.md#running-a-script-on-workers) can
+outlive its output files. After a missing output, readers revalidate the entry
+to pick up repairs behind a cache proxy. A rerun repairs remote entries only
+where a referenced file is confirmed missing. A complete conflicting result
+blocks repair. A matching result whose files are available can be accepted
+when another replica is temporarily unavailable and no entry needs repair.
+An unreadable result or a failed repair reports cache unavailability.
+The local cache preserves the old entry if an output cannot be read. It can
+replace the entry when a file is missing or its digest differs.
+
 ## What you trust
 
 **Whoever writes to a cache can run code in your builds.** Cached toolchains are

@@ -2007,6 +2007,8 @@ async def test_an_inflight_run_is_joined_by_another_submit_a_run_and_a_call(http
     child = await run_batch(batch_text(["consumer"]) + f"run-input {key} piece\n")
     request = point.request("producer-data") + f"producer-data={key} piece data.bin\n"
     call_id = await start_call(http, request)
+    cache.publish_run("combine", "piece", sha256(b"expired bytes").hexdigest())
+    cache.stale_run_outputs[ac_key("combine")] = cache.run_outputs[ac_key("combine")]
     digest = sha256(b"the producer's bytes").hexdigest()
     cache.publish_run("combine", "piece", digest)
     assert await claim(http) is None

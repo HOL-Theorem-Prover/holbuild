@@ -208,6 +208,21 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
     handle, = (line for line in build().splitlines() if line.startswith("holbuild probe-point\t"))
     first = local_selector(record, locations[0])
     assert call(first, b"completed") == [parity[0]]
+    producer = root / "produce.sml"
+    producer.write_text(
+        'val dir = valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR");\n'
+        'val out = TextIO.openOut (OS.Path.concat (dir, "data"));\n'
+        'val _ = (TextIO.output (out, "payload"); TextIO.closeOut out);\n'
+    )
+    produced = subprocess.run(
+        [binary, "run-action", "--outputs-dir", root / "local-produced",
+         "--script", producer, "--output", "data", "hol:bool"],
+        cwd=project, env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert produced.returncode == 0, produced.stdout + produced.stderr
+    _, producer_key, status = produced.stdout.split()
+    assert status == "done", produced.stdout
+    assert not call(f"producer-data={producer_key} unknown input\n{first}", b"failed no cached producer output ")
     assert call(handle_selector(handle), b"completed") == [parity[1]]
     assert call(local_selector(record, locations[1]), b"completed") == [b"T*"]
     assert call(local_selector(record, locations[2]), b"completed") == ["T ∧ T*".encode()]

@@ -194,27 +194,10 @@ grep -qx 'status=cached' "$tmpdir/w.result" || { cat "$tmpdir/w.result" "$tmpdir
 [[ $(sed -n '/^manifest-text-v1$/,$p' "$remote_root/ac/$ac") == $(sed -n '/^manifest-text-v1$/,$p' "$tmpdir/own-entry") ]] ||
   { echo "the weaker entry was not replaced" >&2; cat "$remote_root/ac/$ac" "$tmpdir/w.log" >&2; exit 1; }
 
-# dead_node RANK: an unreachable node that ranks RANK (primary or backup)
-# beside the stub cache for A's entry.
-dead_node() {
-  python3 - "$remote_url" "$ac" "$1" <<'PYCODE'
-import hashlib, sys
-healthy, digest, rank = sys.argv[1:]
-score = lambda node: hashlib.sha256(f"{node}:{digest}".encode()).hexdigest()
-for i in range(10000):
-    node = f"http://127.0.0.1:1/{i}"
-    if (score(node) > score(healthy)) == (rank == "primary"):
-        print(node)
-        break
-else:
-    raise SystemExit("could not choose dead primary")
-PYCODE
-}
-
 # A new action must build and publish with either the primary or backup down.
 # Its optional cache lookups and pre-PUT check see one transport failure and 404.
 for rank in primary backup; do
-  down=$(dead_node "$rank")
+  down=$(unreachable_cache_node "$remote_url" "$ac" "$rank")
   rm "$remote_root/ac/$ac"
   worker "ring-$rank" "$down,$remote_url"
   if [[ "$worker_status" != 0 ]]; then
@@ -237,7 +220,7 @@ expect b 3 unavailable "remote cache server error: HTTP 500 for GET .*/ac/$ac"
 # gives no answer, whichever ranks first.
 echo 404 > "$control/ac-get-status-$ac"
 for rank in primary backup; do
-  worker "b-ring-$rank" "$(dead_node "$rank"),$remote_url"
+  worker "b-ring-$rank" "$(unreachable_cache_node "$remote_url" "$ac" "$rank"),$remote_url"
   expect "b-ring-$rank" 3 unavailable "no answer from the remote cache to GET .*/ac/$ac"
 done
 rm "$control/ac-get-status-$ac"

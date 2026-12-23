@@ -69,17 +69,17 @@ fun materialize stop remote dir chain (request : Request.t) =
       end
     fun put {input, name} =
       let
-        val sha = HolbuildRunInputs.resolve (fn () => require_running stop) remote input
         val destination = Path.concat (files, name)
         val mode = Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr]
         val fd = Posix.FileSys.createf (destination, Posix.FileSys.O_WRONLY, Posix.FileSys.O.excl, mode)
       in
         Posix.IO.close fd;
-        fetch destination sha
+        (input, destination)
       end
   in
     OS.FileSys.mkDir files;
-    List.app put (#modules request @ #data request);
+    HolbuildBuildExecWorkerInputs.stage_run_inputs (fn () => require_running stop) remote
+      (fn {hash, dst} => fetch dst hash) (map put (#modules request @ #data request));
     fetch (Path.concat (dir, "arguments")) (#arguments request);
     Base.write_text (Path.concat (dir, "chain")) (String.concatWith "\n" (map String.toString chain));
     Base.write_text (Path.concat (dir, "modules")) (String.concatWith "\n" (map #name (#modules request)))
@@ -433,11 +433,13 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
     fun classify (Ended ending) = ending
       | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
       | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg
+      | classify (HolbuildRemoteCache.Unavailable msg) = Unavailable msg
       | classify HolbuildSavedPoint.Stale = Stale
       | classify HolbuildReplay.Stale = Stale
       | classify (OS.SysErr (msg, _)) = Failed msg
       | classify (Base.Error msg) = Failed msg
       | classify (HolbuildRunInputs.Error msg) = Failed msg
+      | classify (Inputs.ActionFailed (_, msg)) = Failed msg
       | classify (HolbuildFileLock.Error msg) = Failed msg
       | classify (HolbuildMachineMemory.Error msg) = Failed msg
       | classify e = Failed (General.exnMessage e)

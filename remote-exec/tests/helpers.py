@@ -480,6 +480,7 @@ class FakeCache:
     def __init__(self) -> None:
         self.keys: set[str] = set()
         self.run_outputs: dict[str, str] = {}
+        self.stale_run_outputs: dict[str, str] = {}
         self.broken: set[str] = set()
         self.asked: list[str] = []
         self.hold: asyncio.Event | None = None  # while set to an unset event, entry requests wait for it
@@ -511,6 +512,8 @@ class FakeCache:
         self.asked.append(key)
         if key in self.broken:
             return httpx.Response(503)
+        if key in self.stale_run_outputs and request.headers.get("Cache-Control") != "no-cache":
+            return httpx.Response(200, text=self.stale_run_outputs[key])
         if key in self.run_outputs:
             return httpx.Response(200, text=self.run_outputs[key])
         if key not in self.keys:

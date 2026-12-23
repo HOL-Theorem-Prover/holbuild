@@ -55,11 +55,11 @@ val remove_tree = HolbuildRemoveTree.remove
 
 fun remove_trees paths = List.app remove_tree paths
 
-fun copy_binary src dst =
+fun copy_binary_using prepare src dst =
   let
     val input = BinIO.openIn src
       handle e => raise Error ("could not read " ^ src ^ ": " ^ General.exnMessage e)
-    val _ = ensure_parent dst
+    val _ = prepare dst
     val tmp = temp_near dst
     val output = BinIO.openOut tmp
       handle e => (BinIO.closeIn input; raise Error ("could not write " ^ dst ^ ": " ^ General.exnMessage e))
@@ -79,12 +79,16 @@ fun copy_binary src dst =
     handle e => (close_input (); close_output (); remove_file tmp; raise e)
   end
 
-fun link_or_copy_file src dst =
-  (ensure_parent dst;
-   remove_file dst;
-   if HolbuildActionSandbox.active () then copy_binary src dst
+val copy_binary = copy_binary_using ensure_parent
+val copy_binary_in_directory = copy_binary_using ignore
+
+fun link_or_copy_in_directory src dst =
+  (remove_file dst;
+   if HolbuildActionSandbox.active () then copy_binary_in_directory src dst
    else Posix.FileSys.link {old = src, new = dst}
-   handle OS.SysErr _ => copy_binary src dst)
+   handle OS.SysErr _ => copy_binary_in_directory src dst)
+
+fun link_or_copy_file src dst = (ensure_parent dst; link_or_copy_in_directory src dst)
 
 val read_text = HolbuildFileUtil.read_text
 
