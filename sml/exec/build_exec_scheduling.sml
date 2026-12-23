@@ -514,14 +514,20 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
     fun refresh_checkpoints id =
       let
         fun wait_for_turn () = (refreshing := !refreshing @ [id]; wait_until (fn () => hd (!refreshing) = id))
+        fun end_turn () = refreshing := List.filter (fn other => other <> id) (!refreshing)
         fun protected_bases () =
           Binaryset.listItems
             (Binaryset.addList (Binaryset.empty String.compare,
                                 map (Checkpoints.checkpoint_base project o node) (Schedule.building schedule)))
-        val protected = locked (fn () => (wait_for_turn (); protected_bases ()))
+        fun refresh () =
+          let val protected = locked (fn () => (wait_for_turn (); protected_bases ()))
+          in
+            Option.app (fn state => LocalBuild.refresh_checkpoint_budget_after_node state project (node id) protected)
+              budget_state;
+            update (fn () => (Schedule.built schedule id; end_turn ()))
+          end
       in
-        Option.app (fn state => LocalBuild.refresh_checkpoint_budget_after_node state project (node id) protected) budget_state;
-        update (fn () => (Schedule.built schedule id; refreshing := tl (!refreshing)))
+        refresh () handle e => (update end_turn; raise e)
       end
 
     fun complete_build id saves_checkpoints =
@@ -542,11 +548,15 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
              Schedule.failed schedule {id = id, known = known}))
       end
 
-    fun guarded id build =
-      build ()
-      handle e =>
-        (report_build_failure status (node id) e handle IO.Io _ => ();
-         fail_build id (reported_failure e))
+    (* The build says whether it saves checkpoints. *)
+    fun build_node id build =
+      case SOME (build ())
+           handle e =>
+             (report_build_failure status (node id) e handle IO.Io _ => ();
+              fail_build id (reported_failure e);
+              NONE) of
+          SOME saves_checkpoints => complete_build id saves_checkpoints
+        | NONE => ()
 
     fun run work =
       case work of
@@ -554,17 +564,16 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
         | Schedule.Attempt (run, view, late) => run_attempt run view late
         | Schedule.Commit (id, result) =>
             (* A pipelined commit saves no checkpoints. *)
-            guarded id
+            build_node id
               (fn () => (ignore (build_one (SOME result) (node id)); Base.remove_tree (#stage_root result);
-                         complete_build id false))
+                         false))
         | Schedule.Build id =>
-            guarded id
+            build_node id
               (fn () =>
                   let val outcome = build_one NONE (node id)
                   in
-                    complete_build id
-                      (checkpoints_possible andalso
-                       LocalBuild.outcome_may_create_checkpoints options project (node id) outcome)
+                    checkpoints_possible andalso
+                    LocalBuild.outcome_may_create_checkpoints options project (node id) outcome
                   end)
 
     (* An error outside a node's own build may leave the schedule half updated. *)
