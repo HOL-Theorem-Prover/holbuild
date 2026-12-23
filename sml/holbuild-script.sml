@@ -220,6 +220,7 @@ use "sml/cli/descriptor_dependencies.sml";
 use "sml/cli/machine_plan_rows.sml";
 use "sml/cli/machine_plan_edit.sml";
 use "sml/cli/machine_plan.sml";
+use "sml/cli/build_planner.sml";
 use "sml/cli/build.sml";
 use "sml/cli/theory_control.sml";
 use "sml/remote/call.sml";
