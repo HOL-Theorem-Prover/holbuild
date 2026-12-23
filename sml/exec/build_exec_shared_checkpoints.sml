@@ -608,14 +608,20 @@ struct
         SavedModules text => unpack module_reference (decode text)
       | NewModules refs => refs
 
-  val index_header = "holbuild-checked-theory-v1"
+  val index_header = CheckpointStorage.checked_index_header
 
   fun read_index read_text parse ({path, ...} : slot) =
-    (if CheckpointStorage.file_exists path then
-       Option.mapPartial (parse o Substring.tokens (fn c => c = #"\n") o Substring.full) (read_text path)
-     else NONE)
-    handle IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
-         | Option.Option => NONE | Empty => NONE | Overflow => NONE
+    let
+      fun read text =
+        case Substring.fields (fn c => c = #"\n") (Substring.full text) of
+            lines as header :: run :: _ =>
+              if isSome (CheckpointStorage.parse_checked_generation (Substring.string header) (Substring.string run))
+              then parse lines else NONE
+          | _ => NONE
+    in
+      if CheckpointStorage.file_exists path then Option.mapPartial read (read_text path) else NONE
+    end handle IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
+             | Option.Option => NONE | Empty => NONE | Overflow => NONE
 
   fun past_inputs text =
     String.isPrefix (index_header ^ "\n") text andalso

@@ -1353,6 +1353,30 @@ for text, expected, mode in ((passing, 0, 0o644), (passing.replace(">- simp[]", 
     previous_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
     assert f"source={previous_sha}" in index.read_text().splitlines()
 
+damaged = re.sub(rb"^run=.*$", b"run=z", index.read_bytes(), flags=re.MULTILINE)
+assert b"\nrun=z\n" in damaged
+index.write_bytes(damaged)
+second_script.write_text(passing + "\n(* After a damaged generation. *)\n")
+verdict = session_run(second_root, second_cache, "--edit-base-sha", previous_sha,
+                      session_dir=edit_session, selected_holdir=str(second_holdir), mark=False)
+previous_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+assert f"source={previous_sha}" in index.read_text().splitlines(), "damaged generation blocked replacement"
+assert verdict["resume_kind"] in (None, "deps"), verdict
+
+# A nonempty directory at the index path prevents even an atomic replacement.
+index.unlink()
+index.mkdir()
+(index / "block-replacement").touch()
+second_script.write_text(passing + "\n(* Index publication cannot rename over a directory. *)\n")
+target_key = session_plan(second_root, second_cache, mark=False)
+result = session_command(second_root, second_cache, "run-theory", "--holdir", str(second_holdir),
+                         "--target", "SessionTheory", "--input-key", target_key, "--event-fd", "1",
+                         "--session-checkpoints", str(edit_session), "--edit-base-sha", previous_sha)
+assert result.returncode == 0, result
+verdict, = [event for event in map(json.loads, result.stdout.splitlines()) if event["type"] == "verdict"]
+assert verdict["ok"], verdict
+assert "warning: could not retain checked states:" in result.stderr, result.stderr
+
 # Simulate a resume-rejection diagnostic in the child, then succeed on replay.
 retry_session = temp / "rejected-resume"
 retry_marker = temp / "retried-prefix"

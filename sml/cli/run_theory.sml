@@ -420,7 +420,8 @@ local
                preload_family = NONE})
         else ()
       end
-      handle IO.Io _ => () | OS.SysErr _ => ()
+      handle e as IO.Io _ => Base.warn ("could not retain checked states: " ^ General.exnMessage e)
+           | e as OS.SysErr _ => Base.warn ("could not retain checked states: " ^ General.exnMessage e)
            | Base.Error msg => Base.warn ("could not retain checked states: " ^ msg)
            | HolbuildFileLock.Error msg => Base.warn ("could not retain checked states: " ^ msg)
 
