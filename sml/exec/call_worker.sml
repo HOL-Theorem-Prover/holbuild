@@ -60,13 +60,21 @@ fun materialize stop remote dir chain (request : Request.t) =
         val source = HolbuildCache.blob_path cache sha
       in
         case remote of
-            SOME remote => Inputs.restore_spec_blob remote {hash = sha, dst = destination}
+            SOME remote =>
+              (Inputs.restore_spec_blob remote {hash = sha, dst = destination}
+               handle Inputs.ActionFailed (Inputs.InternalFailure, msg) =>
+                 raise HolbuildRemoteCache.Unavailable msg)
           | NONE =>
-              if not (Storage.file_exists source) then
-                raise Inputs.ActionFailed (Inputs.InputMissing ["blob " ^ sha], "the cache has no blob " ^ sha)
-              else if HolbuildFileUtil.checked_regular_sha256 (fn () => require_running stop)
-                {source = source, copy_to = SOME destination} = sha
-              then () else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt"))
+              let
+                val digest = HolbuildFileUtil.checked_regular_sha256 (fn () => require_running stop)
+                  {source = source, copy_to = SOME destination}
+                  handle e as IO.Io {name, function = "open_regular", cause = OS.SysErr (_, SOME code)} =>
+                    if name = source andalso code = Posix.Error.noent then
+                      raise Inputs.ActionFailed (Inputs.InputMissing ["blob " ^ sha], "the cache has no blob " ^ sha)
+                    else raise e
+              in
+                if digest = sha then () else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt"))
+              end
       end
     fun put {input, name} =
       let
@@ -85,6 +93,7 @@ fun materialize stop remote dir chain (request : Request.t) =
     Base.write_text (Path.concat (dir, "chain")) (String.concatWith "\n" (map String.toString chain));
     Base.write_text (Path.concat (dir, "modules")) (String.concatWith "\n" (map #name (#modules request)))
   end
+  handle Inputs.ActionFailed (Inputs.InputMissing _, msg) => raise Ended (Failed msg)
 
 fun signal target sigval =
   Posix.Process.kill (target, sigval)

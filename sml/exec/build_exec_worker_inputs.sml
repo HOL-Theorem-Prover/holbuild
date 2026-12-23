@@ -611,9 +611,8 @@ fun stage_run_inputs check remote fetch inputs =
     val (blobs, groups) = List.foldr group ([], Binarymap.mkDict String.compare) inputs
     fun producer (key, members) =
       let
-        fun stage () =
+        fun stage outputs =
           let
-            val outputs = HolbuildRunInputs.resolve_outputs check remote key
             fun place (name, dst) =
               case List.find (fn (output, _) => output = name) outputs of
                   SOME (_, hash) =>
@@ -625,10 +624,16 @@ fun stage_run_inputs check remote fetch inputs =
         fun unlink (_, dst) =
           OS.FileSys.remove dst handle e as OS.SysErr (_, code) =>
             if code = SOME Posix.Error.noent then () else raise e
+        fun try_outputs outputs =
+          (stage outputs; SOME ())
+          handle ActionFailed (InputMissing _, _) => (List.app unlink members; NONE)
       in
-        stage () handle ActionFailed (InputMissing _, _) =>
+        stage (HolbuildRunInputs.resolve_outputs check remote key)
+        handle e as ActionFailed (InputMissing _, _) =>
           (List.app unlink members;
-           HolbuildRemoteCache.revalidating stage)
+           case HolbuildRunInputs.find_outputs check remote key try_outputs of
+               SOME () => ()
+             | NONE => raise e)
       end
   in
     Scheduling.transfer_all (fn stage => stage ())

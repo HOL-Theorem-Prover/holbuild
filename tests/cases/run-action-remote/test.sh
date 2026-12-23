@@ -40,9 +40,13 @@ cd "$tmpdir/worker-cwd"
 # A worker that trusts no HOL repository rejects every spec.
 untrusted=()
 [[ ! -e "$state/untrusted" ]] || untrusted=(HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES=/unconfigured=master)
+cache_urls="$remote_url"
+if [[ -f "$state/cache-urls" ]]; then
+  cache_urls=\$(cat "$state/cache-urls")
+fi
 awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec theory; do
   echo "\$theory" >> "$state/ran"
-  env "\${untrusted[@]}" HOLBUILD_CACHE="$tmpdir/worker-cache" "$HOLBUILD_BIN" --remote-cache "$remote_url" \
+  env "\${untrusted[@]}" HOLBUILD_CACHE="$tmpdir/worker-cache" HOLBUILD_REMOTE_CACHE_PREFERRED_URLS="$remote_url" "$HOLBUILD_BIN" --remote-cache "\$cache_urls" \
     exec-action "\$spec" --cache-limit-gb 1000 --result "$state/result-\$key" \
     >> "$tmpdir/worker.log" 2>&1 || true
   if [[ -e "$state/drop-log" ]]; then
@@ -856,7 +860,34 @@ for damage in dangling corrupt; do
   [[ $(posts) == "$before" ]]
   cmp "$out/HOL/boolTheory/piece" <(printf one)
 done
+
+# A dependent must restage the surviving marker together with the piece
+# recovered from the backup, even when the preferred entry never changes.
+cp "$stale/entry" "$(ac_file "$one")"
+printf '%s\n' "$main_url,$backup_url" > "$state/cache-urls"
+{ printf '(* backup producer *)\n'; cat "$runner/combine.sml"; } > "$runner/combine-backup.sml"
+HOLBUILD_REMOTE_CACHE_PREFERRED_URLS=$main_url remote_url=$main_url,$backup_url \
+  run_action combine-backup 0 --remote-exec "$coordinator" --script "$runner/combine-backup.sml" \
+    --output combined --input "$one:marker" --input "$one:piece" hol:bool
+line combine-backup HOL:boolTheory done > /dev/null
+cmp "$out/HOL/boolTheory/combined" <(printf markerone)
+rm "$state/cache-urls"
 mv "$backup_root/ac/$one_ac" "$(ac_file "$one")"
+
+# A damaged proxy wrapper must be revalidated even without a backup.
+before=$(posts)
+printf 'broken manifest\n' > "$tmpdir/control/ac-stale-$one_ac"
+run_action revalidated-wrapper 0 --remote-exec "$coordinator" --output marker --output piece \
+  --script "$runner/produce-one.sml" hol:bool
+[[ $(line revalidated-wrapper HOL:boolTheory cached) == "$one" ]]
+[[ $(posts) == "$before" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+mv "$(ac_file "$one")" "$tmpdir/valid-wrapper"
+printf 'broken manifest\n' > "$(ac_file "$one")"
+run_action unreadable-wrapper 75 --remote-exec "$coordinator" --output marker --output piece \
+  --script "$runner/produce-one.sml" hol:bool
+[[ $(posts) == "$before" ]]
+mv "$tmpdir/valid-wrapper" "$(ac_file "$one")"
 
 # A proxy can retain a negative CAS response after the bytes are restored.
 # Retry the same manifest through each download path without submitting a run.

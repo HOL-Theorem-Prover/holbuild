@@ -1070,11 +1070,16 @@ fun find_run_entry cache key names use_entry =
             fun request () =
               send_urls_using NONE (fn result => result) usable "GET" urls tmp
                 (fn url => get {url = url, dst = tmp, timeout = stall_timeout_seconds})
-            fun unreadable () = raise Unavailable ("could not read remote action entry " ^ key)
+            fun retry_corrupt () = !corrupt andalso not (reads_revalidate ())
+            fun unreadable msg =
+              if retry_corrupt () then
+                Stats.retry (fn () => revalidating (fn () => required (fn () => read urls)))
+              else raise Unavailable msg
             val status = (request () before File.remove_file tmp)
               handle Thread.Interrupt => (File.remove_file tmp; raise Thread.Interrupt)
-                   | e as Unavailable _ => (File.remove_file tmp; raise e)
-                   | _ => (File.remove_file tmp; unreadable ())
+                   | e as Unavailable _ =>
+                       (File.remove_file tmp; if retry_corrupt () then NONE else raise e)
+                   | _ => (File.remove_file tmp; NONE)
           in
             case status of
                 SOME (url, HolbuildHttp.Response 200) =>
@@ -1085,8 +1090,8 @@ fun find_run_entry cache key names use_entry =
                       | NONE => read (List.filter (fn candidate => candidate <> url) urls)
                   end
               | SOME (_, HolbuildHttp.Response 404) =>
-                  if !corrupt then raise Unavailable ("corrupt remote action entry " ^ key) else NONE
-              | _ => unreadable ()
+                  if !corrupt then unreadable ("corrupt remote action entry " ^ key) else NONE
+              | _ => unreadable ("could not read remote action entry " ^ key)
           end
   in
     Stats.manifest_read key;
