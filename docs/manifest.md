@@ -186,7 +186,8 @@ extra_deps = ["data/table.txt"]
 - `loads` are modules to load before the script runs. holbuild builds those that
   belong to a project, and looks for others on HOL's load path.
 - `extra_deps` are files the script reads. A directory or a pattern stands for all
-  files in it. When one changes, the theory is built again.
+  files in it. When one changes, the theory is built again. `extra_inputs` means the
+  same, and holbuild uses both lists.
 - `cache = false` keeps the theory out of the local and remote caches.
 - `always_reexecute = true` runs the script in every build, and also keeps it out
   of the caches.

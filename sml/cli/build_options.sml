@@ -190,6 +190,31 @@ fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
    restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false,
    goal_differences = false, probes_may_follow = false}
 
+(* The options a plan's nodes build under, from the parsed flags.  A tracing
+   kernel needs proof steps only where a flag asks for what they do. *)
+fun plan_options {trknl, restore_only}
+    {dry_run = _, watch = _, force, use_cache, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, fail_fast,
+     all_checkpoints, proof_steps, proof_scope, tactic_timeout = _, tactic_timeout_set, heavy_tactic_timeout, scan_failures,
+     trace_steps, repl_on_failure, retain_debug_artifacts = _, reachability = _, library_warnings = _, emit_output_hashes,
+     allow_cache_timeout_discrepancy, promote_preload, check_only = _, goal_differences, probes_may_follow} =
+  let
+    val debug_proof_steps =
+      trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
+      repl_on_failure orelse goal_differences orelse proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
+    val (skip_checkpoints, proof_steps) =
+      if trknl then (skip_checkpoints orelse not repl_on_failure, proof_steps andalso debug_proof_steps)
+      else (skip_checkpoints, proof_steps)
+    fun options {force_targets, checkpoint_targets, check_only_targets, node_tactic_timeouts} : ProofSetup.build_options =
+      {use_cache = use_cache, force = force, force_targets = force_targets, checkpoint_targets = checkpoint_targets,
+       check_only_targets = check_only_targets, fail_fast = fail_fast, all_checkpoints = all_checkpoints,
+       goal_differences = goal_differences, probes_may_follow = probes_may_follow, skip_checkpoints = skip_checkpoints,
+       no_checkpoint_saves = no_checkpoint_saves, checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps,
+       proof_scope = proof_scope, heavy_tactic_timeout = heavy_tactic_timeout, scan_failures = scan_failures,
+       node_tactic_timeouts = node_tactic_timeouts, trace_steps = trace_steps, repl_on_failure = repl_on_failure,
+       emit_output_hashes = emit_output_hashes, allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy,
+       trknl = trknl, restore_only = restore_only, promote_preload = promote_preload}
+  in {skip_checkpoints = skip_checkpoints, proof_steps = proof_steps, options = options} end
+
 fun split_action_operands args =
   let
     fun scan flag missing action = #2 o Options.split_options
