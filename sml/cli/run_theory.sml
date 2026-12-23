@@ -388,12 +388,13 @@ local
         SOME manifest => manifest
       | NONE => publication "cache publication did not retain this theory's outputs"
 
-  fun session_heap_key tc (action : Base.theory_action) =
+  fun session_heap_key policy tc (action : Base.theory_action) =
     let
       val {os, arch, libc} = HolbuildHolSharedCache.platform_identity ()
-      val heap = LocalBuild.local_heap_key tc
+      val inputs = Proof.resume_inputs policy
+      val heap = LocalBuild.local_heap_key inputs tc
         (HolbuildKVCodec.render ["holbuild-session-heap-v1", #deps_key action, os, arch, libc]) action
-    in HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs tc action) end
+    in HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs inputs tc action) end
 
   fun checked_checkout session marked root =
     if session then (if marked then NONE else SOME "session-edit")
@@ -480,7 +481,7 @@ local
               val _ = Base.write_text boot
                 ("val _ = PolyML.SaveState.loadHierarchy " ^ Toolchain.sml_list chain ^ ";\n" ^
                  "val _ = if HolbuildProbePoints.matches_generation_inputs " ^
-                 Toolchain.sml_string (Actions.probe_run_inputs tc action) ^ " " ^
+                 Toolchain.sml_string (Actions.probe_run_inputs (Cache.script_inputs ()) tc action) ^ " " ^
                  Toolchain.sml_list (Actions.probe_plumbing ()) ^ " then () else Posix.Process.exit 0w4;\n" ^
                  "val _ = Meta.loadPath := List.filter (fn dir => not (String.isSubstring \"/.holbuild/stage/\" (dir ^ \"/\"))) (!Meta.loadPath);\n" ^
                  "val _ = TextIO.closeOut (TextIO.openOut " ^ Toolchain.sml_string ready ^ ");\n" ^
@@ -651,10 +652,10 @@ local
       val context = Cache.toolchain_base_context tc
       val saves = Proof.checkpoint_saves_enabled policy
       val cache = HolbuildCache.cache_root ()
-      val session_key = session_heap_key tc action
+      val session_key = session_heap_key policy tc action
       val checked_key =
         if session then session_key
-        else HolbuildHash.string_sha256 (Shared.shared_heap_key tc root action ^ "\n" ^ Actions.probe_inputs tc action)
+        else HolbuildHash.string_sha256 (Shared.shared_heap_key tc root action ^ "\n" ^ Actions.probe_inputs (Cache.script_inputs ()) tc action)
       fun run checkpoint_root =
         let
           val checkpoints = LocalBuild.action_checkpoints_with (SOME scan)
@@ -1320,10 +1321,10 @@ local
                 SOME _ => cached_key
               | NONE => if checked orelse shared_preload
                         then Proof.deps_output_key project toolchain_key plan node else NONE
-          fun input_key heap = HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs tc action)
+          fun input_key heap = HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs (Cache.script_inputs ()) tc action)
           val worker_key =
             if (shared_preload orelse (session andalso checked)) andalso isSome deps_output_key then
-              SOME (session_heap_key tc action)
+              SOME (session_heap_key policy tc action)
             else NONE
           val checked_key =
             if session then worker_key

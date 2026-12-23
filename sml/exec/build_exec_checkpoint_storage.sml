@@ -73,16 +73,16 @@ fun stage_dat_replacements stage logical final_dat =
 
 fun default_checkpoint_root root = Path.concat(root, ".holbuild/checkpoints")
 
-fun local_tool_cache_key () =
+fun local_tool_cache_key dir =
   if HolbuildActionSandbox.active () then NONE
-  else Option.map HolbuildHash.string_sha256 (!Base.tool_cache_dir)
+  else Option.map HolbuildHash.string_sha256 dir
 
 val tool_cache_family_suffix = ".tools-"
 
 fun checkpoint_base_in checkpoint_root package relative_path =
   let
     val name =
-      case local_tool_cache_key () of
+      case local_tool_cache_key (!Base.tool_cache_dir) of
           SOME key => relative_path ^ tool_cache_family_suffix ^ key
         | NONE => relative_path
   in
