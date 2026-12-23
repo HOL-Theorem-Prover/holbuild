@@ -408,6 +408,41 @@ def check_large_input_copy(
         use_verified_input()
 
 
+def check_module_staging(
+    worker: CallCoordinator, worker_args: argparse.Namespace, call: Callable[[str], None],
+    cached_module: Path, cached_data: Path, scratch_parent: Path, evictable: Path,
+) -> None:
+    across_mounts = scratch_parent.stat().st_dev != cached_module.stat().st_dev
+    with TemporaryDirectory(prefix="call-modules-", dir=scratch_parent) as scratch:
+        staging = Path(scratch)
+
+        def check_module(*, linked: bool) -> None:
+            staged, = staging.glob("holbuild-*/call-*/launch-*/files/FleetTest.pmo")
+            assert staged.is_symlink() == (linked and across_mounts)
+            assert staged.samefile(cached_module) == linked
+            if linked:
+                assert staged.stat().st_mode & 0o777 == 0o444
+
+        with patch.dict(os.environ, TMPDIR=scratch):
+            cached_module.unlink()
+            with patch.object(worker, "on_candidate", lambda: check_module(linked=False)):
+                call("find")
+            with patch.object(worker, "on_candidate", lambda: check_module(linked=True)):
+                call("write-input")
+            assert cached_data.read_bytes() == b"call input"
+
+            if across_mounts:
+                # Admission can leave the staged symlink dangling.
+                evictable.mkdir(parents=True)
+                manifest = evictable / "manifest"
+                manifest.write_text(f"holbuild-cache-action-v2\nblob sig {cached_module.name}\n")
+                os.utime(manifest, (1, 1))
+                worker_args.cache_limit_gb = 0
+                with patch.object(worker, "on_candidate", lambda: check_module(linked=False)):
+                    call("find")
+                assert not evictable.exists()
+
+
 def check_replay_module_eviction(
     worker: CallCoordinator, cached_module: Path, scratch_parent: Path, call: Callable[[], None],
 ) -> None:
@@ -502,39 +537,14 @@ def main(
         tmpfs = Path("/dev/shm")
         cross_mount = tmpfs.is_dir() and os.access(tmpfs, os.W_OK) and tmpfs.stat().st_dev != cache.stat().st_dev
         scratch_parent = tmpfs if cross_mount else root
-        with TemporaryDirectory(prefix="call-modules-", dir=scratch_parent) as scratch:
-            staging = Path(scratch)
 
-            def check_module(*, linked: bool) -> None:
-                staged, = staging.glob("holbuild-*/call-*/launch-*/files/FleetTest.pmo")
-                assert staged.is_symlink() == (linked and cross_mount)
-                if linked:
-                    assert staged.samefile(cached_module)
-                    assert staged.stat().st_mode & 0o777 == 0o444
-                else:
-                    assert not staged.samefile(cached_module)
+        def call_with_module(arguments: str) -> None:
+            call(pins, point, arguments)
+            assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
 
-            with patch.dict(os.environ, TMPDIR=scratch):
-                cached_module.unlink()
-                with patch.object(worker, "on_candidate", lambda: check_module(linked=False)):
-                    call(pins, point, "find")
-                    assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
-                with patch.object(worker, "on_candidate", lambda: check_module(linked=True)):
-                    call(pins, point, "write-input")
-                    assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
-                assert (cache / "blobs" / data).read_bytes() == b"call input"
-
-                if cross_mount:
-                    # Admission can leave the staged symlink dangling.
-                    evictable.mkdir(parents=True)
-                    manifest = evictable / "manifest"
-                    manifest.write_text(f"holbuild-cache-action-v2\nblob sig {module}\n")
-                    os.utime(manifest, (1, 1))
-                    worker_args.cache_limit_gb = 0
-                    with patch.object(worker, "on_candidate", lambda: check_module(linked=False)):
-                        call(pins, point, "find")
-                    assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
-                    assert not evictable.exists()
+        check_module_staging(
+            worker, worker_args, call_with_module, cached_module, cache / "blobs" / data, scratch_parent, evictable,
+        )
 
         worker_args.cache_limit_gb = 0
         # Subsequent calls must use this worker's saved copy.
