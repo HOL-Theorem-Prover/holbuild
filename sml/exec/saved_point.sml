@@ -80,13 +80,14 @@ fun with_modules_using check expected_store remote chain modules launch =
       Actions.chain_module_ids chain
       handle Fail _ => unavailable () | OS.SysErr _ => unavailable ()
     val root = Base.module_stores ()
+    fun per_module f = HolbuildBuildExecProofSetup.parallel_map 4 (fn () => f) loaded
     fun store (_, path) =
       let
         val dir = Path.dir path
         fun local_store () =
           let val resolved = Path.dir (full_path unavailable path)
           in
-            if Path.dir resolved = full_path unavailable root andalso
+            if Path.dir resolved = root andalso
                (case expected_store of
                     NONE => true
                   | SOME expected => resolved = expected andalso Actions.store_module_file resolved path)
@@ -97,7 +98,7 @@ fun with_modules_using check expected_store remote chain modules launch =
         else if isSome remote andalso Path.dir dir = root then dir
         else local_store ()
       end
-    val stores = Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, map store loaded))
+    val stores = Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, per_module store))
     fun module_key id digest file = id ^ " " ^ digest ^ " " ^ file
     fun module_set keys = Redblackset.addList (Redblackset.empty String.compare, keys)
     val recorded = module_set (map (fn {id, digest, file} => module_key id digest file) modules)
@@ -108,7 +109,7 @@ fun with_modules_using check expected_store remote chain modules launch =
     fun module_reference (id, path) =
       (let
          val _ = check ()
-         val _ = if isSome remote andalso Path.dir (Path.dir (full_path unavailable path)) <> full_path unavailable root
+         val _ = if isSome remote andalso Path.dir (Path.dir (full_path unavailable path)) <> root
                  then unavailable () else ()
          val file = Path.file path
          val inspector = if Actions.heap_module_name file
@@ -128,7 +129,7 @@ fun with_modules_using check expected_store remote chain modules launch =
            | NONE => read_direct ()
        end)
       handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()
-    fun verify () = Redblackset.equal (recorded, module_set (map module_reference loaded))
+    fun verify () = Redblackset.equal (recorded, module_set (per_module module_reference))
     fun pin [] =
           let val valid = verify () handle Unavailable _ => false
           in check (); if valid then SOME (launch stores) else NONE end

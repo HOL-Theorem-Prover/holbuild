@@ -1323,19 +1323,25 @@ for steps, failing in (('FAIL_TAC "seed"', True),
             assert modules, chain
             module, = worker_cache.glob(f"theory-modules/*/{modules[0]}")
             intact = temp / "edit-module-original"
-            module.rename(intact)
-            try:
-                for changed in (False, True):
+            original = module.read_bytes()
+            stamp = module.stat()
+            for changed in (True, False):
+                if not changed:
+                    module.rename(intact)
+                try:
                     if changed:
-                        module.write_bytes(intact.read_bytes() + b"\0")
-                    else:
-                        module.unlink(missing_ok=True)
+                        module.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                        os.utime(module, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
                     fallback_code, fallback, fallback_log = run_from_seed()
                     resumed, = [event for event in fallback if event["type"] == "verdict"]
                     assert fallback_code == code and resumed["failure"] == verdict["failure"], (fallback, fallback_log)
                     assert "resdirectn" not in resumed["timings"] and resumed["timings"]["rstmodrejn"] >= 1, fallback
-            finally:
-                intact.replace(module)
+                finally:
+                    if changed:
+                        module.write_bytes(original)
+                        os.utime(module, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    else:
+                        intact.replace(module)
     previous_sha = source_sha
 
 # Simulate a resume-rejection diagnostic in the child, then succeed on replay.
