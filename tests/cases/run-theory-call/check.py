@@ -218,6 +218,10 @@ for where in ("warm", "cold"):
     write_request(broken, *before(broken, "third"), "placeholders=true")
     assert records(call(broken, where, "completed")) == ["T | "]
 
+# A library that only the first solver misses says nothing about the script.
+write_request(seed, *before(seed, "first", "third"), arguments="load")
+assert records(call(seed, "warm", "completed")) == ["T | ", "T | "]
+
 # A script that handles a missing library may do without one that only a warm run lacks.
 handled = check(original.replace(
     "Theorem third:",

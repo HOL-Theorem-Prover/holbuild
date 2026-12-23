@@ -179,11 +179,15 @@ fun run () =
             in solvers := !solvers + 1; private_inputs dir path; path end
           else dir
         fun abandon () = (Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.failure)
+        (* The log says what the replay lacks, so a solver's own output stays out of it. *)
+        fun discard_output () =
+          let val null = Posix.FileSys.openf ("/dev/null", Posix.FileSys.O_WRONLY, Posix.FileSys.O.flags [])
+          in app (fn new => Posix.IO.dup2 {old = null, new = new}) [Posix.FileSys.stdout, Posix.FileSys.stderr] end
         fun fork_solver prepare =
           let val cwd = working_dir ()
           in case Posix.Process.fork () of
               NONE =>
-                ((prepare (); in_dir cwd (fn () => invoke cwd); Posix.Process.exit 0w0)
+                ((discard_output (); prepare (); in_dir cwd (fn () => invoke cwd); Posix.Process.exit 0w0)
                  handle Thread.Interrupt => Posix.Process.exit 0w2
                       | e => (finish "error" (General.exnMessage e); Posix.Process.exit 0w1))
             | SOME pid =>

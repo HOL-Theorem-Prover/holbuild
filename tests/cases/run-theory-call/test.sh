@@ -55,7 +55,8 @@ structure ProbeTest =
 struct
 val text = Parse.term_to_string
 fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
-  (emit {checked = false,
+  (if arguments = "load" then Meta.load "noSuchLib" handle Fail _ => () else ();
+   emit {checked = false,
          text = text (#2 statement) ^ " | " ^ String.concatWith "," (map (text o #2 o #goal) goals)};
    if arguments = "fail" then raise Fail "the solver failed" else ())
 end;
