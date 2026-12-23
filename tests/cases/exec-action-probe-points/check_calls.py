@@ -627,7 +627,7 @@ def main(
         store = kept / "checkpoint-store"
         index, = (store / "checked-index.lease").glob("checked-*/current")
         evidence = index.read_text().splitlines()
-        saved_context, = (line.split()[5] for line in evidence if line.startswith("context "))
+        saved_context, = (line.split()[5] for line in evidence if line.startswith("context-ref "))
         preload_family, = (line.removeprefix("preload_family=") for line in evidence if line.startswith("preload_family="))
         context_file = store / retained.field("family") / saved_context
         # A readable state with the wrong parent passes module inspection but cannot load in the hierarchy.

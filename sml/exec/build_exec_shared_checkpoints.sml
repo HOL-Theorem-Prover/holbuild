@@ -608,17 +608,23 @@ struct
         SavedModules text => unpack module_reference (decode text)
       | NewModules refs => refs
 
-  val index_header = "holbuild-checked-theory-v1"
+  val old_index_header = "holbuild-checked-theory-v1"
+  val index_header = "holbuild-checked-theory-v2"
 
   fun index_lines read_text ({path, ...} : slot) =
     if CheckpointStorage.file_exists path then
-      SOME (Substring.tokens (fn c => c = #"\n") (Substring.full (read_text path)))
+      case Substring.tokens (fn c => c = #"\n") (Substring.full (read_text path)) of
+          [] => NONE
+        | lines as header :: _ =>
+            let val version = Substring.string header
+            in if version = old_index_header orelse version = index_header then SOME lines else NONE end
     else NONE
 
   fun past_inputs text =
-    String.isPrefix (index_header ^ "\n") text andalso
+    (String.isPrefix (old_index_header ^ "\n") text orelse String.isPrefix (index_header ^ "\n") text) andalso
     List.exists (fn start => String.isSubstring start text)
-      ["\ncontext ", "\ncontext-id ", "\nfailed-step ", "\nfailed-point ", "\nhole ", "\ndeclaration "]
+      ["\ncontext ", "\ncontext-ref ", "\ncontext-id ", "\nfailed-step ", "\nfailed-point ",
+       "\nhole ", "\ndeclaration ", "\nmodules "]
 
   fun index_rows lines key =
     let val prefix = key ^ " "
@@ -632,6 +638,8 @@ struct
     {loads = values lines "load", uses = values lines "use", extra_deps = values lines "extra-dep",
      extra_outputs = values lines "extra-output", holdep_mentions = values lines "holdep-mention"}
 
+  exception InvalidModuleLists
+
   fun read slot =
     Option.map (fn lines =>
       let
@@ -642,22 +650,39 @@ struct
               [prefix, id] => Binarymap.insert (ids, prefix, id)
             | _ => raise Base.Error "invalid checked context ID"
         val context_ids = foldl context_id (Binarymap.mkDict String.compare) (index_rows lines "context-id")
+        fun module_list (row, lists) =
+          case row_fields row of
+              [key, encoded] =>
+                let val id = Substring.string key
+                in
+                  if id = "" orelse Substring.isEmpty encoded orelse isSome (Binarymap.peek (lists, id))
+                  then raise InvalidModuleLists
+                  else Binarymap.insert (lists, id, encoded)
+                end
+            | _ => raise InvalidModuleLists
+        val module_lists = foldl module_list (Binarymap.mkDict String.compare) (index_rows lines "modules")
+        fun module_list_ref key =
+          if Substring.isEmpty key then SavedModules key
+          else
+            case Binarymap.peek (module_lists, Substring.string key) of
+                SOME encoded => SavedModules encoded
+              | NONE => raise InvalidModuleLists
         fun state_id (Context _) prefix reference = getOpt (Binarymap.peek (context_ids, prefix), reference)
           | state_id _ _ reference = reference
-        fun state kind [start, boundary, prefix, reference, parents, files, modules] =
+        fun state modules_of kind [start, boundary, prefix, reference, parents, files, modules] =
           {start = number (decode start), boundary = number (decode boundary),
            prefix = decode prefix, reference = decode reference, id = state_id kind (decode prefix) (decode reference),
            kind = kind, deps_key = deps_key, deps_output_key = deps_output_key,
            parents = unpack parse_parent (decode parents), files = unpack parse_parent (decode files),
-           modules = SavedModules modules} : state
-          | state _ _ = raise Base.Error "invalid checked state"
+           modules = modules_of modules} : state
+          | state _ _ _ = raise Base.Error "invalid checked state"
         fun parse_timeout timeout = valOf (TheoryCache.parse_timeout_text timeout)
-        fun timed_state kind (timeouts :: fields) =
+        fun timed_state modules_of kind (timeouts :: fields) =
               (case String.fields (fn c => c = #":") (decode timeouts) of
-                   [normal, heavy] => state (kind {normal = parse_timeout normal, heavy = parse_timeout heavy}) fields
-                 | [normal] => state (kind {normal = parse_timeout normal, heavy = NONE}) fields
+                   [normal, heavy] => state modules_of (kind {normal = parse_timeout normal, heavy = parse_timeout heavy}) fields
+                 | [normal] => state modules_of (kind {normal = parse_timeout normal, heavy = NONE}) fields
                  | _ => raise Base.Error "invalid checked state timeouts")
-          | timed_state _ _ = raise Base.Error "invalid checked state"
+          | timed_state _ _ _ = raise Base.Error "invalid checked state"
         fun kind key parse = map (parse o row_fields) (index_rows lines key)
         val values = values lines
         fun value key = hd (values key)
@@ -686,10 +711,13 @@ struct
               heap_key = field lines "heap_key", preload_family = field lines "preload_family",
               prefix_complete = prefix_complete,
               declarations = kind "declaration" (declaration o map decode),
-              contexts = kind "context" (timed_state Context),
-              points = kind "failed-step" (timed_state FailedStep) @ kind "failed-point" (timed_state FailedPoint) @
-                       kind "hole" (state Hole)} : record
+              contexts = kind "context" (timed_state SavedModules Context) @
+                         kind "context-ref" (timed_state module_list_ref Context),
+              points = kind "failed-step" (timed_state SavedModules FailedStep) @
+                       kind "failed-point" (timed_state SavedModules FailedPoint) @
+                       kind "hole" (state SavedModules Hole)} : record
       end) (index_lines Base.read_text slot)
+    handle InvalidModuleLists => NONE
 
   fun with_record_family ({store, path} : slot) family f =
     CheckpointStorage.with_store_family_lease store family (fn () =>
@@ -781,21 +809,22 @@ struct
 
   fun bindings pairs = Protocol.join (map parent_text pairs)
 
-  fun state_rows (state : state) =
+  fun encoded_modules (state : state) =
+    case #modules state of
+        SavedModules text => text
+      | NewModules refs => Substring.full (Protocol.escape (Protocol.join
+          (map (fn {id, digest, file} => Protocol.join [id, digest, file]) refs)))
+
+  fun state_rows modules (state : state) =
     let
       fun timed kind ({normal, heavy} : ProofSetup.proof_timeouts) =
         (kind, [TheoryCache.timeout_text normal ^ ":" ^ TheoryCache.timeout_text heavy])
       val (kind, timeout) =
         case #kind state of
-            Context timeouts => timed "context" timeouts
+            Context timeouts => timed "context-ref" timeouts
           | FailedStep timeouts => timed "failed-step" timeouts
           | FailedPoint timeouts => timed "failed-point" timeouts
           | Hole => ("hole", [])
-      val modules =
-        case #modules state of
-            SavedModules text => Substring.string text
-          | NewModules refs => Protocol.escape (Protocol.join
-              (map (fn {id, digest, file} => Protocol.join [id, digest, file]) refs))
       val identity =
         if #id state = #reference state then []
         else [row "context-id" [#prefix state, #id state]]
@@ -824,6 +853,26 @@ struct
                            Bool.toString finished, Bool.toString kept]
       val untimed = List.mapPartial (fn (d : declaration) =>
         if #timing_complete d then NONE else SOME (Int.toString (#start d))) declarations
+      val module_ids = ref (Binarymap.mkDict Substring.compare)
+      val module_rows = ref ([] : string list)
+      fun context_modules state =
+        let val encoded = encoded_modules state
+        in
+          if Substring.isEmpty encoded then ""
+          else
+            case Binarymap.peek (!module_ids, encoded) of
+                SOME id => id
+              | NONE =>
+                  let val id = Int.toString (Binarymap.numItems (!module_ids))
+                  in
+                    module_ids := Binarymap.insert (!module_ids, encoded, id);
+                    module_rows := ("modules " ^ id ^ " " ^ Substring.string encoded) :: !module_rows;
+                    id
+                  end
+        end
+      val state_lines = List.concat
+        (map (fn state => state_rows (context_modules state) state) contexts @
+         map (fn state => state_rows (Substring.string (encoded_modules state)) state) points)
       (* The dependency reader stops at the first state or declaration row. *)
       val index =
         KV.render ([index_header, "run=" ^ generation, "input-key=" ^ input_key,
@@ -833,7 +882,7 @@ struct
           (case heap_key of SOME heap => ["heap_key=" ^ heap] | NONE => []) @
           (case preload_family of SOME heap => ["preload_family=" ^ heap] | NONE => []) @
           ["runtime=" ^ runtime] @ getOpt (Option.map input_rows inputs, []) @
-          List.concat (map state_rows (contexts @ points)) @ map declaration_row declarations)
+          state_lines @ map declaration_row declarations @ rev (!module_rows))
     in write path index end
 
   val write_index = write_index_with HolbuildFileUtil.write_text_atomic
