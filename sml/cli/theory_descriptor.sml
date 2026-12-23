@@ -15,7 +15,9 @@ structure HolbuildTheoryDescriptor : sig
   val load_index_text : load_index -> string
   val read_load_index : string -> string -> load_index
   val dependency_context : t -> {toolchain_key : string, preloads : string list, plan_deps_key : string option}
-  val rekey : {input_key : string, deps_key : string, source_sha256 : string} -> string -> string
+  val module_stem : string -> string
+  val rekey : {input_key : string, deps_key : string, source_sha256 : string, dependency_timeouts : string option} ->
+    string -> string
   val dependency_timeout_line : HolbuildBuildExecProofSetup.checkpoint_policy -> HolbuildBuildPlan.node -> string
   val timeout_line : string -> string -> string
   val dependency_timeout_key : string list -> string
@@ -190,6 +192,12 @@ struct
     handle IO.Io _ => bad "load index is unavailable"
          | OS.SysErr _ => bad "load index is unavailable"
 
+  (* The load stem in a module's row of the load index. *)
+  fun module_stem row =
+    case Record.lines_fields row of
+        ["L", stem, _, _, _, _] :: _ => stem
+      | _ => bad "load index rows"
+
   fun plan_load_index jobs (paths as {root, ...}) plan : load_index =
     let
       val nodes = Plan.universe_nodes plan
@@ -287,7 +295,7 @@ struct
         end
     in describe end
 
-  fun rekey {input_key, deps_key, source_sha256} text =
+  fun rekey {input_key, deps_key, source_sha256, dependency_timeouts} text =
     let
       val lines = String.fields (fn c => c = #"\n") text
     in
@@ -297,7 +305,7 @@ struct
                  ["K", _, _, _, inputs_key, timeouts, load_index] =>
                    if version = format then
                      version ^ "\n" ^ toolchain ^ "\n" ^
-                     key_line input_key deps_key source_sha256 inputs_key timeouts load_index ^
+                     key_line input_key deps_key source_sha256 inputs_key (getOpt (dependency_timeouts, timeouts)) load_index ^
                      String.concatWith "\n" rest
                    else bad "format"
                | _ => bad "keys")
