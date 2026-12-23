@@ -258,7 +258,7 @@ fun close_on_exec fd = Posix.IO.setfd (fd, Posix.IO.FD.cloexec)
    no new descriptor, which the process may not have by then. *)
 fun spawn_child (program, args) script : child_process =
   let
-    fun fail reason = raise Error ("failed to start " ^ program ^ reason)
+    fun fail (reason, error) = raise OS.SysErr ("failed to start " ^ program ^ reason, error)
     fun start () =
       let
         val null = Posix.FileSys.openf ("/dev/null", Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
@@ -275,8 +275,8 @@ fun spawn_child (program, args) script : child_process =
         (pid, {read = infd, null = null})
       end
   in
-    case start () handle OS.SysErr (reason, _) => fail (": " ^ reason) of
-        (NONE, _) => fail ""
+    case start () handle OS.SysErr (reason, error) => fail (": " ^ reason, error) of
+        (NONE, _) => fail ("", NONE)
       | (SOME pid, pipe as {read, ...}) =>
           {pid = pid, pipe = ref (SOME pipe), status = ref NONE,
            output = TextIO.mkInstream (TextIO.StreamIO.mkInstream

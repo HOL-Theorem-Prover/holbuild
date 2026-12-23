@@ -180,6 +180,6 @@ val _ = assert "a reap without a free descriptor left the child"
    handle OS.SysErr (_, error) => error = SOME Posix.Error.child);
 val _ = assert "a start without a free descriptor was not reported"
   ((ignore (without_descriptors (fn () => G.run_shell "exit 0")); false)
-   handle G.Error message => String.isPrefix "failed to start " message);
+   handle OS.SysErr (message, _) => String.isPrefix "failed to start " message);
 val _ = print "process-group cancellation tests passed\n";
 val _ = OS.Process.exit OS.Process.success;
