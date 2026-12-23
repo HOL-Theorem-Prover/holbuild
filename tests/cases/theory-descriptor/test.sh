@@ -552,7 +552,8 @@ held = saved.with_suffix(".held")
 saved.rename(held)
 try:
     saved.write_bytes(b"invalid saved state")
-    fallback(edited, "missing_saved_state", "--edit-base-sha", digest(edited_text))
+    unreadable = fallback(edited, "missing_saved_state", "--edit-base-sha", digest(edited_text))
+    assert "rstmodrejn" not in unreadable["timings"], unreadable
 finally:
     held.replace(saved)
 

@@ -274,6 +274,9 @@ local
 
   fun count_rejected_module () = Actions.rejected_heap_modules := !Actions.rejected_heap_modules + 1
 
+  fun count_if_module_rejected resume =
+    if SavedPoint.readable (Actions.resume_chain resume) then count_rejected_module () else ()
+
   fun restore_counts () =
     List.mapPartial (fn (name, value) => if value > 0 then SOME (name, LargeInt.fromInt value) else NONE)
       [("rstdropn", !Actions.dropped_checkpoints), ("rstmodrejn", !Actions.rejected_heap_modules)]
@@ -746,7 +749,7 @@ local
                     (Option.app (fn heap => metrics := ("rstdepskb", Shared.file_kb heap) :: !metrics) (Actions.resume_deps_heap resume);
                      execute (SOME resume) parents))
                 handle SavedPoint.Unavailable detail =>
-                  (count_rejected_module ();
+                  (count_if_module_rejected resume;
                    if warm then missing_state detail else from_deps (SOME Actions.ReplayEdit))
           val base = getOpt (edit_base, source_hash)
           fun build () =
@@ -1473,7 +1476,7 @@ local
                 in
                   SavedPoint.with_modules check session_modules (Actions.resume_chain resume) modules run
                   handle SavedPoint.Unavailable _ =>
-                    (count_rejected_module (); execute (SOME Actions.ReplayEdit))
+                    (count_if_module_rejected resume; execute (SOME Actions.ReplayEdit))
                 end
           val _ = Actions.capture_deps_heap := (isSome preload_key andalso Proof.saves_progress policy)
           fun release_capture () =
