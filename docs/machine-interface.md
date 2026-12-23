@@ -198,6 +198,9 @@ A `verdict` has:
 | `proof_source` | `file` and `deps`, which name the checked script in a [call](#calls-without-a-saved-state); null without `--probes-may-follow` |
 | `resume_kind` | where it started: `deps`, `failed_prefix` or `context` |
 | `hol_started_at_ms`, `hol_start_ms`, `replay_ms`, `proof_exec_us`, `required_steps_ms`, `timings` | times; null if HOL didn't run |
+| `run_id` | identifier of the recorded proof-executions block in the log, when one exists |
+| `execution_rows` | the corresponding step timing rows, with `--session-checkpoints` and a `run_id` |
+| `toolchain_exact` | the exact HOL toolchain used for the recorded execution, with `--session-checkpoints` and a `run_id` |
 
 `outputs` has `input_key`, `manifest_sha256`, `cutoff` with the digests of the outputs,
 `wall_ms`, `export_ms` and `peak_rss_mb`. `failed` has `kind`, `detail`, `missing` and
