@@ -663,6 +663,7 @@ fun send_result transport method url request =
                         else ()
           val (answered_url, result) = request ()
             handle RequestStopped => (finish NONE; raise Unavailable "cache request stopped")
+                 | Thread.Interrupt => (finish NONE; raise Thread.Interrupt)
                  | e =>
               (finish (if probe then SOME (HolbuildHttp.Failed (General.exnMessage e)) else NONE);
                raise e)
