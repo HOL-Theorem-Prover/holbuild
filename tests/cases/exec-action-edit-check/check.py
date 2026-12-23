@@ -853,6 +853,19 @@ def check_new_parent(result):
     assert sorted(parent_reads()) == sorted([ac, cc])
 
 edit(loads_c, Seed(result["action"], b.spec), previous=after, on_verdict=check_new_parent)
+
+# A failure after loading C must revalidate C as well as A, even though the
+# edited source previously checked against A alone. Exercise both verdict paths.
+for suffix, detail in (
+    (b'\nTheorem after_parent_load:\n  T\nProof\n  FAIL_TAC "proof after parent load"\nQED\n',
+     "proof after parent load"),
+    (b'\nval _ = raise Fail "ML after parent load";\n', "ML after parent load"),
+):
+    READS.unlink(missing_ok=True)
+    failed_with_c = edit(loads_c + suffix, Seed(result["action"], b.spec), previous=after)
+    assert failed_with_c["verdict"] == "failed" and detail in failed_with_c["detail"], failed_with_c
+    assert sorted(parent_reads()) == sorted([ac, cc]), parent_reads()
+
 assert edit(PASSED.replace(b"Ancestors A", b"Ancestors bool"), b)["reason"] == "dependencies_changed"
 
 # Lose both paths to C's signature after hydration. The first run catches the

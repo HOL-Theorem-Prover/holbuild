@@ -104,6 +104,11 @@ def slice_for(base, changes, sources=()):
     """The part of a base plan that `--base-slice` reads for these changes."""
     changed = {change["path"] for change in changes}
     records = {record["key"]: record for record in base["records"]}
+    if base.get("unplanned_edits"):
+        planned = {row["file"]["path"] for row in
+                   [record["facts"] for record in base["records"] if record["facts"]] + base["entry_sources"]}
+        changes = [dict(change, planned=False) if change["kind"] == "modified" and change["path"] not in planned
+                   else change for change in changes]
     dirty = set()
     deps_dirty = set()
     for key, record in records.items():

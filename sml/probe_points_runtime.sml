@@ -13,6 +13,44 @@
    its source, timeouts, parent hashes and optional continuation binding, ending in
    `complete`. Unmarked sessions configure only declaration evidence and
    private failed-prefix continuations. *)
+(* Bind the typed snapshot function when HOL exposes it. Older HOLs keep
+   reading the parents at every observation. The compiler must run before the
+   probe runtime is defined, so that the adapter has no static Context type. *)
+structure HolbuildProbeContextInit =
+struct
+  local
+    nonfix holbuild_slot holbuild_snapshot holbuild_ctxt
+    fun holbuild_slot () = ()
+    fun holbuild_snapshot () = ()
+    fun holbuild_ctxt () = ()
+    val holbuild_slot : (unit -> unit -> bool) option ref = ref Option.NONE
+  in
+    nonfix holbuild_install holbuild_take
+    fun holbuild_install (holbuild_snapshot : unit -> 'a) =
+      holbuild_slot := Option.SOME (fn () =>
+        let val holbuild_ctxt = holbuild_snapshot ()
+        in fn () => PolyML.pointerEq (holbuild_ctxt, holbuild_snapshot ()) end)
+    fun holbuild_take () = !holbuild_slot before holbuild_slot := Option.NONE
+  end
+end;
+
+val _ =
+  if Option.isSome (HolbuildRuntime.lookup_value ["Kernel", "Context"] "snapshot") then
+    (let
+       nonfix holbuild_input holbuild_result holbuild_code
+       fun holbuild_input () = ()
+       fun holbuild_code () = ()
+       val holbuild_input = TextIO.openString
+         "val _ = let val _ : Kernel.Context.t -> unit = Kernel.Context.restore \
+         \in HolbuildProbeContextInit.holbuild_install (Kernel.Context.snapshot : unit -> Kernel.Context.t) end;"
+       fun holbuild_result (_, Option.NONE) () = ()
+         | holbuild_result (_, Option.SOME holbuild_code) () = ignore (holbuild_code ())
+     in
+       PolyML.compiler (fn () => TextIO.input1 holbuild_input,
+         [PolyML.Compiler.CPOutStream (fn _ => ()), PolyML.Compiler.CPCompilerResultFun holbuild_result]) ()
+     end handle _ => ())
+  else ();
+
 structure HolbuildProbePoints =
 struct
 
@@ -95,6 +133,18 @@ val handles_file = "handles"
 val executions_file = "executions"
 val declarations_file = "declarations"
 val continuations_file = "continuations"
+local
+  nonfix holbuild_parent_rows holbuild_current holbuild_captured
+  fun holbuild_parent_rows () = ()
+  fun holbuild_current () = ()
+  fun holbuild_captured () = ()
+  val context_guard = Option.getOpt (HolbuildProbeContextInit.holbuild_take (), fn () => fn () => false)
+  val abort_parents : (string list * (unit -> bool)) option ref = ref NONE
+
+  fun clear_abort_after f =
+    (f () before abort_parents := NONE)
+    handle e => (abort_parents := NONE; raise e)
+in
 val declaration = ref (NONE : {start : int, boundary : int, began : Time.time} option)
 val declaration_evidence_closed = ref false
 val declaration_evidence_bytes = ref 0
@@ -154,6 +204,7 @@ fun load stage_dir =
                 (String.tokens (fn c => c = #",") (field "tactic_spans"))}
       end
   in
+    abort_parents := NONE;
     declaration := NONE;
     declaration_evidence_closed := false;
     declaration_evidence_bytes := 0;
@@ -357,6 +408,14 @@ fun declaration_row fields =
 fun parents () =
   map (fn name => name ^ " " ^ Theory.hash name) (Theory.parents "-")
 
+(* The declaration and failure callbacks run on the script thread. Check
+   context identity on either side of the read and again at every use. *)
+fun failure_parents () =
+  case !abort_parents of
+      NONE => parents ()
+    | SOME (holbuild_parent_rows, holbuild_current) =>
+        if holbuild_current () then holbuild_parent_rows else (abort_parents := NONE; parents ())
+
 fun add_edit_replay start elapsed =
   let val (first, total) = !edit_replay
   in edit_replay := (if isSome first then first else start, total + elapsed) end
@@ -371,7 +430,8 @@ fun write_edit_replay () =
     | _ => ()
 
 fun begin_declaration start boundary =
-  (declaration := SOME {start = start, boundary = boundary, began = Time.now ()};
+  (abort_parents := NONE;
+   declaration := SOME {start = start, boundary = boundary, began = Time.now ()};
    saving_time := Time.zeroTime;
    replay_at (Before start) NONE)
 
@@ -392,35 +452,56 @@ fun finish_declaration finished =
              | NONE => ());
           declaration_row (fn () => ["declaration", Int.toString start, Int.toString boundary,
                                      LargeInt.toString elapsed, Bool.toString finished]);
-          declaration_row (fn () => "parents" :: Int.toString start :: parents ());
-          if finished then replay_finished_declaration start else ()
+          abort_parents := NONE;
+          if finished then
+            (declaration_row (fn () => "parents" :: Int.toString start :: parents ());
+             replay_finished_declaration start)
+          else
+            let
+              val holbuild_captured = ref NONE
+              fun read () =
+                let
+                  val holbuild_current = context_guard ()
+                  val holbuild_parent_rows = parents ()
+                in
+                  if holbuild_current () then holbuild_captured := SOME (holbuild_parent_rows, holbuild_current) else ();
+                  "parents" :: Int.toString start :: holbuild_parent_rows
+                end
+            in
+              declaration_row read;
+              if !declaration_evidence_closed then () else abort_parents := !holbuild_captured
+            end
         end
 
-fun end_declaration () = finish_declaration true
+fun end_declaration () = (abort_parents := NONE; finish_declaration true)
 fun abort_declaration () = finish_declaration false
 
 fun finish_declarations_with holbuild_read_parents =
-  if not (recording ()) then ()
-  else
-    (abort_declaration ();
-     if !declaration_evidence_closed then ()
-     else (declaration_row (fn () => "final-parents" :: holbuild_read_parents ());
-           declaration_row (fn () => ["complete"]);
-           declaration_evidence_closed := true);
-     write_edit_replay ())
+  clear_abort_after (fn () =>
+    if not (recording ()) then ()
+    else
+      (abort_declaration ();
+       if !declaration_evidence_closed then ()
+       else (declaration_row (fn () => "final-parents" :: holbuild_read_parents ());
+             declaration_row (fn () => ["complete"]);
+             declaration_evidence_closed := true);
+       write_edit_replay ()))
 
-fun finish_declarations () = finish_declarations_with parents
+fun finish_declarations () = finish_declarations_with failure_parents
 
 fun finish_edit_declarations holbuild_write_parents holbuild_mark_script_end =
-  let
-    val holbuild_parent_snapshot = parents ()
-    val holbuild_read_parents =
-      if isSome (!declaration) then parents else fn () => holbuild_parent_snapshot
-  in
-    holbuild_write_parents holbuild_parent_snapshot;
-    holbuild_mark_script_end ();
-    finish_declarations_with holbuild_read_parents
-  end
+  (abort_parents := NONE;
+   clear_abort_after (fn () =>
+     let
+       val holbuild_parent_snapshot = parents ()
+       val holbuild_read_parents =
+         if isSome (!declaration) then parents else fn () => holbuild_parent_snapshot
+     in
+       holbuild_write_parents holbuild_parent_snapshot;
+       holbuild_mark_script_end ();
+       finish_declarations_with holbuild_read_parents
+     end))
+end
 
 fun record_save f =
   if not (Option.isSome (!declaration)) then f ()
@@ -668,3 +749,5 @@ val hole_hook : ((int * int) * Abbrev.goal -> unit) ref = ref (fn _ => ())
 fun hole span (tactic : Tactical.tactic) : Tactical.tactic = fn g => (!hole_hook (span, g); tactic g)
 
 end
+
+structure HolbuildProbeContextInit = struct end;
