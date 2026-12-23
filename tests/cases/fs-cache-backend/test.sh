@@ -203,6 +203,43 @@ fun check_run_replacement () =
     expect_conflict old;
     assert "repair did not publish the new run" (Backend.get_action cache key = SOME (#text fresh))
   end
+
+fun check_local_producer_retry () =
+  let
+    val cache = join (tmp, "producer-cache")
+    val _ = HolbuildCacheConfig.set_cache_root cache
+    val key = HolbuildHash.string_sha256 "local producer"
+    val source = join (tmp, "producer-source")
+    fun blob text =
+      let
+        val hash = HolbuildHash.string_sha256 text
+        val _ = write_text source text
+        val _ = assert "could not seed producer output" (HolbuildCache.publish_blob cache {hash = hash, src = source} = Published)
+      in hash end
+    val old_a = blob "old first"
+    val old_b = blob "old second"
+    val new_a = blob "new first"
+    val new_b = blob "new second"
+    fun publish a b =
+      HolbuildCache.put_run_action (fn () => ()) cache
+        {key = key, text = HolbuildTheoryCacheManifest.run_manifest_text
+           {input_key = key, parent = NONE, outputs = [("first", a), ("second", b)]}}
+    val a = join (tmp, "first")
+    val b = join (tmp, "second")
+    fun fetch (request as {hash, dst}) =
+      (if hash = old_b then
+         (assert "first member was not staged" (HolbuildFileUtil.read_text a = "old first");
+          OS.FileSys.remove (HolbuildCache.blob_path cache old_b);
+          assert "could not repair producer" (publish new_a new_b = Published))
+       else ();
+       HolbuildBuildExecWorkerInputs.fetch_spec_blob_from NONE request)
+    fun output name = HolbuildRunInputs.Output {key = key, name = name}
+  in
+    assert "could not seed producer" (publish old_a old_b = Published);
+    HolbuildBuildExecWorkerInputs.stage_run_inputs (fn () => ()) NONE fetch [(output "first", a), (output "second", b)];
+    assert "producer group was not restaged"
+      (HolbuildFileUtil.read_text a = "new first" andalso HolbuildFileUtil.read_text b = "new second")
+  end
 end
 
 local
@@ -538,6 +575,7 @@ in
   check_manifest_journal ();
   check_run_replacement ();
   check_detached_run_stage ();
+  check_local_producer_retry ();
   print "filesystem cache backend tests passed\n"
 end) handle e => fail (General.exnMessage e);
 SML

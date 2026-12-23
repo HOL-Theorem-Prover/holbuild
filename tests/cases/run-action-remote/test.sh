@@ -840,6 +840,22 @@ HOLBUILD_REMOTE_CACHE_PREFERRED_URLS=$main_url remote_url=$main_url,$backup_url 
 [[ $(line repaired-backup HOL:boolTheory cached) == "$one" ]]
 [[ $(posts) == "$before" ]]
 cmp "$out/HOL/boolTheory/piece" <(printf one)
+# The preferred origin may still hold a dangling manifest even after
+# another replica has accepted the rebuilt result. A broken outer wrapper
+# on the preferred node likewise cannot hide the readable backup.
+for damage in dangling corrupt; do
+  if [[ $damage == dangling ]]; then
+    cp "$stale/entry" "$(ac_file "$one")"
+  else
+    printf 'broken manifest\n' > "$(ac_file "$one")"
+  fi
+  HOLBUILD_REMOTE_CACHE_PREFERRED_URLS=$main_url remote_url=$main_url,$backup_url \
+    run_action "backup-$damage" 0 --remote-exec "$coordinator" --output marker --output piece \
+      --script "$runner/produce-one.sml" hol:bool
+  [[ $(line "backup-$damage" HOL:boolTheory cached) == "$one" ]]
+  [[ $(posts) == "$before" ]]
+  cmp "$out/HOL/boolTheory/piece" <(printf one)
+done
 mv "$backup_root/ac/$one_ac" "$(ac_file "$one")"
 
 # A proxy can retain a negative CAS response after the bytes are restored.

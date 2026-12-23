@@ -535,6 +535,17 @@ cp "$tmpdir/run-bad-inner" "$entry"
 run_exec_action_in_worker_dir producer-bad-inner "$consumer_spec"
 expect_exec_action producer-bad-inner 3 status=failed failure=unavailable
 mv "$tmpdir/producer-entry" "$entry"
+
+producer_blob=$(output_blob "$run_key" first)
+printf '403\n' > "$control/cas-get-status-${producer_blob##*/}"
+run_exec_action_in_worker_dir producer-blob-forbidden "$consumer_spec"
+expect_exec_action producer-blob-forbidden 3 status=failed failure=unavailable
+rm "$control/cas-get-status-${producer_blob##*/}"
+mv "$producer_blob" "$tmpdir/producer-blob"
+printf 'bad bytes' > "$producer_blob"
+run_exec_action_in_worker_dir producer-blob-corrupt "$consumer_spec"
+expect_exec_action producer-blob-corrupt 3 status=failed failure=unavailable
+mv "$tmpdir/producer-blob" "$producer_blob"
 require_no_file "$(ac_file "$consumer_key")"
 
 # A script that raises, or leaves an output unwritten, fails as script, a

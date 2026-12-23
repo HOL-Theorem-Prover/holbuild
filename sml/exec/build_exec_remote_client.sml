@@ -1546,12 +1546,15 @@ fun run_entry get_action run_key outputs =
         end
         handle Base.Error _ => NONE
 
-fun use_remote_run_entry remote key outputs retry_missing use_outputs =
+fun use_remote_run_entry remote key outputs {retry_missing, search_replicas} use_outputs =
   let
     fun read revalidated =
       Option.map (use_outputs revalidated o #outputs) (HolbuildRemoteCache.get_run_entry remote key (SOME outputs))
     fun retry () = HolbuildRemoteCache.revalidating (fn () =>
-      HolbuildRemoteCache.required (fn () => Option.join (read true)))
+      HolbuildRemoteCache.required (fn () =>
+        if search_replicas then
+          HolbuildRemoteCache.find_run_entry remote key (SOME outputs) (use_outputs true o #outputs)
+        else Option.join (read true)))
   in
     case read false of
         SOME (SOME found) => SOME found
@@ -1560,7 +1563,7 @@ fun use_remote_run_entry remote key outputs retry_missing use_outputs =
   end
 
 fun run_already_done remote run_key outputs =
-  Option.isSome (use_remote_run_entry remote run_key outputs false (fn _ => fn found =>
+  Option.isSome (use_remote_run_entry remote run_key outputs {retry_missing = false, search_replicas = false} (fn _ => fn found =>
     if List.all (HolbuildRemoteCache.blob_served_required remote o #2) found
     then SOME () else NONE))
 
@@ -2030,7 +2033,8 @@ fun prefetch_run remote dir outputs (run : run) =
         then SOME () else NONE))
       handle e as HolbuildRemoteCache.Unavailable _ => if revalidated then raise e else NONE
   in
-    use_remote_run_entry remote (#run_key run) outputs (HolbuildRemoteCache.reads_required ()) stage
+    use_remote_run_entry remote (#run_key run) outputs
+      {retry_missing = HolbuildRemoteCache.reads_required (), search_replicas = true} stage
   end
 
 fun fetch_run remote dir outputs run =

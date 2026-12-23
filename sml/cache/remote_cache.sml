@@ -1037,14 +1037,6 @@ fun probe_action cache key =
        | e as Unavailable _ => raise e
        | _ => ActionUnreadable
 
-fun get_action_checked cache key =
-  (Stats.manifest_read key;
-   case probe_action cache key of
-       ActionFound manifest => SOME manifest
-     | ActionMissing => NONE
-     | ActionCorrupt => raise Unavailable ("corrupt remote action entry " ^ key)
-     | ActionUnreadable => raise Unavailable ("could not read remote action entry " ^ key))
-
 type run_entry = {text : string, outputs : (string * string) list}
 
 fun decode_run_entry key names text : run_entry =
@@ -1058,8 +1050,50 @@ fun decode_run_entry key names text : run_entry =
   end handle HolbuildTheoryCacheManifest.Error msg =>
     raise Unavailable ("invalid remote run entry " ^ key ^ ": " ^ msg)
 
-fun get_run_entry cache key names =
-  Option.map (decode_run_entry key names) (get_action_checked cache key)
+(* The outer metadata can have a damaged replica. A valid wrapper around
+   an invalid run manifest is instead an unavailable run entry. The
+   consumer inspects outputs after the metadata request has finished, so
+   its CAS requests can use the cache's transport breaker independently. *)
+fun find_run_entry cache key names use_entry =
+  let
+    fun read [] = NONE
+      | read urls =
+          let
+            val tmp = temp_path "run-action"
+            val parsed = ref NONE
+            val corrupt = ref false
+            fun usable path =
+              let val action = metadata_manifest (File.read_text path)
+              in parsed := SOME action; true end
+              handle Error _ => (corrupt := true; false)
+            val get = action_get ()
+            fun request () =
+              send_urls_using NONE (fn result => result) usable "GET" urls tmp
+                (fn url => get {url = url, dst = tmp, timeout = stall_timeout_seconds})
+            fun unreadable () = raise Unavailable ("could not read remote action entry " ^ key)
+            val status = (request () before File.remove_file tmp)
+              handle Thread.Interrupt => (File.remove_file tmp; raise Thread.Interrupt)
+                   | e as Unavailable _ => (File.remove_file tmp; raise e)
+                   | _ => (File.remove_file tmp; unreadable ())
+          in
+            case status of
+                SOME (url, HolbuildHttp.Response 200) =>
+                  let val entry = decode_run_entry key names (remember_action cache (valOf (!parsed)))
+                  in
+                    case use_entry entry of
+                        SOME result => SOME result
+                      | NONE => read (List.filter (fn candidate => candidate <> url) urls)
+                  end
+              | SOME (_, HolbuildHttp.Response 404) =>
+                  if !corrupt then raise Unavailable ("corrupt remote action entry " ^ key) else NONE
+              | _ => unreadable ()
+          end
+  in
+    Stats.manifest_read key;
+    read (action_urls cache key)
+  end
+
+fun get_run_entry cache key names = find_run_entry cache key names SOME
 
 fun action_metadata cache key text =
   let

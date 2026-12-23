@@ -62,7 +62,8 @@ fun materialize stop remote dir chain (request : Request.t) =
         case remote of
             SOME remote => Inputs.restore_spec_blob remote {hash = sha, dst = destination}
           | NONE =>
-              if not (Storage.file_exists source) then raise Ended (Failed ("the cache has no blob " ^ sha))
+              if not (Storage.file_exists source) then
+                raise Inputs.ActionFailed (Inputs.InputMissing ["blob " ^ sha], "the cache has no blob " ^ sha)
               else if HolbuildFileUtil.checked_regular_sha256 (fn () => require_running stop)
                 {source = source, copy_to = SOME destination} = sha
               then () else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt"))

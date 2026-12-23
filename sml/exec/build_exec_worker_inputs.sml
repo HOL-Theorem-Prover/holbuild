@@ -616,7 +616,9 @@ fun stage_run_inputs check remote fetch inputs =
             val outputs = HolbuildRunInputs.resolve_outputs check remote key
             fun place (name, dst) =
               case List.find (fn (output, _) => output = name) outputs of
-                  SOME (_, hash) => fetch {hash = hash, dst = dst}
+                  SOME (_, hash) =>
+                    (fetch {hash = hash, dst = dst}
+                     handle ActionFailed (InternalFailure, msg) => raise HolbuildRemoteCache.Unavailable msg)
                 | NONE => raise HolbuildRunInputs.Error ("no cached producer output " ^ key ^ ":" ^ name)
           in List.app place members end
         (* A call can stage an output as a hard link into the cache. *)
@@ -624,11 +626,9 @@ fun stage_run_inputs check remote fetch inputs =
           OS.FileSys.remove dst handle e as OS.SysErr (_, code) =>
             if code = SOME Posix.Error.noent then () else raise e
       in
-        stage () handle e as ActionFailed (InputMissing _, _) =>
-          if isSome remote then
-            (List.app unlink members;
-             HolbuildRemoteCache.revalidating stage)
-          else raise e
+        stage () handle ActionFailed (InputMissing _, _) =>
+          (List.app unlink members;
+           HolbuildRemoteCache.revalidating stage)
       end
   in
     Scheduling.transfer_all (fn stage => stage ())

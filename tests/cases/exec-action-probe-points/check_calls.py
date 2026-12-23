@@ -442,14 +442,16 @@ def main(
     def call(
         pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None, lease_s: int = 60,
         input_sha: str = data, selector: str | None = None, entry: str = "FleetTest.run",
-        checkout: str | None = None,
+        checkout: str | None = None, producer_module: str | None = None,
     ) -> None:
         argument_sha = put_blob(remote / "cas", arguments.encode())
         if selector is None:
             selector = f"handle={saved.handle}\n"
+        module_field = (f"module={module}" if producer_module is None
+                        else f"producer-module={producer_module} FleetTest.pmo")
         request = (
             f"holbuild-call-request-v1\n{selector}file={saved.field('file')}\ndeps={saved.field('deps')}\n"
-            f"entry={entry}\nmodule={module} FleetTest.pmo\ndata={input_sha} input.save\n"
+            f"entry={entry}\n{module_field} FleetTest.pmo\ndata={input_sha} input.save\n"
             f"arguments={argument_sha}\ninvocation={uuid4()}\n"
         )
         claim = CallClaim(
@@ -475,6 +477,23 @@ def main(
         check_waiting_reservation(root, worker_args,
                                   lambda: check_default_timing(worker, lambda: call(pins, point, "find"), tactic))
         assert generation.is_file()
+        _, producer_key, _ = (root / "compile-call.export").read_text().split()
+        (cache / "blobs" / module).unlink()
+        forbidden = root / "cache-control" / f"cas-get-status-{module}"
+        forbidden.write_text("403")
+        try:
+            call(pins, point, "find", producer_module=producer_key)
+            assert worker.outcome == "unavailable" and not worker.frames, worker.detail
+        finally:
+            forbidden.unlink()
+        module_path = remote / "cas" / module
+        module_bytes = module_path.read_bytes()
+        module_path.write_bytes(b"bad bytes")
+        try:
+            call(pins, point, "find", producer_module=producer_key)
+            assert worker.outcome == "unavailable" and not worker.frames, worker.detail
+        finally:
+            module_path.write_bytes(module_bytes)
         check_input_cache(cache, remote, data, worker, tactic, lambda arguments: call(pins, point, arguments))
         check_large_input_copy(cache, remote, worker, tactic,
                                lambda digest: call(pins, point, "write-large-input", input_sha=digest))
