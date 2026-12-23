@@ -258,6 +258,8 @@ fun command_text "build" =
     \--base-slice FILE reads a prior plan slice and reports a delta or typed fallback.\n\
     \--plan-deps-delta-out FILE writes a cumulative overlay for a base slice.\n\
     \--base-plan-deps-delta FILE carries forward the prior overlay.\n\
+    \--base-load-index FILE and --base-plan-deps FILE, the tables of the base plan, let\n\
+    \the delta cover edits that change dependencies.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-theory" =
