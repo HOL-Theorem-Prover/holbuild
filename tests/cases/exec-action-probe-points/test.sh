@@ -827,7 +827,7 @@ require_grep '^context ' "$dependent_index"
 file_family=$cache/checkpoint-store/$(sed -n 's/^family=//p' "$dependent_index")
 heap_key=$(sed -n 's/^holbuild shared-heap publish .* heap=\([0-9a-f]*\) result=pending-standalone .*/\1/p' "$tmpdir/marked-check-only-failure.log")
 require_grep "^heap_key=$heap_key$" "$dependent_index"
-preload=$cache/checkpoint-store/probe-deps-$heap_key/deps_loaded.save
+preload=$cache/checkpoint-store/$(sed -n 's/^preload_family=//p' "$dependent_index")/deps_loaded.save
 require_file "$preload"
 # The host-only toolchain identity sidecars are counted in kepthostbytes.
 file_bytes=$(find "$file_family" "$preload" -type f ! -name '*.toolchain' -printf '%D %i %s\n' |
@@ -871,7 +871,7 @@ require_file "$damaged"
 printf 'fixture corruption\n' >> "$damaged"
 finish_failed_worker damaged-preload
 require_grep 'not retaining the deps-loaded heap' "$tmpdir/damaged-preload.log"
-[[ -z $(find "$damage_cache/checkpoint-store" -path '*/probe-deps-*/deps_loaded.save') ]]
+[[ -z $(find "$damage_cache/checkpoint-store" -name deps_loaded.save) ]]
 [[ -z $(find "$damage_cache/checkpoint-store" -path '*/checked-*/current') ]]
 
 # Removing all declarations still records the accepted marked check.
@@ -908,7 +908,9 @@ marked_check_record() (
     --remote-only --probes-may-follow --check-only DTheory
 )
 marked_check_record empty-cold
-heap_bytes=$(stat -c %s "$tmpdir"/worker-empty-cold/checkpoint-store/probe-deps-*/deps_loaded.save)
+cold_cache=$tmpdir/worker-empty-cold
+cold_preload=$(sed -n 's/^preload_family=//p' "$cold_cache/$checked_indexes"/checked-*/current)
+heap_bytes=$(stat -c %s "$cold_cache/checkpoint-store/$cold_preload/deps_loaded.save")
 printf '\n(* Another comment. *)\n' >> "$project/src/DScript.sml"
 marked_check_record empty-reused
 python3 - "$tmpdir" "$heap_bytes" <<'PY'

@@ -785,7 +785,8 @@ def main(
     scratch_point = Point(built_scratch_spec, (root / "built-scratch.handles").read_text().splitlines()[0])
     with patch.dict(os.environ, HOLBUILD_CACHE=str(built_scratch)), closing(CallPins(built_scratch, worker)) as pins:
         phases = replay_at(pins, scratch_point, f"before {before}", "done")
-        assert "name=call-replay-deps\t" not in phases and not worker.saved, (phases, worker.frames)
+        assert "name=call-replay-deps\t" not in phases, phases
+        assert not worker.saved, worker.frames
 
     extra = root / "worker-retained-extra"
     retained_extra = Point(retained_extra_spec, (root / "retained-extra.handles").read_text().splitlines()[0])
