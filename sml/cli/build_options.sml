@@ -53,7 +53,18 @@ fun check_before_toolchain args =
 
 datatype reachability = IgnoreUnreachable | WarnUnreachable | DenyUnreachable
 
-fun parse_flags build args =
+type flags =
+  {dry_run : bool, watch : bool, force : ProofSetup.force_level, use_cache : bool,
+   skip_checkpoints : bool, no_checkpoint_saves : bool, checkpoint_seconds : real,
+   fail_fast : bool, all_checkpoints : bool, proof_steps : bool,
+   proof_scope : HolbuildTacticTimeoutPolicy.proof_scope,
+   tactic_timeout : real option, tactic_timeout_set : bool, heavy_tactic_timeout : real option option,
+   scan_failures : real option, trace_steps : bool, repl_on_failure : bool,
+   retain_debug_artifacts : bool, reachability : reachability, library_warnings : bool,
+   emit_output_hashes : bool, allow_cache_timeout_discrepancy : bool, promote_preload : bool,
+   check_only : bool, goal_differences : bool, probes_may_follow : bool}
+
+fun parse_flags build args : flags * string list =
   let
     val emit_output_hashes = ref false
     val allow_cache_timeout_discrepancy = ref false
@@ -166,7 +177,7 @@ val split_build_flags = parse_flags true
 
 (* All prebuilds reuse entries without proof steps. Check moves large preloads out of
    the counted heap without keeping the checkpoints that session and heap commands use. *)
-fun prebuild_request {for_check} targets =
+fun prebuild_request {for_check} targets : flags * string list =
   ({dry_run = false, watch = false, force = ProofSetup.ForceNone,
     use_cache = true,
     skip_checkpoints = for_check, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
@@ -190,20 +201,85 @@ fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
    restore_only = false, fail_fast = false, all_checkpoints = false, promote_preload = false,
    goal_differences = false, probes_may_follow = false}
 
-(* The options a plan's nodes build under, from the parsed flags.  A tracing
-   kernel needs proof steps only where a flag asks for what they do. *)
-fun plan_options {trknl, restore_only}
-    {dry_run = _, watch = _, force, use_cache, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, fail_fast,
-     all_checkpoints, proof_steps, proof_scope, tactic_timeout = _, tactic_timeout_set, heavy_tactic_timeout, scan_failures,
-     trace_steps, repl_on_failure, retain_debug_artifacts = _, reachability = _, library_warnings = _, emit_output_hashes,
-     allow_cache_timeout_discrepancy, promote_preload, check_only = _, goal_differences, probes_may_follow} =
-  let
-    val debug_proof_steps =
-      trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
-      repl_on_failure orelse goal_differences orelse proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
-    val (skip_checkpoints, proof_steps) =
+local
+  (* A tracing kernel needs proof steps only where a flag asks for what they do. *)
+  fun effective_proof_flags trknl
+      ({skip_checkpoints, proof_steps, trace_steps, tactic_timeout_set, heavy_tactic_timeout,
+        repl_on_failure, goal_differences, proof_scope, ...} : flags) =
+    let
+      val debug_proof_steps =
+        trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
+        repl_on_failure orelse goal_differences orelse proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
+    in
       if trknl then (skip_checkpoints orelse not repl_on_failure, proof_steps andalso debug_proof_steps)
       else (skip_checkpoints, proof_steps)
+    end
+in
+
+fun validate {json, trknl, tool_cache}
+    (flags as {dry_run, trace_steps, repl_on_failure, no_checkpoint_saves, scan_failures,
+               tactic_timeout_set, heavy_tactic_timeout, proof_scope, probes_may_follow,
+               check_only, emit_output_hashes, force, use_cache, ...} : flags) : unit =
+  let
+    val (skip_checkpoints, proof_steps) = effective_proof_flags trknl flags
+    val proof_all = proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
+    val checks =
+      [(json andalso dry_run,
+        "--json does not support build --dry-run yet"),
+       (json andalso trace_steps,
+        "--json does not support --trace-steps until structured proof-step trace events exist"),
+       (dry_run andalso trace_steps,
+        "--trace-steps requires build execution; remove --dry-run"),
+       (dry_run andalso repl_on_failure,
+        "--repl-on-failure requires build execution"),
+       (json andalso repl_on_failure,
+        "--json does not support --repl-on-failure"),
+       (skip_checkpoints andalso repl_on_failure,
+        "--repl-on-failure requires checkpoints; remove --skip-checkpoints"),
+       (no_checkpoint_saves andalso repl_on_failure,
+        "--repl-on-failure starts from the checkpoints a failure saves; remove --no-checkpoint-saves"),
+       (isSome scan_failures andalso (not proof_steps orelse repl_on_failure orelse trknl),
+        "--scan-failures requires standard-kernel proof steps without --repl-on-failure"),
+       (isSome scan_failures andalso tool_cache,
+        "--scan-failures cannot be combined with --tool-cache: a scan cannot write to a persistent tool cache"),
+       (not proof_steps andalso tactic_timeout_set,
+        "--tactic-timeout requires proof steps; remove --skip-proof-steps"),
+       (not proof_steps andalso Option.isSome heavy_tactic_timeout,
+        "--heavy-tactic-timeout requires proof steps; remove --skip-proof-steps"),
+       (not proof_steps andalso proof_all,
+        "--proof-scope=all requires proof steps; remove --skip-proof-steps"),
+       (not proof_steps andalso trace_steps,
+        "--trace-steps requires proof steps; remove --skip-proof-steps"),
+       (not proof_steps andalso repl_on_failure,
+        "--repl-on-failure requires proof steps; remove --skip-proof-steps"),
+       (probes_may_follow andalso trknl,
+        "--probes-may-follow needs the standard kernel, not the tracing one"),
+       (probes_may_follow andalso not proof_steps,
+        "--probes-may-follow requires proof steps; remove --skip-proof-steps"),
+       (probes_may_follow andalso no_checkpoint_saves,
+        "--probes-may-follow saves the states it reports; remove --no-checkpoint-saves"),
+       (check_only andalso emit_output_hashes,
+        "--check-only writes no outputs to hash; remove --emit-output-hashes"),
+       (check_only andalso trknl,
+        "--check-only writes no proof traces; remove --trknl"),
+       (check_only andalso repl_on_failure,
+        "--check-only saves no checkpoints for a REPL to start from; remove --repl-on-failure")]
+    val _ =
+      case List.find #1 checks of
+          SOME (_, message) => raise Error message
+        | NONE => ()
+  in
+    if proof_all andalso (force <> ProofSetup.ForceAll orelse use_cache) then
+      Base.warn "proof-scope=all only checks actions that execute; up-to-date and cache-restored actions are not checked; use --force=full --no-cache for a full audit"
+    else ()
+  end
+
+fun plan_options {trknl, restore_only}
+    (flags as {force, use_cache, no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
+               proof_scope, heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure, emit_output_hashes,
+               allow_cache_timeout_discrepancy, promote_preload, goal_differences, probes_may_follow, ...} : flags) =
+  let
+    val (skip_checkpoints, proof_steps) = effective_proof_flags trknl flags
     fun options {force_targets, checkpoint_targets, check_only_targets, node_tactic_timeouts} : ProofSetup.build_options =
       {use_cache = use_cache, force = force, force_targets = force_targets, checkpoint_targets = checkpoint_targets,
        check_only_targets = check_only_targets, fail_fast = fail_fast, all_checkpoints = all_checkpoints,
@@ -214,6 +290,8 @@ fun plan_options {trknl, restore_only}
        emit_output_hashes = emit_output_hashes, allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy,
        trknl = trknl, restore_only = restore_only, promote_preload = promote_preload}
   in {skip_checkpoints = skip_checkpoints, proof_steps = proof_steps, options = options} end
+
+end
 
 fun split_action_operands args =
   let
