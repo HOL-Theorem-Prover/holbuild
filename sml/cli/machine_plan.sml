@@ -7,9 +7,13 @@ structure HolbuildCliMachinePlan : sig
     {holdir : string option, flags : string list, request : string list, jobs : int option, slice : string,
      tables : HolbuildMachinePlanEdit.tables option, delta : delta_output, explicit_targets : bool,
      options : HolbuildToolchain.t -> HolbuildMachinePlanEdit.options} -> string
+  (* The theories in the plan whose files planning reads.  An incomplete plan
+     covers only the ones that can run while an extra input is missing. *)
+  type generated = {complete : bool, generators : HolbuildGeneratedInputs.generator list}
   val render : int option -> table_outputs -> string list -> HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
-               (HolbuildBuildExecProofSetup.build_options * HolbuildBuildPlan.t *
-                (string, string) Binarymap.dict * HolbuildBuildPlan.t option) option -> string
+               {options : HolbuildBuildExecProofSetup.build_options, plan : HolbuildBuildPlan.t,
+                keys : (string, string) Binarymap.dict, entry_plan : HolbuildBuildPlan.t option,
+                generated : generated option} option -> string
 end =
 struct
 local
@@ -45,6 +49,7 @@ in
 
 type table_outputs = {load_index : string option, plan_deps : string option}
 type delta_output = {base : string option, output : string} option
+type generated = {complete : bool, generators : HolbuildGeneratedInputs.generator list}
 
 fun build_flags args =
   let
@@ -122,6 +127,9 @@ fun split_libraries plan =
   in Binaryset.listItems (#2 (List.foldl collect
        (Binarymap.mkDict String.compare, Binaryset.empty String.compare) (Plan.universe_nodes plan))) end
 
+fun generated_fields {complete, generators} =
+  [JSON.json_bool_field "complete" complete, Schema.field "generators" (Schema.array generators)]
+
 fun within dir path = Path.isRelative (Rows.path_from dir path)
 
 (* Whether the text of a project source outside the plan can't change it. Planning
@@ -153,7 +161,7 @@ fun unplanned_edits physical_root packages plan =
   end handle OS.SysErr _ => false
 
 fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode, ...} : Records.encoding)
-                  tc project options plan theory_key keys entry_plan =
+                  tc project theory_key {options, plan, keys, entry_plan, generated} =
   let
     fun reject_changed_input path =
       raise Options.Error ("plan read different versions of " ^ HolbuildHash.quote path)
@@ -275,12 +283,25 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
     fun guard_package ((path, reason), table) =
       let val table = Binarymap.insert (table, path, reason)
       in guard_target (path, reason, table) handle OS.SysErr _ => table end
+    val generators = getOpt (Option.map (fn {generators, ...} : generated => generators) generated, [])
+    fun guard_generator ({node, outputs, ...} : HolbuildGeneratedInputs.generator, table) =
+      List.foldl guard_package table
+        ((display (Base.source_file node), "generator_changed") ::
+         map (fn (_, path) => (display path, "generated_input_changed")) outputs)
+    fun generator ({node, outputs, waits} : HolbuildGeneratedInputs.generator) =
+      Schema.object
+        [Schema.field "theory" (encode (Plan.logical_name node)),
+         Schema.field "outputs" (Schema.array (map (fn (declaration, path) =>
+           Schema.object [Schema.field "declaration" (encode declaration), Schema.field "path" (encode (display path))])
+           outputs)),
+         Schema.field "waits" (Schema.array (map (encode o Plan.logical_name) waits))]
     val packages = Plan.analysis_packages (Plan.analysis_state plan)
     val guards = List.foldl guard_alias (Binarymap.mkDict String.compare) inputs
     val guards = Vector.foldl (fn (node : Records.source, table) =>
       List.foldl guard_input table (#extra_inputs node)) guards records
     val guards = List.foldl guard_package guards
       ((".holconfig.toml", "config_changed") :: List.concat (map package_guards packages))
+    val guards = List.foldl guard_generator guards generators
     fun load_table ({key, modules, owners} : Descriptor.load_index) =
       let fun rows entries = Schema.array (map (fn (name, row) => Schema.array (map encode [name, row])) entries)
       in Schema.object [Schema.field "key" (encode key), Schema.field "modules" (rows modules),
@@ -305,7 +326,10 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
      Schema.field "roots" (Schema.array (map encode root_keys)),
      Schema.field "split_libraries" (Schema.array (map encode (split_libraries plan))),
      JSON.json_bool_field "unplanned_edits" (unplanned_edits physical_root packages plan)] @
-    table_keys (Option.map #key load_index) (Option.map PlanDeps.key plan_deps)
+    table_keys (Option.map #key load_index) (Option.map PlanDeps.key plan_deps) @
+    (case generated of
+         NONE => []
+       | SOME {complete, generators} => generated_fields {complete = complete, generators = map generator generators})
   end
 
 fun render jobs (outputs : table_outputs) request tc theories project exact_key planned =
@@ -334,10 +358,12 @@ fun render jobs (outputs : table_outputs) request tc theories project exact_key 
               [Schema.field "nodes" "[]", Schema.field "records" "[]", Schema.field "entry_sources" "[]",
                Schema.field "guards" "[]", Schema.field "load_index" "null", Schema.field "roots" "[]",
                Schema.field "split_libraries" "[]", JSON.json_bool_field "unplanned_edits" false] @
-              table_keys (SOME (HolbuildHash.string_sha256 index_text)) (SOME (PlanDeps.key empty_deps))
+              table_keys (SOME (HolbuildHash.string_sha256 index_text)) (SOME (PlanDeps.key empty_deps)) @
+              (if HolbuildSourceIndex.takes_generated_inputs () then generated_fields {complete = true, generators = []} else [])
             end
-        | SOME (options, plan, keys, entry_plan) =>
-            render_tables (HolbuildCliProjectContext.effective_jobs project jobs) outputs git encoding tc project options plan theory_key keys entry_plan
+        | SOME planned =>
+            render_tables (HolbuildCliProjectContext.effective_jobs project jobs) outputs git encoding tc project theory_key planned
+    val complete = getOpt (Option.map #complete (Option.mapPartial #generated planned), true)
     val fields =
       [JSON.json_string_field "minimum_version" HolbuildVersion.version,
         Schema.field "request" (strings request),
@@ -357,7 +383,7 @@ fun render jobs (outputs : table_outputs) request tc theories project exact_key 
            JSON.json_string_field "base_state" (TC.file_hash (TC.base_state tc)),
            Schema.field "theories" (strings theories)]] @ tables @ shared_tables ()
   in
-    result "plan" (JSON.json_bool_field "slice_compatible" (!compatible) :: fields)
+    result "plan" (JSON.json_bool_field "slice_compatible" (!compatible andalso complete) :: fields)
   end handle PlanDeps.Invalid detail => raise Options.Error detail
 
 val fallback = Rows.fallback
@@ -627,6 +653,11 @@ fun incremental {holdir, flags, request, jobs, slice = path, tables, delta, expl
     val _ = Deps.set_analyser_jobs jobs
     val (edited, relinked) = Base.detail_time_phase "plan.slice.analysis" (fn () =>
       refresh_sources tc paths records entry_sources)
+    val has_generators =
+      HolbuildSourceIndex.takes_generated_inputs () andalso
+      (case #has_generators slice of SOME value => value | NONE => invalid "missing generators")
+    (* An edited dependency can change which generators the others wait for. *)
+    val tables = if has_generators then NONE else tables
     val {records, nodes, updates} =
       case (relinked, tables) of
           (NONE, _) => refresh jobs theory_key slice edited

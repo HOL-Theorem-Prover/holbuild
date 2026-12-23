@@ -358,7 +358,7 @@ fun create_schedule is_settled dat_hash_cache status (options : ProofSetup.build
         not (TheoryActions.force_node options project (node id)) andalso
         Option.isSome
           (LocalBuild.early_cutoff_metadata deps_key hashes (#allow_cache_timeout_discrepancy options)
-             (TheoryActions.checkpoint_policy_for_node options project (node id)) project plan toolchain_key (node id))
+             (TheoryActions.checkpoint_policy_for_node options project (node id)) project plan (input_key id) toolchain_key (node id))
       end
       handle _ => false
     fun emit effect =

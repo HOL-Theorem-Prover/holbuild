@@ -1137,7 +1137,8 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
        without a usable entry gains nothing from waiting. *)
     fun cutoff_candidate (node, _) =
       case LocalBuild.early_cutoff_own_metadata dat_hash_cache (#allow_cache_timeout_discrepancy options)
-             (TheoryActions.checkpoint_policy_for_node options project node) project plan toolchain_key node of
+             (TheoryActions.checkpoint_policy_for_node options project node) project plan
+             (HolbuildBuildPlan.input_key_for keys node) toolchain_key node of
           SOME text =>
             let val lines = KV.lines text
             in

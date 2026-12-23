@@ -101,6 +101,7 @@ local
               (first_changed := SOME (Wire.parse_fd name text); flags))
           | ("--edit-base-sha", _) => path name (fn text => (edit_base := SOME text; flags))
           | ("--checkpoint-target", NONE) => (checkpoint_target := true; Options.Consume flags)
+          | ("--generated-inputs", NONE) => (HolbuildSourceIndex.take_generated_inputs (); Options.Consume flags)
           | ("--force", SOME "theory") => Options.Consume (raw :: flags)
           | ("--allow-cache-timeout-discrepancy", NONE) => Options.Consume (raw :: flags)
           | _ => raise Options.Error ("unknown run-theory option: " ^ raw)
@@ -409,12 +410,13 @@ local
         SOME manifest => manifest
       | NONE => publication "cache publication did not retain this theory's outputs"
 
-  fun session_heap_key tc (action : Base.theory_action) =
+  fun session_heap_key policy tc (action : Base.theory_action) =
     let
       val {os, arch, libc} = HolbuildHolSharedCache.platform_identity ()
-      val heap = LocalBuild.local_heap_key tc
+      val inputs = Proof.resume_inputs policy
+      val heap = LocalBuild.local_heap_key inputs tc
         (HolbuildKVCodec.render ["holbuild-session-heap-v1", #deps_key action, os, arch, libc]) action
-    in HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs tc action) end
+    in HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs inputs tc action) end
 
   fun checked_checkout session marked root =
     if session then (if marked then NONE else SOME "session-edit")
@@ -871,10 +873,10 @@ local
       val context = Cache.toolchain_base_context tc
       val saves = Proof.checkpoint_saves_enabled policy
       val cache = HolbuildCache.cache_root ()
-      val session_key = session_heap_key tc action
+      val session_key = session_heap_key policy tc action
       val checked_key =
         if session then session_key
-        else HolbuildHash.string_sha256 (Shared.shared_heap_key tc root action ^ "\n" ^ Actions.probe_inputs tc action)
+        else HolbuildHash.string_sha256 (Shared.shared_heap_key tc root action ^ "\n" ^ Actions.probe_inputs (Cache.script_inputs ()) tc action)
       fun run checkpoint_root =
         let
           val snapshot = source_snapshot checkpoint_root source_file source
@@ -1397,7 +1399,7 @@ local
             {root = root, stage = Actions.action_stage root action, checkpoints = checkpoint_root,
              store = Storage.share_store cache,
              environment = environment, action = action, policy = policy, source = source, source_hash = source_hash, analysis = analysis}
-          val heap_key = session_heap_key tc action
+          val heap_key = session_heap_key policy tc action
           val heap = Session.preload tc (HolbuildCache.cache_root ()) checkpoint_root action heap_key
           fun with_dependencies run =
             case Session.with_restored_preload check heap (Cache.toolchain_base_context tc) checkpoint_root action
@@ -1665,6 +1667,11 @@ local
                         List.all (fn dep => Storage.cached_file_hash hashes (#data_path (Base.theory_outputs dep))
                                              = SOME hash) deps
         in List.all matches recorded end
+      (* Preparing the dependencies can write a file that the input key doesn't
+         cover, so expanding the extra inputs again could find more of them. *)
+      val make_action =
+        if HolbuildSourceIndex.takes_generated_inputs () then Actions.theory_action_from_planned_inputs
+        else Actions.theory_action
       fun plain edit_base cached replay checkpoint_root =
         let
           val selected_parents = ref NONE
@@ -1676,7 +1683,7 @@ local
             case cached_key of
                 SOME _ => Proof.dependency_context_key_for_outputs toolchain_key plan keys node cached_key
               | NONE => Proof.dependency_context_key project toolchain_key plan keys node
-          val action = Actions.theory_action root plan keys toolchain_key heap_key node
+          val action = make_action root plan keys toolchain_key heap_key node
           val stage = Actions.action_stage root action
           val _ = attempt_log := SOME (Cache.stage_build_output stage)
           val marker = Path.concat (stage, Base.deps_loaded_marker)
@@ -1697,10 +1704,10 @@ local
                 SOME _ => cached_key
               | NONE => if checked orelse shared_preload
                         then Proof.deps_output_key project toolchain_key plan node else NONE
-          fun input_key heap = HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs tc action)
+          fun input_key heap = HolbuildHash.string_sha256 (heap ^ "\n" ^ Actions.probe_inputs (Cache.script_inputs ()) tc action)
           val worker_key =
             if (shared_preload orelse (session andalso checked)) andalso isSome deps_output_key then
-              SOME (session_heap_key tc action)
+              SOME (session_heap_key policy tc action)
             else NONE
           val checked_key =
             if session then worker_key
@@ -1881,7 +1888,7 @@ local
       fun speculative () =
         let
           val heap_key = Proof.dependency_input_context_key toolchain_key plan keys node
-          val action = Actions.theory_action root plan keys toolchain_key heap_key node
+          val action = make_action root plan keys toolchain_key heap_key node
           val source = Base.read_text (#source_file action)
           fun theory_contract dep =
             let val policy = Actions.checkpoint_policy_for_node options project dep

@@ -1219,6 +1219,22 @@ for flags in [[], ["--probes-may-follow"]]:
     source.write_text(edited_text)
     (minimal / source).write_text(edited_text)
 
+# A run that records nothing resumes whatever tool cache and scratch files it has itself.
+assert run_full(plan(), "--force=theory")[-1]["type"] == "outputs"
+search_tools = work / "search-tools"
+search_tools.mkdir()
+(search_tools / "facts").write_text("indexed\n")
+search_input = work / "search-input"
+search_input.write_text("goal\n")
+stuck_text = edited_text.replace("ACCEPT_TAC TRUTH", "NO_TAC")
+source.write_text(stuck_text)
+(minimal / source).write_text(stuck_text)
+code, events, log = run_saved(plan("--no-checkpoint-saves"), "--edit-base-sha", digest(edited_text),
+                              "--tool-cache-dir", str(search_tools), "--scratch-input", str(search_input))
+assert code == 1, (events, log)
+verdict, = [event for event in events if event["type"] == "verdict"]
+assert verdict["resume_kind"] == "context", verdict
+
 # Ordinary machine runs use the local checkpoint tree without session storage.
 checkpoint_text = edited_text.replace("fromMilliseconds 50", "fromMilliseconds 2200")
 source.write_text(checkpoint_text)

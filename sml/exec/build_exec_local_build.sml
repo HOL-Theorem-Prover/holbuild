@@ -377,10 +377,10 @@ fun local_heap_context dat_hash_cache toolchain_key plan keys node =
     else NONE
   end
 
-fun local_heap_key tc heap_context (action : Base.theory_action) =
+fun local_heap_key ({tool_cache, ...} : TheoryCache.script_inputs) tc heap_context (action : Base.theory_action) =
   let
     val tools =
-      case Checkpoints.local_tool_cache_key () of
+      case Checkpoints.local_tool_cache_key (Option.map #dir tool_cache) of
           SOME key => ["tool-cache-dir=" ^ key]
         | NONE => []
   in
@@ -546,7 +546,7 @@ fun finish_theory project plan node (action : Base.theory_action) policy generat
      Base.materialize_extra_outputs project node extra_output_paths (fn () =>
        List.app
          (fn declaration =>
-           Base.install_staged_extra_output (Base.staged_extra_output_path stage declaration)
+           Base.install_staged_extra_output (#input_key action) (Base.staged_extra_output_path stage declaration)
              (HolbuildBuildPlan.extra_output_path node declaration))
          (#extra_outputs action));
      TheoryCache.write_local_theory_manifests plan node generated_metadata)
@@ -563,7 +563,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     val heap_location =
       if cache_allowed andalso ProofSetup.checkpoint_enabled policy andalso ProofSetup.checkpoint_saves_enabled policy then
         (Option.map (fn context => host_heap_location (Checkpoints.share_store (HolbuildCache.cache_root ()))
-                        (local_heap_key tc context action))
+                        (local_heap_key (TheoryCache.script_inputs ()) tc context action))
            (local_heap_context dat_hash_cache toolchain_key plan keys node)
          handle e => (Base.warn ("could not find the host store's deps heap: " ^ General.exnMessage e); NONE))
       else NONE
@@ -647,9 +647,9 @@ fun commit_speculative dat_hash_cache (options : ProofSetup.build_options) proje
     TheoryCache.cache_trace ("pipeline: committed: " ^ logical)
   end
 
-fun early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy project plan toolchain_key node =
+fun early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy project plan input_key toolchain_key node =
   if List.all (TheoryActions.output_exists_for_node node) (TheoryActions.output_paths policy plan node) andalso
-     List.all Checkpoints.file_exists (Base.source_extra_output_paths plan node) then
+     Base.extra_outputs_stand plan input_key node then
     case Checkpoints.current_metadata (TheoryCache.metadata_path project node) of
         NONE => NONE
       | SOME text =>
@@ -662,8 +662,8 @@ fun early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy pr
           else NONE
   else NONE
 
-fun early_cutoff_metadata deps_key dat_hash_cache allow_timeout_discrepancy policy project plan toolchain_key node =
-  case early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy project plan toolchain_key node of
+fun early_cutoff_metadata deps_key dat_hash_cache allow_timeout_discrepancy policy project plan input_key toolchain_key node =
+  case early_cutoff_own_metadata dat_hash_cache allow_timeout_discrepancy policy project plan input_key toolchain_key node of
       NONE => NONE
     | SOME text =>
         if (case deps_key project toolchain_key plan node of
@@ -878,7 +878,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                  (Option.isSome (TheoryActions.up_to_date_metadata dat_hash_cache allow_timeout_discrepancy policy project plan
                                    input_key node) orelse
                   Option.isSome (early_cutoff_metadata ProofSetup.deps_output_key dat_hash_cache allow_timeout_discrepancy policy
-                                   project plan toolchain_key node))
+                                   project plan input_key toolchain_key node))
               then (TheoryCache.note_checked_verdict input_key HolbuildStatus.UpToDate; HolbuildStatus.UpToDate)
               else if cache_restore_allowed andalso cached_entry_fits () then HolbuildStatus.Restored
               else if #restore_only options then
@@ -900,7 +900,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
          HolbuildStatus.UpToDate)
       else
         case early_cutoff_metadata ProofSetup.deps_output_key dat_hash_cache allow_timeout_discrepancy policy project plan
-               toolchain_key node of
+               input_key toolchain_key node of
             SOME text => reuse_outputs text
           | NONE => restore_or_build ()
   in

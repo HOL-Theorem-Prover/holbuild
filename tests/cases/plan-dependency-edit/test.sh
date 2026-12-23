@@ -493,6 +493,28 @@ def aliased_source():
     p.refused({TOP: script("Top", ["Middle", "Two"])})
 
 
+def generated_inputs():
+    flags = ("--skip-checkpoints", "--generated-inputs")
+    loads_side = {"src/Tool.sml": library("Tool", "open SideML")["src/Tool.sml"]}
+    side = {"src/SideML.sml": "structure SideML = struct end\n"}
+    proof = {TOP: script("Top", ["Middle"], body="(* edited *)\n")}
+    p = Project("without-generators", side, flags=flags).start()
+    assert p.plan["generators"] == []
+    p.same(proof)
+    p.same(loads_side, [["src/SideML.sig", "src/SideML.sml"]])
+
+    # The edit makes Middle wait for Side.
+    writers = {MIDDLE: script("Middle", ["Left"], ["Tool"], extra("holbuild_extra_outputs", "MiddleML.sml")),
+               SIDE: script("Side", body=extra("holbuild_extra_outputs", "SideML.sml"))}
+    p = Project("with-generators", side | writers, flags=flags).start()
+    assert {row["theory"]: row["waits"] for row in p.plan["generators"]} == {"MiddleTheory": [], "SideTheory": []}
+    p.same(proof)
+    p.refused(loads_side)
+    del p.plan["generators"]
+    (p.dir / "slice").write_text(json.dumps(slice_for(p.plan, [dict(path=TOP, kind="modified")])))
+    run_cli(p.planner("--base-slice", p.dir / "slice"), p.root, expected=4)
+
+
 def older_plan():
     p = Project("older").start()
     del p.plan["roots"]
@@ -564,7 +586,7 @@ def random_edits(seed):
 CASES = [parents, libraries, unplanned, unmarked, unplanned_link, unplanned_unreadable, unplanned_artifacts,
          readable_edits, no_plan, dropped_input, dropped_alias, listed_files, generated_source, script_signature, source_dir,
          split_library, undecodable_path, selected_run, targets, git_dependency, overridden_dependency, aliased_source,
-         older_plan, usage,
+         older_plan, generated_inputs, usage,
          *map(policy, POLICIES), *REFUSED, *UNPLANNED_REFUSED, *map(random_edits, range(4))]
 with ThreadPoolExecutor(int(os.environ.get("HOLBUILD_TEST_JOBS", "2"))) as pool:
     runs = [pool.submit(case) for case in reversed(CASES)]

@@ -1461,6 +1461,61 @@ assert [e["type"] for e in events if e["type"].startswith("tool_cache_")] == ["t
 assert next(e for e in events if e["type"] == "verdict")["resume_kind"] == "context", events
 assert_no_dependency_outputs()
 
+# A run that records nothing starts from states made without a tool cache or scratch file.
+search_tools, other_tools, search_input, search_log = (
+    temp / name for name in ("search-tools", "other-tools", "search-input", "search-log"))
+for directory in (search_tools, other_tools):
+    directory.mkdir()
+    (directory / "facts").write_text(directory.name)
+search_input.write_text("searched goal")
+stuck = passing.replace("conj_tac >- simp[] >- simp[]", 'conj_tac >> FAIL_TAC "stuck"')
+stuck_sha = hashlib.sha256(stuck.encode()).hexdigest()
+other_edit = stuck.replace('FAIL_TAC "stuck"', 'FAIL_TAC "another edit"')
+searching = stuck.replace('FAIL_TAC "stuck"', f"""(fn goal =>
+  let
+    fun read path = let val input = TextIO.openIn path in TextIO.inputAll input before TextIO.closeIn input end
+    val out = TextIO.openOut {json.dumps(str(search_log))}
+  in
+    TextIO.output (out, read (valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR") ^ "/facts") ^ ", " ^
+                        read (valOf (OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT")));
+    TextIO.closeOut out; ALL_TAC goal
+  end) >> FAIL_TAC "searched\"""")
+with_tools = ("--tool-cache-dir", str(search_tools))
+with_scratch = ("--scratch-input", str(search_input))
+
+def saved_files(*directories):
+    return {path: (path.stat().st_ino, path.read_bytes())
+            for directory in directories for path in directory.rglob("*") if path.is_file()}
+
+def seed_session(name, *given, mark=False):
+    directory = temp / name
+    second_script.write_text(stuck)
+    session_run(second_root, second_cache, *given, expected=1, session_dir=directory, mark=mark)
+    return directory
+
+def resume_kind(directory, *given, source=other_edit, mark=False):
+    second_script.write_text(source)
+    return session_run(second_root, second_cache, *given, "--edit-base-sha", stuck_sha, expected=1,
+                       session_dir=directory, mark=mark)["resume_kind"]
+
+plain_session = seed_session("plain-session")
+saved = saved_files(plain_session, worker_cache / "checkpoint-store")
+assert resume_kind(plain_session, "--no-checkpoint-saves", *with_tools, *with_scratch,
+                   source=searching) == "failed_prefix"
+assert search_log.read_text() == "search-tools, searched goal"
+assert saved_files(plain_session, worker_cache / "checkpoint-store") == saved, "a run that saves nothing changed states"
+for given in (with_tools, with_scratch):
+    given_session = seed_session("given" + given[0], *given)
+    for later in (given, ("--tool-cache-dir", str(other_tools)), ()):
+        kind = resume_kind(given_session, "--no-checkpoint-saves", *later)
+        assert kind == "deps", (given, later, kind)
+    assert resume_kind(given_session, *given) == "failed_prefix", given
+marked_session = seed_session("marked-session", mark=True)
+for mark, directory in ((False, plain_session), (True, marked_session)):
+    kind = resume_kind(directory, *with_tools, mark=mark)
+    assert kind not in ("context", "failed_prefix"), (mark, kind)
+second_script.write_text(passing)
+
 legacy_session = temp / "legacy-session"
 legacy_seed = temp / "save-unwrapped-load"
 legacy_source = passing.replace('val _ = new_theory "Session";', f"""

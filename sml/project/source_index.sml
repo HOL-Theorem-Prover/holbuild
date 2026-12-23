@@ -60,6 +60,10 @@ structure HolbuildSourceIndex : sig
   val extra_output_root_current: HolbuildProject.package -> string -> bool
   val extra_output_root_identity: HolbuildProject.package -> string
   val extra_output_root_marker: string -> string
+  (* With --generated-inputs, the caller vouches for the generated files
+     already in the checkout. *)
+  val take_generated_inputs: unit -> unit
+  val takes_generated_inputs: unit -> bool
   val glob_match: string -> string -> bool
   val inventories_of: discovery -> package_inventory list
   val inventory_nodes: package_inventory -> source_node list
@@ -91,6 +95,7 @@ structure HolbuildSourceIndex : sig
   val skip_dir: string -> bool
   val sort_unique_strings: string list -> string list
   val source_graph_package_id: HolbuildProject.package -> string
+  val source_module: string -> (kind * string) option
   val sources_of: discovery -> t
   val unreadable_entry: string -> bool
 end =
@@ -261,16 +266,18 @@ fun make_source package package_id package_root policies generated_paths kind lo
      policy = policy}
   end
 
+fun source_artifacts artifact_root kind relative_path logical_name =
+  case kind of
+      TheoryScript => theory_artifacts artifact_root relative_path logical_name
+    | Sml => sml_artifacts artifact_root relative_path
+    | Sig => sig_artifacts artifact_root relative_path
+
 fun restore_source package package_id {kind, logical_name, source_path, relative_path} =
   let
     val artifact_root = HolbuildProject.package_artifact_root package
     val generated_paths =
       List.concat (map HolbuildProject.generator_outputs (HolbuildProject.package_generators package))
-    val artifacts =
-      case kind of
-          TheoryScript => theory_artifacts artifact_root relative_path logical_name
-        | Sml => sml_artifacts artifact_root relative_path
-        | Sig => sig_artifacts artifact_root relative_path
+    val artifacts = source_artifacts artifact_root kind relative_path logical_name
   in
     make_source (HolbuildProject.package_name package) package_id (HolbuildProject.package_root package)
       (HolbuildProject.package_action_policies package) generated_paths kind logical_name source_path relative_path artifacts
@@ -280,28 +287,21 @@ fun generated_theory_artifact file =
   has_suffix "Theory.sml" file orelse
   has_suffix "Theory.sig" file
 
+(* The kind and logical name discovery gives a source file named FILE. *)
+fun source_module file =
+  if generated_theory_artifact file then NONE
+  else if has_suffix "Script.sml" file then SOME (TheoryScript, drop_suffix "Script.sml" file ^ "Theory")
+  else if has_suffix ".sml" file then SOME (Sml, drop_suffix ".sml" file)
+  else if has_suffix ".sig" file then SOME (Sig, drop_suffix ".sig" file)
+  else NONE
+
 fun classify package package_id source_root artifact_root policies generated_paths abs_path =
-  let
-    val rel = relative_path source_root abs_path
-    val file = filename rel
+  let val rel = relative_path source_root abs_path
   in
-    if generated_theory_artifact file then NONE
-    else if has_suffix "Script.sml" file then
-      let
-        val theory = drop_suffix "Script.sml" file ^ "Theory"
-      in
-        SOME (make_source package package_id source_root policies generated_paths TheoryScript theory abs_path rel
-                            (theory_artifacts artifact_root rel theory))
-      end
-    else if has_suffix ".sml" file then
-      let val logical = drop_suffix ".sml" file
-      in SOME (make_source package package_id source_root policies generated_paths Sml logical abs_path rel
-                           (sml_artifacts artifact_root rel)) end
-    else if has_suffix ".sig" file then
-      let val logical = drop_suffix ".sig" file
-      in SOME (make_source package package_id source_root policies generated_paths Sig logical abs_path rel
-                           (sig_artifacts artifact_root rel)) end
-    else NONE
+    Option.map (fn (kind, logical) =>
+        make_source package package_id source_root policies generated_paths kind logical abs_path rel
+          (source_artifacts artifact_root kind rel logical))
+      (source_module (filename rel))
   end
 
 fun source_at package package_id rel =
@@ -629,11 +629,18 @@ fun extra_output_root_identity package =
 
 fun extra_output_root_marker root = root ^ ".source"
 
+local val taken = ref false
+in
+fun take_generated_inputs () = taken := true
+fun takes_generated_inputs () = !taken
+end
+
 (* Only holders of the project lock can empty a stale extra-output root. *)
 fun extra_output_root_current package root =
   is_dir root andalso
-  (SOME (HolbuildFileUtil.read_text (extra_output_root_marker root))
-   handle IO.Io _ => NONE) = SOME (extra_output_root_identity package)
+  (takes_generated_inputs () orelse
+   (SOME (HolbuildFileUtil.read_text (extra_output_root_marker root))
+    handle IO.Io _ => NONE) = SOME (extra_output_root_identity package))
 
 fun package_source_scan observe package =
   let

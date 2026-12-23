@@ -5,6 +5,7 @@ structure Options = HolbuildCliOptions
 structure BuildOptions = HolbuildCliBuildOptions
 structure Project = HolbuildCliProjectContext
 structure BP = HolbuildBuildPlan
+structure GeneratedInputs = HolbuildGeneratedInputs
 structure RunClient = HolbuildBuildExecRemoteClient
 structure Handoff = HolbuildTheoryHandoff
 exception Error = Options.Error
@@ -59,7 +60,8 @@ datatype build_mode =
                 run_targets : {staged : (HolbuildSourceIndex.t -> string list) option,
                                empty : HolbuildProject.t -> string -> unit} option,
                 run : HolbuildProject.t -> HolbuildBuildExecProofSetup.build_options -> BP.t -> string ->
-                      (string, string) Binarymap.dict -> BP.t option -> unit}
+                      (string, string) Binarymap.dict ->
+                      {entry_plan : BP.t option, generated : HolbuildCliMachinePlan.generated option} -> unit}
   | RemoteExec of HolbuildRemoteBuild.request
 
 fun remote_prebuild_mode url remote_only priority =
@@ -93,12 +95,9 @@ fun plan_entries (tc : HolbuildToolchain.t) components index entries =
     (fn () => HolbuildBuildPlan.plan_targets components (#holdir tc) index entries)
 
 fun run_once mode tc cli_jobs prepared
-    (flags as {dry_run, watch, force, use_cache, skip_checkpoints,
-      no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
-      proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
-      heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure, retain_debug_artifacts,
-      reachability, library_warnings, emit_output_hashes, allow_cache_timeout_discrepancy,
-      promote_preload, check_only, goal_differences, probes_may_follow}, targets) =
+    (flags as {dry_run, watch, fail_fast, proof_scope, tactic_timeout, tactic_timeout_set,
+               repl_on_failure, retain_debug_artifacts, reachability, library_warnings,
+               check_only, probes_may_follow, ...}, targets) =
   let
     val project =
       case prepared of
@@ -114,53 +113,9 @@ fun run_once mode tc cli_jobs prepared
     val _ = HolbuildBuildExecBase.show_probe_handles := probes_may_follow
     val jobs = if repl_on_failure then 1 else Project.effective_jobs project cli_jobs
     val _ = HolbuildDependencies.set_analyser_jobs jobs
-    val _ =
-      if HolbuildStatus.json_mode () andalso dry_run then
-        raise Error "--json does not support build --dry-run yet"
-      else if HolbuildStatus.json_mode () andalso trace_steps then
-        raise Error "--json does not support --trace-steps until structured proof-step trace events exist"
-      else if dry_run andalso trace_steps then
-        raise Error "--trace-steps requires build execution; remove --dry-run"
-      else if dry_run andalso repl_on_failure then
-        raise Error "--repl-on-failure requires build execution"
-      else if HolbuildStatus.json_mode () andalso repl_on_failure then
-        raise Error "--json does not support --repl-on-failure"
-      else if skip_checkpoints andalso repl_on_failure then
-        raise Error "--repl-on-failure requires checkpoints; remove --skip-checkpoints"
-      else if no_checkpoint_saves andalso repl_on_failure then
-        raise Error "--repl-on-failure starts from the checkpoints a failure saves; remove --no-checkpoint-saves"
-      else if isSome scan_failures andalso (not proof_steps orelse repl_on_failure orelse trknl) then
-        raise Error "--scan-failures requires standard-kernel proof steps without --repl-on-failure"
-      else if isSome scan_failures andalso isSome (!HolbuildBuildExecBase.tool_cache_dir) then
-        raise Error "--scan-failures cannot be combined with --tool-cache: a scan cannot write to a persistent tool cache"
-      else if not proof_steps andalso tactic_timeout_set then
-        raise Error "--tactic-timeout requires proof steps; remove --skip-proof-steps"
-      else if not proof_steps andalso Option.isSome heavy_tactic_timeout then
-        raise Error "--heavy-tactic-timeout requires proof steps; remove --skip-proof-steps"
-      else if not proof_steps andalso proof_scope = HolbuildTacticTimeoutPolicy.ProofAll then
-        raise Error "--proof-scope=all requires proof steps; remove --skip-proof-steps"
-      else if not proof_steps andalso trace_steps then
-        raise Error "--trace-steps requires proof steps; remove --skip-proof-steps"
-      else if not proof_steps andalso repl_on_failure then
-        raise Error "--repl-on-failure requires proof steps; remove --skip-proof-steps"
-      else if probes_may_follow andalso trknl then
-        raise Error "--probes-may-follow needs the standard kernel, not the tracing one"
-      else if probes_may_follow andalso not proof_steps then
-        raise Error "--probes-may-follow requires proof steps; remove --skip-proof-steps"
-      else if probes_may_follow andalso no_checkpoint_saves then
-        raise Error "--probes-may-follow saves the states it reports; remove --no-checkpoint-saves"
-      else if check_only andalso emit_output_hashes then
-        raise Error "--check-only writes no outputs to hash; remove --emit-output-hashes"
-      else if check_only andalso trknl then
-        raise Error "--check-only writes no proof traces; remove --trknl"
-      else if check_only andalso repl_on_failure then
-        raise Error "--check-only saves no checkpoints for a REPL to start from; remove --repl-on-failure"
-      else ()
-    val _ =
-      if proof_scope = HolbuildTacticTimeoutPolicy.ProofAll andalso
-         (force <> HolbuildBuildExecProofSetup.ForceAll orelse use_cache) then
-        HolbuildBuildExecBase.warn "proof-scope=all only checks actions that execute; up-to-date and cache-restored actions are not checked; use --force=full --no-cache for a full audit"
-      else ()
+    val _ = BuildOptions.validate
+      {json = HolbuildStatus.json_mode (), trknl = trknl,
+       tool_cache = isSome (!HolbuildBuildExecBase.tool_cache_dir)} flags
     fun resolve_node_timeouts index entry_plan plan =
       let
         (* CLI overrides still validate manifest timeout entries. *)
@@ -225,13 +180,15 @@ fun run_once mode tc cli_jobs prepared
         val _ =
           case mode of
               UsePlan _ =>
-                (case BP.generated_source_owners plan of
-                     [] =>
-                       Option.app (fn node =>
-                         raise Error ("machine plan cannot key theory-generated extra inputs for " ^ BP.logical_name node))
-                         (BP.generated_extra_input_consumer plan)
-                   | names => raise Error ("machine plan cannot include theories that generate SML sources: " ^
-                                           String.concatWith ", " names))
+                if HolbuildSourceIndex.takes_generated_inputs () then ()
+                else
+                  (case BP.generated_source_owners plan of
+                       [] =>
+                         Option.app (fn node =>
+                           raise Error ("machine plan cannot key theory-generated extra inputs for " ^ BP.logical_name node))
+                           (BP.generated_extra_input_consumer plan)
+                     | names => raise Error ("machine plan cannot include theories that generate SML sources: " ^
+                                             String.concatWith ", " names))
             | _ => ()
         val checkpoints = checkpoint_targets_for index targets
         val checkpoints =
@@ -552,13 +509,35 @@ fun run_once mode tc cli_jobs prepared
                          graph = HolbuildProjectGraph.resolve {project = project, resolution = resolution},
                          toolchain_key = toolchain_key, options = handoff_options, planned = planned})
                 | _ => ()
-            fun finish (({index, plan, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned), options, keys) =
+            fun finish_with generated check
+                  (({index, plan, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned), options, keys) =
               let
                 val keys = keys ()
+                val _ = check plan
                 val _ = write_handoff toolchain_key
                   (SOME {index = index, plan = plan, entry_plan = entry_plan,
                          timeouts = #node_tactic_timeouts options})
-              in fn () => run project options plan toolchain_key keys entry_plan end
+              in fn () => run project options plan toolchain_key keys {entry_plan = entry_plan, generated = generated} end
+            (* A node with a missing extra input has no key, so plan only the
+               generators that can run without it. *)
+            fun finish (planned as ({plan, ...} : HolbuildRemoteBuild.planned, _, _)) =
+              if not (HolbuildSourceIndex.takes_generated_inputs ()) then finish_with NONE ignore planned
+              else
+                let
+                  val found as {generators, ready, lacking} = GeneratedInputs.find plan
+                  fun finish_generated complete generators =
+                    finish_with (SOME {complete = complete, generators = generators})
+                      (fn part => GeneratedInputs.check {root = #root project, whole = plan, plan = part} found)
+                  val names = map BP.logical_name
+                in
+                  (* Without generators, computing the keys reports the missing file. *)
+                  if null lacking orelse null generators then finish_generated true generators planned
+                  else if null ready then
+                    raise Error ("extra inputs are missing, and no theory that writes files can run without them: " ^
+                                 String.concatWith ", " (names lacking))
+                  else finish_generated false ready
+                         (with_options (prepare_plan (names (map #node ready)) (prepared_sources ())))
+                end
             fun empty_plan empty =
               let
                 val toolchain_key = time "toolchain.key" (fn () => HolbuildToolchain.toolchain_key tc)
@@ -578,7 +557,7 @@ fun run_once mode tc cli_jobs prepared
                           toolchain_key = toolchain_key, options = handoff_options, target = target})
                        val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
                      in
-                       finish (with_plan_options (fn _ => fn _ => fn _ => timeouts)
+                       finish_with NONE ignore (with_plan_options (fn _ => fn _ => fn _ => timeouts)
                          {index = index, targets = [target], entry_plan = NONE, plan = plan,
                           toolchain_key = toolchain_key, components = NONE})
                      end
@@ -686,6 +665,9 @@ fun machine_plan_command json holdir maxheap jobs args =
                     raise Error "plan dependency deltas require --base-slice"
                   else ()
     val request = args
+    val generated_inputs = ref false
+    val args = Options.split_switches [("--generated-inputs", generated_inputs)] args
+    val _ = if !generated_inputs then HolbuildSourceIndex.take_generated_inputs () else ()
     fun parse (contexts, loads, stages) (flag, _, _) =
       let fun read f = Options.read_operand (flag ^ " requires a value") f
       in
@@ -752,11 +734,14 @@ fun machine_plan_command json holdir maxheap jobs args =
                   end
           end
         val targets = case selection of SOME selected => RunClient.run_planning_targets selected | NONE => targets
-        fun run project options plan key keys entry_plan =
-          (validate_library_targets plan;
-           (Option.app (RunClient.validate_run_selection plan) selection
-            handle HolbuildBuildExecBase.Error msg => raise Error msg);
-           write project key (SOME (options, plan, keys, entry_plan)))
+        fun run project options plan key keys {entry_plan, generated} =
+          (if getOpt (Option.map #complete generated, true) then
+             (validate_library_targets plan;
+              Option.app (RunClient.validate_run_selection plan) selection
+              handle HolbuildBuildExecBase.Error msg => raise Error msg)
+           else ();
+           write project key
+             (SOME {options = options, plan = plan, keys = keys, entry_plan = entry_plan, generated = generated}))
       in
         prebuild (UsePlan {transfer = transfer, checkpoint_targets = fn targets => targets,
                            check_only_targets = fn targets => targets, run_targets = run_targets, run = run})
