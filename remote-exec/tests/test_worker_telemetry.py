@@ -1,6 +1,7 @@
 import contextlib
 import fcntl
 import io
+import json
 import os
 import signal
 import subprocess
@@ -310,6 +311,115 @@ def test_worker_ignores_a_stale_pending_start_file(tmp_path, monkeypatch) -> Non
         assert tracker.shortfall() == "starting_charges"
     finally:
         pending.close()
+
+
+@pytest.mark.parametrize(("available_gib", "refusal"), [(30, None), (12, "starting_charges")])
+def test_final_check_memory_decision_logs_recent_jobs_after_unlock(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    available_gib: int, refusal: str | None,
+) -> None:
+    class Refused(Exception):
+        pass
+
+    tracker = telemetry_module.CheckMemory(str(host.dir))
+    host.available(available_gib * GIB)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def hold(name: str, value: int, age: int) -> None:
+        path = host.dir / name
+        path.write_text(str(value))
+        os.utime(path, (now - age,) * 2)
+        file = host.held.enter_context(path.open())
+        fcntl.flock(file, fcntl.LOCK_EX)
+
+    root = os.getpid()
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as exited:
+        assert exited.wait() == 0
+    hold(f"lease-{root:X}-0", 3 * GIB, 1)
+    hold(f"lease-{exited.pid:X}-0", 3 * GIB, 2)
+    hold(f"lease-{root:X}-1", 3 * GIB, 30)
+    hold("lease-preparation-0", 3 * GIB, 3)
+    hold("lease-invalid-0", 3 * GIB, 4)
+    hold("pending-start-no-pid", 0, 5)
+    hold("pending-start-overlap", os.getsid(root), 6)
+    hold("pending-start-old", root + 100_000, 31)
+    hold("pending-start-unreadable", root + 200_000, 7)
+
+    def tree(pid: int) -> set[int]:
+        with (host.dir / "lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return {root, root + 1} if pid == root else {pid}
+
+    def sample(pid: int) -> tuple[str, int] | None:
+        if pid == root + 200_000:
+            raise PermissionError
+        if pid in (root, root + 1, root + 100_000):
+            return "private-process-name", 256
+        return None
+
+    monkeypatch.setattr(telemetry_module, "process_tree_pids", tree)
+    monkeypatch.setattr(telemetry_module, "process_anon_kib", sample)
+
+    assert tracker.shortfall() == refusal
+    assert capsys.readouterr().err == ""
+    with pytest.raises(Refused) if refusal is not None else contextlib.nullcontext():
+        with tracker.reserve(attempt="attempt-id") as start:
+            assert start.refusal == refusal
+            assert capsys.readouterr().err == ""
+            if refusal is not None:
+                raise Refused
+            start.close()
+
+    (line,) = capsys.readouterr().err.splitlines()
+    prefix, data = line.split(" ", 1)
+    assert prefix == "holbuild-check-start-memory-v1"
+    record = json.loads(data)
+    assert sorted(record.pop("jobs"), key=lambda job: job["age_seconds"]) == [
+        {"kind": "lease", "age_seconds": 1, "charge_bytes": 3 * GIB, "anon_kib": 512},
+        {"kind": "lease", "age_seconds": 2, "charge_bytes": 3 * GIB, "anon_kib": "exited"},
+        {"kind": "pending", "age_seconds": 5, "charge_bytes": 3 * GIB, "anon_kib": "no_pid"},
+        {"kind": "pending", "age_seconds": 7, "charge_bytes": 3 * GIB, "anon_kib": "unreadable"},
+        {"kind": "pending", "age_seconds": 31, "charge_bytes": 3 * GIB, "anon_kib": 256},
+    ]
+    assert record == {
+        "attempt": "attempt-id",
+        "caller": "repeat_check",
+        "decision": refusal or "pass",
+        "available_bytes": available_gib * GIB,
+        "starting_bytes": 21 * GIB,
+    }
+
+
+def test_check_memory_yield_retries_do_not_log(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    tracker = telemetry_module.CheckMemory(str(host.dir))
+    host.available(5 * GIB)
+    retries: list[float] = []
+
+    def retry(seconds: float) -> None:
+        assert capsys.readouterr().err == ""
+        retries.append(seconds)
+        if len(retries) == 2:
+            host.available(6 * GIB)
+
+    monkeypatch.setattr(telemetry_module.SharedPreparationWait, "request_yield", lambda *_args, **_kw: True)
+    monkeypatch.setattr(time, "sleep", retry)
+    with tracker.reserve(attempt="retry-id", caller="call") as start:
+        assert start.refusal is None
+        start.close()
+
+    assert retries == [0.005, 0.005]
+    (line,) = capsys.readouterr().err.splitlines()
+    assert json.loads(line.split(" ", 1)[1]) == {
+        "attempt": "retry-id",
+        "caller": "call",
+        "decision": "pass",
+        "available_bytes": 6 * GIB,
+        "starting_bytes": 0,
+        "jobs": [],
+    }
 
 
 def test_releasing_a_pending_start_requires_an_available_admission_lock(host: Host) -> None:

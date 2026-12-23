@@ -5,6 +5,7 @@ import errno
 import fcntl
 import hashlib
 import io
+import json
 import os
 import signal
 import socket
@@ -576,7 +577,7 @@ def test_check_worker_waits_for_starting_charges_before_claiming(
 ])
 def test_check_worker_rechecks_memory_on_a_held_lease(
     host: Host, tmp_path: Path, server: Server, logs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-    mib: int, starting: bool, refusal: str | None,
+    capsys: pytest.CaptureFixture[str], mib: int, starting: bool, refusal: str | None,
 ) -> None:
     stage_release(tmp_path, server, "1.2.3")
     monkeypatch.setenv("HOLBUILD_CACHE", str(tmp_path / "cache"))
@@ -586,9 +587,10 @@ def test_check_worker_rechecks_memory_on_a_held_lease(
     args = worker_args(
         tmp_path, server, "--checks-only", "--host-workers", "16", "--cooperate-dir", str(host.dir),
     )
+    action = claim()
     run_one(
         Coordinator(server.url, "w"), args, releases(tmp_path, server),
-        Protection(None, None), claim(), Phases(),
+        Protection(None, None), action, Phases(),
     )
     reported, = map(parse_result, server.completed)
     assert logs[1].exists() == (refusal is None)
@@ -597,6 +599,13 @@ def test_check_worker_rechecks_memory_on_a_held_lease(
     else:
         assert reported.failure == "memory_refused"
         assert reported.detail == refusal
+
+    prefix = "holbuild-check-start-memory-v1 "
+    (memory_line,) = (line for line in capsys.readouterr().err.splitlines() if line.startswith(prefix))
+    record = json.loads(memory_line.removeprefix(prefix))
+    assert (record["attempt"], record["caller"], record["decision"]) == (
+        action.attempt_token, "repeat_check", refusal or "pass",
+    )
 
 
 def test_eight_check_workers_start_only_four_actions_under_memory_pressure(

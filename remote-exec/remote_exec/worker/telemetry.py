@@ -1,5 +1,6 @@
 import contextlib
 import fcntl
+import json
 import os
 import re
 import signal
@@ -12,10 +13,10 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Literal
 
 from remote_exec.formats import PHASE_FIELDS, sanitize_detail
-from remote_exec.memory_shadow import DEFAULT_CHARGE_MIB, STARTUP_SECONDS, start_memory_decision
+from remote_exec.memory_shadow import DEFAULT_CHARGE_MIB, STARTUP_SECONDS, MemoryDecision, start_memory_decision
 
 from . import lifecycle
 
@@ -72,7 +73,7 @@ class HostMemory:
         charges = list(_held_charges(directory.glob("lease-*")))
         return replace(
             self, budget=budget, reserved=sum(charge.bytes for charge in charges),
-            starting=_starting_bytes(charges),
+            starting=sum(charge.bytes for charge in _starting_charges(charges)),
             leases=len(charges),
             preparation=next((charge for charge in charges if charge.path.name.startswith(PREPARATION_LEASE_PREFIX)), None),
         )
@@ -118,9 +119,13 @@ class _HeldCharge:
     age: float
 
 
+def _lease_pid(name: str) -> int:
+    return int(name.split("-")[1], 16)
+
+
 def lease_session(name: str) -> int | None:
     with contextlib.suppress(ProcessLookupError, ValueError, OverflowError):
-        return os.getsid(int(name.split("-")[1], 16))
+        return os.getsid(_lease_pid(name))
     return None
 
 
@@ -139,8 +144,8 @@ def _held_charges(paths: Iterator[Path]) -> Iterator[_HeldCharge]:
         yield _HeldCharge(path, int(file.read()), time.time() - os.fstat(file.fileno()).st_mtime)
 
 
-def _starting_bytes(charges: list[_HeldCharge]) -> int:
-    return sum(charge.bytes for charge in charges if charge.age < STARTUP_SECONDS)
+def _starting_charges(charges: list[_HeldCharge]) -> Iterator[_HeldCharge]:
+    return (charge for charge in charges if charge.age < STARTUP_SECONDS)
 
 
 @contextlib.contextmanager
@@ -282,6 +287,47 @@ def legacy_preparation_wait(version: str, cooperate_dir: str | None, drain: life
         yield
 
 
+_CheckCaller = Literal["repeat_check", "call"]
+_StartingKind = Literal["lease", "pending"]
+
+
+@dataclass(frozen=True)
+class _StartingJob:
+    kind: _StartingKind
+    pid: int
+    age: float
+    charge_bytes: int
+
+
+@dataclass(frozen=True)
+class _StartingMemory:
+    kind: _StartingKind
+    age_seconds: float
+    charge_bytes: int
+    anon_kib: int | Literal["no_pid", "exited", "unreadable"]
+
+
+@dataclass(frozen=True)
+class _CheckAdmission:
+    decision: MemoryDecision
+    available_bytes: int | None
+    starting_bytes: int
+
+    @property
+    def refusal(self) -> str | None:
+        return None if self.decision == "pass" else self.decision
+
+
+@dataclass(frozen=True)
+class _CheckStartMemory:
+    attempt: str
+    caller: _CheckCaller
+    decision: MemoryDecision
+    available_bytes: int | None
+    starting_bytes: int
+    jobs: list[_StartingMemory]
+
+
 class CheckMemory:
     def __init__(self, directory: str) -> None:
         self.directory = Path(directory)
@@ -305,45 +351,59 @@ class CheckMemory:
             finally:
                 Path(name).unlink(missing_ok=True)
 
-    def _shortfall(self, memory: HostMemory) -> str | None:
+    def _decide(self, jobs: list[_StartingJob] | None = None) -> _CheckAdmission:
+        memory = HostMemory.read(None)
         leases = list(_held_charges(self.directory.glob("lease-*")))
         sessions = {lease_session(lease.path.name) for lease in leases}
-        starting = _starting_bytes(leases)
+        starting = 0
+        for lease in _starting_charges(leases):
+            starting += lease.bytes
+            if jobs is not None and not lease.path.name.startswith(PREPARATION_LEASE_PREFIX):
+                with contextlib.suppress(ValueError):
+                    jobs.append(_StartingJob("lease", _lease_pid(lease.path.name), lease.age, lease.bytes))
+        pending_charge = DEFAULT_CHARGE_MIB * MIB
         for path, file in _locked_files(self.directory.glob("pending-start-*")):
             session = int(file.read())
             if session in sessions:
                 path.unlink()
             else:
-                starting += DEFAULT_CHARGE_MIB * MIB
-        decision = start_memory_decision(memory.available, starting)
-        return None if decision == "pass" else decision
+                starting += pending_charge
+                if jobs is not None:
+                    with contextlib.suppress(OSError):
+                        age = time.time() - os.fstat(file.fileno()).st_mtime
+                        jobs.append(_StartingJob("pending", session, age, pending_charge))
+        return _CheckAdmission(start_memory_decision(memory.available, starting), memory.available, starting)
 
     def shortfall(self) -> str | None:
         with _directory_lock(self.directory):
-            return self._shortfall(HostMemory.read(None))
+            return self._decide().refusal
 
     @contextlib.contextmanager
-    def reserve(self) -> Iterator["PendingStart"]:
+    def reserve(
+        self, *, attempt: str | None = None, caller: _CheckCaller = "repeat_check",
+    ) -> Iterator["PendingStart"]:
         with SharedPreparationWait() as foreground:
             while True:
-                with _directory_lock(self.directory):
-                    preparing = foreground.running()
-                    memory = HostMemory.read(None)
-                    start = PendingStart(memory.available, self._shortfall(memory))
-                    if start.refusal is None or not foreground.request_yield(observed=preparing):
-                        try:
-                            if start.refusal is None:
-                                descriptor, name = tempfile.mkstemp(prefix="pending-start-", dir=self.directory)
-                                start.path = Path(name)
-                                start.file = os.fdopen(descriptor, "w")
-                                fcntl.flock(start.file, fcntl.LOCK_EX)
-                                start.file.write("0")
-                                start.file.flush()
-                            yield start
-                        except BaseException:
-                            start.close()
-                            raise
-                        return
+                jobs: list[_StartingJob] = []
+                final: _CheckAdmission | None = None
+                try:
+                    with _directory_lock(self.directory):
+                        preparing = foreground.running()
+                        admission = self._decide(jobs if attempt is not None else None)
+                        start = PendingStart(admission.available_bytes, admission.refusal)
+                        if start.refusal is None or not foreground.request_yield(observed=preparing):
+                            final = admission
+                            try:
+                                if start.refusal is None:
+                                    start.hold(self.directory)
+                                yield start
+                            except BaseException:
+                                start.close()
+                                raise
+                            return
+                finally:
+                    if final is not None and attempt is not None:
+                        _log_check_start_memory(attempt, caller, final, jobs)
                 time.sleep(PREPARATION_POLL_SECONDS)
 
 
@@ -353,6 +413,14 @@ class PendingStart:
     refusal: str | None
     file: IO[str] | None = None
     path: Path | None = None
+
+    def hold(self, directory: Path) -> None:
+        descriptor, name = tempfile.mkstemp(prefix="pending-start-", dir=directory)
+        self.path = Path(name)
+        self.file = os.fdopen(descriptor, "w")
+        fcntl.flock(self.file, fcntl.LOCK_EX)
+        self.file.write("0")
+        self.file.flush()
 
     def close(self) -> None:
         if self.file is not None and self.path is not None:
@@ -645,6 +713,39 @@ def sum_anon_kib(
         if largest is None or anon_kib > largest[2]:
             largest = (comm, pid, anon_kib)
     return total, largest
+
+
+def _starting_anon_kib(pid: int) -> int | Literal["no_pid", "exited", "unreadable"]:
+    if pid == 0:
+        return "no_pid"
+    try:
+        pids = process_tree_pids(pid)
+        samples = {child: process_anon_kib(child) for child in pids}
+        if samples[pid] is None and proc_stat_fields(f"/proc/{pid}/stat")[0] in (b"Z", b"X"):
+            return "exited"
+        if None not in samples.values():
+            return sum_anon_kib(pids, samples.__getitem__)[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return "exited"
+    except (OSError, ValueError, IndexError):
+        pass
+    return "unreadable"
+
+
+def _log_check_start_memory(
+    attempt: str, caller: _CheckCaller, admission: _CheckAdmission, jobs: list[_StartingJob],
+) -> None:
+    record = _CheckStartMemory(
+        attempt,
+        caller,
+        admission.decision,
+        admission.available_bytes,
+        admission.starting_bytes,
+        [_StartingMemory(job.kind, round(job.age, 3), job.charge_bytes, _starting_anon_kib(job.pid)) for job in jobs],
+    )
+    line = "holbuild-check-start-memory-v1 " + json.dumps(record, default=vars, separators=(",", ":")) + "\n"
+    with contextlib.suppress(OSError):
+        sys.stderr.write(line)
 
 
 def open_active_action_log(cache: str, pids: set[int]) -> int | None:
