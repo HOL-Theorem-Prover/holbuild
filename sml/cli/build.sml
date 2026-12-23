@@ -5,6 +5,7 @@ structure Options = HolbuildCliOptions
 structure BuildOptions = HolbuildCliBuildOptions
 structure Project = HolbuildCliProjectContext
 structure BP = HolbuildBuildPlan
+structure GeneratedInputs = HolbuildGeneratedInputs
 structure RunClient = HolbuildBuildExecRemoteClient
 structure Handoff = HolbuildTheoryHandoff
 exception Error = Options.Error
@@ -99,15 +100,14 @@ fun run_once mode tc cli_jobs prepared
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure, retain_debug_artifacts,
       reachability, library_warnings, emit_output_hashes, allow_cache_timeout_discrepancy,
-      promote_preload, check_only, goal_differences, probes_may_follow, late_targets}, targets) =
+      promote_preload, check_only, goal_differences, probes_may_follow}, targets) =
   let
     val project =
       case prepared of
           SOME {project, index = _, components = _} => project
         | NONE => time "project.discover" Project.load
     val resolution = Project.resolution_for_toolchain tc
-    (* A record is found by the targets asked for, without the late ones. *)
-    val saves_plan_record = null late_targets andalso (case mode of UsePlan _ => false | _ => true)
+    val saves_plan_record = case mode of UsePlan _ => false | _ => true
     val trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)
     val {skip_checkpoints, proof_steps, options = build_options} =
       BuildOptions.plan_options
@@ -174,12 +174,11 @@ fun run_once mode tc cli_jobs prepared
         else HolbuildTacticTimeoutPolicy.replace_timeouts
                (default_node_timeouts proof_scope project index entry_plan plan) node_local
       end
-    fun build_options_with_timeouts already_ran force_targets checkpoint_targets check_only_targets node_tactic_timeouts =
-      build_options {force_targets = force_targets, already_ran = already_ran, checkpoint_targets = checkpoint_targets,
+    fun build_options_with_timeouts force_targets checkpoint_targets check_only_targets node_tactic_timeouts =
+      build_options {force_targets = force_targets, checkpoint_targets = checkpoint_targets,
                      check_only_targets = check_only_targets, node_tactic_timeouts = node_tactic_timeouts}
-    fun build_options_for already_ran index entry_plan plan targets checkpoints check_only_targets =
-      build_options_with_timeouts already_ran targets checkpoints check_only_targets
-        (resolve_node_timeouts index entry_plan plan)
+    fun build_options_for index entry_plan plan targets checkpoints check_only_targets =
+      build_options_with_timeouts targets checkpoints check_only_targets (resolve_node_timeouts index entry_plan plan)
     val prepared_stale = ref false
     fun reset_extra_output_roots () =
       if Project.reset_extra_output_roots resolution project then prepared_stale := true else ()
@@ -194,9 +193,8 @@ fun run_once mode tc cli_jobs prepared
       if proof_steps then explicit_entry_plan project index make_plan else NONE
     fun prepare_plan targets {index, components} =
       let
-        val late = List.filter (Project.discovered resolution project index) late_targets
         val {targets, plan} =
-          Project.prepare_targets resolution components (#holdir tc) project index (targets @ late)
+          Project.prepare_targets resolution components (#holdir tc) project index targets
           handle error as HolbuildSourceIndex.Error msg =>
             (case mode of UsePlan _ => raise Error msg | _ => raise error)
         val entry_plan = entry_plan index (plan_entries tc components index)
@@ -229,7 +227,7 @@ fun run_once mode tc cli_jobs prepared
         val _ =
           case mode of
               UsePlan _ =>
-                if !HolbuildSourceIndex.generated_inputs then ()
+                if HolbuildSourceIndex.takes_generated_inputs () then ()
                 else
                   (case BP.generated_source_owners plan of
                        [] =>
@@ -247,7 +245,7 @@ fun run_once mode tc cli_jobs prepared
           case mode of UsePlan {check_only_targets, ...} => check_only_targets checked | _ => checked
         val options =
           time "build.options"
-            (fn () => build_options_with_timeouts (Binaryset.empty String.compare) targets checkpoints checked
+            (fn () => build_options_with_timeouts targets checkpoints checked
                         (timeouts index entry_plan plan))
         val known = ref NONE
         fun keys () =
@@ -278,9 +276,9 @@ fun run_once mode tc cli_jobs prepared
       else ()
     fun after_success plan =
       if library_warnings then HolbuildCliLibraryWarnings.run tc project plan else ()
-    fun stale_input_owner ({plan, toolchain_key, ...} : HolbuildRemoteBuild.planned, options, keys) =
+    fun stale_source_owner ({plan, toolchain_key, ...} : HolbuildRemoteBuild.planned, options, keys) =
       let
-        val owners = HolbuildBuildPlan.generated_input_owner_nodes plan
+        val owners = HolbuildBuildPlan.generated_source_owner_nodes plan
         fun outputs_exist owner =
           List.all (fn declaration => OS.FileSys.access (HolbuildBuildPlan.extra_output_path owner declaration, []))
             (#extra_outputs (HolbuildBuildPlan.dependencies plan owner))
@@ -322,7 +320,7 @@ fun run_once mode tc cli_jobs prepared
             | (_, HolbuildManifestUtil.ConflictingRead path) =>
                 HolbuildPlanRecord.Fallback ("read different versions of " ^ path)
             | _ =>
-              if after_owners then HolbuildPlanRecord.Fallback "theories that write files planning reads ran"
+              if after_owners then HolbuildPlanRecord.Fallback "theories that write SML sources ran"
               else time "plan.record" (fn () =>
                      HolbuildPlanRecord.restore
                        {dir = record_dir, graph = graph, tc = tc, fingerprint = fingerprint, start_ns = start_ns,
@@ -379,10 +377,10 @@ fun run_once mode tc cli_jobs prepared
                 in (prepare (), members, runs) end
               else (initial, members, 0)
             fun record_plan () =
-              case stale_input_owner planned of
+              case stale_source_owner planned of
                   SOME owner =>
                     say ("plan record not written: " ^ HolbuildBuildPlan.logical_name owner ^
-                         " writes files planning reads and is not up to date")
+                         " writes SML sources and is not up to date")
               | NONE =>
                   write plan_runs (context {members = members,
                                   dirs = HolbuildPlanRecord.watched_dirs graph dirs,
@@ -406,10 +404,10 @@ fun run_once mode tc cli_jobs prepared
                             toolchain_key = toolchain_key, components = NONE}
             val keys = #3 planned ()
             val _ =
-              case stale_input_owner planned of
+              case stale_source_owner planned of
                   SOME owner =>
                     raise HolbuildPlanRecord.Fall (HolbuildBuildPlan.logical_name owner ^
-                                                   " writes files planning reads and is not up to date")
+                                                   " writes SML sources and is not up to date")
                 | NONE => ()
             val _ = if generator_ran () then raise HolbuildPlanRecord.Fall "a generator ran" else ()
             val changed_keys = HolbuildPlanRecord.changed_keys record index plan keys
@@ -458,33 +456,25 @@ fun run_once mode tc cli_jobs prepared
     fun plan_build_with defer_write =
       with_unreachable_warning (if use_prepared then with_options (prepare_plan targets (prepared_sources ()))
                                 else plan_with_record defer_write false)
-    fun plan_after_input_owners defer_write build_owners initial =
+    fun plan_after_source_owners defer_write build_owners
+          (initial as ({index, entry_plan, plan, components, toolchain_key, ...} : HolbuildRemoteBuild.planned,
+                       options : HolbuildBuildExecProofSetup.build_options, _)) =
       let
-        fun view ({components, index, plan, ...} : HolbuildRemoteBuild.planned, _, _) =
-          {components = components, index = index, plan = plan}
-        fun keys_of ({toolchain_key, ...} : HolbuildRemoteBuild.planned, options, _) part =
-          HolbuildRemoteBuild.build_input_keys tc project options part toolchain_key
-        fun build ({index, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned,
-                   options : HolbuildBuildExecProofSetup.build_options, _) round keys already_ran =
-          build_owners (build_options_for already_ran index entry_plan round
-                          (#force_targets options) (#checkpoint_targets options) [],
-                        round, toolchain_key, keys)
-        fun replan () =
-          with_unreachable_warning
+        fun build_owner owner_plan =
+          build_owners (build_options_for index entry_plan owner_plan [] (#checkpoint_targets options) [],
+                        owner_plan, toolchain_key)
+        val rebuilt =
+          case components of
+              SOME components => Project.build_generated_source_owners build_owner components (#holdir tc) index plan
+            | NONE => false
+        val actual =
+          if rebuilt then with_unreachable_warning
             (if use_prepared then with_options (prepare_plan targets (Project.prepare_source_index "build" resolution project))
              else plan_with_record defer_write true)
-        val (actual as (planned as {plan, ...}, options, keys), already_ran, rebuilt) =
-          Project.build_generated_input_owners project (#holdir tc)
-            {view = view, plan_keys = fn (_, _, keys) => keys (), keys_of = keys_of, build = build, replan = replan}
-            initial
-        val options =
-          if rebuilt then
-            build_options_with_timeouts (already_ran plan (keys ())) (#force_targets options)
-              (#checkpoint_targets options) (#check_only_targets options) (#node_tactic_timeouts options)
-          else options
+          else initial
       in
         deny_unreachable actual;
-        ((planned, options, keys), rebuilt)
+        (actual, rebuilt)
       end
     fun describe_dry_run () =
       let
@@ -513,14 +503,14 @@ fun run_once mode tc cli_jobs prepared
         val theory_plan = HolbuildBuildPlan.plan_targets components (#holdir tc) index [logical]
         val entry_plan = entry_plan index (HolbuildBuildPlan.plan_targets components (#holdir tc) index)
       in
-        execute (build_options_for (#already_ran build_options) index entry_plan theory_plan targets
-                   (#checkpoint_targets build_options) (#check_only_targets build_options)) theory_plan toolchain_key
+        execute (build_options_for index entry_plan theory_plan targets (#checkpoint_targets build_options)
+                   (#check_only_targets build_options)) theory_plan toolchain_key
       end
     fun execute_build before_execute () =
       let
         val initial as ({plan, ...}, _, _) = plan_build_with false
         val (({plan = actual, toolchain_key = actual_key, ...}, actual_options, actual_keys), _) =
-          plan_after_input_owners false (fn (options, plan, key, keys) => execute_local options plan key keys) initial
+          plan_after_source_owners false (fn (options, plan, key) => execute options plan key) initial
           handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
         val _ = HolbuildCommandSummary.observe_plan project actual
         val keys = actual_keys ()
@@ -574,23 +564,26 @@ fun run_once mode tc cli_jobs prepared
                   (SOME {index = index, plan = plan, entry_plan = entry_plan,
                          timeouts = #node_tactic_timeouts options})
               in fn () => run project options plan toolchain_key keys {entry_plan = entry_plan, generated = generated} end
+            (* A node with a missing extra input has no key, so plan only the
+               generators that can run without it. *)
             fun finish (planned as ({plan, ...} : HolbuildRemoteBuild.planned, _, _)) =
-              if not (!HolbuildSourceIndex.generated_inputs) then finish_with NONE planned
+              if not (HolbuildSourceIndex.takes_generated_inputs ()) then finish_with NONE planned
               else
                 let
-                  val {generators, missing} = BP.generators plan
+                  val found as {generators, ready, lacking} = GeneratedInputs.find plan
+                  fun generated complete generators =
+                    SOME {complete = complete, generators = generators,
+                          check = fn part => GeneratedInputs.check {root = #root project, whole = plan, plan = part} found}
                   val names = map BP.logical_name
-                  val ready = BP.unblocked_generators generators missing
-                  fun is_ready owner = List.exists (fn {node, ...} => BP.key node = BP.key owner) ready
                 in
-                  (* The reader of an extra input not written yet has no key, so plan only the
-                     theories that can write it. *)
-                  if null missing then finish_with (SOME {complete = true, generators = generators}) planned
-                  else if List.exists is_ready missing then
-                    finish_with (SOME {complete = false, generators = ready})
-                      (with_options (prepare_plan (names (map #node ready)) (prepared_sources ())))
-                  else raise Error ("theories wait for each other's generated extra inputs: " ^
-                                    String.concatWith ", " (names missing))
+                  if null ready then GeneratedInputs.check_lacking {root = #root project, plan = plan} found else ();
+                  (* Without generators, computing the keys reports the missing file. *)
+                  if null lacking orelse null generators then finish_with (generated true generators) planned
+                  else if null ready then
+                    raise Error ("extra inputs are missing, and no theory that writes files can run without them: " ^
+                                 String.concatWith ", " (names lacking))
+                  else finish_with (generated false ready)
+                         (with_options (prepare_plan (names (map #node ready)) (prepared_sources ())))
                 end
             fun empty_plan empty =
               let
@@ -660,7 +653,7 @@ fun run_once mode tc cli_jobs prepared
                  planning_ahead = planning_ahead, plan_dropped = plan_dropped, pending_plan_write = pending_plan_write,
                  last_plan_record = last_plan_record, last_checkout = last_checkout,
                  plan_build_with = plan_build_with,
-                 plan_after_input_owners = plan_after_input_owners, build_theory_locally = build_theory_locally,
+                 plan_after_source_owners = plan_after_source_owners, build_theory_locally = build_theory_locally,
                  write_pending_plan = write_pending_plan, execute_build = execute_build, after_success = after_success} remote))
   end
 
@@ -682,7 +675,7 @@ fun edit_options (flags as {proof_scope, tactic_timeout, tactic_timeout_set, che
     val timeout = if tactic_timeout_set then tactic_timeout else default_tactic_timeout project
   in
     options
-      {force_targets = root_names, already_ran = Binaryset.empty String.compare, checkpoint_targets = root_names,
+      {force_targets = root_names, checkpoint_targets = root_names,
        check_only_targets = if check_only then root_names else [],
        node_tactic_timeouts = if proof_steps then HolbuildTacticTimeoutPolicy.plan_timeouts proof_scope project plan timeout
                               else HolbuildTacticTimeoutPolicy.no_timeouts}
@@ -719,7 +712,9 @@ fun machine_plan_command json holdir maxheap jobs args =
                     raise Error "plan dependency deltas require --base-slice"
                   else ()
     val request = args
-    val args = Options.split_switches [("--generated-inputs", HolbuildSourceIndex.generated_inputs)] args
+    val generated_inputs = ref false
+    val args = Options.split_switches [("--generated-inputs", generated_inputs)] args
+    val _ = if !generated_inputs then HolbuildSourceIndex.take_generated_inputs () else ()
     fun parse (contexts, loads, stages) (flag, _, _) =
       let fun read f = Options.read_operand (flag ^ " requires a value") f
       in
@@ -1022,8 +1017,7 @@ fun default_build_input_keys tc project index components plan =
         (default_node_timeouts HolbuildTacticTimeoutPolicy.ProofRoot project index entry_plan plan)
         (HolbuildTacticTimeoutPolicy.theory_timeouts project index plan)
     val options = BuildOptions.execution_defaults
-      {proof_steps = true, already_ran = Binaryset.empty String.compare,
-       node_tactic_timeouts = node_tactic_timeouts, trknl = trknl}
+      {proof_steps = true, node_tactic_timeouts = node_tactic_timeouts, trknl = trknl}
   in
     HolbuildBuildPlan.input_keys (HolbuildBuildExecTheoryActions.build_config_lines_for_node options project)
       action_toolchain_key plan

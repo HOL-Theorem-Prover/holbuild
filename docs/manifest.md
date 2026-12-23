@@ -224,8 +224,6 @@ removes them with `holbuild clean`.
 - The contents must be the same each time the script runs. Put times and other
   things that vary in the log, by printing them.
 - Two theories can't write the same file.
-- If a script stops declaring a file, the next build of its theory deletes the file,
-  before other theories read it.
 - When such a script has to run, it runs from the start, since a saved HOL state
   doesn't include files.
 - If the theory belongs to a dependency, the files go to
@@ -239,13 +237,6 @@ a module must name the theory that writes it:
 [actions.UseLib]
 deps = ["GenTheory"]
 ```
-
-A theory can also read such a file as one of its `extra_deps`. If the build includes
-the theory that writes it, that one runs first, so that the reader gets the new file
-and not an old copy. It doesn't run a second time in the same build, even with
-`--force` or `always_reexecute`, unless something it reads has changed. If two
-theories read each other's files, holbuild runs them in turn until the files stop
-changing, and fails if they don't.
 
 ## Generated sources
 

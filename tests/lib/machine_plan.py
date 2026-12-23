@@ -163,7 +163,7 @@ def slice_for(base, changes, sources=()):
                 if guard["path"] in changed or guard["reason"] == "source_alias_changed"],
         entry_sources=[row for row in base["entry_sources"] if row["file"]["path"] in changed],
         split_libraries=base["split_libraries"], sources=list(sources),
-        **({"roots": base["roots"]} if "roots" in base else {}),
+        **{name: base[name] for name in ("roots", "generators") if name in base},
     )
 
 

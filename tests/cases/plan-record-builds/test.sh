@@ -204,12 +204,12 @@ SML
   require_a_plan "$tmpdir/ordinary-plan.json"
   sleep 1.1
   expect_build "full (no plan record" "$p" "$tmpdir/generated1.log"
-  require_grep "plan record not written: GenTheory writes files planning reads and is not up to date" "$tmpdir/generated1.log"
-  require_grep "holbuild: plan: full (theories that write files planning reads ran)" "$tmpdir/generated1.log"
+  require_grep "plan record not written: GenTheory writes SML sources and is not up to date" "$tmpdir/generated1.log"
+  require_grep "holbuild: plan: full (theories that write SML sources ran)" "$tmpdir/generated1.log"
   require_grep "UseLib built" "$tmpdir/generated1.log"
   require_file "$p/src/GenML.sml"
   expect_build "from record" "$p" "$tmpdir/generated2.log"
-  require_no_grep "theories that write files planning reads ran" "$tmpdir/generated2.log"
+  require_no_grep "theories that write SML sources ran" "$tmpdir/generated2.log"
   reject_machine_plan "$p" "$rejected"
   require_no_grep "holbuild: plan: full" "$tmpdir/machine-plan.log"
   # An edit to the writer plans in full, runs it first, and records the
@@ -217,8 +217,8 @@ SML
   sed -i 's/x = 42/x = 43/' "$p/src/GenScript.sml"
   reject_machine_plan "$p" "$rejected" ATheory UseTheory
   require_grep "x = 42" "$p/src/GenML.sml"
-  expect_build "full (GenTheory writes files planning reads and is not up to date)" "$p" "$tmpdir/generated3.log"
-  require_grep "holbuild: plan: full (theories that write files planning reads ran)" "$tmpdir/generated3.log"
+  expect_build "full (GenTheory writes SML sources and is not up to date)" "$p" "$tmpdir/generated3.log"
+  require_grep "holbuild: plan: full (theories that write SML sources ran)" "$tmpdir/generated3.log"
   require_grep "x = 43" "$p/src/GenML.sml"
   require_grep "UseLib built" "$tmpdir/generated3.log"
   expect_build "from record" "$p" "$tmpdir/generated4.log"

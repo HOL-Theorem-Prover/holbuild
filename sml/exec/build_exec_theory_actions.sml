@@ -2794,7 +2794,7 @@ fun theory_parent_hashes_match dat_hash_cache plan node metadata_text =
 
 fun up_to_date_metadata dat_hash_cache allow_timeout_discrepancy checkpoint_policy project plan input_key node =
   if List.all (output_exists_for_node node) (output_paths checkpoint_policy plan node) andalso
-     List.all Storage.file_exists (Base.source_extra_output_paths plan node) andalso
+     Base.extra_outputs_stand plan input_key node andalso
      sml_like_manifests_current plan node then
     case Storage.current_metadata (TheoryCache.metadata_path project node) of
         SOME text =>
@@ -2836,18 +2836,12 @@ fun root_package_node project node =
 fun force_target_node targets node =
   List.exists (fn target => target = HolbuildBuildPlan.logical_name node) targets
 
-fun already_ran (options : ProofSetup.build_options) node =
-  Binaryset.member (#already_ran options, HolbuildBuildPlan.key node)
-
-fun force_node (options as {force, force_targets, ...} : ProofSetup.build_options) project node =
-  not (already_ran options node) andalso
-  (case force of
-       ProofSetup.ForceNone => false
-     | ProofSetup.ForceTargets => force_target_node force_targets node
-     | ProofSetup.ForceProject => root_package_node project node
-     | ProofSetup.ForceAll => true)
-
-fun always_reexecute options node = Base.always_reexecute node andalso not (already_ran options node)
+fun force_node ({force, force_targets, ...} : ProofSetup.build_options) project node =
+  case force of
+      ProofSetup.ForceNone => false
+    | ProofSetup.ForceTargets => force_target_node force_targets node
+    | ProofSetup.ForceProject => root_package_node project node
+    | ProofSetup.ForceAll => true
 
 fun effective_tactic_timeout proof_steps node_timeout =
   if proof_steps then node_timeout else NONE
@@ -2913,7 +2907,7 @@ fun checkpoint_policy_for_node (options as {skip_checkpoints, no_checkpoint_save
                       tactic_timeout = timeout,
                       heavy_tactic_timeout = heavy_budget heavy_tactic_timeout timeout,
                       scan_failures = #scan_failures options,
-                      trace_steps = proof_steps andalso trace_steps andalso not (already_ran options node),
+                      trace_steps = proof_steps andalso trace_steps,
                       repl_on_failure = repl_on_failure,
                       trknl = trknl,
                       promote_preload = promote_preload,

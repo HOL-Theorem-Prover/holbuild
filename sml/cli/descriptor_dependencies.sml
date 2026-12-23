@@ -128,7 +128,7 @@ struct
               (* The file in place can differ from the cache's. *)
               fun installed (name, hash) =
                 ("extra " ^ name,
-                 if !HolbuildSourceIndex.generated_inputs then HolbuildHash.file_sha256 (extra name) else hash)
+                 if HolbuildSourceIndex.takes_generated_inputs () then HolbuildHash.file_sha256 (extra name) else hash)
             in digest [] (doubled roles @ map installed extra_hashes) end
         in restore () handle e => (clean (); raise e) end
       fun restore_entry ({keys, source_file, timeout, library, theory, ...} : PlanDeps.entry) =

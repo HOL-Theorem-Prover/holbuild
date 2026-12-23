@@ -60,8 +60,10 @@ structure HolbuildSourceIndex : sig
   val extra_output_root_current: HolbuildProject.package -> string -> bool
   val extra_output_root_identity: HolbuildProject.package -> string
   val extra_output_root_marker: string -> string
-  (* The caller vouches for the generated files already in the checkout. *)
-  val generated_inputs: bool ref
+  (* With --generated-inputs, the caller vouches for the generated files
+     already in the checkout. *)
+  val take_generated_inputs: unit -> unit
+  val takes_generated_inputs: unit -> bool
   val glob_match: string -> string -> bool
   val inventories_of: discovery -> package_inventory list
   val inventory_nodes: package_inventory -> source_node list
@@ -627,12 +629,16 @@ fun extra_output_root_identity package =
 
 fun extra_output_root_marker root = root ^ ".source"
 
-val generated_inputs = ref false
+local val taken = ref false
+in
+fun take_generated_inputs () = taken := true
+fun takes_generated_inputs () = !taken
+end
 
 (* Only holders of the project lock can empty a stale extra-output root. *)
 fun extra_output_root_current package root =
   is_dir root andalso
-  (!generated_inputs orelse
+  (takes_generated_inputs () orelse
    (SOME (HolbuildFileUtil.read_text (extra_output_root_marker root))
     handle IO.Io _ => NONE) = SOME (extra_output_root_identity package))
 

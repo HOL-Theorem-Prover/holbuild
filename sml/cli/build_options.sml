@@ -158,8 +158,7 @@ fun parse_flags build args =
       reachability = !reachability, library_warnings = !library_warnings, emit_output_hashes = !emit_output_hashes,
       allow_cache_timeout_discrepancy = !allow_cache_timeout_discrepancy,
       promote_preload = false, check_only = !check_only,
-      goal_differences = !goal_differences, probes_may_follow = !probes_may_follow,
-      late_targets = [] : string list}, targets)
+      goal_differences = !goal_differences, probes_may_follow = !probes_may_follow}, targets)
   end
 
 val split_flags = parse_flags false
@@ -167,8 +166,7 @@ val split_build_flags = parse_flags true
 
 (* All prebuilds reuse entries without proof steps. Check moves large preloads out of
    the counted heap without keeping the checkpoints that session and heap commands use. *)
-(* LATE_TARGETS can't be found until a generator writes them. *)
-fun prebuild_request {for_check, late_targets} targets =
+fun prebuild_request {for_check} targets =
   ({dry_run = false, watch = false, force = ProofSetup.ForceNone,
     use_cache = true,
     skip_checkpoints = for_check, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
@@ -178,12 +176,12 @@ fun prebuild_request {for_check, late_targets} targets =
     trace_steps = false, repl_on_failure = false, retain_debug_artifacts = false,
     reachability = IgnoreUnreachable, library_warnings = false, emit_output_hashes = false,
     allow_cache_timeout_discrepancy = false, promote_preload = for_check, check_only = false,
-    goal_differences = false, probes_may_follow = false, late_targets = late_targets},
+    goal_differences = false, probes_may_follow = false},
    targets)
 
-fun execution_defaults {proof_steps, already_ran, node_tactic_timeouts, trknl} =
+fun execution_defaults {proof_steps, node_tactic_timeouts, trknl} =
   {use_cache = true, force = ProofSetup.ForceNone,
-   force_targets = [], already_ran = already_ran, checkpoint_targets = [], check_only_targets = [],
+   force_targets = [], checkpoint_targets = [], check_only_targets = [],
    skip_checkpoints = false, no_checkpoint_saves = false, checkpoint_seconds = ProofSetup.default_checkpoint_seconds,
    proof_steps = proof_steps, proof_scope = HolbuildTacticTimeoutPolicy.ProofRoot,
    node_tactic_timeouts = node_tactic_timeouts, heavy_tactic_timeout = NONE, scan_failures = NONE,
@@ -198,7 +196,7 @@ fun plan_options {trknl, restore_only}
     {dry_run = _, watch = _, force, use_cache, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, fail_fast,
      all_checkpoints, proof_steps, proof_scope, tactic_timeout = _, tactic_timeout_set, heavy_tactic_timeout, scan_failures,
      trace_steps, repl_on_failure, retain_debug_artifacts = _, reachability = _, library_warnings = _, emit_output_hashes,
-     allow_cache_timeout_discrepancy, promote_preload, check_only = _, goal_differences, probes_may_follow, late_targets = _} =
+     allow_cache_timeout_discrepancy, promote_preload, check_only = _, goal_differences, probes_may_follow} =
   let
     val debug_proof_steps =
       trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
@@ -206,9 +204,8 @@ fun plan_options {trknl, restore_only}
     val (skip_checkpoints, proof_steps) =
       if trknl then (skip_checkpoints orelse not repl_on_failure, proof_steps andalso debug_proof_steps)
       else (skip_checkpoints, proof_steps)
-    fun options {force_targets, already_ran, checkpoint_targets, check_only_targets, node_tactic_timeouts} : ProofSetup.build_options =
-      {use_cache = use_cache, force = force, force_targets = force_targets, already_ran = already_ran,
-       checkpoint_targets = checkpoint_targets,
+    fun options {force_targets, checkpoint_targets, check_only_targets, node_tactic_timeouts} : ProofSetup.build_options =
+      {use_cache = use_cache, force = force, force_targets = force_targets, checkpoint_targets = checkpoint_targets,
        check_only_targets = check_only_targets, fail_fast = fail_fast, all_checkpoints = all_checkpoints,
        goal_differences = goal_differences, probes_may_follow = probes_may_follow, skip_checkpoints = skip_checkpoints,
        no_checkpoint_saves = no_checkpoint_saves, checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps,

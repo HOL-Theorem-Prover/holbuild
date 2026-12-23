@@ -144,15 +144,29 @@ program that runs those theories itself and then plans again. Give the option to
 The plan then has two more fields:
 
 - `generators` has a row for each theory that writes such files. `outputs` gives the
-  `declaration` and `path` of each file, and `waits` names the other generators that
-  must run first. Texts are positions in `strings`.
-- `complete` is false if a file that a theory reads hasn't been written yet. The plan
-  then covers only the generators that can already run, with their dependencies, and
-  `--base-slice` can't start from it. Run them and plan again.
+  `declaration` and `path` of each file, and `waits` names the other generators whose
+  files it, or a theory it depends on, may read. Texts are positions in `strings`.
+- `complete` is false if a file that a theory declares it reads hasn't been written
+  yet. The plan then covers only the generators that don't depend on such a file, and
+  their dependencies, and `--base-slice` can't start from it. If there are none,
+  planning fails.
 
-In a fresh checkout, `check` replaces a generated file that differs from what its
-theory writes. `--keep-generated FILE=KEY` keeps an edited one while `KEY` is still the
-theory's input key, as it would stay where the theory was built.
+Run the generators whose `waits` are all settled, meaning their files won't change any
+more, then plan again:
+
+- A generator named in `waits` but missing from the plan isn't settled.
+- `waits` goes by the names in a script, so generators can seem to wait for each other.
+  When each of them does, run them all.
+- Generators can keep changing each other's files, so limit the rounds.
+- `complete` doesn't cover SML sources. Check that every file in `outputs` exists.
+
+Planning fails if it reads a generated file under another name than the declared one,
+through a symbolic link for example.
+
+`check` replaces a generated file that differs from what its theory writes.
+`--keep-generated FILE=KEY` keeps an edited one while `KEY` is still the theory's input
+key. A fresh `check` can fail when generators read each other's files or a theory names
+a file that isn't there yet: build the theories that write them first.
 
 ### After an edit
 

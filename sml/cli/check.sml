@@ -192,23 +192,17 @@ fun fingerprint_script load output sources =
 fun with_check_targets tc cli_jobs build_mode theories inspect =
   let
     val project = HolbuildToolchain.time_phase "project.discover" Project.load
-    val resolution = Project.resolution_for_toolchain tc
-    val {index, ...} = Project.prepare_source_index "check" resolution project
+    val {index, ...} = Project.prepare_source_index "check" (Project.resolution_for_toolchain tc) project
     val logical_names = map (#logical_name o HolbuildCliExecutionPlan.find_theory_source "check" index) theories
-    fun prebuild_and_rediscover late_targets targets =
-      (Build.prebuild build_mode tc cli_jobs
-         (BuildOptions.prebuild_request {for_check = true, late_targets = late_targets} targets);
+    fun prebuild_and_rediscover targets =
+      (Build.prebuild build_mode tc cli_jobs (BuildOptions.prebuild_request {for_check = true} targets);
        HolbuildToolchain.time_phase "check.project.rediscover" Project.load)
-    (* One build, so that a theory only the loads need writes its files before
-       a checked theory reads them, a load that another load writes included.
-       The second build reports a load nothing writes. *)
-    val targets = HolbuildBuildPlan.unique_strings (logical_names @ #run_loads project)
-    val (known, late) = List.partition (Project.discovered resolution project index) targets
-    fun prepare project = (project, Project.prepare_source_index "check" resolution project)
-    val built as (project, {index, ...}) = prepare (prebuild_and_rediscover late known)
-    val (project, {index, components}) =
-      if List.all (Project.discovered resolution project index) late then built
-      else prepare (prebuild_and_rediscover [] targets)
+    val project = prebuild_and_rediscover (HolbuildBuildPlan.unique_strings logical_names)
+    val project =
+      case #run_loads project of
+          [] => project
+        | loads => prebuild_and_rediscover loads
+    val {index, components} = Project.prepare_source_index "check" (Project.resolution_for_toolchain tc) project
   in
     inspect {project = project, index = index, components = components,
              logical_names = logical_names}
@@ -285,8 +279,7 @@ fun remote_check tc {project, index, components, logical_names = _} cli_jobs {ur
             let
               val plan = HolbuildBuildPlan.plan_targets components (#holdir tc) index (Base.unique_strings names)
               val options = BuildOptions.execution_defaults
-                {proof_steps = false, already_ran = Binaryset.empty String.compare,
-                 node_tactic_timeouts = HolbuildTacticTimeoutPolicy.no_timeouts, trknl = false}
+                {proof_steps = false, node_tactic_timeouts = HolbuildTacticTimeoutPolicy.no_timeouts, trknl = false}
               val run_plan = {plan = plan, options = options, toolchain_key = HolbuildToolchain.toolchain_key tc}
             in planned := SOME run_plan; SOME run_plan end
     val dir = HolbuildTempPath.temporary "fingerprint"
@@ -620,15 +613,17 @@ fun split_generated_inputs args =
               else raise Error ("invalid --keep-generated " ^ HolbuildHash.quote value ^ "; expected FILE=SHA256")
             end
         | _ => raise Error ("invalid --keep-generated " ^ HolbuildHash.quote value ^ "; expected FILE=SHA256")
-    val args = Options.split_switches [("--generated-inputs", HolbuildSourceIndex.generated_inputs)] args
+    val generated = ref false
+    val args = Options.split_switches [("--generated-inputs", generated)] args
     val (kept, args) =
       Options.split_options (fn kept => fn (name, _, _) =>
         if name = "--keep-generated" then Options.ReadValue ("--keep-generated requires FILE=SHA256", keep kept)
         else Options.Keep kept) [] args
     val root = if null kept then "" else #root (Project.load ())
-    val kept = map (fn (file, key) => (Base.normalize_path (HolbuildProject.abs_under root file), key)) kept
   in
-    Base.keeps_generated_file := (fn {path, input_key} => List.exists (fn entry => entry = (path, input_key)) kept);
+    if !generated then HolbuildSourceIndex.take_generated_inputs () else ();
+    Base.keep_generated_files
+      (map (fn (file, key) => {path = Base.normalize_path (HolbuildProject.abs_under root file), input_key = key}) kept);
     args
   end
 

@@ -60,10 +60,20 @@ plan() {
   (cd "$project" && "$HOLBUILD_BIN" plan --json --generated-inputs "$@")
 }
 
+# refused_plan PROJECT MESSAGE
+refused_plan() {
+  if plan "$1" > "$tmpdir/refused.log" 2>&1; then
+    echo "a plan was not refused: $2" >&2
+    exit 1
+  fi
+  require_grep "$2" "$tmpdir/refused.log"
+}
+no_generator_left='extra inputs are missing, and no theory that writes files can run without them'
+
 chain=$tmpdir/chain
 make_chain "$chain"
 plan "$chain" > "$tmpdir/fresh.json"
-(cd "$chain" && "$HOLBUILD_BIN" build) > "$tmpdir/chain.log" 2>&1 ||
+(cd "$chain" && "$HOLBUILD_BIN" build FirstTheory && "$HOLBUILD_BIN" build) > "$tmpdir/chain.log" 2>&1 ||
   { cat "$tmpdir/chain.log" >&2; exit 1; }
 require_grep 'val n = 2 end' "$chain/src/SecondML.sml"
 plan "$chain" > "$tmpdir/built.json"
@@ -97,13 +107,17 @@ mapfile -t reads < <(read_input right.txt)
 write_generator "$circle" Left left.txt '"left\n"' "${reads[@]}"
 mapfile -t reads < <(read_input left.txt)
 write_generator "$circle" Right right.txt '"right\n"' "${reads[@]}"
-if plan "$circle" > "$tmpdir/circle.json" 2> "$tmpdir/circle.log"; then
-  echo "a plan accepted generators that wait for each other" >&2
-  exit 1
-fi
-require_grep "theories wait for each other's generated extra inputs: LeftTheory, RightTheory" "$tmpdir/circle.log"
+refused_plan "$circle" "$no_generator_left: LeftTheory, RightTheory"
 
-# Middle can't run yet, so Last, which mentions what it writes, can't either.
+# A theory that can run writes the script of one of them.
+remade=$tmpdir/remade
+cp -r "$circle" "$remade"
+write_generator "$remade" Make LeftScript.sml '"not run here\n"'
+plan "$remade" > "$tmpdir/remade-before.json"
+write_generator "$remade" Left left.txt '"left\n"'
+plan "$remade" > "$tmpdir/remade-after.json"
+
+# Middle can't run yet. Last mentions what it writes, so it waits for it.
 partial=$tmpdir/partial
 write_simple_project "$partial" generated_partial
 write_generator "$partial" Data config.txt '"config\n"'
@@ -120,11 +134,7 @@ echo given > "$own/src/results/given.txt"
 mapfile -t reads < <(read_input results)
 write_generator "$own" Own results/own.txt '"own\n"' "${reads[@]}"
 write_generator "$own" Reader reader.txt '"reader\n"' "${reads[@]}"
-if plan "$own" > "$tmpdir/own.json" 2> "$tmpdir/own.log"; then
-  echo "a plan accepted a generator that reads its own missing output" >&2
-  exit 1
-fi
-require_grep "theories wait for each other's generated extra inputs: OwnTheory" "$tmpdir/own.log"
+refused_plan "$own" "$no_generator_left: OwnTheory, ReaderTheory"
 
 # An extra input that is a directory or a glob skips .holbuild inside it.
 hidden=$tmpdir/hidden
@@ -137,139 +147,126 @@ extra_deps = ["src/*.txt"]
 TOML
 plan "$hidden" > "$tmpdir/hidden.json"
 
+# make_names CASE WRITTEN READ: GenTheory writes WRITTEN and ReaderTheory reads READ.
+make_names() {
+  names=$tmpdir/names-$1
+  write_simple_project "$names" generated_names
+  write_generator "$names" Gen "$2" '"generated\n"'
+  mapfile -t reads < <(read_input "$3")
+  write_generator "$names" Reader reader.out '"read\n"' "${reads[@]}"
+}
+refused_name() {
+  refused_plan "$names" "src/$1 is read by planning, and GenTheory writes it as src/$2: read it by the declared name"
+}
+
+# A link to a generated file, before the file is written and after.
+make_names alias data.txt alias.txt
+ln -s data.txt "$names/src/alias.txt"
+refused_name alias.txt data.txt
+echo data > "$names/src/data.txt"
+refused_name alias.txt data.txt
+make_names directory data.txt results
+mkdir "$names/src/results"
+ln -s ../data.txt "$names/src/results/alias.txt"
+refused_name results/alias.txt data.txt
+echo data > "$names/src/data.txt"
+refused_name results/alias.txt data.txt
+make_names glob data.txt 'al*.txt'
+ln -s data.txt "$names/src/alias.txt"
+refused_name alias.txt data.txt
+echo data > "$names/src/data.txt"
+refused_name alias.txt data.txt
+
+make_names command data.txt alias.txt
+echo data > "$names/src/data.txt"
+cat >> "$names/holproject.toml" <<'TOML'
+
+[[generate]]
+name = "alias"
+command = ["ln", "-s", "data.txt", "src/alias.txt"]
+outputs = ["src/alias.txt"]
+TOML
+refused_name alias.txt data.txt
+
+make_names real linked/data.txt real/data.txt
+mkdir "$names/src/real"
+ln -s real "$names/src/linked"
+echo data > "$names/src/real/data.txt"
+refused_name real/data.txt linked/data.txt
+
+make_names empty out/data.txt 'view/*.txt'
+mkdir "$names/src/out"
+ln -s out "$names/src/view"
+refused_name view/data.txt out/data.txt
+
+make_names member generated.txt given.txt
+echo given > "$names/src/given.txt"
+echo 'structure Alias = struct end' > "$names/src/generated.txt"
+ln -s generated.txt "$names/src/Alias.sml"
+sed -i 's|members = .*|members = ["src", "src/Alias.sml"]|' "$names/holproject.toml"
+refused_name Alias.sml generated.txt
+
+# A missing file that no theory writes.
+make_names absent data.txt given.txt
+refused_plan "$names" "extra dependency not found: $names/src/given.txt"
+
+# Names that are the declared one, or that planning doesn't read.
+make_names linked linked/data.txt linked/data.txt
+mkdir "$names/src/real"
+ln -s real "$names/src/linked"
+echo data > "$names/src/real/data.txt"
+plan "$names" > "$tmpdir/linked.json"
+make_names unmatched data.txt '*.txt'
+echo data > "$names/src/data.txt"
+ln -s data.txt "$names/src/alias.dat"
+plan "$names" > "$tmpdir/unmatched.json"
+make_names dotted view/.holbuild/data.txt 'view/.holbuild/*.txt'
+mkdir -p "$names/src/view/.holbuild"
+plan "$names" > "$tmpdir/dotted.json"
+
+dotfiles=$tmpdir/dotfiles
+write_simple_project "$dotfiles" generated_dotfiles
+sed -i 's|members = .*|members = ["src", "src/.generated"]|' "$dotfiles/holproject.toml"
+mkdir "$dotfiles/src/.generated"
+write_generator "$dotfiles" Foo .generated/Foo.sml '"structure Foo = struct val n = 1 end\n"'
+write_generator "$dotfiles" User UserML.sml '"structure UserML = struct val n = " ^ Int.toString Foo.n ^ " end\n"'
+plan "$dotfiles" > "$tmpdir/dotfiles-missing.json"
+echo 'structure Foo = struct val n = 1 end' > "$dotfiles/src/.generated/Foo.sml"
+plan "$dotfiles" > "$tmpdir/dotfiles-present.json"
+
 # Readers of data.txt by name, through its directory and through a glob, each
 # passing on what it read.  None names the theory that writes it.
-make_readers() {
-  write_simple_project "$1" generated_readers
-  write_generator "$1" Data results/data.txt '"generated\n"'
-  local copy
-  copy=$(copy_of results/data.txt)
-  mapfile -t reads < <(read_input results/data.txt)
-  write_generator "$1" Named named.copy "$copy" "${reads[@]}"
-  mapfile -t reads < <(read_input results)
-  write_generator "$1" Whole whole.copy "$copy" "${reads[@]}"
-  write_generator "$1" Glob glob.copy "$copy"
-  cat >> "$1/holproject.toml" <<'TOML'
+readers=$tmpdir/readers
+write_simple_project "$readers" generated_readers
+write_generator "$readers" Data results/data.txt '"generated\n"'
+copy=$(copy_of results/data.txt)
+mapfile -t reads < <(read_input results/data.txt)
+write_generator "$readers" Named named.copy "$copy" "${reads[@]}"
+mapfile -t reads < <(read_input results)
+write_generator "$readers" Whole whole.copy "$copy" "${reads[@]}"
+write_generator "$readers" Glob glob.copy "$copy"
+cat >> "$readers/holproject.toml" <<'TOML'
 
 [actions.GlobTheory]
 extra_deps = ["src/results/*.txt"]
 TOML
-}
-for name in fresh stale kept; do make_readers "$tmpdir/readers-$name"; done
-for name in stale kept; do
-  mkdir "$tmpdir/readers-$name/src/results"
-  echo old > "$tmpdir/readers-$name/src/results/data.txt"
-done
-plan "$tmpdir/readers-kept" > "$tmpdir/readers.json"
+mkdir "$readers/src/results"
+echo old > "$readers/src/results/data.txt"
+plan "$readers" > "$tmpdir/readers.json"
 
-# Only [run].loads reaches the theory that writes what CheckedTheory reads.
-loads=$tmpdir/loads
-write_simple_project "$loads" generated_loads
-printf '\n[run]\nloads = ["MakeTheory", "InputML"]\n' >> "$loads/holproject.toml"
-write_generator "$loads" Make InputML.sml '"structure InputML = struct val n = 2 end\n"'
-cat > "$loads/src/CheckedScript.sml" <<'SML'
-open HolKernel Parse boolLib bossLib;
-val _ = new_theory "Checked";
-val () = if InputML.n = 2 then () else raise Fail "stale InputML";
-val _ = export_theory ();
-SML
-cp -r "$loads" "$tmpdir/loads-stale"
-echo 'structure InputML = struct val n = 1 end' > "$tmpdir/loads-stale/src/InputML.sml"
-
-# MakeTheory writes the load that writes what CheckedTheory reads.
-late=$tmpdir/late
-write_simple_project "$late" generated_late
-printf '\n[run]\nloads = ["MakeTheory", "LoaderTheory"]\n' >> "$late/holproject.toml"
-write_generator "$late" Loader data.txt '"data\n"'
-loader=$(python3 -c 'import json, sys; print(json.dumps(open(sys.argv[1]).read()))' "$late/src/LoaderScript.sml")
-write_generator "$late" Make LoaderScript.sml "$loader"
-rm "$late/src/LoaderScript.sml"
-mapfile -t reads < <(read_input data.txt)
-write_generator "$late" Checked CheckedML.sml '"structure CheckedML = struct end\n"' "${reads[@]}"
-
-# Counter's file grows with each run.  Copy passes it on.
-make_counter() {
-  write_simple_project "$1" generated_counter
-  write_generator "$1" Counter count.txt "$(copy_of "$1/runs")" \
-    "val () = let val out = TextIO.openAppend \"$1/runs\" in TextIO.output (out, \"x\\n\"); TextIO.closeOut out end;"
-  mapfile -t reads < <(read_input count.txt)
-  write_generator "$1" Copy copy.txt "$(copy_of count.txt)" "${reads[@]}"
-}
-make_counter "$tmpdir/forced"
-make_counter "$tmpdir/always"
-printf '\n[actions.CounterTheory]\nalways_reexecute = true\n' >> "$tmpdir/always/holproject.toml"
-
-# A load found only once MakeTheory has written it.
-once=$tmpdir/once
-make_counter "$once"
-printf '\n[actions.CounterTheory]\nalways_reexecute = true\n\n[run]\nloads = ["LaterTheory"]\n' >> "$once/holproject.toml"
-write_generator "$once" Later later.txt '"later\n"'
-loader=$(python3 -c 'import json, sys; print(json.dumps(open(sys.argv[1]).read()))' "$once/src/LaterScript.sml")
-write_generator "$once" Make LaterScript.sml "$loader"
-rm "$once/src/LaterScript.sml"
-sed -i 's/^open HolKernel.*bossLib/& MakeTheory/' "$once/src/CopyScript.sml"
-
-# LeftTheory and RightTheory read each other's files, stale at first.
-make_circle() {
-  write_simple_project "$1" generated_circle
-  mapfile -t reads < <(read_input right.txt)
-  write_generator "$1" Left left.txt "$2" "${reads[@]}"
-  mapfile -t reads < <(read_input left.txt)
-  write_generator "$1" Right right.txt "$(copy_of left.txt)" "${reads[@]}"
-  echo old | tee "$1/src/left.txt" > "$1/src/right.txt"
-}
-make_circle "$tmpdir/settles" '"left\n"'
-make_circle "$tmpdir/grows" "\"x\" ^ ($(copy_of right.txt))"
-make_circle "$tmpdir/again" '"left\n"'
-printf '\n[actions.%s]\nalways_reexecute = true\n' LeftTheory RightTheory >> "$tmpdir/again/holproject.toml"
-cp -r "$circle" "$tmpdir/seeded"
-echo left > "$tmpdir/seeded/src/left.txt"
-cp -r "$tmpdir/seeded" "$tmpdir/seeded-reverse"
-
-# The writers of a.txt and b.txt never agree, and come back to earlier inputs.
-flips=$tmpdir/flips
-write_simple_project "$flips" generated_flips
-mapfile -t reads < <(read_input b.txt)
-write_generator "$flips" Same a.txt "$(copy_of b.txt)" "${reads[@]}"
-mapfile -t reads < <(read_input a.txt)
-write_generator "$flips" Other b.txt "if ($(copy_of a.txt)) = \"0\\n\" then \"1\\n\" else \"0\\n\"" "${reads[@]}"
-write_generator "$flips" Reader reader.txt "$(copy_of a.txt)" "${reads[@]}"
-echo 0 | tee "$flips/src/a.txt" > "$flips/src/b.txt"
-
-# GTheory depends on a theory that runs again and rewrites the file it reads.
-rerun=$tmpdir/rerun
-write_simple_project "$rerun" generated_rerun
-mapfile -t reads < <(read_input v.txt)
-write_generator "$rerun" W w.txt "$(copy_of v.txt)" "${reads[@]}"
-mapfile -t reads < <(read_input w.txt)
-write_generator "$rerun" V v.txt '"new\n"' "${reads[@]}"
-write_generator "$rerun" G g.txt "$(copy_of w.txt)" "${reads[@]}" 'open WTheory;'
-mapfile -t reads < <(read_input g.txt)
-write_generator "$rerun" H h.txt "$(copy_of g.txt)" "${reads[@]}"
-echo old | tee "$rerun/src/v.txt" "$rerun/src/w.txt" > "$rerun/src/g.txt"
-
-# XTheory reads what YTheory, which it depends on, writes, and the other way.
-crossed=$tmpdir/crossed
-write_simple_project "$crossed" generated_crossed
-mapfile -t reads < <(read_input x.txt)
-write_generator "$crossed" Y YML.sml '"structure YML = struct val n = 2 end\n"' "${reads[@]}"
-write_generator "$crossed" X x.txt 'Int.toString YML.n ^ "\n"' 'open YTheory;'
-echo 5 > "$crossed/src/x.txt"
-echo 'structure YML = struct val n = 1 end' > "$crossed/src/YML.sml"
-
-# Lister says whether data.txt is there.  WriterTheory stops writing it.
-dropped=$tmpdir/dropped
-write_simple_project "$dropped" generated_dropped
-write_generator "$dropped" Writer data.txt '"data\n"'
-mapfile -t reads < <(read_input '*.txt')
-write_generator "$dropped" Lister seen.out \
-  '(if OS.FileSys.access ("data.txt", []) then "yes\n" else "no\n")' "${reads[@]}" 'open WriterTheory;'
-echo kept > "$dropped/src/kept.txt"
+child=$tmpdir/child
+write_simple_project "$child" generated_child
+printf '%s\n' 'open HolKernel Parse boolLib bossLib;' 'val _ = new_theory "Parent";' 'val _ = export_theory ();' \
+  > "$child/src/ParentScript.sml"
+write_generator "$child" Child ChildML.sml '"structure ChildML = struct val n = 1 end\n"' 'open ParentTheory;'
 
 # A dependency package's generator writes into this project's own state.
 maker=$tmpdir/maker
 write_simple_project "$maker" maker
 write_generator "$maker" Pack PackML.sml '"structure PackML = struct val n = 3 end\n"'
+write_generator "$maker" Gen out/data.txt '"data\n"'
+mapfile -t reads < <(read_input 'view/*.txt')
+write_generator "$maker" Reader reader.out '"read\n"' "${reads[@]}"
 maker_rev=$(init_git_repo "$maker")
 app=$tmpdir/app
 write_simple_project "$app" app
@@ -288,14 +285,13 @@ SML
 plan "$app" AppTheory > "$tmpdir/app.json"
 
 python3 - "$HOLBUILD_BIN" "$tmpdir" "$HOLDIR" <<'PY'
-import hashlib
 import json
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from machine_plan import load_plan
+from machine_plan import load_plan, run_cli, slice_for
 
 bin_path, tmp, holdir = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
 
@@ -332,30 +328,40 @@ for name, complete, theories in [
 assert generators(load("data-final")) == {
     "DataTheory": (["src/data.txt"], []), "ReaderTheory": (["src/copy.txt"], ["DataTheory"])}
 partial = load("partial")
-assert not partial["complete"] and generators(partial) == {"DataTheory": (["src/config.txt"], [])}, partial["generators"]
-assert set(keys(partial)) == {"DataTheory"}
+assert not partial["complete"] and set(keys(partial)) == {"DataTheory", "LastTheory"}
+assert generators(partial) == {
+    "DataTheory": (["src/config.txt"], []), "LastTheory": (["src/LastML.sml"], ["MiddleTheory"])}, partial["generators"]
+make = {"MakeTheory": (["src/LeftScript.sml"], [])}
+left = {"LeftTheory": (["src/left.txt"], [])}
+gen = {"GenTheory": (["src/data.txt"], [])}
+dotfiles = {"FooTheory": (["src/.generated/Foo.sml"], []), "UserTheory": (["src/UserML.sml"], ["FooTheory"])}
+for name, complete, expected in [
+    ("remade-before", False, make),
+    ("remade-after", False, make | left),
+    ("linked", True, {"GenTheory": (["src/linked/data.txt"], [])}),
+    ("unmatched", True, gen),
+    ("dotted", True, {}),
+    ("dotfiles-missing", True, dotfiles),
+    ("dotfiles-present", True, dotfiles),
+]:
+    plan = load(name)
+    assert plan["complete"] is complete and generators(plan) == expected, (name, plan["complete"], plan["generators"])
 hidden = load("hidden")
 assert hidden["complete"] and not hidden["generators"], hidden["generators"]
 
 
 def edited_from(plan, path, project):
-    """Plan an edit of PATH from a slice of PLAN without any of its theories."""
+    """Why an edit of PATH can't be planned from a slice of PLAN."""
     slice_path = tmp / "slice.json"
-    fields = ("api_version", "minimum_version", "request", "toolchain", "load_index_key", "plan_deps_key",
-              "pipeline_switch", "slice_compatible", "config_environment")
-    slice_path.write_text(json.dumps({name: plan[name] for name in fields} | dict(
-        changes=[{"path": path, "kind": "modified"}], nodes=[], records=[], boundary=[], libraries=[], entry_sources=[],
-        guards=[guard for guard in plan["guards"] if guard["path"] == path])))
-    done = subprocess.run([bin_path, "plan", "--json", "--generated-inputs", "--base-slice", slice_path],
-                          cwd=project, capture_output=True, text=True, timeout=120)
-    answer = json.loads(done.stdout)
+    slice_path.write_text(json.dumps(slice_for(plan, [{"path": path, "kind": "modified"}])))
+    answer = json.loads(run_cli([bin_path, "plan", "--json", "--generated-inputs", "--base-slice", slice_path], project))
     return answer.get("reason", answer["type"])
 
 
-# Only the complete plan's slice gets as far as looking at the edited file.
+# An incomplete plan can't be the base of a slice.
 answers = [edited_from(load(name), path, tmp / "data") for name, path in
            (("data-final", "src/Notes.sml"), ("data-final", "src/data.txt"), ("data-fresh", "src/Notes.sml"))]
-assert answers == ["unindexed_file_changed", "generated_input_changed", "non_utf8_plan"], answers
+assert answers == ["delta", "generated_input_changed", "non_utf8_plan"], answers
 
 project = tmp / "edited"
 first, second = project / "src/FirstML.sml", project / "src/SecondML.sml"
@@ -379,25 +385,31 @@ run_theory("SecondTheory")
 assert first.read_text() == edit
 assert "val n = 11 end" in second.read_text()
 
-(project / "read.sml").write_text('val _ = print ("n = " ^ Int.toString FirstML.n);')
-holbuild("run-script", "--cache-dir", str(tmp / "cache"), "--generated-inputs", "--streams",
-         "--context", "FirstTheory", "--load", "FirstML", "--script", "read.sml", "--event-fd", "1")
-[output] = project.glob(".holbuild/run-output/**/STDOUT")
-assert "n = 10" in output.read_text()
-assert first.read_text() == edit
 
-theories = "FirstTheory", "SecondTheory", "UseTheory"
-second.unlink()
-holbuild("clean", "FirstTheory", "SecondTheory")
-first.write_text(edit)
-holbuild("check", "--keep-generated", f"src/FirstML.sml={keys(edited)['FirstTheory']}", *theories)
-assert first.read_text() == edit
-assert "val n = 11 end" in second.read_text()
-holbuild("clean", "FirstTheory", "SecondTheory")
-first.write_text(edit)
-holbuild("check", "--keep-generated", f"src/FirstML.sml={'0' * 64}", *theories)
-assert "val n = 1 end" in first.read_text()
-assert "val n = 2 end" in second.read_text()
+def check_child(key, *flags):
+    module.write_text(edit)
+    holbuild("check", *flags, "--keep-generated", f"src/ChildML.sml={key}", "ChildTheory", cwd=child)
+    return module.read_text() == edit
+
+
+def child_key():
+    return keys(load_plan(holbuild("plan", "--json", "--generated-inputs", cwd=child)))["ChildTheory"]
+
+
+# The file stays under the generator's present key only, whether the generator
+# is up to date, cut off early after a parent's comment changed, or restored.
+child = tmp / "child"
+module = child / "src/ChildML.sml"
+holbuild("build", cwd=child)
+old = child_key()
+assert check_child(old) and not check_child("0" * 64)
+parent = child / "src/ParentScript.sml"
+parent.write_text(parent.read_text() + "(* comment *)\n")
+new = child_key()
+assert new != old and not check_child(old) and check_child(new)
+for key, stays in ("0" * 64, False), (new, True):
+    holbuild("clean", "ChildTheory", cwd=child)
+    assert check_child(key) is stays, key
 
 # Planning follows a link to a generated file, so restoring its theory for a
 # reader leaves the link.  The reader's dependency key covers the file it names,
@@ -428,100 +440,13 @@ for args in (
     assert linked.is_symlink(), args
 assert len(dependency_keys) == 2 and len(set(dependency_keys)) == 1, dependency_keys
 
-# The stale file's readers must not leave their result under its key, where
-# the checkout that keeps the file would find it.
+# Each reader gets the file that stays.
 data_key = keys(load("readers"))["DataTheory"]
-for name, key, expected in ("stale", "0" * 64, "generated\n"), ("kept", data_key, "old\n"), ("fresh", data_key, "generated\n"):
-    readers = tmp / f"readers-{name}"
-    holbuild("check", "--keep-generated", f"src/results/data.txt={key}",
-             "DataTheory", "NamedTheory", "WholeTheory", "GlobTheory", cwd=readers)
-    copies = {path.name: path.read_text() for path in (readers / "src").glob("*.copy")}
-    assert copies == dict.fromkeys(("named.copy", "whole.copy", "glob.copy"), expected), (name, copies)
-
-for name in "loads", "loads-stale":
-    holbuild("check", "CheckedTheory", cwd=tmp / name)
-    assert "val n = 2 end" in (tmp / name / "src/InputML.sml").read_text()
-
-late = tmp / "late"
-holbuild("check", "CheckedTheory", cwd=late)
-assert (late / "src/CheckedML.sml").exists()
-
-
-def assert_up_to_date(cwd, *theories):
-    lines = holbuild("--json", "build", *theories, cwd=cwd).splitlines()
-    finished = [event for event in map(json.loads, lines) if event["event"] == "node_finished"]
-    assert finished and {event["outcome"] for event in finished} == {"is up to date"}, finished
-
-
-# A generator run again after its readers are keyed would rewrite their input.
-for name, force in ("forced", ["--force=theory"]), ("always", []):
-    project = tmp / name
-    build = "build", "CounterTheory", "CopyTheory"
-    holbuild(*build, cwd=project)
-    (project / "src/count.txt").write_text("edited\n")
-    holbuild(*build, *force, cwd=project)
-    runs = (project / "runs").read_text()
-    assert runs == (project / "src/count.txt").read_text() == (project / "src/copy.txt").read_text() == "x\n" * 2, (name, runs)
-assert_up_to_date(tmp / "forced", "CounterTheory", "CopyTheory")
-
-holbuild("build", cwd=tmp / "settles")
-assert_up_to_date(tmp / "settles")
-grows = subprocess.run([bin_path, "build"], cwd=tmp / "grows", capture_output=True, text=True, timeout=600)
-assert grows.returncode != 0 and "theories keep changing the files they read from each other" in grows.stderr, grows.stderr
-
-for name, order in ("seeded", ("LeftTheory", "RightTheory")), ("seeded-reverse", ("RightTheory", "LeftTheory")):
-    holbuild("build", *order, cwd=tmp / name)
-    assert (tmp / name / "src/right.txt").read_text() == "right\n"
-
-holbuild("build", cwd=tmp / "again")
-assert (tmp / "again/src/right.txt").read_text() == "left\n"
-
-holbuild("check", "CounterTheory", "CopyTheory", cwd=tmp / "once")
-assert (tmp / "once/runs").read_text() == "x\n"
-
-
-def cached_text(project, theory, texts, **files):
-    """Which of TEXTS the cached result of THEORY has as an output, for these contents of FILES."""
-    for name, text in files.items():
-        (project / "src" / name.replace("_", ".")).write_text(text)
-    plan = load_plan(holbuild("plan", "--json", "--generated-inputs", theory, cwd=project))
-    manifest = tmp / "cache/actions" / keys(plan)[theory] / "manifest"
-    stored = manifest.read_text(errors="replace") if manifest.exists() else ""
-    return [text for text in texts if hashlib.sha256(text.encode()).hexdigest() in stored]
-
-
-flips = tmp / "flips"
-failed = subprocess.run([bin_path, "build"], cwd=flips, capture_output=True, text=True, timeout=600)
-assert failed.returncode != 0 and "theories keep changing the files they read from each other" in failed.stderr, failed.stderr
-for text, other in ("0\n", "1\n"), ("1\n", "0\n"):
-    assert cached_text(flips, "ReaderTheory", [other], a_txt=text) == []
-
-rerun = tmp / "rerun"
-holbuild("build", cwd=rerun)
-assert (rerun / "src/g.txt").read_text() == (rerun / "src/h.txt").read_text() == "new\n"
-assert cached_text(rerun, "GTheory", ["new\n"], w_txt="old\n") == []
-
-crossed = tmp / "crossed"
-holbuild("build", cwd=crossed)
-assert (crossed / "src/x.txt").read_text() == "2\n"
-assert cached_text(crossed, "XTheory", ["2\n"], x_txt="5\n",
-                   YML_sml="structure YML = struct val n = 1 end\n") == []
-
-# A file of the reader's glob that no theory wrote stays.
-dropped = tmp / "dropped"
-holbuild("build", cwd=dropped)
-assert (dropped / "src/seen.out").read_text() == "yes\n"
-script = dropped / "src/WriterScript.sml"
-script.write_text("open HolKernel Parse boolLib bossLib;\nval _ = new_theory \"Writer\";\nval _ = export_theory ();\n")
-holbuild("build", cwd=dropped)
-assert (dropped / "src/seen.out").read_text() == "no\n"
-assert sorted(path.name for path in (dropped / "src").glob("*.txt")) == ["kept.txt"]
-# The same file written by hand is nobody's output.
-assert cached_text(dropped, "ListerTheory", ["no\n"], data_txt="data\n") == []
-holbuild("build", cwd=dropped)
-assert (dropped / "src/data.txt").read_text() == "data\n"
-assert (dropped / "src/seen.out").read_text() == "yes\n"
-assert cached_text(dropped, "ListerTheory", ["yes\n"]) == ["yes\n"]
+readers = tmp / "readers"
+holbuild("check", "--keep-generated", f"src/results/data.txt={data_key}",
+         "DataTheory", "NamedTheory", "WholeTheory", "GlobTheory", cwd=readers)
+copies = {path.name: path.read_text() for path in (readers / "src").glob("*.copy")}
+assert copies == dict.fromkeys(("named.copy", "whole.copy", "glob.copy"), "old\n"), copies
 
 packaged = load("app")
 [pack] = packaged["generators"]
@@ -542,4 +467,20 @@ module.write_text("structure PackML = struct val n = 3 end\n")
 inode = module.stat().st_ino
 holbuild("check", "--generated-inputs", "AppTheory", cwd=app)
 assert module.stat().st_ino == inode
+
+# A script reads the files present in the package's output directory.
+shutil.rmtree(app / ".holbuild")
+module.parent.mkdir(parents=True)
+module.write_text("structure PackML = struct val n = 5 end\n")
+(app / "read.sml").write_text('val _ = print ("n = " ^ Int.toString PackML.n);')
+holbuild("run-script", "--cache-dir", str(tmp / "cache"), "--generated-inputs", "--streams",
+         "--context", "PackTheory", "--load", "PackML", "--script", "read.sml", "--event-fd", "1", cwd=app)
+[output] = app.glob(".holbuild/run-output/**/STDOUT")
+assert "n = 5" in output.read_text(), output.read_text()
+
+# A link in a package's output directory gives no file a second name.
+(module.parent / "out").mkdir()
+(module.parent / "view").symlink_to("out")
+linked_output = load_plan(holbuild("plan", "--json", "--generated-inputs", "ReaderTheory", "GenTheory", cwd=app))
+assert linked_output["complete"] and linked_output["generators"] == [], linked_output["generators"]
 PY

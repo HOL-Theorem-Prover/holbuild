@@ -347,7 +347,7 @@ fun create_schedule is_settled dat_hash_cache status (options : ProofSetup.build
         not (TheoryActions.force_node options project (node id)) andalso
         Option.isSome
           (LocalBuild.early_cutoff_metadata deps_key hashes (#allow_cache_timeout_discrepancy options)
-             (TheoryActions.checkpoint_policy_for_node options project (node id)) project plan toolchain_key (node id))
+             (TheoryActions.checkpoint_policy_for_node options project (node id)) project plan (input_key id) toolchain_key (node id))
       end
       handle _ => false
     fun emit effect =
@@ -728,7 +728,7 @@ fun start_settled_check (options : ProofSetup.build_options) tc project plan key
     fun check node =
       let val policy = LocalBuild.node_policy options project node
       in
-        if not (TheoryActions.force_node options project node) andalso not (TheoryActions.always_reexecute options node) andalso
+        if not (TheoryActions.force_node options project node) andalso not (Base.always_reexecute node) andalso
            not (ProofSetup.trace_steps policy) andalso
            (case TheoryActions.up_to_date_metadata dat_hash_cache (#allow_cache_timeout_discrepancy options) policy
                    project plan (input_key node) node of
@@ -890,12 +890,18 @@ fun build_checked (settled : settled option) failed (options : ProofSetup.build_
     end
   end
 
-fun remote_restore_options restore_only ({use_cache, force_targets, already_ran, checkpoint_targets, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps,
+fun build options tc project plan toolchain_key jobs =
+  build_checked NONE [] options tc project plan
+    (HolbuildBuildPlan.input_keys (TheoryActions.build_config_lines_for_node options project)
+       (HolbuildToolchain.action_toolchain_key tc (fn _ => toolchain_key)) plan)
+    toolchain_key jobs (fn _ => NONE)
+
+fun remote_restore_options restore_only ({use_cache, force_targets, checkpoint_targets, skip_checkpoints, no_checkpoint_saves, checkpoint_seconds, proof_steps,
                            proof_scope, node_tactic_timeouts, heavy_tactic_timeout, repl_on_failure, scan_failures,
                            emit_output_hashes, allow_cache_timeout_discrepancy, trknl, fail_fast, all_checkpoints, promote_preload,
                            check_only_targets, probes_may_follow, goal_differences, ...} : ProofSetup.build_options)
     : ProofSetup.build_options =
-  {use_cache = use_cache, force = ProofSetup.ForceNone, force_targets = force_targets, already_ran = already_ran,
+  {use_cache = use_cache, force = ProofSetup.ForceNone, force_targets = force_targets,
    checkpoint_targets = checkpoint_targets, check_only_targets = check_only_targets, skip_checkpoints = skip_checkpoints,
    no_checkpoint_saves = no_checkpoint_saves, checkpoint_seconds = checkpoint_seconds,
    proof_steps = proof_steps, proof_scope = proof_scope,

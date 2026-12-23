@@ -142,16 +142,38 @@ fun existing_extra_output_hash path =
     (SOME (HolbuildHash.file_sha256 path) handle IO.Io _ => NONE | OS.SysErr _ => NONE)
   else NONE
 
-(* Whether the generated file at PATH stays when a generator whose input key is
-   INPUT_KEY would install its own. *)
-val keeps_generated_file =
-  ref (fn (_ : {path : string, input_key : string}) => !HolbuildSourceIndex.generated_inputs)
+local
+  (* The generated files to keep, each with the input key it was written under. *)
+  val kept = ref (NONE : {path : string, input_key : string} list option)
+  fun is_kept file =
+    case !kept of
+        SOME files => List.exists (fn other => other = file) files
+      | NONE => HolbuildSourceIndex.takes_generated_inputs ()
+in
+(* Without a list, --generated-inputs keeps every generated file. *)
+fun keep_generated_files files = kept := SOME files
 
+(* Whether the file at PATH stays when a generator whose input key is INPUT_KEY
+   would install its own. *)
 fun extra_output_in_place input_key path new_hash =
-  HolbuildFileUtil.readable path andalso !keeps_generated_file {path = path, input_key = input_key} orelse
+  HolbuildFileUtil.readable path andalso is_kept {path = path, input_key = input_key} orelse
   (case existing_extra_output_hash path of
        SOME hash => new_hash () = hash
      | NONE => false)
+
+(* Whether NODE's extra outputs can stand without running or restoring it: not
+   when one was to be kept only under another input key. *)
+fun extra_outputs_stand plan input_key node =
+  let
+    fun is_expired path =
+      case !kept of
+          SOME files => List.exists (fn {path = other, ...} => other = path) files andalso
+                        not (is_kept {path = path, input_key = input_key})
+        | NONE => false
+  in
+    List.all (fn path => HolbuildFileUtil.readable path andalso not (is_expired path)) (source_extra_output_paths plan node)
+  end
+end
 
 fun install_staged_extra_output input_key staged destination =
   if extra_output_in_place input_key destination (fn () => HolbuildHash.file_sha256 staged) then ()
@@ -1664,37 +1686,6 @@ fun materialize_extra_outputs_at root owner scope outputs install =
         if null outputs then remove_file action_path
         else write_text action_path (extra_output_action_text owner outputs)
       end)
-  end
-
-(* Removes the files PLAN's theories wrote in an earlier build and no longer
-   declare, as running those theories would, but before their readers are
-   keyed.  Whether there were any. *)
-fun drop_undeclared_extra_outputs project plan =
-  let
-    val root = project_artifact_root project
-    fun drop node =
-      let
-        val owner = extra_output_owner node
-        val recorded = recorded_extra_outputs_at root owner
-        val declared = if null recorded then [] else source_extra_output_paths plan node
-        val obsolete =
-          List.filter (fn output => not (member_string output declared))
-            (scoped_extra_outputs (extra_output_scope project node) recorded)
-        val kept = List.filter (fn output => not (member_string output obsolete)) recorded
-        val path = extra_output_action_path root owner
-      in
-        not (null obsolete) andalso
-        with_claim_lock root (fn () =>
-          (List.app (release root owner true) obsolete;
-           if null kept then remove_file path
-           else write_text path (extra_output_action_text owner kept);
-           true))
-      end
-    fun is_theory node = #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript
-  in
-    extra_output_registry_path_exists (extra_output_registry_root root) andalso
-    List.exists (fn dropped => dropped)
-      (map drop (List.filter is_theory (HolbuildBuildPlan.selected_nodes plan)))
   end
 
 end

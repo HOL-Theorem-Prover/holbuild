@@ -229,7 +229,8 @@ each selected theory whose outputs planning reads, with those files and the
 generators it waits for. When
 .B complete
 is false, a selected theory has yet to write another's extra input, and the plan
-covers only the generators that can run first. Run them and plan again.
+covers only the generators that don't depend on one. Run them and plan again.
+A generated file must be read under its declared name.
 With
 .BI \-\-plan\-out " FILE"
 also write an opaque handoff for the selected theories.
@@ -259,9 +260,13 @@ from the base plan. Also copy the
 .B load_index_key
 and
 .B plan_deps_key
-from that plan. A plan whose machine fields contain non-UTF-8 bytes has
+from that plan, and its
+.B generators
+with
+.BR \-\-generated\-inputs .
+A plan whose machine fields contain non-UTF-8 bytes has
 .B slice_compatible
-set to false. Slice planning returns a typed fallback for such a plan.
+set to false, as has an incomplete one. Slice planning returns a typed fallback for such a plan.
 Supply the complete snapshot diff as
 .B changes
 entries with
@@ -349,6 +354,8 @@ add the files that exist, name all the paths in the slice's
 .B sources
 and run it again.
 Edits that this can't plan completely still fall back.
+So does a dependency edit when the base plan has
+.BR generators .
 .PP
 On other fallbacks, plan again from the full snapshot. Changes to
 source inventory, toolchain, manifests, generator files, declared extra

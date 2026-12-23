@@ -11,7 +11,8 @@ tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 
-# check builds its theory and [run].loads together, under one plan record.
+# check builds its theory, then [run].loads, under the same process argv.
+# Each prebuild needs its own plan even when record comparison is disabled.
 for reader in data hol; do
 for mode in on check; do
   project=$tmpdir/$reader-$mode
@@ -58,8 +59,8 @@ SML
     if [[ $step != warm ]]; then
       require_grep 'Probe \(built\|restored from cache\)' "$log"
     elif [[ $step == warm ]]; then
-      if [[ $(grep -c '^holbuild: plan: from record ' "$log") -ne 1 ]]; then
-        echo "the prebuild must restore its plan record" >&2
+      if [[ $(grep -c '^holbuild: plan: from record ' "$log") -ne 2 ]]; then
+        echo "both prebuilds must restore their own plan records" >&2
         cat "$log" >&2
         exit 1
       fi

@@ -100,9 +100,9 @@ holbuild --remote-cache URL build --remote-exec URL --attach 7d0c… MyTheory
 ```
 
 If the batch can't be submitted, `--detach` fails rather than build locally. It
-also fails if a theory writes
-[SML sources or files that another theory reads](manifest.md#files-a-script-writes),
-because the rest can't be planned until that theory is built. Without `--detach`, holbuild sends such theories
+also fails if a theory of the project
+[writes SML sources](manifest.md#generated-sources), because the rest can't be
+planned until that theory is built. Without `--detach`, holbuild sends such theories
 to the workers first and then plans the rest.
 
 To cancel a batch from any directory:

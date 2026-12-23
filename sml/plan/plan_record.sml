@@ -838,7 +838,7 @@ fun build dir ({fingerprint, start_ns, toolchain, action_toolchain_key, graph, m
            else Binarymap.insert (hashes, path, hash_generated path
                                                handle _ => raise Unrecordable ("cannot read " ^ path)))
         known_and_generator_hashes
-        (List.concat (map (BP.generated_sources plan) (BP.generated_input_owner_nodes plan)))
+        (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan)))
     val prior_files =
       List.foldl (fn (entry : file, map) => Binarymap.insert (map, #path entry, entry))
         (Binarymap.mkDict String.compare)
@@ -1137,7 +1137,7 @@ fun restore_record {graph, tc : HolbuildToolchain.t, fingerprint, start_ns, reco
     val _ =
       List.app
         (fn path => if file_unchanged ("", path) then () else fall ("a generated SML source changed: " ^ path))
-        (List.concat (map (BP.generated_sources plan) (BP.generated_input_owner_nodes plan)))
+        (List.concat (map (BP.generated_sources plan) (BP.generated_source_owner_nodes plan)))
     (* Extra inputs of the selected nodes: an expansion whose directories
        moved is redone; file hashes come from the check above. *)
     fun recorded_expansion node (_, base, decl) =

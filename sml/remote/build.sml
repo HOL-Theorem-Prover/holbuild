@@ -52,7 +52,7 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
     fun matching_fast_keys input_key plan keys =
       case HolbuildBuildPlan.root_nodes plan of
           [root] =>
-            if not (null (HolbuildBuildPlan.generated_input_owners plan)) then NONE
+            if not (null (HolbuildBuildPlan.generated_source_owners plan)) then NONE
             else
               let val computed = keys ()
               in if HolbuildBuildPlan.input_key_for computed root = input_key then SOME computed else NONE end
@@ -196,8 +196,8 @@ fun plan_remote_resubmit {url, tc : HolbuildToolchain.t, project, jobs,
       (planned,
        case HolbuildBuildPlan.root_nodes plan of
            [root] =>
-             if not (null (HolbuildBuildPlan.generated_input_owners plan)) then
-               reject_plan "the plan has theories that write files planning reads"
+             if not (null (HolbuildBuildPlan.generated_source_owners plan)) then
+               reject_plan "the plan has theories that write SML sources"
              else
                Option.mapPartial (fn batch_id =>
                  if HolbuildResubmit.confirm_plan (HolbuildBuildPlan.input_key_for (keys ()) root)
@@ -271,7 +271,7 @@ fun confirm_heaps plan keys =
 
 fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_checkpoints, prepared_or_watch,
            planning_ahead, plan_dropped, pending_plan_write, last_plan_record, last_checkout, write_pending_plan,
-           plan_build_with, plan_after_input_owners, build_theory_locally, execute_build, after_success}
+           plan_build_with, plan_after_source_owners, build_theory_locally, execute_build, after_success}
           ({url, remote_only, detach, attach, priority, batch_deadline, speculative_loading, probe,
             resubmit_args, wait_for_heaps} : request) =
   let
@@ -768,15 +768,15 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
         handle Scheduling.RequiredMarkedLog e => raise e
       end
     (* The owner's batch must not publish the requested plan's record. *)
-    fun build_owners (options, owner_plan, toolchain_key, keys) =
+    fun build_owners (options, owner_plan, toolchain_key) =
       let val requested_write = !pending_plan_write
       in
         pending_plan_write := ignore;
         after_remote_build (fn () => pending_plan_write := requested_write) (fn () =>
-          remote_build_plan (options, owner_plan, keys, toolchain_key)
-            {rebuilt = false, attach = NONE, fast = NONE, record_verdict = false})
+          remote_build_plan (options, owner_plan, build_input_keys tc project options owner_plan toolchain_key,
+                             toolchain_key) {rebuilt = false, attach = NONE, fast = NONE, record_verdict = false})
       end
-    val reason = "theories that write files planning reads build before the rest is planned"
+    val reason = "theories that write SML sources build before the rest is planned"
     (* The batch's keys cannot be matched until the generated sources exist. *)
     fun follow_then_build batch_id =
       let
@@ -816,7 +816,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
          handle e => (warn_unmatched_logs names (!pending); raise e))
       end
   in
-    case (HolbuildBuildPlan.generated_input_owners plan, detach, attach) of
+    case (HolbuildBuildPlan.generated_source_owners plan, detach, attach) of
         (_ :: _, true, _) => raise Error ("remote execution: " ^ reason)
       | (_ :: _, false, SOME batch_id) => follow_then_build batch_id
       | _ =>
@@ -824,7 +824,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             val (arguments as (_, actual, actual_keys, _), rebuilt) =
               (let
                  val (({plan, toolchain_key, ...} : planned, options, keys), rebuilt) =
-                   plan_after_input_owners true build_owners initial
+                   plan_after_source_owners true build_owners initial
                in ((options, plan, keys (), toolchain_key), rebuilt) end)
               handle e => (HolbuildCommandSummary.observe_plan project plan; raise e)
           in
