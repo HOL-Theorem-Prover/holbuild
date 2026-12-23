@@ -160,8 +160,11 @@ more, then plan again:
 - Generators can keep changing each other's files, so limit the rounds.
 - `complete` doesn't cover SML sources. Check that every file in `outputs` exists.
 
-Planning fails if it reads a generated file under another name than the declared one,
-through a symbolic link for example.
+Read a generated file by its declared name. Once the file is written, planning fails if
+it reads it under another name, through a symbolic link for example. Before that, planning
+doesn't see it under such a name: it reports a named file as missing, and `generators`
+leaves out the theory that writes a file a directory or glob would find. `run-theory`
+gives a theory only the files that its plan found, so its result fits its input key.
 
 `check` replaces a generated file that differs from what its theory writes.
 `--keep-generated FILE=KEY` keeps an edited one while `KEY` is still the theory's input

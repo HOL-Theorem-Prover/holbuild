@@ -231,6 +231,7 @@ generators it waits for. When
 is false, a selected theory has yet to write another's extra input, and the plan
 covers only the generators that don't depend on one. Run them and plan again.
 A generated file must be read under its declared name.
+Planning fails if it reads one that is present under another name.
 With
 .BI \-\-plan\-out " FILE"
 also write an opaque handoff for the selected theories.
@@ -632,6 +633,7 @@ is gone, it may write nothing, and still exits 0.
 .TP
 .B \-\-generated\-inputs
 Use the generated files present instead of overwriting them.
+The theory gets only the extra inputs that planning found.
 .TP
 .B run\-script \-\-context \fITHEORY\fR \-\-script \fIFILE\fR \-\-cache\-dir \fIDIR\fR \-\-event\-fd \fIN\fR [\fIOPTIONS\fR]
 Run one HOL script offline in a theory context using ready artifacts in the local cache.

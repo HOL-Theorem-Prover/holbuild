@@ -1302,10 +1302,15 @@ local
                         List.all (fn dep => Storage.cached_file_hash hashes (#data_path (Base.theory_outputs dep))
                                              = SOME hash) deps
         in List.all matches recorded end
+      (* Preparing the dependencies can write a file that the input key doesn't
+         cover, so expanding the extra inputs again could find more of them. *)
+      val make_action =
+        if HolbuildSourceIndex.takes_generated_inputs () then Actions.theory_action_from_planned_inputs
+        else Actions.theory_action
       fun probe point script =
         let
           val heap_key = Proof.dependency_context_key project toolchain_key plan keys node
-          val action = Actions.theory_action root plan keys toolchain_key heap_key node
+          val action = make_action root plan keys toolchain_key heap_key node
           fun deps_ready () = not session orelse isSome (Proof.deps_output_key project toolchain_key plan node)
           fun check_probe () = (check (); if !interrupted then raise Control.Cancelled else ())
         in
@@ -1326,7 +1331,7 @@ local
             case cached_key of
                 SOME _ => Proof.dependency_context_key_for_outputs toolchain_key plan keys node cached_key
               | NONE => Proof.dependency_context_key project toolchain_key plan keys node
-          val action = Actions.theory_action root plan keys toolchain_key heap_key node
+          val action = make_action root plan keys toolchain_key heap_key node
           val stage = Actions.action_stage root action
           val _ = attempt_log := SOME (Cache.stage_build_output stage)
           val marker = Path.concat (stage, Base.deps_loaded_marker)
@@ -1652,7 +1657,8 @@ local
                 then LocalBuild.build_outline project plan view library_dir dep else ()) deps
               val _ = prepare_tools ()
               val result =
-                Schedule.build_speculative {check = check, observe_child = observe, current_log_dir = SOME log_dir}
+                Schedule.build_speculative {check = check, observe_child = observe, current_log_dir = SOME log_dir,
+                                            make_action = make_action}
                   options tc project context plan keys toolchain_key home view attempt outline (SOME launch) node
                 handle e as Wire.EventOutput _ => raise e
                      | e => (check ();

@@ -556,10 +556,11 @@ fun run_once mode tc cli_jobs prepared
                          graph = HolbuildProjectGraph.resolve {project = project, resolution = resolution},
                          toolchain_key = toolchain_key, options = handoff_options, planned = planned})
                 | _ => ()
-            fun finish_with generated
+            fun finish_with generated check
                   (({index, plan, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned), options, keys) =
               let
                 val keys = keys ()
+                val _ = check plan
                 val _ = write_handoff toolchain_key
                   (SOME {index = index, plan = plan, entry_plan = entry_plan,
                          timeouts = #node_tactic_timeouts options})
@@ -567,22 +568,21 @@ fun run_once mode tc cli_jobs prepared
             (* A node with a missing extra input has no key, so plan only the
                generators that can run without it. *)
             fun finish (planned as ({plan, ...} : HolbuildRemoteBuild.planned, _, _)) =
-              if not (HolbuildSourceIndex.takes_generated_inputs ()) then finish_with NONE planned
+              if not (HolbuildSourceIndex.takes_generated_inputs ()) then finish_with NONE ignore planned
               else
                 let
                   val found as {generators, ready, lacking} = GeneratedInputs.find plan
-                  fun generated complete generators =
-                    SOME {complete = complete, generators = generators,
-                          check = fn part => GeneratedInputs.check {root = #root project, whole = plan, plan = part} found}
+                  fun finish_generated complete generators =
+                    finish_with (SOME {complete = complete, generators = generators})
+                      (fn part => GeneratedInputs.check {root = #root project, whole = plan, plan = part} found)
                   val names = map BP.logical_name
                 in
-                  if null ready then GeneratedInputs.check_lacking {root = #root project, plan = plan} found else ();
                   (* Without generators, computing the keys reports the missing file. *)
-                  if null lacking orelse null generators then finish_with (generated true generators) planned
+                  if null lacking orelse null generators then finish_generated true generators planned
                   else if null ready then
                     raise Error ("extra inputs are missing, and no theory that writes files can run without them: " ^
                                  String.concatWith ", " (names lacking))
-                  else finish_with (generated false ready)
+                  else finish_generated false ready
                          (with_options (prepare_plan (names (map #node ready)) (prepared_sources ())))
                 end
             fun empty_plan empty =
@@ -604,7 +604,7 @@ fun run_once mode tc cli_jobs prepared
                           toolchain_key = toolchain_key, options = handoff_options, target = target})
                        val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
                      in
-                       finish_with NONE (with_plan_options (fn _ => fn _ => fn _ => timeouts)
+                       finish_with NONE ignore (with_plan_options (fn _ => fn _ => fn _ => timeouts)
                          {index = index, targets = [target], entry_plan = NONE, plan = plan,
                           toolchain_key = toolchain_key, components = NONE})
                      end

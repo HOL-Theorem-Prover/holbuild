@@ -49,7 +49,7 @@ in
 
 type table_outputs = {load_index : string option, plan_deps : string option}
 type delta_output = {base : string option, output : string} option
-type generated = {complete : bool, generators : HolbuildGeneratedInputs.generator list, check : Plan.t -> unit}
+type generated = {complete : bool, generators : HolbuildGeneratedInputs.generator list}
 
 fun build_flags args =
   let
@@ -167,7 +167,6 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
               raise Options.Error "plan source inventory changed during generator execution"
             else ()
     val _ = Option.app reject_changed_input (Plan.changed_input plan)
-    val _ = Option.app (fn {check, ...} : generated => check plan) generated
     fun check_source (_, {path, sha256} : Records.file, _) =
       if (HolbuildFileUtil.hash_regular (absolute path) = sha256 handle IO.Io _ => false) then ()
       else reject_changed_input path
@@ -299,7 +298,7 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
     table_keys (Option.map #key load_index) (Option.map PlanDeps.key plan_deps) @
     (case generated of
          NONE => []
-       | SOME {complete, generators, ...} => generated_fields {complete = complete, generators = map generator generators})
+       | SOME {complete, generators} => generated_fields {complete = complete, generators = map generator generators})
   end
 
 fun render jobs (outputs : table_outputs) request tc theories project exact_key planned =

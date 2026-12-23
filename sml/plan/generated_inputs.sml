@@ -8,13 +8,10 @@ structure HolbuildGeneratedInputs : sig
      the generators that don't depend on one. *)
   type t = {generators: generator list, ready: generator list, lacking: HolbuildBuildPlan.node list}
   val find: HolbuildBuildPlan.t -> t
-  (* Raises HolbuildBuildPlan.Error if an extra input that LACKING nodes of the
-     plan name is a generated file under another name than the declared one.  ROOT
-     is the project's, which the message leaves out. *)
-  val check_lacking: {root: string, plan: HolbuildBuildPlan.t} -> t -> unit
-  (* The same for the files read by a plan of the whole selection or a part of
-     it, WHOLE being the plan that FIND was given.  Covers the files that would
-     have been read had they been written.  The plan's keys must be computed. *)
+  (* Raises HolbuildBuildPlan.Error if a plan of the whole selection or a part of
+     it read a file that a selected theory writes under another name than one that
+     is listed.  WHOLE is the plan that FIND was given, and ROOT the project's,
+     which the message leaves out.  The plan's keys must be computed. *)
   val check: {root: string, whole: HolbuildBuildPlan.t, plan: HolbuildBuildPlan.t} -> t -> unit
 end =
 struct
@@ -69,20 +66,17 @@ fun written_sources plan =
         | outputs => List.filter (is_source (BP.generated_sources plan node)) (map #2 outputs)
   end
 
-(* The extra inputs a node names that aren't there, once a [[generate]] command
-   that makes one has run. *)
-fun missing_extra_inputs plan node =
+(* Whether an extra input a node names isn't there, once a [[generate]] command
+   that makes it has run. *)
+fun lacks_extra_input plan node =
   let
     fun missing (decl as (_, base, name)) =
-      let
-        val paths = map #root (BP.input_places plan node decl)
-        fun absent () = not (List.exists FileUtil.path_exists paths)
+      let fun absent () = not (List.exists (FileUtil.path_exists o #root) (BP.input_places plan node decl))
       in
-        if HolbuildManifestUtil.glob_like name orelse not (absent ()) then []
-        else (HolbuildComponentProvider.ensure_extra_input (BP.analysis_state plan) (BP.source_of node) base name;
-              if absent () then paths else [])
+        not (HolbuildManifestUtil.glob_like name) andalso absent () andalso
+        (HolbuildComponentProvider.ensure_extra_input (BP.analysis_state plan) (BP.source_of node) base name; absent ())
       end
-  in List.concat (map missing (BP.extra_input_decls plan node)) end
+  in List.exists missing (BP.extra_input_decls plan node) end
 
 fun find plan =
   let
@@ -100,7 +94,7 @@ fun find plan =
     val unwritten = Redblackset.filter (not o FileUtil.readable) read
     val lacking = List.filter (fn node =>
       List.exists (fn (path, _) => Redblackset.member (unwritten, path)) (extra_inputs node) orelse
-      not (null (missing_extra_inputs plan node))) selected
+      lacks_extra_input plan node) selected
     val lacking_keys = string_set (map BP.key lacking)
     val modules = group (List.concat (map (fn node =>
       List.mapPartial (fn path => Option.map (fn (_, name) => (name, node)) (Index.source_module (Path.file path)))
@@ -133,103 +127,43 @@ fun find plan =
 
 (* Where a file is: the real directory with the file's own name, since writing
    an output replaces a link there. *)
-fun real_places () =
+fun place_in_real_dir () =
   let
     val dirs = ref (Binarymap.mkDict String.compare)
     fun real dir =
       case Binarymap.peek (!dirs, dir) of
           SOME path => path
-        | NONE =>
-            let val path = FS.fullPath dir handle OS.SysErr _ => if Path.dir dir = dir then dir else place dir
-            in dirs := Binarymap.insert (!dirs, dir, path); path end
-    and place path = Path.concat (real (Path.dir path), Path.file path)
-  in {real = real, place = place} end
+        | NONE => let val path = FS.fullPath dir in dirs := Binarymap.insert (!dirs, dir, path); path end
+  in fn path => Path.concat (real (Path.dir path), Path.file path) end
 
-(* The places a path leads through, one link at a time. *)
+(* The places a file that exists is read through, one link at a time. *)
 fun trail place path =
-  let
-    fun follow 0 _ = []
-      | follow left path =
-          let val here = place path
-          in
-            here ::
-            (if Index.is_link here then
-               let val target = FS.readLink here
-               in follow (left - 1) (if Path.isAbsolute target then target else Path.concat (Path.dir here, target)) end
-             else [])
-          end
-  in follow 40 path end
-
-(* A check that a path read is no generated file under another name. *)
-fun name_check root whole (generated : t) {place, real = _} =
-  let
-    val listed = string_set (List.concat (map (map #2 o #outputs) (#generators generated)))
-    val written = group (map (fn file as (path, _) => (place path, file)) (written_files whole))
-    val shown = Index.relative_path root
-    fun check_name read (path, node) =
-      if read = path andalso Redblackset.member (listed, path) then ()
-      else raise BP.Error (shown read ^ " is read by planning, and " ^ BP.logical_name node ^ " writes it as " ^ shown path ^
-                           ": read it by the declared name")
+  let val here = place path
   in
-    {check_name = check_name,
-     check_read = fn read => List.app (List.app (check_name read) o written) (trail place read)}
+    here ::
+    (if Index.is_link here then
+       let val target = FS.readLink here
+       in trail place (if Path.isAbsolute target then target else Path.concat (Path.dir here, target)) end
+     else [])
   end
 
-fun check_lacking {root, plan} (generated : t) =
-  let val {check_read, ...} = name_check root plan generated (real_places ())
-  in List.app (List.app check_read o missing_extra_inputs plan) (#lacking generated) end
-
-fun check {root, whole, plan} generated =
-  let
-    val places as {real, place} = real_places ()
-    val files = written_files whole
-    val {check_name, check_read} = name_check root whole generated places
-    val unwritten = map (fn file as (path, _) => (place path, file)) (List.filter (not o FileUtil.readable o #1) files)
-    fun by_directory files = group (List.concat (map (fn (at, file) =>
-      map (fn dir => (dir, (at, file))) (reached_from at)) files))
-    val under = by_directory unwritten
-    (* What a directory under its real name can show under another one. *)
-    val renamed_under = by_directory (List.filter (fn (at, (path, _)) => at <> path) unwritten)
-    val output_roots = List.mapPartial HolbuildProject.package_extra_output_root
-      (BP.analysis_packages (BP.analysis_state plan))
-    fun is_inside dir path = path = dir orelse String.isPrefix (dir ^ "/") path
-    fun check_unwritten places seen_at at files =
-      List.app (fn (file_at, file) =>
-        let val read = canonical (seen_at ^ String.extract (file_at, size at, NONE))
-        in if List.exists (fn {names, ...} => names read) places then check_name read file else () end) files
-    fun check_directory places dir =
-      let
-        val at = real dir
-        val _ = check_unwritten places dir at ((if at = dir then renamed_under else under) at)
-        fun check_link name =
-          let val link = Path.concat (dir, name)
-          in
-            if Index.is_link link andalso not (FileUtil.path_exists link) then
-              List.app (fn at => check_unwritten places link at (under at)) (trail place link)
-            else ()
-          end
-      in List.app check_link (BP.list_dir dir) end
-    fun check_input node (decl as (_, base, name), seen) =
-      let val id = String.concatWith "\000" [BP.package node, base, name]
-      in
-        if Redblackset.member (seen, id) then seen
-        else
-          let
-            val {files, dirs} = BP.planned_input_expansion plan node decl
-            fun is_walked dir = FileUtil.is_dir dir andalso not (List.exists (fn root => is_inside root dir) output_roots)
-          in
-            List.app (check_read o canonical o #2) files;
-            if null unwritten then ()
-            else List.app (check_directory (BP.input_places plan node decl)) (List.filter is_walked (map (canonical o #1) dirs));
-            Redblackset.add (seen, id)
-          end
-      end
-  in
-    if null files then ()
-    else
-      (List.app (check_read o canonical o #source_path o BP.source_of) (BP.universe_nodes plan);
-       ignore (List.foldl (fn (node, seen) => List.foldl (check_input node) seen (BP.extra_input_decls plan node))
-         no_strings (BP.selected_nodes plan)))
-  end
+fun check {root, whole, plan} (generated : t) =
+  case List.filter (FileUtil.readable o #1) (written_files whole) of
+      [] => ()
+    | present =>
+        let
+          val place = place_in_real_dir ()
+          val listed = string_set (List.concat (map (map #2 o #outputs) (#generators generated)))
+          val written = group (map (fn file as (path, _) => (place path, file)) present)
+          val shown = Index.relative_path root
+          fun check_name read (path, node) =
+            if read = path andalso Redblackset.member (listed, path) then ()
+            else raise BP.Error (shown read ^ " is read by planning, and " ^ BP.logical_name node ^ " writes it as " ^
+                                 shown path ^ ": read it by the declared name")
+          fun check_read read = List.app (List.app (check_name read) o written) (trail place read)
+          fun input_files node = List.concat (map (map #2 o BP.snapshot_input_files plan node) (BP.extra_input_decls plan node))
+          val sources = map (#source_path o BP.source_of) (BP.universe_nodes plan)
+          val inputs = List.concat (map input_files (BP.selected_nodes plan))
+        in Redblackset.app check_read (string_set (map canonical (sources @ inputs))) end
 
 end

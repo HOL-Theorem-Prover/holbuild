@@ -159,23 +159,29 @@ refused_name() {
   refused_plan "$names" "src/$1 is read by planning, and GenTheory writes it as src/$2: read it by the declared name"
 }
 
-# A link to a generated file, before the file is written and after.
+# A link to a generated file is refused once the file is there.  Before that,
+# planning doesn't see it.
 make_names alias data.txt alias.txt
 ln -s data.txt "$names/src/alias.txt"
-refused_name alias.txt data.txt
+refused_plan "$names" "extra dependency not found: $names/src/alias.txt"
 echo data > "$names/src/data.txt"
 refused_name alias.txt data.txt
+echo earlier > "$tmpdir/handoff"
+if plan "$names" --plan-out "$tmpdir/handoff" > "$tmpdir/handoff.log" 2>&1; then
+  echo "a plan with a handoff was not refused" >&2
+  exit 1
+fi
+require_grep 'read it by the declared name' "$tmpdir/handoff.log"
+[[ $(< "$tmpdir/handoff") == earlier ]]
 make_names directory data.txt results
 mkdir "$names/src/results"
 ln -s ../data.txt "$names/src/results/alias.txt"
-refused_name results/alias.txt data.txt
+plan "$names" > "$tmpdir/directory.json"
 echo data > "$names/src/data.txt"
 refused_name results/alias.txt data.txt
-make_names glob data.txt 'al*.txt'
-ln -s data.txt "$names/src/alias.txt"
-refused_name alias.txt data.txt
-echo data > "$names/src/data.txt"
-refused_name alias.txt data.txt
+make_names dotlink out/data.txt '.holbuild/*.txt'
+ln -s out "$names/src/.holbuild"
+plan "$names" > "$tmpdir/dotlink.json"
 
 make_names command data.txt alias.txt
 echo data > "$names/src/data.txt"
@@ -197,7 +203,28 @@ refused_name real/data.txt linked/data.txt
 make_names empty out/data.txt 'view/*.txt'
 mkdir "$names/src/out"
 ln -s out "$names/src/view"
+plan "$names" > "$tmpdir/empty.json"
+echo data > "$names/src/out/data.txt"
 refused_name view/data.txt out/data.txt
+
+# Reader's key covers no file, and restoring GenTheory for it writes one that
+# the glob would then find through two links.
+make_names late out/data.txt 'alias*.txt'
+ln -s out "$names/src/view"
+ln -s view/data.txt "$names/src/alias.txt"
+{
+  echo 'open HolKernel Parse boolLib bossLib GenTheory;'
+  printf '%s\n' "${reads[@]}"
+  cat <<'SML'
+val _ = new_theory "Reader";
+val _ = save_thm (if OS.FileSys.access ("alias.txt", []) then "read_alias" else "read_nothing", TRUTH);
+Theorem proved: T
+Proof simp[]
+QED
+val _ = export_theory ();
+SML
+} > "$names/src/ReaderScript.sml"
+plan "$names" > "$tmpdir/late.json"
 
 make_names member generated.txt given.txt
 echo given > "$names/src/given.txt"
@@ -341,6 +368,10 @@ for name, complete, expected in [
     ("linked", True, {"GenTheory": (["src/linked/data.txt"], [])}),
     ("unmatched", True, gen),
     ("dotted", True, {}),
+    ("directory", True, {}),
+    ("dotlink", True, {}),
+    ("empty", True, {}),
+    ("late", True, {}),
     ("dotfiles-missing", True, dotfiles),
     ("dotfiles-present", True, dotfiles),
 ]:
@@ -384,6 +415,24 @@ assert first.read_text() == edit
 run_theory("SecondTheory")
 assert first.read_text() == edit
 assert "val n = 11 end" in second.read_text()
+
+
+# The reader's own run, pipelined and plain, gets the files its key covers.
+late = load("late")
+[late_reader] = [node for node in late["nodes"] if node["id"] == "ReaderTheory"]
+assert late_reader["pipeline"], late_reader
+for name, flags in ("written", []), ("pipelined", ["--control-fd", "0"]), ("plain", []):
+    checkout = tmp / name
+    shutil.copytree(tmp / "names-late", checkout, symlinks=True)
+    theory = "GenTheory" if name == "written" else "ReaderTheory"
+    events = run_cli([bin_path, "run-theory", "--generated-inputs", "--target", theory,
+                      "--input-key", keys(late)[theory], "--event-fd", "1", *flags], checkout, input_text="")
+    if theory == "ReaderTheory":
+        assert ('"outline_ready"' in events) is (name == "pipelined"), events
+        assert (checkout / "src/out/data.txt").exists()
+        [signature] = checkout.glob(".holbuild/**/ReaderTheory.sig")
+        assert "read_nothing" in signature.read_text(), (name, signature.read_text())
+        (tmp / "cache/actions" / keys(late)[theory] / "manifest").unlink()
 
 
 def check_child(key, *flags):
@@ -448,6 +497,16 @@ holbuild("check", "--keep-generated", f"src/results/data.txt={data_key}",
 copies = {path.name: path.read_text() for path in (readers / "src").glob("*.copy")}
 assert copies == dict.fromkeys(("named.copy", "whole.copy", "glob.copy"), "old\n"), copies
 
+# A fresh check gives a reader what the theory it depends on has just written.
+for name, flags in ("fresh-check", []), ("fresh-check-flag", ["--generated-inputs"]):
+    checkout = tmp / name
+    shutil.copytree(readers, checkout, ignore=shutil.ignore_patterns(".holbuild", "results", "*.copy"))
+    (checkout / "src/results").mkdir()
+    manifest = checkout / "holproject.toml"
+    manifest.write_text(manifest.read_text().replace("[actions.GlobTheory]\n", '[actions.GlobTheory]\ndeps = ["DataTheory"]\n'))
+    holbuild("check", *flags, "GlobTheory", cwd=checkout)
+    assert (checkout / "src/glob.copy").read_text() == "generated\n", name
+
 packaged = load("app")
 [pack] = packaged["generators"]
 assert packaged["complete"] and pack["theory"] == "PackTheory", pack
@@ -481,6 +540,23 @@ assert "n = 5" in output.read_text(), output.read_text()
 # A link in a package's output directory gives no file a second name.
 (module.parent / "out").mkdir()
 (module.parent / "view").symlink_to("out")
-linked_output = load_plan(holbuild("plan", "--json", "--generated-inputs", "ReaderTheory", "GenTheory", cwd=app))
+from_package = ["plan", "--json", "--generated-inputs", "ReaderTheory", "GenTheory"]
+linked_output = load_plan(holbuild(*from_package, cwd=app))
 assert linked_output["complete"] and linked_output["generators"] == [], linked_output["generators"]
+
+# A theory of the project that names that link reads what it leads to.
+(app / "src/OwnScript.sml").write_text("""open HolKernel Parse boolLib bossLib;
+val _ = new_theory "Own";
+val _ = export_theory ();
+""")
+view = (module.parent / "view").relative_to(app)
+with (app / "holproject.toml").open("a") as manifest:
+    manifest.write(f'\n[actions.OwnTheory]\nextra_deps = ["{view}"]\n')
+from_package.append("OwnTheory")
+before = load_plan(holbuild(*from_package, cwd=app))
+assert before["complete"] and before["generators"] == [], before["generators"]
+(module.parent / "out/data.txt").write_text("data\n")
+refused = subprocess.run([bin_path, *from_package], cwd=app, capture_output=True, text=True, timeout=120)
+message = f"{view}/data.txt is read by planning, and GenTheory writes it as {view.parent}/out/data.txt"
+assert refused.returncode and message in refused.stdout + refused.stderr, (refused.stdout, refused.stderr)
 PY
