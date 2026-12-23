@@ -98,7 +98,7 @@ expect plan-timeout none
 complete "$outside" plan-handoff plan --plan
 expect plan-handoff --plan-deps-delta-out --plan-deps-out --plan-out
 complete "$outside" plan-slice plan --base
-expect plan-slice --base-plan-deps-delta --base-slice
+expect plan-slice --base-load-index --base-plan-deps --base-plan-deps-delta --base-slice
 complete "$outside" plan-load-index plan --load-
 expect plan-load-index --load-index-out
 complete "$outside" run-theory-keys run-theory --input

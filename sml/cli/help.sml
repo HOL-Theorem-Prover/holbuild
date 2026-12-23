@@ -259,6 +259,8 @@ fun command_text "build" =
     \--base-slice FILE reads a prior plan slice and reports a delta or typed fallback.\n\
     \--plan-deps-delta-out FILE writes a cumulative overlay for a base slice.\n\
     \--base-plan-deps-delta FILE carries forward the prior overlay.\n\
+    \--base-load-index FILE and --base-plan-deps FILE, the tables of the base plan, let\n\
+    \the delta cover edits that change dependencies.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-theory" =
@@ -289,7 +291,8 @@ fun command_text "build" =
   | command_text "run-script" =
     "Usage:\n\
     \  holbuild run-script --context THEORY --script FILE [--support FILE]...\n\
-    \    [--load NAME]... [--stage THEORY]... (--output NAME... | --streams)\n\
+    \    [--input SHA256|RUN_KEY:OUTPUT]... [--load NAME]... [--stage THEORY]...\n\
+    \    (--output NAME... | --streams) [--toolchain-exact SHA256]\n\
     \    [--timeout SECONDS] [--held FILE] [--fetch-only] [--probe-point HANDLE]\n\
     \    --cache-dir DIR --event-fd N [--control-fd M]\n\n\
     \Run offline in the selected theory context using the local cache.\n\

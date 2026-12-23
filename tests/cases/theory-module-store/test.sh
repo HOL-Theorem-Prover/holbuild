@@ -30,6 +30,21 @@ val _ = check "the store is not configured"
           (List.all (fn s => has "configureTheoryModuleCache {directory = \\\"/s\\\", base_state = \\\"/b\\\"}" s)
                     [policy true, policy false]);
 
+structure CompilerSpecific = struct
+  fun quietbind text =
+    let
+      val rest = ref (String.explode text)
+      fun next () = case !rest of [] => NONE | c :: cs => (rest := cs; SOME c)
+    in while not (null (!rest)) do PolyML.compiler (next, []) () end
+end;
+structure TheoryModules = struct val serial = ref 0 end;
+fun first_serial () =
+  (TheoryModules.serial := 0;
+   CompilerSpecific.quietbind (policy false);
+   !TheoryModules.serial);
+val _ = check "two children can write a module under the same temporary name"
+          (first_serial () <> first_serial ());
+
 (* The HOL directories h1 and h2 sit beside the cache. *)
 val tmpdir = OS.Path.dir (valOf (OS.Process.getEnv "HOLBUILD_CACHE"));
 fun tc hol = {holdir = OS.Path.concat (tmpdir, hol), maxheap = NONE, kernel_variant = HolbuildToolchain.StandardKernel};

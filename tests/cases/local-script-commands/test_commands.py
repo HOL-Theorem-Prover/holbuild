@@ -1,4 +1,5 @@
 import dataclasses
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-binary, tmp_arg = sys.argv[1:]
+binary, tmp_arg, toolchain_exact = sys.argv[1:]
 tmp = Path(tmp_arg)
 cache = Path(os.environ["HOLBUILD_CACHE"])
 context = Path(".holbuild/run-output/HOL/boolTheory")
@@ -133,6 +134,23 @@ assert key == run([*script, "--fetch-only"], "cached", skip=True)
 assert not context.exists()
 assert key == run(script, "cached", control=True, skip=True)
 assert (context / "result").read_text() == "staged bytes\n"
+
+with_inputs = ["--script", "inputs.sml", "--output", "result"]
+exact = [*with_inputs, "--input", f"{key}:result", "--toolchain-exact", toolchain_exact]
+input_key = run(exact, "done")
+assert input_key == (tmp / "export-inputs").read_text().split()[1]
+uppercase = [*with_inputs, "--input", f"{key.upper()}:result", "--toolchain-exact", toolchain_exact]
+assert input_key == run(uppercase, "cached")
+numbered = (context / "result").read_bytes()
+assert numbered == b"1 staged bytes\n"
+run([*with_inputs, "--input", f"{key}:result", "--input", hashlib.sha256(numbered).hexdigest()], "done")
+assert (context / "result").read_text() == "1 staged bytes\n2 1 staged bytes\n"
+absent = "0" * 64
+for source in (absent, f"{absent}:result", f"{key}:other"):
+    run([*with_inputs, "--input", source], "failed", 3, failure="input-missing")
+run([*with_inputs, "--toolchain-exact", absent], "failed", 4, failure="spec-rejected")
+for malformed in (["--input", "short"], ["--toolchain-exact", "A" * 64]):
+    run(with_inputs + malformed, "rejected", 4)
 
 held = tmp / "held"
 held.write_text(key + "\n")
