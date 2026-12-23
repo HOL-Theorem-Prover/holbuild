@@ -53,7 +53,8 @@ fun command name : command =
         {flags = theory_run_flags,
          valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories), ("--plan-out", Nothing), ("--base-slice", Nothing),
            ("--load-index-out", Nothing), ("--plan-deps-out", Nothing),
-           ("--base-plan-deps-delta", Nothing), ("--plan-deps-delta-out", Nothing)],
+           ("--base-plan-deps-delta", Nothing), ("--plan-deps-delta-out", Nothing),
+           ("--base-load-index", Nothing), ("--base-plan-deps", Nothing)],
          operands = Targets}
     | "run-theory" =>
         {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
