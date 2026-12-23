@@ -1462,7 +1462,7 @@ fun write_probe_config policy time_steps (action : Base.theory_action)
 exception ScriptFailure of string
 
 type verdict_event =
-  {log : string, handles : string list, executions : string, parents : (string * string) list,
+  {log : string, handles : string list, run_id : string, executions : string, parents : (string * string) list,
    failure : string option, scan : HolbuildStatus.scan_summary option,
    replay_timing_path : string, resumed_declaration : int option}
 type verdict_observer =
@@ -1585,7 +1585,10 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       then (Base.ensure_dir scan_points_dir;
             SOME (checkpoint_publisher probe_store scan_family (HolbuildToolchain.base_state tc)))
       else NONE
-    val probe_attempt = if marked then Base.probe_attempt_id () else ""
+    val probe_attempt =
+      if marked then Base.probe_attempt_id ()
+      else if time_steps then HolbuildTempPath.new_token ()
+      else ""
     val probe_inputs = if checked_evidence then probe_run_inputs tc action else ""
     val plumbing = if probe_inputs = "" then [] else probe_plumbing ()
     val _ = Base.proof_source := NONE
@@ -1938,7 +1941,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       else
         (if time_steps then
            let val executions = read_executions ()
-           in if executions = "" then () else append_footer (Base.proof_execution_block "" executions) end
+           in if executions = "" andalso probe_attempt = "" then ()
+              else append_footer (Base.proof_execution_block probe_attempt executions) end
          else ();
          if isSome observe_checked andalso checked then
            let
@@ -2123,7 +2127,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               val _ = validate_attempt true edit_parents
               val (handles, executions) = prepare_probe_footer ()
               val _ = report record_verdict
-                {log = build_log, handles = handles, executions = executions,
+                {log = build_log, handles = handles, run_id = probe_attempt, executions = executions,
                  replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
                  parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE, scan = NONE}
             in passed := true; Base.remove_file ready end
@@ -2142,7 +2146,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                     val _ = report_primary_failure ()
                   in
                     report record_verdict
-                      {log = build_log, handles = handles, executions = executions,
+                      {log = build_log, handles = handles, run_id = probe_attempt, executions = executions,
                        replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
                        parents = current_parents parents, failure = SOME detail, scan = NONE};
                     failed_reported := true
@@ -2349,7 +2353,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                val _ = report_primary_failure ()
              in
                report record_verdict
-                 {log = build_log, handles = handles, executions = executions,
+                 {log = build_log, handles = handles, run_id = probe_attempt, executions = executions,
                   replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
                   parents = current_parents path, failure = SOME detail, scan = !scan_summary}
              end
