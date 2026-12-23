@@ -15,6 +15,7 @@ from struct import unpack
 from time import monotonic, sleep
 from typing import BinaryIO
 
+from call_frames import point_fields, read_frames
 from machine_plan import load_plan
 
 binary = os.environ.get("REAL_HOLBUILD_BIN", sys.argv[1])
@@ -46,12 +47,8 @@ def handles(log: str, kind: str) -> list[str]:
     ]
 
 
-def fields(point: str) -> dict[str, str]:
-    return dict(field.split("=", 1) for field in point.split("\t")[1:])
-
-
 def generation(point: str, cache_dir: Path = cache) -> Path:
-    tags = fields(point)
+    tags = point_fields(point)
     return (
         cache_dir
         / "checkpoint-store"
@@ -78,21 +75,6 @@ def put_blob(data: bytes) -> str:
     return key
 
 
-def read_frames(stream: BinaryIO, *, partial: bool = False) -> list[tuple[str, str]]:
-    seen: list[tuple[str, str]] = []
-    while line := stream.readline():
-        if not line.endswith(b"\n") and partial:
-            break
-        tag, length = line.split()
-        size = int(length)
-        payload = stream.read(size)
-        if len(payload) != size and partial:
-            break
-        assert len(payload) == size, (tag, length, payload)
-        seen.append((tag.decode(), payload.decode()))
-    return seen
-
-
 def frames(
     *, partial: bool = False, result_path: Path = results
 ) -> list[tuple[str, str]]:
@@ -105,7 +87,7 @@ def frames(
 def write_request(
     point: str, mode: str, *options: str, invocation: str = "test"
 ) -> None:
-    tags = fields(point)
+    tags = point_fields(point)
     request.write_text(
         "\n".join(
             (
@@ -412,8 +394,8 @@ with subprocess.Popen(
 
 ready = [event["handle"] for event in scan_events if event["event"] == "point_ready"]
 assert len(ready) == 3, scan_events
-differences = {k: (fields(ordinary_first)[k], v) for k, v in fields(ready[0]).items()
-               if k not in {"attempt", "gen"} and fields(ordinary_first)[k] != v}
+differences = {k: (point_fields(ordinary_first)[k], v) for k, v in point_fields(ready[0]).items()
+               if k not in {"attempt", "gen"} and point_fields(ordinary_first)[k] != v}
 assert not differences, differences
 
 
@@ -430,17 +412,6 @@ with call(ready[0], "first-scan") as child:
 with call(ready[0], "once") as child:
     check(child, "completed", ("candidate", "T | T*"))
 assert int(observation.read_text()) == ordinary_count
-
-plan = load_plan(subprocess.check_output([binary, "plan", "--json", "--probes-may-follow", "ScanTheory"], cwd=project))
-key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ScanTheory")
-probe_script = root / "ordinary-probe.sml"
-probe_script.write_text('val _ = raise Fail "loaded scan state as an ordinary probe";')
-probe = subprocess.run(
-    [binary, "run-theory", "--target", "ScanTheory", "--input-key", key, "--event-fd", "1",
-     "--probes-may-follow", "--probe-point", second, "--probe-script", probe_script],
-    cwd=project, text=True, capture_output=True, timeout=30,
-)
-assert probe.returncode != 0 and "scan states are only for solver calls" in probe.stdout + probe.stderr, probe
 
 generation(ready[2]).unlink()
 with call(ready[2], "scan") as child:

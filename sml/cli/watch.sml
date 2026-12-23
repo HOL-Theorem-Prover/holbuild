@@ -124,7 +124,9 @@ fun source_paths packages (source : HolbuildSourceIndex.source, paths) =
    none while it names nothing, which the build reports. *)
 fun expand_input base decl =
   map #2 (HolbuildBuildPlan.expand_extra_dep base decl)
-  handle HolbuildBuildPlan.Error _ => [] | OS.SysErr _ => []
+  handle HolbuildBuildPlan.Error _ => []
+       | HolbuildProject.Error _ => []
+       | OS.SysErr _ => []
 
 (* The files of the extra and generator inputs.  They may lie in a member
    directory or match a glob, so the watched paths alone don't list them. *)

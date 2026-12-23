@@ -4,6 +4,8 @@ structure HolbuildSavedPoint : sig
   val ready : HolbuildCallRequest.point -> bool
   val wait : (unit -> unit) -> HolbuildCallRequest.point -> unit
   type state = {chain : string list, parents : (string * string) list, source_name_key : string}
+  (* Tells a state whose modules `with_modules` refuses from one that can't be read itself. *)
+  val readable : string list -> bool
   val with_state : (unit -> unit) -> string option -> HolbuildCallRequest.point -> (state -> 'a) -> 'a
   val with_call_state : (unit -> unit) -> HolbuildCallRequest.point ->
     (state * HolbuildBuildExecTheoryActions.scan_provenance option * string list -> 'a) -> 'a
@@ -71,22 +73,29 @@ fun read_state store ({family, reference, scan, file, deps, runtime, ...} : Holb
     else unavailable ()
   end
 
+fun chain_modules chain =
+  SOME (Actions.chain_module_ids chain) handle Fail _ => NONE | OS.SysErr _ => NONE
+
+val readable = isSome o chain_modules
+
 fun with_modules_using check expected_store remote chain modules launch =
   let
     fun unavailable () =
       (check (); raise Unavailable "the saved state's theory modules are missing or changed")
     val _ = check ()
     val loaded =
-      Actions.chain_module_ids chain
-      handle Fail _ => unavailable () | OS.SysErr _ => unavailable ()
+      case chain_modules chain of
+          SOME loaded => loaded
+        | NONE => (check (); raise Unavailable "the saved state can't be read")
     val root = Base.module_stores ()
+    fun per_module f = HolbuildBuildExecProofSetup.parallel_map 4 (fn () => f) loaded
     fun store (_, path) =
       let
         val dir = Path.dir path
         fun local_store () =
           let val resolved = Path.dir (full_path unavailable path)
           in
-            if Path.dir resolved = full_path unavailable root andalso
+            if Path.dir resolved = root andalso
                (case expected_store of
                     NONE => true
                   | SOME expected => resolved = expected andalso Actions.store_module_file resolved path)
@@ -97,7 +106,7 @@ fun with_modules_using check expected_store remote chain modules launch =
         else if isSome remote andalso Path.dir dir = root then dir
         else local_store ()
       end
-    val stores = Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, map store loaded))
+    val stores = Redblackset.listItems (Redblackset.addList (Redblackset.empty String.compare, per_module store))
     fun module_key id digest file = id ^ " " ^ digest ^ " " ^ file
     fun module_set keys = Redblackset.addList (Redblackset.empty String.compare, keys)
     val recorded = module_set (map (fn {id, digest, file} => module_key id digest file) modules)
@@ -108,7 +117,7 @@ fun with_modules_using check expected_store remote chain modules launch =
     fun module_reference (id, path) =
       (let
          val _ = check ()
-         val _ = if isSome remote andalso Path.dir (Path.dir (full_path unavailable path)) <> full_path unavailable root
+         val _ = if isSome remote andalso Path.dir (Path.dir (full_path unavailable path)) <> root
                  then unavailable () else ()
          val file = Path.file path
          val inspector = if Actions.heap_module_name file
@@ -128,7 +137,7 @@ fun with_modules_using check expected_store remote chain modules launch =
            | NONE => read_direct ()
        end)
       handle IO.Io _ => unavailable () | OS.SysErr _ => unavailable ()
-    fun verify () = Redblackset.equal (recorded, module_set (map module_reference loaded))
+    fun verify () = Redblackset.equal (recorded, module_set (per_module module_reference))
     fun pin [] =
           let val valid = verify () handle Unavailable _ => false
           in check (); if valid then SOME (launch stores) else NONE end

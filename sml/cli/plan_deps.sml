@@ -13,19 +13,30 @@ structure HolbuildPlanDeps : sig
   type entry =
     {keys : change, edges : string list, source_file : string, paths : string list,
      timeout : string option, library : library option, theory : theory option, checkouts : string list}
+  type row
+  datatype update = Keys of change | Whole of row | Dropped of string
   type t
   val public_git : string -> string
   val portable_git : string -> bool
   val literal_ml_dependencies : string -> string list
   val empty : unit -> t
-  val from_plan : {jobs : int, root : string, holdir : string, plan : HolbuildBuildPlan.t,
-                   source_hash : HolbuildBuildPlan.node -> string,
-                   source : HolbuildBuildPlan.node -> HolbuildMachinePlanRecords.source,
-                   timeout : HolbuildBuildPlan.node -> string, trace : HolbuildBuildPlan.node -> bool} ->
-    t * (HolbuildBuildPlan.node -> string option option)
+  val entry : row -> entry
+  val portable : row -> bool
+  (* The rows of NODES, and every checkout recipe of the plan. *)
+  val source_rows : {jobs : int, root : string, holdir : string, plan : HolbuildBuildPlan.t,
+                     source_hash : HolbuildBuildPlan.node -> string,
+                     source : HolbuildBuildPlan.node -> HolbuildMachinePlanRecords.source,
+                     timeout : HolbuildBuildPlan.node -> string, trace : HolbuildBuildPlan.node -> bool} ->
+    HolbuildBuildPlan.node list -> row list * checkout list
+  val table : row list * checkout list -> t
+  val rows : t -> row list
+  (* For each row that can run from a descriptor, whether its own reads need a
+     checkout.  ROWS come after their dependencies. *)
+  val portability : row list -> (string, bool) Binarymap.dict
   val key : t -> string
   val write : destination -> t -> unit
-  val write_delta : {key : string, base : string option, output : string} -> change list -> unit
+  val write_delta : {key : string, base : string option, output : string} -> update list -> unit
+  val load : {path : string, key : string, delta : string option} -> t
   val read : {dir : string, key : string, seed : string option, delta : string option} -> t
   val warm_checkouts : {dir : string, key : string, seed : string option} ->
     HolbuildTheoryDescriptor.t -> checkout list
@@ -63,6 +74,7 @@ struct
   type library_inputs =
     {template : Plan.action_template, input_lines : string list, input_decls : (string * string * string) list}
   type row = {entry : entry, portable : bool, library_inputs : library_inputs option}
+  datatype update = Keys of change | Whole of row | Dropped of string
   type t = {key : string, text : string, rows : row list, git_deps : checkout list}
 
   val format = "holbuild-plan-deps-v2"
@@ -136,13 +148,21 @@ struct
         | _ => node
     end
 
-  fun build rows git_deps : t =
+  fun table (rows, git_deps) : t =
     let val text = String.concat (format :: "\n" :: map checkout_row git_deps @ map row_text rows)
     in {key = Hash.string_sha256 text, text = text, rows = rows, git_deps = git_deps} end
-  fun empty () = build [] []
+  fun empty () = table ([], [])
   fun key (table : t) = #key table
+  fun rows (table : t) = #rows table
+  fun entry (row : row) = #entry row
+  fun portable (row : row) = #portable row
 
-  fun from_plan {jobs, root, holdir, plan, source_hash, source, timeout, trace} =
+  fun portability rows =
+    List.foldl (fn ({entry = {keys = {key, ...}, edges, checkouts, ...}, portable, ...} : row, table) =>
+      if portable andalso List.all (fn dep => isSome (Binarymap.peek (table, dep))) edges
+      then Binarymap.insert (table, key, not (null checkouts)) else table) (dict ()) rows
+
+  fun source_rows {jobs, root, holdir, plan, source_hash, source, timeout, trace} =
     let
       val paths = {root = root, holdir = holdir}
       val full_path = HolbuildFileUtil.full_paths ()
@@ -187,7 +207,6 @@ struct
       val git_deps = Binarymap.listItems (List.foldl (fn ({checkout, ...}, acc) =>
           case checkout of NONE => acc | SOME recipe => Binarymap.insert (acc, #name recipe, recipe))
         (dict ()) packages)
-      val portable = Array.array (length (Plan.selected_nodes plan), NONE)
       val package_paths = List.concat (map (fn pkg =>
         (#package_root pkg, pkg) :: (case #extra_output_root pkg of NONE => [] | SOME dir => [(dir, pkg)])) packages)
       val checkout_paths = map (fn pkg => (#source_root pkg, pkg)) packages
@@ -269,7 +288,6 @@ struct
               val route = path :: final :: hops
             in (route, final = resolved andalso (toolchain orelse (not nonportable andalso List.all known route))) end
         end handle OS.SysErr _ => ([], false) | LinkCycle => ([], false)
-      fun node_checkout node = Array.sub (portable, Plan.plan_node_id plan node)
       fun literals node =
         let
           val src = Base.source_file node
@@ -306,9 +324,6 @@ struct
             not (List.exists generated_input read_paths) andalso
             not (isSome (Base.cache_only_restriction node))
           val dependencies = Plan.direct_project_deps plan node
-          val descriptor = allowed andalso List.all (isSome o node_checkout) dependencies
-          val _ = Array.update (portable, Plan.plan_node_id plan node,
-            if descriptor then SOME (not (null checkout_names)) else NONE)
           val keys = {key = key, input_key = input_key, self_input_key = self_input_key,
             source_hash = if theory then NONE else SOME (source_hash node),
             literal_ml_dependencies = literals}
@@ -351,13 +366,11 @@ struct
              {template = template, input_lines = input_lines,
               input_decls = map library_input (Plan.extra_input_decls plan node)}}
         end
-      val nodes = Plan.selected_nodes plan
-      val literals = Proof.parallel_map jobs (fn () => theory_literals) nodes
-      val table = build (map row (ListPair.zipEq (nodes, literals))) (map #2 git_deps)
-      fun descriptor_key node = Option.map (fn needs_checkout => if needs_checkout then SOME (#key table) else NONE)
-                                           (node_checkout node)
-    in (table, descriptor_key) end
-    handle IO.Io _ => bad "source unavailable"
+    in
+      fn nodes =>
+        (map row (ListPair.zipEq (nodes, Proof.parallel_map jobs (fn () => theory_literals) nodes)), map #2 git_deps)
+        handle IO.Io _ => bad "source unavailable"
+    end
 
   fun member dir key = Path.concat (Path.concat (dir, "plan-deps"), digest key)
 
@@ -375,7 +388,46 @@ struct
          literal_ml_dependencies = if bool has_literals then SOME (map read_literal (split literals)) else NONE}
     | parse_change _ = bad "key row"
 
-  fun rows format text =
+  fun parse_dep encoded =
+    case Record.split_parts encoded of
+        [name] => Plan.ExternalAction name
+      | [key, name] => Plan.ProjectAction {key = key, name = name}
+      | _ => bad "library action dependency"
+
+  fun parse_library source_file
+      ["L", stem, rel, sig_ui, companion, loads, preload, head, before_inputs, after_inputs, deps, inputs, input_decls] =
+        let fun input row =
+              case Record.split_parts row of [label, base, decl] => (label, base, decl) | _ => bad "library extra input"
+        in ({stem = stem, relative_path = rel, source_file = source_file, sig_ui = sig_ui,
+             has_sig_companion = bool companion, ordered_loads = split loads, preload_edges = split preload},
+            {template = {head = split head, before_inputs = split before_inputs, after_inputs = split after_inputs,
+                         deps = map parse_dep (split deps)}, input_lines = split inputs,
+             input_decls = map input (split input_decls)}) end
+    | parse_library _ _ = bad "library row"
+
+  fun parse_theory ["T", stem, loads, extras, trace] =
+        let fun extra row =
+              case Record.split_parts row of [name, path] => (name, path) | _ => bad "extra output"
+        in {stem = stem, script_loads = split loads, extra_outputs = map extra (split extras), require_trace = bool trace} end
+    | parse_theory _ = bad "theory row"
+
+  (* The row at the head of LINES, and the lines after it. *)
+  fun parse_row (("N" :: key :: input :: self :: source :: has_literals :: literals ::
+                  [edges, source_file, paths, timeout, portable, checkouts]) :: recipe :: rest) : row * string list list =
+        let
+          val (library, library_inputs, theory) =
+            if timeout = "" then
+              let val (library, inputs) = parse_library source_file recipe in (SOME library, SOME inputs, NONE) end
+            else (NONE, NONE, SOME (parse_theory recipe))
+        in
+          ({entry = {keys = parse_change [key, input, self, source, has_literals, literals], edges = split edges,
+                     source_file = source_file, paths = split paths, timeout = optional timeout,
+                     library = library, theory = theory, checkouts = split checkouts},
+            portable = bool portable, library_inputs = library_inputs}, rest)
+        end
+    | parse_row _ = bad "node row"
+
+  fun body_lines format text =
     case Record.lines_fields text of
         [header] :: rest =>
           (case rev rest of
@@ -383,99 +435,101 @@ struct
              | _ => bad "unterminated table")
       | _ => bad "table format"
 
-  fun read_delta expected path =
-    case rows delta_format (read_text path) of
-        ["B", key] :: changes =>
-          if key = expected then
-            List.foldl (fn ("D" :: fields, table) =>
-              let val change = parse_change fields in add (#key change) change table end
-                         | _ => bad "delta row") (dict ()) changes
-          else bad "delta base key"
-      | _ => bad "delta header"
+  fun row_key (row : row) = #key (#keys (entry row))
 
-  fun write_delta {key, base, output} changes =
+  fun with_keys ({entry = {edges, source_file, paths, timeout, library, theory, checkouts, ...},
+                  portable, library_inputs} : row) keys : row =
+    {entry = {keys = keys, edges = edges, source_file = source_file, paths = paths, timeout = timeout,
+              library = library, theory = theory, checkouts = checkouts},
+     portable = portable, library_inputs = library_inputs}
+
+  (* A change says only what differs: a missing source hash or literals keep the old ones. *)
+  fun rekey ({key, input_key, self_input_key, source_hash, literal_ml_dependencies} : change) (old : change) : change =
+    {key = key, input_key = input_key, self_input_key = self_input_key,
+     source_hash = if isSome source_hash then source_hash else #source_hash old,
+     literal_ml_dependencies = if isSome literal_ml_dependencies then literal_ml_dependencies
+                               else #literal_ml_dependencies old}
+
+  fun rekey_row (row : row) change = with_keys row (rekey change (#keys (entry row)))
+
+  fun update_key (Keys {key, ...}) = key
+    | update_key (Whole row) = row_key row
+    | update_key (Dropped key) = key
+
+  fun update_text (Keys change) = line "D" (change_fields change)
+    | update_text (Whole row) = line "R" [] ^ row_text row
+    | update_text (Dropped key) = line "X" [Record.check_text key]
+
+  fun read_delta expected path =
+    let
+      fun parse [] table = table
+        | parse (("D" :: fields) :: rest) table = insert (Keys (parse_change fields)) rest table
+        | parse (["R"] :: rest) table = let val (row, rest) = parse_row rest in insert (Whole row) rest table end
+        | parse (["X", key] :: rest) table = insert (Dropped key) rest table
+        | parse _ _ = bad "delta row"
+      and insert update rest table = parse rest (add (update_key update) update table)
+    in
+      case body_lines delta_format (read_text path) of
+          ["B", key] :: updates => if key = expected then parse updates (dict ()) else bad "delta base key"
+        | _ => bad "delta header"
+    end
+
+  fun write_delta {key, base, output} updates =
     let
       val previous = case base of NONE => dict () | SOME path => read_delta key path
-      fun update (current : change, table) =
+      fun merge (update, table) =
         let
-          val {key, input_key, self_input_key, source_hash, literal_ml_dependencies} = current
-          fun carry field value old = case value of SOME _ => value | NONE => field old
-          val current =
-            case Binarymap.peek (table, key) of
-                NONE => current
-              | SOME old =>
-                  {key = key, input_key = input_key, self_input_key = self_input_key,
-                   source_hash = carry #source_hash source_hash old,
-                   literal_ml_dependencies = carry #literal_ml_dependencies literal_ml_dependencies old}
-        in Binarymap.insert (table, key, current) end
-      val delta = Binarymap.listItems (List.foldl update previous changes)
-      val text = String.concat (delta_format :: "\n" :: line "B" [digest key] ::
-        map (fn (_, change) => line "D" (change_fields change)) delta)
+          val update =
+            case (update, Binarymap.peek (table, update_key update)) of
+                (Keys change, SOME (Keys old)) => Keys (rekey change old)
+              | (Keys change, SOME (Whole row)) => Whole (rekey_row row change)
+              | (Keys _, SOME (Dropped _)) => bad "delta changes a dropped row"
+              | _ => update
+        in Binarymap.insert (table, update_key update, update) end
+      val delta = Binarymap.listItems (List.foldl merge previous updates)
+      val text = String.concat (delta_format :: "\n" :: line "B" [digest key] :: map (update_text o #2) delta)
     in FileUtil.ensure_parent output; FileUtil.write_text_atomic output text end
 
-  fun read_table {path, key, delta} : t =
+  (* DELTA's rows replace the table's in place, and rows new to it come last. *)
+  fun load {path, key, delta} : t =
     let
       val text = read_text path
       val _ = if Hash.string_sha256 text = key then () else bad "base digest mismatch"
-      val overrides = case delta of NONE => dict () | SOME path => read_delta key path
-      fun apply (original as {key, source_hash, literal_ml_dependencies, ...} : change) =
-        case Binarymap.peek (overrides, key) of
-            NONE => original
-          | SOME {input_key, self_input_key, source_hash = source, literal_ml_dependencies = literals, ...} =>
-              {key = key, input_key = input_key, self_input_key = self_input_key,
-               source_hash = if isSome source then source else source_hash,
-               literal_ml_dependencies = if isSome literals then literals else literal_ml_dependencies}
-      fun dep encoded =
-        case Record.split_parts encoded of
-            [name] => Plan.ExternalAction name
-          | [key, name] => Plan.ProjectAction {key = key, name = name}
-          | _ => bad "library action dependency"
-      fun parse_library source_file
-          ["L", stem, rel, sig_ui, companion, loads, preload, head, before_inputs, after_inputs, deps, inputs, input_decls] =
-            let fun input row =
-                  case Record.split_parts row of [label, base, decl] => (label, base, decl) | _ => bad "library extra input"
-            in (SOME {stem = stem, relative_path = rel, source_file = source_file, sig_ui = sig_ui,
-                   has_sig_companion = bool companion, ordered_loads = split loads, preload_edges = split preload},
-             SOME {template = {head = split head, before_inputs = split before_inputs, after_inputs = split after_inputs,
-                               deps = map dep (split deps)}, input_lines = split inputs, input_decls = map input (split input_decls)}) end
-        | parse_library _ _ = bad "library row"
-      fun parse_theory ["T", stem, loads, extras, trace] =
-            let fun extra row =
-                  case Record.split_parts row of [name, path] => (name, path) | _ => bad "extra output"
-            in SOME {stem = stem, script_loads = split loads, extra_outputs = map extra (split extras),
-                     require_trace = bool trace} end
-        | parse_theory _ = bad "theory row"
-      fun parse [] checkouts result =
-            {key = key, text = text, rows = rev result, git_deps = rev checkouts}
-        | parse (["G", name, git, rev] :: rest) checkouts result =
+      val updates = case delta of NONE => dict () | SOME path => read_delta key path
+      fun apply (row, (seen, rows)) =
+        let val key = row_key row
+        in
+          case Binarymap.peek (updates, key) of
+              NONE => (seen, row :: rows)
+            | SOME update =>
+                (Binaryset.add (seen, key),
+                 case update of
+                     Keys change => rekey_row row change :: rows
+                   | Whole row => row :: rows
+                   | Dropped _ => rows)
+        end
+      fun parse [] checkouts state = (rev checkouts, state)
+        | parse (["G", name, git, rev] :: rest) checkouts state =
             if portable_git git andalso HolbuildGitCache.is_safe_name name andalso name <> "." andalso name <> ".."
-            then (HolbuildGitCache.validate_rev rev; parse rest ({name = name, git = git, rev = rev} :: checkouts) result)
+            then (HolbuildGitCache.validate_rev rev; parse rest ({name = name, git = git, rev = rev} :: checkouts) state)
             else bad "checkout recipe"
-        | parse (("N" :: fields) :: rest) checkouts result =
-            (case List.drop (fields, 6) of
-                 [edges, source_file, paths, timeout, portable, checkout_names] =>
-                   let
-                     val keys = apply (parse_change (List.take (fields, 6)))
-                     val (library, library_inputs, theory, rest) =
-                       case (optional timeout, rest) of
-                           (NONE, library :: tail) =>
-                             let val (metadata, inputs) = parse_library source_file library
-                             in (metadata, inputs, NONE, tail) end
-                         | (SOME _, theory :: tail) => (NONE, NONE, parse_theory theory, tail)
-                         | _ => bad "missing library row"
-                     val entry = {keys = keys, edges = split edges, source_file = source_file, paths = split paths,
-                                  timeout = optional timeout, library = library, theory = theory, checkouts = split checkout_names}
-                   in parse rest checkouts ({entry = entry, portable = bool portable, library_inputs = library_inputs} :: result) end
-               | _ => bad "node row")
-        | parse _ _ _ = bad "row"
-    in parse (rows format text) [] [] end
-    handle Subscript => bad "node row" | HolbuildGitCache.Error _ => bad "checkout revision"
+        | parse lines checkouts state =
+            let val (row, rest) = parse_row lines in parse rest checkouts (apply (row, state)) end
+      val (git_deps, (seen, rows)) = parse (body_lines format text) [] (Binaryset.empty String.compare, [])
+      fun append (key, update, rows) =
+        if Binaryset.member (seen, key) then rows
+        else case update of
+                 Whole row => row :: rows
+               | Dropped _ => rows
+               | Keys _ => bad "delta changes a missing row"
+    in {key = key, text = text, rows = rev (Binarymap.foldl append rows updates), git_deps = git_deps} end
+    handle HolbuildGitCache.Error _ => bad "checkout revision"
 
   fun read {dir, key, seed, delta} =
     let
       val path = member dir key
       val needs_seed = not (FileUtil.path_exists path)
-      val table = read_table {path = if needs_seed then getOpt (seed, path) else path, key = key, delta = delta}
+      val table = load {path = if needs_seed then getOpt (seed, path) else path, key = key, delta = delta}
       val _ = if needs_seed then write (Store dir) table else ()
     in table end
     handle IO.Io _ => bad "cannot publish dependency table"
@@ -491,7 +545,7 @@ struct
     let
       val path = member dir key
       val needs_seed = not (FileUtil.path_exists path)
-      val table = read_table {path = if needs_seed then getOpt (seed, path) else path, key = key, delta = NONE}
+      val table = load {path = if needs_seed then getOpt (seed, path) else path, key = key, delta = NONE}
       val target_key = action_key (Descriptor.action descriptor)
       val target = case List.find (fn {entry = {keys, ...}, ...} => #key keys = target_key) (#rows table) of
           SOME {entry, portable = true, ...} => entry
@@ -577,5 +631,6 @@ struct
     handle IO.Io _ => bad "library source or input unavailable"
          | OS.SysErr _ => bad "library source or input unavailable"
          | Plan.Error detail => bad detail
+         | HolbuildProject.Error detail => bad detail
          | Descriptor.Invalid detail => bad detail
 end

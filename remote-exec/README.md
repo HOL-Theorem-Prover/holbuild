@@ -7,7 +7,8 @@ cache (bazel-remote) and hands the coordinator a *batch*: the theories to build
 and which of them depend on which. Workers ask the coordinator for work, build
 one theory at a time with `holbuild exec-action`, and publish the result to the
 same cache, where the client's normal cache restore picks it up. The client
-side is `holbuild build --remote-exec` (see the top-level README).
+side is `holbuild build --remote-exec` (see
+[Building on remote workers](../docs/remote-builds.md)).
 
 This directory holds the coordinator, its Postgres schema, the worker loop and
 a container image with both.
@@ -247,8 +248,9 @@ node hostnames and paths as the clients:
 coordinator reads and worker bootstrap spec downloads use holbuild's digest
 ranking and second-node fallback, including a read's 404 during handoff; both
 look up entries that must exist, so a 404 beside a node's failure is
-unavailable rather than missing. See the top-level README's remote-cache
-configuration for the routing contract.
+unavailable rather than missing. See
+[How a server is chosen](../docs/caches.md#how-a-server-is-chosen) for the routing
+contract.
 
 Before enabling multiple cache nodes, upgrade the coordinator, workers and
 submitting clients to a release that supports cache rings, and drain batches
@@ -477,8 +479,8 @@ digest and refuses (400) a bad one, a repeated file, a fifth file, and inline
 files in a run batch or a batch of more than one action. It stores the files with the batch,
 deleted with it, and hands them to the worker in every claim, so the worker
 doesn't fetch them from the remote cache; an older worker ignores them.
-holbuild sends them only on its fast path (see the top-level README), after
-uploading them to the remote cache as well.
+holbuild sends them only on its
+[fast path](../docs/remote-builds.md#checking-one-theory-quickly), after uploading them to the remote cache as well.
 
 The client sends its `--max-heap MB` as the optional positive integer query
 parameter `max_heap_mb` on `POST /v1/batches`. The coordinator stores it with
@@ -803,7 +805,7 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   | `publish`, `toolchain`, `internal` | retried, until the action has been claimed `MAX_ATTEMPTS` times |
   | `disk` | retried once; a second `disk` in a row, or `MAX_ATTEMPTS` claims, is final |
   | `input-missing` naming a theory of the batch other than the action itself or one that depends on it | that theory is built again and the action waits for it, until the action has been claimed `MAX_ATTEMPTS` times |
-  | any other `input-missing` (a blob, a theory cached at export, or one that can't be the action's input) | retried, since a restore that fails on a network error reports its input missing too; after `MAX_ATTEMPTS` claims the batch fails with `resubmit: …`, naming the theory as `theory <input_key>` or the blob as `blob <sha256>`; after a theory (`; also missing …`) it names, deduplicated, every other input the result names in `missing-more` and those the batch's unfinished actions last reported missing that the batch doesn't rebuild itself (kept in the coordinator process's memory, so after a restart or on another replica it names fewer; a blob named first stays alone, for older clients); the client resubmits, for theories with them rebuilt (and every theory that depends on them, when an action of the batch reported in `failure_detail` that a theory `does not match its parents`), for a blob after uploading the batch's sources again, while the batch names a theory no earlier resubmission was for or the first blob, up to 5 times in all, and otherwise the next build exports a new batch |
+  | any other `input-missing` (a blob, a theory cached at export, or one that can't be the action's input) | retried, since a restore that fails on a network error reports its input missing too; after `MAX_ATTEMPTS` claims the batch fails with `resubmit: …`, naming the theory as `theory <input_key>` or the blob as `blob <sha256>`; after a theory (`; also missing …`) it names, deduplicated, every other input the result names in `missing-more` and those the batch's unfinished actions last reported missing that the batch doesn't rebuild itself (kept in the coordinator process's memory, so after a restart or on another replica it names fewer; a blob named first stays alone, for older clients); the client resubmits, for theories with them rebuilt (and every theory that depends on them, when an action of the batch reported in `failure_detail` that a theory `does not match its parents`), for a blob after uploading the batch's sources again, while the batch names a theory no earlier resubmission was for or the first blob, up to 32 times, and otherwise the next build exports a new batch |
   | `unavailable` | retried without counting the claim, `MAX_INTERRUPTIONS` times; after that like `internal` |
   | `ahead-abandoned` | from an action claimed ahead: back to waiting without counting the claim, and claimed only once its parents are done from then on; from any other, like `internal` |
   | `declined` | given back unstarted by a worker that ECS refused scale-in protection: retried without counting the claim or an interruption, and not counted towards the host's quarantine. Coordinators before it reject the result, so the action waits for its lease to expire: upgrade the coordinator before workers, and roll a coordinator back only once no worker sending `declined` is left |
@@ -1563,6 +1565,13 @@ coordinator that uses the table, so that its rollback image already knows
 downgrade to `0022` using the migration image. The downgrade drops the table
 and any rows in it.
 
+Migration `0024` builds a covering index for unfinished actions by batch and a
+separate index for ready and running actions. It creates both concurrently
+before dropping the indexes they replace. Running coordinators can still
+serve requests during the swap. Before starting a coordinator image whose
+migration code predates `0024`, run `alembic downgrade 0023` with the new image
+to restore the previous indexes.
+
 [Proof calls over HTTP](CALLS.md) documents the versioned call protocol.
 
 ### Rolling out edit-check goal differences
@@ -1810,6 +1819,6 @@ GET/HEAD, from clients, workers and the coordinator's completion check alike,
 ask every member before reporting a miss, so an object a node has not yet
 uploaded to the shared store is still found on that node. Writes keep the
 two-node bound unless neither node gave an HTTP response. Then they go on until
-one does. Workers pass `HOLBUILD_REMOTE_CACHE_PREFERRED_URLS` (see the main
-README) to their builds and use it for spec downloads, so a deployment spread
+one does. Workers pass `HOLBUILD_REMOTE_CACHE_PREFERRED_URLS` (see
+[Several servers](../docs/caches.md#several-servers)) to their builds and use it for spec downloads, so a deployment spread
 over several data centers can point each worker at its nearest members.

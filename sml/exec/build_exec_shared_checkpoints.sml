@@ -608,12 +608,20 @@ struct
         SavedModules text => unpack module_reference (decode text)
       | NewModules refs => refs
 
-  val index_header = "holbuild-checked-theory-v1"
+  val index_header = CheckpointStorage.checked_index_header
 
-  fun index_lines read_text ({path, ...} : slot) =
-    if CheckpointStorage.file_exists path then
-      SOME (Substring.tokens (fn c => c = #"\n") (Substring.full (read_text path)))
-    else NONE
+  fun read_index read_text parse ({path, ...} : slot) =
+    let
+      fun read text =
+        case Substring.fields (fn c => c = #"\n") (Substring.full text) of
+            lines as header :: run :: _ =>
+              if isSome (CheckpointStorage.parse_checked_generation (Substring.string header) (Substring.string run))
+              then parse lines else NONE
+          | _ => NONE
+    in
+      if CheckpointStorage.file_exists path then Option.mapPartial read (read_text path) else NONE
+    end handle IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
+             | Option.Option => NONE | Empty => NONE | Overflow => NONE
 
   fun past_inputs text =
     String.isPrefix (index_header ^ "\n") text andalso
@@ -633,7 +641,7 @@ struct
      extra_outputs = values lines "extra-output", holdep_mentions = values lines "holdep-mention"}
 
   fun read slot =
-    Option.map (fn lines =>
+    read_index (SOME o Base.read_text) (fn lines =>
       let
         val deps_key = required lines "deps_key"
         val deps_output_key = required lines "deps_output_key"
@@ -681,15 +689,16 @@ struct
                finished = finished = "true", kept = kept = "true", timing_complete = timing_complete (number start)} : declaration
           | declaration _ = raise Base.Error "invalid checked declaration"
       in
-        {input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
+        SOME
+             ({input_key = required lines "input-key", attempt = required lines "attempt", source_hash = required lines "source",
               family = required lines "family", inputs = inputs, runtime = runtime, deps_key = deps_key, deps_output_key = deps_output_key,
               heap_key = field lines "heap_key", preload_family = field lines "preload_family",
               prefix_complete = prefix_complete,
               declarations = kind "declaration" (declaration o map decode),
               contexts = kind "context" (timed_state Context),
               points = kind "failed-step" (timed_state FailedStep) @ kind "failed-point" (timed_state FailedPoint) @
-                       kind "hole" (state Hole)} : record
-      end) (index_lines Base.read_text slot)
+                       kind "hole" (state Hole)} : record)
+      end) slot
 
   fun with_record_family ({store, path} : slot) family f =
     CheckpointStorage.with_store_family_lease store family (fn () =>
@@ -704,11 +713,16 @@ struct
     Option.mapPartial (fn record => with_record_family slot (#family record) (fn () => f record)) (read slot)
 
   fun edit_dependencies slot {input_key, source_hash} =
-    Option.mapPartial (fn lines =>
-      if field lines "input-key" = SOME input_key andalso field lines "source" = SOME source_hash andalso
-         isSome (field lines "spec-deps") then
-        with_record_family slot (required lines "family") (fn () => dependency_facts lines)
-      else NONE) (index_lines (Base.read_prefix past_inputs) slot)
+    let
+      fun parse lines =
+        if field lines "input-key" = SOME input_key andalso field lines "source" = SOME source_hash andalso
+           isSome (field lines "spec-deps") then
+          SOME (required lines "family", dependency_facts lines)
+        else NONE
+    in
+      Option.mapPartial (fn (family, deps) => with_record_family slot family (fn () => deps))
+        (read_index (Base.read_prefix (fn text => if past_inputs text then SOME text else NONE)) parse slot)
+    end
 
   fun with_record_paths store ({family, preload_family, contexts, points, ...} : record) f =
     let
@@ -988,11 +1002,8 @@ struct
                   | point => point
               end
         in run (select ()) end
-      val record =
-        read slot handle IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
-                       | Option.Option => NONE | Empty => NONE
     in
-      case Option.mapPartial (fn prior => with_record_family slot (#family prior) (fn () => use prior)) record of
+      case Option.mapPartial (fn prior => with_record_family slot (#family prior) (fn () => use prior)) (read slot) of
           SOME result => result
         | NONE => run NONE
     end
@@ -1000,9 +1011,11 @@ struct
   fun new_generation ({path, ...} : slot) generation replace =
     let
       val dir = Path.dir path
+      fun current () = CheckpointStorage.checked_generation false dir
+        handle IO.Io _ => NONE | OS.SysErr _ => NONE
       fun stale () =
         Option.getOpt (CheckpointStorage.evicted_checked_generation false dir, "") >= generation orelse
-        Option.getOpt (CheckpointStorage.checked_generation false dir, "") >= generation
+        Option.getOpt (current (), "") >= generation
     in
       if stale () then NONE
       else

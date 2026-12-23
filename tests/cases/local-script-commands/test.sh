@@ -26,6 +26,22 @@ val _ = TextIO.output (output, text);
 val _ = TextIO.closeOut output;
 SML
 printf 'staged bytes\n' > support.txt
+cat > inputs.sml <<'SML'
+val dir = valOf (OS.Process.getEnv "HOLBUILD_RUN_INPUT_DIR");
+fun numbered n =
+  let val path = OS.Path.concat (dir, Int.toString n)
+  in
+    if not (OS.FileSys.access (path, [])) then ""
+    else
+      let val input = TextIO.openIn path
+          val text = TextIO.inputAll input
+      in TextIO.closeIn input; Int.toString n ^ " " ^ text ^ numbered (n + 1) end
+  end;
+val output = TextIO.openOut
+  (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR"), "result"));
+val _ = TextIO.output (output, numbered 1);
+val _ = TextIO.closeOut output;
+SML
 cat > streams.sml <<'SML'
 val _ =
   case OS.Process.getEnv "RUN_SCRIPT_TEST_NOTICE" of
@@ -59,4 +75,8 @@ SML
 start_remote_cache_server "$tmp/remote" "$tmp/server" "$tmp/control" 2> "$tmp/server.err"
 "$HOLBUILD_BIN" run-action --remote-cache "$remote_url" --export-only hol:bool \
   --script run.sml --support support.txt --load boolLib --stage hol:list --output result > "$tmp/export"
-python3 "$SCRIPT_DIR/test_commands.py" "$HOLBUILD_BIN" "$tmp"
+read -r _ producer _ < "$tmp/export"
+toolchain_exact=$("$HOLBUILD_BIN" plan --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["toolchain"]["exact_key"])')
+"$HOLBUILD_BIN" run-action --remote-cache "$remote_url" --export-only hol:bool \
+  --script inputs.sml --input "$producer:result" --toolchain-exact "$toolchain_exact" --output result > "$tmp/export-inputs"
+python3 "$SCRIPT_DIR/test_commands.py" "$HOLBUILD_BIN" "$tmp" "$toolchain_exact"

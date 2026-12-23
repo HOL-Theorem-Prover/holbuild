@@ -54,6 +54,33 @@ class CallPlacement:
             return not report.memory_short and self.edit_memory_available(report.id, kind)
         return not (report.memory_short or (kind == "ordinary" and self.hosts.memory_short(report.id, self.clock)))
 
+    def proof_waiter_kind(self, host: str) -> WorkerKind:
+        return "check" if host in self.hosts.host_bases else "ordinary"
+
+    def proof_waiter_compatible(self, host: str, kind: WorkerKind, *, pinned: bool) -> bool:
+        return pinned or kind == "ordinary" or host in self.hosts.host_bases
+
+    def proof_waiter_healthy(self, report: HostReport, kind: WorkerKind, *, pinned: bool) -> bool:
+        return self.has_memory(report, kind) and (
+            pinned or kind != "check" or self.hosts.has_memory_reading(report.id, self.clock(), report=report)
+        )
+
+    def proof_locally_released(self, host: str) -> bool:
+        if self.hosts.quarantine(host, self.clock) == "disk":
+            return True
+        if host in self.hosts.host_bases:
+            # A restored base alone says nothing about workers connected to another replica.
+            return (
+                self.hosts.has_sightings(host, "check")
+                and self.hosts.saver_unavailable(
+                    host,
+                    q.TIER,
+                    self.clock(),
+                )
+                is not None
+            )
+        return self.hosts.memory_short(host, self.clock) or self.hosts.quarantine(host, self.clock) is not None
+
     def edit_unavailable(self, control: CallControl) -> str | None:
         target = control.target
         if target is None:
@@ -117,7 +144,9 @@ class CallPlacement:
         if target == host or control.released or now >= ready_at + CALL_HOLD:
             return Offer(True)
         if self.hosts.memory_short(target, self.clock) or self.hosts.quarantine(target, self.clock) is not None:
-            return Offer(True, control.record_saver_release(now))
+            control.released = True
+            control.record_saver_release(now)
+            return Offer(True, True)
         return Offer(False)
 
     def _base_offer(
@@ -131,6 +160,12 @@ class CallPlacement:
         now: datetime,
     ) -> Offer:
         host = report.id
+        if (
+            not self.hosts.has_sightings(target, "check")
+            and self.hosts.quarantine(target, self.clock, kind="check") is None
+        ):
+            # A restored base can have waiting check workers on another coordinator.
+            return Offer(kind == "ordinary" and (host == target or control.released or now >= ready_at + CALL_HOLD))
         check = ReadyCheck(call_id, q.TIER, r.CALL_ACTION, r.CALL_ACTION, ready_at)
         route = self.holds.route_check(
             check,
