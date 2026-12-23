@@ -220,6 +220,8 @@ class PreparationQueue:
         # The action-lock collector sweeps shard contents using lockf.
         self._index_lock = self.directory.parent / "edit-preparation-index.lock"
         self._running_lock = preparation_running_lock(self.directory)
+        self._idle_lock = threading.Lock()
+        self._idle = False
         self._active: _Running | None = None
         self._reports = EditPreparationReports(
             coordinator,
@@ -240,9 +242,10 @@ class PreparationQueue:
     def _jobs_in(directory: Path, pattern: str = "*") -> Generator[Path]:
         yield from (path for path in directory.glob(pattern) if not path.name.startswith("."))
 
-    def _pending_paths(self, pattern: str = "*") -> Generator[Path]:
-        for directory in (self.pending, self._build_pending):
-            yield from self._jobs_in(directory, pattern)
+    def _pending_paths(self, pattern: str = "*", *, edits_only: bool = False) -> Generator[Path]:
+        yield from self._jobs_in(self.pending, pattern)
+        if not edits_only:
+            yield from self._jobs_in(self._build_pending, pattern)
 
     @staticmethod
     def _key(claim: CallClaim) -> str | None:
@@ -356,23 +359,32 @@ class PreparationQueue:
         return update
 
     def start(self, releases: Releases) -> None:
+        with self._idle_lock:
+            self._idle = True
+        self._start_pending(releases)
+
+    def _start_pending(self, releases: Releases, *, edits_only: bool = False) -> None:
         self._make_directories()
-        pending = next(self._pending_paths(), None) is not None
+        pending = next(self._pending_paths(edits_only=edits_only), None) is not None
         if pending or next(self.updates.iterdir(), None) is not None:
             self._reports.wake()
         cooperate = self._cooperate
-        if cooperate is None or self._active is not None or not pending:
+        if cooperate is None or not pending:
             return
+        with self._idle_lock:
+            if not self._idle or self._active is not None:
+                return
         lock = try_lock(self._running_lock)
         if lock is None:
             return
+        launched = False
         try:
             if self._recovering_disk():
                 return
             with lock_file(self._index_lock):
                 if preparation_waiting(self.directory / "waiters"):
                     return
-                for path in self._pending_paths():
+                for path in self._pending_paths(edits_only=edits_only):
                     job = _Job.read(path)
                     reason = self._queued_stop_reason(path, job)
                     if reason is not None:
@@ -380,19 +392,31 @@ class PreparationQueue:
                         path.unlink()
                         self._reports.wake()
                     else:
-                        path.unlink()
-                        active = _Running(job, lock)
-                        thread = threading.Thread(target=self._run, args=(active, releases, cooperate), daemon=True)
-                        self._active = active
-                        active.thread = thread
-                        thread.start()
+                        launched = self._launch(path, job, lock, releases, cooperate)
                         return
         finally:
-            if self._active is None:
+            if not launched:
                 lock.close()
 
+    def _launch(self, path: Path, job: _Job, lock: IO[str], releases: Releases, cooperate: Path) -> bool:
+        with self._idle_lock:
+            if not self._idle or self._active is not None:
+                return False
+            path.unlink()
+            active = _Running(job, lock)
+            thread = threading.Thread(target=self._run, args=(active, releases, cooperate), daemon=True)
+            active.thread = thread
+            thread.start()
+            self._active = active
+            return True
+
+    def _leave_idle(self) -> _Running | None:
+        with self._idle_lock:
+            self._idle = False
+            return self._active
+
     def stop_for_claim(self, call: CallClaim | None) -> None:
-        active = self._active
+        active = self._leave_idle()
         if active is not None:
             reason = "foreground"
             if call is not None and self._key(call) == active.job.key:
@@ -456,7 +480,7 @@ class PreparationQueue:
             with contextlib.suppress(FileNotFoundError):
                 descriptor = locks.enter_context(_directory_fd(self.directory.parent))
                 fcntl.flock(descriptor, fcntl.LOCK_SH)
-            if (active := self._active) is not None:
+            if (active := self._leave_idle()) is not None:
                 active.stop("disk")
             with contextlib.suppress(FileNotFoundError):
                 locks.enter_context(lock_file(self._running_lock, shared=True, existing=True))
@@ -464,9 +488,9 @@ class PreparationQueue:
             yield
 
     def close(self) -> None:
+        active = self._leave_idle()
         self._reports.begin_close()
         reason = "drain" if self.coordinator.drain.stop.is_set() else "idle_exit"
-        active = self._active
         if active is not None:
             active.stop(reason)
             if active.thread is not None:
@@ -608,7 +632,14 @@ class PreparationQueue:
             try:
                 self._finish(active, active.reason or status, seconds, retained)
             finally:
-                self._active = None
+                with self._idle_lock:
+                    self._active = None
+        if job.call is None:
+            # An idle loop may already be inside its next long claim.
+            try:
+                self._start_pending(releases, edits_only=True)
+            except (OSError, ValueError) as error:
+                print(f"could not start edit preparation: {error}", file=sys.stderr)
 
     def _finish(self, active: _Running, reason: str, seconds: float, retained: list[PreparedState]) -> None:
         job = active.job

@@ -120,12 +120,10 @@ def test_edit_preparation_goes_before_build_preparation(
         wait_for_file(h.started)
         h.started.unlink()
     h.enqueue(second, edit)
-    deadline = time.monotonic() + 5
-    while not h.started.exists() and time.monotonic() < deadline:
+    if not build_started:
         second.start(h.releases)
-        time.sleep(0.01)
     wait_for_file(h.started)
-    second.stop_for_claim(None)
+    (first if build_started else second).stop_for_claim(None)
     assert h.terminal(edit)["reason"] == "foreground"
 
 
