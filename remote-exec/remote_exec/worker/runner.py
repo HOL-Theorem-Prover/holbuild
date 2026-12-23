@@ -738,7 +738,7 @@ def _start_action(
     @contextlib.contextmanager
     def starting() -> Iterator[telemetry.PendingStart | None]:
         if args.checks_only and cooperate_dir is not None:
-            with telemetry.CheckMemory(cooperate_dir).reserve() as pending:
+            with telemetry.CheckMemory(cooperate_dir).reserve(attempt=claim.attempt_token) as pending:
                 if pending.available is not None:
                     lease.start_sample = StartSample(pending.available, time.monotonic())
                 if pending.refusal is not None:
