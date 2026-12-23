@@ -1174,7 +1174,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_scr
     (* Extra inputs go in first, so holbuild's own files overwrite any
        input staged at the same path. *)
     List.app stage_input (#inputs action);
-    Base.write_child_policy_with {module_cache = not speculative orelse !Base.speculative_module_cache orelse HolbuildActionSandbox.active ()} tc
+    Base.write_child_policy_with {module_cache = not speculative orelse Base.reads_module_store ()} tc
       (Path.concat(stage, "holbuild-child-policy.sml"));
     Base.write_theory_script_start scan edit_parents time_declarations record_script_error
       (Path.concat(stage, Base.script_start_file)) (#source_file action);

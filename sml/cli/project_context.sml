@@ -134,14 +134,30 @@ fun buildhol holdir jobs args =
   let
     val remote_only = ref false
     val restore_only = ref false
-    val flags = HolbuildCliOptions.split_switches
-                  [("--remote-only", remote_only), ("--restore-only", restore_only)] args
+    val archive_id = ref false
+    val archive = ref NONE
+    val archive_out = ref NONE
+    fun read_file name target =
+      HolbuildCliOptions.read_operand (name ^ " requires FILE") (fn path => target := SOME path)
+    fun parse () (name, value, _) =
+      case (name, value) of
+          ("--remote-only", NONE) => HolbuildCliOptions.set_flag remote_only
+        | ("--restore-only", NONE) => HolbuildCliOptions.set_flag restore_only
+        | ("--archive-id", NONE) => HolbuildCliOptions.set_flag archive_id
+        | ("--archive", _) => read_file name archive
+        | ("--archive-out", _) => read_file name archive_out
+        | _ => HolbuildCliOptions.Keep ()
+    val ((), flags) = HolbuildCliOptions.split_options parse () args
     val kernel = parse_kernel_variant "buildhol" flags
     val acquire =
-      if !restore_only then
-        if !remote_only then raise Error "buildhol --restore-only conflicts with --remote-only"
-        else HolbuildHolSharedCache.restore_only_with_kernel
-      else acquire_toolchain (!remote_only) jobs
+      case (!archive_id, !restore_only, !remote_only, !archive, !archive_out) of
+          (true, false, false, NONE, NONE) => HolbuildHolSharedCache.archive_id
+        | (false, true, false, archive, NONE) => HolbuildHolSharedCache.restore_only_with_kernel archive
+        | (false, false, remote_only, NONE, NONE) => acquire_toolchain remote_only jobs
+        | (false, false, remote_only, NONE, SOME path) =>
+            HolbuildHolSharedCache.write_archive path (acquire_toolchain remote_only jobs)
+        | _ => raise Error ("use buildhol with [--remote-only] [--archive-out FILE], " ^
+                            "--restore-only [--archive FILE] or --archive-id")
   in
     print (project_hol_holdir acquire kernel (load_without_holdir holdir) ^ "\n")
   end
@@ -286,56 +302,64 @@ fun reset_extra_output_roots resolution project =
     (fn () => not (null (HolbuildBuildExecBase.reset_extra_output_roots project
                            (HolbuildProjectGraph.resolve {project = project, resolution = resolution}))))
 
-(* Build the theories writing files that planning reads, planning again after
+(* Builds the theories writing files that planning reads, planning again after
    each round so dependencies and keys use the generated files, which other
-   owners may read.  An owner whose key has changed since it ran read a file
-   another has rewritten, so it runs again.  VIEW is NONE for a plan that
-   already has the files.  BUILD returns the input keys of the plan it ran.  It
-   and the caller get a function from a plan and its input keys to the nodes
-   that have run under those keys: running one again could rewrite a file its
-   readers are keyed on. *)
-fun build_generated_input_owners holdir {view, input_keys, build, replan} initial =
+   generators may read.  LAST has the input key each theory last ran under in
+   this command, which is what its files were written from.  A generator is
+   settled while that is its current key, and no theory reads a file of one
+   that isn't.  VIEW has no components for a plan that already has the files.
+   PLAN_KEYS gives the plan's input keys and KEYS_OF those of a part of it.
+   BUILD and the caller get the nodes that ran last under their current keys:
+   running one again could rewrite a file its readers are keyed on. *)
+fun build_generated_input_owners project holdir {view, plan_keys, keys_of, build, replan} initial =
   let
-    val no_strings = Binaryset.empty String.compare
-    fun already_ran ran plan keys =
-      if Binaryset.isEmpty ran then no_strings
-      else
-        Binaryset.addList (no_strings,
-          map HolbuildBuildPlan.key
-            (List.filter (fn node => Binaryset.member (ran, HolbuildBuildPlan.input_key_for keys node))
-               (HolbuildBuildPlan.selected_nodes plan)))
-    fun settle {built, ran, extra_rounds} planned =
-      let
-        fun settled () = (planned, already_ran ran, not (null built))
-        fun changed keys owner = not (Binaryset.member (ran, HolbuildBuildPlan.input_key_for keys owner))
-        fun run {components, index, plan} waiting extra_rounds =
-          let
-            val owners = HolbuildBuildPlan.next_generated_input_owners plan waiting
-            val owner_plan = HolbuildBuildPlan.plan_targets components holdir index owners
-            val keys = build planned owner_plan (already_ran ran)
-            val ran = Binaryset.addList (ran,
-              map (HolbuildBuildPlan.input_key_for keys) (HolbuildBuildPlan.selected_nodes owner_plan))
-          in settle {built = owners @ built, ran = ran, extra_rounds = extra_rounds} (replan ()) end
+    fun is_current last keys node =
+      Binarymap.peek (last, HolbuildBuildPlan.key node) = SOME (HolbuildBuildPlan.input_key_for keys node)
+    fun already_ran last plan keys =
+      Binaryset.addList (Binaryset.empty String.compare,
+        if Binarymap.numItems last = 0 then []
+        else map HolbuildBuildPlan.key (List.filter (is_current last keys) (HolbuildBuildPlan.selected_nodes plan)))
+    fun settle {last, rounds, replanned} planned =
+      let val {components, index, plan} = view planned
       in
-        case view planned of
-            NONE => settled ()
-          | SOME (viewed as {plan, ...}) =>
+        if time "extra_outputs.undeclared"
+             (fn () => HolbuildBuildExecBase.drop_undeclared_extra_outputs project plan) then
+          settle {last = last, rounds = rounds, replanned = true} (replan ())
+        else case components of
+            NONE => (planned, already_ran last, replanned)
+          | SOME components =>
               let
-                val owners = HolbuildBuildPlan.generated_input_owner_nodes plan
-                fun is_built owner = List.exists (fn name => name = HolbuildBuildPlan.logical_name owner) built
+                val {generators, ...} = HolbuildBuildPlan.generators plan
+                fun part nodes =
+                  HolbuildBuildPlan.plan_targets components holdir index
+                    (HolbuildBuildPlan.unique_strings (map HolbuildBuildPlan.logical_name nodes))
+                (* The key of a blocked one can't be computed. *)
+                val ran = map #node (List.filter (fn {node, blocked, ...} =>
+                  not blocked andalso isSome (Binarymap.peek (last, HolbuildBuildPlan.key node))) generators)
+                val is_settled =
+                  if null ran then fn _ => false
+                  else if length ran = length generators then is_current last (plan_keys planned)
+                  else
+                    let val keys = keys_of planned (part ran)
+                    in fn node => List.exists (fn other => HolbuildBuildPlan.key other = HolbuildBuildPlan.key node) ran
+                                  andalso is_current last keys node end
+                val unsettled = List.filter (not o is_settled) (map #node generators)
               in
-                case (owners, List.filter (not o is_built) owners) of
-                    ([], _) => settled ()
-                  | (_, unbuilt as _ :: _) => run viewed unbuilt extra_rounds
-                  | _ =>
-                      case List.filter (changed (input_keys planned)) owners of
-                          [] => settled ()
-                        | stale =>
-                            if extra_rounds < 2 * length owners then run viewed stale (extra_rounds + 1)
-                            else raise Error ("theories keep changing the files they read from each other: " ^
-                                              String.concatWith ", " (map HolbuildBuildPlan.logical_name stale))
+                if null unsettled then (planned, already_ran last, replanned)
+                else if rounds >= 3 * length generators then
+                  raise Error ("theories keep changing the files they read from each other: " ^
+                               String.concatWith ", " (map HolbuildBuildPlan.logical_name unsettled))
+                else
+                  let
+                    val round = part (HolbuildBuildPlan.next_generators plan generators unsettled)
+                    val keys = keys_of planned round
+                    val _ = build planned round keys (already_ran last round keys)
+                    val last = List.foldl (fn (node, last) =>
+                        Binarymap.insert (last, HolbuildBuildPlan.key node, HolbuildBuildPlan.input_key_for keys node))
+                      last (HolbuildBuildPlan.selected_nodes round)
+                  in settle {last = last, rounds = rounds + 1, replanned = true} (replan ()) end
               end
       end
-  in settle {built = [], ran = no_strings, extra_rounds = 0} initial end
+  in settle {last = Binarymap.mkDict String.compare, rounds = 0, replanned = false} initial end
 
 end

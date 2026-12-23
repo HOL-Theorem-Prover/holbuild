@@ -185,18 +185,29 @@ loader=$(python3 -c 'import json, sys; print(json.dumps(open(sys.argv[1]).read()
 write_generator "$late" Make LoaderScript.sml "$loader"
 rm "$late/src/LoaderScript.sml"
 mapfile -t reads < <(read_input data.txt)
-write_generator "$late" Checked checked.txt '"checked\n"' "${reads[@]}"
+write_generator "$late" Checked CheckedML.sml '"structure CheckedML = struct end\n"' "${reads[@]}"
 
 # Counter's file grows with each run.  Copy passes it on.
 make_counter() {
   write_simple_project "$1" generated_counter
-  write_generator "$1" Counter count.txt "$(copy_of "$1/runs")" "val _ = OS.Process.system \"echo x >> $1/runs\";"
+  write_generator "$1" Counter count.txt "$(copy_of "$1/runs")" \
+    "val () = let val out = TextIO.openAppend \"$1/runs\" in TextIO.output (out, \"x\\n\"); TextIO.closeOut out end;"
   mapfile -t reads < <(read_input count.txt)
   write_generator "$1" Copy copy.txt "$(copy_of count.txt)" "${reads[@]}"
 }
 make_counter "$tmpdir/forced"
 make_counter "$tmpdir/always"
 printf '\n[actions.CounterTheory]\nalways_reexecute = true\n' >> "$tmpdir/always/holproject.toml"
+
+# A load found only once MakeTheory has written it.
+once=$tmpdir/once
+make_counter "$once"
+printf '\n[actions.CounterTheory]\nalways_reexecute = true\n\n[run]\nloads = ["LaterTheory"]\n' >> "$once/holproject.toml"
+write_generator "$once" Later later.txt '"later\n"'
+loader=$(python3 -c 'import json, sys; print(json.dumps(open(sys.argv[1]).read()))' "$once/src/LaterScript.sml")
+write_generator "$once" Make LaterScript.sml "$loader"
+rm "$once/src/LaterScript.sml"
+sed -i 's/^open HolKernel.*bossLib/& MakeTheory/' "$once/src/CopyScript.sml"
 
 # LeftTheory and RightTheory read each other's files, stale at first.
 make_circle() {
@@ -209,9 +220,51 @@ make_circle() {
 }
 make_circle "$tmpdir/settles" '"left\n"'
 make_circle "$tmpdir/grows" "\"x\" ^ ($(copy_of right.txt))"
+make_circle "$tmpdir/again" '"left\n"'
+printf '\n[actions.%s]\nalways_reexecute = true\n' LeftTheory RightTheory >> "$tmpdir/again/holproject.toml"
 cp -r "$circle" "$tmpdir/seeded"
 echo left > "$tmpdir/seeded/src/left.txt"
 cp -r "$tmpdir/seeded" "$tmpdir/seeded-reverse"
+
+# The writers of a.txt and b.txt never agree, and come back to earlier inputs.
+flips=$tmpdir/flips
+write_simple_project "$flips" generated_flips
+mapfile -t reads < <(read_input b.txt)
+write_generator "$flips" Same a.txt "$(copy_of b.txt)" "${reads[@]}"
+mapfile -t reads < <(read_input a.txt)
+write_generator "$flips" Other b.txt "if ($(copy_of a.txt)) = \"0\\n\" then \"1\\n\" else \"0\\n\"" "${reads[@]}"
+write_generator "$flips" Reader reader.txt "$(copy_of a.txt)" "${reads[@]}"
+echo 0 | tee "$flips/src/a.txt" > "$flips/src/b.txt"
+
+# GTheory depends on a theory that runs again and rewrites the file it reads.
+rerun=$tmpdir/rerun
+write_simple_project "$rerun" generated_rerun
+mapfile -t reads < <(read_input v.txt)
+write_generator "$rerun" W w.txt "$(copy_of v.txt)" "${reads[@]}"
+mapfile -t reads < <(read_input w.txt)
+write_generator "$rerun" V v.txt '"new\n"' "${reads[@]}"
+write_generator "$rerun" G g.txt "$(copy_of w.txt)" "${reads[@]}" 'open WTheory;'
+mapfile -t reads < <(read_input g.txt)
+write_generator "$rerun" H h.txt "$(copy_of g.txt)" "${reads[@]}"
+echo old | tee "$rerun/src/v.txt" "$rerun/src/w.txt" > "$rerun/src/g.txt"
+
+# XTheory reads what YTheory, which it depends on, writes, and the other way.
+crossed=$tmpdir/crossed
+write_simple_project "$crossed" generated_crossed
+mapfile -t reads < <(read_input x.txt)
+write_generator "$crossed" Y YML.sml '"structure YML = struct val n = 2 end\n"' "${reads[@]}"
+write_generator "$crossed" X x.txt 'Int.toString YML.n ^ "\n"' 'open YTheory;'
+echo 5 > "$crossed/src/x.txt"
+echo 'structure YML = struct val n = 1 end' > "$crossed/src/YML.sml"
+
+# Lister says whether data.txt is there.  WriterTheory stops writing it.
+dropped=$tmpdir/dropped
+write_simple_project "$dropped" generated_dropped
+write_generator "$dropped" Writer data.txt '"data\n"'
+mapfile -t reads < <(read_input '*.txt')
+write_generator "$dropped" Lister seen.out \
+  '(if OS.FileSys.access ("data.txt", []) then "yes\n" else "no\n")' "${reads[@]}" 'open WriterTheory;'
+echo kept > "$dropped/src/kept.txt"
 
 # A dependency package's generator writes into this project's own state.
 maker=$tmpdir/maker
@@ -235,6 +288,7 @@ SML
 plan "$app" AppTheory > "$tmpdir/app.json"
 
 python3 - "$HOLBUILD_BIN" "$tmpdir" "$HOLDIR" <<'PY'
+import hashlib
 import json
 import shutil
 import subprocess
@@ -390,7 +444,7 @@ for name in "loads", "loads-stale":
 
 late = tmp / "late"
 holbuild("check", "CheckedTheory", cwd=late)
-assert (late / "src/checked.txt").exists()
+assert (late / "src/CheckedML.sml").exists()
 
 
 def assert_up_to_date(cwd, *theories):
@@ -418,6 +472,56 @@ assert grows.returncode != 0 and "theories keep changing the files they read fro
 for name, order in ("seeded", ("LeftTheory", "RightTheory")), ("seeded-reverse", ("RightTheory", "LeftTheory")):
     holbuild("build", *order, cwd=tmp / name)
     assert (tmp / name / "src/right.txt").read_text() == "right\n"
+
+holbuild("build", cwd=tmp / "again")
+assert (tmp / "again/src/right.txt").read_text() == "left\n"
+
+holbuild("check", "CounterTheory", "CopyTheory", cwd=tmp / "once")
+assert (tmp / "once/runs").read_text() == "x\n"
+
+
+def cached_text(project, theory, texts, **files):
+    """Which of TEXTS the cached result of THEORY has as an output, for these contents of FILES."""
+    for name, text in files.items():
+        (project / "src" / name.replace("_", ".")).write_text(text)
+    plan = load_plan(holbuild("plan", "--json", "--generated-inputs", theory, cwd=project))
+    manifest = tmp / "cache/actions" / keys(plan)[theory] / "manifest"
+    stored = manifest.read_text(errors="replace") if manifest.exists() else ""
+    return [text for text in texts if hashlib.sha256(text.encode()).hexdigest() in stored]
+
+
+flips = tmp / "flips"
+failed = subprocess.run([bin_path, "build"], cwd=flips, capture_output=True, text=True, timeout=600)
+assert failed.returncode != 0 and "theories keep changing the files they read from each other" in failed.stderr, failed.stderr
+for text, other in ("0\n", "1\n"), ("1\n", "0\n"):
+    assert cached_text(flips, "ReaderTheory", [other], a_txt=text) == []
+
+rerun = tmp / "rerun"
+holbuild("build", cwd=rerun)
+assert (rerun / "src/g.txt").read_text() == (rerun / "src/h.txt").read_text() == "new\n"
+assert cached_text(rerun, "GTheory", ["new\n"], w_txt="old\n") == []
+
+crossed = tmp / "crossed"
+holbuild("build", cwd=crossed)
+assert (crossed / "src/x.txt").read_text() == "2\n"
+assert cached_text(crossed, "XTheory", ["2\n"], x_txt="5\n",
+                   YML_sml="structure YML = struct val n = 1 end\n") == []
+
+# A file of the reader's glob that no theory wrote stays.
+dropped = tmp / "dropped"
+holbuild("build", cwd=dropped)
+assert (dropped / "src/seen.out").read_text() == "yes\n"
+script = dropped / "src/WriterScript.sml"
+script.write_text("open HolKernel Parse boolLib bossLib;\nval _ = new_theory \"Writer\";\nval _ = export_theory ();\n")
+holbuild("build", cwd=dropped)
+assert (dropped / "src/seen.out").read_text() == "no\n"
+assert sorted(path.name for path in (dropped / "src").glob("*.txt")) == ["kept.txt"]
+# The same file written by hand is nobody's output.
+assert cached_text(dropped, "ListerTheory", ["no\n"], data_txt="data\n") == []
+holbuild("build", cwd=dropped)
+assert (dropped / "src/data.txt").read_text() == "data\n"
+assert (dropped / "src/seen.out").read_text() == "yes\n"
+assert cached_text(dropped, "ListerTheory", ["yes\n"]) == ["yes\n"]
 
 packaged = load("app")
 [pack] = packaged["generators"]

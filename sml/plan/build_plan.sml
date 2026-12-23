@@ -69,11 +69,12 @@ structure HolbuildBuildPlan : sig
      a theory's own, as declaration and path.  WAITS are the other theories
      whose outputs it, or anything it depends on, reads, and NEEDS those of
      them read as extra inputs, without which it has no right key.  A BLOCKED
-     one reads an extra input not written yet, its own output perhaps. *)
+     one can't run yet: it reads an extra input that isn't there, its own
+     output perhaps, or one of a theory that planning hasn't found yet. *)
   type generator = {node: node, outputs: (string * string) list, waits: node list, needs: node list, blocked: bool}
   (* MISSING are the theories that have yet to write an extra input. *)
   val generators: t -> {generators: generator list, missing: node list}
-  val next_generated_input_owners: t -> node list -> string list
+  val next_generators: t -> generator list -> node list -> node list
   val unblocked_generators: generator list -> node list -> generator list
   val is_generated_source: t -> node -> bool
   val indexed_key_id: (string * 'a) vector -> string -> 'a
@@ -221,11 +222,11 @@ fun validate_extra_output_decl node path =
     val context = "holbuild_extra_outputs in " ^ #source_path source
   in
     case HolbuildSourceIndex.extra_output_decl_problem path of
-        SOME problem => raise Error (context ^ " " ^ problem)
+        SOME problem => raise HolbuildProject.Error (context ^ " " ^ problem)
       | NONE =>
       case #kind source of
           HolbuildSourceIndex.TheoryScript => ()
-        | _ => raise Error (context ^ " is only supported for theory-script actions")
+        | _ => raise HolbuildProject.Error (context ^ " is only supported for theory-script actions")
   end
 
 fun extra_output_path ({extra_output_dir, ...} : node) declaration =
@@ -241,7 +242,7 @@ fun validate_extra_output_ownership analysis selected =
           let val path = extra_output_path node declaration
           in
             if HolbuildFileUtil.is_dir path then
-              raise Error ("holbuild_extra_outputs path is a directory: " ^ path)
+              raise HolbuildProject.Error ("holbuild_extra_outputs path is a directory: " ^ path)
             else (path, node)
           end
       in
@@ -252,8 +253,8 @@ fun validate_extra_output_ownership analysis selected =
           NONE => Binarymap.insert(owners, path, owner)
         | SOME existing =>
             if key existing = key owner then owners
-            else raise Error ("extra output has multiple owners: " ^ path ^ " (" ^
-                              logical_name existing ^ " and " ^ logical_name owner ^ ")")
+            else raise HolbuildProject.Error ("extra output has multiple owners: " ^ path ^ " (" ^
+                                             logical_name existing ^ " and " ^ logical_name owner ^ ")")
     val _ = List.foldl insert (Binarymap.mkDict String.compare)
               (List.concat (map outputs selected))
   in
@@ -540,9 +541,9 @@ fun reject_source_uses analysis plan =
       case #uses (deps_of analysis node) of
           [] => ()
         | used :: _ =>
-            raise Error ("unsupported use " ^ used ^ " in " ^
-                         package node ^ ":" ^ relative_path node ^
-                         "; declare a project module and load it instead")
+            raise HolbuildProject.Error ("unsupported use " ^ used ^ " in " ^
+                                         package node ^ ":" ^ relative_path node ^
+                                         "; declare a project module and load it instead")
   in
     List.app check plan
   end
@@ -918,12 +919,12 @@ fun reject_graph_unresolved (graph : resolved_dependency_graph) selected =
             raise HolbuildProject.Error ("unresolved action dependency " ^ name ^ " in " ^
                                         package node ^ ":" ^ relative_path node)
         | {name, reason = ExtractedHoldepMention, ...} :: _ =>
-            raise Error ("unknown theory " ^ name ^ " in " ^
-                         package node ^ ":" ^ relative_path node ^
-                         ": no source in the project, its packages or HOL provides it")
+            raise HolbuildProject.Error ("unknown theory " ^ name ^ " in " ^
+                                         package node ^ ":" ^ relative_path node ^
+                                         ": no source in the project, its packages or HOL provides it")
         | {name, ...} :: _ =>
-            raise Error ("unresolved load " ^ name ^ " in " ^
-                         package node ^ ":" ^ relative_path node)
+            raise HolbuildProject.Error ("unresolved load " ^ name ^ " in " ^
+                                         package node ^ ":" ^ relative_path node)
   in List.app check selected end
 
 fun write_test_dependency_graph (graph : resolved_dependency_graph) =
@@ -1103,10 +1104,19 @@ fun kind_name source = HolbuildSourceIndex.kind_string (#kind source)
 
 val readable = HolbuildFileUtil.readable
 
+fun unavailable_extra_input path =
+  let
+    val exists = HolbuildFileUtil.entry_exists true path
+      handle OS.SysErr (msg, _) => raise Error msg
+  in
+    if exists then raise Error ("cannot read extra dependency: " ^ path)
+    else raise HolbuildProject.Error ("extra dependency not found: " ^ path)
+  end
+
 fun file_hash path =
   if readable path then (HolbuildFileUtil.hash_regular path
                          handle IO.Io {cause, ...} => raise Error (General.exnMessage cause))
-  else raise Error ("extra dependency not found: " ^ path)
+  else unavailable_extra_input path
 
 val is_dir = HolbuildFileUtil.is_dir
 
@@ -1174,7 +1184,7 @@ fun expand_extra_dep_walk base decl : input_expansion =
     in
       if is_dir abs then walked_files_under abs decl
       else if readable abs then {files = [(decl, abs)], dirs = []}
-      else raise Error ("extra dependency not found: " ^ abs)
+      else unavailable_extra_input abs
     end
 
 fun expand_extra_dep base decl = #files (expand_extra_dep_walk base decl)
@@ -1419,6 +1429,17 @@ fun generated_input_owner_nodes plan =
 
 fun generated_input_owners plan = unique_strings (map logical_name (generated_input_owner_nodes plan))
 
+(* Whether NODE names an extra input that isn't there. *)
+fun lacks_extra_input plan node =
+  let
+    fun absent dir decl = not (HolbuildFileUtil.path_exists (Path.concat (dir, decl)))
+    fun lacks (label, base, decl) =
+      not (path_has_glob decl) andalso
+      (if Path.isAbsolute decl then not (HolbuildFileUtil.path_exists decl)
+       else absent base decl andalso
+            getOpt (Option.map (fn dir => absent dir decl) (input_overlay plan node (input_dir node label)), true))
+  in List.exists lacks (extra_input_decls plan node) end
+
 fun generators plan =
   let
     val selected = selected_nodes plan
@@ -1455,7 +1476,8 @@ fun generators plan =
             in
               SOME {node = node, outputs = outputs, needs = others extra,
                     waits = others (extra @ List.concat (map mentioned cone)),
-                    blocked = List.exists (fn (path, _) => Redblackset.member (unwritten_paths, path)) extra}
+                    blocked = List.exists (fn (path, _) => Redblackset.member (unwritten_paths, path)) extra orelse
+                              List.exists (lacks_extra_input plan) cone}
             end
   in
     {generators = List.mapPartial generator selected, missing = writers unwritten}
@@ -1497,24 +1519,30 @@ fun unblocked_generators generators pending =
                {node = node, outputs = outputs, waits = needs, needs = needs, blocked = blocked}) (by #needs)
   end
 
-(* Those of WAITING, theories writing files planning reads, to run next: the
-   ones that wait for no other.  If each does, there is no right order, so one
-   runs alone: if possible one whose extra inputs are all there, and of those
-   the one the most others wait for. *)
-fun next_generated_input_owners plan waiting =
+(* Those of UNSETTLED, whose files aren't right yet, to run next: the ones that
+   wait for no other.  If each does, there is no right order, so one runs
+   alone.  It depends on no other, which would rewrite its files in the same
+   run: if possible one that can run, and of those the one the most others
+   wait for. *)
+fun next_generators plan generators unsettled =
   let
-    val {generators, ...} = generators plan
-    fun names generators = map (logical_name o #node) generators
-    fun rank {node, blocked, ...} =
+    val waiting = blocked_generators #waits generators unsettled
+    val candidates = List.filter (is_among unsettled) generators
+    fun is_ready ({node, blocked, ...} : generator) = not (blocked orelse Redblackset.member (waiting, key node))
+    fun depends_on_another ({node, ...} : generator) =
+      List.exists (fn other => List.exists (fn one => key one = key other) unsettled) (transitive_project_deps plan node)
+    fun rank ({node, blocked, ...} : generator) =
       (not blocked, Redblackset.numItems (blocked_generators #needs generators [node]))
     fun better ((ready, readers), (ready', readers')) =
       if ready = ready' then readers > readers' else ready
     fun best (generator, chosen) = if better (rank generator, rank chosen) then generator else chosen
   in
-    case List.filter (is_among waiting) (unblocked_generators generators waiting) of
-        [] => let val candidates = List.filter (is_among waiting) generators
-              in names [List.foldl best (hd candidates) (tl candidates)] end
-      | ready => names ready
+    map #node
+      (case List.filter is_ready candidates of
+           [] =>
+             let val alone = List.filter (not o depends_on_another) candidates
+             in [List.foldl best (hd alone) (tl alone)] end
+         | ready => ready)
   end
 
 (* Watch the declaring scripts and nearest existing overlay ancestor for outputs not on disk yet. *)
@@ -1538,7 +1566,7 @@ fun expand_input plan node (label, base, decl) : input_expansion =
             if Path.isAbsolute decl then expand_extra_dep_walk base decl
             else if base = overlay then
               if current then expand_extra_dep_walk base decl
-              else raise Error ("extra dependency not found: " ^ normalize_path (Path.concat(base, decl)))
+              else raise HolbuildProject.Error ("extra dependency not found: " ^ normalize_path (Path.concat(base, decl)))
             else
               let
                 fun existing path =
@@ -1625,10 +1653,11 @@ fun changed_input (plan as {changed_input, ...} : t) =
   then !changed_input
   else
     let
-      fun changed_hash (path, hash) = (file_hash path <> hash handle Error _ => true)
+      fun changed_hash (path, hash) =
+        (file_hash path <> hash handle Error _ => true | HolbuildProject.Error _ => true)
       fun changed_expansion node decl =
         (sort_input_files (#files (expand_input plan node decl)) <> snapshot_input_files plan node decl
-         handle Error _ => true)
+         handle Error _ => true | HolbuildProject.Error _ => true)
       fun first_changed_expansion [] = NONE
         | first_changed_expansion (node :: rest) =
             case List.find (changed_expansion node) (extra_input_decls plan node) of

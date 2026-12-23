@@ -49,13 +49,14 @@ from helpers import (
     start_call,
     submit,
     submit_text,
+    wait_for_backend,
     wait_until,
 )
 
 from remote_exec.app import create_app
 from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FrameKind, JsonValue
-from remote_exec.coordinator import Coordinator, call_queries, records
-from remote_exec.coordinator.call_notifications import ReadyEdit
+from remote_exec.coordinator import Coordinator, call_notifications, call_queries, records
+from remote_exec.coordinator.call_notifications import ReadyCall
 from remote_exec.worker.call_pins import CallPins
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator as WorkerCoordinator
@@ -131,6 +132,7 @@ async def call_claim(
     via_work: bool = False,
     rank: int = 0,
     wait_s: float = 0,
+    host_workers: int = 32,
 ) -> httpx.Response:
     return await http.post(
         "/v1/work/claim" if via_work else "/v1/call-work/claim",
@@ -143,7 +145,7 @@ async def call_claim(
             "accept_calls": True,
             "accept_edits": accept_edits,
             **({"accept_goal_differences": True} if accept_goal_differences else {}),
-            "host_workers": 32 if kind == "check" else None,
+            "host_workers": host_workers if kind == "check" else None,
             "wait_s": wait_s,
         },
         headers=WORKER,
@@ -155,6 +157,7 @@ async def test_ready_scan_point_can_run_before_its_edit_verdict(
     http,
     cache,
     replica,
+    coordinator: Coordinator,
     proof_call_driver,
     server,
     tmp_path: Path,
@@ -209,8 +212,20 @@ async def test_ready_scan_point_can_run_before_its_edit_verdict(
     invalid = await http.post("/v1/calls", content=request(handle.replace(f"\tgen={point.deps}", "")), headers=CLIENT)
     assert invalid.status_code == 422
 
-    first = await start_call(http, request(ordinary))
-    first_offer = await call_claim(http)
+    previous_listener = await notify_backend(coordinator)
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        try:
+            await notify_backend(coordinator, previous=previous_listener)
+            foreign = tasks.create_task(call_claim(http, "elsewhere", via_work=True, wait_s=20))
+            saver = tasks.create_task(call_claim(http, "saver", via_work=True, wait_s=20))
+            await wait_until(lambda: len(coordinator.claim_waiters) == 2, timeout=3)
+            first = await start_call(replica, request(ordinary))
+            first_offer = await asyncio.wait_for(saver, timeout=2)
+            assert first_offer.status_code == 200 and not foreign.done()
+            foreign.cancel()
+        finally:
+            listener.cancel()
     first_grant = first_offer.json()
     assert first_grant["call_id"] == first and first_grant["local_spec"]
     (await finish(http, first, first_grant["attempt_token"])).raise_for_status()
@@ -658,11 +673,54 @@ async def test_edit_verdict_is_committed_once_and_seeds_another_edit(
     assert replacement["attempt_token"] != expired["attempt_token"]
 
 
+async def claim_probe_during_publication(http, coordinator, request, path, monkeypatch) -> None:
+    # Pause submission after reading the pending anchor. The publication wake must miss that submission.
+    original_anchor = type(coordinator.calls)._anchor
+    read_anchor = asyncio.Event()
+    resume_submission = asyncio.Event()
+
+    async def pause_anchor(conn, request):
+        anchor = await original_anchor(conn, request)
+        assert anchor.probe_status == "pending"
+        read_anchor.set()
+        await resume_submission.wait()
+        return anchor
+
+    monkeypatch.setattr(type(coordinator.calls), "_anchor", staticmethod(pause_anchor))
+    monkeypatch.setattr(call_notifications, "LOCALITY_HOLD_SECONDS", 60)
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        try:
+            await notify_backend(coordinator)
+            claiming = tasks.create_task(call_claim(http, via_work=True, wait_s=20))
+            await wait_until(lambda: len(coordinator.claim_waiters) == 1)
+            first_waiter = coordinator.claim_waiters[0]
+            submitting = tasks.create_task(start_call(http, request))
+            await read_anchor.wait()
+            response = await http.post(
+                f"{path}/frames/4", headers=WORKER, json={"kind": "edit-probes-ready", "content": ""}
+            )
+            response.raise_for_status()
+            await wait_until(
+                lambda: len(coordinator.claim_waiters) == 1 and coordinator.claim_waiters[0] is not first_waiter
+            )
+            monkeypatch.setattr(type(coordinator.calls), "_anchor", staticmethod(original_anchor))
+            resume_submission.set()
+            probe = await submitting
+            grant = await claiming
+            assert grant.status_code == 200 and grant.json()["call_id"] == probe
+            assert not grant.json()["off_host"] and grant.json()["local_spec"]
+            (await finish(http, probe, grant.json()["attempt_token"])).raise_for_status()
+        finally:
+            listener.cancel()
+
+
 @pytest.mark.parametrize(
-    ("publication", "burst"), [("ready", False), ("ready", True), ("failed", False), ("timeout", False)]
+    ("publication", "burst"),
+    [("ready", False), ("ready", True), ("failed", False), ("timeout", False), ("race", False)],
 )
 async def test_failed_edit_anchors_probes_until_a_newer_verdict(
-    http: httpx.AsyncClient, cache, coordinator: Coordinator, publication: str, burst: bool
+    http: httpx.AsyncClient, cache, coordinator: Coordinator, publication: str, burst: bool, monkeypatch
 ) -> None:
     checkout = spec("checkout")
     record = spec("checkout record")
@@ -720,18 +778,21 @@ async def test_failed_edit_anchors_probes_until_a_newer_verdict(
 
     point, descriptor, verdict, point_ready = await fail_edit("failed", input_key(seed.name), seed.attempt)
 
-    for caller in (None, spec("other checkout")):
-        request = point.request(str(uuid4()))
-        if caller is not None:
-            request += f"checkout={caller}\n"
+    for request in (
+        point.request(str(uuid4())),
+        point.request(str(uuid4())) + f"checkout={spec('other checkout')}\n",
+    ):
         response = await http.post("/v1/calls", content=request, headers=CLIENT)
         assert response.status_code == 409 and response.json()["detail"] == "stale_handle"
 
     request = point.request(str(uuid4())) + f"checkout={checkout}\n"
+    path = attempt_path(point.batch, point.attempt)
+    if publication == "race":
+        await claim_probe_during_publication(http, coordinator, request, path, monkeypatch)
+        return
     probe = await start_call(http, request)
     assert (await call_claim(http, "elsewhere")).status_code == 204
     assert (await claim_on_edit_host()).status_code == 204
-    path = attempt_path(point.batch, point.attempt)
     if publication == "timeout":
         async with coordinator.engine.begin() as conn:
             await conn.execute(
@@ -1611,38 +1672,80 @@ async def test_edit_down_target_refuses_with_only_local_listener(http, cache, co
 
 
 async def test_edit_ready_wake_passes_to_reconnecting_worker(coordinator: Coordinator) -> None:
-    edit = ReadyEdit(host="saver", call_id=uuid4(), goal_differences=False)
+    edit = ReadyCall(host="saver", call_id=uuid4(), goal_differences=False)
     async with asyncio.TaskGroup() as tasks:
         listener = tasks.create_task(coordinator.calls.listen())
         try:
             await notify_backend(coordinator)
             with ExitStack() as replacement:
                 with coordinator.calls.waiting(
-                    "saver", "check", accept_edits=True, accept_goal_differences=False
+                    make_host_report("saver"), "first", "check", accept_edits=True, accept_goal_differences=False
                 ) as first:
                     async with coordinator.engine.begin() as conn:
                         await conn.execute(call_queries.NOTIFY_READY, {"payload": edit.model_dump_json()})
                     async with asyncio.timeout(2):
                         await first.future
                     second = replacement.enter_context(
-                        coordinator.calls.waiting("saver", "check", accept_edits=True, accept_goal_differences=False)
+                        coordinator.calls.waiting(
+                            make_host_report("saver"),
+                            "second",
+                            "check",
+                            accept_edits=True,
+                            accept_goal_differences=False,
+                        )
                     )
                 assert second.future.done()
         finally:
             listener.cancel()
 
 
-async def test_edit_ready_prefers_parked_waiter_over_scanning_waiter(coordinator: Coordinator) -> None:
-    first_edit = ReadyEdit(host="saver", call_id=uuid4(), goal_differences=False)
-    second_edit = ReadyEdit(host="saver", call_id=uuid4(), goal_differences=False)
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_proof_retries_its_target_after_a_missed_wake(coordinator: Coordinator, pinned: bool) -> None:
+    coordinator.hosts.host_bases["saver"] = 32
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    hold_until = None if pinned else now + timedelta(milliseconds=500)
+    ready = ReadyCall(host="saver", call_id=uuid4(), edit=False, hold_until=hold_until)
     async with asyncio.TaskGroup() as tasks:
         listener = tasks.create_task(coordinator.calls.listen())
         try:
             await notify_backend(coordinator)
             with (
-                coordinator.calls.waiting("saver", "check", accept_edits=True, accept_goal_differences=False) as first,
                 coordinator.calls.waiting(
-                    "saver", "ordinary", accept_edits=True, accept_goal_differences=False
+                    make_host_report("saver"), "target", "check", accept_edits=False, accept_goal_differences=False
+                ) as target,
+                coordinator.calls.waiting(
+                    make_host_report("elsewhere"),
+                    "foreign",
+                    "ordinary",
+                    accept_edits=False,
+                    accept_goal_differences=False,
+                ) as foreign,
+            ):
+                async with coordinator.engine.begin() as conn:
+                    await conn.execute(call_queries.NOTIFY_READY, {"payload": ready.model_dump_json()})
+                await asyncio.wait_for(target.future, timeout=2)
+                target.begin_scan()
+                target.finish_scan(None)
+                await asyncio.wait_for(target.future, timeout=2)
+                assert foreign.future.done() == (not pinned)
+        finally:
+            listener.cancel()
+
+
+async def test_edit_ready_prefers_parked_waiter_over_scanning_waiter(coordinator: Coordinator) -> None:
+    first_edit = ReadyCall(host="saver", call_id=uuid4(), goal_differences=False)
+    second_edit = ReadyCall(host="saver", call_id=uuid4(), goal_differences=False)
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        try:
+            await notify_backend(coordinator)
+            with (
+                coordinator.calls.waiting(
+                    make_host_report("saver"), "first", "check", accept_edits=True, accept_goal_differences=False
+                ) as first,
+                coordinator.calls.waiting(
+                    make_host_report("saver"), "second", "ordinary", accept_edits=True, accept_goal_differences=False
                 ) as second,
             ):
                 async with coordinator.engine.begin() as conn:
@@ -1663,7 +1766,7 @@ async def test_edit_ready_wakes_parked_worker_during_run_admission(http, cache, 
     await save_point(http, cache, "seed")
     await submit(http, ["run"], **{"class": "run"})
     coordinator.settings.run_floor = 1
-    edit = ReadyEdit(host="saver", call_id=uuid4(), goal_differences=False)
+    edit = ReadyCall(host="saver", call_id=uuid4(), goal_differences=False)
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         listener = tasks.create_task(coordinator.calls.listen())
         claiming = None
@@ -1678,7 +1781,8 @@ async def test_edit_ready_wakes_parked_worker_during_run_admission(http, cache, 
                 )
                 await blocked_by(observer, pid)
                 with coordinator.calls.waiting(
-                    "saver",
+                    make_host_report("saver"),
+                    "parked",
                     "ordinary",
                     accept_edits=True,
                     accept_goal_differences=False,
@@ -2565,6 +2669,368 @@ async def test_idle_claim_wakes_for_a_call_submitted_to_another_replica(
             assert claimed.off_host == (host != "saver")
         finally:
             listener.cancel()
+
+
+@pytest.mark.parametrize("target_kind", ["ordinary", "check"])
+async def test_proof_ready_wakes_only_the_healthy_saver(
+    http,
+    point,
+    replica,
+    coordinator: Coordinator,
+    target_kind: str,
+) -> None:
+    # Isolate the initial wake from hold expiry even when the test process is delayed.
+    now = coordinator.clock() - timedelta(minutes=1)
+    coordinator.clock = lambda: now
+    previous = await notify_backend(coordinator)
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        claims: list[asyncio.Task[httpx.Response]] = []
+        scans = 0
+
+        def count_scans(_conn, _cursor, _statement, _parameters, context, _executemany):
+            nonlocal scans
+            if context.compiled is not None and context.compiled.statement is call_queries.CALLS_READY:
+                scans += 1
+
+        try:
+            await notify_backend(coordinator, previous=previous)
+            workers = [("elsewhere", "ordinary", False)]
+            if target_kind == "check":
+                workers.append(("saver", "check", True))
+            workers.append(("saver", target_kind, False))
+            for index, (host, kind, short) in enumerate(workers):
+                claims.append(
+                    tasks.create_task(
+                        call_claim(
+                            http,
+                            host,
+                            kind=kind,
+                            memory_short=short,
+                            worker=f"waiting-{index}",
+                            via_work=True,
+                            wait_s=20,
+                        )
+                    )
+                )
+                await wait_until(lambda: len(coordinator.claim_waiters) == len(claims), timeout=3)
+            sa.event.listen(coordinator.engine.sync_engine, "before_cursor_execute", count_scans)
+            try:
+                call_id = await start_call(replica, point.request("targeted-proof"))
+                response = await asyncio.wait_for(claims[-1], timeout=2)
+                assert response.status_code == 200, response.text
+                assert response.json()["call_id"] == call_id and not response.json()["off_host"]
+                assert all(not pending.done() for pending in claims[:-1])
+                assert scans == 1
+            finally:
+                sa.event.remove(coordinator.engine.sync_engine, "before_cursor_execute", count_scans)
+        finally:
+            listener.cancel()
+            for pending in claims:
+                if not pending.done():
+                    pending.cancel()
+
+
+async def test_foreign_held_proof_skips_the_grant_lock(http, point, coordinator: Coordinator) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    call_id = await start_call(http, point.request("foreign-held"))
+    locks = 0
+
+    def count_locks(_conn, _cursor, _statement, _parameters, context, _executemany):
+        nonlocal locks
+        if context.compiled is not None and context.compiled.statement is call_queries.LOCK_CALL:
+            locks += 1
+
+    sa.event.listen(coordinator.engine.sync_engine, "before_cursor_execute", count_locks)
+    try:
+        assert (await call_claim(http, "elsewhere")).status_code == 204
+        assert locks == 0
+        await take_call(http, call_id)
+        assert locks == 1
+    finally:
+        sa.event.remove(coordinator.engine.sync_engine, "before_cursor_execute", count_locks)
+
+
+@pytest.mark.parametrize("expires", [False, True])
+async def test_restored_base_without_check_sightings_keeps_proof_hold(
+    http,
+    point,
+    coordinator: Coordinator,
+    expires: bool,
+) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.hosts.restore(
+        [], [], [records.CheckHostBase(host="saver", host_workers=32, started_at=now)], now, timedelta(seconds=60)
+    )
+    call_id = await start_call(http, point.request("restored-base-hold"))
+    assert (await call_claim(http, "elsewhere")).status_code == 204
+    if expires:
+        after_expiry = datetime.now(UTC) + timedelta(seconds=1)
+        coordinator.clock = lambda: after_expiry
+        grant = await call_claim(http, "elsewhere")
+    else:
+        grant = await call_claim(http, kind="check")
+    assert grant.status_code == 200 and grant.json()["call_id"] == call_id
+    assert grant.json()["off_host"] == expires
+
+
+async def test_saver_new_claim_within_hold_beats_parked_foreign_worker(http, point, coordinator: Coordinator) -> None:
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        foreign = None
+        try:
+            await notify_backend(coordinator)
+            foreign = tasks.create_task(call_claim(http, "elsewhere", via_work=True, wait_s=20))
+            await wait_until(lambda: len(coordinator.claim_waiters) == 1, timeout=3)
+            call_id = await start_call(http, point.request("saver-turnaround"))
+            await take_call(http, call_id)
+            assert not foreign.done()
+        finally:
+            listener.cancel()
+            if foreign is not None:
+                foreign.cancel()
+
+
+@pytest.mark.parametrize("scanning", [False, True])
+async def test_direct_grant_cancels_wake_on_receiving_replica(
+    http,
+    point,
+    coordinator: Coordinator,
+    scanning: bool,
+) -> None:
+    receiver = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    receiver.clock = lambda: datetime.now(UTC) - timedelta(seconds=1)
+    receiver.hosts.host_bases["saver"] = 32
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(receiver.calls.listen())
+        try:
+            await notify_backend(receiver)
+            with (
+                receiver.calls.waiting(
+                    make_host_report("saver"), "sibling", "ordinary", accept_edits=False, accept_goal_differences=False
+                ) as sibling,
+                receiver.calls.waiting(
+                    make_host_report("elsewhere"),
+                    "foreign",
+                    "ordinary",
+                    accept_edits=False,
+                    accept_goal_differences=False,
+                ) as foreign,
+                ExitStack() as target_stack,
+            ):
+                target = target_stack.enter_context(
+                    receiver.calls.waiting(
+                        make_host_report("saver"), "target", "check", accept_edits=False, accept_goal_differences=False
+                    )
+                )
+                call_id = await start_call(http, point.request("late-notify-grant"))
+                await asyncio.wait_for(target.future, timeout=2)
+                if scanning:
+                    target.begin_scan()
+                await take_call(http, call_id)
+                done, _ = await asyncio.wait((foreign.future, sibling.future), timeout=2)
+                assert not done
+                if scanning:
+                    target.finish_scan(None)
+                target_stack.close()
+                assert not sibling.future.done()
+        finally:
+            listener.cancel()
+
+
+async def test_give_back_after_hold_expires_wakes_foreign_worker(http, point, coordinator: Coordinator) -> None:
+    call_id = await start_call(http, point.request("give-back-past-hold"))
+    grant = await call_claim(http)
+    assert grant.status_code == 200 and grant.json()["call_id"] == call_id
+    later = coordinator.clock() + timedelta(seconds=1)
+    coordinator.clock = lambda: later
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        waiting = None
+        try:
+            await notify_backend(coordinator)
+            waiting = tasks.create_task(call_claim(http, "elsewhere", via_work=True, wait_s=20))
+            await wait_until(lambda: len(coordinator.claim_waiters) == 1, timeout=3)
+            await coordinator.give_back_call(CallClaim.from_wire(grant.json()))
+            response = await asyncio.wait_for(waiting, timeout=2)
+            assert response.status_code == 200 and response.json()["off_host"]
+            assert response.json()["call_id"] == call_id
+        finally:
+            listener.cancel()
+            if waiting is not None:
+                waiting.cancel()
+
+
+async def test_give_back_uses_receiving_replicas_clock(http, point, coordinator: Coordinator) -> None:
+    call_id = await start_call(http, point.request("give-back-clock-offset"))
+    grant = await call_claim(http)
+    assert grant.status_code == 200 and grant.json()["call_id"] == call_id
+    receiver = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    receiver.clock = lambda: datetime.now(UTC) - timedelta(seconds=1)
+    app = create_app(receiver, receiver.settings)
+    async with httpx.AsyncClient(transport=Settled(app, receiver), base_url="http://receiver.test") as other:
+        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+            listener = tasks.create_task(receiver.calls.listen())
+            try:
+                await notify_backend(receiver)
+                waiting = tasks.create_task(call_claim(other, "elsewhere", via_work=True, wait_s=20))
+                await wait_until(lambda: len(receiver.claim_waiters) == 1)
+                # Keep the give-back within the sender's hold regardless of fixture setup time.
+                async with coordinator.engine.begin() as conn:
+                    await conn.execute(
+                        records.actions.update()
+                        .where(records.action_batch == UUID(call_id))
+                        .values(ready_at=sa.func.statement_timestamp())
+                    )
+                await coordinator.give_back_call(CallClaim.from_wire(grant.json()))
+                response = await waiting
+                assert response.status_code == 200 and response.json()["off_host"]
+                assert response.json()["call_id"] == call_id
+            finally:
+                listener.cancel()
+
+
+@pytest.mark.parametrize("unavailable", ["room", "memory", "quarantine", "restored-quarantine"])
+async def test_unavailable_saver_releases_to_a_parked_foreign_worker(
+    http,
+    point,
+    coordinator: Coordinator,
+    unavailable: str,
+) -> None:
+    disk_short = unavailable in ("quarantine", "restored-quarantine")
+    if unavailable == "restored-quarantine":
+        coordinator.hosts.host_bases["saver"] = 1
+    if unavailable == "room":
+        assert (await call_claim(http, kind="check", host_workers=1)).status_code == 204
+        await submit(http, ["occupied"])
+        assert await claim(http, host=asdict(make_host_report("saver"))) is not None
+    # The persisted ready deadline will be over a minute away on this clock.
+    # An expiry wake cannot make these cases pass.
+    now = coordinator.clock() - timedelta(minutes=1)
+    coordinator.clock = lambda: now
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        claims: list[asyncio.Task[httpx.Response]] = []
+        try:
+            await notify_backend(coordinator)
+            saver = make_host_report("saver", memory_short=unavailable == "memory", disk_free=1 if disk_short else None)
+            claims.append(
+                tasks.create_task(
+                    http.post(
+                        "/v1/work/claim",
+                        json={
+                            "tier": "standard",
+                            "worker": "waiting-saver",
+                            "host": asdict(saver),
+                            "kind": "check" if unavailable == "room" else "ordinary",
+                            "host_workers": 1,
+                            "accept_calls": True,
+                            "wait_s": 20,
+                        },
+                        headers=WORKER,
+                    )
+                )
+            )
+            claims.append(tasks.create_task(call_claim(http, "elsewhere", via_work=True, wait_s=20)))
+            if disk_short:
+                await wait_until(
+                    lambda: (
+                        coordinator.hosts.quarantine("saver", coordinator.clock) == "disk"
+                        and bool(coordinator.claim_waiters)
+                    ),
+                    timeout=3,
+                )
+            else:
+                await wait_until(lambda: len(coordinator.claim_waiters) == 2, timeout=3)
+            call_id = await start_call(http, point.request(f"unavailable-{unavailable}"))
+            response = await asyncio.wait_for(claims[-1], timeout=3)
+            assert response.status_code == 200, response.text
+            assert response.json()["call_id"] == call_id and response.json()["off_host"]
+        finally:
+            listener.cancel()
+            for pending in claims:
+                if not pending.done():
+                    pending.cancel()
+
+
+@pytest.mark.parametrize("remote_host", ["saver", "elsewhere"])
+async def test_concurrent_saver_claims_on_replicas_grant_once(
+    http,
+    point,
+    replica,
+    coordinator: Coordinator,
+    remote_host: str,
+) -> None:
+    previous = await notify_backend(coordinator)
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        claims: list[asyncio.Task[httpx.Response]] = []
+        try:
+            await notify_backend(coordinator, previous=previous)
+            claims = [
+                tasks.create_task(call_claim(client, host, via_work=True, wait_s=2))
+                for client, host in ((http, "saver"), (replica, remote_host))
+            ]
+            await wait_until(lambda: len(coordinator.claim_waiters) == 1, timeout=3)
+            call_id = await start_call(replica, point.request("replica-savers"))
+            responses = await asyncio.gather(*claims)
+            assert sorted(response.status_code for response in responses) == [200, 204]
+            response = next(response for response in responses if response.status_code == 200)
+            assert response.json()["call_id"] == call_id and not response.json()["off_host"]
+            async with coordinator.engine.connect() as conn:
+                assert (
+                    await conn.scalar(
+                        sa.select(sa.func.count())
+                        .select_from(records.leases)
+                        .where(
+                            records.lease_batch == UUID(call_id),
+                        )
+                    )
+                    == 1
+                )
+        finally:
+            listener.cancel()
+            for pending in claims:
+                if not pending.done():
+                    pending.cancel()
+
+
+async def test_replica_claims_contending_for_same_call_grant_once(
+    http, point, replica, coordinator: Coordinator
+) -> None:
+    call_id = await start_call(http, point.request("replica-contenders"))
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with lock_call(coordinator, call_id) as (observer, blocker):
+            local = tasks.create_task(call_claim(http))
+            first_pid = await blocked_by(observer, blocker)
+            remote = tasks.create_task(call_claim(replica))
+            await wait_for_backend(
+                observer,
+                sa.text(
+                    "SELECT pid FROM pg_stat_activity WHERE pid <> :first AND "
+                    "(:first = ANY(pg_blocking_pids(pid)) OR :blocker = ANY(pg_blocking_pids(pid)))"
+                ).bindparams(first=first_pid, blocker=blocker),
+            )
+    responses = (local.result(), remote.result())
+    assert sorted(response.status_code for response in responses) == [200, 204]
+    winner = next(response for response in responses if response.status_code == 200)
+    assert winner.json()["call_id"] == call_id and not winner.json()["off_host"]
+
+
+async def test_dropped_call_notification_is_recovered_by_polling(http, point, coordinator: Coordinator) -> None:
+    async with asyncio.TaskGroup() as tasks:
+        saver = tasks.create_task(call_claim(http, via_work=True, wait_s=10))
+        try:
+            await wait_until(lambda: len(coordinator.claim_waiters) == 1, timeout=3)
+            call_id = await start_call(http, point.request("lost-notification"))
+            response = await asyncio.wait_for(saver, timeout=8)
+            assert response.status_code == 200, response.text
+            assert response.json()["call_id"] == call_id and not response.json()["off_host"]
+        finally:
+            if not saver.done():
+                saver.cancel()
 
 
 async def test_batch_deadline_ends_only_pending_calls(http, point, coordinator: Coordinator) -> None:

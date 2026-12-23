@@ -938,22 +938,36 @@ fun module_loader_line release =
      "((if OS.Path.ext file <> SOME \"sig\" andalso String.isSuffix \"Theory.sml\" file " ^
      "then release (OS.Path.base file) else ()); loader use file)) end;")
 
-(* The child policy's theory-module lines.  A remote action only reads the
-   host's modules: the worker writes them (fill_module_store).  quietbind
+(* HOL writes a module as tmp-PID-SERIAL in the shared store before giving it
+   its name.  Children in different PID namespaces can have the same pid, so
+   each starts the serial at random. *)
+val module_serial_line =
+  if_theory_modules_has ["serial"]
+    ("val _ = TheoryModules.serial := (let val input = BinIO.openIn \"/dev/urandom\" " ^
+     "in Word8Vector.foldl (fn (byte, n) => n * 256 + Word8.toInt byte) 0 (BinIO.inputN (input, 6)) " ^
+     "before BinIO.closeIn input end);")
+
+val write_no_modules =
+  if_structure_has "Meta" ["theoryModuleWriteLimit"] "val _ = Meta.theoryModuleWriteLimit := 0;"
+
+(* The child policy's theory-module lines.  A remote action or a run-theory
+   child only reads the host's modules: a separate writer adds them
+   (write_missing_modules).  quietbind
    runs only the first declaration of its code, so each policy is one
    declaration; the loader's runs once the configuration has loaded HOL's
    module helper. *)
-fun module_policy {remote, store, base_state} =
+fun module_policy {read_only, store, base_state} =
   let
     val configure =
       "Meta.configureTheoryModuleCache {directory = " ^
       HolbuildToolchain.sml_string store ^ ", base_state = " ^
       HolbuildToolchain.sml_string base_state ^ "}"
   in
-    (if remote then
+    (if read_only then
        if_structure_has "Meta" ["configureTheoryModuleCache", "theoryModuleWriteLimit"]
          ("val _ = (Meta.theoryModuleWriteLimit := 0; " ^ configure ^ ");")
      else if_structure_has "Meta" ["configureTheoryModuleCache"] ("val _ = " ^ configure ^ ";")) ^ "\n" ^
+    module_serial_line ^ "\n" ^
     unreleased_modules_line ^ "\n" ^
     module_loader_line
       (* Tests make it fail (HOLBUILD_TEST_RELEASE_MODULE_FAILS). *)
@@ -1091,15 +1105,16 @@ fun artifact_layout_line tc stage =
 
 (* The policy file PATH of a child run in the stage holding it.  A
    speculative child (pipelined builds) configures no theory module cache,
-   so nothing it compiles is published there; a remote one only reads
-   it (module_policy). *)
-val speculative_module_cache = ref false
+   so nothing it compiles is published there, unless it only reads it
+   (module_policy). *)
+val read_only_module_store = ref false
+fun reads_module_store () = !read_only_module_store orelse HolbuildActionSandbox.active ()
 
 fun write_child_policy_with {module_cache = use_module_cache} tc path =
   let
     val store = module_store tc
     val module_cache =
-      module_policy {remote = HolbuildActionSandbox.active (), store = store,
+      module_policy {read_only = reads_module_store (), store = store,
                      base_state = HolbuildToolchain.base_state tc}
   in
     (* The cache sweeps evict the stores used least recently, and reading
@@ -1649,6 +1664,37 @@ fun materialize_extra_outputs_at root owner scope outputs install =
         if null outputs then remove_file action_path
         else write_text action_path (extra_output_action_text owner outputs)
       end)
+  end
+
+(* Removes the files PLAN's theories wrote in an earlier build and no longer
+   declare, as running those theories would, but before their readers are
+   keyed.  Whether there were any. *)
+fun drop_undeclared_extra_outputs project plan =
+  let
+    val root = project_artifact_root project
+    fun drop node =
+      let
+        val owner = extra_output_owner node
+        val recorded = recorded_extra_outputs_at root owner
+        val declared = if null recorded then [] else source_extra_output_paths plan node
+        val obsolete =
+          List.filter (fn output => not (member_string output declared))
+            (scoped_extra_outputs (extra_output_scope project node) recorded)
+        val kept = List.filter (fn output => not (member_string output obsolete)) recorded
+        val path = extra_output_action_path root owner
+      in
+        not (null obsolete) andalso
+        with_claim_lock root (fn () =>
+          (List.app (release root owner true) obsolete;
+           if null kept then remove_file path
+           else write_text path (extra_output_action_text owner kept);
+           true))
+      end
+    fun is_theory node = #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript
+  in
+    extra_output_registry_path_exists (extra_output_registry_root root) andalso
+    List.exists (fn dropped => dropped)
+      (map drop (List.filter is_theory (HolbuildBuildPlan.selected_nodes plan)))
   end
 
 end

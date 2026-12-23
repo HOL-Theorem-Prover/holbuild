@@ -38,6 +38,12 @@ structure HolbuildSourceIndex : sig
        source list -> HolbuildProject.t -> string list
   val describe_source: source -> unit
   val dirname: string -> string
+  (* Whether the package's `members` name the file at its relative path itself. *)
+  val names_member: HolbuildProject.package -> string -> bool
+  (* What discovery makes of a file at the relative path in a package with this identity. *)
+  val source_at: HolbuildProject.package -> string -> string -> source option
+  (* Whether discovery of the package takes the file at its relative path, in a directory it scans. *)
+  val discovers_file: HolbuildProject.package -> string -> bool
   val discover_package : (string * t) list -> HolbuildProject.package -> t
   val discover_prepared_with_inventories :
     {observe_dirs: bool} -> (string * t) list -> HolbuildPackagePrepare.t ->
@@ -296,6 +302,15 @@ fun classify package package_id source_root artifact_root policies generated_pat
       (source_module (filename rel))
   end
 
+fun source_at package package_id rel =
+  let val root = HolbuildProject.package_root package
+  in
+    classify (HolbuildProject.package_name package) package_id root (HolbuildProject.package_artifact_root package)
+      (HolbuildProject.package_action_policies package)
+      (List.concat (map HolbuildProject.generator_outputs (HolbuildProject.package_generators package)))
+      (join root rel)
+  end
+
 val is_dir = HolbuildFileUtil.is_dir
 fun is_link path = FS.isLink path handle OS.SysErr _ => false
 val is_readable = HolbuildFileUtil.readable
@@ -497,9 +512,9 @@ fun by_logical (sources : source list) =
                  NONE => Binarymap.insert(seen, #logical_name source,
                                           source :: same_name)
                | SOME other =>
-                   raise Error ("duplicate logical name " ^ #logical_name source ^ ": " ^
-                                #package other ^ ":" ^ #relative_path other ^ " and " ^
-                                #package source ^ ":" ^ #relative_path source))
+                   raise HolbuildProject.Error ("duplicate logical name " ^ #logical_name source ^ ": " ^
+                                                #package other ^ ":" ^ #relative_path other ^ " and " ^
+                                                #package source ^ ":" ^ #relative_path source))
   in
     ignore (List.foldl insert (Binarymap.mkDict String.compare) sources);
     sources
@@ -575,6 +590,24 @@ fun member_contains member path =
     val prefix = if has_suffix "/" member then member else member ^ "/"
   in
     path = member orelse String.isPrefix prefix path
+  end
+
+fun names_member package rel =
+  let val root = HolbuildProject.package_root package
+  in
+    List.exists (fn member => normalize_path (HolbuildProject.abs_under root member) = normalize_path (join root rel))
+      (HolbuildProject.package_members package)
+  end
+
+fun discovers_file package rel =
+  let
+    val root = HolbuildProject.package_root package
+    val path = join root rel
+  in
+    List.exists (fn member => member_contains (HolbuildProject.abs_under root member) path)
+      (HolbuildProject.package_members package) andalso
+    not (excluded (HolbuildProject.package_excludes package) (HolbuildProject.package_exclude_globs package) rel) andalso
+    classified_entry (dirname path) (filename path) = SOME ("f" ^ filename path)
   end
 
 fun scan_key name source_root = name ^ "\000" ^ source_root
@@ -781,8 +814,8 @@ fun discover_package_observing observe scans package =
                 in
                   if paths next = paths admitted then (next, scripts)
                   else if rounds = 0 then
-                    raise Error ("the extra-output sources of " ^ name ^
-                                 " that its theories declare depend on one another without settling, under " ^ root)
+                    raise HolbuildProject.Error ("the extra-output sources of " ^ name ^
+                                                 " that its theories declare depend on one another without settling, under " ^ root)
                   else admit (rounds - 1, next)
                 end
               fun under dir path = dir = "" orelse String.isPrefix (dir ^ "/") path

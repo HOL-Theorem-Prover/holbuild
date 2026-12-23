@@ -14,7 +14,7 @@ end =
 struct
 
 val command_names =
-  ["build", "plan", "run-theory", "run-script", "context", "repl", "run", "execution-plan", "check", "call", "buildhol", "heap", "executable",
+  ["build", "plan", "run-theory", "run-script", "write-modules", "context", "repl", "run", "execution-plan", "check", "call", "buildhol", "heap", "executable",
    "clean", "export", "import", "gc", "cache", "action-spec", "exec-action", "run-action", "cancel-batch"]
 
 fun target_names (sources : HolbuildSourceIndex.source list) =

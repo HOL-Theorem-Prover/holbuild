@@ -157,7 +157,7 @@ fun serve stop dir channel deliver report report_error admitted reap_writers (pr
     val status = ref NONE
     fun launch_output () =
       ((let
-          val input = Unix.textInstreamOf process
+          val input = Group.output_of process
           fun parse line =
             Option.map (P.wordToPid o #1) (SysWord.scan StringCvt.DEC Substring.getc (Substring.full line))
         in
@@ -396,7 +396,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                 val ending = finally (fn () => (before_admit dir; #ending (admit stop launch)))
                   (fn () => Channel.close channel)
               in
-                if !restore_failed then raise HolbuildCallReplay.RestoreFailed else ending
+                if !restore_failed then raise HolbuildReplay.RestoreFailed else ending
               end
           in
             finally run_child (fn () => HolbuildRemoveTree.remove_untrusted call_dir)
@@ -434,7 +434,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
       | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
       | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg
       | classify HolbuildSavedPoint.Stale = Stale
-      | classify HolbuildCallReplay.Stale = Stale
+      | classify HolbuildReplay.Stale = Stale
       | classify (OS.SysErr (msg, _)) = Failed msg
       | classify (Base.Error msg) = Failed msg
       | classify (HolbuildRunInputs.Error msg) = Failed msg

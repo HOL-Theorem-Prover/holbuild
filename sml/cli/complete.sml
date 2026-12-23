@@ -53,7 +53,8 @@ fun command name : command =
         {flags = "--generated-inputs" :: theory_run_flags,
          valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories), ("--plan-out", Nothing), ("--base-slice", Nothing),
            ("--load-index-out", Nothing), ("--plan-deps-out", Nothing),
-           ("--base-plan-deps-delta", Nothing), ("--plan-deps-delta-out", Nothing)],
+           ("--base-plan-deps-delta", Nothing), ("--plan-deps-delta-out", Nothing),
+           ("--base-load-index", Nothing), ("--base-plan-deps", Nothing)],
          operands = Targets}
     | "run-theory" =>
         {flags = ["--checkpoint-target", "--generated-inputs", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
@@ -70,12 +71,15 @@ fun command name : command =
         {flags = ["--streams", "--fetch-only", "--generated-inputs"],
          valued = [("--context", Theories), ("--stage", Theories)] @
                   map (fn option => (option, Nothing))
-                    ["--script", "--support", "--load", "--output", "--timeout", "--held",
+                    ["--script", "--support", "--input", "--load", "--output", "--toolchain-exact", "--timeout", "--held",
                      "--probe-point", "--event-fd", "--control-fd"], operands = Nothing}
+    | "write-modules" =>
+        {flags = ["--trknl"], valued = [("--list", Nothing), ("--event-fd", Nothing)], operands = Nothing}
     | "action-spec" =>
         {flags = ["--upload", "--remote-only"] @ build_cache_flags, valued = build_cache_valued, operands = Targets}
     | "context" => {flags = ["--trknl"], valued = [], operands = Nothing}
-    | "buildhol" => {flags = ["--trknl", "--remote-only", "--restore-only"], valued = [], operands = Nothing}
+    | "buildhol" => {flags = ["--trknl", "--remote-only", "--restore-only", "--archive-id"],
+                     valued = [("--archive", Nothing), ("--archive-out", Nothing)], operands = Nothing}
     | "repl" => {flags = ["--remote-only"], valued = ("--from", Theories) :: remote_valued, operands = Nothing}
     | "run" => {flags = ["--remote-only"], valued = ("--from", Theories) :: remote_valued, operands = Nothing}
     | "execution-plan" => {flags = [], valued = [], operands = Theories}

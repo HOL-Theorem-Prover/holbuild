@@ -69,12 +69,13 @@ fun remote_prebuild_mode url remote_only priority =
               speculative_loading = NONE, probe = NONE, resubmit_args = "prebuild" :: CommandLine.arguments (),
               wait_for_heaps = false}
 
-fun default_node_timeouts proof_scope (project : HolbuildProject.t) index entry_plan plan =
+fun default_tactic_timeout (project : HolbuildProject.t) = Option.getOpt (#build_tactic_timeout project, SOME 2.5)
+
+fun default_node_timeouts proof_scope project index entry_plan plan =
   let
-    val timeout = Option.getOpt (#build_tactic_timeout project, SOME 2.5)
     val selected =
       HolbuildTacticTimeoutPolicy.combine_timeouts
-        (HolbuildTacticTimeoutPolicy.plan_timeouts proof_scope project plan timeout)
+        (HolbuildTacticTimeoutPolicy.plan_timeouts proof_scope project plan (default_tactic_timeout project))
         (HolbuildTacticTimeoutPolicy.entry_timeouts project index plan)
   in
     HolbuildTacticTimeoutPolicy.combine_timeouts selected
@@ -93,7 +94,7 @@ fun plan_entries (tc : HolbuildToolchain.t) components index entries =
     (fn () => HolbuildBuildPlan.plan_targets components (#holdir tc) index entries)
 
 fun run_once mode tc cli_jobs prepared
-    ({dry_run, watch, force, use_cache, skip_checkpoints,
+    (flags as {dry_run, watch, force, use_cache, skip_checkpoints,
       no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
       proof_steps, proof_scope, tactic_timeout, tactic_timeout_set,
       heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure, retain_debug_artifacts,
@@ -108,14 +109,9 @@ fun run_once mode tc cli_jobs prepared
     (* A record is found by the targets asked for, without the late ones. *)
     val saves_plan_record = null late_targets andalso (case mode of UsePlan _ => false | _ => true)
     val trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)
-    val debug_proof_steps =
-      trace_steps orelse tactic_timeout_set orelse Option.isSome heavy_tactic_timeout orelse
-      repl_on_failure orelse goal_differences orelse proof_scope = HolbuildTacticTimeoutPolicy.ProofAll
-    val (skip_checkpoints, proof_steps) =
-      if trknl then
-        (skip_checkpoints orelse not repl_on_failure,
-         proof_steps andalso debug_proof_steps)
-      else (skip_checkpoints, proof_steps)
+    val {skip_checkpoints, proof_steps, options = build_options} =
+      BuildOptions.plan_options
+        {trknl = trknl, restore_only = (case mode of RemoteExec {remote_only, ...} => remote_only | _ => false)} flags
     val _ = HolbuildStatus.set_retain_debug_artifacts retain_debug_artifacts
     val _ = HolbuildBuildExecBase.show_probe_handles := probes_may_follow
     val jobs = if repl_on_failure then 1 else Project.effective_jobs project cli_jobs
@@ -179,31 +175,8 @@ fun run_once mode tc cli_jobs prepared
                (default_node_timeouts proof_scope project index entry_plan plan) node_local
       end
     fun build_options_with_timeouts already_ran force_targets checkpoint_targets check_only_targets node_tactic_timeouts =
-      {use_cache = use_cache,
-       force = force,
-       force_targets = force_targets,
-       already_ran = already_ran,
-       checkpoint_targets = checkpoint_targets,
-       check_only_targets = check_only_targets,
-       fail_fast = fail_fast,
-       all_checkpoints = all_checkpoints,
-       goal_differences = goal_differences,
-       probes_may_follow = probes_may_follow,
-       skip_checkpoints = skip_checkpoints,
-       no_checkpoint_saves = no_checkpoint_saves,
-       checkpoint_seconds = checkpoint_seconds,
-       proof_steps = proof_steps,
-       proof_scope = proof_scope,
-       heavy_tactic_timeout = heavy_tactic_timeout, scan_failures = scan_failures,
-
-       node_tactic_timeouts = node_tactic_timeouts,
-       trace_steps = trace_steps,
-       repl_on_failure = repl_on_failure,
-       emit_output_hashes = emit_output_hashes,
-       allow_cache_timeout_discrepancy = allow_cache_timeout_discrepancy,
-       trknl = trknl,
-       restore_only = (case mode of RemoteExec {remote_only, ...} => remote_only | _ => false),
-       promote_preload = promote_preload}
+      build_options {force_targets = force_targets, already_ran = already_ran, checkpoint_targets = checkpoint_targets,
+                     check_only_targets = check_only_targets, node_tactic_timeouts = node_tactic_timeouts}
     fun build_options_for already_ran index entry_plan plan targets checkpoints check_only_targets =
       build_options_with_timeouts already_ran targets checkpoints check_only_targets
         (resolve_node_timeouts index entry_plan plan)
@@ -488,21 +461,22 @@ fun run_once mode tc cli_jobs prepared
     fun plan_after_input_owners defer_write build_owners initial =
       let
         fun view ({components, index, plan, ...} : HolbuildRemoteBuild.planned, _, _) =
-          Option.map (fn components => {components = components, index = index, plan = plan}) components
+          {components = components, index = index, plan = plan}
+        fun keys_of ({toolchain_key, ...} : HolbuildRemoteBuild.planned, options, _) part =
+          HolbuildRemoteBuild.build_input_keys tc project options part toolchain_key
         fun build ({index, entry_plan, toolchain_key, ...} : HolbuildRemoteBuild.planned,
-                   options : HolbuildBuildExecProofSetup.build_options, _) owner_plan already_ran =
-          let
-            val keys = HolbuildRemoteBuild.build_input_keys tc project options owner_plan toolchain_key
-            val options = build_options_for (already_ran owner_plan keys) index entry_plan owner_plan
-                            (#force_targets options) (#checkpoint_targets options) []
-          in build_owners (options, owner_plan, toolchain_key, keys); keys end
+                   options : HolbuildBuildExecProofSetup.build_options, _) round keys already_ran =
+          build_owners (build_options_for already_ran index entry_plan round
+                          (#force_targets options) (#checkpoint_targets options) [],
+                        round, toolchain_key, keys)
         fun replan () =
           with_unreachable_warning
             (if use_prepared then with_options (prepare_plan targets (Project.prepare_source_index "build" resolution project))
              else plan_with_record defer_write true)
         val (actual as (planned as {plan, ...}, options, keys), already_ran, rebuilt) =
-          Project.build_generated_input_owners (#holdir tc)
-            {view = view, input_keys = fn (_, _, keys) => keys (), build = build, replan = replan} initial
+          Project.build_generated_input_owners project (#holdir tc)
+            {view = view, plan_keys = fn (_, _, keys) => keys (), keys_of = keys_of, build = build, replan = replan}
+            initial
         val options =
           if rebuilt then
             build_options_with_timeouts (already_ran plan (keys ())) (#force_targets options)
@@ -699,6 +673,21 @@ fun with_theory_plan transfer run {checkpoint_target, check_only} tc jobs parsed
                      check_only_targets = fn targets => if check_only then targets else []})
     tc jobs NONE parsed
 
+(* The options of a full plan whose targets are the sources named ROOT_NAMES. *)
+fun edit_options (flags as {proof_scope, tactic_timeout, tactic_timeout_set, check_only, ...}) (tc : HolbuildToolchain.t)
+                 project plan root_names =
+  let
+    val {proof_steps, options, ...} = BuildOptions.plan_options
+      {trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc), restore_only = false} flags
+    val timeout = if tactic_timeout_set then tactic_timeout else default_tactic_timeout project
+  in
+    options
+      {force_targets = root_names, already_ran = Binaryset.empty String.compare, checkpoint_targets = root_names,
+       check_only_targets = if check_only then root_names else [],
+       node_tactic_timeouts = if proof_steps then HolbuildTacticTimeoutPolicy.plan_timeouts proof_scope project plan timeout
+                              else HolbuildTacticTimeoutPolicy.no_timeouts}
+  end
+
 fun machine_plan_command json holdir maxheap jobs args =
   let
     val _ = if json then () else raise Error "plan requires --json"
@@ -710,6 +699,14 @@ fun machine_plan_command json holdir maxheap jobs args =
     val (plan_deps, args) = file "--plan-deps-out" args
     val (base_delta, args) = file "--base-plan-deps-delta" args
     val (delta_out, args) = file "--plan-deps-delta-out" args
+    val (base_load_index, args) = file "--base-load-index" args
+    val (base_plan_deps, args) = file "--base-plan-deps" args
+    val tables =
+      case (base_load_index, base_plan_deps, delta_out) of
+          (NONE, NONE, _) => NONE
+        | (SOME load_index, SOME plan_deps, SOME _) =>
+            SOME {load_index = load_index, plan_deps = plan_deps, delta = base_delta}
+        | _ => raise Error "--base-load-index and --base-plan-deps go together, with --plan-deps-delta-out"
     val _ =
       case base_slice of
           SOME _ =>
@@ -718,7 +715,7 @@ fun machine_plan_command json holdir maxheap jobs args =
             else if isSome base_delta andalso not (isSome delta_out) then
               raise Error "--base-plan-deps-delta requires --plan-deps-delta-out"
             else ()
-        | NONE => if isSome base_delta orelse isSome delta_out then
+        | NONE => if isSome base_delta orelse isSome delta_out orelse isSome tables then
                     raise Error "plan dependency deltas require --base-slice"
                   else ()
     val request = args
@@ -741,14 +738,19 @@ fun machine_plan_command json holdir maxheap jobs args =
               raise Error "plan cannot combine positional targets with --context, --load or --stage"
             else ()
     val _ = if isSome base_slice andalso isSome plan_out then
-              raise Error "plan cannot combine --base-slice with --plan-out" else ()
+              raise Error "plan cannot combine --base-slice with --plan-out"
+            else ()
+    (* The base tables don't tell which theories a run selects. *)
+    val tables = if run_mode then NONE else tables
     val transfer = case plan_out of NONE => PlanHere | SOME path => WritePlan path
     val (options, _) = BuildOptions.split_flags flags
   in
     HolbuildMachineOutput.with_events 1 (fn emit =>
       case base_slice of
-          SOME path => emit (HolbuildCliMachinePlan.incremental holdir flags request jobs path
-            (Option.map (fn output => {base = base_delta, output = output}) delta_out))
+          SOME slice => emit (HolbuildCliMachinePlan.incremental
+            {holdir = holdir, flags = flags, request = request, jobs = jobs, slice = slice, tables = tables,
+             delta = Option.map (fn output => {base = base_delta, output = output}) delta_out,
+             explicit_targets = not (null targets), options = edit_options options})
         | NONE =>
       let
         val tc = HolbuildCliMachinePlan.toolchain NONE holdir NONE flags

@@ -34,6 +34,7 @@
 539 pipeline
 89 pipeline-suspend-groups
 101 plan-base-slice
+40 plan-dependency-edit
 232 plan-record
 69 plan-record-builds
 90 portable-theory-cache

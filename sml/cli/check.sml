@@ -204,9 +204,11 @@ fun with_check_targets tc cli_jobs build_mode theories inspect =
        The second build reports a load nothing writes. *)
     val targets = HolbuildBuildPlan.unique_strings (logical_names @ #run_loads project)
     val (known, late) = List.partition (Project.discovered resolution project index) targets
-    val project = prebuild_and_rediscover late known
-    val project = if null late then project else prebuild_and_rediscover [] targets
-    val {index, components} = Project.prepare_source_index "check" resolution project
+    fun prepare project = (project, Project.prepare_source_index "check" resolution project)
+    val built as (project, {index, ...}) = prepare (prebuild_and_rediscover late known)
+    val (project, {index, components}) =
+      if List.all (Project.discovered resolution project index) late then built
+      else prepare (prebuild_and_rediscover [] targets)
   in
     inspect {project = project, index = index, components = components,
              logical_names = logical_names}

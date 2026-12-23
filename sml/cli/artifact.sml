@@ -103,23 +103,21 @@ fun build_image tc cli_jobs command args =
              trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc)}
         fun input_keys plan =
           HolbuildRemoteBuild.build_input_keys tc project (options (Binaryset.empty String.compare)) plan toolchain_key
-        fun build_plan already_ran plan =
-          let val keys = input_keys plan
-          in
-            HolbuildBuildExecScheduling.build_checked NONE [] (options (already_ran plan keys)) tc project plan keys
-              toolchain_key jobs (fn _ => NONE);
-            keys
-          end
+        fun build_plan plan keys already_ran =
+          HolbuildBuildExecScheduling.build_checked NONE [] (options already_ran) tc project plan keys
+            toolchain_key jobs (fn _ => NONE)
         val initial = plan_heap ()
         fun observe plan = if Option.isSome url then () else HolbuildCommandSummary.observe_plan project plan
         val ({plan, ...}, already_ran, _) =
-          Project.build_generated_input_owners (#holdir tc)
-            {view = SOME, input_keys = input_keys o #plan, replan = plan_heap,
-             build = fn _ => fn owner_plan => fn already_ran => build_plan already_ran owner_plan} initial
+          Project.build_generated_input_owners project (#holdir tc)
+            {view = fn {index, components, plan} => {index = index, components = SOME components, plan = plan},
+             plan_keys = input_keys o #plan, keys_of = fn _ => input_keys, build = fn _ => build_plan,
+             replan = plan_heap} initial
           handle e => (observe (#plan initial); raise e)
         val _ = observe plan
+        val keys = input_keys plan
       in
-        ignore (build_plan already_ran plan);
+        build_plan plan keys (already_ran plan keys);
         HolbuildBuildExecWorkerAction.export_heap tc project plan output_path kind
       end);
     HolbuildCliGc.automatic (fn () => SOME project)

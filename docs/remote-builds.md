@@ -22,8 +22,15 @@ holbuild --remote-cache https://cache.example.org \
 ```
 
 holbuild plans the build here and works out which theories are neither built here
-nor in the cache. It uploads their sources, submits them together as a batch, and
-prints each theory's state as it changes. Finished theories are restored from the
+nor in the cache. It uploads their sources, and submits them together as a batch.
+Until then it shows its progress on standard error:
+
+```text
+checking remote cache: 120/300 theories
+uploading to remote cache: 40/85 files
+```
+
+Then it prints each theory's state as it changes. Finished theories are restored from the
 cache. The workers' logs go where a local build puts them,
 `.holbuild/logs/current/<package>/<theory>/build.log`. At the end it says
 
@@ -53,11 +60,13 @@ directory for up to 12 hours, so that it needn't ask again.
 If a proof fails on a worker, it would fail here too. holbuild prints the failure as
 for a local build, restores the theories that succeeded and exits with status 1. As
 in a local build, theories that don't depend on the failed one are still built,
-unless you give `--fail-fast`.
+unless you give `--fail-fast`. If the log of the failed proof can't be fetched,
+holbuild builds that theory locally to show you the failure.
 
-If anything else goes wrong, holbuild builds locally instead, except for a build
-[marked for probing](machine-interface.md#probe-points). The coordinator may
-be unreachable or refuse the batch, or a worker may break down. If the coordinator
+If anything else goes wrong, holbuild builds locally instead. The coordinator may
+be unreachable or refuse the batch, someone may cancel it, or a worker may break
+down. Only a build [marked for probing](machine-interface.md#probe-points) fails
+instead, if the workers ran it but its logs can't be fetched. If the coordinator
 answers with status 429 or 5xx, or the connection breaks while holbuild follows the
 batch, it first tries again for about six minutes. With `--remote-only` and
 `--detach` it does so for an unreachable coordinator too.
@@ -68,8 +77,8 @@ status 75 instead, so that a script can tell this from a failed proof:
 | Status | Meaning |
 |---|---|
 | 0 | everything was built or restored |
-| 1 | a proof failed, the command or project is wrong, or the batch was cancelled or interrupted |
-| 75 | the build would have had to continue locally |
+| 1 | a proof failed, the command or project is wrong, someone cancelled the batch, or you interrupted the build |
+| 75 | the build would have had to continue locally, if only to show why a proof failed |
 
 HOL itself isn't built on workers. With `--remote-only` it must already be on your
 machine. `holbuild buildhol --restore-only` gets it from the remote cache.
@@ -131,7 +140,8 @@ When you edit one theory and build it again and again, planning takes longer tha
 sending it. So after a build of one named theory, holbuild keeps what it learned in
 `.holbuild/resubmit`. If only that theory's script has changed since, the next build
 sends it at once and plans while the worker runs. If the proof fails, you get the
-failure without waiting for the plan. If the plan shows that something else had
+failure without waiting for the plan, unless the build is marked for probing or
+uses `--scan-failures`. If the plan shows that something else had
 changed, holbuild cancels that batch and builds the ordinary way.
 
 Such a batch has a single action. holbuild includes up to four of its files, each at
@@ -142,8 +152,8 @@ The [command record](machine-interface.md#command-records) says whether this was
 
 ## Running a script on workers
 
-`run-action` runs a script once for each target, with the target theory loaded, and
-fetches the files that the script writes. It is meant for tools that extract
+`run-action` runs a script once for each target, a theory that the script can load,
+and fetches the files that the script writes. It is meant for tools that extract
 something from many theories.
 
 ```sh
@@ -159,9 +169,9 @@ scripts run on your machine, with the same results and keys.
 The script writes each `--output` to the directory in `HOLBUILD_RUN_OUTPUT_DIR`. The
 name can have letters, digits, `.`, `_` and `-`, and can't start with `.`. The
 [other variables](worker-formats.md#the-scripts-environment) tell it which theory it
-runs for. If it ends normally and wrote every output, the result is cached. The same
-script with the same inputs then doesn't run again. A script that fails is tried
-again next time.
+runs for, and it loads that theory itself. If it ends normally and wrote every
+output, the result is cached. The same script with the same inputs then doesn't run
+again. A script that fails is tried again next time.
 
 ### Results
 

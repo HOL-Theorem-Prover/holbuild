@@ -85,6 +85,15 @@ val _ = assert "a required miss asks every node"
   (#2 (RC.required (fn () => RC.routed_status "GET" ranked "" missing)) = HolbuildHttp.Response 404 andalso
    length (!asked) = 6);
 val _ = asked := [];
+val _ = assert "a required read cancelled while probing is interrupted"
+  (HolbuildProcessGroup.with_cancellation_token (fn token =>
+     (ignore (RC.required (fn () => RC.routed_status "GET" ranked "" (fn url =>
+        (note url;
+         if length (!asked) <= 2 then HolbuildHttp.Response 404
+         else (token := true; raise Thread.Interrupt)))));
+      false))
+   handle Thread.Interrupt => true);
+val _ = asked := [];
 fun two_retired url = (note url;
   HolbuildHttp.Response (if url = former then 200 else if url = List.nth (ranked, 2) then 404 else 503));
 val _ = assert "optional readers go past drained listeners to the first 404"
