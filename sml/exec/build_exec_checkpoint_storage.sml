@@ -272,8 +272,7 @@ fun with_store_family_lease store heap f =
    before release_store_family store heap)
 
 val checked_index_prefix = "checked-"
-val checked_index_header = "holbuild-checked-theory-v2"
-val checked_index_headers = [checked_index_header, "holbuild-checked-theory-v1"]
+val checked_index_header = "holbuild-checked-theory-v1"
 
 (* Older workers skip entries ending in .lease when evicting families. *)
 fun checked_index_store store = Path.concat (store, "checked-index.lease")
@@ -296,7 +295,7 @@ local
       | _ => false
 in
 fun parse_checked_generation header line =
-  if List.exists (fn supported => header = supported) checked_index_headers
+  if header = checked_index_header
   then Option.mapPartial (Option.filter valid_generation) (KV.value "run" line)
   else NONE
 

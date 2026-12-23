@@ -1238,9 +1238,10 @@ for steps, failing in (('FAIL_TAC "seed"', True),
                 assert f"source={repaired_sha}\n" in repaired_index, repaired_index
                 assert not any(line.startswith("failed-step ") for line in repaired_index.splitlines()), repaired_index
                 header, *rows = repaired_index.splitlines()
-                assert header == "holbuild-checked-theory-v2"
+                # The older reader still needs this header to fence generations.
+                assert header == "holbuild-checked-theory-v1"
                 lists = {row.split(" ", 2)[1]: row.split(" ", 2)[2] for row in rows if row.startswith("modules ")}
-                legacy_rows = ["holbuild-checked-theory-v1"]
+                legacy_rows = [header]
                 for row in rows:
                     if row.startswith("context-ref "):
                         fields, _, module_id = row.removeprefix("context-ref ").rpartition(" ")

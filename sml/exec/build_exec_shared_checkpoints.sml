@@ -622,7 +622,7 @@ struct
              | Option.Option => NONE | Empty => NONE | Overflow => NONE
 
   fun past_inputs text =
-    List.exists (fn header => String.isPrefix (header ^ "\n") text) CheckpointStorage.checked_index_headers andalso
+    String.isPrefix (CheckpointStorage.checked_index_header ^ "\n") text andalso
     List.exists (fn start => String.isSubstring start text)
       ["\ncontext ", "\ncontext-ref ", "\ncontext-id ", "\nfailed-step ", "\nfailed-point ",
        "\nhole ", "\ndeclaration ", "\nmodules "]
