@@ -11,6 +11,9 @@ export HOLBUILD_PROCESS_TEST_PS
 HOLBUILD_PROCESS_TEST_PS=$(command -v ps)
 export HOLBUILD_PROCESS_TEST_PS_CALLS="$tmpdir/ps-calls"
 
+# The checks take every free descriptor.
+ulimit -n 256
+
 # Runs the checks in their own directory, with PATH set to $2.
 check() {
   mkdir "$tmpdir/$1"
@@ -54,12 +57,24 @@ else
   check system "$PATH"
 fi
 
-cat > "$tmpdir/empty-path.sml" <<'SML'
+# Starts a child from directory $1 with PATH set to $2.
+start_from() {
+  START_DIR="$1" PATH="$2" "$poly" -q --error-exit --script "$tmpdir/start.sml" > "$tmpdir/start.log" 2>&1
+}
+cat > "$tmpdir/start.sml" <<'SML'
 val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "HOLBUILD_ROOT"));
 use "sml/holbuild-script.sml";
-val _ = (ignore (HolbuildProcessGroup.run_shell "exit 0"); OS.Process.exit OS.Process.failure)
-        handle HolbuildProcessGroup.Error message => (print message; OS.Process.exit OS.Process.success);
+val _ = OS.FileSys.chDir (valOf (OS.Process.getEnv "START_DIR"));
+val _ = OS.Process.exit (HolbuildProcessGroup.run_shell "exit 0")
+        handle HolbuildProcessGroup.Error message => (print message; OS.Process.exit OS.Process.failure);
 SML
-PATH='' "$poly" -q --error-exit --script "$tmpdir/empty-path.sml" > "$tmpdir/empty-path.log" 2>&1 ||
-  { cat "$tmpdir/empty-path.log" >&2; exit 1; }
-require_grep "neither setsid nor perl is available on PATH" "$tmpdir/empty-path.log"
+mkdir "$tmpdir/no-tools" "$tmpdir/current"
+ln -s "$(command -v perl)" "$tmpdir/current/perl"
+for path in '' "$tmpdir/no-tools"; do
+  if start_from "$tmpdir/no-tools" "$path"; then echo "a child started without setsid or perl" >&2; exit 1; fi
+  require_grep "neither setsid nor perl is available on PATH" "$tmpdir/start.log"
+done
+# An empty entry is the current directory.
+for path in '' ":$tmpdir/no-tools" "$tmpdir/no-tools:"; do
+  start_from "$tmpdir/current" "$path" || { cat "$tmpdir/start.log" >&2; exit 1; }
+done

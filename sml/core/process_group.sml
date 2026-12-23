@@ -3,9 +3,11 @@ struct
 
 exception Error of string
 
-(* pipe: the read end of the child's stdout, until reap_status closes it. *)
+(* pipe: the read end of the child's stdout and the /dev/null that replaces it,
+   until reap_status closes both. *)
+type child_pipe = {read : Posix.IO.file_desc, null : Posix.IO.file_desc}
 type child_process = {pid : Posix.Process.pid, output : TextIO.instream,
-                      pipe : Posix.IO.file_desc option ref, status : OS.Process.status option ref}
+                      pipe : child_pipe option ref, status : OS.Process.status option ref}
 (* owner: the thread that launched the child, so a scheduler can stop the
    children of one piece of work (kill_thread_children).  reaped: set, under
    the registry lock, once the child is reaped; nothing signals it after,
@@ -134,7 +136,8 @@ fun pid_text pid = LargeInt.toString (SysWord.toLargeInt (Posix.Process.pidToWor
    are absent.  POSIX::setsid reports failure as -1, which is truthy in Perl,
    hence the explicit comparison. *)
 
-(* Starting a shell for `command -v` costs over 10 ms. *)
+(* Starting a shell for `command -v` costs over 10 ms.  As there, an empty PATH
+   entry is the current directory. *)
 fun have_command name =
   let
     fun executable dir =
@@ -143,7 +146,7 @@ fun have_command name =
       handle OS.SysErr _ => false
   in
     List.exists executable
-      (String.tokens (fn c => c = #":") (Option.getOpt (OS.Process.getEnv "PATH", "/usr/bin:/bin")))
+      (String.fields (fn c => c = #":") (Option.getOpt (OS.Process.getEnv "PATH", "/usr/bin:/bin")))
   end
 
 (* Probes are deterministic, so a racing second probe is harmless. *)
@@ -248,25 +251,36 @@ fun copy_child_stdout process =
       handle e => (Mutex.unlock child_output_mutex; raise e)
   in consume_child_output process output end
 
+fun close_on_exec fd = Posix.IO.setfd (fd, Posix.IO.FD.cloexec)
+
 (* Runs script in program's shell, with its stdout on a pipe.  Called with the
-   launch lock held. *)
+   launch lock held.  /dev/null is opened here so that reaping the child needs
+   no new descriptor, which the process may not have by then. *)
 fun spawn_child (program, args) script : child_process =
   let
-    val {infd, outfd} = Posix.IO.pipe ()
-    val _ = Posix.IO.setfd (infd, Posix.IO.FD.cloexec)
-    val _ = Posix.IO.setfd (outfd, Posix.IO.FD.cloexec)
-    val pid = HolbuildSpawn.spawn []
-                {program = program, args = args @ ["exec </dev/null\n" ^ script],
-                 stderr = HolbuildSpawn.Inherit} outfd
-              handle e => (Posix.IO.close infd; Posix.IO.close outfd; raise e)
-    val _ = Posix.IO.close outfd
+    fun fail reason = raise Error ("failed to start " ^ program ^ reason)
+    fun start () =
+      let
+        val null = Posix.FileSys.openf ("/dev/null", Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
+        val {infd, outfd} = Posix.IO.pipe () handle e => (Posix.IO.close null; raise e)
+        val pid =
+          (List.app close_on_exec [null, infd, outfd];
+           HolbuildSpawn.spawn []
+             {program = program, args = args @ ["exec </dev/null\n" ^ script],
+              stderr = HolbuildSpawn.Inherit} outfd)
+          handle e => (List.app Posix.IO.close [null, infd, outfd]; raise e)
+        val _ = Posix.IO.close outfd
+      in
+        if isSome pid then () else List.app Posix.IO.close [null, infd];
+        (pid, {read = infd, null = null})
+      end
   in
-    case pid of
-        NONE => (Posix.IO.close infd; raise Error ("failed to start " ^ program))
-      | SOME pid =>
-          {pid = pid, pipe = ref (SOME infd), status = ref NONE,
+    case start () handle OS.SysErr (reason, _) => fail (": " ^ reason) of
+        (NONE, _) => fail ""
+      | (SOME pid, pipe as {read, ...}) =>
+          {pid = pid, pipe = ref (SOME pipe), status = ref NONE,
            output = TextIO.mkInstream (TextIO.StreamIO.mkInstream
-             (Posix.IO.mkTextReader {fd = infd, name = "child stdout", initBlkMode = true}, ""))}
+             (Posix.IO.mkTextReader {fd = read, name = "child stdout", initBlkMode = true}, ""))}
   end
 
 (* The session leader makes the eventual shell its process-group leader. *)
@@ -288,20 +302,18 @@ fun to_status Posix.Process.W_EXITED = os_specific (16, (1, 0))
    Putting /dev/null in the pipe's place ends its read, so the close can take
    the lock, and keeps the descriptor's number from going to another child's
    pipe while that thread still uses it. *)
-fun close_output fd output =
-  let val null = Posix.FileSys.openf ("/dev/null", Posix.FileSys.O_RDONLY, Posix.FileSys.O.flags [])
-  in
-    Posix.IO.dup2 {old = null, new = fd};
-    Posix.IO.close null;
-    TextIO.closeIn output
-  end
+fun close_output output {read, null} =
+  (HolbuildSpawn.with_launch_lock (fn () =>
+     (Posix.IO.dup2 {old = null, new = read}; close_on_exec read));
+   Posix.IO.close null;
+   TextIO.closeIn output)
 
 (* Once reaped, the pid can be another child's. *)
 fun reap_status (process as {pid, output, pipe, status} : child_process) =
   case !status of
       SOME known => known
     | NONE =>
-        (Option.app (fn fd => close_output fd output) (!pipe before pipe := NONE);
+        (Option.app (close_output output) (!pipe before pipe := NONE);
          case HolbuildSpawn.reap pid of
              Posix.Process.W_STOPPED _ => reap_status process
            | ended => let val known = to_status ended in status := SOME known; known end)

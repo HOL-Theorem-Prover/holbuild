@@ -163,5 +163,23 @@ val (ended, reader) = finish "reap" (start (fn () =>
 val _ = assert "a blocked reader changed the status" (ended = Posix.Process.W_SIGNALED Posix.Signal.kill);
 val _ = assert "a blocked reader lost its output" (finish "blocked reader" reader = "helper-ready");
 val _ = stopped "blocked";
+
+(* Takes every free descriptor while RUN runs. *)
+fun without_descriptors run =
+  let
+    fun take fds = take (Posix.IO.dup Posix.FileSys.stdin :: fds) handle OS.SysErr _ => fds
+    val taken = take []
+    fun release () = List.app Posix.IO.close taken
+  in (run () before release ()) handle e => (release (); raise e) end;
+val _ = assert "a reap without a free descriptor lost the status"
+  (G.run_shell_process NONE NONE "exit 3" (fn (process, reap) =>
+     (ignore (TextIO.inputAll (G.output_of process));
+      Posix.Process.fromStatus (without_descriptors reap))) = Posix.Process.W_EXITSTATUS 0w3);
+val _ = assert "a reap without a free descriptor left the child"
+  ((ignore (Posix.Process.waitpid_nh (Posix.Process.W_ANY_CHILD, [])); false)
+   handle OS.SysErr (_, error) => error = SOME Posix.Error.child);
+val _ = assert "a start without a free descriptor was not reported"
+  ((ignore (without_descriptors (fn () => G.run_shell "exit 0")); false)
+   handle G.Error message => String.isPrefix "failed to start " message);
 val _ = print "process-group cancellation tests passed\n";
 val _ = OS.Process.exit OS.Process.success;
