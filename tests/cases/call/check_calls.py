@@ -263,7 +263,6 @@ val _ = Meta.load "expModTheory";
         }
 
     def observe_module_load() -> list[int]:
-        os.utime(store, (1, 1))
         (root / "theory-module-result").unlink(missing_ok=True)
         with call(hole, "theory-module") as child:
             assert wait_for_exit(child, timeout=30) == 0, (
@@ -273,7 +272,6 @@ val _ = Meta.load "expModTheory";
             [_, (tag, stats), _] = frames()
             assert tag == "checked", frames()
             check(child, "completed", (tag, stats))
-            assert store.stat().st_mtime > 1, "call did not refresh the theory module store"
             return [int(value) for value in stats.split()]
 
     warm_files = module_files()
@@ -960,9 +958,9 @@ no_project.mkdir()
 
 @contextmanager
 def descriptor_call(
-    mode: str, *options: str
+    mode: str, *options: str, point: str = failed
 ) -> Iterator[tuple[subprocess.Popen[bytes], BinaryIO]]:
-    write_request(failed, mode, *options)
+    write_request(point, mode, *options)
     results.unlink(missing_ok=True)
     record.unlink(missing_ok=True)
     reader, writer = os.pipe()
@@ -1008,19 +1006,34 @@ assert last == "phases" and {phase["name"] for phase in json.loads(timings)} >= 
 assert not results.exists() and not record.exists()
 
 if module_heaps:
+    def descriptor_module_load(point: str, expected: list[int]) -> None:
+        (root / "theory-module-result").unlink(missing_ok=True)
+        with descriptor_call("theory-module", point=point) as (child, stream):
+            *captured, (last, _) = read_frames(stream)
+            assert child.wait(timeout=10) == 0, (root / "call.log").read_text()
+        assert captured == [
+            ("invocation", "test"),
+            ("checked", " ".join(map(str, expected))),
+            ("status", "completed"),
+        ], captured
+        assert last == "phases"
+
     before = module_files()
     os.utime(store, (1, 1))
-    (root / "theory-module-result").unlink(missing_ok=True)
-    with descriptor_call("theory-module") as (child, stream):
-        *captured, (last, _) = read_frames(stream)
-        assert child.wait(timeout=10) == 0, (root / "call.log").read_text()
-    assert captured == [
-        ("invocation", "test"),
-        ("checked", " ".join(map(str, warm))),
-        ("status", "completed"),
-    ], captured
-    assert last == "phases" and module_files() == before
+    descriptor_module_load(failed, warm)
+    assert module_files() == before
     assert store.stat().st_mtime > 1, "descriptor call did not refresh the theory module store"
+
+    assert not any(line.startswith("module ") for line in generation(hole).read_text().splitlines())
+    descriptor_module_load(hole, warm)
+    assert module_files() == before
+    stock_module.unlink()
+    try:
+        evicted = module_files()
+        descriptor_module_load(hole, missing)
+        assert module_files() == evicted
+    finally:
+        stock_module.write_bytes(original)
 
 
 def wait_for_flood(process: subprocess.Popen[bytes], stream: BinaryIO) -> None:

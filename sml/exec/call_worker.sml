@@ -484,8 +484,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
             val _ = pinned "ok"
             val _ = check ()
             val tc = toolchain check
-            val _ = List.app HolbuildCache.touch
-              (if null stores then [Base.module_store tc] else stores)
+            val _ = List.app HolbuildCache.touch stores
           in
             start tc request stop (Option.map #remote fleet) (before_admit stores)
              (send provenance) report report_error (fn dir => fn run =>
