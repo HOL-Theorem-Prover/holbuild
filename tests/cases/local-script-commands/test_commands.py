@@ -137,7 +137,10 @@ assert (context / "result").read_text() == "staged bytes\n"
 
 with_inputs = ["--script", "inputs.sml", "--output", "result"]
 exact = [*with_inputs, "--input", f"{key}:result", "--toolchain-exact", toolchain_exact]
-assert run(exact, "done") == (tmp / "export-inputs").read_text().split()[1]
+input_key = run(exact, "done")
+assert input_key == (tmp / "export-inputs").read_text().split()[1]
+uppercase = [*with_inputs, "--input", f"{key.upper()}:result", "--toolchain-exact", toolchain_exact]
+assert input_key == run(uppercase, "cached")
 numbered = (context / "result").read_bytes()
 assert numbered == b"1 staged bytes\n"
 run([*with_inputs, "--input", f"{key}:result", "--input", hashlib.sha256(numbered).hexdigest()], "done")
