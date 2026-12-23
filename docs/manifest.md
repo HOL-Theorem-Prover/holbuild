@@ -224,6 +224,8 @@ removes them with `holbuild clean`.
 - The contents must be the same each time the script runs. Put times and other
   things that vary in the log, by printing them.
 - Two theories can't write the same file.
+- When a build changes a file that another theory reads, the next build runs that theory
+  again, and only then caches it.
 - When such a script has to run, it runs from the start, since a saved HOL state
   doesn't include files.
 - If the theory belongs to a dependency, the files go to

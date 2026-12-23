@@ -229,7 +229,7 @@ fun run_once mode tc cli_jobs prepared
       else ()
     fun after_success plan =
       if library_warnings then HolbuildCliLibraryWarnings.run tc project plan else ()
-    fun stale_source_owner ({plan, toolchain_key, ...} : HolbuildRemoteBuild.planned, options, keys) =
+    fun stale_source_owner ({plan, toolchain_key, ...} : HolbuildRemoteBuild.planned, options, _) =
       let
         val owners = HolbuildBuildPlan.generated_source_owner_nodes plan
         fun outputs_exist owner =
@@ -239,8 +239,9 @@ fun run_once mode tc cli_jobs prepared
         case List.find (not o outputs_exist) owners of
             SOME owner => SOME owner
           | NONE =>
-              List.find (not o HolbuildBuildExecLocalBuild.node_is_up_to_date options project plan (keys ()) toolchain_key)
-                owners
+              (* A theory above an owner may lack an input until the owner is built, so it has no key yet. *)
+              let val keys = HolbuildRemoteBuild.closure_input_keys tc project options plan toolchain_key owners
+              in List.find (not o HolbuildBuildExecLocalBuild.node_is_up_to_date options project plan keys toolchain_key) owners end
       end
     val pending_plan_write = ref (fn () => ())
     val last_plan_record = ref (NONE : HolbuildPlanRecord.t option)
@@ -355,13 +356,13 @@ fun run_once mode tc cli_jobs prepared
             val planned =
               with_options {index = index, targets = targets, entry_plan = entry_plan, plan = plan,
                             toolchain_key = toolchain_key, components = NONE}
-            val keys = #3 planned ()
             val _ =
               case stale_source_owner planned of
                   SOME owner =>
                     raise HolbuildPlanRecord.Fall (HolbuildBuildPlan.logical_name owner ^
                                                    " writes SML sources and is not up to date")
                 | NONE => ()
+            val keys = #3 planned ()
             val _ = if generator_ran () then raise HolbuildPlanRecord.Fall "a generator ran" else ()
             val changed_keys = HolbuildPlanRecord.changed_keys record index plan keys
             val _ = say ("from record (" ^ Int.toString rehashed ^ " files rehashed, " ^

@@ -1700,9 +1700,10 @@ fun materialize_extra_outputs_at root owner scope outputs install =
 end
 end
 
-fun materialize_extra_outputs project node =
-  materialize_extra_outputs_at (project_artifact_root project) (extra_output_owner node)
-    (extra_output_scope project node)
+fun materialize_extra_outputs project plan node outputs install =
+  HolbuildBuildPlan.installing_outputs plan (outputs @ recorded_extra_outputs project node) (fn () =>
+    materialize_extra_outputs_at (project_artifact_root project) (extra_output_owner node)
+      (extra_output_scope project node) outputs install)
 
 (* Drops the ownership claims and action records of the theories of
    PACKAGES, whose extra-output roots were just emptied

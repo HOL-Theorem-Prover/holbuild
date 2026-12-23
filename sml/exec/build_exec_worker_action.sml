@@ -2340,7 +2340,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 end
               else NONE
             fun execute resume =
-              LocalBuild.run_theory_action_checkpoints check_cancelled reset_checked observe_child
+              LocalBuild.run_theory_action_checkpoints check_cancelled (fn () => true) reset_checked observe_child
                 (if #probe_points spec then SOME observe_checked else NONE)
                 (case edit of NONE => scan_observer | SOME {emit, ...} =>
                   SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,

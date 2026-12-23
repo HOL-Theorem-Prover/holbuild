@@ -166,7 +166,8 @@ doesn't see it under such a name: it reports a named file as missing, and `gener
 leaves out the theory that writes a file a directory or glob would find. `run-theory`
 gives a theory only the files that its plan found, so its result fits its input key.
 
-`check` replaces a generated file that differs from what its theory writes.
+When `check` builds a theory or takes it from a cache, it replaces a generated file that
+differs from what the theory writes. If the theory is up to date, an edited file stays.
 `--keep-generated FILE=KEY` keeps an edited one while `KEY` is still the theory's input
 key. A fresh `check` can fail when generators read each other's files or a theory names
 a file that isn't there yet: build the theories that write them first.
@@ -188,8 +189,9 @@ your project, for example one that you replaced with a local path.
 A file that couldn't be read for the earlier plan counts as added, and one that can't
 be read now as deleted.
 
-If the edit changes dependencies, the `reason` is `dependency_facts_changed`. Run the
-command again from the root of the snapshot. Give it the tables that the earlier plan
+If the edit changes dependencies, the `reason` is `dependency_facts_changed`. If the
+earlier plan has `generators`, make a full plan. Otherwise run the command again from
+the root of the snapshot. Give it the tables that the earlier plan
 wrote as `--base-load-index` and `--base-plan-deps`, and add `--plan-deps-delta-out`.
 An answer of type `need_sources` has the `paths` of files that the slice lacks: add
 them and run it again.

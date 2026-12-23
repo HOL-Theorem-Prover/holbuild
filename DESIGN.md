@@ -683,6 +683,16 @@ below), and so does `run --from` unless every dependency's metadata matches its
 current input key, since `run` builds nothing and the outputs on disk may be
 stale.
 
+A theory's extra output can be another theory's extra input, and keys are computed
+from the files as planning found them. So when installing extra outputs changes a
+planned input, or what an input's directory or glob matches, the plan marks every node
+that reads it and every node above those. A marked theory runs on the new files and its
+dependents load the result, but nothing is stored under its key: no cache entry,
+checkpoint, metadata or remote action spec. The next build plans with the new files,
+and stores the result under their key. If the input changes while a theory that reads it
+is running, that theory runs again. Files that other programs change during a build
+aren't tracked.
+
 ### Early cutoff on remote workers
 
 A remote worker (`exec-action`) makes the same decision once it has restored
