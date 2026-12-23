@@ -53,7 +53,8 @@ fun command name : command =
         {flags = theory_run_flags,
          valued = theory_run_valued @ [("--context", Theories), ("--load", Targets), ("--stage", Theories), ("--plan-out", Nothing), ("--base-slice", Nothing),
            ("--load-index-out", Nothing), ("--plan-deps-out", Nothing),
-           ("--base-plan-deps-delta", Nothing), ("--plan-deps-delta-out", Nothing)],
+           ("--base-plan-deps-delta", Nothing), ("--plan-deps-delta-out", Nothing),
+           ("--base-load-index", Nothing), ("--base-plan-deps", Nothing)],
          operands = Targets}
     | "run-theory" =>
         {flags = ["--checkpoint-target", "--force=theory", "--allow-cache-timeout-discrepancy"] @ theory_run_flags,
@@ -82,8 +83,10 @@ fun command name : command =
     | "check" =>
         {flags = ["--fingerprint", "--with-fingerprints", "--remote-only"], valued = ("--priority", Nothing) :: remote_valued,
          operands = Theories}
-    | "call" => {flags = [], valued = [("--request", Nothing), ("--results", Nothing),
-                               ("--remote-exec", Nothing), ("--build-record", Nothing)], operands = Nothing}
+    | "call" => {flags = ["--trknl"],
+                 valued = [("--request", Nothing), ("--results", Nothing), ("--results-fd", Nothing),
+                           ("--session-checkpoints", Nothing), ("--remote-exec", Nothing), ("--build-record", Nothing)],
+                 operands = Nothing}
     | "heap" => {flags = ["--remote-only"], valued = remote_valued, operands = Heaps}
     | "executable" => {flags = ["--remote-only"], valued = remote_valued, operands = Executables}
     | "clean" => {flags = [], valued = [], operands = Theories}
