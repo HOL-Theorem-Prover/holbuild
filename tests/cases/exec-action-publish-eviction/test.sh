@@ -28,17 +28,15 @@ remote_key=$(action_field "$tmpdir/batch" worker:ATheory 3)
 spec=$(action_field "$tmpdir/batch" worker:ATheory 4)
 cache=$tmpdir/worker-eviction
 
-# Evict the local entry after the server has stored the PUT and before the
-# worker gets its reply. The worker must compare against the manifest it sent.
-gate=$control/action-put-1-after
+# Hold the theory PUT's reply so a sibling can evict the local entry.
+# The worker can also PUT other entries, such as the HOL toolchain archive.
+gate=$control/action-put-key-$remote_key-after
 worker_bin=$HOLBUILD_BIN
 if [[ $(uname -s) == Linux ]]; then
   # Seed the output blobs so the next worker waits at manifest commit.
   run_exec_action_in_worker_dir eviction "$spec"
   expect_exec_action eviction 0 "status=built"
   rm "$cache/actions/$key/manifest" "$remote_root/ac/$remote_key"
-  prior_puts=$(grep -c '^PUT /ac/' "$tmpdir/server/requests.log")
-  gate=$control/action-put-$((prior_puts + 1))-after
   lock=$cache/action-locks/${key:0:2}/$key.lock
   commit_lock=$cache/action-locks/commit.lock
   write_gate=$tmpdir/publication
@@ -76,7 +74,7 @@ if [[ -n ${lock_pid:-} ]]; then
   commit_pid=""
 fi
 wait_for_exec_action_marker "$gate-event" "$worker_pid" ||
-  { cat "$tmpdir/eviction.log" "$tmpdir/eviction.result" >&2; exit 1; }
+  { cat "$request_log" "$tmpdir/eviction.log" "$tmpdir/eviction.result" >&2; exit 1; }
 
 entry=$cache/actions/$key
 sed '1,/^manifest-text-v1$/d' "$remote_root/ac/$remote_key" | cmp "$entry/manifest" -
