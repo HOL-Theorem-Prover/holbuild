@@ -245,7 +245,26 @@ cat > "$project/src/RecallScript.sml" <<'SML'
 Theory Recall
 Ancestors A
 
+val recall_input = OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT"
+
 Theorem recall:
+  T
+Proof
+  cheat
+QED
+
+val _ = case recall_input of
+    NONE => ()
+  | SOME path =>
+      let val input = TextIO.openIn path
+          val contents = TextIO.inputAll input before TextIO.closeIn input
+      in if contents = "recall input" then print ("recall scratch: " ^ path ^ "\n")
+         else raise Fail "wrong recall input" end
+
+val _ = if OS.Process.getEnv "HOLBUILD_CALL_ENTRY" = SOME "FleetTest.nearest"
+        then raise Fail "replay started before the nearest state" else ()
+
+Theorem recall_nearer:
   T
 Proof
   cheat
@@ -262,6 +281,14 @@ spec_retained=$(action_field "$tmpdir/retained.batch" marked:RecallTheory 4)
 HOLBUILD_PROBE_LEASE=b0928cb2-9fbd-43ee-8621-c113732595bc worker retained "$spec_retained" --checkout kept
 expect_exec_action retained 0 "status=built"
 printf '%s\n' "$(block_of retained)" > "$tmpdir/retained.handles"
+printf 'recall input' > "$tmpdir/recall-input"
+exec_action_client action-spec --upload --check-only --probes-may-follow \
+  --scratch-input "$tmpdir/recall-input" RecallTheory > "$tmpdir/retained-scratch.batch"
+spec_retained_scratch=$(action_field "$tmpdir/retained-scratch.batch" marked:RecallTheory 4)
+HOLBUILD_PROBE_LEASE=43f2fe1c-5963-4dc0-b1be-017cbcd60f8a worker retained-scratch "$spec_retained_scratch" --checkout kept
+expect_exec_action retained-scratch 0 "status=built"
+printf '%s\n' "$(block_of retained-scratch)" > "$tmpdir/retained-scratch.handles"
+log_of retained-scratch | sed -n 's/^recall scratch: //p' > "$tmpdir/retained-scratch.path"
 
 # A different revision of the same script must not reuse the old location.
 cp "$project/src/AScript.sml" "$tmpdir/A.original"
@@ -280,12 +307,14 @@ struct
       Parse.term_to_string g ^ (if focused then "*" else "")) goals)}
   fun describe ({goals, statement = (_, term), emit, ...} : HolbuildCall.input) =
     emit {checked = false, text = Int.toString (length goals) ^ ":" ^ Parse.term_to_string term}
+  val nearest = describe
   val observation = ref 0
   fun observe ({statement = (_, term), arguments, emit, ...} : HolbuildCall.input) =
     let
       val _ =
         case arguments of
             "slow" => OS.Process.sleep (Time.fromSeconds 4)
+          | "until-limit" => OS.Process.sleep (Time.fromSeconds 60)
           | "private" =>
               let
                 val input = TextIO.openIn "files/input.save"
@@ -299,7 +328,8 @@ struct
       val _ = PolyML.compiler (read, []) ()
       val _ =
         if arguments = "fail" then
-          (ignore (Tactical.NO_TAC ([], term)) handle Feedback.HOL_ERR _ => ())
+          (ignore (Tactical.TAC_PROOF (([], term), Tactical.NO_TAC))
+           handle Feedback.HOL_ERR err => raise Fail (Feedback.message_of err))
         else ()
     in emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term} end
   fun run ({goals, arguments, emit, ...} : HolbuildCall.input) =
@@ -344,7 +374,8 @@ use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
-    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing"
+    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" \
+    "$spec_retained" "$spec_retained_scratch" "$spec_passing"
 
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"

@@ -132,6 +132,7 @@ class _Attempt:
         self.detail: str | None = None
         self.edit_result_at: float | None = None
         self.edit_ready = False
+        self.wall_marker: Path | None = None
 
     def driver_refusal(self, release: str) -> FinishOutcome | None:
         if not RELEASE.fullmatch(release):
@@ -174,6 +175,11 @@ class _Attempt:
         ):
             self.stopping_at = now
             self.wall_expired = reached_limit
+            if reached_limit and not self.cancelled and self.wall_marker is not None:
+                try:
+                    self.wall_marker.touch()
+                except OSError as error:
+                    print(f"could not mark the proof call's wall limit: {error}", file=sys.stderr)
             with contextlib.suppress(ProcessLookupError):
                 process.terminate()
         return self.stopping_at is None or now < self.stopping_at + _DRAIN_GRACE
@@ -448,6 +454,8 @@ def _driver_env(version: str, releases: Releases, attempt: _Attempt, timing: Pat
     env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(claim.attempt_token)
     if claim.previous_source is None:
         env.setdefault("HOLBUILD_TIMING_LOG", str(timing))
+        attempt.wall_marker = timing.with_name("call-wall-expired")
+        env["HOLBUILD_CALL_WALL_EXPIRED"] = str(attempt.wall_marker)
     else:
         root = timing.parent
         (root / "previous-source").write_text(claim.previous_source)

@@ -12,6 +12,11 @@ structure HolbuildCheckpointSaveRuntime =
 struct
   open HolbuildCheckpointSaveRuntime
   fun save_context_checkpoint _ = clock := Time.fromMicroseconds 1011
+  fun save_checkpoint {label = _, default_share = _, path, ok_text = _, depth = _} =
+    let val out = TextIO.openOut path
+        val _ = TextIO.output (out, "partial state")
+        val _ = TextIO.closeOut out
+    in Posix.Process.kill (Posix.Process.K_PROC (Posix.ProcEnv.getpid ()), Posix.Signal.kill) end
 end;
 val parent_reads = ref 0;
 structure Theory =
@@ -86,3 +91,15 @@ val _ =
   if size incomplete <= 256 andalso not (String.isSuffix "complete\n" incomplete) andalso
      evidence () = incomplete andalso !reported then ()
   else raise Fail "declaration evidence continued past its byte limit";
+
+val goal = ([], boolSyntax.T);
+val _ = HolbuildProbePoints.saved_ref := SOME
+  {statement = goal, goals = [goal], path = "", focus = 1, application = ""};
+val _ = case Posix.Process.fork () of
+    NONE => (HolbuildProbePoints.save_before 30 NONE; Posix.Process.exit 0w1)
+  | SOME pid =>
+      (case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
+          (_, Posix.Process.W_SIGNALED signal) =>
+            if signal = Posix.Signal.kill then () else raise Fail "unexpected signal during the checkpoint save"
+        | _ => raise Fail "the solver was not killed during the checkpoint save");
+val _ = if OS.FileSys.access ("handles", []) then raise Fail "an incomplete checkpoint has a handle" else ();

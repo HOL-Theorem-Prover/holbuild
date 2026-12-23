@@ -378,21 +378,23 @@ def check_before_saved(
     base: Point, boundary: str, start: int, statement: str, cache: Path, remote: Path,
 ) -> None:
     call(base, "fail", statement + boundary, "FleetTest.observe")
-    assert worker.outcome == "done" and worker.candidate() == "2:¬F".encode(), worker.frames
+    assert worker.outcome == "failed", worker.frames
+    assert worker.detail is not None and "NO_TAC" in worker.detail, worker.detail
     saved_before, = (
         Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved"
     )
     assert saved_before.field("kind") == "before"
     assert saved_before.field("decl_start") == str(start)
-    assert saved_before.field("goals") == "1" and saved_before.field("goal") == "¬F"
+    assert saved_before.field("goals") == "1" and saved_before.field("goal") == ""
     assert saved_before.generation(cache).is_file()
 
     call(saved_before, "find", None, "FleetTest.observe")
     assert worker.outcome == "done" and worker.candidate() == "2:¬F".encode(), worker.frames
     assert not worker.replayed and all(kind != "replay-us" for kind, _ in worker.frames), worker.frames
 
-    other = put_blob(remote / "cas", br"F \/ T")
+    other = put_blob(remote / "cas", b"~(F)")
     call(base, "find", f"statement={other}\n" + boundary, "FleetTest.describe")
+    assert worker.candidate() == "1:¬F".encode(), worker.frames
     different, = (Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved")
     assert different.field("point") != saved_before.field("point")
 
@@ -405,15 +407,55 @@ def check_before_saved(
     assert worker.outcome == "unavailable" and not worker.replayed, worker.frames
 
 
-def kept_context_at(evidence: list[str], before: int) -> str:
-    saved_context, = (fields[5] for line in evidence
-                      if line.startswith("context ") and int((fields := line.split())[3]) <= before)
-    return saved_context
+def kept_index(store: Path) -> list[str]:
+    index, = (store / "checked-index.lease").glob("checked-*/current")
+    return index.read_text().splitlines()
+
+
+def context_files(evidence: list[str], family: Path) -> dict[int, Path]:
+    rows = (line.split() for line in evidence if line.startswith("context "))
+    return {int(fields[3]): family / fields[5] for fields in rows}
+
+
+def check_nearest_context(
+    store: Path, family: str, early: int, before: int, replay: Callable[[str, str, str], str],
+) -> None:
+    evidence = kept_index(store)
+    contexts = context_files(evidence, store / family)
+    assert any(early < boundary <= before for boundary in contexts), evidence
+    earliest, = (path for boundary, path in contexts.items() if boundary <= early)
+    phases = replay(f"before {before}", "done", "FleetTest.nearest")
+    assert "name=call-replay-context\tstatus=ok" in phases, phases
+
+    preload_family, = (line.removeprefix("preload_family=") for line in evidence if line.startswith("preload_family="))
+    earliest.unlink()
+    earliest.hardlink_to(store / preload_family / "deps_loaded.save")
+    place = f"before {early}"
+    phases = replay(place, "done", "FleetTest.describe")
+    assert "name=call-replay-context\tstatus=fail" in phases, phases
+    assert "name=call-replay-deps\tstatus=ok" in phases, phases
+    earliest.unlink(missing_ok=True)
+    phases = replay(place, "done", "FleetTest.describe")
+    assert "name=call-replay-context\t" not in phases, phases
+    assert "name=call-replay-deps\tstatus=ok" in phases, phases
+
+
+def check_scratch_context(
+    store: Path, family: str, read_input: int, before: int, replay: Callable[[str, str], str],
+) -> None:
+    contexts = context_files(kept_index(store), store / family)
+    assert any(boundary <= read_input for boundary in contexts), contexts
+    for boundary, path in contexts.items():
+        if boundary > read_input:
+            path.unlink()
+    phases = replay(f"before {before}", "done")
+    assert "name=call-replay-context\t" not in phases, phases
+    assert "name=call-replay-deps\tstatus=ok" in phases, phases
 
 
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
-    retained_spec: str, passing_spec: str,
+    retained_spec: str, retained_scratch_spec: str, passing_spec: str,
 ) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
@@ -580,6 +622,12 @@ def main(
             lambda point, arguments, selector, entry: call(pins, point, arguments, selector=selector, entry=entry),
             worker, base, location(base, f"before {before_changes}"), before_changes, header, cache, remote,
         )
+        call(pins, base, "until-limit", selector=header + location(base, f"before {before_changes}"),
+             wall_s=10, entry="FleetTest.observe")
+        assert worker.outcome == "failed", worker.frames
+        assert worker.detail is None, worker.detail
+        saved_after_limit, = (Point(base.spec, value.decode().strip()) for kind, value in worker.frames if kind == "saved")
+        assert saved_after_limit.generation(cache).is_file()
 
         call(pins, base, "find", selector=header + location(base, f"before {before_after}"),
              entry="FleetTest.observe")
@@ -614,48 +662,42 @@ def main(
         hole_result = worker.candidate()
 
     kept = root / "worker-retained"
-    retained = Point(retained_spec, (root / "retained.handles").read_text().strip())
+    retained = Point(retained_spec, (root / "retained.handles").read_text().splitlines()[0])
     worker_args.cache_limit_gb = 1000
+    recall = (root / "project" / "src" / "RecallScript.sml").read_bytes()
+    before = recall.index(b"Theorem recall_after:")
+
+    def replay_at(pins: CallPins, target: Point, place: str, outcome: str, entry: str = "FleetTest.describe") -> str:
+        timing.unlink()
+        call(pins, target, "find", selector=location(target, place), entry=entry, checkout="kept")
+        assert worker.outcome == outcome and worker.replayed, worker.frames
+        return timing.read_text()
 
     with patch.dict(os.environ, HOLBUILD_CACHE=str(kept)), closing(CallPins(kept, worker)) as pins:
-        def replay_retained(place: str, outcome: str) -> str:
-            timing.unlink()
-            call(pins, retained, "find", selector=location(retained, place),
-                 entry="FleetTest.describe", checkout="kept")
-            assert worker.outcome == outcome and worker.replayed, worker.frames
-            return timing.read_text()
-
-        recall = (root / "project" / "src" / "RecallScript.sml").read_bytes()
-        before = recall.index(b"Theorem recall_after:")
-        place = f"before {before}"
-        phases = replay_retained(place, "done")
-        assert "name=call-replay-context\tstatus=ok" in phases, phases
+        early = recall.index(b"Theorem recall_nearer:")
+        check_nearest_context(kept / "checkpoint-store", retained.field("family"), early, before,
+                              lambda place, outcome, entry: replay_at(pins, retained, place, outcome, entry))
         miss = span_visit(recall, "recall", b"cheat", count=2)
-        phases = replay_retained(miss, "unavailable")
+        phases = replay_at(pins, retained, miss, "unavailable")
         assert "name=call-replay-deps\tstatus=ok" in phases, phases
         assert phases.count("name=call-start-hol\t") == 1, phases
-        store = kept / "checkpoint-store"
-        index, = (store / "checked-index.lease").glob("checked-*/current")
-        evidence = index.read_text().splitlines()
-        saved_context = kept_context_at(evidence, before)
-        preload_family, = (line.removeprefix("preload_family=") for line in evidence if line.startswith("preload_family="))
-        context_file = store / retained.field("family") / saved_context
-        # A readable state with the wrong parent passes module inspection but cannot load in the hierarchy.
-        context_file.unlink()
-        context_file.hardlink_to(store / preload_family / "deps_loaded.save")
-        phases = replay_retained(place, "done")
-        assert "name=call-replay-context\tstatus=fail" in phases, phases
-        assert "name=call-replay-deps\tstatus=ok" in phases, phases
-        context_file.unlink(missing_ok=True)
-        phases = replay_retained(place, "done")
-        assert "name=call-replay-context\t" not in phases, phases
-        assert "name=call-replay-deps\tstatus=ok" in phases, phases
+
+    scratch = root / "worker-retained-scratch"
+    retained_scratch = Point(retained_scratch_spec, (root / "retained-scratch.handles").read_text().splitlines()[0])
+    captured = (root / "retained-scratch.path").read_text().strip()
+    assert captured and not Path(captured).exists(), captured
+    scratch_store = scratch / "checkpoint-store"
+    read_input = recall.index(b"val _ = case recall_input")
+    with patch.dict(os.environ, HOLBUILD_CACHE=str(scratch)), closing(CallPins(scratch, worker)) as pins:
+        check_scratch_context(scratch_store, retained_scratch.field("family"), read_input, before,
+                              lambda place, outcome: replay_at(pins, retained_scratch, place, outcome))
 
     worker.close()
     check_local_replay(binary, root, locations, (step, hole_result))
 
 
 if __name__ == "__main__":
-    binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec, retained_spec, passing_spec = sys.argv[1:]
+    (binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec, retained_spec,
+     retained_scratch_spec, passing_spec) = sys.argv[1:]
     main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle),
-         replay_spec, changed_spec, retained_spec, passing_spec)
+         replay_spec, changed_spec, retained_spec, retained_scratch_spec, passing_spec)

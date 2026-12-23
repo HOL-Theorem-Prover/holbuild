@@ -550,8 +550,7 @@ fun save_before start statement_hash =
     val config = valOf (!config_ref)
     val {goals, ...} = valOf (!saved_ref)
     val point = {kind = "before", decl = "", decl_start = start, path = "", span = NONE,
-                 goal_count = length goals, goal = String.concatWith "\n" (map (Parse.term_to_string o #2) goals),
-                 note = ""}
+                 goal_count = length goals, goal = "", note = ""}
     val id = identity config point 1
     val bound = case statement_hash of NONE => id
               | SOME hash => HolbuildSha256.string_hex (id ^ hash)

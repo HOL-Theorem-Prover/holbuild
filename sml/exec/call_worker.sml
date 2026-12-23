@@ -371,11 +371,34 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                 val _ = HolbuildToolchain.time_phase "call-inputs"
                   (fn () => materialize stop remote call_dir chain request)
                 val channel = listen_in call_dir
+                fun publish_saved before_only check =
+                  List.app (deliver "saved") (publish {before_only = before_only, check = check})
+                fun report_after_replay ending =
+                  let
+                    fun retain () =
+                      let
+                        val deadline = Time.+ (Time.now (), stop_grace)
+                        fun check () =
+                          if Time.>= (Time.now (), deadline) then raise Ended Limit
+                          else case stop () of
+                              NONE => ()
+                            | SOME Limit => ()
+                            | SOME stopped => raise Ended stopped
+                      in
+                        HolbuildToolchain.time_phase "call-publish-before" (fn () => (check (); publish_saved true check))
+                        handle e => Base.warn ("could not keep a before-declaration state: " ^ General.exnMessage e)
+                      end
+                  in
+                    (* The fleet bridge keeps reading until EOF after a status frame. *)
+                    if isSome remote then (report ending; retain ()) else (retain (); report ending)
+                  end
                 fun report_result restored ending =
                   case ending of
                       Unavailable _ =>
                         if retry_restore andalso not restored then restore_failed := true else report ending
-                    | Completed => (List.app (deliver "saved") (publish ()); report ending)
+                    | Completed => (publish_saved false (fn () => require_running stop); report ending)
+                    | Failed _ => if isSome replay then report_after_replay ending else report ending
+                    | Limit => if isSome replay then report_after_replay ending else report ending
                     | _ => report ending
                 fun launch lease admitted =
                   let
@@ -409,6 +432,9 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
     val started = Time.now ()
     val deadline = Option.map (fn wall => Time.+ (started, wall)) (#wall request)
     val signalled = ref NONE
+    val wall_marker = OS.Process.getEnv "HOLBUILD_CALL_WALL_EXPIRED"
+    fun worker_timed_out () = Option.getOpt (Option.map Storage.file_exists wall_marker, false)
+    fun lost () = Option.getOpt (Option.map (fn f => #lost f ()) fleet, false)
     fun signal ending _ =
       (signalled := SOME ending;
        HolbuildRemoteCache.refresh_replicas := false;
@@ -422,14 +448,20 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
        ignore (Signal.signal (Posix.Signal.pipe, pipe)))
     fun stop () =
       case !signalled of
-          SOME ending => SOME ending
+          SOME Cancelled => if worker_timed_out () andalso not (lost ()) then SOME Limit else SOME Cancelled
+        | SOME ending => SOME ending
         | NONE =>
-            if Option.getOpt (Option.map (fn f => #lost f ()) fleet, false) then SOME Cancelled
+            if lost () then SOME Cancelled
             else Option.mapPartial (fn t => if Time.>= (Time.now (), t) then SOME Limit else NONE) deadline
     fun check () = require_running stop
     val deliver = connect (isSome o stop)
     val reported = ref false
-    fun report ending = (reported := true; deliver "status" (ending_text ending))
+    fun report ending =
+      let val outcome =
+        case (ending, !signalled) of
+            (Limit, SOME Cancelled) => if worker_timed_out () then Cancelled else ending
+          | _ => ending
+      in reported := true; deliver "status" (ending_text outcome) end
     fun classify (Ended ending) = ending
       | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
       | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg
@@ -485,7 +517,7 @@ fun execute toolchain spec (request : Request.t) (fleet : fleet option) connect 
              (send provenance) report report_error (fn dir => fn run =>
                (Option.app (fn _ => HolbuildActionSandbox.enable (dir, dir)) fleet;
                 run {directory = dir, env = [], chain = #chain state, replay = NONE, provenance = provenance,
-                     publish = fn () => []})))
+                     publish = fn _ => []})))
       in
         (case fleet of
              NONE => HolbuildSavedPoint.with_call_state check point

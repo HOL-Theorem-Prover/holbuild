@@ -88,12 +88,34 @@ def test_completed_build_supersedes_queued_edit_and_prepares_without_receipts(
     )
     loop.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec), 3072)
     assert h.terminal(edit)["reason"] == "newer_request"
+    assert not list(loop.pending.iterdir())
     loop.start(h.releases)
     wait_for_file(h.started)
     loop.stop_for_claim(None)
     loop.close()
     assert h.lease_free()
     assert {invocation for invocation, _ in h.sink.preparations} == {str(edit.call_id)}
+
+
+def test_idle_worker_prepares_a_queued_edit_before_a_build(preparation_host: PreparationHost) -> None:
+    h = preparation_host
+    loop = h.queue("preparing")
+    edit = h.edit()
+    assert edit.trace is not None
+    build = Claim(
+        attempt_token=str(uuid4()),
+        spec_sha256=h.spec,
+        input_key="6" * 64,
+        theory="pkg:build",
+        lease_s=60,
+        trace=replace(edit.trace, file=None, created_us=None),
+    )
+    loop.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec), 3072)
+    h.enqueue(loop, edit)
+    loop.start(h.releases)
+    wait_for_file(h.started)
+    loop.stop_for_claim(None)
+    assert h.terminal(edit)["reason"] == "foreground"
 
 
 def test_a_drain_stops_running_and_never_started_work(preparation_host: PreparationHost) -> None:

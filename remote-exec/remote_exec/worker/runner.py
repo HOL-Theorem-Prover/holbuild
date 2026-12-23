@@ -630,6 +630,22 @@ class _ActionExecution:
     record: str | None
     preparation: PreparationSource | None = None
 
+    @classmethod
+    def from_watched_result(cls, result_path: str, record: str | None, reported: str | None) -> "_ActionExecution":
+        # A late result reported during pending publication has no return record.
+        proof_record = record or reported
+        if proof_record is None or "\nproof-source=" not in proof_record:
+            return cls(record)
+        source = PreparationSource.from_result(result_path)
+        if source is None:
+            return cls(record)
+        receipt = parse_result(proof_record)
+        if receipt.proof_source is not None and (receipt.proof_source.file, receipt.proof_attempt) == (
+            source.file, source.attempt,
+        ):
+            return cls(record, source)
+        return cls(record)
+
 
 def execute(
     args: argparse.Namespace,
@@ -681,28 +697,21 @@ def execute(
         try:
             with telemetry.legacy_preparation_wait(version, cooperate_dir, drain):
                 action = _start_action(args, releases, lease, claim, holbuild, head, scratch, cooperate_dir, admission)
+                reported: str | None = None
+
+                def report_result(record: str) -> None:
+                    nonlocal reported
+                    reported = record
+                    report(record)
+
                 record = _watch_action(
-                    action, scratch, drain, lease, claim, phases, report, reaper=reaper, admission=admission,
+                    action, scratch, drain, lease, claim, phases, report_result, reaper=reaper, admission=admission,
                 )
-                return _ActionExecution(record, _build_preparation(record, action.result))
+                return _ActionExecution.from_watched_result(action.result, record, reported)
         except DrainStopped:
             return _ActionExecution(failed_record(spec, "unavailable", DRAINING))
         except _CheckMemoryRefused as refusal:
             return _ActionExecution(failed_record(spec, "memory_refused", str(refusal)))
-
-
-def _build_preparation(record: str | None, result: str) -> PreparationSource | None:
-    if record is None or "\nproof-source=" not in record:
-        return None
-    source = PreparationSource.from_result(result)
-    if source is None:
-        return None
-    receipt = parse_result(record)
-    if receipt.proof_source is not None and (receipt.proof_source.file, receipt.proof_attempt) == (
-        source.file, source.attempt,
-    ):
-        return source
-    return None
 
 
 class _CheckMemoryRefused(Exception):

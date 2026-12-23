@@ -214,6 +214,7 @@ class PreparationQueue:
         self.coordinator = coordinator
         self.directory = preparation_directory(self.cache)
         self.pending = self.directory / "pending"
+        self._build_pending = self.directory / "build-pending"
         self.latest = self.directory / "latest"
         self.updates = self.directory / "updates"
         # The action-lock collector sweeps shard contents using lockf.
@@ -232,8 +233,12 @@ class PreparationQueue:
         self._charge = child_charge(max_heap) // MIB
 
     def _make_directories(self) -> None:
-        for path in (self.pending, self.latest, self.updates):
+        for path in (self.pending, self._build_pending, self.latest, self.updates):
             path.mkdir(parents=True, exist_ok=True)
+
+    def _pending_paths(self, pattern: str = "*") -> Generator[Path]:
+        for directory in (self.pending, self._build_pending):
+            yield from (path for path in directory.glob(pattern) if not path.name.startswith("."))
 
     @staticmethod
     def _key(claim: CallClaim) -> str | None:
@@ -262,8 +267,7 @@ class PreparationQueue:
         except OSError:
             latest.unlink(missing_ok=True)
             raise
-        queued = self.pending / key
-        if queued.exists():
+        for queued in self._pending_paths(key):
             prior = _Job.read(queued)
             self._record(prior, "stopped", reason="deadline" if prior.expired() else "newer_request")
             queued.unlink()
@@ -309,7 +313,8 @@ class PreparationQueue:
         self._reports.wake()
 
     def _write_job(self, job: _Job) -> None:
-        write_spool(self.pending / job.key, json.dumps(job, default=vars, separators=(",", ":")))
+        directory = self._build_pending if job.call is None else self.pending
+        write_spool(directory / job.key, json.dumps(job, default=vars, separators=(",", ":")))
 
     def enqueue(self, claim: CallClaim, source: PreparationSource, heap: int) -> PreparationUpdate | None:
         if (key := self._key(claim)) is None or (order := self._order(claim)) is None:
@@ -348,12 +353,11 @@ class PreparationQueue:
 
     def start(self, releases: Releases) -> None:
         self._make_directories()
-        if next(self.pending.iterdir(), None) is not None or next(self.updates.iterdir(), None) is not None:
+        pending = next(self._pending_paths(), None) is not None
+        if pending or next(self.updates.iterdir(), None) is not None:
             self._reports.wake()
         cooperate = self._cooperate
-        if cooperate is None or self._active is not None:
-            return
-        if next(self.pending.iterdir(), None) is None:
+        if cooperate is None or self._active is not None or not pending:
             return
         lock = try_lock(self._running_lock)
         if lock is None:
@@ -364,9 +368,7 @@ class PreparationQueue:
             with lock_file(self._index_lock):
                 if preparation_waiting(self.directory / "waiters"):
                     return
-                for path in self.pending.iterdir():
-                    if path.name.startswith("."):
-                        continue
+                for path in self._pending_paths():
                     job = _Job.read(path)
                     reason = self._queued_stop_reason(path, job)
                     if reason is not None:
@@ -469,9 +471,7 @@ class PreparationQueue:
             return
         try:
             with lock_file(self._index_lock):
-                for path in self.pending.glob("*"):
-                    if path.name.startswith("."):
-                        continue
+                for path in self._pending_paths():
                     job = _Job.read(path)
                     if job.worker == self._worker:
                         reason_to_stop = "deadline" if job.expired() else reason
@@ -493,9 +493,7 @@ class PreparationQueue:
     def _expire_queued(self) -> float:
         next_poll = 1.0
         with lock_file(self._index_lock):
-            for path in self.pending.iterdir():
-                if path.name.startswith("."):
-                    continue
+            for path in self._pending_paths():
                 job = _Job.read(path)
                 if reason := self._queued_stop_reason(path, job):
                     self._record(job, "stopped", reason=reason)

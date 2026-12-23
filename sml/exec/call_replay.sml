@@ -1,7 +1,7 @@
 structure HolbuildCallReplay : sig
   type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
-                 publish : unit -> string list}
+                 publish : {before_only : bool, check : unit -> unit} -> string list}
   val with_source : (unit -> unit) -> HolbuildRemoteCache.t option -> HolbuildToolchain.t ->
     {spec : string, attempt : string, checkout : string option, file : string, deps : string,
      parents : HolbuildBuildExecRemoteClient.replay_parent_file list,
@@ -30,7 +30,7 @@ structure Path = OS.Path
 
 type launch = {directory : string, state : string, chain : string list,
                  environment : string list, script : string, setup : string,
-                 publish : unit -> string list}
+                 publish : {before_only : bool, check : unit -> unit} -> string list}
 
 fun with_dependencies check tc ({checkpoints, store, action, ...} : Replay.staged) heap_key run =
   let
@@ -119,7 +119,7 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir root res
 fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement} dir launch =
   let
     val root = Path.concat (dir, "action")
-    val {staged as {stage, store, environment, action, ...}, cutoff, ...} =
+    val {staged as {stage, store, environment, action, ...}, spec, cutoff} =
       stage_source check remote tc {spec = text, file = file, deps = SOME deps, parents = parents}
         dir root (HolbuildActionResident.empty ())
         {scratch_path = fn sha => Path.concat (dir, "scratch/" ^ sha), scratch_ready = ignore,
@@ -153,25 +153,29 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         val cache = HolbuildCache.cache_root ()
         val resident_root = Path.concat (cache, "action")
         val present = OS.FileSys.isDir resident_root handle OS.SysErr _ => false
+        (* Earlier declarations can keep paths into an action root that the worker has replaced. *)
+        val reusable_context = null (#scratch_inputs spec) andalso not (isSome (#tool_cache spec))
         fun from_cone cone =
           let val heap_key = Shared.shared_heap_key tc resident_root action
           in
             {cache = cache, checkout = checkout, heap_key = heap_key,
              accepted = fn (record : Checked.record) =>
-               if #source_hash record = file then SOME (#deps_output_key cone) else NONE,
+               if reusable_context andalso #source_hash record = file then SOME (#deps_output_key cone) else NONE,
              with_dependencies = with_dependencies check tc staged heap_key}
           end
       in if present then Option.map from_cone cutoff else NONE end
     fun run {chain, script, setup, points, restored, deps_heap, modules} =
       let
-        fun publish () =
+        fun publish {before_only, check} =
           if placeholders then []
           else
             let
               val family = Actions.probe_family deps file
               val handles = Path.concat (points, Base.probe_handles_file)
-              fun saved line = List.exists (fn field => field = "state=saved")
-                (String.fields (fn c => c = #"\t") line)
+              fun saved line =
+                let val fields = String.fields (fn c => c = #"\t") line
+                    fun has field = List.exists (fn value => value = field) fields
+                in has "state=saved" andalso (not before_only orelse has "kind=before") end
               val lines = if Storage.file_exists handles then List.filter saved (Base.probe_handles
                 (Base.read_probe_sidecar handles Base.proof_log_footer_limit Base.proof_log_footer_overflow)) else []
               val publish_chain = Actions.checkpoint_publisher store family (TC.base_state tc)
