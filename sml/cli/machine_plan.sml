@@ -427,7 +427,7 @@ fun refresh_sources tc paths records entry_sources =
       (Binaryset.empty String.compare) records
     (* A path that the caller says is outside the plan is skipped, except in these places. *)
     fun reserved path =
-      String.isPrefix ".holbuild/" path orelse
+      List.exists (fn part => part = ".holbuild") (String.fields (fn c => c = #"/") path) orelse
       within (OS.FileSys.fullPath (#holdir (tc : TC.t))) (Path.concat (root, path))
     fun request {path, planned} =
       let
@@ -439,7 +439,8 @@ fun refresh_sources tc paths records entry_sources =
           handle error as OS.SysErr (_, SOME err) =>
             if err = Posix.Error.noent orelse err = Posix.Error.notdir then fallback "file_deleted" path
             else raise error
-        val _ = if Posix.FileSys.ST.isReg stat andalso OS.FileSys.fullPath source_path = source_path then ()
+        val _ = if Posix.FileSys.ST.isReg stat andalso HolbuildFileUtil.readable source_path andalso
+                   OS.FileSys.fullPath source_path = source_path then ()
                 else fallback "file_kind_changed" path
         fun read before_edit =
           let

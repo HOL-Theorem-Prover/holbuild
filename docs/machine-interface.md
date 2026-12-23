@@ -140,11 +140,15 @@ that changed, which is quicker in a large project. The slice has expanded texts
 instead of positions, and so does the answer. An answer of type `fallback` means that
 a full plan is needed. `man holbuild` says what the slice must contain.
 
-An edit of a file that isn't in the earlier plan doesn't change it, if that plan has
+An edit of a file that isn't in the earlier plan can be skipped, if that plan has
 `unplanned_edits` set to true. Then add `"planned": false` to the file's entry in
-`changes`. Without it the answer is a `fallback`, as it is for any file that was added
-or deleted. The field is false when a dependency could read files of your project, for
-example one that you replaced with a local path.
+`changes`. The answer is still a `fallback` without it, for a file that was added or
+deleted, and for manifests, configuration, files of generators, links and anything
+under `.holbuild` or HOLDIR. The field is false when a dependency could read files of
+your project, for example one that you replaced with a local path.
+
+A file that couldn't be read for the earlier plan counts as added, and one that can't
+be read now as deleted.
 
 If the edit changes dependencies, the `reason` is `dependency_facts_changed`. Run the
 command again from the root of the snapshot. Give it the tables that the earlier plan

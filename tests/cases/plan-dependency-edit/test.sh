@@ -274,21 +274,43 @@ def unplanned_link():
     assert (answer["type"], answer.get("reason")) == ("fallback", "file_kind_changed"), answer
 
 
+def unplanned_unreadable():
+    p = Project("unplanned-unreadable", targets=["TopTheory"]).start()
+    (p.root / SIDE).chmod(0)
+    if os.access(p.root / SIDE, os.R_OK):
+        return  # root reads everything
+    (p.dir / "slice").write_text(json.dumps(slice_for(p.plan, [dict(path=SIDE, kind="modified")])))
+    answer = json.loads(p.run(p.planner("--base-slice", p.dir / "slice"), p.root, p.root))
+    assert (answer["type"], answer.get("reason")) == ("fallback", "file_kind_changed"), answer
+
+
+def unplanned_artifacts():
+    """A command run in a folder of the project keeps its artifacts there."""
+    notes = "work/.holbuild/notes"
+    p = Project("unplanned-artifacts", {notes: "\n"}, targets=["TopTheory"])
+    p.start(cwd=p.root / "work")
+    assert p.plan["unplanned_edits"]
+    p.refused({notes: "other\n"}, "unindexed_file_changed")
+
+
 def readable_edits():
     """Packages that can read a file of the project outside the plan."""
     def pinned(name, rev):
         return f'\n[dependencies.{name}]\ngit = "file://{work}/{name}"\nrev = "{rev}"\n'
 
-    def reads(p):
+    def reads(p, edits=OUTSIDE, reason="unindexed_file_changed"):
         p.start()
         assert not p.plan["unplanned_edits"]
-        p.refused(OUTSIDE, "unindexed_file_changed")
+        p.refused(edits, reason)
 
-    reads(Project("override-inside", {**overridden, "near/NearScript.sml": script("Near")}, targets=["TopTheory"]))
+    inside = Project("override-inside", {**overridden, "near/NearScript.sml": script("Near")}, targets=["TopTheory"])
+    reads(inside)
+    reads(inside, {"near/holproject.toml": overridden["near/holproject.toml"] + "# changed\n"}, "manifest_changed")
     reads(Project("override-outside", with_manifest(pinned("remote", remote_rev)) | {
         ".holconfig.toml": f'[overrides.remote]\npath = "{work}/remote"\n'}, targets=["TopTheory"]))
     reads(Project("linked", with_manifest(pinned("linking", linking_rev)) | {"data/linked": script("Linked")},
-                  targets=["TopTheory"]))
+                  targets=["TopTheory"]),
+          {"data/linked": script("Linked", body=extra("holbuild_extra_outputs", "made"))})
     p = Project("replaced", with_manifest(pinned("replacing", replacing_rev)), targets=["TopTheory"]).start()
     assert p.plan["unplanned_edits"]
     p.run([*cmd, "build", "--skip-checkpoints", "MakerTheory"], p.root, p.root)
@@ -539,8 +561,8 @@ def random_edits(seed):
     return check
 
 
-CASES = [parents, libraries, unplanned, unmarked, unplanned_link, readable_edits, no_plan,
-         dropped_input, dropped_alias, listed_files, generated_source, script_signature, source_dir,
+CASES = [parents, libraries, unplanned, unmarked, unplanned_link, unplanned_unreadable, unplanned_artifacts,
+         readable_edits, no_plan, dropped_input, dropped_alias, listed_files, generated_source, script_signature, source_dir,
          split_library, undecodable_path, selected_run, targets, git_dependency, overridden_dependency, aliased_source,
          older_plan, usage,
          *map(policy, POLICIES), *REFUSED, *UNPLANNED_REFUSED, *map(random_edits, range(4))]

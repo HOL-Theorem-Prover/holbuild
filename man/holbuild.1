@@ -267,6 +267,8 @@ Change kinds are
 .BR added ,
 and
 .BR deleted .
+A file that could not be read for the base plan counts as added, and one that
+cannot be read now as deleted.
 .PP
 If the base plan has
 .B unplanned_edits
@@ -277,7 +279,9 @@ set to false to a modified file that is in none of its
 in their extra inputs, or in its
 .BR entry_sources .
 Look at the whole plan, not only at the slice. Without this mark an edit of
-such a file returns a fallback.
+such a file returns a fallback, and so does an edit under
+.B .holbuild
+or HOLDIR with it.
 Only set it for a plan that allows it: a dependency replaced by a local path,
 or one with a theory outside its own directory, can read files of the project
 that the plan doesn't name.
