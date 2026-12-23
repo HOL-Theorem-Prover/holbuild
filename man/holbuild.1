@@ -253,6 +253,7 @@ and
 from that plan. A plan whose machine fields contain non-UTF-8 bytes has
 .B slice_compatible
 set to false. Slice planning returns a typed fallback for such a plan.
+.PP
 Supply the complete snapshot diff as
 .B changes
 entries with
@@ -266,6 +267,25 @@ Change kinds are
 .BR added ,
 and
 .BR deleted .
+A file that could not be read for the base plan counts as added, and one that
+cannot be read now as deleted.
+.PP
+If the base plan has
+.B unplanned_edits
+set to true, add
+.B planned
+set to false to a modified file that is in none of its
+.BR records ,
+in their extra inputs, or in its
+.BR entry_sources .
+Look at the whole plan, not only at the slice. Without this mark an edit of
+such a file returns a fallback, and so does an edit under
+.B .holbuild
+or HOLDIR with it.
+Only set it for a plan that allows it: a dependency replaced by a local path,
+or one with a theory outside its own directory, can read files of the project
+that the plan doesn't name.
+.PP
 Include in base plan order the dirty
 .B records
 and their reverse-edge descendants from the base record graph. Include the
