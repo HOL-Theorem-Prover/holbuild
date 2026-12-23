@@ -139,6 +139,20 @@ require_grep new "$project/src/seen.out"
 require_not_kept ReaderTheory "$reader"
 require_not_kept AboveTheory "$above"
 
+# The scratch file of an install under way, or of one that was killed, is no input.
+new_project scratch-file
+mkdir "$project/src/data"
+echo old > "$project/src/data/one.txt"
+write_generator "$project" Writer other.txt '""' \
+  "val () = TextIO.closeOut (TextIO.openOut \"$project/src/data/.two.txt.1a-0123456789abcdef-3.tmp\");"
+write_generator "$project" Reader seen.txt \
+  'let val dir = OS.FileSys.openDir "data" fun names () = case OS.FileSys.readDir dir of NONE => "" | SOME name => name ^ names () in names () before OS.FileSys.closeDir dir end' \
+  "$(read_input data)" 'open WriterTheory;'
+reader=$(key_of ReaderTheory)
+build scratch-file 0
+require_seen one.txt
+[[ $(key_of ReaderTheory) == "$reader" ]] || { echo "a scratch file changes the reader's key" >&2; exit 1; }
+
 new_project library
 cat > "$project/src/DataLib.sml" <<SML
 structure DataLib =
@@ -296,3 +310,23 @@ build batches 0 --remote-exec "$coordinator"
 require_grep 'extra input files changed since the build was planned: ReaderTheory' "$tmpdir/batches.log"
 require_seen new
 require_not_kept ReaderTheory "$reader"
+
+# AboveTheory's spec names ReaderTheory's entry, not the file that replaced its
+# input, so it can still go out.
+new_project batches-above
+write_action_theorem "$project" Below bool below_thm 'simp[]'
+write_action_theorem "$project" Middle Below middle_thm 'simp[]'
+write_generator "$project" Writer data.txt '"new\n"'
+write_reader data.txt
+write_action_theorem "$project" Above 'Reader Writer Middle' above_thm 'simp[]'
+build batches-above-first 0
+echo old > "$project/src/data.txt"
+build batches-above-reader 0 ReaderTheory
+write_action_theorem "$project" Below bool below_thm 'simp[] (* edited *)'
+write_action_theorem "$project" Above 'Reader Writer Middle' above_thm 'simp[] (* edited *)'
+rm "$project/.holbuild/dep/replaced/src/WriterScript.sml.key"
+above=$(key_of AboveTheory)
+build batches-above 0 --remote-exec "$coordinator" --remote-only
+require_grep new "$project/src/data.txt"
+require_seen old
+require_file "$state/result-$above"

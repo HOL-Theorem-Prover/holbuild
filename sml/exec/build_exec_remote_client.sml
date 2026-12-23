@@ -1199,8 +1199,15 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
         let val included = uncached_in (uncached_actions @ unavailable)
         in List.filter (fn (node, _) => included node) actions
         end
+    (* A spec ships its theory's inputs, and its worker loads the libraries
+       below; the theories below come from the cache or are in the batch. *)
+    val (theories, libraries) = List.partition is_theory_node (HolbuildBuildPlan.replaced_inputs plan)
+    fun node_keys nodes = key_set (map (HolbuildBuildPlan.input_key_for keys) nodes)
+    val (theories, libraries) = (node_keys theories, node_keys libraries)
+    fun takes_replaced (action as (_, {input_key})) =
+      Binaryset.member (theories, input_key) orelse meets libraries action
     val _ =
-      case List.find (not o HolbuildBuildPlan.inputs_stand plan o #1) uncached_actions of
+      case List.find takes_replaced uncached_actions of
           SOME (node, _) =>
             raise Base.Error ("extra input files changed since the build was planned: " ^ Base.logical_name node)
         | NONE => ()

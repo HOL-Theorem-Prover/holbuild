@@ -79,6 +79,8 @@ structure HolbuildBuildPlan : sig
   (* Whether the node's extra inputs, and those of everything below it, are
      still the files its key was made from, as far as installing_outputs saw. *)
   val inputs_stand: t -> node -> bool
+  (* The nodes whose own extra inputs aren't. *)
+  val replaced_inputs: t -> node list
   (* Runs an install that replaces or removes files at these paths. *)
   val installing_outputs: t -> string list -> (unit -> unit) -> unit
   val key: node -> string
@@ -345,6 +347,8 @@ type known_input_key =
   {toolchain_key : string, config_lines : string list, dep_keys : string list,
    input_key : string, extra_inputs_key : string option}
 
+datatype input_state = Planned | Replaced | AboveReplaced
+
 type t =
   {universe : node list,
    roots : node list,
@@ -363,7 +367,7 @@ type t =
    input_hashes : (string, string) Binarymap.dict ref,
    changed_input : string option ref,
    install_mutex : Mutex.mutex,
-   inputs_replaced : bool array,
+   input_states : input_state array,
    declared_outputs : (string, (string * string list) list) Binarymap.dict ref,
    known_input_keys : known_input_key option array,
    package_tiers : (string * int) list,
@@ -1015,7 +1019,7 @@ fun assemble {nodes, name_index, roots, selected, analysis, dependency_graph, ho
      input_hashes = ref (Binarymap.mkDict String.compare),
      changed_input = ref NONE,
      install_mutex = Mutex.mutex (),
-     inputs_replaced = Array.array(length selected, false),
+     input_states = Array.array(length selected, Planned),
      declared_outputs = ref (Binarymap.mkDict String.compare),
      known_input_keys = Array.array(length selected, NONE),
      package_tiers =
@@ -1170,7 +1174,7 @@ fun files_under tracked abs rel (files, dirs) =
     if directory then
       List.foldl (fn (name, acc) => files_under tracked (Path.concat(abs, name)) (join rel name) acc)
         (files, watched :: dirs)
-        (List.filter (fn name => name <> ".holbuild") (list_dir abs))
+        (List.filter (fn name => name <> ".holbuild" andalso not (HolbuildTempPath.is_near name)) (list_dir abs))
     else if readable abs then
       ((rel, abs) :: files, if tracked andalso HolbuildSourceIndex.is_link abs then watched :: dirs else dirs)
     else (files, watched :: dirs)
@@ -1532,7 +1536,7 @@ fun with_install_mutex ({install_mutex, ...} : t) f =
   (Mutex.lock install_mutex;
    (f () handle e => (Mutex.unlock install_mutex; raise e)) before Mutex.unlock install_mutex)
 
-fun mark_replaced_inputs (plan as {inputs_replaced, selected_node_index, selected_adjacency, ...} : t) expand paths =
+fun mark_replaced_inputs (plan as {input_states, selected_node_index, selected_adjacency, ...} : t) expand paths =
   let
     val checked = ref (Binarymap.mkDict String.compare)
     fun replaced node (decl as (_, base, rel)) =
@@ -1548,10 +1552,11 @@ fun mark_replaced_inputs (plan as {inputs_replaced, selected_node_index, selecte
               in checked := Binarymap.insert (!checked, key, changed); changed end
       end
     fun mark (id, node) =
-      if Array.sub(inputs_replaced, id) then ()
-      else Array.update(inputs_replaced, id,
-             List.exists (fn dep => Array.sub(inputs_replaced, dep)) (Vector.sub(selected_adjacency, id)) orelse
-             List.exists (replaced node) (extra_input_decls plan node))
+      if Array.sub(input_states, id) = Replaced then ()
+      else if List.exists (replaced node) (extra_input_decls plan node) then Array.update(input_states, id, Replaced)
+      else if List.exists (fn dep => Array.sub(input_states, dep) <> Planned) (Vector.sub(selected_adjacency, id)) then
+        Array.update(input_states, id, AboveReplaced)
+      else ()
   in if expand orelse not (null paths) then Vector.appi mark selected_node_index else () end
 
 (* An input can name an output through a link, so files are matched by identity. *)
@@ -1569,8 +1574,13 @@ fun installing_outputs plan paths install =
           (map #1 (List.filter hash_changed inputs))
     in (install () handle e => (mark (); raise e)); mark () end)
 
-fun inputs_stand (plan as {inputs_replaced, ...} : t) node =
-  with_install_mutex plan (fn () => not (Array.sub(inputs_replaced, plan_node_id plan node)))
+fun inputs_stand (plan as {input_states, ...} : t) node =
+  with_install_mutex plan (fn () => Array.sub(input_states, plan_node_id plan node) = Planned)
+
+fun replaced_inputs (plan as {input_states, selected_node_index, ...} : t) =
+  with_install_mutex plan (fn () =>
+    Vector.foldri (fn (id, node, nodes) => if Array.sub(input_states, id) = Replaced then node :: nodes else nodes)
+      [] selected_node_index)
 
 fun extra_input_lines_key [] = NONE
   | extra_input_lines_key lines =

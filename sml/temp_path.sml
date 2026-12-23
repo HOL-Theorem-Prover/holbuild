@@ -43,6 +43,19 @@ fun near path extension =
   OS.Path.concat (OS.Path.dir path,
     "." ^ OS.Path.file path ^ "." ^ suffix () ^ extension)
 
+(* Whether NAME is the name of a file made by near. *)
+fun is_near name =
+  let
+    fun is_suffix part =
+      case String.fields (fn c => c = #"-") part of
+          [pid, token, count] =>
+            size token = 16 andalso size pid > 0 andalso size count > 0 andalso
+            CharVector.all Char.isHexDigit (pid ^ token ^ count)
+        | _ => false
+  in
+    String.isPrefix "." name andalso List.exists is_suffix (String.fields (fn c => c = #".") name)
+  end
+
 val temporary_dir = ref NONE
 val temporary_mutex = Mutex.mutex ()
 
