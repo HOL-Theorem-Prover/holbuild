@@ -98,6 +98,19 @@ itself, use Holmake.
 [remote cache](caches.md#the-remote-cache), and fails with status 75 rather than
 build it.
 
+Without a remote cache, a file can carry the toolchain to another machine:
+
+```sh
+holbuild buildhol --archive-out hol.tar              # on the machine that has it
+holbuild buildhol --restore-only --archive hol.tar   # on the other one
+```
+
+HOL's path is part of the build, so the cache directory must have the same path on
+both machines, and Poly/ML, the C library and the platform must match too.
+`buildhol --archive-id` prints a hash of all this without building anything. Two
+machines that print the same one can use each other's archives. Writing and
+restoring an archive need GNU tar as `tar` on `PATH`. macOS comes with another one.
+
 ### Proof traces
 
 `holbuild build --trknl MyTheory` uses HOL's tracing kernel and writes a trace of

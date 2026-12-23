@@ -217,8 +217,12 @@ cp "$tmpdir/owner-record" "$claim"
 
 # Selected-plan conflicts are diagnosed before either action executes.
 (cd "$conflict" && "$HOLBUILD_BIN" clean BTheory) > "$tmpdir/owner-b-clean.log" 2>&1
-if (cd "$conflict" && "$HOLBUILD_BIN" build ATheory BTheory) > "$tmpdir/conflict.log" 2>&1; then
-  echo "multiply-owned selected extra output unexpectedly succeeded" >&2
+status=0
+(cd "$conflict" && "$HOLBUILD_BIN" plan --json ATheory BTheory) \
+  > "$tmpdir/conflict.json" 2> "$tmpdir/conflict.log" || status=$?
+if [[ $status != 4 || -s "$tmpdir/conflict.json" ]]; then
+  echo "expected plan to reject the shared output with exit 4, got $status" >&2
+  cat "$tmpdir/conflict.log" >&2
   exit 1
 fi
 require_grep "extra output has multiple owners" "$tmpdir/conflict.log"

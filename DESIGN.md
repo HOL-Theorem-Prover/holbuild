@@ -68,9 +68,11 @@ path = "examples/Crypto/Keccak"
 manifest = "shims/keccak.toml"
 ```
 
-Local dependency overrides and schema 1 path dependencies are intentionally not
-part of the current model. `.holconfig.toml` remains schema-checked for local
-build settings such as jobs, excludes, and tactic timeout.
+Schema 1 path dependencies are intentionally not part of the current model. A
+developer's own source for a dependency goes in the uncommitted `.holconfig.toml`,
+as `[overrides.<name>]` with a `path` or a `git` repository. That file is
+schema-checked and also holds local build settings such as jobs, excludes, and
+tactic timeout.
 
 ## Dependency-managed mode
 
