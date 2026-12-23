@@ -578,6 +578,17 @@ Repeat
 and
 .B \-\-stage
 to add files, libraries and staged theories.
+Repeat
+.BI \-\-input " SHA256|RUN_KEY:OUTPUT"
+to stage cached blobs or named outputs of earlier runs, in order, as files
+.IR 1 ", " 2 ", ..."
+in
+.BR HOLBUILD_RUN_INPUT_DIR .
+An input the cache lacks gives exit status 3.
+Use
+.BI \-\-toolchain\-exact " SHA256"
+to include the HOL executable and base state digest in the run key and
+reject the run under any other toolchain.
 Declare result names with
 .B \-\-output
 or capture

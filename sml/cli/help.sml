@@ -290,7 +290,8 @@ fun command_text "build" =
   | command_text "run-script" =
     "Usage:\n\
     \  holbuild run-script --context THEORY --script FILE [--support FILE]...\n\
-    \    [--load NAME]... [--stage THEORY]... (--output NAME... | --streams)\n\
+    \    [--input SHA256|RUN_KEY:OUTPUT]... [--load NAME]... [--stage THEORY]...\n\
+    \    (--output NAME... | --streams) [--toolchain-exact SHA256]\n\
     \    [--timeout SECONDS] [--held FILE] [--fetch-only] [--probe-point HANDLE]\n\
     \    --cache-dir DIR --event-fd N [--control-fd M]\n\n\
     \Run offline in the selected theory context using the local cache.\n\
