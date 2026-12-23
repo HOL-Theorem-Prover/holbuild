@@ -93,11 +93,16 @@ fun materialize stop remote dir chain (request : Request.t) =
       let
         val blob = Path.mkAbsolute
           {path = HolbuildCache.blob_path cache sha, relativeTo = OS.FileSys.getDir ()}
+        val path = destination name
         val read_only = FS.S.flags [FS.S.irusr, FS.S.irgrp, FS.S.iroth]
+        fun stage_link () =
+          FS.link {old = blob, new = path}
+          handle e as OS.SysErr (_, SOME err) =>
+            if err = Posix.Error.xdev then FS.symlink {old = blob, new = path} else raise e
       in
         Option.map (fn id =>
           (FS.chmod (blob, read_only); HolbuildCache.touch blob;
-           FS.symlink {old = blob, new = destination name}; id))
+           stage_link (); id))
           (module_identity FS.lstat blob)
       end
       handle OS.SysErr _ => NONE
@@ -424,6 +429,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                 fun launch lease admitted =
                   let
                     val _ = ready_inputs ()
+                    val _ = require_running stop
                     val _ = HolbuildHolSharedCache.note_hol_start ()
                     fun launch_child run = with_child_tree call_dir lease (fn prefix => fn reap_writers =>
                       let

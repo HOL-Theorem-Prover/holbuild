@@ -42,15 +42,18 @@ fun copy_file source destination =
       (fn () => BinIO.closeIn input)
   end
 
-fun private_inputs source destination =
+fun private_inputs linked_modules source destination =
   let
-    fun copy name =
+    fun copy name = copy_file (OS.Path.concat (source, name)) (OS.Path.concat (destination, name))
+    fun stage name =
       let
-        val src = OS.Path.concat (source, name)
-        val dst = OS.Path.concat (destination, name)
+        val path = OS.Path.concat ("files", name)
+        val src = OS.Path.concat (source, path)
+        val dst = OS.Path.concat (destination, path)
       in
-        if FS.ST.isLink (FS.lstat src) then FS.symlink {old = FS.readlink src, new = dst}
-        else copy_file src dst
+        if not (List.exists (fn linked => linked = name) linked_modules) then copy path
+        else if FS.ST.isLink (FS.lstat src) then FS.symlink {old = FS.readlink src, new = dst}
+        else FS.link {old = src, new = dst}
       end
     val _ = OS.FileSys.mkDir destination
     val _ = List.app copy ["arguments", "modules"]
@@ -59,7 +62,7 @@ fun private_inputs source destination =
     fun loop () =
       case OS.FileSys.readDir files of
           NONE => ()
-        | SOME name => (copy (OS.Path.concat ("files", name)); loop ())
+        | SOME name => (stage name; loop ())
   in finally loop (fn () => OS.FileSys.closeDir files) end
 
 fun prevent_socket_inheritance fd =
@@ -174,26 +177,29 @@ fun run () =
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
     fun end_process tag text =
       (finish tag text; Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.success)
+    fun module_entry line =
+      case String.fields (fn c => c = #"\t") line of
+          [name] => (name, NONE)
+        | [name, id] => (name, SOME id)
+        | _ => raise Fail "invalid call module entry"
+    val modules = map module_entry
+      (String.tokens (fn c => c = #"\n") (read_file (OS.Path.concat (dir, "modules"))))
     fun invoke cwd =
       let
         fun input name = OS.Path.concat (cwd, name)
         fun load name = ignore (PolyML.SaveState.loadModule (input (OS.Path.concat ("files", name))))
-        fun load_module line =
-          case String.fields (fn c => c = #"\t") line of
-              [name] => load name
-            | [name, id] =>
-                let
-                  val path = input (OS.Path.concat ("files", name))
-                  fun check () =
-                    if module_identity path = SOME id then ()
-                    else raise ModuleUnavailable ("call module left the cache: " ^ name)
-                in
-                  check ();
-                  (load name handle Thread.Interrupt => raise Thread.Interrupt | e => (check (); raise e));
-                  check ()
-                end
-            | _ => raise Fail "invalid call module entry"
-        val modules = String.tokens (fn c => c = #"\n") (read_file (input "modules"))
+        fun load_module (name, NONE) = load name
+          | load_module (name, SOME id) =
+              let
+                val path = input (OS.Path.concat ("files", name))
+                fun check () =
+                  if module_identity path = SOME id then ()
+                  else raise ModuleUnavailable ("call module left the cache: " ^ name)
+              in
+                check ();
+                (load name handle Thread.Interrupt => raise Thread.Interrupt | e => (check (); raise e));
+                check ()
+              end
         val _ = List.app load_module modules
         val _ = send_frame "loaded" ""
         val _ = bind (valOf (OS.Process.getEnv "HOLBUILD_CALL_ENTRY"))
@@ -208,11 +214,12 @@ fun run () =
         val _ = send_frame "hello" ""
         val _ = send_frame "replay-start" ""
         val isolate = isSome (OS.Process.getEnv "HOLBUILD_CALL_ISOLATE")
+        val linked_modules = List.mapPartial (fn (name, id) => Option.map (fn _ => name) id) modules
         val solvers = ref 0
         fun working_dir () =
           if isolate then
             let val path = OS.Path.concat (dir, "solver-" ^ Int.toString (!solvers))
-            in solvers := !solvers + 1; private_inputs dir path; path end
+            in solvers := !solvers + 1; private_inputs linked_modules dir path; path end
           else dir
         fun fork_solver prepare =
           let val cwd = working_dir ()
