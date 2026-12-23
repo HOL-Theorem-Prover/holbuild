@@ -374,6 +374,46 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
         assert code == 3 and events[-1].get("reason") == "invalid_descriptor", (events, log)
         assert_no_publication(events, directory)
 
+    memory = work / "launch-memory"
+    memory.mkdir()
+    (memory / "memory.max").write_text(str(8 * 1024**3))
+    current = memory / "memory.current"
+    waiters = work / "launch-waiters"
+    waiters.mkdir()
+    preparing = work / "launch-preparation.lock"
+    library_loaded = work / "library-loaded-after-admission"
+    admitted_env = {**pipeline_env, "HOLBUILD_TEST_CGROUP": str(memory),
+                    "HOLBUILD_REMOTE_PREPARATION_RUNNING_LOCK": str(preparing),
+                    "HOLBUILD_REMOTE_PREPARATION_WAITER_DIR": str(waiters)}
+
+    def edit_during_admission(process, _send):
+        wait_for_marker(process, waiters, "preparation-wait-*")
+        seed_lib.write_bytes(library_bytes + (
+            f"\nval _ = TextIO.closeOut (TextIO.openOut {json.dumps(str(library_loaded))});\n"
+        ).encode())
+        available = memory / "available"
+        available.write_text(str(4 * 1024**3))
+        available.replace(current)
+
+    descriptor.write_text(child_node["descriptor"])
+    for flags in ((), ("--force=theory",)):
+        directory = work / "library-change-during-admission"
+        current.write_text(str(15 * 1024**3 // 2))
+        try:
+            with preparing.open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                code, events, log = stream_run(
+                    [*base, "--cooperate-dir", str(work / "launch-cooperate"), "--child-charge", "1024",
+                     *stream_base[len(base):], "--descriptor", str(descriptor), *cold_args(pipeline, directory),
+                     "--write-cone-index", *flags],
+                    cwd=minimal_pipeline, env=admitted_env, on_start=edit_during_admission, react=answer_modules)
+        finally:
+            seed_lib.write_bytes(library_bytes)
+        assert not library_loaded.exists(), (events, log)
+        assert code == 3 and events[-1].get("reason") == "invalid_descriptor", (events, log)
+        assert "SeedLib.sml" in events[-1]["detail"], events
+        assert_no_publication(events, directory)
+
     def finish_seed(event, send):
         if event["type"] == "outline_ready":
             send("parent_final", input_key=seed_node["input_key"])
@@ -758,6 +798,7 @@ QED
         if strict:
             assert code == 3 and events[-1]["type"] == "abandoned", (events, log)
             diagnostic = events[-1]["why"]
+            assert f"holbuild-hol-analyser failed for {child_script}\n" in diagnostic, diagnostic
         else:
             assert code == 1 and events[-1]["type"] == "failed", (events, log)
             diagnostic = log

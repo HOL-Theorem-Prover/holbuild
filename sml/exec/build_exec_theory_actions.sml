@@ -1454,13 +1454,12 @@ type verdict_observer =
    point_ready : (string list -> unit) option, replay_until : int option,
    scan_log : {row_limit : (Position.int -> Position.int -> int) option,
                ready : {primary_end : Position.int, trailer_start : Position.int} option -> unit} option,
-   check_inputs : (unit -> unit) option,
    validate : ({log : string, declaration_path : string, parents : (string * string) list option,
                 passed : bool} -> unit) option}
 
 exception RetryCheckedHierarchy
 
-fun run_theory_action_once direct_resume check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure
+fun run_theory_action_once direct_resume {check_cancelled, check_inputs} observe_child observe_checked (on_verdict : verdict_observer option) early_failure
       (speculative_log : {log_dir : string, time_steps : bool} option) cache_allowed policy tc root checkout checkpoint_root base_context resume (action : Base.theory_action)
       {original_source, script_source = source_text, completion_checkout} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
@@ -1762,7 +1761,6 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       end
     val build_log = Path.concat(stage, Base.script_build_log_file)
     val validate = Option.mapPartial #validate on_verdict
-    fun check_inputs () = Option.app (fn f => f ()) (Option.mapPartial #check_inputs on_verdict)
     val validated = ref false
     fun validate_attempt passed parents_path =
       Option.app (fn accept =>
@@ -2432,12 +2430,12 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       end
   end
 
-fun run_theory_action check_cancelled retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
+fun run_theory_action checks retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
                       tc root checkout checkpoint_root base_context resume action
                       sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     fun run_using direct point =
-      run_theory_action_once direct check_cancelled observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
+      run_theory_action_once direct checks observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
         tc root checkout checkpoint_root base_context point action
         sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run point =

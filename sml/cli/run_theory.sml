@@ -692,7 +692,7 @@ local
           val finish_aux = prepare_aux ()
           val result =
             Schedule.build_speculative
-              {check = check, observe_child = observe, current_log_dir = SOME log_dir, tc = tc,
+              {check = check, check_inputs = check_inputs, observe_child = observe, current_log_dir = SOME log_dir, tc = tc,
                root = root, checkout = checkout, base_context = context, policy = policy}
               home view attempt outline (SOME launch) {action = action, source_text = source}
             handle e as Wire.EventOutput _ => raise e
@@ -806,7 +806,11 @@ local
             else raise Cone.Invalid "dependency extra-output directory is outside its package overlay"
           end
       val observation = ref (ref Cache.unstarted_child)
-      fun observe child = observation := child
+      val earlier_launch = ref false
+      fun observe child =
+        (earlier_launch := (!earlier_launch orelse isSome (#launched_at (!(!observation))));
+         observation := child)
+      fun hol_launched () = !earlier_launch orelse isSome (#launched_at (!(!observation)))
       val verdict = ref AwaitingVerdict
       val proof_failure = ref NONE
       val export_start = ref NONE
@@ -932,13 +936,12 @@ local
           fun execute resume parents =
             let
               fun run check =
-               LocalBuild.run_theory_action_checkpoints check
+               LocalBuild.run_theory_action_checkpoints {check_cancelled = check, check_inputs = check_inputs}
                  (fn () => if warm then missing_state "saved state could not be resumed" else ()) observe observer
                  (SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
                         report = SOME proved, scan_report = NONE, proof_failure = SOME (fn row => proof_failure := row),
                         point_ready = NONE, scan_log = NONE, replay_until = NONE,
-                        validate = SOME (validate parents),
-                        check_inputs = if warm then NONE else SOME check_inputs}) NONE NONE false policy
+                        validate = SOME (validate parents)}) NONE NONE false policy
                  tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
                  {original_source = source, script_source = source, completion_checkout = checkout} checkpoints
             in
@@ -1110,7 +1113,7 @@ local
            | LocalBuild.AheadAbandoned why => (send "abandoned" [Status.json_string_field "why" why]; 3)
            | HolbuildDescriptorDependencies.InputsChanged detail =>
                if !verdict <> AwaitingVerdict then (failed emit "publish" detail [] NONE; 3)
-               else if isSome (#started (!(!observation))) then
+               else if hol_launched () then
                  (send "abandoned" [Status.json_string_field "why" detail]; 3)
                else raise IncrementalFallback (InvalidDescriptor, detail)
            | IncrementalFallback _ => if !verdict = AwaitingVerdict then raise e
@@ -1778,14 +1781,15 @@ local
           fun execute resume =
             let
               fun run directory selected = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
-                LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
+                LocalBuild.run_theory_action_checkpoints
+                  {check_cancelled = fn () => (marker_check (); check ()), check_inputs = fn () => ()}
                   require_restored observe observer
                   (SOME {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
                          report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
                          time_steps = true, report = SOME proved, scan_report = SOME (send "proof_failure"),
                          proof_failure = SOME (fn row => proof_failure := row),
                          point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
-                         validate = Option.map validate cached, check_inputs = NONE}) NONE NONE false policy
+                         validate = Option.map validate cached}) NONE NONE false policy
                   tc root (#root project) directory context resume action
                   {original_source = source, script_source = source, completion_checkout = checkout} selected)
               fun restore key directory selected =

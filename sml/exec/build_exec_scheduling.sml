@@ -172,7 +172,7 @@ fun load_ahead_locally {tc, root, base_context, view, dir, late, stand_in, arriv
     await_result ()
   end
 
-fun build_speculative {check, observe_child, current_log_dir, tc, root, checkout, base_context, policy}
+fun build_speculative {check, check_inputs, observe_child, current_log_dir, tc, root, checkout, base_context, policy}
                       run_dir view name on_outline ahead {action = original_action, source_text} =
   let
     val policy = LocalBuild.speculative_policy policy
@@ -188,7 +188,8 @@ fun build_speculative {check, observe_child, current_log_dir, tc, root, checkout
         val generated_metadata =
           LocalBuild.with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
-                LocalBuild.run_theory_action_checkpoints check (fn () => ()) observe_child NONE NONE NONE
+                LocalBuild.run_theory_action_checkpoints {check_cancelled = check, check_inputs = check_inputs}
+                  (fn () => ()) observe_child NONE NONE NONE
                   (SOME {log_dir = log_dir, time_steps = isSome current_log_dir}) false policy tc root checkout checkpoint_root base_context NONE
                   action {original_source = source_text, script_source = deferred, completion_checkout = NONE}
                   (LocalBuild.action_checkpoints_at snapshot NONE tc policy checkpoint_root action deferred))
@@ -502,7 +503,7 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
               (ProofSetup.dependency_input_context_key toolchain_key plan keys theory) theory
           in
             build_speculative
-              {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE, tc = tc,
+              {check = fn () => (), check_inputs = fn () => (), observe_child = fn _ => (), current_log_dir = NONE, tc = tc,
                root = root, checkout = #root project, base_context = base_context, policy = policy}
               run_dir view (Int.toString gen) (publish_theory_outline run) load
               {action = action, source_text = Base.read_text (#source_file action)}

@@ -41,12 +41,12 @@ fun analyser () =
       SOME path => path
     | NONE => raise HolbuildTheoryCheckpoints.Error "internal error: HOL analyser is not configured"
 
-fun run wants source_path =
+fun run wants read_path source_path =
   let
     val request = String.concatWith "\n"
       [P.join ["version", P.protocol_version],
        P.join ["command", "analyse"],
-       P.join (["file", "1", source_path] @ wants),
+       P.join (["file", "1", read_path] @ wants),
        P.join ["end"]] ^ "\n"
     val result as {output, response, ...} =
       HolbuildDependencies.run_analyser {analyser = analyser (), request = request, capture_stderr = true}
@@ -137,7 +137,7 @@ fun response_records_at wants read_path source_path source_text =
     fun annotate msg =
       HolbuildTheoryDiagnostics.annotate_analyser_parse_error source_path source_text
         (if read_path = source_path then msg else getOpt (P.move_diagnostic read_path source_path msg, msg))
-    val lines = run wants read_path
+    val lines = run wants read_path source_path
       handle HolbuildTheoryCheckpoints.Error msg => raise HolbuildTheoryCheckpoints.Error (annotate msg)
   in parse_records source_path annotate (map P.split lines) end
 
