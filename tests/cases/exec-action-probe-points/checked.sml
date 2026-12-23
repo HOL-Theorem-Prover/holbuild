@@ -251,7 +251,8 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
         val _ = Base.write_text (#source_file action) text
         val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} =
           LocalBuild.action_checkpoints tc policy checkpoint_root action text
-        val _ = Actions.run_theory_action (fn () => ()) (fn () => ())
+        val _ = Actions.run_theory_action
+          {check_cancelled = fn () => (), check_inputs = fn () => ()} (fn () => ())
           (fn _ => children := !children + 1) observe NONE NONE NONE false policy
           tc replay replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
           (SOME (Actions.CheckedFailedPoint point)) action {original_source = text, script_source = text, completion_checkout = NONE}

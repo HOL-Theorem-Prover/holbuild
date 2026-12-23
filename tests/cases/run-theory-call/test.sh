@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOLBUILD_BIN=$1
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../../lib.sh
+source "$SCRIPT_DIR/../../lib.sh"
+export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
+
+# `run-theory --call` replays a script to places without a saved state and runs
+# a solver entry there, from saved states alone or with the dependency files.
+
+tmpdir=$(make_temp_dir)
+trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
+use_case_cache "$tmpdir/cache"
+write_simple_project "$tmpdir/project" run-theory-call
+cd "$tmpdir/project"
+write_action_theorem "$PWD" Parent bool parent_true 'simp[]'
+cat > src/TargetScript.sml <<'SML'
+Theory Target
+Ancestors Parent
+
+val [SOME "tool", SOME "scratch"] =
+  map (Option.map OS.Path.file o OS.Process.getEnv) ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
+val _ = case OS.Process.getEnv "HOLBUILD_TEST_REPLAY_SLEEP" of
+    SOME _ => OS.Process.sleep (Time.fromSeconds 60)
+  | NONE => ();
+
+Theorem first: T /\ (T \/ F)
+Proof
+  conj_tac
+  >- simp[]
+  >- cheat
+QED
+
+Theorem second: T /\ (F \/ T)
+Proof
+  conj_tac
+  >- simp[]
+  >- cheat
+QED
+
+val _ = TextIO.closeIn (TextIO.openIn "TargetScript.sml");
+val _ = Option.app (TextIO.closeIn o TextIO.openIn) (OS.Process.getEnv "HOLBUILD_TEST_LATE_FILE");
+
+Theorem third: T
+Proof
+  simp[]
+QED
+SML
+
+cat > "$tmpdir/compile.sml" <<SML
+use "$SCRIPT_DIR/../../../sml/call_runtime.sml";
+structure ProbeTest =
+struct
+val text = Parse.term_to_string
+fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
+  (if arguments = "load" then Meta.load "noSuchLib" handle Fail _ => () else ();
+   emit {checked = false,
+         text = text (#2 statement) ^ " | " ^ String.concatWith "," (map (text o #2 o #goal) goals)};
+   if arguments = "fail" then raise Fail "the solver failed" else ())
+end;
+val (base_id, _) = hd (PolyML.SaveState.showHierarchyWithIds ());
+PolyML.SaveState.saveDependentModule
+  ("$tmpdir/ProbeTest.pmo", {sigs = [], structs = ["ProbeTest"], functors = [], onStartup = NONE}, [(base_id, "")]);
+SML
+"$HOLBUILD_BIN" run "$tmpdir/compile.sml" > "$tmpdir/compile.log" 2>&1 || { cat "$tmpdir/compile.log" >&2; exit 1; }
+
+"$HOLBUILD_BIN" build ParentTheory
+python3 "$SCRIPT_DIR/check.py" "$HOLBUILD_BIN" "$tmpdir" "$("$HOLBUILD_BIN" buildhol)"

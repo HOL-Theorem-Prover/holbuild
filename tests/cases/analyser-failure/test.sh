@@ -25,7 +25,7 @@ while [ "$#" -gt 0 ]; do
     --response) response=$2; shift 2 ;;
     --minheap) minheap=$2; shift 2 ;;
     --maxheap) maxheap=$2; shift 2 ;;
-    --gcpercent) shift 2 ;;
+    --gcpercent|--gcthreads) shift 2 ;;
     *) exit 79 ;;
   esac
 done

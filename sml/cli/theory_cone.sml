@@ -59,12 +59,12 @@ struct
     Path.concat (directory, deps_key ^ "-" ^ deps_output_key)
 
   fun read path expected : t =
-    case HolbuildKVCodec.lines (Base.read_text (meta path)) of
-        [version, deps_key, deps_output_key] =>
-          if version = format andalso deps_key = expected andalso HolbuildHash.valid_sha256 deps_output_key
-          then {path = path, deps_key = deps_key, deps_output_key = deps_output_key}
-          else raise Invalid "dependency cone does not match the plan"
-      | _ => raise Invalid "invalid dependency cone record"
+    (case HolbuildKVCodec.lines (Base.read_text (meta path)) of
+         [version, deps_key, deps_output_key] =>
+           if version = format andalso deps_key = expected andalso HolbuildHash.valid_sha256 deps_output_key
+           then {path = path, deps_key = deps_key, deps_output_key = deps_output_key}
+           else raise Invalid "dependency cone does not match the plan"
+       | _ => raise Invalid "invalid dependency cone record")
     handle IO.Io _ => raise Invalid "dependency cone is unavailable"
          | OS.SysErr _ => raise Invalid "dependency cone is unavailable"
 

@@ -8,10 +8,10 @@ structure HolbuildCallRequest : sig
   datatype location = Visit of {declaration : int, address : address, visit : int, kind : visit_kind}
                     | Before of int
                     | End
-  datatype target = Saved of point
-                  | Replay of {file : string, deps : string, locations : location list,
-                               placeholders : bool, statement : string option,
-                               origin : {action : string, attempt : string} option}
+  type replay = {file : string, deps : string, locations : location list,
+                 placeholders : bool, statement : string option,
+                 origin : {action : string, attempt : string} option}
+  datatype target = Saved of point | Replay of replay
   type blob = {input : HolbuildRunInputs.t, name : string}
   type t =
     {target : target, entry : string, arguments : string, modules : blob list,
@@ -35,10 +35,10 @@ datatype address = ExactPath of string * string | SourceSpan of int * int
 datatype location = Visit of {declaration : int, address : address, visit : int, kind : visit_kind}
                   | Before of int
                   | End
-datatype target = Saved of point
-                | Replay of {file : string, deps : string, locations : location list,
-                             placeholders : bool, statement : string option,
-                               origin : {action : string, attempt : string} option}
+type replay = {file : string, deps : string, locations : location list,
+               placeholders : bool, statement : string option,
+               origin : {action : string, attempt : string} option}
+datatype target = Saved of point | Replay of replay
 type blob = {input : HolbuildRunInputs.t, name : string}
 type t =
   {target : target, entry : string, arguments : string, modules : blob list,

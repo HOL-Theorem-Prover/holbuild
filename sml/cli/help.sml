@@ -27,6 +27,7 @@ fun show_global () = print
   \  plan --json [TARGET ...]     Print a machine-readable theory plan\n\
   \  run-theory --target THEORY  Execute one planned theory locally\n\
   \  run-script --context T     Execute a HOL script locally\n\
+  \  write-modules --list FILE  Write the theory modules a run-theory load lacked\n\
   \  execution-plan T:[KIND:]NAME Inspect proof-step execution plan\n\
   \  check SELECTOR ...          Check for cheats, oracles, axioms and hypotheses\n\
   \  call --request F --results F  Run a solver entry at a proof point\n\
@@ -285,7 +286,7 @@ fun command_text "build" =
     \Use --load-index FILE or --plan-deps FILE to seed missing planner tables.\n\
     \Use --first-changed-byte N to count only proof steps reaching past the edit.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
-    \Use --probe-point HANDLE --probe-script FILE to run a script at a saved point.\n\
+    \Use --call FILE --results-fd N to run a solver at places in a checked script.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-script" =
@@ -298,6 +299,14 @@ fun command_text "build" =
     \Run offline in the selected theory context using the local cache.\n\
     \Write JSON events on N and optionally read cache readiness and cancellation on M.\n\
     \Results go under .holbuild/run-output/PACKAGE/THEORY.\n\n\
+    \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
+  | command_text "write-modules" =
+    "Usage:\n\
+    \  holbuild [GLOBAL OPTIONS] --holdir PATH write-modules --list FILE --event-fd N\n\
+    \    [--trknl]\n\n\
+    \Run offline from the run-theory artifact root. Write theory modules named by the\n\
+    \list from its modules_need event to the local cache. One call writes a limited\n\
+    \number; later calls continue. The modules_written event names each new file.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "execution-plan" =
     "Usage:\n\
@@ -366,14 +375,19 @@ fun command_text "build" =
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "buildhol" =
     "Usage:\n\
-    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl] [--remote-only | --restore-only]\n\n\
+    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl] [--remote-only] [--archive-out FILE]\n\
+    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl] --restore-only [--archive FILE]\n\
+    \  holbuild [GLOBAL OPTIONS] buildhol [--trknl] --archive-id\n\n\
     \Build/reuse the declared HOL tree and print its path. Use --trknl to select\n\
     \the tracing kernel. A configured remote cache restores toolchains and\n\
     \publishes successful local builds automatically. A global -j N is passed to\n\
     \HOL's bin/build when the toolchain is built here. --remote-only prints\n\
     \the path to a ready toolchain in the local cache or exits 75.\n\
     \--restore-only reuses a ready toolchain or restores an archive from the\n\
-    \remote cache. It exits 75 if no usable archive is available.\n\n\
+    \remote cache. It exits 75 if no usable archive is available.\n\
+    \--archive-out writes the toolchain to FILE, and --restore-only --archive\n\
+    \restores it from there on a machine with the same cache path. --archive-id\n\
+    \prints the name of the archive this machine can use, without building.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "heap" =
     "Usage:\n\

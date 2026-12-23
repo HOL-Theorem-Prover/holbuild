@@ -351,7 +351,7 @@ fun build_theory_action cache_allowed policy tc root checkout checkpoint_root ba
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints {check_cancelled = fn () => (), check_inputs = fn () => ()}
+      run_theory_action_checkpoints (TheoryActions.checks_without_input_guard (fn () => ()))
         (fn () => ()) (fn _ => ()) NONE NONE NONE NONE cache_allowed policy tc root checkout checkpoint_root base_context NONE action
         {original_source = source_text, script_source = source_text, completion_checkout = SOME ("run-theory:" ^ root)} checkpoints
   in

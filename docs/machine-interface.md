@@ -22,7 +22,7 @@ fields you don't know.
 |---|---|
 | 0 | success |
 | 1 | a failure: a proof, the command line, the project, or an interrupt |
-| 75 | with `--remote-only` or `buildhol --restore-only`: something would have to be built here |
+| 75 | with `--remote-only` or `buildhol --restore-only`: something would have to be built here. With `buildhol --restore-only --archive`, only a refused archive: it is damaged, or made for another toolchain or machine |
 
 These commands differ:
 
@@ -140,6 +140,16 @@ that changed, which is quicker in a large project. The slice has expanded texts
 instead of positions, and so does the answer. An answer of type `fallback` means that
 a full plan is needed. `man holbuild` says what the slice must contain.
 
+An edit of a file that isn't in the earlier plan can be skipped, if that plan has
+`unplanned_edits` set to true. Then add `"planned": false` to the file's entry in
+`changes`. The answer is still a `fallback` without it, for a file that was added or
+deleted, and for manifests, configuration, files of generators, links and anything
+under `.holbuild` or HOLDIR. The field is false when a dependency could read files of
+your project, for example one that you replaced with a local path.
+
+A file that couldn't be read for the earlier plan counts as added, and one that can't
+be read now as deleted.
+
 If the edit changes dependencies, the `reason` is `dependency_facts_changed`. Run the
 command again from the root of the snapshot. Give it the tables that the earlier plan
 wrote as `--base-load-index` and `--base-plan-deps`, and add `--plan-deps-delta-out`.
@@ -177,9 +187,10 @@ Events have a `type`:
 | `proof_failure`, `point_ready` | from a scan, as in a build |
 | `outline_ready` | the theory can be loaded by its children before its proofs are checked |
 | `abandoned` | it was cancelled, or was started before its parents were ready and can't go on; `why` says which |
-| `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs |
+| `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs. In `timings`, `rstmodrejn` counts the saved states refused for a missing or changed theory module |
 | `cone_index` | the index asked for with `--write-cone-index` is ready |
-| `module_need`, `module_written`, `tool_cache_need`, `tool_cache_written` | files that you can keep elsewhere |
+| `modules_need` | [theory modules](#sharing-theory-modules) that the cache lacks |
+| `tool_cache_need`, `tool_cache_written` | files that you can keep elsewhere |
 
 **Wait for `outputs` before using the theory.** A passing `verdict` can still be
 followed by `failed`.
@@ -194,8 +205,12 @@ A `verdict` has:
 | `detail` | a message |
 | `proof_failure` | the failed proof, with the fields above; texts over 256 KiB are cut |
 | `probe_points` | [handles](#probe-points) |
-| `resume_kind` | where it started: `deps`, `failed_prefix`, `context` or `probe` |
+| `proof_source` | `file` and `deps`, which name the checked script in a [call](#calls-without-a-saved-state); null without `--probes-may-follow` |
+| `resume_kind` | where it started: `deps`, `failed_prefix` or `context` |
 | `hol_started_at_ms`, `hol_start_ms`, `replay_ms`, `proof_exec_us`, `required_steps_ms`, `timings` | times; null if HOL didn't run |
+| `run_id` | identifier of the recorded proof-executions block in the log, when one exists |
+| `execution_rows` | the corresponding step timing rows, with `--session-checkpoints` and a `run_id` |
+| `toolchain_exact` | the exact HOL toolchain used for the recorded execution, with `--session-checkpoints` and a `run_id` |
 
 `outputs` has `input_key`, `manifest_sha256`, `cutoff` with the digests of the outputs,
 `wall_ms`, `export_ms` and `peak_rss_mb`. `failed` has `kind`, `detail`, `missing` and
@@ -234,15 +249,33 @@ run can pass the receipt's path in `--cone-index PATH` to reuse it.
   If they don't fit, the script runs from the start.
 - `--first-changed-byte N` says where the edit begins. `required_steps_ms` then counts
   the steps after it. An offset beyond the end is refused.
-- `--probe-point HANDLE --probe-script FILE` runs a script in a saved proof state.
-  Its output goes to standard error, and the verdict names the state in
-  `restored_probe_point`. If the state no longer fits, the status is 4 and the script
-  doesn't run. Give the same `--tool-cache-dir` and `--scratch-input`
-  as before.
+- `--call FILE --results-fd N` runs a [solver](#calls-without-a-saved-state) at places
+  in the script instead of checking it.
 
 With `--control-fd`, you can also send lines to a run, for example `{"type":"cancel"}`.
 `run-script` runs a script in a theory's context and has its own events. `man holbuild`
 describes both.
+
+### Sharing theory modules
+
+HOL loads a theory faster from a module, a ready-made file in the cache. `run-theory`
+reads modules and writes none. If some are missing when it's about to load the
+theory's parents, it sends one `modules_need` event and goes on without them. The event
+has the cache's module `store`, the `key` and `name` of each missing module, the run's
+`holdir` and a `list` file. It may leave out a theory that is reached only through a
+library.
+
+After the run, write them in the same directory:
+
+```sh
+holbuild --holdir PATH write-modules --list FILE --event-fd 3 3> modules.jsonl
+```
+
+A `modules_written` event names each new file and its key. One call writes up to a
+limit. Keep the directory and HOL until it ends: if a file it needs is gone, it may
+write nothing, and the exit status is still 0. A key means the same module on every
+machine with exactly the same HOL at the same path, so you can copy the files between
+them.
 
 ## Probe points
 
@@ -384,6 +417,7 @@ The results file is a sequence of frames. Each is a line `TAG LENGTH`, then exac
 | `stale` | the theory was checked again since the scan |
 | `refused NAME` | a theorem before the point failed |
 | `failed WHY` | the function raised an exception, or HOL ended |
+| `fallback KIND WHY` | only from `run-theory`: saved states aren't enough, see [below](#calls-without-a-saved-state) |
 
 If you stop a call, it still writes what it has, for up to two seconds, and the status.
 A second call that uses the same results file fails.
@@ -404,6 +438,36 @@ These options work only for local calls:
   `run-theory --session-checkpoints DIR` saved it.
 - The global option `--holdir PATH` names a toolchain that is ready in the local cache.
   The call then needs no project. Add `--trknl` if that toolchain traces proofs.
+
+### Calls without a saved state
+
+`run-theory` can run a call at places that a checked script has no saved state for. It
+needs no project, build record or cache entry of the build:
+
+```sh
+holbuild run-theory --descriptor FILE --holdir PATH --session-checkpoints DIR \
+  --cone-index-dir CONES --deps-output-key KEY --call request.txt --results-fd 3
+```
+
+The descriptor must come from a plan with `--probes-may-follow`. The request names places
+with `location`, and has no `action` or `attempt`. Its `file` and `deps`, and
+`checked-file` and `checked-deps`, are those of `proof_source` in the verdict of the run
+that checked the script. Give the same `--tool-cache-dir` and `--scratch-input` as in that
+run, and the same environment: a saved state keeps what the script has read from it. The
+call saves no states on the way.
+
+With `--deps-output-key` or `--cone-index`, the run has only the script and its declared
+inputs. If that isn't enough, it writes no results, and the status is `fallback` with
+what is missing:
+
+| `KIND` | Missing |
+|---|---|
+| `cone` | the index of the dependencies, or it doesn't fit, or a parent theory has changed |
+| `state` | a saved state to start from |
+| `replay` | possibly a dependency's file: HOL ended or failed before it reached the place, or a `load` found no file, even if the script handled that |
+
+Then make the same call with `--plan-deps-key KEY` instead, which restores the
+dependencies from the cache.
 
 ## Command records
 

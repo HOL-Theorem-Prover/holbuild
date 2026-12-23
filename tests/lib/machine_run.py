@@ -8,9 +8,9 @@ def timed_out(_signum, _frame):
     raise TimeoutError("run-theory did not finish")
 
 
-def stream_run(command, *, react=None, early=(), on_start=None, env=None, cwd=None):
+def stream_run(command, *, control=False, react=None, early=(), on_start=None, env=None, cwd=None):
     with tempfile.TemporaryFile(mode="w+") as diagnostics:
-        controlled = react is not None or bool(early) or on_start is not None
+        controlled = control or react is not None or bool(early) or on_start is not None
         command = list(command)
         if controlled:
             command.extend(("--control-fd", "0"))

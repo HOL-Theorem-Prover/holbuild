@@ -83,7 +83,15 @@ Ancestors
 
 Theorem a_thm = ATheory.a_def
 SML
-expect_build_failure unknown_theory ATheory "unknown theory missingTheory in cycles:src/AScript.sml"
+status=0
+(cd "$tmpdir/unknown_theory" && "$HOLBUILD_BIN" plan --json ATheory) \
+  > "$tmpdir/unknown_theory.json" 2> "$tmpdir/unknown_theory.log" || status=$?
+if [[ $status != 4 || -s "$tmpdir/unknown_theory.json" ]]; then
+  echo "expected plan to reject the unknown theory with exit 4, got $status" >&2
+  cat "$tmpdir/unknown_theory.log" >&2
+  exit 1
+fi
+require_grep "unknown theory missingTheory in cycles:src/AScript.sml" "$tmpdir/unknown_theory.log"
 
 make_project unsupported_use
 cat > "$tmpdir/unsupported_use/src/A.sml" <<'SML'

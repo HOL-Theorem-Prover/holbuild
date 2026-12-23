@@ -1763,7 +1763,7 @@ fun finish_edit_failure wait uncaught =
           fun acknowledge () =
             (Option.app print_failure_exception uncaught;
              HolbuildCheckpointSaveRuntime.write_text_atomically (path ^ ".parents")
-               (String.concat (map (fn thy => thy ^ " " ^ Theory.hash thy ^ "\n") (Theory.parents "-")));
+               (String.concat (map (fn thy => thy ^ "\n") (HolbuildProbePoints.failure_parents ())));
              add_hol_phase "holscriptend" (Time.toMilliseconds (Time.now ()));
              prepared ();
              if wait then wait_failure_ready NONE path else true)
