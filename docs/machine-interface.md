@@ -133,6 +133,44 @@ go through its rows:
 3. Join the fields of the row, the first included, with byte `0x01`, and add a
    newline.
 
+### When theories write files that others read
+
+Planning runs no theories, so `plan --json` refuses a target if a theory in the plan
+writes SML sources, or a file that another one [reads](manifest.md#files-a-script-writes).
+With `--generated-inputs` it plans from the generated files that are there, for a
+program that runs those theories itself and then plans again. Give the option to
+`run-theory` and `run-script` too, so that they leave these files as they are.
+
+The plan then has two more fields:
+
+- `generators` has a row for each theory that writes such files. `outputs` gives the
+  `declaration` and `path` of each file, and `waits` names the other generators whose
+  files it, or a theory it depends on, may read. Texts are positions in `strings`.
+- `complete` is false if a file that a theory declares it reads hasn't been written
+  yet. The plan then covers only the generators that don't depend on such a file, and
+  their dependencies, and `--base-slice` can't start from it. If there are none,
+  planning fails.
+
+Run the generators whose `waits` are all settled, meaning their files won't change any
+more, then plan again:
+
+- A generator named in `waits` but missing from the plan isn't settled.
+- `waits` goes by the names in a script, so generators can seem to wait for each other.
+  When each of them does, run them all.
+- Generators can keep changing each other's files, so limit the rounds.
+- `complete` doesn't cover SML sources. Check that every file in `outputs` exists.
+
+Read a generated file by its declared name. Once the file is written, planning fails if
+it reads it under another name, through a symbolic link for example. Before that, planning
+doesn't see it under such a name: it reports a named file as missing, and `generators`
+leaves out the theory that writes a file a directory or glob would find. `run-theory`
+gives a theory only the files that its plan found, so its result fits its input key.
+
+`check` replaces a generated file that differs from what its theory writes.
+`--keep-generated FILE=KEY` keeps an edited one while `KEY` is still the theory's input
+key. A fresh `check` can fail when generators read each other's files or a theory names
+a file that isn't there yet: build the theories that write them first.
+
 ### After an edit
 
 `plan --json --base-slice FILE` plans again from part of an earlier plan and the files
@@ -223,6 +261,9 @@ A `verdict` has:
 - `--session-checkpoints DIR` keeps states in `DIR` for the next run. After a failure,
   wait for `failed` before you start it, because states may still be written after the
   `verdict`.
+  A run resumes only from states made with the same `--tool-cache-dir` and
+  `--scratch-input`. A run with `--no-checkpoint-saves`, and without `--probes-may-follow`
+  or `--scan-failures`, resumes only from states made with neither, whatever it has itself.
 - `--probes-may-follow` keeps the states of failed steps and puts their handles in the
   verdict.
 - `--edit-base-sha SHA256` names the script you ran last, to resume from its states.

@@ -64,6 +64,11 @@ def decode_plan(plan):
         expand(index, ("key",))
         for field in ("modules", "owners"):
             index[field] = [[strings[name], strings[row]] for name, row in index[field]]
+    for generator in plan.get("generators", []):
+        expand(generator, ("theory",))
+        for output in generator["outputs"]:
+            expand(output, ("declaration", "path"))
+        generator["waits"] = [strings[name] for name in generator["waits"]]
     return plan
 
 
@@ -163,7 +168,7 @@ def slice_for(base, changes, sources=()):
                 if guard["path"] in changed or guard["reason"] == "source_alias_changed"],
         entry_sources=[row for row in base["entry_sources"] if row["file"]["path"] in changed],
         split_libraries=base["split_libraries"], sources=list(sources),
-        **({"roots": base["roots"]} if "roots" in base else {}),
+        **{name: base[name] for name in ("roots", "generators") if name in base},
     )
 
 
