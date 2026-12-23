@@ -178,13 +178,16 @@ class CallNotifications:
             if waiter.kind == "ordinary":
                 waiter.wake()
 
-    def cancel_expiry(self, call_id: UUID) -> None:
+    def _cancel_expiry(self, call_id: UUID) -> None:
         if (timer := self._expiry.pop(call_id, None)) is not None:
             timer.cancel()
 
-    def _expire(self, call_id: UUID) -> None:
-        self._expiry.pop(call_id, None)
-        self._wake_ordinary()
+    def _expire(self, ready: ReadyCall) -> None:
+        self._expiry.pop(ready.call_id, None)
+        if ready.hold_until is None:
+            self._dispatch(_Wake(ready))
+        else:
+            self._wake_ordinary()
 
     def _compatible(self, waiter: CallWaiter, wake: _Wake) -> bool:
         if not waiter.accepts(wake) or not self._placement.worker_available(waiter.host, waiter.worker, waiter.kind):
@@ -216,20 +219,24 @@ class CallNotifications:
         )
         if waiter is not None:
             waiter.wake(wake)
-        elif ready.call_id in self._expiry and self._placement.proof_locally_released(ready.host):
+        elif (
+            ready.hold_until is not None
+            and ready.call_id in self._expiry
+            and self._placement.proof_locally_released(ready.host)
+        ):
             self._wake_ordinary()
 
     def _received_ready(self, payload: str) -> None:
         if payload:
             ready = ReadyCall.model_validate_json(payload)
-            if ready.hold_until is not None:
-                self.cancel_expiry(ready.call_id)
-                delay = max(0.0, (ready.hold_until - self._placement.clock()).total_seconds())
-                self._expiry[ready.call_id] = asyncio.get_running_loop().call_later(
-                    delay,
-                    self._expire,
-                    ready.call_id,
+            if not ready.edit:
+                self._cancel_expiry(ready.call_id)
+                delay = (
+                    LOCALITY_HOLD_SECONDS
+                    if ready.hold_until is None
+                    else max(0.0, (ready.hold_until - self._placement.clock()).total_seconds())
                 )
+                self._expiry[ready.call_id] = asyncio.get_running_loop().call_later(delay, self._expire, ready)
             self._dispatch(_Wake(ready))
         else:
             self._wake_ready()
@@ -263,6 +270,10 @@ class CallNotifications:
             await conn.add_listener(
                 q.READY_CHANNEL,
                 lambda _c, _pid, _ch, payload: self._received_ready(cast(str, payload)),
+            )
+            await conn.add_listener(
+                q.GRANT_CHANNEL,
+                lambda _c, _pid, _ch, payload: self._cancel_expiry(UUID(cast(str, payload))),
             )
             await conn.execute(str(q.LISTENER_READY.compile(compile_kwargs={"literal_binds": True})))
             self._wake_ready()

@@ -34,6 +34,7 @@ __all__ = [
     "EDIT_METRICS",
     "END_EDIT_BUILD",
     "FRAME_CURSOR",
+    "GRANT_CHANNEL",
     "LAST_CLAIM",
     "LEASE_END",
     "LEASE_CURRENT",
@@ -69,6 +70,7 @@ ACTIVE = r.CALL_BATCH_MARK
 COLLECTED = "call-collected"
 CHANNEL = "holbuild_call_results"
 READY_CHANNEL = "holbuild_call_ready"
+GRANT_CHANNEL = "holbuild_call_granted"
 PAGE_SIZE = 16
 TIER = "standard"
 
@@ -575,7 +577,7 @@ LAST_CLAIM = (
 PROOF_CLAIM = LAST_CLAIM.values(
     attempts=r.action_attempts + 1,
     worker=sa.bindparam("worker", type_=r.string),
-)
+).returning(sa.func.pg_notify(sa.literal(GRANT_CHANNEL), sa.cast(_id, r.string)))
 _held = (r.lease_batch == _id, r.lease_token == _token, r.lease_expiry > sa.func.statement_timestamp())
 LEASE_CURRENT = sa.select(r.lease_token).where(*_held).with_for_update()
 LEASE_END = r.leases.delete().where(*_held).returning(r.lease_token)

@@ -588,8 +588,6 @@ class CallCoordinator:
         except BaseException:
             self._rollback_grant(token)
             raise
-        if claim is not None:
-            self._notifications.cancel_expiry(call_id)
         pending = self._hosts.pending.pop(token, None)
         if claim is None or pending is None:
             timer.candidate_skipped()

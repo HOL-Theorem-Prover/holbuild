@@ -1699,6 +1699,35 @@ async def test_edit_ready_wake_passes_to_reconnecting_worker(coordinator: Coordi
             listener.cancel()
 
 
+async def test_pinned_probe_retries_its_target_after_a_missed_wake(coordinator: Coordinator) -> None:
+    ready = ReadyCall(host="saver", call_id=uuid4(), edit=False)
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(coordinator.calls.listen())
+        try:
+            await notify_backend(coordinator)
+            with (
+                coordinator.calls.waiting(
+                    make_host_report("saver"), "target", "check", accept_edits=False, accept_goal_differences=False
+                ) as target,
+                coordinator.calls.waiting(
+                    make_host_report("elsewhere"),
+                    "foreign",
+                    "ordinary",
+                    accept_edits=False,
+                    accept_goal_differences=False,
+                ) as foreign,
+            ):
+                async with coordinator.engine.begin() as conn:
+                    await conn.execute(call_queries.NOTIFY_READY, {"payload": ready.model_dump_json()})
+                await asyncio.wait_for(target.future, timeout=2)
+                target.begin_scan()
+                target.finish_scan(None)
+                await asyncio.wait_for(target.future, timeout=2)
+                assert not foreign.future.done()
+        finally:
+            listener.cancel()
+
+
 async def test_edit_ready_prefers_parked_waiter_over_scanning_waiter(coordinator: Coordinator) -> None:
     first_edit = ReadyCall(host="saver", call_id=uuid4(), goal_differences=False)
     second_edit = ReadyCall(host="saver", call_id=uuid4(), goal_differences=False)
@@ -2754,6 +2783,34 @@ async def test_saver_new_claim_within_hold_beats_parked_foreign_worker(http, poi
             listener.cancel()
             if foreign is not None:
                 foreign.cancel()
+
+
+async def test_direct_grant_cancels_expiry_on_receiving_replica(http, point, coordinator: Coordinator) -> None:
+    receiver = Coordinator(coordinator.engine, coordinator.cache, coordinator.settings)
+    receiver.clock = lambda: datetime.now(UTC) - timedelta(seconds=1)
+    async with asyncio.TaskGroup() as tasks:
+        listener = tasks.create_task(receiver.calls.listen())
+        try:
+            await notify_backend(receiver)
+            with (
+                receiver.calls.waiting(
+                    make_host_report("saver"), "target", "ordinary", accept_edits=False, accept_goal_differences=False
+                ) as target,
+                receiver.calls.waiting(
+                    make_host_report("elsewhere"),
+                    "foreign",
+                    "ordinary",
+                    accept_edits=False,
+                    accept_goal_differences=False,
+                ) as foreign,
+            ):
+                call_id = await start_call(http, point.request("late-notify-grant"))
+                await take_call(http, call_id)
+                await asyncio.wait_for(target.future, timeout=2)
+                done, _ = await asyncio.wait((foreign.future,), timeout=2)
+                assert not done
+        finally:
+            listener.cancel()
 
 
 async def test_give_back_after_hold_expires_wakes_foreign_worker(http, point, coordinator: Coordinator) -> None:
