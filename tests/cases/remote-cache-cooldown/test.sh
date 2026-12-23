@@ -134,6 +134,12 @@ val _ = assert "probe recovers after exception" (send missing = SOME missing);
 
 val _ = List.tabulate (3, fn _ => send failed);
 val _ = advance 60;
+val _ = ((ignore (HolbuildRemoteCache.send "GET" "stub" "" (fn () => raise Thread.Interrupt));
+          raise Fail "interrupt was lost") handle Thread.Interrupt => ());
+val _ = assert "a cancelled probe leaves recovery available" (send missing = SOME missing);
+
+val _ = List.tabulate (3, fn _ => send failed);
+val _ = advance 60;
 val absent = OS.FileSys.tmpName ();
 val _ = HolbuildFileUtil.remove_file absent;
 val _ = assert "a PUT without an input file fails locally"
@@ -150,7 +156,7 @@ for transport in libcurl curl; do
     exit 1
   }
   require_grep 'remote cache cooldown passed' "$tmpdir/test.log"
-  [[ $(grep -c 'remote cache disabled for 60 seconds after 3 requests in a row failed' "$tmpdir/test.log") == 4 ]]
+  [[ $(grep -c 'remote cache disabled for 60 seconds after 3 requests in a row failed' "$tmpdir/test.log") == 5 ]]
   [[ $(grep -c 'remote cache disabled for 60 seconds after a recovery probe failed' "$tmpdir/test.log") == 2 ]]
-  [[ $(grep -c 'remote cache available again' "$tmpdir/test.log") == 4 ]]
+  [[ $(grep -c 'remote cache available again' "$tmpdir/test.log") == 5 ]]
 done

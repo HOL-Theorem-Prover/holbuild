@@ -546,6 +546,8 @@ fun probe_all probe urls =
     start slots;
     work ();
     with_mutex mutex wait;
+    (* A cancelled probe is recorded above as a failure. *)
+    Option.app HolbuildProcessGroup.require_uncancelled (HolbuildProcessGroup.current_cancellation_token ());
     Array.foldr (op ::) [] results
   end
 
@@ -661,6 +663,7 @@ fun send_result transport method url request =
                         else ()
           val (answered_url, result) = request ()
             handle RequestStopped => (finish NONE; raise Unavailable "cache request stopped")
+                 | Thread.Interrupt => (finish NONE; raise Thread.Interrupt)
                  | e =>
               (finish (if probe then SOME (HolbuildHttp.Failed (General.exnMessage e)) else NONE);
                raise e)
@@ -769,7 +772,8 @@ fun curl_get_urls_by active get usable {urls, dst, timeout} =
       | SOME (_, HolbuildHttp.Response 404) => HolbuildCacheBackend.Miss
       | SOME (url, HolbuildHttp.Response code) =>
           HolbuildCacheBackend.Corrupt ("HTTP " ^ Int.toString code ^ " from " ^ redact_userinfo url))
-  handle e as Unavailable _ => raise e
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | e as Unavailable _ => raise e
        | e => (HolbuildCacheBackend.Corrupt (General.exnMessage e))
 
 fun curl_get_urls_using usable {urls, dst} =
@@ -965,7 +969,7 @@ fun metadata_text manifest blobs =
      map (fn {sha256, size} => "blob " ^ sha256 ^ " " ^ size) blobs @
      [manifest_marker ^ manifest])
 
-(* If a GET sees only unusable replicas, revalidate once in case the origin has a newer manifest. *)
+(* If a GET sees only unusable or unreadable replicas, revalidate once in case the origin has a newer manifest. *)
 fun fetch_action_using usable cache key =
   let
     val _ = Stats.manifest_read key
@@ -974,14 +978,12 @@ fun fetch_action_using usable cache key =
     val passed_over = ref false
     val parsed = ref NONE
     fun usable_body path =
-      (parsed := NONE;
-       (let
-          val action = metadata_manifest (File.read_text path)
-          val _ = parsed := SOME action
-        in
-          if usable (#manifest action) then true
-          else (passed_over := true; false)
-        end handle _ => true))
+      let val action = metadata_manifest (File.read_text path)
+      in
+        if usable (#manifest action) then (parsed := SOME action; true)
+        else (passed_over := true; false)
+      end
+      handle Error _ => (passed_over := true; false)
     val get = action_get ()
     fun again () = !passed_over andalso not (reads_revalidate ())
     fun revalidated () = Stats.retry (fn () => revalidating (fn () => fetch_action_using usable cache key))
@@ -996,7 +998,8 @@ fun fetch_action_using usable cache key =
       | HolbuildCacheBackend.Corrupt message =>
           if again () then revalidated () else (warn_restore_once message; NONE)
   end
-  handle e as Unavailable _ => raise e
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | e as Unavailable _ => raise e
        | _ => NONE
 
 fun remember_action cache {blobs, manifest} =
@@ -1027,7 +1030,8 @@ fun probe_action cache key =
   in
     File.remove_file tmp; result
   end
-  handle e as Unavailable _ => raise e
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | e as Unavailable _ => raise e
        | _ => ActionUnreadable
 
 fun action_metadata cache key text =
@@ -1261,7 +1265,8 @@ fun fetch_cas_blob active get cache {hash, dst, timeout, size} =
      | result as HolbuildCacheBackend.Corrupt message =>
          (Option.app (fn _ => warn_restore_once message) size; result)
      | other => other)
-  handle e as Unavailable _ => raise e
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | e as Unavailable _ => raise e
        | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
 
 fun fetch_blob_using active cache {hash, dst} =
