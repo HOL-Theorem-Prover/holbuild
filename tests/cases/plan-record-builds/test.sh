@@ -364,6 +364,31 @@ outputs = ["generated.txt"]'
   done
 }
 
+unreadable_plan_input() {
+  # Root can read these paths regardless of their mode bits.
+  if [[ $EUID == 0 ]]; then return; fi
+  local p=$tmpdir/unreadable-input
+  make_project "$p" '
+[actions.ATheory]
+extra_inputs = ["data/input.txt"]'
+  mkdir "$p/data"
+  echo input > "$p/data/input.txt"
+
+  local blocked status
+  for blocked in "$p/data/input.txt" "$p/data"; do
+    chmod 000 "$blocked"
+    status=0
+    (cd "$p" && "$HOLBUILD_BIN" plan --json ATheory) \
+      > "$tmpdir/unreadable.json" 2> "$tmpdir/unreadable.log" || status=$?
+    chmod u+rwX "$blocked"
+    if [[ $status != 1 || -s "$tmpdir/unreadable.json" ]]; then
+      cat "$tmpdir/unreadable.log" >&2
+      fail "expected plan to exit 1 when it cannot read $blocked, got $status"
+    fi
+    require_grep 'data/input.txt' "$tmpdir/unreadable.log"
+  done
+}
+
 machine_plans_do_not_save_records() {
   local p=$tmpdir/machine mode
   make_project "$p" ""
@@ -393,6 +418,7 @@ machine_plans_do_not_save_records() {
   expect_build "from record" "$p" "$tmpdir/machine-local-next.log" --dry-run ATheory
 }
 
+unreadable_plan_input
 machine_plans_do_not_save_records
 cache_miss_and_force
 dry_run_then_build

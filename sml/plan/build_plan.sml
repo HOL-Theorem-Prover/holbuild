@@ -1096,10 +1096,19 @@ fun kind_name source = HolbuildSourceIndex.kind_string (#kind source)
 
 val readable = HolbuildFileUtil.readable
 
+fun unavailable_extra_input path =
+  let
+    val exists = HolbuildFileUtil.entry_exists true path
+      handle OS.SysErr (msg, _) => raise Error msg
+  in
+    if exists then raise Error ("cannot read extra dependency: " ^ path)
+    else raise HolbuildProject.Error ("extra dependency not found: " ^ path)
+  end
+
 fun file_hash path =
   if readable path then (HolbuildFileUtil.hash_regular path
                          handle IO.Io {cause, ...} => raise Error (General.exnMessage cause))
-  else raise HolbuildProject.Error ("extra dependency not found: " ^ path)
+  else unavailable_extra_input path
 
 val is_dir = HolbuildFileUtil.is_dir
 
@@ -1167,7 +1176,7 @@ fun expand_extra_dep_walk base decl : input_expansion =
     in
       if is_dir abs then walked_files_under abs decl
       else if readable abs then {files = [(decl, abs)], dirs = []}
-      else raise HolbuildProject.Error ("extra dependency not found: " ^ abs)
+      else unavailable_extra_input abs
     end
 
 fun expand_extra_dep base decl = #files (expand_extra_dep_walk base decl)
