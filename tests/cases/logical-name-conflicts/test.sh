@@ -82,7 +82,15 @@ val _ = export_theory();
 SML
 dep_rev=$(init_git_repo "$tmpdir/dep_theory")
 write_root_with_dep "$tmpdir/duplicate_theory" "$tmpdir/dep_theory" "$dep_rev"
-expect_dry_run_failure duplicate_theory "duplicate logical name FooTheory"
+status=0
+(cd "$tmpdir/duplicate_theory" && "$HOLBUILD_BIN" plan --json FooTheory) \
+  > "$tmpdir/duplicate_theory.json" 2> "$tmpdir/duplicate_theory.log" || status=$?
+if [[ $status != 4 || -s "$tmpdir/duplicate_theory.json" ]]; then
+  echo "expected plan to reject the duplicate theory name with exit 4, got $status" >&2
+  cat "$tmpdir/duplicate_theory.log" >&2
+  exit 1
+fi
+require_grep "duplicate logical name FooTheory" "$tmpdir/duplicate_theory.log"
 
 # A selected root must not change the key order of same-package signature and
 # implementation dependencies that are also selected by an umbrella root.

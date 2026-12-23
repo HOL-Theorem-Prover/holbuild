@@ -140,5 +140,46 @@ val _ = assert "mutation left the preparation's process group" same_group;
 val _ = assert "mutation did not hold the lock" held;
 val _ = assert "mutation failed" (OS.Process.isSuccess (#status result));
 val _ = assert "completed mutation did not release the lock" (mutation_available ());
+fun ends script = Posix.Process.fromStatus (G.run_shell script);
+val _ = assert "success was lost" (OS.Process.isSuccess (G.run_shell "exit 0"));
+val _ = assert "an exit code was lost" (ends "exit 3" = Posix.Process.W_EXITSTATUS 0w3);
+val _ = assert "a signal was lost" (ends "kill -KILL $$" = Posix.Process.W_SIGNALED Posix.Signal.kill);
+val _ = assert "a child waited for input"
+  (#output (finish "input" (start (fn () => G.run_shell_output "read line || printf end"))) = "end");
+val _ = assert "a second reap gave another status"
+  (G.run_shell_process NONE NONE "exit 3" (fn (_, reap) => (ignore (reap ()); Posix.Process.fromStatus (reap ())))
+   = Posix.Process.W_EXITSTATUS 0w3);
+
+(* The leader is killed while its helper keeps the output open, so the reader
+   still blocks when the leader is reaped. *)
+val (ended, reader) = finish "reap" (start (fn () =>
+  G.run_shell_process NONE NONE (helper "blocked") (fn (process, reap) =>
+    let val reader = start (fn () => TextIO.inputAll (G.output_of process))
+    in
+      ready "blocked";
+      G.kill_child Posix.Signal.kill process;
+      (Posix.Process.fromStatus (reap ()), reader)
+    end)));
+val _ = assert "a blocked reader changed the status" (ended = Posix.Process.W_SIGNALED Posix.Signal.kill);
+val _ = assert "a blocked reader lost its output" (finish "blocked reader" reader = "helper-ready");
+val _ = stopped "blocked";
+
+(* Takes every free descriptor while RUN runs. *)
+fun without_descriptors run =
+  let
+    fun take fds = take (Posix.IO.dup Posix.FileSys.stdin :: fds) handle OS.SysErr _ => fds
+    val taken = take []
+    fun release () = List.app Posix.IO.close taken
+  in (run () before release ()) handle e => (release (); raise e) end;
+val _ = assert "a reap without a free descriptor lost the status"
+  (G.run_shell_process NONE NONE "exit 3" (fn (process, reap) =>
+     (ignore (TextIO.inputAll (G.output_of process));
+      Posix.Process.fromStatus (without_descriptors reap))) = Posix.Process.W_EXITSTATUS 0w3);
+val _ = assert "a reap without a free descriptor left the child"
+  ((ignore (Posix.Process.waitpid_nh (Posix.Process.W_ANY_CHILD, [])); false)
+   handle OS.SysErr (_, error) => error = SOME Posix.Error.child);
+val _ = assert "a start without a free descriptor was not reported"
+  ((ignore (without_descriptors (fn () => G.run_shell "exit 0")); false)
+   handle OS.SysErr (message, _) => String.isPrefix "failed to start " message);
 val _ = print "process-group cancellation tests passed\n";
 val _ = OS.Process.exit OS.Process.success;

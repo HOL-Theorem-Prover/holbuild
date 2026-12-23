@@ -200,6 +200,21 @@ fun module_file_has_id (id, path) =
       SOME found => found = id
     | NONE => Storage.file_exists path
 
+(* The id and SHA-256 of a module file in one of the module stores, through its stamp. *)
+fun stored_module path =
+  let val {dir, file} = Path.splitDirFile path
+  in
+    if Path.dir dir = Base.module_stores () andalso heap_module_name file then
+      Option.map #2 (HolbuildModuleVerification.inspect_with_stamp
+        {store = dir, read_id = HolbuildModuleVerification.read_id, read_sha256 = HolbuildHash.file_sha256} file)
+    else NONE
+  end
+
+fun module_sha256 path =
+  case stored_module path of
+      SOME {sha256, ...} => sha256
+    | NONE => HolbuildHash.file_sha256 path
+
 fun module_id_hex id =
   String.concat (map (fn c => StringCvt.padLeft #"0" 2 (Int.fmt StringCvt.HEX (ord c))) (explode id))
 
@@ -379,18 +394,18 @@ fun store_checked_contexts store family publish source {restored, deps_heap}
   let
     val paths = ref (Binarymap.mkDict String.compare)
     val module_hashes = ref (Binarymap.mkDict String.compare)
-    fun digest cache on_miss path =
+    fun remember cache digest path =
       case Binarymap.peek (!cache, path) of
           SOME sha => sha
         | NONE =>
             let
-              val sha = HolbuildHash.file_sha256 path
-              val _ = on_miss sha
+              val sha = digest path
               val _ = cache := Binarymap.insert (!cache, path, sha)
             in sha end
-    fun module_digest path = digest module_hashes ignore path
-    fun keep path =
-      digest paths (fn sha => store_put store family {sha = sha, src = path, save = false}) path
+    val module_digest = remember module_hashes module_sha256
+    val keep = remember paths (fn path =>
+      let val sha = HolbuildHash.file_sha256 path
+      in store_put store family {sha = sha, src = path, save = false}; sha end)
     val contexts = List.filter (fn {path, ...} => Storage.checkpoint_exists path) contexts
     val deps_heap = if null contexts then NONE else Option.map FS.fullPath deps_heap
     fun chain_files name ((path, stored) :: rest) =
@@ -594,7 +609,7 @@ fun publish_probe_point store family publish_chain before_install {restored, dep
           Redblackset.listItems
             (Redblackset.addList (Redblackset.empty String.compare,
                map (fn {id, digest, file} => String.concatWith " " ["module", id, digest, file])
-                   (referenced_modules HolbuildHash.file_sha256 chain)))
+                   (referenced_modules module_sha256 chain)))
       in (map (fn sha => "state " ^ sha) shas @ modules @ metadata, role) end
   in
     (* A generation, once recorded, names its states for good: a handle already
@@ -1174,7 +1189,7 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_scr
     (* Extra inputs go in first, so holbuild's own files overwrite any
        input staged at the same path. *)
     List.app stage_input (#inputs action);
-    Base.write_child_policy_with {module_cache = not speculative orelse !Base.speculative_module_cache orelse HolbuildActionSandbox.active ()} tc
+    Base.write_child_policy_with {module_cache = not speculative orelse Base.reads_module_store ()} tc
       (Path.concat(stage, "holbuild-child-policy.sml"));
     Base.write_theory_script_start scan edit_parents time_declarations record_script_error
       (Path.concat(stage, Base.script_start_file)) (#source_file action);
@@ -1219,7 +1234,8 @@ val fresh_preload_fill_tag : (unit -> unit) option Universal.tag = Universal.tag
 
 (* The preload offers its heap before running the script. Only the captured
    heap can be published as this action's own. *)
-val capture_deps_heap = ref false
+datatype heap_capture = NoCapture | CaptureHeap | CaptureHeapAndModules
+val capture_deps_heap = ref NoCapture
 val captured_deps_heap = ref (NONE : string option)
 
 (* Set when a preload requests capture, even if capture fails. *)
@@ -1284,10 +1300,10 @@ fun test_pause var =
 
 (* Runs F, the theory child's run, taking the deps heap when the preload
    asks (write_preload): its SHA-256, if it is a plain file, goes in
-   captured_deps_heap, its modules in STORE in captured_heap_modules, and
-   removing the request lets the child go on.  Only the first request
+   captured_deps_heap, its modules in LINK_MODULES's store, if any, in
+   captured_heap_modules, and removing the request lets the child go on.  Only the first request
    counts: script code could write the next. *)
-fun with_deps_heap_capture store deps_loaded f =
+fun with_deps_heap_capture link_modules deps_loaded f =
   let
     val request = Base.deps_heap_capture_request deps_loaded
     val mutex = Mutex.mutex ()
@@ -1298,7 +1314,7 @@ fun with_deps_heap_capture store deps_loaded f =
     fun heap_sha () =
       if plain_file deps_loaded then SOME (HolbuildHash.file_sha256 deps_loaded) else NONE
       handle e => (Base.warn ("could not hash the deps-loaded heap: " ^ General.exnMessage e); NONE)
-    fun snapshot () =
+    fun snapshot store =
       snapshot_heap_modules store deps_loaded
       handle e => (Base.warn ("could not link the deps-loaded heap's theory modules: " ^ General.exnMessage e); NONE)
     val refused = Base.deps_heap_refused_modules deps_loaded
@@ -1319,11 +1335,12 @@ fun with_deps_heap_capture store deps_loaded f =
           Base.warn "not sharing the deps-loaded heap: it requires a theory module HOL refused"
         else
           (captured_deps_heap := heap_sha ();
-           if Option.isSome (!captured_deps_heap) then
-             (captured_heap_modules := snapshot ();
-              if Option.isSome (!captured_heap_modules) then ()
-              else captured_deps_heap := NONE)
-           else ()))
+           case (!captured_deps_heap, link_modules) of
+               (SOME _, SOME store) =>
+                 (captured_heap_modules := snapshot store;
+                  if Option.isSome (!captured_heap_modules) then ()
+                  else captured_deps_heap := NONE)
+             | _ => ()))
        handle e =>
          (Base.warn ("not sharing the deps-loaded heap: " ^ General.exnMessage e);
           captured_deps_heap := NONE;
@@ -1445,7 +1462,7 @@ fun write_probe_config policy time_steps (action : Base.theory_action)
 exception ScriptFailure of string
 
 type verdict_event =
-  {log : string, handles : string list, executions : string, parents : (string * string) list,
+  {log : string, handles : string list, run_id : string, executions : string, parents : (string * string) list,
    failure : string option, scan : HolbuildStatus.scan_summary option,
    replay_timing_path : string, resumed_declaration : int option}
 type verdict_observer =
@@ -1568,7 +1585,10 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       then (Base.ensure_dir scan_points_dir;
             SOME (checkpoint_publisher probe_store scan_family (HolbuildToolchain.base_state tc)))
       else NONE
-    val probe_attempt = if marked then Base.probe_attempt_id () else ""
+    val probe_attempt =
+      if marked then Base.probe_attempt_id ()
+      else if time_steps then HolbuildTempPath.new_token ()
+      else ""
     val probe_inputs = if checked_evidence then probe_run_inputs (TheoryCache.script_inputs ()) tc action else ""
     val plumbing = if probe_inputs = "" then [] else probe_plumbing ()
     val _ = Base.proof_source := NONE
@@ -1593,7 +1613,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     fun clear_termination_repl () = Option.app Base.remove_checkpoint termination_repl
     val _ = clear_termination_repl ()
     val _ = List.app (Base.ensure_parent o #2) staged_extra_outputs
-    val capture = !capture_deps_heap andalso ProofSetup.saves_progress policy
+    val capture = !capture_deps_heap <> NoCapture andalso ProofSetup.saves_progress policy
     val run_spec = write_theory_script capture (if speculative andalso ProofSetup.proof_steps_enabled policy then SOME (ProofSetup.has_suspension_pruning tc) else NONE) policy completion_checkout root checkpoint_root base_context action source_text
                                     theorem_checkpoints declaration_checkpoints termination_diagnostics declarations script_start preload timeout_marker resume
     val ancestry as {restored = resumed_chain, ...} = resume_ancestry resume
@@ -1924,7 +1944,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       else
         (if time_steps then
            let val executions = read_executions ()
-           in if executions = "" then () else append_footer (Base.proof_execution_block "" executions) end
+           in if executions = "" andalso probe_attempt = "" then ()
+              else append_footer (Base.proof_execution_block probe_attempt executions) end
          else ();
          if isSome observe_checked andalso checked then
            let
@@ -2109,7 +2130,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               val _ = validate_attempt true edit_parents
               val (handles, executions) = prepare_probe_footer ()
               val _ = report record_verdict
-                {log = build_log, handles = handles, executions = executions,
+                {log = build_log, handles = handles, run_id = probe_attempt, executions = executions,
                  replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
                  parents = Option.getOpt (Option.map current_parents edit_parents, []), failure = NONE, scan = NONE}
             in passed := true; Base.remove_file ready end
@@ -2128,7 +2149,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                     val _ = report_primary_failure ()
                   in
                     report record_verdict
-                      {log = build_log, handles = handles, executions = executions,
+                      {log = build_log, handles = handles, run_id = probe_attempt, executions = executions,
                        replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
                        parents = current_parents parents, failure = SOME detail, scan = NONE};
                     failed_reported := true
@@ -2295,6 +2316,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
           end)
     (* Only a fresh preload saves the deps heap, and waits to hand it over. *)
     val captures = capture andalso fresh_preload
+    val link_modules = if !capture_deps_heap = CaptureHeapAndModules then SOME (Base.module_store tc) else NONE
     fun with_scan_family f =
       if isSome publish_scan_chain then Storage.with_store_family_lease probe_store scan_family
         (fn () => (Base.ensure_dir (Path.concat (probe_store, scan_family)); f ()))
@@ -2306,7 +2328,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
        TheoryCache.validate_hol_context (#context run_spec);
        Base.detail_time_phase "build.exec.node.child_run"
          (fn () =>
-             (((if captures then with_deps_heap_capture (Base.module_store tc) deps_loaded run_child else run_child ());
+             (((if captures then with_deps_heap_capture link_modules deps_loaded run_child else run_child ());
               if scan_failed () then raise Base.Error failure_message else ())
               before remove_promote_scratch ())
              handle e => (remove_promote_scratch (); raise e)))
@@ -2334,7 +2356,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                val _ = report_primary_failure ()
              in
                report record_verdict
-                 {log = build_log, handles = handles, executions = executions,
+                 {log = build_log, handles = handles, run_id = probe_attempt, executions = executions,
                   replay_timing_path = replay_timing_path, resumed_declaration = resumed_declaration,
                   parents = current_parents path, failure = SOME detail, scan = !scan_summary}
              end

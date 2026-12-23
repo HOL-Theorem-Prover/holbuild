@@ -22,7 +22,7 @@ fields you don't know.
 |---|---|
 | 0 | success |
 | 1 | a failure: a proof, the command line, the project, or an interrupt |
-| 75 | with `--remote-only` or `buildhol --restore-only`: something would have to be built here |
+| 75 | with `--remote-only` or `buildhol --restore-only`: something would have to be built here. With `buildhol --restore-only --archive`, only a refused archive: it is damaged, or made for another toolchain or machine |
 
 These commands differ:
 
@@ -177,9 +177,10 @@ Events have a `type`:
 | `proof_failure`, `point_ready` | from a scan, as in a build |
 | `outline_ready` | the theory can be loaded by its children before its proofs are checked |
 | `abandoned` | it was cancelled, or was started before its parents were ready and can't go on; `why` says which |
-| `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs |
+| `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs. In `timings`, `rstmodrejn` counts the saved states refused for a missing or changed theory module |
 | `cone_index` | the index asked for with `--write-cone-index` is ready |
-| `module_need`, `module_written`, `tool_cache_need`, `tool_cache_written` | files that you can keep elsewhere |
+| `modules_need` | [theory modules](#sharing-theory-modules) that the cache lacks |
+| `tool_cache_need`, `tool_cache_written` | files that you can keep elsewhere |
 
 **Wait for `outputs` before using the theory.** A passing `verdict` can still be
 followed by `failed`.
@@ -196,6 +197,9 @@ A `verdict` has:
 | `probe_points` | [handles](#probe-points) |
 | `resume_kind` | where it started: `deps`, `failed_prefix`, `context` or `probe` |
 | `hol_started_at_ms`, `hol_start_ms`, `replay_ms`, `proof_exec_us`, `required_steps_ms`, `timings` | times; null if HOL didn't run |
+| `run_id` | identifier of the recorded proof-executions block in the log, when one exists |
+| `execution_rows` | the corresponding step timing rows, with `--session-checkpoints` and a `run_id` |
+| `toolchain_exact` | the exact HOL toolchain used for the recorded execution, with `--session-checkpoints` and a `run_id` |
 
 `outputs` has `input_key`, `manifest_sha256`, `cutoff` with the digests of the outputs,
 `wall_ms`, `export_ms` and `peak_rss_mb`. `failed` has `kind`, `detail`, `missing` and
@@ -227,6 +231,27 @@ A `verdict` has:
 With `--control-fd`, you can also send lines to a run, for example `{"type":"cancel"}`.
 `run-script` runs a script in a theory's context and has its own events. `man holbuild`
 describes both.
+
+### Sharing theory modules
+
+HOL loads a theory faster from a module, a ready-made file in the cache. `run-theory`
+reads modules and writes none. If some are missing when it's about to load the
+theory's parents, it sends one `modules_need` event and goes on without them. The event
+has the cache's module `store`, the `key` and `name` of each missing module, the run's
+`holdir` and a `list` file. It may leave out a theory that is reached only through a
+library.
+
+After the run, write them in the same directory:
+
+```sh
+holbuild --holdir PATH write-modules --list FILE --event-fd 3 3> modules.jsonl
+```
+
+A `modules_written` event names each new file and its key. One call writes up to a
+limit. Keep the directory and HOL until it ends: if a file it needs is gone, it may
+write nothing, and the exit status is still 0. A key means the same module on every
+machine with exactly the same HOL at the same path, so you can copy the files between
+them.
 
 ## Probe points
 
