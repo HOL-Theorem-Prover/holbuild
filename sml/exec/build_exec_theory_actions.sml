@@ -43,13 +43,13 @@ fun theory_inputs_with expand plan node =
     {script_dir = stage_script_dir, inputs = source_inputs @ manifest_inputs}
   end
 
-fun theory_action_with_inputs {script_dir, inputs} root plan keys toolchain_key deps_key node : Base.theory_action =
+fun theory_action_with_inputs inputs_key {script_dir, inputs} root plan keys toolchain_key deps_key node : Base.theory_action =
   let
     val {sig_path, sml_path, data_path, ...} = Base.theory_outputs node
   in
     {input_key = HolbuildBuildPlan.input_key_for keys node,
      deps_key = deps_key,
-     inputs_key = HolbuildBuildPlan.extra_inputs_key plan node,
+     inputs_key = inputs_key,
      package = Base.package node,
      logical = Base.logical_name node,
      relative_path = HolbuildBuildPlan.relative_path node,
@@ -71,11 +71,16 @@ fun planned_theory_inputs plan node =
   theory_inputs_with (HolbuildBuildPlan.snapshot_input_files plan node) plan node
 
 fun theory_action root plan keys toolchain_key deps_key node =
-  theory_action_with_inputs (theory_inputs plan node) root plan keys toolchain_key deps_key node
+  theory_action_with_inputs (HolbuildBuildPlan.extra_inputs_key plan node) (theory_inputs plan node)
+    root plan keys toolchain_key deps_key node
+
+(* For a run on other inputs than the key's: no other run finds what it saves. *)
+fun unkeyed_theory_action root plan keys toolchain_key deps_key node =
+  theory_action_with_inputs (SOME (HolbuildTempPath.new_token ())) (theory_inputs plan node)
+    root plan keys toolchain_key deps_key node
 
 fun theory_action_from_planned_inputs root plan keys toolchain_key deps_key node =
-  theory_action_with_inputs
-    (planned_theory_inputs plan node)
+  theory_action_with_inputs (HolbuildBuildPlan.extra_inputs_key plan node) (planned_theory_inputs plan node)
     root plan keys toolchain_key deps_key node
 
 end
@@ -89,6 +94,8 @@ fun action_stage root (action : Base.theory_action) =
 
 fun action_checkpoint_base checkpoint_root (action : Base.theory_action) =
   Storage.checkpoint_base_in checkpoint_root (#package action) (#relative_path action)
+
+fun probe_points_path checkpoint_base = checkpoint_base ^ ".points"
 
 fun first_scan_failure_log stage = Path.concat (stage, "holbuild-failure-scan/first.log")
 
@@ -920,6 +927,10 @@ fun failed_point_matches action (checkpoints : HolbuildTheoryCheckpoints.checkpo
     ProofSetup.without_proof_timeout (#failed_prefix_ok c) = ProofSetup.without_proof_timeout continuation_ok)
     checkpoints
 
+fun completed_proofs_path checkout (action : Base.theory_action) =
+  Path.concat (Storage.completed_proofs_store (Storage.share_store (Base.checkpoint_cache_root ())),
+    Storage.checked_index_identity checkout {package = #package action, relative_path = #relative_path action})
+
 fun write_theory_script capture defer_proofs policy completion_checkout root checkpoint_root base_context (action : Base.theory_action) source_text checkpoints declaration_checkpoints terminations declarations script_start preload timeout_marker resume =
   let
     val _ = resume_steps := []
@@ -929,10 +940,7 @@ fun write_theory_script capture defer_proofs policy completion_checkout root che
     val load_lines = map (Base.theory_load_line root) (#loads action)
     fun proof_record _ =
       let
-        val store = Storage.completed_proofs_store (Storage.share_store (Base.checkpoint_cache_root ()))
-        val identity = Storage.checked_index_identity completion_checkout {package = #package action, relative_path = #relative_path action}
-        val directory = Path.mkAbsolute
-          {path = Path.concat (store, identity), relativeTo = FS.getDir ()}
+        val directory = Path.mkAbsolute {path = completed_proofs_path completion_checkout action, relativeTo = FS.getDir ()}
         val _ = Base.ensure_dir directory
         val {entry, groups} = ProofSetup.scan_proof_entries action source_text checkpoints terminations
       in
@@ -1484,12 +1492,15 @@ type verdict_observer =
                 passed : bool} -> unit) option}
 
 exception RetryCheckedHierarchy
+(* A declared input was replaced while the theory's child ran. *)
+exception InputsReplaced
 
-fun run_theory_action_once direct_resume check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure
+fun run_theory_action_once direct_resume check_cancelled inputs_stand observe_child observe_checked (on_verdict : verdict_observer option) early_failure
       (speculative_log : {log_dir : string, time_steps : bool} option) cache_allowed policy tc root checkout checkpoint_root base_context resume (action : Base.theory_action)
       {original_source, script_source = source_text, completion_checkout} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
+    fun require_inputs () = if inputs_stand () then () else raise InputsReplaced
     val retained_scan = Option.mapPartial #scan_log on_verdict
     val _ = Option.app (fn {ready, ...} => ready NONE) retained_scan
     val observe_failure = Option.mapPartial #proof_failure on_verdict
@@ -1585,7 +1596,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     fun record_verdict () =
       if speculative then () else record_scan_verdict scan_family scan_started
     val probe_points_dir = if preparation_timing then Path.concat (stage, "holbuild-declaration-timings")
-                           else checkpoint_base ^ ".points"
+                           else probe_points_path checkpoint_base
     val probe_failure = Path.concat (probe_points_dir, Base.probe_failed_file)
     val source_hash = HolbuildHash.string_sha256 original_source
     val family = probe_family deps_key source_hash
@@ -2093,10 +2104,10 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             fun install () =
               (budget ();
                publish_probe_reference probe_store store_family publish ancestry points_dir reference
-                 {announce = fn () => (), before_install = budget};
+                 {announce = fn () => (), before_install = fn () => (budget (); require_inputs ())};
                Storage.file_exists (probe_generation_path probe_store store_family reference))
             val installed = install ()
-              handle ScanLimit => false | IO.Io _ => false | OS.SysErr _ => false | Base.Error _ => false
+              handle ScanLimit => false | InputsReplaced => false | IO.Io _ => false | OS.SysErr _ => false | Base.Error _ => false
             val fields = [HolbuildStatus.json_string_field "handle" handle_line,
                           HolbuildStatus.json_int_field "failure_index" index]
             val _ = if installed then
@@ -2340,8 +2351,10 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
          (fn () =>
              (((if captures then with_deps_heap_capture link_modules deps_loaded run_child else run_child ());
               if scan_failed () then raise Base.Error failure_message else ())
-              before remove_promote_scratch ())
-             handle e => (remove_promote_scratch (); raise e)))
+              before (remove_promote_scratch (); require_inputs ()))
+             handle e => (remove_promote_scratch ();
+                          case e of Base.Error _ => require_inputs () | _ => ();
+                          raise e)))
       handle Base.Error msg =>
         (let
            val _ = if isSome publish_scan_chain then Base.remove_tree scan_points_dir else ()
@@ -2461,12 +2474,12 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
       end
   end
 
-fun run_theory_action check_cancelled retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
+fun run_theory_action check_cancelled inputs_stand retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
                       tc root checkout checkpoint_root base_context resume action
                       sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     fun run_using direct point =
-      run_theory_action_once direct check_cancelled observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
+      run_theory_action_once direct check_cancelled inputs_stand observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
         tc root checkout checkpoint_root base_context point action
         sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run point =
@@ -2630,8 +2643,6 @@ fun action_policy_lines plan node =
       map (fn dep => "declared_dep=" ^ dep) (HolbuildProject.action_deps policy)
     val declared_load_lines =
       map (fn dep => "declared_load=" ^ dep) (HolbuildProject.action_loads policy)
-    val extra_input_lines =
-      List.concat (map (Storage.extra_dep_lines plan node) (HolbuildBuildPlan.extra_input_decls plan node))
     val source_extra_output_lines =
       map (fn output => "source_extra_output=" ^ output)
           (Base.source_extra_output_declarations plan node)
@@ -2640,7 +2651,7 @@ fun action_policy_lines plan node =
      "always_reexecute=" ^ ProofSetup.bool_text (HolbuildProject.action_always_reexecute policy)] @
     declared_dep_lines @
     declared_load_lines @
-    extra_input_lines @
+    HolbuildBuildPlan.action_extra_input_lines plan node @
     source_extra_output_lines
   end
 

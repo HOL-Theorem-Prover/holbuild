@@ -251,7 +251,7 @@ fun deny_unreachable ({flags = {reachability, ...}, targets, project, ...} : t) 
     check_reachability true [HolbuildProject.project_package project] planned
   else ()
 
-fun stale_source_owner project ({planned = {plan, toolchain_key, ...}, options, keys, ...} : result) =
+fun stale_source_owner ({tc, project, ...} : t) ({planned = {plan, toolchain_key, ...}, options, ...} : result) =
   let
     val owners = HolbuildBuildPlan.generated_source_owner_nodes plan
     fun outputs_exist owner =
@@ -261,8 +261,9 @@ fun stale_source_owner project ({planned = {plan, toolchain_key, ...}, options, 
     case List.find (not o outputs_exist) owners of
         SOME owner => SOME owner
       | NONE =>
-          List.find (not o HolbuildBuildExecLocalBuild.node_is_up_to_date options project plan (keys ()) toolchain_key)
-            owners
+          (* A theory above an owner may lack an input until the owner is built, so it has no key yet. *)
+          let val keys = HolbuildRemoteBuild.closure_input_keys tc project options plan toolchain_key owners
+          in List.find (not o HolbuildBuildExecLocalBuild.node_is_up_to_date options project plan keys toolchain_key) owners end
   end
 
 fun say text =
@@ -328,7 +329,7 @@ fun full_plan (planner as {project, resolution, targets, flags = {probes_may_fol
   in
     if not record then result
     else
-      case stale_source_owner project result of
+      case stale_source_owner planner result of
           SOME owner =>
             (say ("plan record not written: " ^ BP.logical_name owner ^
                   " writes SML sources and is not up to date"); result)
@@ -339,7 +340,7 @@ fun full_plan (planner as {project, resolution, targets, flags = {probes_may_fol
                targets = targets, toolchain_key = toolchain_key}) NONE result (keys ())
   end
 
-fun restore_plan (planner as {project, ...} : t)
+fun restore_plan planner
                  (attempt as {mode, generator_runs, ...} : record_attempt)
                  {index, targets, plan, toolchain_key, changed, reresolved, sliced,
                   record : Record.t, stamps, rehashed} =
@@ -353,11 +354,11 @@ fun restore_plan (planner as {project, ...} : t)
     val result = with_plan_options planner (resolve_node_timeouts planner)
       {index = index, targets = targets, entry_plan = entry_plan, plan = plan,
        toolchain_key = toolchain_key, components = NONE}
-    val keys = #keys result ()
     val _ =
-      case stale_source_owner project result of
+      case stale_source_owner planner result of
           SOME owner => raise Record.Fall (BP.logical_name owner ^ " writes SML sources and is not up to date")
         | NONE => ()
+    val keys = #keys result ()
     val _ = if !generator_runs > 0 then raise Record.Fall "a generator ran" else ()
     val changed_keys = Record.changed_keys record index plan keys
     val _ = say ("from record (" ^ Int.toString rehashed ^ " files rehashed, " ^

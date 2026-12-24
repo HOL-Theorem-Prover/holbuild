@@ -1021,7 +1021,7 @@ fun prepare_local_replay record (options : ProofSetup.build_options) tc project 
             val policy = TheoryActions.checkpoint_policy_for_node options project node
             fun unavailable msg = (Base.warn ("cannot record local replay for " ^ Base.logical_name node ^ ": " ^ msg); NONE)
           in
-            if not (ProofSetup.probe_points_enabled policy) then NONE
+            if not (ProofSetup.probe_points_enabled policy andalso HolbuildBuildPlan.inputs_stand plan node) then NONE
             else publish node policy
                  handle Base.Error msg => unavailable msg
                       | e as IO.Io _ => unavailable (General.exnMessage e)
@@ -1199,6 +1199,18 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
         let val included = uncached_in (uncached_actions @ unavailable)
         in List.filter (fn (node, _) => included node) actions
         end
+    (* A spec ships its theory's inputs, and its worker loads the libraries
+       below; the theories below come from the cache or are in the batch. *)
+    val (theories, libraries) = List.partition is_theory_node (HolbuildBuildPlan.replaced_inputs plan)
+    fun node_keys nodes = key_set (map (HolbuildBuildPlan.input_key_for keys) nodes)
+    val (theories, libraries) = (node_keys theories, node_keys libraries)
+    fun takes_replaced (action as (_, {input_key})) =
+      Binaryset.member (theories, input_key) orelse meets libraries action
+    val _ =
+      case List.find takes_replaced uncached_actions of
+          SOME (node, _) =>
+            raise Base.Error ("extra input files changed since the build was planned: " ^ Base.logical_name node)
+        | NONE => ()
     val uncached = uncached_in uncached_actions
     val toolchain_line = spec_toolchain_line tc project
     val spec_dir = Path.concat(root, ".holbuild/action-specs")

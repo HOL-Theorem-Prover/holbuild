@@ -676,7 +676,7 @@ local
           fun execute resume parents =
             let
               fun run check =
-               LocalBuild.run_theory_action_checkpoints check
+               LocalBuild.run_theory_action_checkpoints check (fn () => true)
                  (fn () => if warm then missing_state "saved state could not be resumed" else ()) observe observer
                  (SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
                         report = SOME proved, scan_report = NONE, proof_failure = SOME (fn row => proof_failure := row),
@@ -1522,7 +1522,7 @@ local
           fun execute resume =
             let
               fun run directory selected = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
-                LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ()))
+                LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ())) (fn () => true)
                   require_restored observe observer
                   (SOME {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
                          report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
