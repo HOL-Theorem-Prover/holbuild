@@ -1742,7 +1742,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
       let
         val wanted = {deps = #deps spec, loads = #loads spec}
         val cone = action_cone tc wanted
-        val _ = (deps_heap_start := NONE; Modules.declining_heap := NONE; used_edit_state := NONE)
+        val _ = (Modules.declining_heap := NONE; used_edit_state := NONE)
         fun module_count_inputs () =
           let
             fun source {stem, target, ...} =
@@ -1943,7 +1943,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               in restoration := SOME {restored = restored, deps = restored_deps} end
             fun restored () =
               case !restoration of SOME {restored, ...} => restored | NONE => Shared.nothing_restored
-            val _ = if defer_restore then () else restore_once ()
+            val _ = if defer_restore then deps_heap_start := NONE else restore_once ()
             fun captured_missing () =
               case !Actions.captured_heap_modules of
                   SOME {modules, ...} =>
