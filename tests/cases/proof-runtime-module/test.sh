@@ -122,16 +122,11 @@ SML
 run_failures "$tmpdir/module" '0 0'
 
 # What the runtime records after a save is still there once the save's caller
-# goes on: a loaded module's own state wouldn't be.
+# goes on: a loaded module's own state wouldn't be.  This save has to be the
+# script's first, so the theorem, after which holbuild saves, comes last.
 cat > "$project/src/RecordsScript.sml" <<SML
 Theory Records
 Ancestors A
-
-Theorem records_true:
-  T
-Proof
-  simp[]
-QED
 
 fun save_and_count n =
   (HolbuildProbePoints.record_save (fn () =>
@@ -143,6 +138,12 @@ val _ = save_and_count 7;
 val _ = if !HolbuildProbePoints.execution_count = 7 andalso Time.> (!HolbuildProbePoints.saving_time, Time.zeroTime)
         then () else raise Fail "the runtime lost what it recorded after its first save";
 val _ = HolbuildProbePoints.declaration := NONE;
+
+Theorem records_true:
+  T
+Proof
+  simp[]
+QED
 SML
 passes "$tmpdir/records.log" RecordsTheory
 
