@@ -889,7 +889,7 @@ fun remember_output_digests project toolchain_key plan nodes =
     digests
   end
 
-fun output_lines_key lines = HolbuildToolchain.hash_chunks ("holbuild-deps-output-v1\n" :: lines)
+fun output_lines_key lines = HolbuildToolchain.hash_text (String.concat ("holbuild-deps-output-v1\n" :: lines))
 
 fun deps_output_key_for key_of deps digest =
   let
