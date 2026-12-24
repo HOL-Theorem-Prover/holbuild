@@ -249,7 +249,8 @@ class _Attempt:
                 return "done"
             case [b"stale"]:
                 return "stale_handle"
-            case [b"unavailable", _]:
+            case [b"unavailable", detail]:
+                self._set_detail(detail.decode(errors="replace"))
                 return "unavailable"
             case [b"cancelled"] | [b"interrupted"]:
                 return "cancelled"
@@ -262,8 +263,11 @@ class _Attempt:
             case _:
                 return self.fail(f"the call driver ended with status {status.decode(errors='replace')}")
 
-    def fail(self, detail: str) -> FinishOutcome:
+    def _set_detail(self, detail: str) -> None:
         self.detail = detail.replace("\x00", "\ufffd")[:CALL_DETAIL_LIMIT]
+
+    def fail(self, detail: str) -> FinishOutcome:
+        self._set_detail(detail)
         return "failed"
 
     def prepare(self, body: bytes, heap: int) -> None:
@@ -308,7 +312,7 @@ class _Attempt:
                     replayed=self.replayed,
                     saved=self.saved,
                     phase_ms=self.phase_ms,
-                    detail=self.detail if outcome == "failed" else None,
+                    detail=self.detail if outcome in {"failed", "unavailable"} else None,
                     preparation=self.preparation,
                 )
                 return
