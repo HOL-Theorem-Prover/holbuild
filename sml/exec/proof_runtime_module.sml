@@ -39,7 +39,9 @@ fun module_sources context_tactics = if context_tactics then sources else proof_
 
 fun source_path source = Path.concat (HolbuildRuntimePaths.runtime_root (), source)
 
-(* Applying a functor compiled with inlining on compiles its body again.
+(* With inlining on, Poly/ML compiles a functor's body where the functor is
+   applied.  The module needs it compiled before.  A script that compiles the
+   sources itself keeps inlining on, so as to compile each body only once.
    The names the generated code binds are ones no script's heap makes a
    constructor or an infix. *)
 fun compile_code uses =
@@ -116,7 +118,7 @@ fun prelude {structure_name, functor_name, prerequisites, sources, application} 
     val steps =
       prerequisites @
       (case module of SOME path => [load path] | NONE => []) @
-      ["if " ^ bound ^ " then () else " ^ compile_code sources, evaluate_code application]
+      ["if " ^ bound ^ " then () else (" ^ String.concatWith "; " sources ^ ")", evaluate_code application]
   in
     "val _ = " ^
     Checkpoints.if_structure_missing structure_name ("(" ^ String.concatWith "; " steps ^ ")") ^ ";\n"
