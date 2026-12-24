@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import pytest
 
-from remote_exec.worker import runner, telemetry
+from remote_exec.worker import preparation, runner, telemetry
 from remote_exec.worker.client import Claim
 from remote_exec.worker.preparation import PreparationSource
 from remote_exec.worker.runner import wait_for_memory
@@ -125,6 +125,49 @@ def test_edit_preparation_goes_before_build_preparation(
     wait_for_file(h.started)
     (first if build_started else second).stop_for_claim(None)
     assert h.terminal(edit)["reason"] == "foreground"
+
+
+def test_unclaimed_build_offer_expires_on_its_own(
+    preparation_host: PreparationHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = preparation_host
+    loop = h.queue("idle")
+    trace = h.edit().trace
+    assert trace is not None
+    scanned, advance, removed = threading.Event(), threading.Event(), threading.Event()
+    owner = threading.get_ident()
+
+    def now_us() -> int:
+        if advance.is_set():
+            return trace.leased_us + 5_000
+        if threading.get_ident() != owner:
+            scanned.set()
+        return trace.leased_us
+
+    unlink = Path.unlink
+
+    def observe_unlink(path: Path, missing_ok: bool = False) -> None:
+        unlink(path, missing_ok=missing_ok)
+        if path.parent == loop.directory / "build-pending" and not path.name.startswith("."):
+            removed.set()
+
+    monkeypatch.setattr(preparation, "now_us", now_us)
+    monkeypatch.setattr(preparation, "_BUILD_PREPARATION_TTL_US", 1_000)
+    monkeypatch.setattr(Path, "unlink", observe_unlink)
+    build = Claim(
+        attempt_token=str(uuid4()),
+        spec_sha256=h.spec,
+        input_key="6" * 64,
+        theory="pkg:build",
+        lease_s=60,
+        trace=replace(trace, file=None, created_us=None),
+    )
+    loop.offer_build(build, PreparationSource(SOURCE, "accepted", h.spec), 3072)
+    assert scanned.wait(5)
+    advance.set()
+    assert removed.wait(5)
+    assert not h.started.exists()
 
 
 def test_a_drain_stops_running_and_never_started_work(preparation_host: PreparationHost) -> None:

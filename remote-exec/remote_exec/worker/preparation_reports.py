@@ -61,10 +61,9 @@ class EditPreparationReports:
         directory: Path,
         index_lock: Path,
         running_lock: Path,
-        expire_queued: Callable[[], float],
+        expire_queued: Callable[[], float | None],
     ) -> None:
         self.coordinator = coordinator
-        self.pending = directory / "pending"
         self.updates = directory / "updates"
         self._index_lock = index_lock
         self._running_lock = running_lock
@@ -143,14 +142,14 @@ class EditPreparationReports:
                         if (
                             not self._report_wake.is_set()
                             and not self._deferred_updates
-                            and next(self.pending.iterdir(), None) is None
+                            and delay is None
                             and next(self.updates.iterdir(), None) is None
                         ):
                             self._reporter = None
                             return
                 except OSError as error:
                     print(f"could not update edit preparation reports: {error}", file=sys.stderr)
-                self._report_wake.wait(delay)
+                self._report_wake.wait(1.0 if delay is None else delay)
         finally:
             with self._report_lock:
                 if self._reporter is threading.current_thread():

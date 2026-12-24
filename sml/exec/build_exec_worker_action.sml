@@ -1916,6 +1916,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                         | NONE => restored
                     end
                 | _ => Shared.nothing_restored
+            (* Ordinary shared heaps can retain paths from a staged-input build. *)
+            val portable_replay_state = portable_inputs andalso null (#files restored)
             val _ = deps_heap_start :=
               (if validate_preloaded (#files restored) orelse Option.isSome placed then SOME "local"
                else if #staged restored then SOME "staged"
@@ -2129,14 +2131,18 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 fun restored_source NONE = deps_loaded
                   | restored_source (SOME path) = if deps_link () = SOME path then path else deps_loaded
                 fun retain_preload () =
-                  case !Actions.captured_deps_heap of
-                      SOME sha => retain_heap deps_loaded NONE sha
-                    | NONE =>
-                        if !Actions.preloaded_deps_heap then NONE
-                        else
-                          case restored_deps of
-                              SOME {sha, link} => retain_heap (restored_source link) placed sha
-                            | NONE => if Checkpoints.path_exists deps_loaded then NONE else SOME NONE
+                  if portable_inputs andalso not portable_replay_state then
+                    SOME (Option.mapPartial (fn {heap, stored, ...} =>
+                      if Checkpoints.file_exists stored then SOME heap else NONE) local_heap)
+                  else
+                    case !Actions.captured_deps_heap of
+                        SOME sha => retain_heap deps_loaded NONE sha
+                      | NONE =>
+                          if !Actions.preloaded_deps_heap then NONE
+                          else
+                            case restored_deps of
+                                SOME {sha, link} => retain_heap (restored_source link) placed sha
+                              | NONE => if Checkpoints.path_exists deps_loaded then NONE else SOME NONE
                 fun offer_build_preparation slot =
                   Option.app (fn result =>
                     if isSome edit orelse not (portable_inputs andalso ProofSetup.context_checkpoints_enabled policy andalso
@@ -2166,7 +2172,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                   {generation = checked_generation, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE}
                                                     (!marked_spec) spec (valOf (#deps checkpoints))),
-                                   portable_inputs = portable_inputs,
+                                   portable_inputs = portable_replay_state,
                                    action = action, base_state = HolbuildToolchain.base_state tc,
                                    source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,

@@ -483,8 +483,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                         handle e => Base.warn ("could not keep a before-declaration state: " ^ General.exnMessage e)
                       end
                   in
-                    (* The fleet bridge keeps reading until EOF after a status frame. *)
-                    if isSome remote then (report ending; retain (); ending) else (retain (); report_end ending)
+                    retain (); report_end ending
                   end
                 fun report_replay_end ending =
                   if isSome replay then report_after_replay ending else report_end ending
@@ -563,12 +562,7 @@ fun execute (request : Request.t) lost connect can_write operate =
     fun check () = require_running stop
     val deliver = connect (isSome o stop)
     val reported = ref false
-    fun report ending =
-      let val outcome =
-        case (ending, !signalled) of
-            (Limit, SOME Cancelled) => if worker_timed_out () then Cancelled else ending
-          | _ => ending
-      in reported := true; deliver "status" (ending_text outcome) end
+    fun report ending = (reported := true; deliver "status" (ending_text ending))
     fun classify (Ended ending) = ending
       | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
       | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg

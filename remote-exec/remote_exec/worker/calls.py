@@ -260,6 +260,8 @@ class _Attempt:
                 return "unavailable"
             case [b"cancelled"] | [b"interrupted"]:
                 return "cancelled"
+            case [b"limit"]:
+                return self.fail("the proof call reached its wall limit")
             case [b"memory-refused"]:
                 return "memory_refused"
             case [b"failed", detail] if detail:

@@ -266,10 +266,12 @@ QED
 val _ = case recall_input of
     NONE => ()
   | SOME path =>
-      let val input = TextIO.openIn path
-          val contents = TextIO.inputAll input before TextIO.closeIn input
-      in if contents = "recall input" then print ("recall scratch: " ^ path ^ "\n")
-         else raise Fail "wrong recall input" end
+      if isSome (OS.Process.getEnv "HOLBUILD_CALL_ENTRY") orelse OS.FileSys.access (path, []) then
+        let val input = TextIO.openIn path
+            val contents = TextIO.inputAll input before TextIO.closeIn input
+        in if contents = "recall input" then print ("recall scratch: " ^ path ^ "\n")
+           else raise Fail "wrong recall input" end
+      else ()
 
 val _ = if OS.Process.getEnv "HOLBUILD_CALL_ENTRY" = SOME "FleetTest.nearest"
         then raise Fail "replay started before the nearest state" else ()
@@ -303,12 +305,22 @@ log_of retained-scratch | sed -n 's/^recall scratch: //p' > "$tmpdir/retained-sc
 exec_action_client action-spec --upload --probes-may-follow \
   --scratch-input "$tmpdir/recall-input" RecallTheory > "$tmpdir/built-scratch.batch"
 spec_built_scratch=$(action_field "$tmpdir/built-scratch.batch" marked:RecallTheory 4)
-HOLBUILD_PROBE_LEASE=122123cd-b710-4862-8798-465e5a3a3bf1 worker built-scratch "$spec_built_scratch" --checkout kept
+HOLBUILD_PROBE_LEASE=122123cd-b710-4862-8798-465e5a3a3bf1 worker built-scratch "$spec_built_scratch" \
+  --checkout kept --share-deps-heap
 expect_exec_action built-scratch 0 "status=built"
 printf '%s\n' "$(block_of built-scratch)" > "$tmpdir/built-scratch.handles"
 built_scratch_path=$(log_of built-scratch | sed -n 's/^recall scratch: //p')
 [[ -n $built_scratch_path && ! -e $built_scratch_path ]]
 require_no_grep '^preload_family=' "$tmpdir/worker-built-scratch/$checked_indexes"/checked-*/current
+
+exec_action_client action-spec --upload --probes-may-follow RecallTheory > "$tmpdir/portable-shared.batch"
+spec_portable_shared=$(action_field "$tmpdir/portable-shared.batch" marked:RecallTheory 4)
+HOLBUILD_PROBE_LEASE=13cfab40-502a-420f-94b3-2ec92f91572a run_exec_action_worker portable-shared \
+  "$tmpdir/worker-built-scratch" "$spec_portable_shared" "$tmpdir/cwd-built-scratch" --checkout kept --share-deps-heap
+expect_exec_action portable-shared 0 "status=built"
+require_grep 'restored shared deps-loaded heap' "$tmpdir/portable-shared.log"
+printf '%s\n' "$spec_portable_shared" > "$tmpdir/portable-shared.spec"
+printf '%s\n' "$(block_of portable-shared)" > "$tmpdir/portable-shared.handles"
 
 sed -e 's/^Theory Recall$/Theory ExtraRecall/' \
   -e 's/RecallInputLib.path/SOME (OS.FileSys.fullPath "recall-data.txt")/' \
@@ -954,7 +966,7 @@ new_deps=$(block_of rejected-cone | sed -n 's/.*\tdeps=\([0-9a-f]*\)\t.*/\1/p')
 cmp "$tmpdir/empty.index" "$empty_index"
 [[ $(exec_action_phase_ms rejected-cone keptfilebytes) == "$heap_bytes" ]]
 
-# The first marked check keeps a shared preload even when it saves no context.
+# A marked check can use a shared heap without certifying it for replay.
 for share in share-heaps share-deps-heap; do
   write_action_theorem "$project" D P d_thm 'ACCEPT_TAC TRUTH'
   printf '(* Seed for %s. *)\n' "$share" >> "$project/src/DScript.sml"
@@ -986,15 +998,22 @@ for share in share-heaps share-deps-heap; do
   shared_index=$(printf '%s\n' "$seed_cache/$checked_indexes"/checked-*/current)
   require_file "$shared_index"
   require_no_grep '^context-ref ' "$shared_index"
-  shared_preload=$kept_store/$(sed -n 's/^preload_family=//p' "$shared_index")/deps_loaded.save
-  require_file "$shared_preload"
-  shared_bytes=$(stat -c %s "$shared_preload")
-  [[ "$shared_bytes" -gt 0 && $(exec_action_phase_ms "$share" keptfilebytes) == "$shared_bytes" ]]
+  require_no_grep '^preload_family=' "$shared_index"
 
 done
 
-# The retained preload can be reused with sharing disabled, including when
+# A fresh preload can be reused with sharing disabled, including when
 # the checkpoint store is on a separate filesystem.
+printf '(* Fresh deps with sharing off. *)\n' >> "$project/src/DScript.sml"
+fresh_spec=$(dependent_spec)
+run_exec_action_worker shared-fresh "$seed_cache" "$fresh_spec" "$seed_cwd" --checkout shared-preload
+expect_exec_action shared-fresh 0 "status=built"
+[[ $(exec_action_phase_ms shared-fresh checkpointsaves) == 1 ]]
+shared_preload=$kept_store/$(sed -n 's/^preload_family=//p' "$shared_index")/deps_loaded.save
+require_file "$shared_preload"
+shared_bytes=$(stat -c %s "$shared_preload")
+[[ "$shared_bytes" -gt 0 && $(exec_action_phase_ms shared-fresh keptfilebytes) == "$shared_bytes" ]]
+
 printf '(* Reuse with sharing off. *)\n' >> "$project/src/DScript.sml"
 reused_spec=$(dependent_spec)
 run_exec_action_worker shared-reused "$seed_cache" "$reused_spec" "$seed_cwd" --checkout shared-preload

@@ -634,7 +634,7 @@ class _ActionExecution:
     def from_watched_result(cls, result_path: str, record: str | None, reported: str | None) -> "_ActionExecution":
         # A late result reported during pending publication has no return record.
         proof_record = record or reported
-        if proof_record is None or "\nproof-source=" not in proof_record:
+        if proof_record is None:
             return cls(record)
         source = PreparationSource.from_result(result_path)
         if source is None:

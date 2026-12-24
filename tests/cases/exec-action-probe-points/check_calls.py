@@ -540,7 +540,7 @@ def check_stopped_replay_saves(
     call: Callable[[Point, str, str | None, int | None], None],
 ) -> None:
     call(base, "until-limit", boundary, 10)
-    assert worker.outcome == "failed" and worker.detail is None, worker.frames
+    assert worker.outcome == "failed" and worker.detail == "the proof call reached its wall limit", worker.frames
     assert worker.saved_point(base.spec).generation(Path(os.environ["HOLBUILD_CACHE"])).is_file()
 
     call(base, "find", two_boundaries, None)
@@ -549,7 +549,7 @@ def check_stopped_replay_saves(
     assert worker.outcome == "done" and not worker.replayed, worker.frames
 
     check_publication_at_wall_limit(root, worker, lambda: call(base, "find", boundary, 5))
-    assert worker.outcome == "failed" and worker.detail is None, worker.frames
+    assert worker.outcome == "failed" and worker.detail == "the proof call reached its wall limit", worker.frames
     call(worker.saved_point(base.spec), "find", None, None)
     assert worker.outcome == "done" and not worker.replayed, worker.frames
 
@@ -926,6 +926,10 @@ def main(
         phases = replay_at(pins, scratch_point, f"before {before}", "done")
         assert "name=call-replay-deps\t" not in phases, phases
         assert not worker.saved, worker.frames
+        portable_shared = Point((root / "portable-shared.spec").read_text().strip(),
+                                (root / "portable-shared.handles").read_text().splitlines()[0])
+        phases = replay_at(pins, portable_shared, f"before {before}", "done")
+        assert "name=call-replay-context\t" not in phases and "name=call-replay-deps\t" not in phases, phases
 
     extra = root / "worker-retained-extra"
     retained_extra = Point(retained_extra_spec, (root / "retained-extra.handles").read_text().splitlines()[0])

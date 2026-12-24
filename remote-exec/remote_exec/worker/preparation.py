@@ -518,16 +518,19 @@ class PreparationQueue:
             return "unavailable"
         return None
 
-    def _expire_queued(self) -> float:
-        next_poll = 1.0
+    def _expire_queued(self) -> float | None:
+        next_poll: float | None = None
         with lock_file(self._index_lock):
             for path in self._pending_paths():
                 job = _Job.read(path)
                 if reason := self._queued_stop_reason(path, job):
                     self._record(job, "stopped", reason=reason)
                     path.unlink()
-                elif job.deadline_us is not None:
-                    next_poll = min(next_poll, max(0.0, (job.deadline_us - now_us()) / 1_000_000))
+                else:
+                    delay = 1.0
+                    if job.deadline_us is not None:
+                        delay = min(delay, max(0.0, (job.deadline_us - now_us()) / 1_000_000))
+                    next_poll = delay if next_poll is None else min(next_poll, delay)
         return next_poll
 
     def _current(self, job: _Job) -> bool:

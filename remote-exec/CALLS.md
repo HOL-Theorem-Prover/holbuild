@@ -131,6 +131,9 @@ deadline, and an unclaimed edit once its claim window expires. A granted attempt
 follows its lease and the request's wall limit.
 Exceeding the wall limit ends the call as failed. An explicit cancellation
 ends it as cancelled. Both drain results already emitted by the child.
+Before reporting a failed, refused or limited location call, the driver has
+up to two seconds to publish completed before-declaration saves. It sends
+each handle as its publication succeeds.
 
 ## Edit-check receipts
 
