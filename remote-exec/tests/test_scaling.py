@@ -1382,17 +1382,18 @@ async def test_worker_count_must_fit_the_database_integer_over_http(
 
 
 @pytest.mark.parametrize(
-    ("n", "headroom"), [(None, (1, 3, 4, 6)), (2, (1, 2, 3, 4)), (3, (1, 3, 4, 6))],
+    ("per_32", "minimum", "headroom"),
+    [(3, 0, (1, 3, 4, 6)), (2, 0, (1, 2, 3, 4)), (3, 3, (3, 3, 4, 6))],
 )
 def test_room_counts_pending_checks_and_uses_independent_limits(
-    n: int | None, headroom: tuple[int, ...],
+    per_32: int, minimum: int, headroom: tuple[int, ...],
 ) -> None:
     from remote_exec.coordinator.hosts import HostLease, HostTracker
 
     for base, extra in zip((16, 32, 48, 65), headroom, strict=True):
         host = f"host-{base}"
         now = datetime.now(UTC)
-        tracker = HostTracker() if n is None else HostTracker(n)
+        tracker = HostTracker(per_32, minimum)
         tracker.seen(host, "check", ["high", "standard"], lambda: now, kind="check", host_workers=base)
         ordinary = HostLease(host, "ordinary", ["high", "standard"])
         special = HostLease(host, "check", ["high", "standard"], kind="check")
@@ -1469,9 +1470,30 @@ def test_tracking_more_leases_cannot_free_an_active_child(monkeypatch: pytest.Mo
     ).allowed
 
 
-def test_check_room_defaults_to_three_extra_per_32(coordinator: Coordinator) -> None:
-    settings = coordinator.settings.model_dump(exclude={"checks_above_base_per_32"})
-    assert Settings(**settings).checks_above_base_per_32 == 3
+def test_default_check_room(coordinator: Coordinator) -> None:
+    settings = coordinator.settings.model_dump(exclude={"checks_above_base_per_32", "checks_above_base_min"})
+    defaults = Settings(**settings)
+    assert defaults.checks_above_base_per_32 == 3
+    assert defaults.checks_above_base_min == 0
+
+
+def test_minimum_allows_three_rechecks_above_sixteen_ordinary_jobs(
+    coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from remote_exec.coordinator.hosts import HostLease
+
+    monkeypatch.setenv("REMOTE_EXEC_CHECKS_ABOVE_BASE_MIN", "3")
+    settings = coordinator.settings.model_dump(exclude={"checks_above_base_min"})
+    tracker = Coordinator(coordinator.engine, coordinator.cache, Settings(**settings)).hosts
+    now = datetime.now(UTC)
+    tracker.seen("home", "check", ["standard"], lambda: now, kind="check", host_workers=16)
+    for index in range(16):
+        assert tracker.admit(uuid4(), HostLease("home", f"ordinary-{index}", ["standard"]), now).allowed
+    for index in range(3):
+        check = HostLease("home", f"check-{index}", ["standard"], kind="check")
+        assert tracker.admit(uuid4(), check, now).allowed
+    fourth = HostLease("home", "check-3", ["standard"], kind="check")
+    assert not tracker.admit(uuid4(), fourth, now).allowed
 
 
 @pytest.mark.parametrize("polls_again", [False, True])

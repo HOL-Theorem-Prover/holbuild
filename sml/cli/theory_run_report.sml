@@ -3,7 +3,8 @@ structure HolbuildTheoryRunReport :> sig
   datatype verdict_state = AwaitingVerdict | PassingVerdict
                          | FailingVerdict of HolbuildBuildExecWorkerInputs.action_failure
   val create : {emit : string -> unit, tc : HolbuildToolchain.t,
-                first_changed : int option, marked : bool} -> t
+                first_changed : int option, marked : bool,
+                check_runtime_module : (string -> string list -> unit) -> unit} -> t
   val event : (string -> unit) -> string -> string list -> unit
   val failure_event : (string -> unit) -> string -> string -> string list -> string option -> unit
   val kind : HolbuildBuildExecWorkerInputs.action_failure -> string
@@ -81,13 +82,15 @@ struct
 
   type t =
     {emit : string -> unit, tc : HolbuildToolchain.t, first_changed : int option, marked : bool,
+     check_runtime_module : (string -> string list -> unit) -> unit,
      lock : Mutex.mutex, notified : bool ref, observation : Cache.child_observation ref ref,
      verdict : verdict_state ref, proof_failure : Status.proof_failure option ref,
      export_start : Time.time option ref, metrics : (string * LargeInt.int) list ref,
      attempt_log : string option ref, proof_source : {file : string, deps : string} option ref}
 
-  fun create {emit, tc, first_changed, marked} : t =
+  fun create {emit, tc, first_changed, marked, check_runtime_module} : t =
     {emit = emit, tc = tc, first_changed = first_changed, marked = marked, lock = Mutex.mutex (),
+     check_runtime_module = check_runtime_module,
      notified = ref false, observation = ref (ref Cache.unstarted_child), verdict = ref AwaitingVerdict,
      proof_failure = ref NONE, export_start = ref NONE, metrics = ref [], attempt_log = ref NONE,
      proof_source = ref NONE}
@@ -128,7 +131,7 @@ struct
       if isSome started then Diagnostics.merge_phases (Diagnostics.hol_log_phases early path started (Option.map #ended outcome))
       else []
     end
-  fun send_verdict (report as {tc, first_changed, metrics, verdict, proof_failure, proof_source, ...} : t)
+  fun send_verdict (report as {tc, first_changed, check_runtime_module, metrics, verdict, proof_failure, proof_source, ...} : t)
       run_id record_verdict phases handles rows failed detail scan =
     let
       val {started, launched_at, ...} = child report
@@ -158,6 +161,7 @@ struct
               Status.json_string_field "toolchain_exact" (Base.exact_toolchain_key tc)]
            else [])
     in
+      if isSome started then check_runtime_module (send report) else ();
       record_verdict ();
       send report "verdict"
         ([Status.json_bool_field "ok" (not (isSome failed)),

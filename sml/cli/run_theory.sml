@@ -18,6 +18,7 @@ local
   structure LocalBuild = HolbuildBuildExecLocalBuild
   structure Schedule = HolbuildBuildExecScheduling
   structure Modules = HolbuildBuildExecWorkerModules
+  structure RuntimeModule = HolbuildProofRuntimeModule
   structure Failure = HolbuildBuildExecWorkerInputs
   structure Diagnostics = HolbuildBuildExecWorkerDiagnostics
   structure Keys = HolbuildActionAuxKeys
@@ -301,33 +302,46 @@ local
           (List.filter (fn name => HolbuildCache.is_regular_entry (Path.concat (dir, name))) (files ()))))]
     end
 
-  (* Module files only speed up loads, so a failure here loses no output.
-     A run that loads its parents again after a failed try reports once. *)
-  fun report_missing_modules send count log_dir root tc wanted =
+  (* FIND gives the missing theory modules and lists them in the file it is
+     given.  A run checks before it loads its parents and before its verdict,
+     until it has sent the event.  An earlier run's caller may still have to read
+     its list, so a run without missing theory modules leaves that file alone.
+     Module files only speed up loads, so a failure here loses no output. *)
+  fun modules_need log_dir tc =
     let
-      val reported = ref false
-      fun report () =
+      val sent = ref false
+      fun list_file name = Path.concat (log_dir, name)
+      fun check send find =
         let
-          val list = Path.concat (log_dir, "theory-modules.list")
           val _ = Base.ensure_dir log_dir
-          val missing = Modules.module_key_inventory list root tc wanted
+          val filled = list_file "theory-modules.list"
+          val missing = find filled
+          val list = if null missing then list_file "no-theory-modules.list" else filled
+          val runtime = RuntimeModule.missing tc
           fun row (name, key) =
             Wire.object [Status.json_string_field "key" key, Status.json_string_field "name" name]
         in
-          count "modstoremissn" (length missing);
-          if null missing then ()
-          else send "modules_need"
-                 [Status.json_string_field "store" (Path.file (Base.module_store tc)),
-                  Status.json_string_field "holdir" (#holdir tc),
-                  Status.json_string_field "list" list,
-                  Wire.field "modules" (Wire.array (map row missing))]
+          if null missing andalso not runtime then false
+          else
+            (if null missing then Base.write_text list "" else ();
+             send "modules_need"
+               ([Status.json_string_field "store" (Path.file (Base.module_store tc)),
+                 Status.json_string_field "holdir" (#holdir tc),
+                 Status.json_string_field "list" list,
+                 Wire.field "modules" (Wire.array (map row missing))]
+                @ (if runtime then [Status.json_bool_field "proof_runtime" true] else []));
+             true)
         end
         handle Thread.Interrupt => raise Thread.Interrupt
              | e as Wire.EventOutput _ => raise e
-             | e => Base.warn ("theory modules not checked: " ^ General.exnMessage e)
+             | e => (Base.warn ("theory modules not checked: " ^ General.exnMessage e); false)
     in
-      fn () => if !reported then () else (reported := true; report ())
+      fn send => fn find => if !sent then () else sent := check send find
     end
+
+  fun missing_theory_modules count root tc wanted list =
+    let val missing = Modules.module_key_inventory list root tc wanted
+    in count "modstoremissn" (length missing); missing end
 
   fun publish_outputs key policy target source_file {sig_path, sml_path, data_path} parents extras metadata =
     case Cache.publish_theory_cache (Cache.cache_warning_subject target source_file) key
@@ -445,7 +459,8 @@ local
       val target = #logical action
       val stage = Actions.action_stage root action
       val stage_root = Storage.stage_root_at root input_key
-      val log = Storage.current_build_log (Storage.current_log_dir root (#package action) target)
+      val log_dir = Storage.current_log_dir root package logical
+      val log = Storage.current_build_log log_dir
       val metadata_path = Base.build_metadata_path_at root {package = package, source = relative_path}
       val owner = Base.ExtraOutputOwner {package = package, source = relative_path, logical = logical}
       val extra_paths = Descriptor.extra_output_paths descriptor
@@ -459,7 +474,9 @@ local
             if dir = overlay orelse String.isPrefix (overlay ^ "/") dir then SOME dir
             else raise Cone.Invalid "dependency extra-output directory is outside its package overlay"
           end
-      val report = Report.create {emit = emit, tc = tc, first_changed = #first_changed request, marked = marked}
+      val need_modules = modules_need log_dir tc
+      val report = Report.create {emit = emit, tc = tc, first_changed = #first_changed request, marked = marked,
+                                  check_runtime_module = fn send => need_modules send (fn _ => [])}
       val validated = ref false
       val send = Report.send report
       fun loaded () = Report.loaded report (#deps_key action)
@@ -518,9 +535,8 @@ local
         loads = SOME (warm, load_wrappers warm policy)}
       val _ = case view of
           RestoredCone {theories, ...} =>
-            Base.before_fresh_preload :=
-              report_missing_modules send (count report) (Storage.current_log_dir root package logical) root tc
-                {project = theories, loads = #loads action}
+            Base.before_fresh_preload := (fn () =>
+              need_modules send (missing_theory_modules (count report) root tc {project = theories, loads = #loads action}))
         | SavedCone _ =>
         (Base.after_child_passed := (fn log =>
           if Diagnostics.log_names_missing_file (fn _ => true) log then
@@ -1623,12 +1639,14 @@ local
         resolve_planned request input
       val dat_cache = Storage.new_file_hash_cache ()
       val log_dir = Storage.current_log_dir root (Base.package node) (Base.logical_name node)
+      val need_modules = modules_need log_dir tc
       val report = Report.create {emit = emit, tc = tc, first_changed = first_changed,
-                                  marked = Proof.probe_points_enabled policy}
+                                  marked = Proof.probe_points_enabled policy,
+                                  check_runtime_module = fn send => need_modules send (fn _ => [])}
       val _ = Cache.publish_builds_remotely := false
       val _ = set_load_policy {mark_deps_loaded = true, read_only_module_store = true, loads = NONE}
-      val _ = Base.before_fresh_preload :=
-        report_missing_modules (Report.send report) (count report) log_dir root tc (Planned.preload_inputs dependencies)
+      val _ = Base.before_fresh_preload := (fn () =>
+        need_modules (Report.send report) (missing_theory_modules (count report) root tc (Planned.preload_inputs dependencies)))
       val _ = use_inputs request
       val tools = tool_publication run report
       (* Preparing the dependencies can write a file that the input key doesn't
