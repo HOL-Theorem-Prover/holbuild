@@ -290,6 +290,24 @@ expect_exec_action run-ring-conflict 3 status=failed failure=publish
 cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
 cmp "$live_root/ac/$ac" "$tmpdir/run-live"
 
+# A transient preferred PUT must not overwrite an unread backup.
+rm "$lost_root/ac/$ac"
+printf '503\n' > "$lost_control/ac-put-status"
+run_exec_action_in_worker_dir run-failover-conflict "$spec"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+expect_exec_action run-failover-conflict 3 status=failed failure=publish
+require_grep 'publishstart:[0-9]' "$tmpdir/run-failover-conflict.result"
+
+# The same failure can route a new publication to an empty backup.
+rm "$live_root/ac/$ac"
+run_exec_action_in_worker_dir run-failover-empty "$spec"
+expect_exec_action run-failover-empty 0 status=built
+require_file "$live_root/ac/$ac"
+require_no_file "$lost_root/ac/$ac"
+rm "$lost_control/ac-put-status"
+cp "$tmpdir/run-dangling" "$lost_root/ac/$ac"
+cp "$tmpdir/run-live" "$live_root/ac/$ac"
+
 # The checksum can be correct while the inner manifest is invalid.
 python3 - "$tmpdir/run-live" "$tmpdir/run-bad-inner" <<'PYTEST'
 from hashlib import sha256

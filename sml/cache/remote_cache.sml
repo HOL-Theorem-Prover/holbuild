@@ -797,12 +797,13 @@ fun with_write_urls [] _ = (NONE, HolbuildCacheBackend.Skipped)
           | _ => put (url :: eligible)
       end
 
-fun curl_put_urls_at headers {urls, src} =
+fun curl_put_urls_at_using before_put headers {urls, src} =
   let
     val observed = ref NONE
     val active = Option.map (fn token => fn () => not (!token)) (HolbuildProcessGroup.current_cancellation_token ())
-    fun put url = put_status active (fn result => observed := SOME result)
-      {headers = headers, cli_options = []} {url = url, src = src}
+    fun observe result = observed := SOME result
+    fun put url = before_put observe url (fn () =>
+      put_status active observe {headers = headers, cli_options = []} {url = url, src = src})
   in
     case send_urls_using active (fn _ => !observed) (fn _ => true) "PUT" urls src put of
         NONE => (NONE, HolbuildCacheBackend.Skipped)
@@ -816,6 +817,9 @@ fun curl_put_urls_at headers {urls, src} =
   handle Thread.Interrupt => raise Thread.Interrupt
        | e as Unavailable _ => raise e
        | e => (NONE, HolbuildCacheBackend.Conflict (General.exnMessage e))
+
+fun curl_put_urls_at headers request =
+  curl_put_urls_at_using (fn _ => fn _ => fn put => put ()) headers request
 
 fun curl_put_urls headers request = #2 (curl_put_urls_at headers request)
 
@@ -1054,7 +1058,7 @@ fun decode_run_entry key names text : run_entry =
    an invalid run manifest is instead an unavailable run entry. The
    consumer inspects outputs after the metadata request has finished, so
    its CAS requests can use the cache's transport breaker independently. *)
-fun find_run_entry cache key names use_entry =
+fun find_run_entry_using missing cache key names use_entry =
   let
     fun read [] = NONE
       | read urls =
@@ -1089,14 +1093,18 @@ fun find_run_entry cache key names use_entry =
                         SOME result => SOME result
                       | NONE => read (List.filter (fn candidate => candidate <> url) urls)
                   end
-              | SOME (_, HolbuildHttp.Response 404) =>
-                  if !corrupt then unreadable ("corrupt remote action entry " ^ key) else NONE
+              | SOME (url, HolbuildHttp.Response 404) =>
+                  if !corrupt then unreadable ("corrupt remote action entry " ^ key)
+                  else (missing url; NONE)
               | _ => unreadable ("could not read remote action entry " ^ key)
           end
   in
     Stats.manifest_read key;
     read (action_urls cache key)
   end
+
+fun find_run_entry cache key names use_entry =
+  find_run_entry_using (fn _ => ()) cache key names use_entry
 
 fun get_run_entry cache key names = find_run_entry cache key names SOME
 
@@ -1231,17 +1239,19 @@ fun repair_run_action_replicas cache
     (run () before cleanup ()) handle e => (cleanup (); raise e)
   end
 
-fun publish_action_metadata_at cache key metadata =
+fun publish_action_metadata_at_using put cache key metadata =
   let
     val tmp = temp_path "action-put"
     val urls = action_urls cache key
     fun cleanup () = File.remove_file tmp
     fun publish () =
-      ((write_text tmp metadata; curl_put_urls_at [] {urls = urls, src = tmp} before cleanup ())
+      ((write_text tmp metadata; put [] {urls = urls, src = tmp} before cleanup ())
        handle e => (cleanup (); raise e))
   in
     publish ()
   end
+
+val publish_action_metadata_at = publish_action_metadata_at_using curl_put_urls_at
 
 fun publish_action_metadata cache key metadata = #2 (publish_action_metadata_at cache key metadata)
 
@@ -1301,14 +1311,14 @@ fun replace_action_everywhere cache {key, text} =
     handle e as Unavailable _ => raise e
          | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
 
-fun put_action_using get fits cache policy {key, text} =
+fun put_action_if fits cache policy {key, text} =
   if disabled () then HolbuildCacheBackend.Skipped
   else
     let
       val urls = action_urls cache key
       val metadata = action_metadata cache key text
     in
-      case get cache key of
+      case get_action cache key of
           SOME existing =>
             (case policy of
                  HolbuildCacheBackend.PutIfAbsent => HolbuildCacheBackend.Conflict (hd urls)
@@ -1320,12 +1330,42 @@ fun put_action_using get fits cache policy {key, text} =
   handle e as Unavailable _ => raise e
        | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
 
-val put_action_if = put_action_using get_action
 fun put_action cache policy entry = put_action_if (fn () => true) cache policy entry
 
-fun put_run_action check cache names entry =
-  let fun get remote key = Option.map #text (get_run_entry remote key (SOME names))
-  in put_action_using get (fn () => (check (); true)) cache HolbuildCacheBackend.PutIfAbsentOrSame entry end
+fun put_run_action check cache names {key, text} =
+  if disabled () then HolbuildCacheBackend.Skipped
+  else
+    let
+      val missed = ref NONE
+      val get = get_status_using NONE (revalidation_headers true)
+      fun before_put observe url put =
+        (check ();
+         if !missed = SOME url then (missed := NONE; put ())
+         else
+           let
+             val result = traced "GET" url "/dev/null" (fn () =>
+               get {url = url, dst = "/dev/null", timeout = stall_timeout_seconds})
+             val _ = observe result
+           in
+             case result of
+                 HolbuildHttp.Response 404 => (check (); put ())
+               (* A resident goes through the worker's checked reconciliation. *)
+               | HolbuildHttp.Response code =>
+                   if successful_put_code code then HolbuildHttp.Response 409 else result
+               | _ => result
+           end)
+    in
+      case find_run_entry_using (fn url => missed := SOME url) cache key (SOME names) SOME of
+          SOME existing =>
+            if #text existing = text then HolbuildCacheBackend.AlreadyPresent
+            else HolbuildCacheBackend.Conflict (hd (action_urls cache key))
+        | NONE =>
+            #2 (publish_action_metadata_at_using (curl_put_urls_at_using before_put) cache key
+                  (action_metadata cache key text))
+    end
+  handle Thread.Interrupt => raise Thread.Interrupt
+       | e as Unavailable _ => raise e
+       | e => HolbuildCacheBackend.Conflict (General.exnMessage e)
 
 fun has_blob cache sha256 = Option.isSome (lookup_blob cache sha256)
 
