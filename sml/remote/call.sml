@@ -262,7 +262,11 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
             val tail = ref NONE
             fun ending text =
               case HTTP.json_string_field "outcome" text of
-                  SOME "unavailable" => Worker.Unavailable "the saved generation is absent"
+                  SOME "unavailable" =>
+                    Worker.Unavailable
+                      (case Option.getOpt (record_field text "detail", "") of
+                           "" => "the saved state or a required input is unavailable"
+                         | detail => detail)
                 | SOME "stale_handle" => Worker.Unavailable "the checked point is stale"
                 | _ => case required "state" text of
                            "done" => Worker.Completed
