@@ -2249,7 +2249,6 @@ async def test_ordinary_repeat_saver_routing(
     http: httpx.AsyncClient,
     coordinator: Coordinator,
     cache: FakeCache,
-    monkeypatch: pytest.MonkeyPatch,
     path: str,
     state: str,
 ) -> None:
@@ -2339,7 +2338,6 @@ async def test_ordinary_repeat_saver_routing(
                 pending.append(waiter)
                 await wait_until(lambda: any(w.worker == worker for w in coordinator.claim_waiters), 2)
         else:
-            monkeypatch.setattr(coordinator, "_wake_ready", lambda *_args: None)
             coordinator.report_worker(away.id, "away-ordinary", ["high", "standard"] if away_burst else ["standard"])
 
         if state == "refused":
@@ -2395,6 +2393,138 @@ async def test_ordinary_repeat_saver_routing(
         for waiter in pending:
             waiter.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def test_cancelled_repeat_never_regains_a_hold_from_an_in_flight_ranking(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    coordinator.settings.warm_workers = 4
+    await save_repeat(http, cache)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.report_worker("home", "home-ordinary", ["standard"], idle=True)
+    coordinator.report_worker("away", "away-check", ["standard"], kind="check", host_workers=16)
+    batch = await submit_as(http, "edit", "repeat")
+    key = batch, input_key("edit")
+    assert coordinator.check_routes[key].ordinary_bypass("home")
+    coordinator.rankings.clear()
+    read, resume = asyncio.Event(), asyncio.Event()
+
+    async def after_read(_connection: asyncpg.Connection) -> None:
+        read.set()
+        await resume.wait()
+
+    def pause_ranking(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
+        if not read.is_set() and context.compiled.statement is sql.CLAIM_CANDIDATES:
+            conn.connection.dbapi_connection.run_async(after_read)
+
+    with sql_listener(coordinator.engine.sync_engine, "after_cursor_execute", pause_ranking):
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            pulling = group.create_task(claim(http, worker="away", host=asdict(make_host_report("away"))))
+            try:
+                await read.wait()
+                assert await coordinator.cancel(batch) == "cancelled"
+                assert key not in coordinator.holds.check_keys()
+            finally:
+                resume.set()
+            assert await pulling is None
+    assert key not in coordinator.holds.check_keys()
+
+
+async def test_pull_of_a_repeat_newly_unblocked_by_expiry_uses_fleet_routing(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    coordinator.settings.warm_workers = 4
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "home-ordinary", ["standard"], idle=True)
+    coordinator.report_worker("away", "away-check", ["standard"], kind="check", host_workers=16)
+    batch = await submit_as(http, "edit", "repeat")
+    key = batch, input_key("edit")
+    first_ready = coordinator.holds.checks[key].at
+    assert first_ready is not None and coordinator.check_routes[key].ordinary_bypass("home")
+    peer = UUID(await submit(http, ["edit"], probe="false"))
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(records.actions.update().where(records.action_batch == peer).values(tier="high"))
+    blocking = await coordinator.claim(["high"], "blocking-peer")
+    assert blocking is not None and blocking.batch_id == peer
+    async with coordinator.engine.begin() as conn:
+        now = await conn.scalar(sa.select(sa.func.now()))
+        assert now is not None
+        await conn.execute(records.leases.update().where(records.lease_batch == peer).values(expires_at=now))
+    assert now > first_ready
+    assert coordinator.holds.checks[key].at == first_ready
+    coordinator.clock = lambda: now
+
+    picked = await claim(http, worker="away", host=asdict(make_host_report("away")))
+    assert picked is not None and picked["batch_id"] == str(batch)
+
+
+@pytest.mark.parametrize("hint_only", [False, True])
+async def test_an_ordinary_saver_claim_rechecks_its_hold_after_the_action_lock(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, hint_only: bool,
+) -> None:
+    await save_repeat(http, cache)
+    coordinator.report_worker("home", "home-ordinary", ["standard"], idle=True)
+    coordinator.report_worker("away", "away-check", ["standard"], kind="check", host_workers=16)
+    batch = await submit_as(http, "edit", "repeat")
+    key = batch, input_key("edit")
+    now = coordinator.holds.checks[key].at
+    assert now is not None and coordinator.check_routes[key].ordinary_bypass("home")
+    coordinator.clock = lambda: now
+    coordinator.settings.run_slots = 0
+    expired = False
+
+    def after_lock(_conn: sa.Connection, statement: sa.Executable, *_args: None) -> None:
+        nonlocal expired, now
+        if statement is sql.CLAIM_ACTION and not expired:
+            assert now is not None
+            now += timedelta(milliseconds=500)
+            expired = True
+
+    with sql_listener(coordinator.engine.sync_engine, "after_execute", after_lock):
+        picked, _ = await coordinator._claim(["standard"], coordinator_module.ClaimCtx(
+            "home-ordinary", host_id="home", worker_tiers=["standard"],
+            hint_only=frozenset({"standard"}) if hint_only else frozenset(),
+        ))
+    assert expired
+    if hint_only:
+        assert picked is None
+        picked = await coordinator.claim(["standard"], "home-ordinary", host_id="home")
+    assert picked is not None and picked.batch_id == batch
+
+
+async def test_publishing_an_ordinary_hold_repolls_an_in_flight_saver_claim(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await save_repeat(http, cache)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.report_worker("home", "home-ordinary", ["standard"], idle=True)
+    coordinator.report_worker("away", "away-check", ["standard"], kind="check", host_workers=16)
+    coordinator.settings.run_slots = 0
+    monkeypatch.setattr(coordinator_module, "CLAIM_RECHECK_SECONDS", 60)
+    before_park, resume = asyncio.Event(), asyncio.Event()
+    polls = 0
+
+    async def disconnected() -> bool:
+        nonlocal polls
+        polls += 1
+        if polls == 2:
+            before_park.set()
+            await resume.wait()
+        return False
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        waiting = group.create_task(coordinator.claim(
+            ["standard"], "home-ordinary", 30, disconnected=disconnected, host_id="home",
+        ))
+        await before_park.wait()
+        assert not coordinator.claim_waiters
+        batch = await submit_as(http, "edit", "repeat")
+        assert coordinator.check_routes[batch, input_key("edit")].ordinary_bypass("home")
+        resume.set()
+        picked = await waiting
+        assert picked is not None and picked.batch_id == batch
 
 
 @pytest.mark.parametrize("full", [None, "ordinary", "finishing", "check"])

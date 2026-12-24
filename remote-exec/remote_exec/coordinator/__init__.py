@@ -2227,6 +2227,7 @@ class Coordinator:
         *,
         include_pending: bool = False,
         check_hosts: _CheckHosts | None = None,
+        publishing: bool = False,
     ) -> CheckRouting:
         saver = self.locality_index.last_host.get(check.theory)
         loop = asyncio.get_running_loop()
@@ -2238,6 +2239,9 @@ class Coordinator:
             return check_hosts
 
         def ordinary_saver(host: str) -> bool:
+            # Pulls can see a retry before the wake path tracks it for route refresh.
+            if not publishing and ((tracked := self.holds.checks.get(check.key)) is None or tracked.at != check.at):
+                return False
             return (
                 self.hosts.quarantine(host, self.clock) is None
                 and not self.hosts.memory_short(host, self.clock)
@@ -2304,8 +2308,6 @@ class Coordinator:
         if not self.holds.after_last_grant(check):
             return None
         route = self._route_check(check, now, include_pending=True, check_hosts=check_hosts)
-        if route.ordinary_hold:
-            self.holds.track_ordinary_check(check, route)
         if ctx.kind != "check" or ctx.host_id is None:
             return route
         if self.hosts.draining(ctx.host_id, ctx.worker):
@@ -3466,7 +3468,7 @@ class Coordinator:
         now = self.clock()
         if check_hosts is None:
             check_hosts = self._check_hosts_by_tier(now)
-        route = self._route_check(check, now, check_hosts=check_hosts)
+        route = self._route_check(check, now, check_hosts=check_hosts, publishing=True)
         previous = self.check_routes.get(check.key)
         if changed_only and route == previous:
             return False

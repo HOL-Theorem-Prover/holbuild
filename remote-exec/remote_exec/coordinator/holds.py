@@ -147,7 +147,7 @@ class Holds:
         self.checks[check.key] = check
         if route.publication and check.at is not None:
             self.pending_checks[check.key] = check.at
-        self.track_ordinary_check(check, route)
+        self._track_ordinary_check(check, route)
         releases = self.released_checks.get(check.key)
         if releases is not None and releases.at != check.at:
             del self.released_checks[check.key]
@@ -158,14 +158,15 @@ class Holds:
             releases.causes.setdefault(route.saver, route.released)
         return True
 
-    def track_ordinary_check(self, check: ReadyCheck, route: CheckRouting) -> None:
-        at, saver = check.at, route.saver
-        if at is None or saver is None or route.publication or route.released is not None:
-            return
-        if not route.ordinary_bypass(saver) or route.refusing_host == saver:
-            return
-        if (held := self.ordinary_checks.get(check.key)) is None or held[0] <= at:
-            self.ordinary_checks[check.key] = (at, saver)
+    def _track_ordinary_check(self, check: ReadyCheck, route: CheckRouting) -> None:
+        if (held := self.ordinary_checks.get(check.key)) is not None and held[0] != check.at:
+            del self.ordinary_checks[check.key]
+        if (
+            check.at is not None and route.saver is not None
+            and route.ordinary_hold and not route.publication and route.released is None
+            and route.refusing_host != route.saver
+        ):
+            self.ordinary_checks[check.key] = (check.at, route.saver)
 
     def check_keys(self) -> set[tuple[UUID, str]]:
         return (
