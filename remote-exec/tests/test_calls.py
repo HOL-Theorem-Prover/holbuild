@@ -49,7 +49,6 @@ from helpers import (
     spec,
     start_call,
     submit,
-    submit_as,
     submit_text,
     wait_for_backend,
     wait_until,
@@ -2469,40 +2468,6 @@ async def test_parked_check_worker_releases_call_on_a_newer_short_report(
             saver.cancel()
             await asyncio.gather(saver, return_exceptions=True)
         await asyncio.gather(listener, return_exceptions=True)
-
-
-@pytest.mark.parametrize("via_work", [False, True])
-async def test_call_grant_releases_repeat_held_for_the_same_ordinary_worker(
-    http: httpx.AsyncClient,
-    cache: FakeCache,
-    coordinator: Coordinator,
-    via_work: bool,
-) -> None:
-    now = coordinator.clock() - timedelta(minutes=1)
-    coordinator.clock = lambda: now
-    point = await save_point(http, cache, "point", checkpoint_target=True)
-    coordinator.report_worker("away", "check", ["standard"], kind="check", host_workers=16)
-    waiter = asyncio.create_task(
-        claim(
-            http,
-            worker="parked-away",
-            host=asdict(make_host_report("away", rank=1)),
-            wait_s=20,
-        )
-    )
-    try:
-        await wait_until(lambda: any(w.worker == "parked-away" for w in coordinator.claim_waiters), timeout=3)
-        repeat = await submit_as(http, "edit", "point")
-        assert any(w.worker == "parked-away" for w in coordinator.claim_waiters)
-        call_id = await start_call(http, point.request("uses-idle-worker"))
-        home = await call_claim(http, worker="source-worker", via_work=via_work)
-        assert home.status_code == 200 and home.json()["call_id"] == call_id
-        assert all(w.worker != "parked-away" for w in coordinator.claim_waiters)
-        lease = await asyncio.wait_for(waiter, timeout=3)
-        assert lease is not None and lease["batch_id"] == str(repeat)
-    finally:
-        waiter.cancel()
-        await asyncio.gather(waiter, return_exceptions=True)
 
 
 async def test_expired_call_holds_for_the_saver_again(http, point, coordinator: Coordinator) -> None:

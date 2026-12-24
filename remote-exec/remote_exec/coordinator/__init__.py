@@ -473,10 +473,7 @@ class _BuildChoice:
     only_held: bool
 
 
-@dataclass(frozen=True, slots=True)
-class _CheckHosts:
-    kept: Callable[[str, int], set[str]]
-    preferred: Callable[[str, bool, str | None], frozenset[str]]
+_CheckHosts = Callable[[str, bool, str | None], frozenset[str]]
 
 
 @dataclass
@@ -605,24 +602,6 @@ class _HostCapacity(NamedTuple):
     slots: int
 
 
-@dataclass(frozen=True)
-class _PackingLine:
-    hosts: list[_HostCapacity]
-    leases: int
-    demand: int
-    minimum: int
-
-    def kept(self, ready: int) -> set[str]:
-        budget = max(self.minimum, self.leases + max(ready, self.demand))
-        kept: set[str] = set()
-        for capacity in self.hosts:
-            if budget <= 0:
-                break
-            kept.add(capacity.host)
-            budget -= capacity.slots
-        return kept
-
-
 @dataclass(eq=False)
 class _PackingRead:
     number: int
@@ -745,7 +724,6 @@ class Coordinator:
             lambda: self.clock(),
             self._call_room_released,
             self._rollback_grant,
-            self._refresh_check_wakes,
             self._ordinary_call_allowed,
             self.producers,
             self._edit_build_settled,
@@ -765,7 +743,6 @@ class Coordinator:
         self.claimable: dict[str, int] = {}
         self.leased: Counter[str] = Counter()
         self.packing_reads: set[_PackingRead] = set()
-        self.packing_excluded: set[tuple[UUID, str]] = set()
         self.check_wake_reads: set[_CheckWakeRead] = set()
         self.packing_sequence = 0
         self.packing_installed = 0
@@ -2228,54 +2205,32 @@ class Coordinator:
         *,
         include_pending: bool = False,
         check_hosts: _CheckHosts | None = None,
-        publishing: bool = False,
     ) -> CheckRouting:
         saver = self.locality_index.last_host.get(check.theory)
         loop = asyncio.get_running_loop()
-
-        def placement() -> _CheckHosts:
-            nonlocal check_hosts
-            if check_hosts is None:
-                check_hosts = self._check_hosts_by_tier(now)
-            return check_hosts
-
-        def ordinary_saver(host: str) -> bool:
-            # Pulls can see a retry before the wake path tracks it for route refresh.
-            if not publishing and ((tracked := self.holds.checks.get(check.key)) is None or tracked.at != check.at):
-                return False
-            return (
-                self.hosts.quarantine(host, self.clock) is None
-                and not self.hosts.memory_short(host, self.clock)
-                and self.hosts.has_memory_reading(host, now)
-                and self.hosts.has_idle_ordinary_worker(host, check.tier, now, include_pending=include_pending)
-                and (
-                    self.holds.ordinary_checks.get(check.key) == (check.at, host)
-                    or host in placement().kept(check.tier, 1)
-                )
-            )
-
         return self.holds.route_check(
             check,
             self.hosts,
             saver,
-            lambda refusing_host: placement().preferred(check.tier, include_pending, refusing_host),
+            lambda refusing_host: (check_hosts or self._check_hosts_by_tier(now))(
+                check.tier,
+                include_pending,
+                refusing_host,
+            ),
             now,
             loop.time(),
             deps=self.locality_index.deps_key(check.theory),
             include_pending=include_pending,
-            ordinary_saver=ordinary_saver,
         )
 
     def _check_hosts_by_tier(self, now: datetime) -> _CheckHosts:
-        packing = functools.cache(self._packing_line)
-
         @functools.cache
-        def kept(tier: str, ready: int) -> set[str]:
-            return packing(tier).kept(ready)
+        def kept(tier: str) -> set[str]:
+            return self._kept_hosts(1, tier)
 
         @functools.cache
         def eligible(tier: str, include_pending: bool) -> tuple[str, ...]:
-            return self._first_check_hosts(tier, now, kept(tier, 1), include_pending=include_pending)
+            return self._first_check_hosts(tier, now, kept, include_pending=include_pending)
 
         @functools.cache
         def preferred(tier: str, include_pending: bool, refusing_host: str | None) -> frozenset[str]:
@@ -2284,19 +2239,19 @@ class Coordinator:
                 hosts = tuple(host for host in hosts if host != refusing_host)
             return frozenset(hosts[: (len(hosts) + 1) // 2])
 
-        return _CheckHosts(kept, preferred)
+        return preferred
 
     def _first_check_hosts(
         self,
         tier: str,
         now: datetime,
-        kept: set[str],
+        kept: Callable[[str], set[str]],
         *,
         include_pending: bool,
     ) -> tuple[str, ...]:
         hosts = sorted(
             self._waiter_rank(["high"], host, self.hosts.reports[host].report.rank)
-            for host in kept & self.hosts.host_bases.keys() & self.hosts.reports.keys()
+            for host in kept(tier) & self.hosts.host_bases.keys() & self.hosts.reports.keys()
             if not self.hosts.memory_short(host, self.clock)
             and self.hosts.first_check_workers_present(host, tier, now, include_pending=include_pending)
         )
@@ -3194,9 +3149,6 @@ class Coordinator:
 
         High and ahead claims exclude warm capacity because warm workers cannot take them.
         """
-        return self._packing_line(tier, ahead=ahead).kept(ready)
-
-    def _packing_line(self, tier: str, *, ahead: bool = False) -> _PackingLine:
         now = self.clock()
         full = self.hosts.hosts_at_base(now)
         burst_only = tier == "high" or ahead
@@ -3213,15 +3165,23 @@ class Coordinator:
             leases,
             self._burst_ranks(now),
         )
-        hosts = sorted(
+        hosts = [
             capacity for host in self.hosts.workers if (capacity := self._packing_capacity(host, packing)) is not None
-        )
+        ]
         if burst_only:
             demand = self.ready_high if tier == "high" else self.ready_builds
             if ahead:
                 demand += self._ahead_ready(tier)
-            return _PackingLine(hosts, sum(leases[capacity.host] for capacity in hosts), demand, 0)
-        return _PackingLine(hosts, len(ordinary), self.ready_builds, self.settings.warm_workers)
+            budget = sum(leases[capacity.host] for capacity in hosts) + max(ready, demand)
+        else:
+            budget = max(self.settings.warm_workers, len(ordinary) + max(ready, self.ready_builds))
+        kept: set[str] = set()
+        for capacity in sorted(hosts):
+            if budget <= 0:
+                break
+            kept.add(capacity.host)
+            budget -= capacity.slots
+        return kept
 
     def _packing_waiters(
         self,
@@ -3470,9 +3430,7 @@ class Coordinator:
         check_hosts: _CheckHosts | None = None,
     ) -> bool:
         now = self.clock()
-        if check_hosts is None:
-            check_hosts = self._check_hosts_by_tier(now)
-        route = self._route_check(check, now, check_hosts=check_hosts, publishing=True)
+        route = self._route_check(check, now, check_hosts=check_hosts)
         previous = self.check_routes.get(check.key)
         if changed_only and route == previous:
             return False
@@ -3489,7 +3447,7 @@ class Coordinator:
                     self.ordinary_ready[host] += 1
         elif new_ready or previous is None or previous.hosts:
             self.made_ready += 1
-        return self._offer_check(check, route, now, check_hosts=check_hosts)
+        return self._offer_check(check, route, now)
 
     def _offer_check(
         self,
@@ -3498,7 +3456,6 @@ class Coordinator:
         now: datetime,
         *,
         saver_only: bool = False,
-        check_hosts: _CheckHosts | None = None,
     ) -> bool:
         # A saver can still be reading its ranking when the offer arrives.
         if (saver := route.saver) is not None and route.offers(saver, "check"):
@@ -3514,22 +3471,15 @@ class Coordinator:
             and (not saver_only or (w.kind == "check" and w.rank.host_id == route.saver))
             and self._waiter_has_room(w, now)
         )
-        kept: set[str] | None = None
-
-        def fits(waiter: ClaimWaiter) -> bool:
-            nonlocal kept
-            if waiter.kind == "check" or route.ordinary_bypass(waiter.rank.host_id):
-                return True
-            if kept is None:
-                kept = (
-                    self._kept_hosts(int(not route.hosts), check.tier)
-                    if check_hosts is None
-                    else check_hosts.kept(check.tier, int(not route.hosts))
-                )
-            return not self._tail_host(waiter.rank, kept)
-
+        kept: set[str] = (
+            set() if route.ordinary_hold or saver_only else self._kept_hosts(int(not route.hosts), check.tier)
+        )
         chosen = min(
-            (w for w in waiters if fits(w)),
+            (
+                w
+                for w in waiters
+                if w.kind == "check" or not self._tail_host(w.rank, kept) or route.ordinary_bypass(w.rank.host_id)
+            ),
             key=lambda w: (w.kind != "check", w.rank.host_id != route.saver, w.rank),
             default=None,
         )
@@ -3744,7 +3694,6 @@ class Coordinator:
         if read.number < self.packing_installed:
             return
         self.packing_installed = read.number
-        self.packing_excluded = read.excluded & read.observed
         for key in read.tracked.keys() - read.observed:
             if self.holds.checks.get(key) is read.tracked[key]:
                 self.holds.checks.pop(key)
@@ -3773,9 +3722,7 @@ class Coordinator:
         for read in self.packing_reads:
             if key not in read.excluded:
                 read.leased[tier] += 1
-        excluded = key in self.packing_excluded
-        self.packing_excluded.discard(key)
-        if not (held_check or excluded):
+        if not held_check:
             self.leased[tier] += 1
             self.claimable[tier] = max(0, self.claimable.get(tier, 0) - 1)
             self.ready_builds = max(0, self.ready_builds - 1)

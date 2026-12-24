@@ -1,7 +1,6 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Literal
 from uuid import UUID
 
 from remote_exec.formats import WorkerKind
@@ -24,9 +23,6 @@ def _extend(hold: Hold, publication: Publication, cap: float) -> Hold:
     return Hold(hold.start, min(hold.start + cap, publication.deadline), hold.theory, publication)
 
 
-CheckRelease = SaverUnavailable | Literal["target_not_waiting"]
-
-
 @dataclass(frozen=True)
 class CheckRouting:
     saver: str | None
@@ -35,7 +31,7 @@ class CheckRouting:
     hosts: frozenset[str] = frozenset()
     until: datetime | None = None
     publication: bool = False
-    released: CheckRelease | None = None
+    released: SaverUnavailable | None = None
     ordinary_hold: bool = False
 
     def offers(self, host: str | None, kind: WorkerKind) -> bool:
@@ -61,7 +57,7 @@ class CheckRouting:
 @dataclass(frozen=True)
 class CheckReleases:
     at: datetime
-    causes: dict[str, CheckRelease] = field(default_factory=dict)
+    causes: dict[str, SaverUnavailable] = field(default_factory=dict)
 
 
 class Holds:
@@ -69,7 +65,6 @@ class Holds:
         self.builds: dict[tuple[UUID, str], Hold] = {}
         self.checks: dict[tuple[UUID, str], ReadyCheck] = {}
         self.pending_checks: dict[tuple[UUID, str], datetime] = {}
-        self.ordinary_checks: dict[tuple[UUID, str], tuple[datetime, str]] = {}
         self.released_checks: dict[tuple[UUID, str], CheckReleases] = {}
         self.refusing_hosts: dict[tuple[UUID, str], str] = {}
         self.pending_refusals: set[tuple[UUID, str]] = set()
@@ -82,42 +77,32 @@ class Holds:
         self, check: ReadyCheck, host_tracker: HostTracker, saver: str | None,
         first_hosts: Callable[[str | None], frozenset[str]], now: datetime, tick: float, *, deps: str | None = None,
         include_pending: bool = False,
-        ordinary_saver: Callable[[str], bool] | None = None,
     ) -> CheckRouting:
         refused = self.refusing_hosts.get(check.key)
         if saver is None:
             return self._check_hold(check, first_hosts, now, CheckRouting(None, refused))
-        unavailable = host_tracker.saver_unavailable(saver, check.tier, now, include_pending=include_pending)
+        unavailable = host_tracker.saver_unavailable(
+            saver, check.tier, now, include_pending=include_pending,
+        )
         route = CheckRouting(saver, refused, unavailable)
         if check.at is None:
             return route
         if refused == saver:
             return self._check_hold(check, first_hosts, now, route)
-        until = self._check_publication_until(check.theory, deps, saver, check.at, tick)
+        until = max(
+            (min(check.at + timedelta(seconds=publication_cap(key)), item.deadline_at)
+             for key in (check.theory, deps) if key is not None
+             for item in self.publications.get(key, {}).values() if item.host == saver and item.deadline > tick),
+            default=None,
+        )
         if until is not None and until > now:
             return replace(route, hosts=frozenset({saver}), until=until, publication=True, ordinary_hold=True)
         released = self.released_checks.get(check.key)
         if released is not None and released.at == check.at and (cause := released.causes.get(saver)) is not None:
             route = replace(route, released=cause)
         elif unavailable is not None:
-            until = check.at + timedelta(seconds=LOCALITY_HOLD_SECONDS)
-            if now < until:
-                if ordinary_saver is not None and ordinary_saver(saver):
-                    return replace(route, hosts=frozenset({saver}), until=until, ordinary_hold=True)
-            elif self.ordinary_checks.get(check.key) == (check.at, saver):
-                return replace(route, released="target_not_waiting")
             route = replace(route, released=unavailable)
         return self._check_hold(check, first_hosts, now, route)
-
-    def _check_publication_until(
-        self, theory: str, deps: str | None, saver: str, at: datetime, tick: float,
-    ) -> datetime | None:
-        return max(
-            (min(at + timedelta(seconds=publication_cap(key)), item.deadline_at)
-             for key in (theory, deps) if key is not None
-             for item in self.publications.get(key, {}).values() if item.host == saver and item.deadline > tick),
-            default=None,
-        )
 
     @staticmethod
     def _check_hold(
@@ -147,7 +132,6 @@ class Holds:
         self.checks[check.key] = check
         if route.publication and check.at is not None:
             self.pending_checks[check.key] = check.at
-        self._track_ordinary_check(check, route)
         releases = self.released_checks.get(check.key)
         if releases is not None and releases.at != check.at:
             del self.released_checks[check.key]
@@ -158,19 +142,9 @@ class Holds:
             releases.causes.setdefault(route.saver, route.released)
         return True
 
-    def _track_ordinary_check(self, check: ReadyCheck, route: CheckRouting) -> None:
-        if (held := self.ordinary_checks.get(check.key)) is not None and held[0] != check.at:
-            del self.ordinary_checks[check.key]
-        if (
-            check.at is not None and route.saver is not None
-            and route.ordinary_hold and not route.publication and route.released is None
-            and route.refusing_host != route.saver
-        ):
-            self.ordinary_checks[check.key] = (check.at, route.saver)
-
     def check_keys(self) -> set[tuple[UUID, str]]:
         return (
-            self.checks.keys() | self.pending_checks.keys() | self.ordinary_checks.keys() | self.released_checks.keys()
+            self.checks.keys() | self.pending_checks.keys() | self.released_checks.keys()
             | self.refusing_hosts.keys() | self.pending_refusals | self.last_grants.keys()
         )
 
@@ -178,7 +152,6 @@ class Holds:
         self.checks.pop(key, None)
         self.refusing_hosts.pop(key, None)
         self.pending_refusals.discard(key)
-        self.ordinary_checks.pop(key, None)
         self.released_checks.pop(key, None)
         self.last_grants.pop(key, None)
         return self.pending_checks.pop(key, None)

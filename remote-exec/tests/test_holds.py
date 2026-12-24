@@ -7,6 +7,7 @@ import pytest
 from remote_exec.coordinator import holds
 from remote_exec.coordinator.hosts import HostTracker
 from remote_exec.coordinator.models import Hold, HostReport, ReadyCheck
+from remote_exec.formats import WorkerKind
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -79,21 +80,39 @@ def test_first_check_placement_runs_only_while_the_hold_is_live() -> None:
     first_hosts.assert_not_called()
 
 
-def test_released_repeat_does_not_rehold_for_an_ordinary_saver() -> None:
-    state = holds.Holds()
+@pytest.mark.parametrize(
+    ("ordinary", "check", "healthy"),
+    [
+        ((0, 18), None, True),
+        (None, (0, 18), True),
+        ((4, 18), (0, 2), False),
+        ((4, 2), (0, 18), True),
+        ((0, 18), (4, 2), True),
+        ((0, 2), (4, 18), False),
+        ((120, 18), (121, 18), False),
+        (None, None, False),
+    ],
+)
+def test_repeat_uses_the_freshest_saver_memory_report(
+    ordinary: tuple[int, int] | None,
+    check: tuple[int, int] | None,
+    healthy: bool,
+) -> None:
     tracker = HostTracker()
-    check = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
-    tracker.seen("saver", "ordinary", ["standard"], lambda: START, kind="ordinary")
-
-    def no_hosts(_refusing_host: str | None) -> frozenset[str]:
-        return frozenset()
-
-    released = state.route_check(check, tracker, "saver", no_hosts, START, 0)
-    assert released.released == "no_check_worker"
-    assert state.track_check(check, released)
-    available = Mock(return_value=True)
-
-    route = state.route_check(check, tracker, "saver", no_hosts, START, 0, ordinary_saver=available)
-    assert route.offers("away", "ordinary")
-    assert route.dispatch("away") == "no_check_worker"
-    available.assert_not_called()
+    readings: tuple[tuple[WorkerKind, tuple[int, int] | None], ...] = (("ordinary", ordinary), ("check", check))
+    for kind, reading in readings:
+        if reading is not None:
+            age, available = reading
+            at = START - timedelta(seconds=age)
+            tracker.report(
+                HostReport(id="saver", memory_short=False, mem_available=available << 30), lambda: at, kind=kind
+            )
+    tracker.seen("saver", "worker", ["standard"], lambda: START, kind="check", host_workers=16)
+    ready = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    route = holds.Holds().route_check(ready, tracker, "saver", lambda _: frozenset(), START, 0)
+    if healthy:
+        assert route.hosts == {"saver"}
+        assert route.offers("saver", "check")
+    else:
+        assert route.released == "target_short"
+        assert route.offers("away", "ordinary")
