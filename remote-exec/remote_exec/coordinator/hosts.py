@@ -512,7 +512,6 @@ class HostTracker:
 
     def saver_unavailable(
         self, host: str, tier: str, now: datetime, *, include_pending: bool = False, failure_probe: bool = False,
-        memory_report: HostReport | None = None,
     ) -> SaverUnavailable | None:
         if not self.observed_up(host, now, kind="check", include_pending=include_pending, failure_probe=failure_probe):
             return "target_down"
@@ -528,7 +527,7 @@ class HostTracker:
         }
         if not live:
             return "target_down"
-        if not self.has_memory_reading(host, now, report=memory_report):
+        if not self.has_memory_reading(host, now):
             return "target_short"
         limit = self._room_limit(host, "check")
         if limit is not None and active.total() >= limit:

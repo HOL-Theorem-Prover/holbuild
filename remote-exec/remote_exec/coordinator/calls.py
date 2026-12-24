@@ -272,6 +272,7 @@ class CallCoordinator:
         clock: Callable[[], datetime],
         room_released: Callable[[UUID, bool], None],
         rollback_grant: Callable[[UUID], None],
+        refresh_check_wakes: Callable[[], None],
         ordinary_allowed: Callable[[r.ClaimReading, int], bool],
         producers: RunProducers,
         edit_settled: Callable[[UUID, EditBuildRelease], Awaitable[None]],
@@ -284,6 +285,7 @@ class CallCoordinator:
         self._room_released = room_released
         self._edit_settled = edit_settled
         self._rollback_grant = rollback_grant
+        self._refresh_check_wakes = refresh_check_wakes
         self._placement = CallPlacement(hosts, holds, clock, ordinary_allowed)
         self._producers = producers
         self._notifications = CallNotifications(engine, self._placement)
@@ -593,6 +595,7 @@ class CallCoordinator:
             timer.candidate_skipped()
             return None
         self._hosts.lease(token, pending)
+        self._refresh_check_wakes()
         return claim
 
     async def _place(

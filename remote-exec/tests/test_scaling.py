@@ -2339,8 +2339,7 @@ async def test_ordinary_repeat_saver_routing(
                 pending.append(waiter)
                 await wait_until(lambda: any(w.worker == worker for w in coordinator.claim_waiters), 2)
         else:
-            if state != "expired":
-                monkeypatch.setattr(coordinator, "_wake_ready", lambda *_args: None)
+            monkeypatch.setattr(coordinator, "_wake_ready", lambda *_args: None)
             coordinator.report_worker(away.id, "away-ordinary", ["high", "standard"] if away_burst else ["standard"])
 
         if state == "refused":
@@ -2447,15 +2446,15 @@ async def test_check_placement_scans_kept_hosts_once_per_tier_while_holds_are_li
     coordinator.report_worker(
         "burst", "check", ["high", "standard"], kind="check", host_workers=16, draining=not check_free,
     )
-    kept_hosts = coordinator._kept_hosts
+    packing_capacity = coordinator._packing_capacity
     scans: list[str] = []
     coordinator.locality_index.remember_saver("burst", "pkg:repeat")
 
-    def counted(ready: int = 0, tier: str = "standard", *, ahead: bool = False) -> set[str]:
-        scans.append(tier)
-        return kept_hosts(ready, tier, ahead=ahead)
+    def counted(host: str, packing: coordinator_module._HostPacking) -> coordinator_module._HostCapacity | None:
+        scans.append(packing.tier)
+        return packing_capacity(host, packing)
 
-    monkeypatch.setattr(coordinator, "_kept_hosts", counted)
+    monkeypatch.setattr(coordinator, "_packing_capacity", counted)
     for tier in ("high", "standard"):
         for n in range(3):
             theory = "pkg:first" if n == 2 and not check_free else "pkg:repeat"
@@ -2471,6 +2470,44 @@ async def test_check_placement_scans_kept_hosts_once_per_tier_while_holds_are_li
     coordinator.clock = lambda: now + timedelta(milliseconds=500)
     assert not coordinator._held_for(["high", "standard"], "burst")
     assert not scans
+
+
+async def test_releasing_ordinary_saver_holds_scans_packing_once(
+    coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.settings.warm_workers = 4
+    home = make_host_report("home")
+    coordinator.report_host(home)
+    coordinator.report_worker("home", "saver", ["standard"])
+    coordinator.report_worker("home", "check", ["standard"], kind="check", host_workers=16, draining=True)
+    coordinator.locality_index.remember_saver("home", "pkg:repeat")
+    waiters = []
+    for i in range(3):
+        worker = f"waiter-{i}"
+        coordinator.report_worker("away", worker, ["standard"])
+        waiters.append(coordinator_module.ClaimWaiter(
+            ["standard"], coordinator_module._claim_rank(["standard"], "away"), asyncio.get_running_loop().create_future(),
+            False, worker, "ordinary",
+        ))
+        check = coordinator_module.ReadyCheck(uuid4(), "standard", str(i), "pkg:repeat", now)
+        coordinator._wake_check(check)
+        assert coordinator.check_routes[check.key].ordinary_bypass("home")
+    coordinator.claim_waiters.extend(waiters)
+
+    packing_capacity = coordinator._packing_capacity
+    scans: list[str] = []
+
+    def counted(host: str, packing: coordinator_module._HostPacking) -> coordinator_module._HostCapacity | None:
+        if host == "home":
+            scans.append(packing.tier)
+        return packing_capacity(host, packing)
+
+    monkeypatch.setattr(coordinator, "_packing_capacity", counted)
+    coordinator.report_host(replace(home, memory_short=True))
+    assert all(waiter.wake.done() for waiter in waiters)
+    assert scans == ["standard"]
 
 
 @pytest.mark.parametrize("seconds", [0.3, 8.0])

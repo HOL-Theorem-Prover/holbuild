@@ -7,7 +7,7 @@ from uuid import UUID
 from remote_exec.formats import WorkerKind
 
 from .hosts import HostTracker, SaverUnavailable
-from .models import MAX_LEASE_HOSTS, Hold, HostReport, Publication, ReadyCheck
+from .models import MAX_LEASE_HOSTS, Hold, Publication, ReadyCheck
 
 LOCALITY_HOLD_SECONDS = 0.5
 # The prefix cap rounds up the 10.3 s p99 share time from 2,048 failing builds in one release.
@@ -81,15 +81,13 @@ class Holds:
     def route_check(
         self, check: ReadyCheck, host_tracker: HostTracker, saver: str | None,
         first_hosts: Callable[[str | None], frozenset[str]], now: datetime, tick: float, *, deps: str | None = None,
-        include_pending: bool = False, memory_report: HostReport | None = None,
+        include_pending: bool = False,
         ordinary_saver: Callable[[str], bool] | None = None,
     ) -> CheckRouting:
         refused = self.refusing_hosts.get(check.key)
         if saver is None:
             return self._check_hold(check, first_hosts, now, CheckRouting(None, refused))
-        unavailable = host_tracker.saver_unavailable(
-            saver, check.tier, now, include_pending=include_pending, memory_report=memory_report,
-        )
+        unavailable = host_tracker.saver_unavailable(saver, check.tier, now, include_pending=include_pending)
         route = CheckRouting(saver, refused, unavailable)
         if check.at is None:
             return route
@@ -149,7 +147,7 @@ class Holds:
         self.checks[check.key] = check
         if route.publication and check.at is not None:
             self.pending_checks[check.key] = check.at
-        self._track_ordinary_check(check, route)
+        self.track_ordinary_check(check, route)
         releases = self.released_checks.get(check.key)
         if releases is not None and releases.at != check.at:
             del self.released_checks[check.key]
@@ -160,15 +158,14 @@ class Holds:
             releases.causes.setdefault(route.saver, route.released)
         return True
 
-    def _track_ordinary_check(self, check: ReadyCheck, route: CheckRouting) -> None:
-        if (held := self.ordinary_checks.get(check.key)) is not None and held[0] != check.at:
-            del self.ordinary_checks[check.key]
-        if (
-            check.at is not None and route.saver is not None
-            and route.ordinary_hold and not route.publication and route.released is None
-            and route.refusing_host != route.saver
-        ):
-            self.ordinary_checks[check.key] = (check.at, route.saver)
+    def track_ordinary_check(self, check: ReadyCheck, route: CheckRouting) -> None:
+        at, saver = check.at, route.saver
+        if at is None or saver is None or route.publication or route.released is not None:
+            return
+        if not route.ordinary_bypass(saver) or route.refusing_host == saver:
+            return
+        if (held := self.ordinary_checks.get(check.key)) is None or held[0] <= at:
+            self.ordinary_checks[check.key] = (at, saver)
 
     def check_keys(self) -> set[tuple[UUID, str]]:
         return (

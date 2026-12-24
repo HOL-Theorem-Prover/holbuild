@@ -62,7 +62,12 @@ class CallPlacement:
 
     def proof_waiter_healthy(self, report: HostReport, kind: WorkerKind, *, pinned: bool) -> bool:
         return self.has_memory(report, kind) and (
-            pinned or kind != "check" or self.hosts.has_memory_reading(report.id, self.clock(), report=report)
+            pinned or kind != "check" or self._check_worker_memory(report, self.clock())
+        )
+
+    def _check_worker_memory(self, report: HostReport, now: datetime) -> bool:
+        return self.hosts.has_memory_reading(report.id, now, report=report) and self.hosts.has_memory_reading(
+            report.id, now
         )
 
     def proof_locally_released(self, host: str) -> bool:
@@ -174,10 +179,11 @@ class CallPlacement:
             lambda _refusing_host: frozenset(),
             now,
             asyncio.get_running_loop().time(),
-            memory_report=report if kind == "check" and host == target else None,
         )
         changed = not control.released and route.released is not None
         if changed:
             control.released = True
             control.record_saver_release(now)
+        if kind == "check" and not self.hosts.has_memory_reading(host, now, report=report):
+            return Offer(False, changed)
         return Offer(kind == "ordinary" and control.released or route.offers(host, kind), changed)
