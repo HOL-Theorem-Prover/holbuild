@@ -390,8 +390,8 @@ The first line is `holbuild-call-request-v1`. Each other line is `KEY=VALUE`:
 | `file`, `deps` | the same as in the handle, or as `checked-file` and `checked-deps` below |
 | `entry` | the function, as `Structure.function` |
 | `arguments` | SHA-256 of the text to pass to it |
-| `module`, `data` | `SHA256 NAME`, once for each file. They are put in `files/NAME`, and modules are loaded in this order |
-| `producer-module`, `producer-data` | `RUN_KEY OUTPUT NAME`: the same, for an output of `run-action` |
+| `module`, `read-only`, `data` | `SHA256 NAME`, once for each file. They are put in `files/NAME`, and modules are loaded in this order |
+| `producer-module`, `producer-read-only`, `producer-data` | `RUN_KEY OUTPUT NAME`: the same, for an output of `run-action` |
 | `cores` | how many cores it may use, 1 by default |
 | `limits` | a text of its own |
 | `wall` | seconds it may take, waiting included |
@@ -399,8 +399,13 @@ The first line is `holbuild-call-request-v1`. Each other line is `KEY=VALUE`:
 
 Files are named by content. Put them in the local cache as `blobs/SHA256`, or for a
 fleet in the remote cache. Names are single path components, all different.
-Keep fleet module files read-only. A worker may read them directly from its blob
-cache. Each call receives its own writable copies of `data` and `producer-data`.
+Each call gets its own writable copy of a `data` file. A module or `read-only` file
+can't be written: holbuild links it from the cache, so use `read-only` for a large file
+that the function only reads. holbuild never loads a `read-only` file itself, but a
+module may open it while it loads. Leave a file that you put in the cache yourself
+writable: the first call that names it checks it and makes it read-only. A symlink there
+is followed, and its file is copied and checked for each call. If a linked file is
+removed from the cache while the call needs it, the call ends as `unavailable`.
 
 A handle without a saved state makes holbuild run the script up to that point first.
 Instead of a handle, you can name places in a script that a marked build has run:

@@ -43,16 +43,20 @@ fun copy_file source destination =
       (fn () => BinIO.closeIn input)
   end
 
-fun private_inputs linked_modules source destination =
+fun private_inputs linked source destination =
   let
-    fun copy name = copy_file (OS.Path.concat (source, name)) (OS.Path.concat (destination, name))
+    fun copy name =
+      let
+        val src = OS.Path.concat (source, name)
+        val dst = OS.Path.concat (destination, name)
+      in copy_file src dst; FS.chmod (dst, FS.ST.mode (FS.stat src)) end
     fun stage name =
       let
         val path = OS.Path.concat ("files", name)
         val src = OS.Path.concat (source, path)
         val dst = OS.Path.concat (destination, path)
       in
-        if not (List.exists (fn linked => linked = name) linked_modules) then copy path
+        if not (List.exists (fn file => file = name) linked) then copy path
         else if FS.ST.isLink (FS.lstat src) then FS.symlink {old = FS.readlink src, new = dst}
         else FS.link {old = src, new = dst}
       end
@@ -121,9 +125,9 @@ fun unavailable_replay () = !unavailable_ref ()
 fun refuse_replay name = !refuse_ref name
 
 exception StateUnavailable of string
-exception ModuleUnavailable of string
+exception FileUnavailable of string
 
-fun module_identity path =
+fun file_identity path =
   let val st = FS.stat path
   in
     if FS.ST.isReg st then
@@ -188,49 +192,50 @@ fun run () =
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
     fun end_process tag text =
       (finish tag text; Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.success)
-    fun module_entry line =
+    fun staged_file line =
       case String.fields (fn c => c = #"\t") line of
           [name] => (name, NONE)
         | [name, id] => (name, SOME id)
-        | _ => raise Fail "invalid call module entry"
-    val modules = map module_entry
-      (String.tokens (fn c => c = #"\n") (read_file (OS.Path.concat (dir, "modules"))))
+        | _ => raise Fail "invalid call file entry"
+    fun staged_files list = map staged_file
+      (String.tokens (fn c => c = #"\n") (read_file (OS.Path.concat (dir, list))))
+    val modules = staged_files "modules"
+    val read_only = staged_files "read-only"
     fun invoke cwd =
       let
         fun input name = OS.Path.concat (cwd, name)
-        fun load name = ignore (PolyML.SaveState.loadModule (input (OS.Path.concat ("files", name))))
-        fun load_module (name, NONE) = load name
-          | load_module (name, SOME id) =
-              let
-                val path = input (OS.Path.concat ("files", name))
-                fun check () =
-                  if module_identity path = SOME id then ()
-                  else raise ModuleUnavailable ("call module left the cache: " ^ name)
-              in
-                check ();
-                (load name handle Thread.Interrupt => raise Thread.Interrupt | e => (check (); raise e));
-                check ()
-              end
-        val _ = List.app load_module modules
-        val _ = send_frame "loaded" ""
-        val _ = bind (valOf (OS.Process.getEnv "HOLBUILD_CALL_ENTRY"))
-        val arguments = read_file (input "arguments")
-      in
-        send_frame "entered" "";
-        valOf (!entry) {arguments = arguments, emit = emit}
-      end
+        fun staged name = input (OS.Path.concat ("files", name))
+        fun check (name, id) =
+          if not (isSome id) orelse file_identity (staged name) = id then ()
+          else raise FileUnavailable ("call file left the cache: " ^ name)
+        fun reading files f =
+          (List.app check files;
+           f () handle Thread.Interrupt => raise Thread.Interrupt | e => (List.app check files; raise e))
+        fun load_module (file as (name, _)) =
+          (reading [file] (fn () => ignore (PolyML.SaveState.loadModule (staged name))); check file)
+        fun solve () =
+          (List.app load_module modules;
+           List.app check read_only;
+           send_frame "loaded" "";
+           bind (valOf (OS.Process.getEnv "HOLBUILD_CALL_ENTRY"));
+           let val arguments = read_file (input "arguments")
+           in
+             send_frame "entered" "";
+             valOf (!entry) {arguments = arguments, emit = emit}
+           end)
+      in reading read_only solve end
     fun run_replay script =
       let
         val _ = in_dir dir (fn () => load_state (isSome (OS.Process.getEnv "HOLBUILD_CALL_BASE")))
         val _ = send_frame "hello" ""
         val _ = send_frame "replay-start" ""
         val isolate = isSome (OS.Process.getEnv "HOLBUILD_CALL_ISOLATE")
-        val linked_modules = List.mapPartial (fn (name, id) => Option.map (fn _ => name) id) modules
+        val linked = List.mapPartial (fn (name, id) => Option.map (fn _ => name) id) (modules @ read_only)
         val solvers = ref 0
         fun working_dir () =
           if isolate then
             let val path = OS.Path.concat (dir, "solver-" ^ Int.toString (!solvers))
-            in solvers := !solvers + 1; private_inputs linked_modules dir path; path end
+            in solvers := !solvers + 1; private_inputs linked dir path; path end
           else dir
         fun abandon () = (Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.failure)
         (* The log says what the replay lacks, so a solver's own output stays out of it. *)
@@ -243,7 +248,7 @@ fun run () =
               NONE =>
                 ((discard_output (); prepare (); in_dir cwd (fn () => invoke cwd); Posix.Process.exit 0w0)
                  handle Thread.Interrupt => Posix.Process.exit 0w2
-                      | ModuleUnavailable msg => (finish "unavailable" msg; Posix.Process.exit 0w1)
+                      | FileUnavailable msg => (finish "unavailable" msg; Posix.Process.exit 0w1)
                       | e => (finish "error" (General.exnMessage e); Posix.Process.exit 0w1))
             | SOME pid =>
                 (case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
@@ -266,12 +271,12 @@ fun run () =
     fun run_entry () =
       case replay of
           SOME script => run_replay script
-        | NONE => (load_state false; send_frame "hello" ""; invoke "."; finish "done" "")
+        | NONE => (load_state false; send_frame "hello" ""; invoke (OS.FileSys.getDir ()); finish "done" "")
 
   in
     (run_entry ()
      handle Thread.Interrupt => finish "interrupted" ""
-          | ModuleUnavailable msg => finish "unavailable" msg
+          | FileUnavailable msg => finish "unavailable" msg
           | StateUnavailable msg =>
               send_frame "unavailable" ("could not restore saved call state: " ^ msg)
           | e => finish "error" (General.exnMessage e));

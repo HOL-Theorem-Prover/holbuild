@@ -129,6 +129,14 @@ class _Handle(_Identity):
 _FileName = Annotated[str, Field(pattern=r"^[^/\s]+$")]
 
 
+type _FileKind = Literal["module", "read-only", "data"]
+_PRODUCER_KINDS: dict[str, _FileKind] = {
+    "producer-module": "module",
+    "producer-read-only": "read-only",
+    "producer-data": "data",
+}
+
+
 class _Blob(BaseModel):
     sha256: Digest
     name: _FileName
@@ -138,16 +146,16 @@ class _ProducerFile(BaseModel):
     output: RunOutput
     name: _FileName
     line: int
-    kind: Literal["module", "data"]
+    kind: _FileKind
 
     @classmethod
-    def parse(cls, line: int, key: str, value: str) -> "_ProducerFile":
+    def parse(cls, line: int, kind: _FileKind, value: str) -> "_ProducerFile":
         run, output, name = value.split()
         return cls(
             output=RunOutput(run, output),
             name=name,
             line=line,
-            kind="module" if key == "producer-module" else "data",
+            kind=kind,
         )
 
 
@@ -189,11 +197,11 @@ def _request_fields(lines: list[str]) -> _Fields:
     producers: list[_ProducerFile] = []
     for index, line in enumerate(lines, start=1):
         key, value = line.split("=", 1)
-        if key in ("producer-module", "producer-data"):
-            producer = _ProducerFile.parse(index, key, value)
+        if key in _PRODUCER_KINDS:
+            producer = _ProducerFile.parse(index, _PRODUCER_KINDS[key], value)
             producers.append(producer)
             name = producer.name
-        elif key in ("module", "data"):
+        elif key in _PRODUCER_KINDS.values():
             digest, name = value.split()
             _Blob(sha256=digest, name=name)
         elif key == "load":
