@@ -101,7 +101,7 @@ import sys
 path = Path(sys.argv[1])
 path.write_text(path.read_text().replace(
     'FAIL_TAC "seed each-focus failure"',
-    '(fn g => (HolbuildProofRuntime.branch_tail_count_ref := [99]; ALL_TAC g)) >> ALL_TAC'))
+    '(fn g => (HolbuildProofRuntime.Attempt.pop_focus "each"; HolbuildProofRuntime.Attempt.push_focus 99; ALL_TAC g)) >> ALL_TAC'))
 PYTHON
 
 each_resume_log=$tmpdir/each-resume.log
