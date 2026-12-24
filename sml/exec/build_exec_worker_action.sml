@@ -217,8 +217,6 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
       ref (NONE : {records : unit -> Inputs.Resident.t, hints : unit -> Inputs.manifest_hints,
                    cutoff_inputs : (string * (string -> Inputs.Resident.theory option) list) option,
                    cone_hit : string option} option)
-    (* A light build that passed though HOL found no file it asked for. *)
-    exception LightRerun
     (* The analyser's scan of the action's script, started alongside the
        cache lookups (run_plain) for the build to take (take_early_scan):
        the source it scans, WAIT and STOP as start_in_background gives. *)
@@ -1524,7 +1522,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                       val {heap, stored, ...} =
                         LocalBuild.host_heap_location store (Shared.checked_preload_family_for portable_inputs heap_key)
                       fun publish deps preload_family =
-                        Shared.Checked.write slot
+                        ignore (Shared.Checked.write slot
                           {generation = generation, carry_previous = true, attempt = attempt_id,
                            inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE} (!marked_spec) spec deps),
                            portable_inputs = false,
@@ -1534,7 +1532,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                            declaration_ends = map #2 (#spans (#declarations checkpoints)),
                            theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = Shared.Checked.cached_evidence parents,
                            points = [], deps_output_key = deps_output_key, heap_key = heap_key, timeouts = ProofSetup.proof_timeouts policy,
-                           preload_family = preload_family}
+                           preload_family = preload_family})
                     in
                       Option.app (fn deps =>
                         if !cancelled orelse not (Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec) parents) then ()
@@ -1610,7 +1608,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
           if light () andalso Diagnostics.log_names_missing_file (dependency_file spec) log then
             if isSome (!edit_passed_at) then
               raise Inputs.ActionFailed (Inputs.PublishFailure, "a dependency file was missing after the edit passed")
-            else raise LightRerun
+            else raise Actions.RetryMissingLoad
           else if #check_only spec then check_cone_hit spec cutoff
           else install_light spec tc cutoff
         fun set_hooks preload passed report =
@@ -1634,7 +1632,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         if isSome edit_scan_failures orelse isSome (#scan_failures spec) then (before_preload (); build spec tc forced cutoff NONE false)
         else
           light_build ()
-          handle LightRerun => rerun ()
+          handle Actions.RetryMissingLoad => rerun ()
                | e as Inputs.ActionFailed (kind, msg) =>
                    if not (isSome (!edit_passed_at)) andalso
                       (kind = Inputs.ProofFailure orelse kind = Inputs.TacticTimeoutFailure) andalso
@@ -1880,7 +1878,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               if marked_check_only then Option.mapPartial (fn location =>
                 LocalBuild.restore_local_heap (fn () => ()) location base_context checkpoint_root action) local_heap
               else NONE
-            val _ = Actions.capture_deps_heap := (retains_checked orelse (isSome shared andalso not marked_check_only))
+            val _ = Actions.capture_deps_heap :=
+              (if retains_checked orelse (isSome shared andalso not marked_check_only)
+               then Actions.CaptureHeapAndModules else Actions.NoCapture)
             val _ = if retains_checked then Actions.captured_deps_heap := NONE else ()
             (* Loading ahead found no heap to restore before it went on. *)
             val restored =
@@ -2162,7 +2162,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                           then
                             case retain_preload () of
                                 SOME preload_family =>
-                                  (Shared.Checked.write slot
+                                  (if Shared.Checked.write slot
                                   {generation = checked_generation, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE}
                                                     (!marked_spec) spec (valOf (#deps checkpoints))),
@@ -2173,8 +2173,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                    declaration_ends = map #2 (#spans (#declarations checkpoints)),
                                    theorem_checkpoints = #theorem_checkpoints checkpoints, evidence = evidence,
                                    points = points, deps_output_key = deps_output_key, heap_key = checked_heap_key (),
-                                   timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family};
-                                   offer_build_preparation slot;
+                                   timeouts = ProofSetup.proof_timeouts policy, preload_family = preload_family}
+                                   then offer_build_preparation slot else ();
                                    Option.app (fn ({request, emit, ...} : Edit.observer) =>
                                      if not (#prepare request andalso ProofSetup.context_checkpoints_enabled policy andalso
                                              Actions.checkpoint_source_reusable policy action) orelse
@@ -2300,7 +2300,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 val _ = edit_verdict := SOME (event, Time.now ())
                 val _ = check_cancelled ()
                 val detail = getOpt (failure, "")
-                val _ = if needs_light_rerun spec detail log then raise LightRerun else ()
+                val _ = if needs_light_rerun spec detail log then raise Actions.RetryMissingLoad else ()
                 fun classify detail =
                   let
                     val status =

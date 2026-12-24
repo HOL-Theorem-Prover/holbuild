@@ -4,7 +4,8 @@ structure HolbuildCallEntry : sig
       arguments : string, emit : {checked : bool, text : string} -> unit} -> unit) ->
     ('saved -> {statement : 'goal, goals : 'goal list, focus : int}) -> 'saved option -> unit
   val run : unit -> unit
-  val replay_ready : unit -> unit
+  val set_read_only_modules : (unit -> unit) -> unit
+  val replay_ready : string list -> unit
   val solve : (unit -> unit) -> unit
   val finish_replay : unit -> unit
   val unavailable_replay : unit -> unit
@@ -14,6 +15,7 @@ struct
 
 structure Mutex = Thread.Mutex
 structure Thread = Thread.Thread
+structure FS = Posix.FileSys
 
 fun send sock text =
   let
@@ -41,9 +43,19 @@ fun copy_file source destination =
       (fn () => BinIO.closeIn input)
   end
 
-fun private_inputs source destination =
+fun private_inputs linked_modules source destination =
   let
     fun copy name = copy_file (OS.Path.concat (source, name)) (OS.Path.concat (destination, name))
+    fun stage name =
+      let
+        val path = OS.Path.concat ("files", name)
+        val src = OS.Path.concat (source, path)
+        val dst = OS.Path.concat (destination, path)
+      in
+        if not (List.exists (fn linked => linked = name) linked_modules) then copy path
+        else if FS.ST.isLink (FS.lstat src) then FS.symlink {old = FS.readlink src, new = dst}
+        else FS.link {old = src, new = dst}
+      end
     val _ = OS.FileSys.mkDir destination
     val _ = List.app copy ["arguments", "modules"]
     val _ = OS.FileSys.mkDir (OS.Path.concat (destination, "files"))
@@ -51,7 +63,7 @@ fun private_inputs source destination =
     fun loop () =
       case OS.FileSys.readDir files of
           NONE => ()
-        | SOME name => (copy (OS.Path.concat ("files", name)); loop ())
+        | SOME name => (stage name; loop ())
   in finally loop (fn () => OS.FileSys.closeDir files) end
 
 fun prevent_socket_inheritance fd =
@@ -97,18 +109,32 @@ fun bind name =
     " (fn p => {statement = #statement p, goals = #goals p, focus = #focus p})" ^
     " (HolbuildProbePoints.saved_point ());")
 
-val replay_ready_ref = ref (fn () => raise Fail "no replay")
+val replay_ready_ref = ref (fn (_ : string list) => raise Fail "no replay")
 val solve_ref = ref (fn (_ : unit -> unit) => raise Fail "no replay")
 val finish_ref = ref (fn () => raise Fail "no replay")
 val unavailable_ref = ref (fn () => raise Fail "no replay")
 val refuse_ref = ref (fn (_ : string) => raise Fail "no replay")
-fun replay_ready () = !replay_ready_ref ()
+fun replay_ready parents = !replay_ready_ref parents
 fun solve prepare = !solve_ref prepare
 fun finish_replay () = !finish_ref ()
 fun unavailable_replay () = !unavailable_ref ()
 fun refuse_replay name = !refuse_ref name
 
 exception StateUnavailable of string
+exception ModuleUnavailable of string
+
+fun module_identity path =
+  let val st = FS.stat path
+  in
+    if FS.ST.isReg st then
+      SOME (SysWord.toString (FS.devToWord (FS.ST.dev st)) ^ ":" ^
+            SysWord.toString (FS.inoToWord (FS.ST.ino st)))
+    else NONE
+  end
+  handle OS.SysErr _ => NONE
+
+val read_only_modules = ref (fn () => ())
+fun set_read_only_modules setter = read_only_modules := setter
 
 fun load_state base =
   let
@@ -116,12 +142,20 @@ fun load_state base =
        solver and point are bound together against the restored HOL types. *)
     val ns = PolyML.globalNameSpace
     val bridge = valOf (#lookupStruct ns "HolbuildCallEntry")
+    (* The restored script may shadow Meta. Keep the original HOL binding. *)
+    val _ = case #lookupStruct ns "Meta" of
+        SOME meta =>
+          if isSome (#lookupVal (PolyML.NameSpace.Structures.contents meta) "theoryModuleWriteLimit")
+          then evaluate "val _ = HolbuildCallEntry.set_read_only_modules (fn () => Meta.theoryModuleWriteLimit := 0);"
+          else ()
+      | NONE => ()
     val paths = map (valOf o String.fromString) (String.tokens (fn c => c = #"\n") (read_file "chain"))
   in
     ((if base then PolyML.SaveState.loadState (hd paths) else PolyML.SaveState.loadHierarchy paths)
      handle Fail msg => raise StateUnavailable msg
           | e as OS.SysErr _ => raise StateUnavailable (General.exnMessage e));
-    #enterStruct ns ("HolbuildCallEntry", bridge)
+    #enterStruct ns ("HolbuildCallEntry", bridge);
+    (!read_only_modules) ()
   end
 
 fun run () =
@@ -145,21 +179,39 @@ fun run () =
         val _ = Mutex.lock lock
         fun release () = (Mutex.unlock lock; Thread.setAttributes attributes)
       in (f () handle e => (release (); raise e)) before release () end
+    fun accepted tag text =
+      serial (fn () => (send_frame tag text; Byte.bytesToString (Socket.recvVec (sock, 1)))) = "A"
     fun emit {checked, text} =
-      if serial (fn () =>
-        (send_frame (if checked then "checked" else "candidate") text;
-         Byte.bytesToString (Socket.recvVec (sock, 1)))) = "A" then ()
-      else raise Thread.Interrupt
+      if accepted (if checked then "checked" else "candidate") text then () else raise Thread.Interrupt
     fun finish tag text = serial (fn () => send_frame tag text)
     val owner = Thread.self ()
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
     fun end_process tag text =
       (finish tag text; Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.success)
+    fun module_entry line =
+      case String.fields (fn c => c = #"\t") line of
+          [name] => (name, NONE)
+        | [name, id] => (name, SOME id)
+        | _ => raise Fail "invalid call module entry"
+    val modules = map module_entry
+      (String.tokens (fn c => c = #"\n") (read_file (OS.Path.concat (dir, "modules"))))
     fun invoke cwd =
       let
         fun input name = OS.Path.concat (cwd, name)
-        val names = String.tokens (fn c => c = #"\n") (read_file (input "modules"))
-        val _ = List.app (fn name => ignore (PolyML.SaveState.loadModule (input (OS.Path.concat ("files", name))))) names
+        fun load name = ignore (PolyML.SaveState.loadModule (input (OS.Path.concat ("files", name))))
+        fun load_module (name, NONE) = load name
+          | load_module (name, SOME id) =
+              let
+                val path = input (OS.Path.concat ("files", name))
+                fun check () =
+                  if module_identity path = SOME id then ()
+                  else raise ModuleUnavailable ("call module left the cache: " ^ name)
+              in
+                check ();
+                (load name handle Thread.Interrupt => raise Thread.Interrupt | e => (check (); raise e));
+                check ()
+              end
+        val _ = List.app load_module modules
         val _ = send_frame "loaded" ""
         val _ = bind (valOf (OS.Process.getEnv "HOLBUILD_CALL_ENTRY"))
         val arguments = read_file (input "arguments")
@@ -173,28 +225,35 @@ fun run () =
         val _ = send_frame "hello" ""
         val _ = send_frame "replay-start" ""
         val isolate = isSome (OS.Process.getEnv "HOLBUILD_CALL_ISOLATE")
+        val linked_modules = List.mapPartial (fn (name, id) => Option.map (fn _ => name) id) modules
         val solvers = ref 0
         fun working_dir () =
           if isolate then
             let val path = OS.Path.concat (dir, "solver-" ^ Int.toString (!solvers))
-            in solvers := !solvers + 1; private_inputs dir path; path end
+            in solvers := !solvers + 1; private_inputs linked_modules dir path; path end
           else dir
+        fun abandon () = (Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.failure)
+        (* The log says what the replay lacks, so a solver's own output stays out of it. *)
+        fun discard_output () =
+          let val null = Posix.FileSys.openf ("/dev/null", Posix.FileSys.O_WRONLY, Posix.FileSys.O.flags [])
+          in app (fn new => Posix.IO.dup2 {old = null, new = new}) [Posix.FileSys.stdout, Posix.FileSys.stderr] end
         fun fork_solver prepare =
           let val cwd = working_dir ()
           in case Posix.Process.fork () of
               NONE =>
-                ((prepare (); in_dir cwd (fn () => invoke cwd); Posix.Process.exit 0w0)
+                ((discard_output (); prepare (); in_dir cwd (fn () => invoke cwd); Posix.Process.exit 0w0)
                  handle Thread.Interrupt => Posix.Process.exit 0w2
+                      | ModuleUnavailable msg => (finish "unavailable" msg; Posix.Process.exit 0w1)
                       | e => (finish "error" (General.exnMessage e); Posix.Process.exit 0w1))
             | SOME pid =>
                 (case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
                      (_, Posix.Process.W_EXITED) => send_frame "replay-start" ""
                    | (_, Posix.Process.W_EXITSTATUS 0w2) => raise Thread.Interrupt
-                   | (_, Posix.Process.W_EXITSTATUS 0w1) =>
-                       (Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.failure)
+                   | (_, Posix.Process.W_EXITSTATUS 0w1) => abandon ()
                    | _ => end_process "error" "the replay solver failed")
           end
-        val _ = replay_ready_ref := (fn () => send_frame "replay-ready" "")
+        val _ = replay_ready_ref := (fn parents =>
+          if accepted "replay-ready" (String.concatWith "\n" parents) then () else abandon ())
         val _ = solve_ref := fork_solver
         val _ = finish_ref := (fn () => end_process "done" "")
         fun unavailable () = end_process "unavailable" "the replay ended without reaching its location"
@@ -212,6 +271,7 @@ fun run () =
   in
     (run_entry ()
      handle Thread.Interrupt => finish "interrupted" ""
+          | ModuleUnavailable msg => finish "unavailable" msg
           | StateUnavailable msg =>
               send_frame "unavailable" ("could not restore saved call state: " ^ msg)
           | e => finish "error" (General.exnMessage e));

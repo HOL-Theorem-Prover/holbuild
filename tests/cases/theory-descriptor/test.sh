@@ -253,11 +253,14 @@ def run_cold(node, *args, expected=0, flags=cold_flags, cwd=cold_root, cache_dir
 
 
 library_input = cold_root / "data/library-value"
-library_input.write_text("changed library input\n")
-rejected = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
-                    "--write-cone-index", expected=3)
-assert rejected[-1]["reason"] == "invalid_descriptor", rejected
-assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
+library_input.unlink()
+for contents in (None, "changed library input\n"):
+    if contents is not None:
+        library_input.write_text(contents)
+    rejected = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
+                        "--write-cone-index", expected=3)
+    assert rejected[-1]["type"] == "incremental_fallback" and rejected[-1]["reason"] == "invalid_descriptor", rejected
+    assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
 library_input.write_bytes(Path("data/library-value").read_bytes())
 
 for added in (cold_root / "src/library-dir/added", cold_root / "src/library-glob/added.txt"):
@@ -270,6 +273,21 @@ for added in (cold_root / "src/library-dir/added", cold_root / "src/library-glob
 
 cold = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
                 "--write-cone-index", "--force=theory")
+if (Path(holdir) / "tools-poly/poly/theory_modules.ML").is_file():
+    need, = [event for event in cold if event["type"] == "modules_need"]
+    parent_module, = [row for row in need["modules"] if row["name"].startswith("Parent-")]
+    store = cache / "theory-modules" / need["store"]
+    assert not list(store.glob("*-Parent-*.pmo")), "a run-theory child wrote a module"
+    written = subprocess.run(
+        [binary, "--cache-dir", str(cache), "--holdir", holdir, "write-modules", "--list", need["list"],
+         "--event-fd", "1"], cwd=cold_root, capture_output=True, text=True, timeout=90)
+    assert written.returncode == 0, written
+    paths = {row["key"]: Path(row["path"]) for row in json.loads(written.stdout)["modules"]}
+    assert [paths[parent_module["key"]]] == list(store.glob("*-Parent-*.pmo")), written
+    shutil.rmtree(cold_root / ".holbuild/checkpoints", ignore_errors=True)
+    warmed = run_cold(original, "--force=theory")
+    verdict, = [event for event in warmed if event["type"] == "verdict"]
+    assert verdict["timings"]["holmodhitn"] > 0 and "modules_need" not in [event["type"] for event in warmed], warmed
 cold_receipt = emitted_cone(cold)
 assert cold_receipt["deps_output_key"] == receipt["deps_output_key"], (cold, initial)
 assert cold[-1]["cutoff"] == output["cutoff"] and cold[-1]["manifest_sha256"] == output["manifest_sha256"]
@@ -442,6 +460,7 @@ def fallback(node, reason, *args, **options):
     code, events, log = run_saved(node, *args, **options)
     assert code == 3 and events[-1]["type"] == "incremental_fallback", (events, log)
     assert events[-1]["reason"] == reason and not any(e["type"] == "verdict" for e in events), (events, log)
+    return events[-1]
 
 
 assert len(list((cone / "timeouts").iterdir())) == 1
@@ -504,19 +523,40 @@ fallback(edited, "invalid_cone", cone_path=detached_cone)
 empty_cache = work / "empty"
 empty_cache.mkdir()
 (empty_cache / "hol-toolchains").symlink_to(cache / "hol-toolchains", target_is_directory=True)
-fallback(edited, "missing_saved_state", "--session-checkpoints", str(work / "empty-session"),
-         cache_dir=empty_cache)
+unsaved = fallback(edited, "missing_saved_state", "--session-checkpoints", str(work / "empty-session"),
+                   cache_dir=empty_cache)
+assert unsaved["timings"] == {}, unsaved
+
+if (Path(holdir) / "tools-poly/poly/theory_modules.ML").is_file():
+    # The saved dependency heap predates the modules; save one that loads them.
+    for heap in (cache / "checkpoint-store").glob("probe-deps-*/deps_loaded.save"):
+        shutil.rmtree(heap.parent)
+    manifest.unlink()
+    assert run_full(edited)[-1]["type"] == "outputs"
+    heap_modules, = (cache / "checkpoint-store").glob("probe-deps-*/deps_loaded.save.modules")
+    assert "-Parent-" in heap_modules.read_text()
+    modules = cache / "theory-modules"
+    kept_modules = work / "kept-modules"
+    modules.rename(kept_modules)
+    try:
+        for base_sha in (digest(edited_text), "0" * 64):
+            refused = fallback(edited, "missing_saved_state", "--edit-base-sha", base_sha)
+            assert refused["timings"]["rstmodrejn"] >= 1, (base_sha, refused)
+    finally:
+        shutil.rmtree(modules, ignore_errors=True)
+        kept_modules.rename(modules)
 
 index, = session.glob("checkpoint-store/checked-index.lease/*/current")
 rows = index.read_text().splitlines()
 family, = [row.removeprefix("family=") for row in rows if row.startswith("family=")]
-latest = max((row.split() for row in rows if row.startswith("context ")), key=lambda row: int(row[3]))
+latest = max((row.split() for row in rows if row.startswith("context-ref ")), key=lambda row: int(row[3]))
 saved = session / "checkpoint-store" / family / latest[5]
 held = saved.with_suffix(".held")
 saved.rename(held)
 try:
     saved.write_bytes(b"invalid saved state")
-    fallback(edited, "missing_saved_state", "--edit-base-sha", digest(edited_text))
+    unreadable = fallback(edited, "missing_saved_state", "--edit-base-sha", digest(edited_text))
+    assert "rstmodrejn" not in unreadable["timings"], unreadable
 finally:
     held.replace(saved)
 
@@ -549,7 +589,14 @@ for flags in [[], ["--probes-may-follow"]]:
         verdict, = [event for event in events if event["type"] == "verdict"]
         assert verdict["resume_kind"] == "deps" and verdict["ok"] == (expected == 0), verdict
         build_log, = (minimal / ".holbuild/logs/current").rglob("build.log")
-        executions = [line.split("\t") for line in build_log.read_text().splitlines()
+        log_text = build_log.read_text()
+        assert verdict["run_id"], verdict
+        assert verdict["toolchain_exact"] == plan_document(*flags)["toolchain"]["exact_key"], verdict
+        marker = f"holbuild proof-executions-v1\t{verdict['run_id']}\n"
+        assert marker in log_text, verdict
+        execution_rows = log_text.rsplit(marker, 1)[1].split("holbuild proof-executions-end", 1)[0]
+        assert verdict["execution_rows"] == execution_rows, verdict
+        executions = [line.split("\t") for line in log_text.splitlines()
                       if line.startswith("holbuild proof-execution\t")]
         accepted = [row for row in executions if row[-1] in ("finished", "reported-failure")]
         assert {int(row[2]) > first_changed for row in accepted} == {False, True}, accepted
@@ -560,6 +607,22 @@ for flags in [[], ["--probes-may-follow"]]:
         assert (expected_us < verdict["proof_exec_us"]) == bool(offset), verdict
     source.write_text(edited_text)
     (minimal / source).write_text(edited_text)
+
+# A run that records nothing resumes whatever tool cache and scratch files it has itself.
+assert run_full(plan(), "--force=theory")[-1]["type"] == "outputs"
+search_tools = work / "search-tools"
+search_tools.mkdir()
+(search_tools / "facts").write_text("indexed\n")
+search_input = work / "search-input"
+search_input.write_text("goal\n")
+stuck_text = edited_text.replace("ACCEPT_TAC TRUTH", "NO_TAC")
+source.write_text(stuck_text)
+(minimal / source).write_text(stuck_text)
+code, events, log = run_saved(plan("--no-checkpoint-saves"), "--edit-base-sha", digest(edited_text),
+                              "--tool-cache-dir", str(search_tools), "--scratch-input", str(search_input))
+assert code == 1, (events, log)
+verdict, = [event for event in events if event["type"] == "verdict"]
+assert verdict["resume_kind"] == "context", verdict
 
 # Ordinary machine runs use the local checkpoint tree without session storage.
 checkpoint_text = edited_text.replace("fromMilliseconds 50", "fromMilliseconds 2200")
@@ -658,49 +721,6 @@ with events_path.open("w") as sink, subprocess.Popen(
             raise
 events = [json.loads(line) for line in events_path.read_text().splitlines()]
 assert proc.returncode == 1 and [e["type"] for e in events] == ["deps_loaded", "verdict", "failed"], (events, log)
-
-# A saved point can resume against the dependency receipt from the relaxed
-# cold run, but that receipt must never certify the stricter timeout.
-marked_table = work / "strict-marked-deps"
-strict_marked_plan = plan_document("--probes-may-follow", "--tactic-timeout", "1",
-                                   "--plan-deps-out", str(marked_table))
-strict_marked = next(node for node in strict_marked_plan["nodes"] if node["target"])
-marked_flags = ["--cone-index-dir", str(cold_cones), "--plan-deps-key", strict_marked_plan["plan_deps_key"]]
-(cold_root / source).write_text(marked_failure)
-marked_cold = run_cold(strict_marked, "--plan-deps", str(marked_table), "--write-cone-index",
-                       "--force=theory", "--allow-cache-timeout-discrepancy", flags=marked_flags, expected=1)
-assert emitted_cone(marked_cold) == cold_receipt
-point = next(handle for event in marked_cold if event["type"] == "verdict"
-             for handle in event["probe_points"] if "\tstate=saved" in handle)
-relaxed_probe = work / "relaxed-probe.sml"
-relaxed_probe.write_text("val SOME _ = HolbuildProbePoints.saved_point ();\n")
-probe_flags = ["--probe-point", point, "--probe-script", str(relaxed_probe)]
-fallback(strict_marked, "invalid_cone", *probe_flags, cone_receipt=cold_receipt)
-code, events, log = run_saved(strict_marked, *probe_flags, "--allow-cache-timeout-discrepancy",
-                              cone_receipt=cold_receipt)
-assert code == 0 and [event["type"] for event in events] == ["verdict"] and events[0]["ok"], (events, log)
-assert {path.name for path in timeouts.iterdir()} == certificates
-
-probe_fifo = work / "probe-cancel"
-os.mkfifo(probe_fifo)
-probe_ready = work / "probe-ready"
-relaxed_probe.write_text(f'val _ = TextIO.closeOut (TextIO.openOut "{probe_ready}");\n'
-                         f'val _ = TextIO.closeIn (TextIO.openIn "{probe_fifo}");\n')
-with subprocess.Popen(command(strict_marked, *probe_flags, "--allow-cache-timeout-discrepancy",
-                              "--cone-index-dir", str(cold_cones), "--deps-output-key", cold_receipt["deps_output_key"],
-                              "--control-fd", "0"), cwd=minimal, stdin=subprocess.PIPE,
-                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
-    try:
-        deadline = time.monotonic() + 30
-        while not probe_ready.is_file() and proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert probe_ready.is_file() and proc.poll() is None
-        stdout, stderr = proc.communicate('{"type": "cancel"}\n', timeout=30)
-        assert proc.returncode == 3 and [event["type"] for event in map(json.loads, stdout.splitlines())] == ["abandoned"], (stdout, stderr)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.communicate()
 
 failed_text = edited_text.replace("ACCEPT_TAC TRUTH", "NO_TAC")
 source.write_text(failed_text)
@@ -1094,40 +1114,5 @@ allow_timeout_discrepancy = "--allow-cache-timeout-discrepancy"
 fallback(git_target, "invalid_cone", cone_receipt=git_receipt, cwd=git_again)
 code, events, log = run_saved(git_target, allow_timeout_discrepancy, cone_receipt=git_receipt, cwd=git_again)
 assert code == 0 and events[-1]["type"] == "outputs" and (git_again / git_input).is_file(), (events, log)
-
-# A probe can use the already staged target with just the cone and its
-# saved state, even when the descriptor carries a Git table key.
-(git_cones / "plan-deps" / git_key).unlink()
-shutil.rmtree(git_cones / "loads")
-probe_root = work / "probe-minimal"
-stage_git_source(probe_root)
-staged = probe_root / git_input
-staged.parent.mkdir(parents=True)
-shutil.copyfile(git_project / git_input, staged)
-probe_options = {"cone_receipt": git_receipt, "cwd": probe_root}
-point, = [handle for event in git_seed if event["type"] == "verdict"
-          for handle in event["probe_points"] if "\tstate=saved" in handle]
-probe = work / "probe.sml"
-probe_flags = ["--probe-script", str(probe), "--plan-deps", str(git_table)]
-probe.write_text("val SOME _ = HolbuildProbePoints.saved_point ();\n")
-fallback(git_target, "invalid_cone", "--probe-point", point, *probe_flags, **probe_options)
-probe_flags.append(allow_timeout_discrepancy)
-code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
-assert code == 0 and [e["type"] for e in events] == ["verdict"], (events, log)
-assert events[0]["ok"] and events[0]["resume_kind"] == "probe", events
-probe.write_text('val _ = raise Fail "saved probe failure";\n')
-code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
-assert code == 1 and [e["type"] for e in events] == ["verdict", "failed"], (events, log)
-assert events[0]["failure"] == events[1]["kind"] == "proof", events
-fields = dict(field.split("=", 1) for field in point.split("\t")[1:])
-for field in ("deps", "file", "runtime"):
-    stale = point.replace(f"{field}={fields[field]}", f"{field}=" + "0" * len(fields[field]))
-    code, events, log = run_saved(git_target, "--probe-point", stale, *probe_flags, **probe_options)
-    assert code == 4 and [e["kind"] for e in events] == ["rejected"], (events, log)
-generation = session / "checkpoint-store" / fields["family"] / (fields["point"] + "." + fields["gen"] + ".gen")
-generation.unlink()
-code, events, log = run_saved(git_target, "--probe-point", point, *probe_flags, **probe_options)
-assert code == 3 and [e["kind"] for e in events] == ["unavailable"], (events, log)
-assert not staged.parent.parent.is_symlink()
 
 PY

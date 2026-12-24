@@ -370,15 +370,22 @@ struct
     in emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term} end
   fun run ({goals, arguments, emit, ...} : HolbuildCall.input) =
     let
-      val input = TextIO.openIn "files/input.save"
-      val text = TextIO.inputAll input before TextIO.closeIn input
-      val _ = if text = "call input" then () else raise Fail "wrong call input"
+      val path = "files/input.save"
+      val expected = "call input"
+      val large = arguments = "write-large-input"
+      val input = TextIO.openIn path
+      val text = (if large then TextIO.inputN (input, size expected) else TextIO.inputAll input)
+                 before TextIO.closeIn input
+      val _ = if text = expected andalso (not large orelse OS.FileSys.fileSize path >= 16777216)
+              then () else raise Fail "wrong call input"
       fun found () = emit {checked = false, text = "ACCEPT_TAC TRUTH"}
+      fun rewrite () =
+        let val output = TextIO.openOut path
+        in TextIO.output (output, "changed"); TextIO.closeOut output; found () end
     in case arguments of
         "find" => found ()
-      | "write-input" =>
-          let val output = TextIO.openOut "files/input.save"
-          in TextIO.output (output, "changed"); TextIO.closeOut output; found () end
+      | "write-input" => rewrite ()
+      | "write-large-input" => rewrite ()
       | "wait" => (found (); OS.Process.sleep (Time.fromSeconds 30))
       | "exit" => (TextIO.output (TextIO.stdErr, "fixture child failed\n");
                    TextIO.flushOut TextIO.stdErr; OS.Process.exit OS.Process.failure)
@@ -487,7 +494,7 @@ worker export-failure "$spec_export_failure" --checkout kept
 expect_exec_action export-failure 1 "status=failed" "failure=proof"
 require_grep 'Is a directory' "$tmpdir/export-failure.log"
 require_grep '^holbuild hol-phases holscriptend=' <(log_of export-failure)
-require_grep '^context ' "$tmpdir/worker-export-failure/$checked_indexes"/checked-*/current
+require_grep '^context-ref ' "$tmpdir/worker-export-failure/$checked_indexes"/checked-*/current
 [[ $(exec_action_phase_ms export-failure keptfilebytes) -gt 0 ]]
 [[ $(exec_action_phase_ms export-failure checkpointsaves) -gt 0 ]]
 
@@ -576,7 +583,7 @@ saves=$(exec_action_phase_ms edit-pass checkpointsaves)
 
 index=$(printf '%s\n' "$cache/$checked_indexes"/checked-*/current)
 before_family=$(sed -n 's/^family=//p' "$index")
-context_prefix=$(awk '$1 == "context" {print $5; exit}' "$index")
+context_prefix=$(awk '$1 == "context-ref" {print $5; exit}' "$index")
 printf '\nval edit_after_saved_contexts = ();\n' >> "$source_file"
 spec_pass=$(edit_spec carried --checkpoint-seconds=3600)
 HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 run_exec_action_worker carried "$cache" "$spec_pass" "$cwd" --checkout kept
@@ -585,7 +592,7 @@ expect_exec_action carried 0 "status=built"
 [[ $(exec_action_phase_ms carried checkpointsaves) == 2 ]]
 after_family=$(sed -n 's/^family=//p' "$index")
 [[ $before_family != "$after_family" && -n "$context_prefix" ]]
-context_blob=$(awk -v prefix="$context_prefix" '$1 == "context" && $5 == prefix {print $6; exit}' "$index")
+context_blob=$(awk -v prefix="$context_prefix" '$1 == "context-ref" && $5 == prefix {print $6; exit}' "$index")
 [[ -n $context_blob ]]
 require_file "$cache/checkpoint-store/$after_family/$context_blob"
 check_record passed carried
@@ -608,7 +615,7 @@ HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 run_exec_action_worker evicted "$cache" "$sp
 expect_exec_action evicted 0 "status=built"
 [[ $(sed -n 's/^family=//p' "$index") == "$family" ]]
 [[ $(sed -n 's/^run=//p' "$index") != "$(sed -n 's/^run=//p' "$tmpdir/before-eviction.index")" ]]
-require_no_grep '^context ' "$index"
+require_no_grep '^context-ref ' "$index"
 
 # A child can pass before the worker rejects the result's required log.
 cp "$index" "$tmpdir/accepted.index"
@@ -823,7 +830,7 @@ publish_pid=""
 expect_exec_action marked-check-only-failure 1 "status=failed" "failure=proof"
 require_grep '^ok$' "$tmpdir/marked-check-only-failure.result.published"
 require_grep "^source=$(sha256sum "$project/src/DScript.sml" | cut -d' ' -f1)$" "$dependent_index"
-require_grep '^context ' "$dependent_index"
+require_grep '^context-ref ' "$dependent_index"
 file_family=$cache/checkpoint-store/$(sed -n 's/^family=//p' "$dependent_index")
 heap_key=$(sed -n 's/^holbuild shared-heap publish .* heap=\([0-9a-f]*\) result=pending-standalone .*/\1/p' "$tmpdir/marked-check-only-failure.log")
 require_grep "^heap_key=$heap_key$" "$dependent_index"
@@ -883,7 +890,7 @@ run_exec_action_worker empty "$cache" "$spec_empty" "$cwd" --checkout parent-che
 expect_exec_action empty 0 "status=built"
 require_grep "^source=$(sha256sum "$project/src/DScript.sml" | cut -d' ' -f1)$" "$dependent_index"
 require_no_grep '^declaration ' "$dependent_index"
-require_no_grep '^context ' "$dependent_index"
+require_no_grep '^context-ref ' "$dependent_index"
 
 # On a cold worker the preload is the only save. The next edit can load it.
 cleanup_pids TERM "$coordinator_pid"
@@ -978,7 +985,7 @@ for share in share-heaps share-deps-heap; do
   [[ $(exec_action_phase_ms "$share" checkpointsaves) == 0 ]]
   shared_index=$(printf '%s\n' "$seed_cache/$checked_indexes"/checked-*/current)
   require_file "$shared_index"
-  require_no_grep '^context ' "$shared_index"
+  require_no_grep '^context-ref ' "$shared_index"
   shared_preload=$kept_store/$(sed -n 's/^preload_family=//p' "$shared_index")/deps_loaded.save
   require_file "$shared_preload"
   shared_bytes=$(stat -c %s "$shared_preload")
@@ -1077,7 +1084,7 @@ run_exec_action_worker cache-cycle-return "$rewind_cache" "$spec_a" "$rewind_cwd
 expect_exec_action cache-cycle-return 0 "status=cached"
 [[ $(exec_action_phase_ms cache-cycle-return checkpointsaves) == 0 ]]
 require_grep "^source=$(sha256sum "$tmpdir/first.sml" | cut -d' ' -f1)$" "$rewind_index"
-require_grep '^context ' "$rewind_index"
+require_grep '^context-ref ' "$rewind_index"
 assert_cached_spec "$rewind_cache" rewind "$spec_a"
 
 # Another checkout can recreate the family without the original checkout's states.
@@ -1089,5 +1096,5 @@ expect_exec_action cached-recreated 0 "status=cached"
 run_exec_action_worker cached-evicted "$rewind_cache" "$spec_cached_check" "$rewind_cwd" --checkout rewind
 expect_exec_action cached-evicted 0 "status=cached"
 [[ $(exec_action_phase_ms cached-evicted checkpointsaves) == 0 ]]
-require_no_grep '^context ' "$rewind_index"
+require_no_grep '^context-ref ' "$rewind_index"
 assert_cached_spec "$rewind_cache" rewind "$spec_cached_check"

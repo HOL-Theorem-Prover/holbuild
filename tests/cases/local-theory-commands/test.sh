@@ -117,7 +117,8 @@ def plan(file):
     graph = decode_plan(wire)
     assert set(graph) == {"api_version", "type", "minimum_version", "toolchain", "request",
                           "nodes", "records", "entry_sources", "guards", "load_index", "pipeline_switch", "config_environment",
-                          "slice_compatible", "load_index_key", "plan_deps_key", "roots", "split_libraries"}
+                          "slice_compatible", "load_index_key", "plan_deps_key", "roots", "split_libraries",
+                          "unplanned_edits"}
     assert graph["api_version"] == 3 and graph["type"] == "plan" and graph["slice_compatible"]
     assert re.fullmatch(r"\d+\.\d+\.\d+", graph["minimum_version"])
     for name in ("load_index_key", "plan_deps_key"):
@@ -517,6 +518,9 @@ def timed_out(_signum, _frame):
 
 signal.signal(signal.SIGALRM, timed_out)
 
+def ignore_event(event, send):
+    pass
+
 def streamed(target, key, *extra, react=None, early=(), prefix=(), on_start=None, env=None,
              command=None, cwd=None):
     with (temp / "streamed.stderr").open("w+") as diagnostics:
@@ -615,8 +619,6 @@ val _ = export_theory ();
     def cancel_proof(event, send):
         if event["type"] == "tool_cache_need":
             send("tool_cache_ready", key=event["key"], found=False)
-        if event["type"] == "module_need":
-            send("module_ready", key=event["key"], found=False)
         if event["type"] == "deps_loaded":
             send("cancel")
 
@@ -674,7 +676,6 @@ val _ = holbuild_extra_deps ["../data/edit-input"];
 val _ = new_theory "Edit";
 val edit_input = let val input = TextIO.openIn "../data/edit-input"
                  in TextIO.inputAll input before TextIO.closeIn input end;
-val edit_aux = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
 Theorem initial: parent
 Proof
   ACCEPT_TAC parent_true
@@ -691,77 +692,16 @@ edit = plan_theory("EditTheory", marked)
 old_sha = hashlib.sha256(edit_script.read_bytes()).hexdigest()
 first = run("EditTheory", edit["input_key"], marked)
 verdict = next(event for event in first if event["type"] == "verdict")
-point, = [point for point in verdict["probe_points"] if "\tstate=saved" in point]
 assert verdict["ok"] and verdict["proof_exec_us"] >= 0 and verdict["hol_start_ms"] >= 0, first
 
-probe = temp / "probe.sml"
-probe.write_text("""val SOME point = HolbuildProbePoints.saved_point ();
-val [_] = #goals point;
-val "original" = edit_input;
-val _ = print "loaded saved goals\\n";
-""")
-result = subprocess.run(args("EditTheory", edit["input_key"], marked, "--probe-point", point,
-                             "--probe-script", str(probe)), capture_output=True, text=True, timeout=30)
-assert result.returncode == 0 and "loaded saved goals" in result.stderr, result
-point_fields = dict(field.split("=", 1) for field in point.split("\t")[1:])
-[probe_verdict] = [json.loads(line) for line in result.stdout.splitlines()]
-assert probe_verdict["type"] == "verdict", probe_verdict
-assert probe_verdict["restored_probe_point"] == point_fields["point"] + "." + point_fields["gen"], probe_verdict
-
-aux_dir = temp / "probe-tools"
-aux_dir.mkdir()
-aux_file = aux_dir / "message"
-aux_file.write_text("tool cache")
-scratch_file = temp / "probe-scratch"
-scratch_file.write_text("scratch input")
-aux_flags = ("--tool-cache-dir", str(aux_dir), "--scratch-input", str(scratch_file))
-ambient_aux = dict(os.environ, HOLBUILD_TOOL_CACHE_DIR=str(temp / "unused-tools"),
-                   HOLBUILD_SCRATCH_INPUT=str(temp / "unused-scratch"))
-with_aux = run("EditTheory", edit["input_key"], marked, "--force=theory", *aux_flags, env=ambient_aux)
-aux_point, = [handle for event in with_aux if event["type"] == "verdict"
-             for handle in event["probe_points"] if "\tstate=saved" in handle]
-aux_probe = ("--probe-point", aux_point, "--probe-script", str(probe))
-probe.write_text(f"""val paths = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
-val [SOME "{aux_dir}", SOME "{scratch_file}"] = paths;
-val true = paths = edit_aux;
-""")
-assert run("EditTheory", edit["input_key"], marked, *aux_flags, *aux_probe, env=ambient_aux)[-1]["ok"]
-for path in (aux_file, scratch_file):
-    old_content = path.read_text()
-    path.write_text("changed")
-    run("EditTheory", edit["input_key"], marked, *aux_flags, *aux_probe, expected=4, env=ambient_aux)
-    path.write_text(old_content)
-
-without_aux = run("EditTheory", edit["input_key"], marked, "--force=theory", env=ambient_aux)
-plain_point, = [handle for event in without_aux if event["type"] == "verdict"
-                for handle in event["probe_points"] if "\tstate=saved" in handle]
-probe.write_text("""val [NONE, NONE] = edit_aux;
-val [NONE, NONE] = map OS.Process.getEnv ["HOLBUILD_TOOL_CACHE_DIR", "HOLBUILD_SCRATCH_INPUT"];
-""")
-assert run("EditTheory", edit["input_key"], marked, "--probe-point", plain_point,
-           "--probe-script", str(probe), env=ambient_aux)[-1]["ok"]
 edit_input.write_text("changed")
 changed_input = plan_theory("EditTheory", marked)
 assert changed_input["input_key"] != edit["input_key"]
-run("EditTheory", changed_input["input_key"], marked, "--probe-point", point, "--probe-script", str(probe), expected=4)
 edit_input.write_text("original")
-probe.write_text('val _ = raise Fail "probe script failed";\n')
-events = run("EditTheory", edit["input_key"], marked, "--probe-point", point, "--probe-script", str(probe), expected=1)
-assert [event["type"] for event in events] == ["verdict", "failed"], events
-assert not events[0]["ok"] and events[1]["kind"] == "proof", events
-assert "restored_probe_point" not in events[0], events
 run("EditTheory", edit["input_key"], "--edit-base-sha", "broken", expected=4)
-run("EditTheory", edit["input_key"], "--probe-point", point, expected=4)
-run("EditTheory", edit["input_key"], "--probe-point", "broken", "--probe-script", str(probe), expected=4)
-run("EditTheory", edit["input_key"], "--probe-point", point, "--probe-script", str(probe) + ".missing", expected=4)
-fields = dict(field.split("=", 1) for field in point.split("\t")[1:])
-generation = cache / "checkpoint-store" / fields["family"] / (fields["point"] + "." + fields["gen"] + ".gen")
-generation.unlink()
-run("EditTheory", edit["input_key"], "--probe-point", point, "--probe-script", str(probe), expected=3)
 
 edit_script.write_text(edit_script.read_text().replace(">- cheat", ">- simp[]"))
 edited = plan_theory("EditTheory", marked)
-run("EditTheory", edited["input_key"], "--probe-point", point, "--probe-script", str(probe), expected=4)
 warm = run("EditTheory", edited["input_key"], marked, "--edit-base-sha", old_sha)
 assert next(event for event in warm if event["type"] == "verdict")["resume_kind"] == "context", warm
 cold = run("EditTheory", edited["input_key"], marked, "--edit-base-sha", "0" * 64)
@@ -850,6 +790,19 @@ for name in shared_stores:
 def session_command(root, attempt_cache, *args, env=None):
     return subprocess.run([bin_path, "--cache-dir", str(attempt_cache), *args],
                           cwd=root, capture_output=True, text=True, timeout=90, env=env)
+
+def write_modules(need, root, attempt_cache):
+    result = session_command(root, attempt_cache, "--holdir", need["holdir"], "write-modules",
+                             "--list", need["list"], "--event-fd", "1")
+    assert result.returncode == 0, result
+    written, = [json.loads(line) for line in result.stdout.splitlines()]
+    assert written["type"] == "modules_written", written
+    wanted = {row["key"]: row["name"] for row in need["modules"]}
+    for row in written["modules"]:
+        path = Path(row["path"])
+        assert path.is_file() and path.parent.name == need["store"], (need["store"], row)
+        assert path.name.split("-", 1)[1] == wanted[row["key"]], row
+    return {wanted[row["key"]].split("-")[0]: Path(row["path"]) for row in written["modules"]}
 
 def session_plan(root, attempt_cache, *extra, mark=True):
     marker = (marked,) if mark else ()
@@ -948,10 +901,21 @@ def fresh_run(label, *flags, source=passing, use_session=False, expected=0):
                        selected_holdir=str(second_holdir), session_dir=directory, mark=False)
 
 if has_modules:
-    first_script.write_text("(* Populate theory modules. *)\n" + passing)
-    session_run(first_root, first_cache, "--skip-checkpoints", session_dir=None, mark=False)
+    first_script.write_text("(* Find the missing theory modules. *)\n" + passing)
+    key = session_plan(first_root, first_cache, mark=False)
+    code, events, diagnostics = streamed("SessionTheory", key, cwd=first_root, command=[
+        bin_path, "--cache-dir", str(first_cache), "run-theory", "--holdir", str(session_hol),
+        "--target", "SessionTheory", "--input-key", key, "--event-fd", "1", "--skip-checkpoints"])
+    assert code == 0, (events, diagnostics)
+    need, = [event for event in events if event["type"] == "modules_need"]
+    assert not list(worker_cache.glob("theory-modules/*/*.pmo")), "a run-theory child wrote a module"
+    assert "Parent" in write_modules(need, first_root, first_cache)
 first_script.write_text(passing)
+# A changed ctime voids a module's stamp, and the next checks read it whole.
+module_ctimes = {path: path.stat().st_ctime_ns for path in worker_cache.glob("theory-modules/*/*.pmo")}
+assert bool(module_ctimes) == has_modules
 seed = session_run(first_root, first_cache, "--checkpoint-target", session_dir=None, mark=False)
+assert {path: path.stat().st_ctime_ns for path in module_ctimes} == module_ctimes, "keeping the dependency heap touched its modules"
 assert not seed["probe_points"] and "rstdepskb" not in seed["timings"], seed
 heap, = worker_cache.glob("checkpoint-store/probe-deps-*/deps_loaded.save")
 heap_stat = heap.stat()
@@ -1002,12 +966,8 @@ if plan["ParentTheory"]["pipeline"]:
     command = [bin_path, "--cache-dir", str(second_cache), "run-theory", "--holdir", str(second_holdir),
                "--target", "SessionTheory", "--input-key", key, "--event-fd", "1"]
 
-    def miss_session_module(event, send):
-        if event["type"] == "module_need":
-            send("module_ready", key=event["key"], found=False)
-
     code, events, diagnostics = streamed("SessionTheory", key, command=command, cwd=second_root,
-                                         react=miss_session_module, env={**os.environ, "HOLBUILD_PIPELINE": "on"})
+                                         react=ignore_event, env={**os.environ, "HOLBUILD_PIPELINE": "on"})
     assert code == 0 and any(event["type"] == "outline_ready" for event in events), (events, diagnostics)
     verdict, = [event for event in events if event["type"] == "verdict"]
     assert verdict["ok"] and verdict["resume_kind"] is None and "rstdepskb" not in verdict["timings"], verdict
@@ -1022,7 +982,7 @@ if plan["ParentTheory"]["pipeline"]:
     key = session_plan(second_root, second_cache, mark=False)
     command[command.index("--input-key") + 1] = key
     code, events, diagnostics = streamed("SessionTheory", key, command=command, cwd=second_root,
-                                         react=miss_session_module, env={**os.environ, "HOLBUILD_PIPELINE": "on"})
+                                         react=ignore_event, env={**os.environ, "HOLBUILD_PIPELINE": "on"})
     assert code == 0 and events[-1]["type"] == "outputs", (events, diagnostics)
     verdict, = [event for event in events if event["type"] == "verdict"]
     timing = verdict["timings"]
@@ -1129,8 +1089,6 @@ for steps, failing in (('FAIL_TAC "seed"', True),
             remove_dependency_outputs()
 
     def release_save(event, send):
-        if event["type"] == "module_need":
-            send("module_ready", key=event["key"], found=False)
         if event["type"] != "verdict":
             return
         assert event["probe_points"] == [] and event["ok"] != failing, event
@@ -1214,6 +1172,18 @@ for steps, failing in (('FAIL_TAC "seed"', True),
                 repaired_index = index.read_text()
                 assert f"source={repaired_sha}\n" in repaired_index, repaired_index
                 assert not any(line.startswith("failed-step ") for line in repaired_index.splitlines()), repaired_index
+                header, *rows = repaired_index.splitlines()
+                # The older reader still needs this header to fence generations.
+                assert header == "holbuild-checked-theory-v1"
+                lists = {row.split(" ", 2)[1]: row.split(" ", 2)[2] for row in rows if row.startswith("modules ")}
+                legacy_rows = [header]
+                for row in rows:
+                    if row.startswith("context-ref "):
+                        fields, _, module_id = row.removeprefix("context-ref ").rpartition(" ")
+                        legacy_rows.append(f"context {fields} {lists[module_id] if module_id else ''}")
+                    elif not row.startswith("modules "):
+                        legacy_rows.append(row)
+                index.write_text("\n".join(legacy_rows) + "\n")
                 second_script.write_bytes(second_script.read_bytes() + b"\nval _ = ();\n")
                 after_repair = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", repaired_sha,
                                            session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, env=edit_env)
@@ -1247,8 +1217,7 @@ for steps, failing in (('FAIL_TAC "seed"', True),
             index.write_bytes(previous_index)
             try:
                 return streamed("SessionTheory", target_key, command=command, cwd=second_root, env=edit_env,
-                                react=lambda event, send: send("module_ready", key=event["key"], found=False)
-                                if event["type"] == "module_need" else None)
+                                react=ignore_event)
             finally:
                 index.write_bytes(current_index)
 
@@ -1323,20 +1292,66 @@ for steps, failing in (('FAIL_TAC "seed"', True),
             assert modules, chain
             module, = worker_cache.glob(f"theory-modules/*/{modules[0]}")
             intact = temp / "edit-module-original"
-            module.rename(intact)
-            try:
-                for changed in (False, True):
+            original = module.read_bytes()
+            stamp = module.stat()
+            for changed in (True, False):
+                if not changed:
+                    module.rename(intact)
+                try:
                     if changed:
-                        module.write_bytes(intact.read_bytes() + b"\0")
-                    else:
-                        module.unlink(missing_ok=True)
+                        module.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                        os.utime(module, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
                     fallback_code, fallback, fallback_log = run_from_seed()
                     resumed, = [event for event in fallback if event["type"] == "verdict"]
                     assert fallback_code == code and resumed["failure"] == verdict["failure"], (fallback, fallback_log)
                     assert "resdirectn" not in resumed["timings"] and resumed["timings"]["rstmodrejn"] >= 1, fallback
-            finally:
-                intact.replace(module)
+                finally:
+                    if changed:
+                        module.write_bytes(original)
+                        os.utime(module, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    else:
+                        intact.replace(module)
     previous_sha = source_sha
+
+# A damaged index is a cache miss for both selection and publication.
+index, = edit_session.glob("checkpoint-store/checked-index.lease/*/current")
+for text, expected, mode in ((passing, 0, 0o644), (passing.replace(">- simp[]", ">- NO_TAC"), 1, 0)):
+    index.write_bytes(b"")
+    index.chmod(mode)
+    second_script.write_text(text)
+    verdict = session_run(second_root, second_cache, "--edit-base-sha", previous_sha,
+                          session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, expected=expected)
+    assert verdict["resume_kind"] in (None, "deps"), verdict
+    if expected:
+        assert verdict["failure"] == "proof", verdict
+        failure = verdict["proof_failure"]
+        assert failure["theorem"] == "second" and "T" in failure["goal_log"].split(), failure
+    previous_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+    assert f"source={previous_sha}" in index.read_text().splitlines()
+
+damaged = re.sub(rb"^run=.*$", b"run=z", index.read_bytes(), flags=re.MULTILINE)
+assert b"\nrun=z\n" in damaged
+index.write_bytes(damaged)
+second_script.write_text(passing + "\n(* After a damaged generation. *)\n")
+verdict = session_run(second_root, second_cache, "--edit-base-sha", previous_sha,
+                      session_dir=edit_session, selected_holdir=str(second_holdir), mark=False)
+previous_sha = hashlib.sha256(second_script.read_bytes()).hexdigest()
+assert f"source={previous_sha}" in index.read_text().splitlines(), "damaged generation blocked replacement"
+assert verdict["resume_kind"] in (None, "deps"), verdict
+
+# A nonempty directory at the index path prevents even an atomic replacement.
+index.unlink()
+index.mkdir()
+(index / "block-replacement").touch()
+second_script.write_text(passing + "\n(* Index publication cannot rename over a directory. *)\n")
+target_key = session_plan(second_root, second_cache, mark=False)
+result = session_command(second_root, second_cache, "run-theory", "--holdir", str(second_holdir),
+                         "--target", "SessionTheory", "--input-key", target_key, "--event-fd", "1",
+                         "--session-checkpoints", str(edit_session), "--edit-base-sha", previous_sha)
+assert result.returncode == 0, result
+verdict, = [event for event in map(json.loads, result.stdout.splitlines()) if event["type"] == "verdict"]
+assert verdict["ok"], verdict
+assert "warning: could not retain checked states:" in result.stderr, result.stderr
 
 # Simulate a resume-rejection diagnostic in the child, then succeed on replay.
 retry_session = temp / "rejected-resume"
@@ -1374,53 +1389,17 @@ assert baseline["resume_kind"] == "deps" and baseline["timings"]["rstdepskb"] > 
 assert not (session / "theory-modules").exists()
 assert not list(session.glob("checkpoint-store/probe-deps-*"))
 assert baseline["timings"]["holload"] >= 0, baseline
-saved_point, = [point for point in baseline["probe_points"] if "\tstate=saved" in point]
 base_sha = hashlib.sha256(first_script.read_bytes()).hexdigest()
 shutil.rmtree(first_root)
 shutil.rmtree(first_cache)
 
-probe.write_text("""val SOME point = HolbuildProbePoints.saved_point ();
-val [_] = #goals point;
-val _ = LocalLib.identity (DB.fetch "Session" "first");
-""")
-probe_flags = ("--probe-point", saved_point, "--probe-script", str(probe))
-probe_verdict = session_run(second_root, second_cache, *probe_flags, selected_holdir=str(second_holdir))
-handed_off_probe = session_run(second_root, second_cache, *probe_flags, selected_holdir=str(second_holdir),
-                              handoff=session_handoff)
-assert probe_verdict["resume_kind"] == handed_off_probe["resume_kind"] == "probe"
-
-point_fields = dict(field.split("=", 1) for field in saved_point.split("\t")[1:])
-family = session / "checkpoint-store" / point_fields["family"]
-reference = point_fields["point"] + "." + point_fields["gen"]
-assert probe_verdict["restored_probe_point"] == handed_off_probe["restored_probe_point"] == reference
-generation = family / (reference + ".gen")
-saved_generation = generation.read_text()
-assert any(line.startswith("parent listRange ") for line in saved_generation.splitlines()), saved_generation
-different_parent, count = re.subn(r"^parent Parent [0-9a-f]+$", "parent Parent " + "0" * 40,
-                                  saved_generation, flags=re.MULTILINE)
-assert count == 1, saved_generation
-generation.write_text(different_parent)
-session_run(second_root, second_cache, *probe_flags, expected=4)
-generation.write_text(saved_generation)
-if has_modules:
-    referenced = [line.split()[-1] for line in generation.read_text().splitlines() if line.startswith("module ")]
-    assert referenced, generation.read_text()
-    module, = worker_cache.glob(f"theory-modules/*/{referenced[0]}")
-    intact = temp / "saved-session-module.pmo"
-    module.rename(intact)
-    session_run(second_root, second_cache, *probe_flags, expected=3)
-    intact.rename(module)
-
 original_dat = parent_dat.read_bytes()
 parent_dat.write_bytes(original_dat + b"\n")
-invalid_probe = session_run(second_root, second_cache, *probe_flags, expected=4)
-assert "parent outputs have changed" in invalid_probe["detail"], invalid_probe
 second_script.write_text(passing)
 changed_library = session_run(second_root, second_cache, "--edit-base-sha", base_sha)
 assert changed_library["resume_kind"] in (None, "deps"), changed_library
 parent_dat.write_bytes(original_dat)
 
-session_run(second_root, second_cache, *probe_flags, expected=4)
 session_plan(second_root, second_cache, "--plan-out", str(session_handoff))
 # Keep the checked slot from an ordinary materialized run and recreate the empty
 # object tree of a fresh attempt. Acceptance binds all three dependency keys.
@@ -1522,6 +1501,61 @@ assert code == 0, (events, diagnostics)
 assert [e["type"] for e in events if e["type"].startswith("tool_cache_")] == ["tool_cache_need", "tool_cache_written"]
 assert next(e for e in events if e["type"] == "verdict")["resume_kind"] == "context", events
 assert_no_dependency_outputs()
+
+# A run that records nothing starts from states made without a tool cache or scratch file.
+search_tools, other_tools, search_input, search_log = (
+    temp / name for name in ("search-tools", "other-tools", "search-input", "search-log"))
+for directory in (search_tools, other_tools):
+    directory.mkdir()
+    (directory / "facts").write_text(directory.name)
+search_input.write_text("searched goal")
+stuck = passing.replace("conj_tac >- simp[] >- simp[]", 'conj_tac >> FAIL_TAC "stuck"')
+stuck_sha = hashlib.sha256(stuck.encode()).hexdigest()
+other_edit = stuck.replace('FAIL_TAC "stuck"', 'FAIL_TAC "another edit"')
+searching = stuck.replace('FAIL_TAC "stuck"', f"""(fn goal =>
+  let
+    fun read path = let val input = TextIO.openIn path in TextIO.inputAll input before TextIO.closeIn input end
+    val out = TextIO.openOut {json.dumps(str(search_log))}
+  in
+    TextIO.output (out, read (valOf (OS.Process.getEnv "HOLBUILD_TOOL_CACHE_DIR") ^ "/facts") ^ ", " ^
+                        read (valOf (OS.Process.getEnv "HOLBUILD_SCRATCH_INPUT")));
+    TextIO.closeOut out; ALL_TAC goal
+  end) >> FAIL_TAC "searched\"""")
+with_tools = ("--tool-cache-dir", str(search_tools))
+with_scratch = ("--scratch-input", str(search_input))
+
+def saved_files(*directories):
+    return {path: (path.stat().st_ino, path.read_bytes())
+            for directory in directories for path in directory.rglob("*") if path.is_file()}
+
+def seed_session(name, *given, mark=False):
+    directory = temp / name
+    second_script.write_text(stuck)
+    session_run(second_root, second_cache, *given, expected=1, session_dir=directory, mark=mark)
+    return directory
+
+def resume_kind(directory, *given, source=other_edit, mark=False):
+    second_script.write_text(source)
+    return session_run(second_root, second_cache, *given, "--edit-base-sha", stuck_sha, expected=1,
+                       session_dir=directory, mark=mark)["resume_kind"]
+
+plain_session = seed_session("plain-session")
+saved = saved_files(plain_session, worker_cache / "checkpoint-store")
+assert resume_kind(plain_session, "--no-checkpoint-saves", *with_tools, *with_scratch,
+                   source=searching) == "failed_prefix"
+assert search_log.read_text() == "search-tools, searched goal"
+assert saved_files(plain_session, worker_cache / "checkpoint-store") == saved, "a run that saves nothing changed states"
+for given in (with_tools, with_scratch):
+    given_session = seed_session("given" + given[0], *given)
+    for later in (given, ("--tool-cache-dir", str(other_tools)), ()):
+        kind = resume_kind(given_session, "--no-checkpoint-saves", *later)
+        assert kind == "deps", (given, later, kind)
+    assert resume_kind(given_session, *given) == "failed_prefix", given
+marked_session = seed_session("marked-session", mark=True)
+for mark, directory in ((False, plain_session), (True, marked_session)):
+    kind = resume_kind(directory, *with_tools, mark=mark)
+    assert kind not in ("context", "failed_prefix"), (mark, kind)
+second_script.write_text(passing)
 
 legacy_session = temp / "legacy-session"
 legacy_seed = temp / "save-unwrapped-load"
@@ -1685,18 +1719,6 @@ other_toolchain = session_run(second_root, other_cache, "--edit-base-sha", curre
 assert other_toolchain["resume_kind"] is None and "rstdepskb" not in other_toolchain["timings"], other_toolchain
 index.write_text(valid_index)
 
-# A probe kept outside a private session still checks the installed HOL parent.
-second_script.write_text("(* Ordinary probe. *)\n" + session_source)
-ordinary_probe = session_run(second_root, second_cache, selected_holdir=str(second_holdir), session_dir=None)
-ordinary_point, = [point for point in ordinary_probe["probe_points"] if "\tstate=saved" in point]
-ordinary_flags = ("--probe-point", ordinary_point, "--probe-script", str(probe))
-assert session_run(second_root, second_cache, *ordinary_flags, selected_holdir=str(second_holdir),
-                   session_dir=None)["resume_kind"] == "probe"
-parent_dat.write_bytes(original_dat + b"\n")
-rejected = session_run(second_root, second_cache, *ordinary_flags, selected_holdir=str(second_holdir),
-                       session_dir=None, expected=4)
-assert "parent outputs have changed" in rejected["detail"], rejected
-parent_dat.write_bytes(original_dat)
 second_script.write_text("(* Edit before the first declaration. *)\n" + passing)
 
 parent_source = second_root / "src/ParentScript.sml"
@@ -1927,9 +1949,15 @@ assert run("ParentTheory", parent, "--control-fd", "1", expected=4)[-1]["kind"] 
 def event_types(events):
     return [event["type"] for event in events]
 
-def miss(event, send):
-    if event["type"] == "module_need":
-        send("module_ready", key=event["key"], found=False)
+def clear_module_store():
+    for file in cache.glob("theory-modules/*/*"):
+        file.unlink()
+
+def assert_need_sent_once(events):
+    if has_modules:
+        need, = [event for event in events if event["type"] == "modules_need"]
+        verdict, = [event for event in events if event["type"] == "verdict"]
+        assert verdict["timings"]["modstoremissn"] == len(need["modules"]) > 0, events
 
 final_parent = ("parent_final", {"input_key": parent})
 if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
@@ -1940,17 +1968,27 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     # A failed outline write leaves no ready event or partial record.
     outline_path.parent.write_text("block outline publication")
     parent_manifest.unlink()
-    code, events, details = streamed("ParentTheory", parent, react=miss)
+    code, events, details = streamed("ParentTheory", parent, react=ignore_event)
     assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
     assert "outline_ready" not in event_types(events) and not outline_path.exists(), events
     assert outline_path.parent.read_text() == "block outline publication"
+    verdict, = [event for event in events if event["type"] == "verdict"]
+    assert verdict["run_id"] and "execution_rows" not in verdict, verdict
     outline_path.parent.unlink()
 
     parent_manifest.unlink()
-    code, events, details = streamed("ParentTheory", parent, react=miss)
+    code, events, details = streamed("ParentTheory", parent, "--no-checkpoint-saves",
+                                    "--session-checkpoints", str(temp / "pipeline-session"), react=ignore_event)
     assert code == 0, (events, details)
     verdict, = [event for event in events if event["type"] == "verdict"]
     assert verdict["proof_exec_us"] > 0 and verdict["required_steps_ms"] == verdict["proof_exec_us"] // 1000, events
+    assert verdict["run_id"], verdict
+    marker = f"holbuild proof-executions-v1\t{verdict['run_id']}\n"
+    log_text = prior_log.read_text()
+    assert marker in log_text, verdict
+    rows = log_text.rsplit(marker, 1)[1].split("holbuild proof-executions-end", 1)[0]
+    assert rows and verdict["execution_rows"] == rows, verdict
+    assert verdict["toolchain_exact"] == json.loads((temp / "changed.json").read_text())["toolchain"]["exact_key"], verdict
     outline = next(event for event in events if event["type"] == "outline_ready")
     assert outline == {"type": "outline_ready", "outline_key": outline_key,
                        "manifest_sha256": hashlib.sha256(outline_path.read_bytes()).hexdigest()}, outline
@@ -1958,12 +1996,10 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     early_outline = ("parent_outline", {"input_key": parent, "outline_key": outline_key})
 
     def finish_parent(event, send):
-        miss(event, send)
         if event["type"] == "deps_loaded":
             send(final_parent[0], **final_parent[1])
 
     def cancel_finish(event, send):
-        miss(event, send)
         if event["type"] == "outline_ready":
             send("cancel")
 
@@ -1988,6 +2024,7 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
             middle_log.mkdir()
         finish_parent(event, send)
 
+    clear_module_store()
     try:
         code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
                                         early=(early_outline,), react=finish_without_current_log)
@@ -1998,6 +2035,7 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
             middle_log.rmdir()
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
     assert event_types(events)[-2:] == ["verdict", "outputs"] and events[-2]["proof_exec_us"] > 0, events
+    assert_need_sent_once(events)
     published = (cache / "actions" / middle / "manifest").read_bytes()
     assert events[-1]["manifest_sha256"] == hashlib.sha256(published).hexdigest(), events
 
@@ -2014,12 +2052,25 @@ if plan["ParentTheory"]["pipeline"] and plan["MiddleTheory"]["pipeline"]:
     assert middle_path.read_bytes() == published
 
     code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory",
-                                    early=(final_parent,), react=miss)
+                                    early=(final_parent,))
     assert code == 0 and event_types(events).count("deps_loaded") == 1, (events, details)
     assert event_types(events)[-1] == "outputs", events
 
+    # Only the late parent opens listRangeTheory; the child loads it ahead for that parent.
+    clear_module_store()
+    child = plan_theory("ChildTheory", *flags)["input_key"]
+    (cache / "actions" / child / "manifest").unlink(missing_ok=True)
+    code, events, details = streamed("ChildTheory", child, "--late-parent", "MiddleTheory",
+                                    early=(("parent_final", {"input_key": middle}),))
+    assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
+    assert_need_sent_once(events)
+    if has_modules:
+        need, = [event for event in events if event["type"] == "modules_need"]
+        names = {row["name"].split("-")[0] for row in need["modules"]}
+        assert "listRange" in names and "Middle" not in names, need
+
 code, events, details = streamed("MiddleTheory", middle, "--late-parent", "ParentTheory", "--force=theory",
-                                "--write-cone-index", str(temp / "forced-cones"), early=(final_parent,), react=miss)
+                                "--write-cone-index", str(temp / "forced-cones"), early=(final_parent,))
 assert code == 0 and event_types(events).count("cone_index") == 1, (events, details)
 assert event_types(events)[-2:] == ["verdict", "outputs"], events
 
@@ -2035,7 +2086,7 @@ val _ = export_theory ();
 config.write_text(original_config + '\n[actions.OrderedTheory]\ndeps = ["ParentTheory"]\n')
 ordered = load_plan(subprocess.check_output([*base, "plan", "--json", *flags, "OrderedTheory"]))["nodes"][-1]
 code, events, details = streamed("OrderedTheory", ordered["input_key"], "--late-parent", "ParentTheory",
-                                early=(final_parent,), react=miss)
+                                early=(final_parent,))
 assert code == 0 and event_types(events)[-1] == "outputs", (events, details)
 assert "Parent" not in {entry["name"] for entry in events[-1]["cutoff"]["dat_parents"]}
 if ordered["pipeline"]:
@@ -2053,7 +2104,6 @@ val _ = export_theory ();
 """))
 
     def release_rewrites(event, send):
-        miss(event, send)
         if event["type"] == "outline_ready":
             outline_seen.touch()
 
@@ -2068,6 +2118,21 @@ val _ = export_theory ();
     assert run("OrderedTheory", ordered_key)[-1]["type"] == "outputs"
 config.write_text(original_config)
 ordered_script.unlink()
+
+broken_script = Path("src/BrokenScript.sml")
+broken_script.write_text("""open HolKernel Parse boolLib bossLib ParentTheory;
+val _ = new_theory "Broken";
+Theorem broken: T
+Proof
+  FAIL_TAC "broken"
+QED
+val _ = export_theory ();
+""")
+clear_module_store()
+code, events, details = streamed("BrokenTheory", plan_theory("BrokenTheory", *flags)["input_key"], react=ignore_event)
+assert code == 1, (events, details)
+assert_need_sent_once(events)
+broken_script.unlink()
 
 tool_cache = temp / "tools"
 scratch = temp / "scratch"
@@ -2090,12 +2155,11 @@ child_plan = load_plan(subprocess.check_output([*base, "plan", "--json", *flags,
 child = child_plan["nodes"][-1]["input_key"]
 assert run("MiddleTheory", middle)[-1]["type"] == "outputs"
 
-# Fewer modules are missing than the fleet writer's threshold: the child writes them.
 if has_modules:
     for file in [*cache.glob("theory-modules/*/*-Parent-*.pmo"), *cache.glob("theory-modules/*/*-Middle-*.pmo")]:
         file.unlink()
 
-# Need events are informational: the run goes on without an answer.
+# The need event is informational: the run goes on without an answer.
 code, tool_events, diagnostics = streamed(
     "ChildTheory", child, "--tool-cache-dir", str(tool_cache), "--scratch-input", str(scratch))
 assert code == 0, (code, tool_events, diagnostics)
@@ -2104,27 +2168,27 @@ need = next(e for e in tool_events if e["type"] == "tool_cache_need")
 written = next(e for e in tool_events if e["type"] == "tool_cache_written")
 assert written["key"] == need["key"] and written["files"] == ["message"]
 if has_modules:
-    needs = {e["name"].split("-")[0]: e["key"] for e in tool_events if e["type"] == "module_need"}
-    modules = {e["key"]: e["path"] for e in tool_events if e["type"] == "module_written"}
-    assert {needs["Parent"], needs["Middle"]} <= set(modules) <= set(needs.values()), (needs, modules, diagnostics)
-    assert all(Path(path).is_file() for path in modules.values()), modules
+    wanted, = [event for event in tool_events if event["type"] == "modules_need"]
+    names = [row["name"].split("-")[0] for row in wanted["modules"]]
+    assert names.index("Parent") < names.index("Middle"), wanted
+    assert event_types(tool_events).index("modules_need") < event_types(tool_events).index("deps_loaded"), tool_events
+    modules = write_modules(wanted, Path.cwd(), cache)
+    assert {"Parent", "Middle"} <= set(modules), modules
+    modules["Parent"].unlink()
+    gone = temp / "gone-list"
+    gone.write_text(Path(wanted["list"]).read_text() + f"Gone {temp / 'GoneTheory'}\n")
+    assert not write_modules({**wanted, "list": str(gone)}, Path.cwd(), cache)
+    assert "Parent" in write_modules(wanted, Path.cwd(), cache)
+    assert not write_modules({**wanted, "list": str(temp / "no-list")}, Path.cwd(), cache)
+    assert not write_modules({**wanted, "holdir": str(temp / "no-toolchain")}, Path.cwd(), cache)
 
 def serve_aux(event, send):
     if event["type"] == "tool_cache_need":
         (tool_cache / "seed").write_text("restored before HOL starts")
         send("tool_cache_ready", key=event["key"], found=True)
-    if event["type"] == "module_need":
-        source = recovered_module if event["key"] == recovered_key else None
-        if source is not None:
-            source.rename(Path(modules[recovered_key]))
-        send("module_ready", key=event["key"], found=source is not None)
 
-recovered_key = None
 if has_modules:
-    recovered_key = needs["Parent"]
-    recovered_module = temp / "module.pmo"
-    Path(modules[recovered_key]).rename(recovered_module)
-    Path(modules[needs["Middle"]]).unlink()
+    modules["Middle"].unlink()
 code, tool_events, diagnostics = streamed(
     "ChildTheory", child, "--force=theory", "--tool-cache-dir", str(tool_cache),
     "--scratch-input", str(scratch), react=serve_aux)
@@ -2132,8 +2196,11 @@ assert code == 0, (tool_events, diagnostics)
 written = next(event for event in tool_events if event["type"] == "tool_cache_written")
 assert written["key"] == need["key"] and sorted(written["files"]) == ["message", "seed"], written
 if has_modules:
-    assert not recovered_module.exists(), tool_events
-    assert {e["key"] for e in tool_events if e["type"] == "module_written"} == {needs["Middle"]}, tool_events
+    wanted, = [event for event in tool_events if event["type"] == "modules_need"]
+    assert [row["name"].split("-")[0] for row in wanted["modules"]] == ["Middle"], wanted
+    verdict, = [event for event in tool_events if event["type"] == "verdict"]
+    assert verdict["timings"]["modstoremissn"] == 1 and verdict["timings"]["holmodhitn"] > 0, verdict
+    assert not modules["Middle"].exists(), "a run-theory child wrote a module"
 
 script = Path("src/ParentScript.sml")
 original_script = script.read_text()
@@ -2210,7 +2277,7 @@ stale_child = child_manifest.read_bytes()
 rebuilt = subprocess.run([*base, "build", "--force", "NondetTheory"], capture_output=True, text=True, timeout=120)
 assert rebuilt.returncode == 0, rebuilt
 code, events, details = streamed("NondetChildTheory", nondet["NondetChildTheory"], "--late-parent", "NondetTheory",
-                                early=(("parent_final", {"input_key": nondet["NondetTheory"]}),), react=miss)
+                                early=(("parent_final", {"input_key": nondet["NondetTheory"]}),))
 assert code == 0 and events[-1]["type"] == "outputs", (events, details)
 assert events[-1]["manifest_sha256"] == hashlib.sha256(child_manifest.read_bytes()).hexdigest()
 assert child_manifest.read_bytes() != stale_child

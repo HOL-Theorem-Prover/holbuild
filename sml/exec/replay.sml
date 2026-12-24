@@ -2,6 +2,8 @@
 structure HolbuildReplay : sig
   exception Stale
   exception RestoreFailed
+  (* A replay that may not start the script from its beginning has no state. *)
+  exception NoState of string
   type analysis =
     {boundaries : HolbuildTheoryCheckpoints.boundary list,
      theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list,
@@ -17,30 +19,33 @@ structure HolbuildReplay : sig
      source : string, source_hash : string, analysis : analysis}
   type identity = {probe_inputs : string, plumbing : string list, probe_attempt : string, lease : string}
   (* [accepted] gives the dependencies' output key to replay a record against,
-     or NONE when the record is not for this source. [with_dependencies] pins
-     and restores the heap with the dependencies. *)
+     or NONE when the record is not for this source. [parents_match] compares
+     recorded parent hashes with the current ones. [module_store] is the one
+     store that may hold a context's modules. [with_dependencies] pins and
+     restores the heap with the dependencies. *)
   type 'a kept =
-    {cache : string, checkout : string option, heap_key : string,
+    {cache : string, checkout : string option, heap_key : string, module_store : string option,
+     parents_match : (string * string) list -> bool,
      accepted : HolbuildBuildExecSharedCheckpoints.Checked.record -> string option,
      use_context : HolbuildBuildExecSharedCheckpoints.Checked.state -> bool,
      with_dependencies : ({heap : string option, modules : string list} -> 'a) -> 'a}
   type launch =
     {chain : string list, script : string, setup : string, points : string,
      restored : string list, deps_heap : string option, modules : string list}
-  (* [statement] names the file with the goal before a declaration. [handlers]
-     gives the arguments of [install_replay] that run at each stop, from the
-     code that opens the stop's saved point. *)
+  (* [statement] names the file with the goal before a declaration.
+     [save_points] keeps the states of the points on the way. *)
   val to_locations : (unit -> unit) -> HolbuildToolchain.t -> staged -> identity ->
     {directory : string, locations : HolbuildCallRequest.location list, placeholders : bool,
-     statement : unit -> string option, handlers : string -> string, kept : unit -> 'a kept option} ->
+     statement : unit -> string option, save_points : bool, before : {statement_hash : string option} option,
+     from_start : bool,
+     kept : unit -> 'a kept option} ->
     (launch -> 'a) -> 'a
   type saved = {replay_us : LargeInt.int, save_us : LargeInt.int}
   datatype preparation = Finished | Unused | Stopped
   (* Saves the contexts an accepted check left out, until the saves have taken
      three times as long as the replays. *)
   val save_contexts : (unit -> unit) -> HolbuildToolchain.t -> staged -> identity -> saved option kept ->
-    {from_start : bool, oom_score : int option,
-     parents_match : (string * string) list -> bool,
+    {from_start : bool, oom_score : int option, lease : Posix.IO.file_desc option,
      retain : HolbuildBuildExecSharedCheckpoints.Checked.slot ->
        {declaration : HolbuildBuildExecSharedCheckpoints.Checked.declaration, path : string,
         restored : string list, deps_heap : string option, parents : (string * string) list} -> saved -> bool} ->
@@ -60,6 +65,7 @@ structure Path = OS.Path
 
 exception Stale
 exception RestoreFailed
+exception NoState of string
 
 type analysis =
   {boundaries : HolbuildTheoryCheckpoints.boundary list,
@@ -74,7 +80,8 @@ type staged =
    source : string, source_hash : string, analysis : analysis}
 type identity = {probe_inputs : string, plumbing : string list, probe_attempt : string, lease : string}
 type 'a kept =
-  {cache : string, checkout : string option, heap_key : string, accepted : Checked.record -> string option,
+  {cache : string, checkout : string option, heap_key : string, module_store : string option,
+   parents_match : (string * string) list -> bool, accepted : Checked.record -> string option,
    use_context : Checked.state -> bool,
    with_dependencies : ({heap : string option, modules : string list} -> 'a) -> 'a}
 type launch =
@@ -130,9 +137,14 @@ fun write_config policy ({stage, store, action, source_hash, analysis, ...} : st
      boundaries = #boundaries analysis, termination_diagnostics = #termination_diagnostics analysis,
      probe_attempt = probe_attempt, lease = lease}
 
-fun write_preload ({root, stage, action, ...} : staged) =
+(* A script can read its own source even when the child runs only a part of it. *)
+fun write_inputs ({root, stage, action, source, ...} : staged) =
   let val preload = Path.concat (stage, "holbuild-preload.sml")
-  in Base.write_plain_preload (map (Base.theory_load_line root) (#loads action)) preload; preload end
+  in
+    Base.write_text (Path.concat (stage, Path.file (#source_file action))) source;
+    Base.write_plain_preload (map (Base.theory_load_line root) (#loads action)) preload;
+    preload
+  end
 
 fun with_slot ({cache, checkout, ...} : 'a kept) (action : Base.theory_action) =
   Checked.with_slot cache checkout {package = #package action, relative_path = #relative_path action}
@@ -143,18 +155,19 @@ fun replay_contexts slot record ({action, source, policy, analysis, ...} : stage
      heap_key = heap_key, declaration_ends = map #2 (#spans (#declarations analysis)),
      requested_timeouts = Setup.proof_timeouts policy}
 
-fun from_contexts check store family contexts run =
+fun from_contexts check ({module_store, ...} : 'a kept) store family contexts run =
   let
     fun try_context (state : Checked.state) =
       let
         val {restored, deps_heap} = Actions.checked_context_ancestry (Actions.store_path store family) (#files state)
+        val references = SOME (Checked.state_modules state) handle Base.Error _ => NONE
         val launched = ref false
         fun unavailable error = if !launched then raise error else NONE
       in
-        SOME (HolbuildSavedPoint.with_pinned_modules check NONE (rev restored) (Checked.state_modules state)
-          (fn modules =>
+        Option.map (fn refs =>
+          HolbuildSavedPoint.with_pinned_modules check module_store (rev restored) refs (fn modules =>
             (launched := true;
-             run {boundary = #boundary state, restored = restored, deps_heap = deps_heap, modules = modules})))
+             run {boundary = #boundary state, restored = restored, deps_heap = deps_heap, modules = modules}))) references
         handle RestoreFailed => NONE
              | e as HolbuildSavedPoint.Unavailable _ => unavailable e
              | e as HolbuildFileLock.Error _ => unavailable e
@@ -175,7 +188,7 @@ fun from_dependencies ({with_dependencies, ...} : 'a kept) run start =
 fun from_script_start modules = {boundary = 0, restored = [], deps_heap = NONE, modules = modules}
 
 fun to_locations check tc (staged as {stage, store, action, policy, source, source_hash, analysis, ...} : staged) identity
-      {directory, locations, placeholders, statement, handlers, kept} launch =
+      {directory, locations, placeholders, statement, save_points, before = save_before, from_start, kept} launch =
   let
     val {theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val _ = List.app (fn place =>
@@ -186,9 +199,24 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
     val _ = Base.ensure_dir points
     val _ = write_config policy staged points identity
     val setup = Path.concat (directory, "location.sml")
+    val opened = opened_point (statement ())
+    val arrival = "HolbuildCallEntry.replay_ready (HolbuildProbePoints.parents ())"
+    val fork = "(" ^ arrival ^ "; HolbuildCallEntry.solve (" ^ opened ^ "))"
+    val solve =
+      case save_before of
+          NONE => fork
+        | SOME {statement_hash} =>
+            let val digest = case statement_hash of NONE => "NONE" | SOME sha => "(SOME " ^ TC.sml_string sha ^ ")"
+            in "(case location of HolbuildProbePoints.Before start => " ^
+               "HolbuildCallEntry.solve (fn () => ((" ^ opened ^ ") (); " ^
+               "HolbuildProbePoints.save_before start " ^ digest ^ "; " ^ arrival ^ "))" ^
+               " | _ => " ^ fork ^ ")" end
     val _ = Base.write_text setup
-      ("val _ = HolbuildProbePoints.install_replay [" ^ String.concatWith ", " (map location_code locations) ^ "] " ^
-       Bool.toString placeholders ^ " " ^ handlers (opened_point (statement ())) ^ ";\n")
+      ("val _ = HolbuildProbePoints.install_replay {locations = [" ^
+       String.concatWith ", " (map location_code locations) ^
+       "], placeholders = " ^ Bool.toString placeholders ^ ", save_points = " ^ Bool.toString save_points ^ "} " ^
+       "(fn location => fn saved => " ^ solve ^ ") " ^
+       "HolbuildCallEntry.finish_replay HolbuildCallEntry.unavailable_replay HolbuildCallEntry.refuse_replay;\n")
     val child_policy = Path.concat (stage, "holbuild-child-policy.sml")
     val start = Path.concat (stage, Base.script_start_file)
     val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
@@ -196,7 +224,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
     fun run {boundary, restored, deps_heap, modules} =
       let
         val _ = check ()
-        val preload = write_preload staged
+        val preload = write_inputs staged
         val _ = Base.write_text generated
           (Setup.instrumented_source NONE policy NONE true (SOME timeout) (#source_name action)
              source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations)
@@ -210,18 +238,20 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
            "val _ = HolbuildProbePoints.replay_ended ();\n")
       in launch {chain = rev restored, script = script, setup = setup, points = points,
                  restored = restored, deps_heap = deps_heap, modules = modules} end
-    fun from_kept (kept as {heap_key, accepted, use_context, ...}) =
+    fun start modules =
+      if from_start then run (from_script_start modules)
+      else raise NoState "no saved state is usable before the requested place"
+    fun from_kept (kept as {heap_key, accepted, parents_match, use_context, ...}) =
       let
         fun retained slot (record : Checked.record) =
           Option.mapPartial (fn deps_output_key =>
-            from_contexts check store (#family record)
-              (List.filter use_context
+            from_contexts check kept store (#family record)
+              (List.filter (fn context => use_context context andalso parents_match (#parents context))
                 (replay_contexts slot record staged heap_key (location_limit source (hd locations)) deps_output_key))
               (fn from => TC.time_phase "call-replay-context" (fn () => run from)))
             (accepted record)
         fun from_deps () =
-          from_dependencies kept (fn from => TC.time_phase "call-replay-deps" (fn () => run from))
-            (run o from_script_start)
+          from_dependencies kept (fn from => TC.time_phase "call-replay-deps" (fn () => run from)) start
       in
         if placeholders then from_deps ()
         else with_slot kept action (fn slot =>
@@ -232,7 +262,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
   in
     Storage.with_store_family_lease store (Actions.probe_family (#deps_key action) source_hash) (fn () =>
       case kept () of
-          NONE => run (from_script_start [])
+          NONE => start []
         | SOME kept => from_kept kept)
   end
 
@@ -258,7 +288,7 @@ fun next_target contexts (rows : Checked.declaration list) =
   in choose 0 rows end
 
 fun save_contexts check tc (staged as {stage, checkpoints, store, environment, action, policy, source, analysis, ...} : staged)
-      identity (kept as {heap_key, accepted, use_context, ...}) {from_start, oom_score, parents_match, retain} =
+      (identity : identity) (kept as {heap_key, accepted, parents_match, use_context, ...}) {from_start, oom_score, lease, retain} =
   let
     val {theorem_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val base = TC.base_state tc
@@ -268,7 +298,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
     val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
     val generated = Path.concat (stage, Base.generated_script_file)
     val start_script = Path.concat (stage, Base.script_start_file)
-    val preload = write_preload staged
+    val preload = write_inputs staged
     val _ = Base.ensure_dir points
     val _ = Base.ensure_dir checkpoints
     val _ = write_config (Setup.without_probes policy) staged points identity
@@ -298,12 +328,16 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
         val load_failure = "could not load checked state"
         fun run direct =
           let
+            (* The heap with the dependencies, at byte 0, records no run. *)
+            val validate = if before_byte = 0 then ""
+                           else Actions.session_state_check load_failure (#probe_inputs identity) (#plumbing identity)
             val restore_files =
-              if null restored orelse isSome direct then []
+              if null restored orelse isSome direct andalso validate = "" then []
               else
                 let val restore = Path.concat (stage, "holbuild-resume-point.sml")
                 in
-                  Base.write_text restore (Actions.load_hierarchy_code load_failure restored ^
+                  Base.write_text restore
+                    ((if isSome direct then "" else Actions.load_hierarchy_code load_failure restored) ^ validate ^
                     "val _ = TextIO.closeOut (TextIO.openOut " ^ TC.sml_string restored_ok ^ ");\n");
                   [restore]
                 end
@@ -311,7 +345,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
               TC.theory_run_argv tc @ ["--noconfig", "--holstate", Option.getOpt (direct, base)] @
               restore_files @ [Path.concat (stage, "holbuild-child-policy.sml")] @
               (if null restored then [preload] else []) @ [start_script]
-            fun launch run = HolbuildProcessGroup.run_shell (TC.child_script [] oom_score stage argv run log NONE)
+            fun launch run = HolbuildProcessGroup.run_shell_inheriting lease (TC.child_script [] oom_score stage argv run log NONE)
             val _ = HolbuildHolSharedCache.note_hol_start ()
             val status = HolbuildActionSandbox.launch argv launch (fn status => status)
           in
@@ -319,11 +353,12 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
             else
               let val message = Cache.child_log_detail log
               in
-                case direct of
-                    SOME leaf => if Actions.native_checkpoint_load_rejected leaf message then run NONE else false
-                  | NONE => if not (null restored) andalso not (Storage.file_exists restored_ok) andalso
-                               String.isSubstring load_failure message
-                            then raise RestoreFailed else false
+                if getOpt (Option.map (fn leaf => Actions.native_checkpoint_load_rejected leaf message) direct, false)
+                then run NONE
+                else if not (null restored) andalso not (Storage.file_exists restored_ok) andalso
+                        String.isSubstring load_failure message
+                then raise RestoreFailed
+                else false
               end
           end
       in
@@ -355,7 +390,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
         val contexts = List.filter (fn context => use_context context andalso usable context)
           (replay_contexts slot record staged heap_key (size source) deps_output_key)
         fun run (declaration : Checked.declaration) =
-          case from_contexts check store (#family record)
+          case from_contexts check kept store (#family record)
                  (List.filter (fn state => #boundary state <= #start declaration) contexts) (run_one slot declaration) of
               SOME result => result
             | NONE => from_dependencies kept (run_one slot declaration)

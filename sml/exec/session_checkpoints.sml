@@ -28,20 +28,30 @@ struct
     Storage.with_store_family_lease store heap
       (fn () => HolbuildFileLock.with_exclusive_path_wait {path = stored ^ ".write.lock"} run)
 
+  (* Linking a module, or removing the link, changes its ctime and so voids
+     its stamp: the store's own files are checked, through their stamps. *)
+  fun module_line (id, path) =
+    case Actions.stored_module path of
+        SOME {id = found, sha256} =>
+          if found = SOME id then String.concatWith " " [Actions.module_id_hex id, sha256, OS.Path.file path]
+          else raise Base.Error ("not keeping the deps-loaded heap: its theory module " ^ path ^
+                                 " was replaced by one of another id")
+      | NONE => raise Base.Error ("not keeping the deps-loaded heap: its theory module " ^ path ^
+                                  " is no longer in the module store")
+
   fun retain ({location, deps_loaded, base_state, module_store, deps_key} : preload) =
-    case (!Actions.captured_deps_heap, !Actions.captured_heap_modules) of
-        (SOME sha, SOME {modules, ...}) =>
+    case !Actions.captured_deps_heap of
+        SOME sha =>
           locked location (fn () =>
-            if Shared.retain_checked_deps_heap (SOME location)
-                 {deps_loaded = deps_loaded, source = deps_loaded, deps_key = deps_key, sha = sha, placed = NONE,
-                  base_state = base_state, module_store = module_store}
-            then
-              let
-                fun reference (id, snapshot) =
-                  String.concatWith " " [Actions.module_id_hex id, HolbuildHash.file_sha256 snapshot, OS.Path.file snapshot]
-              in HolbuildFileUtil.write_text_atomic (#stored location ^ ".modules") (KV.render (map reference modules)) end
-            else ())
-      | _ => ()
+            let val modules = map module_line (Actions.saved_module_ids deps_loaded)
+            in
+              if Shared.retain_checked_deps_heap (SOME location)
+                   {deps_loaded = deps_loaded, source = deps_loaded, deps_key = deps_key, sha = sha, placed = NONE,
+                    base_state = base_state, module_store = module_store}
+              then HolbuildFileUtil.write_text_atomic (#stored location ^ ".modules") (KV.render modules)
+              else ()
+            end)
+      | NONE => ()
 
   fun with_restored_preload check ({location, deps_loaded, module_store, ...} : preload)
       context checkpoint_root action {update_store, rejected} run =
@@ -60,7 +70,7 @@ struct
                            location context checkpoint_root action
           in Option.map (fn _ => modules) placed end)
         handle IO.Io _ => NONE | OS.SysErr _ => NONE | HolbuildFileLock.Error _ => NONE
-             | HolbuildSavedPoint.Unavailable _ => (rejected (); NONE)
+             | HolbuildSavedPoint.Unavailable _ => NONE
     in
       case place () of
           NONE => NONE
@@ -68,6 +78,7 @@ struct
             HolbuildSavedPoint.with_modules check (SOME module_store) [deps_loaded] modules
               (fn () => SOME (run {heap = deps_loaded, modules = map #file modules}))
             handle HolbuildSavedPoint.Unavailable _ =>
-              (Base.remove_checkpoint deps_loaded; rejected (); NONE)
+              (if HolbuildSavedPoint.readable [deps_loaded] then rejected () else ();
+               Base.remove_checkpoint deps_loaded; NONE)
     end
 end

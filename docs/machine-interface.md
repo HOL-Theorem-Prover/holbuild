@@ -22,7 +22,7 @@ fields you don't know.
 |---|---|
 | 0 | success |
 | 1 | a failure: a proof, the command line, the project, or an interrupt |
-| 75 | with `--remote-only` or `buildhol --restore-only`: something would have to be built here |
+| 75 | with `--remote-only` or `buildhol --restore-only`: something would have to be built here. With `buildhol --restore-only --archive`, only a refused archive: it is damaged, or made for another toolchain or machine |
 
 These commands differ:
 
@@ -47,18 +47,20 @@ takes `--json` too. Most other commands refuse it, as do `--dry-run`, `--watch`,
 |---|---|---|
 | `node_started` | a theory or module starts | the node's |
 | `node_finished` | it is done | the node's, `outcome`, `finished`, `total`, and `built_remotely` if true |
-| `node_failed` | it failed | the node's, `failure`, `debug_artifacts` |
+| `node_failed` | it failed | the node's, `failure`, and `debug_artifacts` if kept |
 | `node_skipped` | something it needs failed | the node's, `reason` |
 | `waiting_for_memory` | it waits for [memory](building.md#sharing-a-machines-memory) | the node's, `detail` |
 | `message` | other output, including that of remote builds | `stream`, `message` |
-| `error` | the command failed | `message`, `failure`, `debug_artifacts` |
-| `build_finished` | the end of a successful build | `elapsed_ms`, `total`, `built`, `from_cache`, `unchanged`, `from_remote` |
+| `error` | the command failed | `message`, `failure`, and `debug_artifacts` if kept |
+| `build_finished` | the end of the build, even if it failed | `elapsed_ms`, `total`, `built`, `from_cache`, `unchanged`, `from_remote` |
 | `check_finished` | the end of `check` | `ok` |
 
 - The node's fields are `key`, `target`, `package`, `source` (relative to the
   package) and `source_path` (absolute). `package` and `source` may be missing.
 - `outcome` is `built`, `is up to date` or `restored from cache`.
-- `debug_artifacts` has the path of a `log`.
+- `debug_artifacts` has the path of a `log`. It appears only with
+  `--retain-debug-artifacts`.
+- The exit status says whether the build succeeded.
 - `from_cache` counts all theories restored from a cache, and `from_remote` those of
   them that this build copied from the remote cache.
 
@@ -131,12 +133,60 @@ go through its rows:
 3. Join the fields of the row, the first included, with byte `0x01`, and add a
    newline.
 
+### When theories write files that others read
+
+Planning runs no theories, so `plan --json` refuses a target if a theory in the plan
+writes SML sources, or a file that another one [reads](manifest.md#files-a-script-writes).
+With `--generated-inputs` it plans from the generated files that are there, for a
+program that runs those theories itself and then plans again. Give the option to
+`run-theory` and `run-script` too, so that they leave these files as they are.
+
+The plan then has two more fields:
+
+- `generators` has a row for each theory that writes such files. `outputs` gives the
+  `declaration` and `path` of each file, and `waits` names the other generators whose
+  files it, or a theory it depends on, may read. Texts are positions in `strings`.
+- `complete` is false if a file that a theory declares it reads hasn't been written
+  yet. The plan then covers only the generators that don't depend on such a file, and
+  their dependencies, and `--base-slice` can't start from it. If there are none,
+  planning fails.
+
+Run the generators whose `waits` are all settled, meaning their files won't change any
+more, then plan again:
+
+- A generator named in `waits` but missing from the plan isn't settled.
+- `waits` goes by the names in a script, so generators can seem to wait for each other.
+  When each of them does, run them all.
+- Generators can keep changing each other's files, so limit the rounds.
+- `complete` doesn't cover SML sources. Check that every file in `outputs` exists.
+
+Read a generated file by its declared name. Once the file is written, planning fails if
+it reads it under another name, through a symbolic link for example. Before that, planning
+doesn't see it under such a name: it reports a named file as missing, and `generators`
+leaves out the theory that writes a file a directory or glob would find. `run-theory`
+gives a theory only the files that its plan found, so its result fits its input key.
+
+`check` replaces a generated file that differs from what its theory writes.
+`--keep-generated FILE=KEY` keeps an edited one while `KEY` is still the theory's input
+key. A fresh `check` can fail when generators read each other's files or a theory names
+a file that isn't there yet: build the theories that write them first.
+
 ### After an edit
 
 `plan --json --base-slice FILE` plans again from part of an earlier plan and the files
 that changed, which is quicker in a large project. The slice has expanded texts
 instead of positions, and so does the answer. An answer of type `fallback` means that
 a full plan is needed. `man holbuild` says what the slice must contain.
+
+An edit of a file that isn't in the earlier plan can be skipped, if that plan has
+`unplanned_edits` set to true. Then add `"planned": false` to the file's entry in
+`changes`. The answer is still a `fallback` without it, for a file that was added or
+deleted, and for manifests, configuration, files of generators, links and anything
+under `.holbuild` or HOLDIR. The field is false when a dependency could read files of
+your project, for example one that you replaced with a local path.
+
+A file that couldn't be read for the earlier plan counts as added, and one that can't
+be read now as deleted.
 
 If the edit changes dependencies, the `reason` is `dependency_facts_changed`. Run the
 command again from the root of the snapshot. Give it the tables that the earlier plan
@@ -174,10 +224,14 @@ Events have a `type`:
 | `failed` | the run ended without storing it |
 | `proof_failure`, `point_ready` | from a scan, as in a build |
 | `outline_ready` | the theory can be loaded by its children before its proofs are checked |
+| `failed_prefix_saved` | with `--failed-prefix-only`, a failed proof's state is ready for the next run |
 | `abandoned` | it was cancelled, or was started before its parents were ready and can't go on; `why` says which |
-| `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs |
+| `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs. In `timings`, `rstmodrejn` counts the saved states refused for a missing or changed theory module |
+| `prepared_state` | `--prepare` is about to add a state by renaming the file `pending`; with its `boundary`, `bytes`, `replayed_us` and `save_us` |
+| `preparation` | `--prepare` is over; `result` is `finished`, `unused` if nothing was worth saving, or `stale` if the saved states aren't this script's or a newer run replaced them |
 | `cone_index` | the index asked for with `--write-cone-index` is ready |
-| `module_need`, `module_written`, `tool_cache_need`, `tool_cache_written` | files that you can keep elsewhere |
+| `modules_need` | [theory modules](#sharing-theory-modules) that the cache lacks |
+| `tool_cache_need`, `tool_cache_written` | files that you can keep elsewhere |
 
 **Wait for `outputs` before using the theory.** A passing `verdict` can still be
 followed by `failed`.
@@ -192,8 +246,12 @@ A `verdict` has:
 | `detail` | a message |
 | `proof_failure` | the failed proof, with the fields above; texts over 256 KiB are cut |
 | `probe_points` | [handles](#probe-points) |
-| `resume_kind` | where it started: `deps`, `failed_prefix`, `context` or `probe` |
+| `proof_source` | `file` and `deps`, which name the checked script in a [call](#calls-without-a-saved-state); null without `--probes-may-follow` |
+| `resume_kind` | where it started: `deps`, `failed_prefix` or `context` |
 | `hol_started_at_ms`, `hol_start_ms`, `replay_ms`, `proof_exec_us`, `required_steps_ms`, `timings` | times; null if HOL didn't run |
+| `run_id` | identifier of the recorded proof-executions block in the log, when one exists |
+| `execution_rows` | the corresponding step timing rows, with `--session-checkpoints` and a `run_id` |
+| `toolchain_exact` | the exact HOL toolchain used for the recorded execution, with `--session-checkpoints` and a `run_id` |
 
 `outputs` has `input_key`, `manifest_sha256`, `cutoff` with the digests of the outputs,
 `wall_ms`, `export_ms` and `peak_rss_mb`. `failed` has `kind`, `detail`, `missing` and
@@ -204,6 +262,15 @@ A `verdict` has:
 - `--session-checkpoints DIR` keeps states in `DIR` for the next run. After a failure,
   wait for `failed` before you start it, because states may still be written after the
   `verdict`.
+  A run resumes only from states made with the same `--tool-cache-dir` and
+  `--scratch-input`. A run with `--no-checkpoint-saves`, and without `--probes-may-follow`
+  or `--scan-failures`, resumes only from states made with neither, whatever it has itself.
+- `--failed-prefix-only` with `--session-checkpoints DIR` resumes from the states in
+  `DIR` but saves only a failed proof, for a theory that you don't expect to edit
+  next. A run that passes saves nothing and leaves `DIR` as it was. If a failed proof's
+  state was saved, `failed_prefix_saved` comes before `failed`, and its `source_sha256`
+  is the `--edit-base-sha` for the next run. Otherwise keep the one you have. A theory that
+  takes no checkpoints, like those of a dependency package by default, never saves one.
 - `--probes-may-follow` keeps the states of failed steps and puts their handles in the
   verdict.
 - `--edit-base-sha SHA256` names the script you ran last, to resume from its states.
@@ -213,15 +280,40 @@ A `verdict` has:
 - `--descriptor FILE --cone-index PATH --holdir PATH` runs a script in a directory that
   has only the script and its declared inputs. The index comes from an earlier full
   run with `--write-cone-index`.
-- `--probe-point HANDLE --probe-script FILE` runs a script in a saved proof state.
-  Its output goes to standard error, and the verdict names the state in
-  `restored_probe_point`. If the state no longer fits, the status is 4 and the script
-  doesn't run. Give the same `--tool-cache-dir` and `--scratch-input`
-  as before.
+- `--call FILE --results-fd N` runs a [solver](#calls-without-a-saved-state) at places
+  in the script instead of checking it.
+- `--prepare` on a run with `--deps-output-key` and `--session-checkpoints` replays the
+  script you ran last instead of checking it, and saves more states where replay takes
+  longest. The next edit then resumes closer to its change. It takes no edit options or
+  `--failed-prefix-only`, gives no verdict, and refuses a descriptor planned to save no
+  checkpoints. You can kill it at any time: a state is added whole or not at all. Kill
+  it before you check the theory again in the same directory, or that check waits until
+  it ends.
 
 With `--control-fd`, you can also send lines to a run, for example `{"type":"cancel"}`.
 `run-script` runs a script in a theory's context and has its own events. `man holbuild`
 describes both.
+
+### Sharing theory modules
+
+HOL loads a theory faster from a module, a ready-made file in the cache. `run-theory`
+reads modules and writes none. If some are missing when it's about to load the
+theory's parents, it sends one `modules_need` event and goes on without them. The event
+has the cache's module `store`, the `key` and `name` of each missing module, the run's
+`holdir` and a `list` file. It may leave out a theory that is reached only through a
+library.
+
+After the run, write them in the same directory:
+
+```sh
+holbuild --holdir PATH write-modules --list FILE --event-fd 3 3> modules.jsonl
+```
+
+A `modules_written` event names each new file and its key. One call writes up to a
+limit. Keep the directory and HOL until it ends: if a file it needs is gone, it may
+write nothing, and the exit status is still 0. A key means the same module on every
+machine with exactly the same HOL at the same path, so you can copy the files between
+them.
 
 ## Probe points
 
@@ -301,6 +393,8 @@ The first line is `holbuild-call-request-v1`. Each other line is `KEY=VALUE`:
 
 Files are named by content. Put them in the local cache as `blobs/SHA256`, or for a
 fleet in the remote cache. Names are single path components, all different.
+Keep fleet module files read-only. A worker may read them directly from its blob
+cache. Each call receives its own writable copies of `data` and `producer-data`.
 
 A handle without a saved state makes holbuild run the script up to that point first.
 Instead of a handle, you can name places in a script that a marked build has run:
@@ -330,8 +424,8 @@ type input =
 ```
 
 - `focused` marks the goals that the step works on.
-- `emit` returns once the result is safely stored. Use `checked = true` only for a result
-  that the function has verified.
+- `emit` returns once the result is safely stored in the results file. Use
+  `checked = true` only for a result that the function has verified.
 - `HolbuildCall.cores ()` and `HolbuildCall.limits ()` return what the request said.
 - At a point of a scan, `HolbuildCall.scan_provenance ()` returns the theorems that were
   assumed or skipped.
@@ -359,10 +453,11 @@ The results file is a sequence of frames. Each is a line `TAG LENGTH`, then exac
 | `completed` | the function returned |
 | `cancelled`, `interrupted`, `limit` | stopped by SIGTERM, by SIGINT, or after `wall` seconds |
 | `memory-refused` | not enough memory |
-| `unavailable WHY` | the state is gone or can't be used |
+| `unavailable WHY` | the state or a cached module was lost or can't be used |
 | `stale` | the theory was checked again since the scan |
 | `refused NAME` | a theorem before the point failed |
 | `failed WHY` | the function raised an exception, or HOL ended |
+| `fallback KIND WHY` | only from `run-theory`: saved states aren't enough, see [below](#calls-without-a-saved-state) |
 
 If you stop a call, it still writes what it has, for up to two seconds, and the status.
 A second call that uses the same results file fails.
@@ -377,19 +472,50 @@ These options work only for local calls:
   The call writes a command record only if `HOLBUILD_COMMAND_RECORD` asks for one.
 - With `--results-fd`, `emit` returns once the result is written whole, so a slow reader
   holds the function up. After a cancel or the `wall` limit, the reader has two seconds
-  to take a waiting frame. Then the call ends without its last frames, and its exit
-  status isn't 0.
+  to take a waiting frame. Then the call ends without its last frames, possibly in the
+  middle of one, and its exit status isn't 0.
 - `--session-checkpoints DIR` finds the state in the directory where
   `run-theory --session-checkpoints DIR` saved it.
 - The global option `--holdir PATH` names a toolchain that is ready in the local cache.
   The call then needs no project. Add `--trknl` if that toolchain traces proofs.
 
+### Calls without a saved state
+
+`run-theory` can run a call at places that a checked script has no saved state for. It
+needs no project, build record or cache entry of the build:
+
+```sh
+holbuild run-theory --descriptor FILE --holdir PATH --session-checkpoints DIR \
+  --cone-index-dir CONES --deps-output-key KEY --call request.txt --results-fd 3
+```
+
+The descriptor must come from a plan with `--probes-may-follow`. The request names places
+with `location`, and has no `action` or `attempt`. Its `file` and `deps`, and
+`checked-file` and `checked-deps`, are those of `proof_source` in the verdict of the run
+that checked the script. Give the same `--tool-cache-dir` and `--scratch-input` as in that
+run, and the same environment: a saved state keeps what the script has read from it. The
+call saves no states on the way.
+
+With `--deps-output-key` or `--cone-index`, the run has only the script and its declared
+inputs. If that isn't enough, it writes no results, and the status is `fallback` with
+what is missing:
+
+| `KIND` | Missing |
+|---|---|
+| `cone` | the index of the dependencies, or it doesn't fit, or a parent theory has changed |
+| `state` | a saved state to start from |
+| `replay` | possibly a dependency's file: HOL ended or failed before it reached the place, or a `load` found no file, even if the script handled that |
+
+Then make the same call with `--plan-deps-key KEY` instead, which restores the
+dependencies from the cache.
+
 ## Command records
 
-Every build leaves a JSON file in `.holbuild/commands/`, and `call` leaves one in
-`RESULTS.command.json`. To choose the file yourself, set `HOLBUILD_COMMAND_RECORD`, and
-set `HOLBUILD_COMMAND_RECORD_PID` to the process ID that holbuild will have. Commands
-that holbuild starts don't match that and leave the file alone.
+Every build leaves a JSON file in `.holbuild/commands/`, and `call --results`
+leaves one in `RESULTS.command.json`. To choose the file yourself, set
+`HOLBUILD_COMMAND_RECORD`, and set `HOLBUILD_COMMAND_RECORD_PID` to the process ID that
+holbuild will have. Commands that holbuild starts don't match that and leave the file
+alone.
 
 | Field | Contents |
 |---|---|

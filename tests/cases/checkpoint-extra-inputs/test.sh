@@ -177,3 +177,13 @@ if ! build SourceFailedTheory "$tmpdir/SourceFailedTheory-two.log"; then
 fi
 require_no_resume_from failed-prefix "$tmpdir/SourceFailedTheory-two.log"
 require_flag SourceFailedTheory F
+
+# Remove the original input after resuming, before the driver rechecks its inputs.
+cat >> "$project/src/SourceCtxScript.sml" <<SML
+val _ = OS.FileSys.remove "$project/data/source_ctx.txt"
+SML
+status=0
+build SourceCtxTheory "$tmpdir/missing-input.log" || status=$?
+[[ $status == 1 ]]
+require_grep "from: theorem-context checkpoint after checkpoint_marker" "$tmpdir/missing-input.log"
+require_grep "SourceCtxTheory failed: extra dependency not found: .*source_ctx.txt" "$tmpdir/missing-input.log"

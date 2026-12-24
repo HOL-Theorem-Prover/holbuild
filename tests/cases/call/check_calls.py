@@ -15,6 +15,7 @@ from struct import unpack
 from time import monotonic, sleep
 from typing import BinaryIO
 
+from call_frames import point_fields, read_frames
 from machine_plan import load_plan
 
 binary = os.environ.get("REAL_HOLBUILD_BIN", sys.argv[1])
@@ -46,12 +47,8 @@ def handles(log: str, kind: str) -> list[str]:
     ]
 
 
-def fields(point: str) -> dict[str, str]:
-    return dict(field.split("=", 1) for field in point.split("\t")[1:])
-
-
 def generation(point: str, cache_dir: Path = cache) -> Path:
-    tags = fields(point)
+    tags = point_fields(point)
     return (
         cache_dir
         / "checkpoint-store"
@@ -78,21 +75,6 @@ def put_blob(data: bytes) -> str:
     return key
 
 
-def read_frames(stream: BinaryIO, *, partial: bool = False) -> list[tuple[str, str]]:
-    seen: list[tuple[str, str]] = []
-    while line := stream.readline():
-        if not line.endswith(b"\n") and partial:
-            break
-        tag, length = line.split()
-        size = int(length)
-        payload = stream.read(size)
-        if len(payload) != size and partial:
-            break
-        assert len(payload) == size, (tag, length, payload)
-        seen.append((tag.decode(), payload.decode()))
-    return seen
-
-
 def frames(
     *, partial: bool = False, result_path: Path = results
 ) -> list[tuple[str, str]]:
@@ -105,7 +87,7 @@ def frames(
 def write_request(
     point: str, mode: str, *options: str, invocation: str = "test"
 ) -> None:
-    tags = fields(point)
+    tags = point_fields(point)
     request.write_text(
         "\n".join(
             (
@@ -235,6 +217,64 @@ module = put_blob((root / "CallTest.pmo").read_bytes())
 [hole] = handles("hole.log", "hole")
 candidate = ("candidate", "T ∧ T | T*,T*")
 
+if module_heaps:
+    store = theory_module.parent
+    seed = root / "seed-theory.sml"
+    seed.write_text(f"""
+val _ = if Meta.configureTheoryModuleCache
+  {{directory = {json.dumps(str(store))},
+    base_state = OS.Path.concat (Systeml.HOLDIR, "bin/hol.state")}}
+  then () else raise Fail "could not configure the theory module store";
+val _ = Meta.theoryModuleWriteLimit := 100;
+val _ = Meta.load "expModTheory";
+""")
+    seeded = subprocess.run(
+        [sys.argv[1], "run", str(seed)],
+        cwd=project,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=60,
+    )
+    assert seeded.returncode == 0, seeded.stdout.decode(errors="replace")
+    [stock_module] = store.glob("*-expMod-*.pmo")
+
+    def module_files() -> dict[str, str]:
+        return {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in store.glob("*.pmo")
+        }
+
+    def observe_module_load() -> list[int]:
+        (root / "theory-module-result").unlink(missing_ok=True)
+        with call(hole, "theory-module") as child:
+            assert wait_for_exit(child, timeout=30) == 0, (
+                frames(),
+                (root / "call.log").read_text(),
+            )
+            [_, (tag, stats), _] = frames()
+            assert tag == "checked", frames()
+            check(child, "completed", (tag, stats))
+            return [int(value) for value in stats.split()]
+
+    warm_files = module_files()
+    warm = observe_module_load()
+    warm_unchanged = module_files() == warm_files
+    original = stock_module.read_bytes()
+    stock_module.unlink()
+    missing_files = module_files()
+    missing = observe_module_load()
+    missing_unchanged = module_files() == missing_files
+    # Supply a well-formed module for a different theory under the expected name.
+    stock_module.write_bytes(theory_module.read_bytes())
+    refused_files = module_files()
+    refused = observe_module_load()
+    refused_unchanged = module_files() == refused_files
+    stock_module.write_bytes(original)
+
+    assert warm[0] > 0 and warm[1:] == [0, 0, 0], (warm, missing, refused)
+    assert missing == refused == [warm[0] - 1, 1, 0, 0], (warm, missing, refused)
+    assert warm_unchanged and missing_unchanged and refused_unchanged
+
 scan_source = project / "src/ScanScript.sml"
 release_scan = root / "release-scan"
 second_tactic = 'CONJ_TAC >- (FAIL_TAC "alternative" ORELSE (DISCH_TAC >> FAIL_TAC "second")) >- simp[]'
@@ -354,8 +394,8 @@ with subprocess.Popen(
 
 ready = [event["handle"] for event in scan_events if event["event"] == "point_ready"]
 assert len(ready) == 3, scan_events
-differences = {k: (fields(ordinary_first)[k], v) for k, v in fields(ready[0]).items()
-               if k not in {"attempt", "gen"} and fields(ordinary_first)[k] != v}
+differences = {k: (point_fields(ordinary_first)[k], v) for k, v in point_fields(ready[0]).items()
+               if k not in {"attempt", "gen"} and point_fields(ordinary_first)[k] != v}
 assert not differences, differences
 
 
@@ -372,17 +412,6 @@ with call(ready[0], "first-scan") as child:
 with call(ready[0], "once") as child:
     check(child, "completed", ("candidate", "T | T*"))
 assert int(observation.read_text()) == ordinary_count
-
-plan = load_plan(subprocess.check_output([binary, "plan", "--json", "--probes-may-follow", "ScanTheory"], cwd=project))
-key = next(node["input_key"] for node in plan["nodes"] if node["id"] == "ScanTheory")
-probe_script = root / "ordinary-probe.sml"
-probe_script.write_text('val _ = raise Fail "loaded scan state as an ordinary probe";')
-probe = subprocess.run(
-    [binary, "run-theory", "--target", "ScanTheory", "--input-key", key, "--event-fd", "1",
-     "--probes-may-follow", "--probe-point", second, "--probe-script", probe_script],
-    cwd=project, text=True, capture_output=True, timeout=30,
-)
-assert probe.returncode != 0 and "scan states are only for solver calls" in probe.stdout + probe.stderr, probe
 
 generation(ready[2]).unlink()
 with call(ready[2], "scan") as child:
@@ -546,7 +575,10 @@ def queued_verdict_expires_scan(*, force: bool, session: bool = False) -> None:
         fcntl.lockf(gate, fcntl.LOCK_EX)
         with subprocess.Popen(command, cwd=project, stdout=output) as run:
             def waiting_for(path: Path) -> bool:
-                return any(fd.resolve() == path for fd in Path(f"/proc/{run.pid}/fd").iterdir())
+                try:
+                    return any(fd.resolve() == path for fd in Path(f"/proc/{run.pid}/fd").iterdir())
+                except FileNotFoundError:  # it closed one of them meanwhile
+                    return False
 
             try:
                 wait_until(lambda: waiting_for(run_lock), run, event_log)
@@ -900,9 +932,9 @@ no_project.mkdir()
 
 @contextmanager
 def descriptor_call(
-    mode: str, *options: str
+    mode: str, *options: str, point: str = failed
 ) -> Iterator[tuple[subprocess.Popen[bytes], BinaryIO]]:
-    write_request(failed, mode, *options)
+    write_request(point, mode, *options)
     results.unlink(missing_ok=True)
     record.unlink(missing_ok=True)
     reader, writer = os.pipe()
@@ -946,6 +978,36 @@ assert last == "phases" and {phase["name"] for phase in json.loads(timings)} >= 
     "call-solve",
 }, timings
 assert not results.exists() and not record.exists()
+
+if module_heaps:
+    def descriptor_module_load(point: str, expected: list[int]) -> None:
+        (root / "theory-module-result").unlink(missing_ok=True)
+        with descriptor_call("theory-module", point=point) as (child, stream):
+            *captured, (last, _) = read_frames(stream)
+            assert child.wait(timeout=10) == 0, (root / "call.log").read_text()
+        assert captured == [
+            ("invocation", "test"),
+            ("checked", " ".join(map(str, expected))),
+            ("status", "completed"),
+        ], captured
+        assert last == "phases"
+
+    before = module_files()
+    os.utime(store, (1, 1))
+    descriptor_module_load(failed, warm)
+    assert module_files() == before
+    assert store.stat().st_mtime > 1, "descriptor call did not refresh the theory module store"
+
+    assert not any(line.startswith("module ") for line in generation(hole).read_text().splitlines())
+    descriptor_module_load(hole, warm)
+    assert module_files() == before
+    stock_module.unlink()
+    try:
+        evicted = module_files()
+        descriptor_module_load(hole, missing)
+        assert module_files() == evicted
+    finally:
+        stock_module.write_bytes(original)
 
 
 def wait_for_flood(process: subprocess.Popen[bytes], stream: BinaryIO) -> None:

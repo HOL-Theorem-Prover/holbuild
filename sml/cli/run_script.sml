@@ -31,6 +31,8 @@ fun parse args =
     val loads = ref []
     val stages = ref []
     val outputs = ref []
+    val inputs = ref []
+    val toolchain_exact = ref NONE
     val streams = ref false
     val timeout_s = ref NONE
     val held = ref NONE
@@ -41,7 +43,8 @@ fun parse args =
         fun read f = Options.read_operand (flag ^ " requires a value") f
         fun one r f = read (fn text => if isSome (!r) then raise Error ("duplicate " ^ flag)
                                         else r := SOME (f text))
-        fun repeat r = read (fn text => r := text :: !r)
+        fun many r f = read (fn text => r := f text :: !r)
+        fun repeat r = many r (fn x => x)
       in
         case (flag, value) of
             ("--context", _) => one context (fn x => x)
@@ -50,10 +53,13 @@ fun parse args =
           | ("--load", _) => repeat loads
           | ("--stage", _) => repeat stages
           | ("--output", _) => repeat outputs
+          | ("--input", _) => many inputs HolbuildRunInputs.parse
+          | ("--toolchain-exact", _) => one toolchain_exact (Options.lowercase_sha256 flag)
           | ("--streams", NONE) => Options.set_flag streams
           | ("--timeout", _) => one timeout_s timeout
           | ("--held", _) => one held (fn x => x)
           | ("--fetch-only", NONE) => Options.set_flag fetch_only
+          | ("--generated-inputs", NONE) => (HolbuildSourceIndex.take_generated_inputs (); Options.Consume ())
           | ("--probe-point", _) => one probe HolbuildCallRequest.probe_point
           | _ => raise Error ("unknown run-script argument: " ^ raw)
       end
@@ -73,9 +79,11 @@ fun parse args =
   in
     {request = {targets = [context], script = script, supports = rev (!supports), loads = rev (!loads),
                 stages = rev (!stages), outputs = rev (!outputs), timeout = !timeout_s, closure = false,
-                streams = !streams, inputs = [], toolchain_exact = NONE}, held = held, fetch_only = !fetch_only, probe = !probe}
+                streams = !streams, inputs = rev (!inputs), toolchain_exact = !toolchain_exact},
+     held = held, fetch_only = !fetch_only, probe = !probe}
   end
   handle HolbuildCallRequest.Error msg => raise Error msg
+       | HolbuildRunInputs.Error msg => raise Error msg
 
 datatype control = Ready of string * bool | Cancel
 

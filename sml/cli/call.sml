@@ -1,5 +1,8 @@
 structure HolbuildCliCall : sig
   val selects : string list -> bool
+  (* Runs the request in a file, with the results on a descriptor. *)
+  val run_to_descriptor : (HolbuildCallRequest.t -> HolbuildCallResults.results -> HolbuildCallWorker.ending) ->
+    string option -> string -> int -> HolbuildCallWorker.ending
   val run : bool -> ((unit -> unit) -> HolbuildToolchain.t) -> string option -> string list -> unit
 end =
 struct
@@ -77,7 +80,7 @@ fun run_to_descriptor run_local override request_path fd =
     val ending = run_local (#2 (read_request request_path)) results
   in
     HolbuildCallResults.write results "phases" (HolbuildCommandSummary.phases ());
-    require_completed ending
+    ending
   end
 
 fun run_to_file run_local override request_path results_path {url, build_record} =
@@ -164,7 +167,8 @@ fun run names_toolchain toolchain override args =
         (SOME request, SOME results, NONE, []) =>
           run_to_file run_local override request results {url = !url, build_record = !build_record}
       | (SOME request, NONE, SOME fd, []) =>
-          run_to_descriptor run_local override request (HolbuildMachineOutput.parse_fd "--results-fd" fd)
+          require_completed
+            (run_to_descriptor run_local override request (HolbuildMachineOutput.parse_fd "--results-fd" fd))
       | _ => raise Error "usage: holbuild call --request FILE (--results FILE | --results-fd N) [--session-checkpoints DIR] [--trknl] [--remote-exec URL] [--build-record FILE]"
   end
 

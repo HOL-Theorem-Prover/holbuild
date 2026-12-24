@@ -24,16 +24,19 @@ struct
   open Theory
   fun parents name = (parent_reads := !parent_reads + 1; Theory.parents name)
 end;
-datatype preloaded_layout = rows | columns | read_parents | write_parents | mark_script_end;
+datatype preloaded_layout = rows | columns | read_parents | write_parents | mark_script_end
+                          | holbuild_ctxt | holbuild_slot | holbuild_snapshot;
+infix holbuild_ctxt;
 val _ = List.app load ["probe_points_runtime.sml", "diagnostic_limits.sml", "proof_ir_types.sml",
                        "tactic_compat_runtime.sml", "proof_runtime.sml"];
 
 val _ = Theory.new_theory "declarationTiming";
-val recording_config : HolbuildProbePoints.config =
+fun config limit : HolbuildProbePoints.config =
   {points_dir = ".", generations_dir = ".", family = "", scan_family = "", scan_started = "", file_hash = "", source_name_key = "",
    capture_probes = true, deps_key = "", runtime = "", generation = "", action = "", attempt = "", lease = "", proof_timeout = "none",
    heavy_tactic_timeout = "none", standalone_failed_prefix_depth = NONE,
-   declaration_limit = 256, replay_until = NONE, tactic_spans = Binarymap.mkDict Int.compare};
+   declaration_limit = limit, replay_until = NONE, tactic_spans = Binarymap.mkDict Int.compare};
+val recording_config = config 256;
 val _ = HolbuildProbePoints.config_ref := SOME recording_config;
 val _ = HolbuildProbePoints.begin_declaration 10 20;
 val _ = HolbuildProofRuntime.checkpoint_enabled_ref := true;
@@ -103,3 +106,91 @@ val _ = case Posix.Process.fork () of
             if signal = Posix.Signal.kill then () else raise Fail "unexpected signal during the checkpoint save"
         | _ => raise Fail "the solver was not killed during the checkpoint save");
 val _ = if OS.FileSys.access ("handles", []) then raise Fail "an incomplete checkpoint has a handle" else ();
+
+val contextual = Option.isSome (HolbuildRuntime.lookup_value ["Kernel", "Context"] "snapshot");
+val extra_reads = if contextual then 0 else 2;
+fun require message ok = if ok then () else raise Fail message;
+fun fresh_parents () = map (fn name => name ^ " " ^ Theory.hash name) (Theory.parents "-");
+fun reset limit =
+  (HolbuildProbePoints.load NONE;
+   HolbuildProbePoints.config_ref := SOME (config limit);
+   OS.FileSys.remove "declarations" handle OS.SysErr _ => ());
+fun parent_row start parent_rows = String.concatWith "\t" ("parents" :: Int.toString start :: parent_rows) ^ "\n";
+fun final_row parent_rows = String.concatWith "\t" ("final-parents" :: parent_rows) ^ "\ncomplete\n";
+fun declaration_row start finished =
+  String.concatWith "\t" ["declaration", Int.toString start, Int.toString (start+1), "0", Bool.toString finished] ^ "\n";
+fun begin start = HolbuildProbePoints.begin_declaration start (start+1);
+fun link name = Theory.link_parents (name, "test") [];
+val _ = reset 4096;
+val original_parents = fresh_parents ();
+val _ = begin 100;
+val _ = HolbuildProbePoints.end_declaration ();
+val _ = begin 102;
+val _ = link "addedBeforeAbort";
+val added_parents = fresh_parents ();
+val _ = require "parent was not added" (added_parents <> original_parents);
+val before_abort = !parent_reads;
+val _ = HolbuildProbePoints.abort_declaration ();
+val _ = HolbuildProbePoints.abort_declaration ();
+val _ = require "wrong failure parents" (HolbuildProbePoints.failure_parents () = added_parents);
+val _ = HolbuildProbePoints.finish_declarations ();
+val _ = require "abort/verdict/close did not share one current-context read"
+  (!parent_reads = before_abort + 1 + extra_reads);
+val _ = require "incorrect raw parent evidence across successful and aborted declarations"
+  (evidence () = declaration_row 100 true ^ parent_row 100 original_parents ^
+    declaration_row 102 false ^ parent_row 102 added_parents ^ final_row added_parents);
+val after_close = !parent_reads;
+val _ = require "closed evidence retained abort parents"
+  (HolbuildProbePoints.failure_parents () = added_parents andalso !parent_reads = after_close + 1);
+
+val _ = reset 4096;
+val _ = begin 104;
+val _ = HolbuildProbePoints.abort_declaration ();
+val _ = link "addedAfterAbort";
+val later_parents = fresh_parents ();
+val before_mismatch = !parent_reads;
+val _ = require "failure verdict retained stale parents" (HolbuildProbePoints.failure_parents () = later_parents);
+val _ = HolbuildProbePoints.finish_declarations ();
+val _ = require "a context change did not invalidate sharing" (!parent_reads = before_mismatch + 2);
+val _ = require "context change altered earlier parent evidence"
+  (evidence () = declaration_row 104 false ^ parent_row 104 added_parents ^ final_row later_parents);
+
+val restore_parent_context = ref (fn () => ());
+val _ = if contextual then CompilerSpecific.quietbind
+  "val _ = let val restore_context = Kernel.Context.snapshot () in restore_parent_context := (fn () => Kernel.Context.restore restore_context) end;"
+  else ();
+val _ = if contextual then
+  (reset 4096; begin 106; link "addedBeforeRestore";
+   let
+     val before_restore_parents = fresh_parents ()
+     val _ = HolbuildProbePoints.abort_declaration ()
+     val _ = (!restore_parent_context) ()
+     val before_restore_read = !parent_reads
+   in
+     require "restore did not invalidate abort parents" (HolbuildProbePoints.failure_parents () = later_parents);
+     HolbuildProbePoints.finish_declarations ();
+     require "restored context did not force fresh reads" (!parent_reads = before_restore_read + 2);
+     require "restore changed the abort record"
+       (evidence () = declaration_row 106 false ^ parent_row 106 before_restore_parents ^ final_row later_parents)
+   end)
+  else ();
+
+(* A missing parent row must not leave reusable parents behind. *)
+val _ = reset (size (declaration_row 108 false));
+val _ = begin 108;
+val _ = HolbuildProbePoints.abort_declaration ();
+val before_truncated = !parent_reads;
+val _ = require "truncated parent row was reused"
+  (HolbuildProbePoints.failure_parents () = later_parents andalso !parent_reads = before_truncated + 1);
+val _ = HolbuildProbePoints.finish_declarations ();
+val _ = require "truncated evidence changed" (evidence () = declaration_row 108 false);
+
+fun check_reset clear =
+  (reset 4096; begin 110; HolbuildProbePoints.abort_declaration (); clear ();
+   let val before_read = !parent_reads
+   in require "aborted declaration survived a reset"
+        (HolbuildProbePoints.failure_parents () = later_parents andalso !parent_reads = before_read + 1)
+   end);
+val _ = check_reset HolbuildProbePoints.end_declaration;
+val _ = check_reset (fn () => begin 112);
+val _ = check_reset (fn () => HolbuildProbePoints.load NONE);

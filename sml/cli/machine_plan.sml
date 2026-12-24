@@ -7,9 +7,13 @@ structure HolbuildCliMachinePlan : sig
     {holdir : string option, flags : string list, request : string list, jobs : int option, slice : string,
      tables : HolbuildMachinePlanEdit.tables option, delta : delta_output, explicit_targets : bool,
      options : HolbuildToolchain.t -> HolbuildMachinePlanEdit.options} -> string
+  (* The theories in the plan whose files planning reads.  An incomplete plan
+     covers only the ones that can run while an extra input is missing. *)
+  type generated = {complete : bool, generators : HolbuildGeneratedInputs.generator list}
   val render : int option -> table_outputs -> string list -> HolbuildToolchain.t -> string list -> HolbuildProject.t -> string ->
-               (HolbuildBuildExecProofSetup.build_options * HolbuildBuildPlan.t *
-                (string, string) Binarymap.dict * HolbuildBuildPlan.t option) option -> string
+               {options : HolbuildBuildExecProofSetup.build_options, plan : HolbuildBuildPlan.t,
+                keys : (string, string) Binarymap.dict, entry_plan : HolbuildBuildPlan.t option,
+                generated : generated option} option -> string
 end =
 struct
 local
@@ -30,6 +34,8 @@ local
   structure Edit = HolbuildMachinePlanEdit
   structure File = HolbuildFileUtil
   structure Deps = HolbuildDependencies
+  structure Project = HolbuildProject
+  structure Provenance = HolbuildPackageProvenance
   structure Path = OS.Path
 
   val switches = Options.theory_run_flags
@@ -43,6 +49,7 @@ in
 
 type table_outputs = {load_index : string option, plan_deps : string option}
 type delta_output = {base : string option, output : string} option
+type generated = {complete : bool, generators : HolbuildGeneratedInputs.generator list}
 
 fun build_flags args =
   let
@@ -120,8 +127,41 @@ fun split_libraries plan =
   in Binaryset.listItems (#2 (List.foldl collect
        (Binarymap.mkDict String.compare, Binaryset.empty String.compare) (Plan.universe_nodes plan))) end
 
+fun generated_fields {complete, generators} =
+  [JSON.json_bool_field "complete" complete, Schema.field "generators" (Schema.array generators)]
+
+fun within dir path = Path.isRelative (Rows.path_from dir path)
+
+(* Whether the text of a project source outside the plan can't change it. Planning
+   reads such text only for the extra outputs of a dependency's theories, so this
+   holds if none of their scripts can be a file of the project. *)
+fun unplanned_edits physical_root packages plan =
+  let
+    val dependencies =
+      List.filter (fn package => Provenance.origin (Project.package_provenance package) <> Provenance.RootOrigin) packages
+    fun pinned package =
+      case Provenance.retrieval (Project.package_provenance package) of
+          Provenance.TrustedPathRetrieval _ => false
+        | _ => true
+    val folders = List.foldl (fn (package, table) =>
+      Binarymap.insert (table, Project.package_name package, OS.FileSys.fullPath (Project.package_root package)))
+      (Binarymap.mkDict String.compare) dependencies
+    fun own_script node =
+      let val {kind, package, source_path, ...} = Plan.source_of node
+      in
+        kind <> HolbuildSourceIndex.TheoryScript orelse
+        (case Binarymap.peek (folders, package) of
+             NONE => true
+           | SOME folder => within folder (OS.FileSys.fullPath source_path))
+      end
+  in
+    List.all pinned dependencies andalso
+    List.all (not o within physical_root o #2) (Binarymap.listItems folders) andalso
+    List.all own_script (Plan.universe_nodes plan)
+  end handle OS.SysErr _ => false
+
 fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode, ...} : Records.encoding)
-                  tc project options plan theory_key keys entry_plan =
+                  tc project theory_key {options, plan, keys, entry_plan, generated} =
   let
     fun reject_changed_input path =
       raise Options.Error ("plan read different versions of " ^ HolbuildHash.quote path)
@@ -243,12 +283,25 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
     fun guard_package ((path, reason), table) =
       let val table = Binarymap.insert (table, path, reason)
       in guard_target (path, reason, table) handle OS.SysErr _ => table end
+    val generators = getOpt (Option.map (fn {generators, ...} : generated => generators) generated, [])
+    fun guard_generator ({node, outputs, ...} : HolbuildGeneratedInputs.generator, table) =
+      List.foldl guard_package table
+        ((display (Base.source_file node), "generator_changed") ::
+         map (fn (_, path) => (display path, "generated_input_changed")) outputs)
+    fun generator ({node, outputs, waits} : HolbuildGeneratedInputs.generator) =
+      Schema.object
+        [Schema.field "theory" (encode (Plan.logical_name node)),
+         Schema.field "outputs" (Schema.array (map (fn (declaration, path) =>
+           Schema.object [Schema.field "declaration" (encode declaration), Schema.field "path" (encode (display path))])
+           outputs)),
+         Schema.field "waits" (Schema.array (map (encode o Plan.logical_name) waits))]
     val packages = Plan.analysis_packages (Plan.analysis_state plan)
     val guards = List.foldl guard_alias (Binarymap.mkDict String.compare) inputs
     val guards = Vector.foldl (fn (node : Records.source, table) =>
       List.foldl guard_input table (#extra_inputs node)) guards records
     val guards = List.foldl guard_package guards
       ((".holconfig.toml", "config_changed") :: List.concat (map package_guards packages))
+    val guards = List.foldl guard_generator guards generators
     fun load_table ({key, modules, owners} : Descriptor.load_index) =
       let fun rows entries = Schema.array (map (fn (name, row) => Schema.array (map encode [name, row])) entries)
       in Schema.object [Schema.field "key" (encode key), Schema.field "modules" (rows modules),
@@ -271,8 +324,12 @@ fun render_tables jobs (outputs : table_outputs) git (encoding as {text = encode
      Schema.field "load_index"
        (Schema.nullable load_table (if isSome (#load_index outputs) then NONE else load_index)),
      Schema.field "roots" (Schema.array (map encode root_keys)),
-     Schema.field "split_libraries" (Schema.array (map encode (split_libraries plan)))] @
-    table_keys (Option.map #key load_index) (Option.map PlanDeps.key plan_deps)
+     Schema.field "split_libraries" (Schema.array (map encode (split_libraries plan))),
+     JSON.json_bool_field "unplanned_edits" (unplanned_edits physical_root packages plan)] @
+    table_keys (Option.map #key load_index) (Option.map PlanDeps.key plan_deps) @
+    (case generated of
+         NONE => []
+       | SOME {complete, generators} => generated_fields {complete = complete, generators = map generator generators})
   end
 
 fun render jobs (outputs : table_outputs) request tc theories project exact_key planned =
@@ -300,11 +357,13 @@ fun render jobs (outputs : table_outputs) request tc theories project exact_key 
             in
               [Schema.field "nodes" "[]", Schema.field "records" "[]", Schema.field "entry_sources" "[]",
                Schema.field "guards" "[]", Schema.field "load_index" "null", Schema.field "roots" "[]",
-               Schema.field "split_libraries" "[]"] @
-              table_keys (SOME (HolbuildHash.string_sha256 index_text)) (SOME (PlanDeps.key empty_deps))
+               Schema.field "split_libraries" "[]", JSON.json_bool_field "unplanned_edits" false] @
+              table_keys (SOME (HolbuildHash.string_sha256 index_text)) (SOME (PlanDeps.key empty_deps)) @
+              (if HolbuildSourceIndex.takes_generated_inputs () then generated_fields {complete = true, generators = []} else [])
             end
-        | SOME (options, plan, keys, entry_plan) =>
-            render_tables (HolbuildCliProjectContext.effective_jobs project jobs) outputs git encoding tc project options plan theory_key keys entry_plan
+        | SOME planned =>
+            render_tables (HolbuildCliProjectContext.effective_jobs project jobs) outputs git encoding tc project theory_key planned
+    val complete = getOpt (Option.map #complete (Option.mapPartial #generated planned), true)
     val fields =
       [JSON.json_string_field "minimum_version" HolbuildVersion.version,
         Schema.field "request" (strings request),
@@ -324,7 +383,7 @@ fun render jobs (outputs : table_outputs) request tc theories project exact_key 
            JSON.json_string_field "base_state" (TC.file_hash (TC.base_state tc)),
            Schema.field "theories" (strings theories)]] @ tables @ shared_tables ()
   in
-    result "plan" (JSON.json_bool_field "slice_compatible" (!compatible) :: fields)
+    result "plan" (JSON.json_bool_field "slice_compatible" (!compatible andalso complete) :: fields)
   end handle PlanDeps.Invalid detail => raise Options.Error detail
 
 val fallback = Rows.fallback
@@ -351,7 +410,8 @@ fun modified_paths guards changes =
     val table = index #path (guards : Records.guard list)
     fun path_of change =
       let
-        val path = case change of Records.Modified path => path | Records.Added path => path | Records.Deleted path => path
+        val path =
+          case change of Records.Modified {path, ...} => path | Records.Added path => path | Records.Deleted path => path
         val _ = if Path.mkCanonical path = path andalso path <> "." then ()
                 else invalid ("noncanonical changed path " ^ HolbuildHash.quote path)
       in
@@ -367,7 +427,7 @@ fun modified_paths guards changes =
                 else if Path.isAbsolute path orelse Rows.escapes path then fallback "external_path_changed" path
                 else
                   case change of
-                      Records.Modified _ => path
+                      Records.Modified modified => modified
                     | Records.Added _ => fallback "file_added" path
                     | Records.Deleted _ => fallback "file_deleted" path
               end
@@ -391,28 +451,35 @@ fun refresh_sources tc paths records entry_sources =
             ("theory", SOME facts) => Binaryset.add (set, #path (source_file facts))
           | _ => set)
       (Binaryset.empty String.compare) records
-    fun request path =
+    (* A path that the caller says is outside the plan is skipped, except in these places. *)
+    fun reserved path =
+      List.exists (fn part => part = ".holbuild") (String.fields (fn c => c = #"/") path) orelse
+      within (OS.FileSys.fullPath (#holdir (tc : TC.t))) (Path.concat (root, path))
+    fun request {path, planned} =
       let
-        val before_edit =
-          case Binarymap.peek (by_path, path) of
-              SOME value => value
-            | NONE => fallback "unindexed_file_changed" path
+        val before_edit = Binarymap.peek (by_path, path)
+        val _ = if isSome before_edit orelse not (planned orelse reserved path) then ()
+                else fallback "unindexed_file_changed" path
         val source_path = Path.concat (root, path)
         val stat = Posix.FileSys.lstat source_path
           handle error as OS.SysErr (_, SOME err) =>
             if err = Posix.Error.noent orelse err = Posix.Error.notdir then fallback "file_deleted" path
             else raise error
-        val _ = if Posix.FileSys.ST.isReg stat andalso OS.FileSys.fullPath source_path = source_path then ()
+        val _ = if Posix.FileSys.ST.isReg stat andalso HolbuildFileUtil.readable source_path andalso
+                   OS.FileSys.fullPath source_path = source_path then ()
                 else fallback "file_kind_changed" path
-        val source_text =
-          if Binaryset.member (theories, path) then SOME (HolbuildFileUtil.read_regular_text source_path) else NONE
-        val source_hash = case source_text of
-            SOME text => HolbuildHash.string_sha256 text
-          | NONE => HolbuildHash.file_sha256 source_path
-      in ({source_path = source_path, source_hash = source_hash, source_text = source_text}, before_edit) end
-    val requested = map request paths
+        fun read before_edit =
+          let
+            val source_text =
+              if Binaryset.member (theories, path) then SOME (HolbuildFileUtil.read_regular_text source_path) else NONE
+            val source_hash = case source_text of
+                SOME text => HolbuildHash.string_sha256 text
+              | NONE => HolbuildHash.file_sha256 source_path
+          in ({source_path = source_path, source_hash = source_hash, source_text = source_text}, before_edit) end
+      in Option.map read before_edit end
+    val requested = List.mapPartial request paths
     val fresh = List.filter (fn ({source_hash, ...}, old) => source_hash <> #sha256 (source_file old)) requested
-    val _ = if null fresh then () else Deps.configure_analyser_for_holdir (#holdir (tc : TC.t))
+    val _ = if null fresh then () else Deps.configure_analyser_for_holdir (#holdir tc)
     val other = List.mapPartial (fn ({source_path, source_hash, source_text}, _) =>
       if isSome source_text then NONE
       else SOME {cache_path = NONE, source_path = source_path, source_hash = source_hash}) fresh
@@ -583,6 +650,11 @@ fun incremental {holdir, flags, request, jobs, slice = path, tables, delta, expl
     val _ = Deps.set_analyser_jobs jobs
     val (edited, relinked) = Base.detail_time_phase "plan.slice.analysis" (fn () =>
       refresh_sources tc paths records entry_sources)
+    val has_generators =
+      HolbuildSourceIndex.takes_generated_inputs () andalso
+      (case #has_generators slice of SOME value => value | NONE => invalid "missing generators")
+    (* An edited dependency can change which generators the others wait for. *)
+    val tables = if has_generators then NONE else tables
     val {records, nodes, updates} =
       case (relinked, tables) of
           (NONE, _) => refresh jobs theory_key slice edited

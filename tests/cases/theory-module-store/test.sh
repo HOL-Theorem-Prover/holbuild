@@ -19,13 +19,13 @@ structure Base = HolbuildBuildExecBase;
 structure Modules = HolbuildBuildExecWorkerModules;
 fun check message condition = if condition then () else raise Fail message;
 
-fun policy remote = Base.module_policy {remote = remote, store = "/s", base_state = "/b"};
+fun policy read_only = Base.module_policy {read_only = read_only, store = "/s", base_state = "/b"};
 fun has text s = String.isSubstring text s;
 val limit = "Meta.theoryModuleWriteLimit := 0";
-val _ = check "a remote action can write modules" (has limit (policy true));
-val _ = check "a remote action's limit is not capability-checked"
+val _ = check "a read-only child can write modules" (has limit (policy true));
+val _ = check "a read-only child's limit is not capability-checked"
           (has "[\"configureTheoryModuleCache\", \"theoryModuleWriteLimit\"] then" (policy true));
-val _ = check "a local child cannot write modules" (not (has limit (policy false)));
+val _ = check "a writing child cannot write modules" (not (has limit (policy false)));
 val _ = check "the store is not configured"
           (List.all (fn s => has "configureTheoryModuleCache {directory = \\\"/s\\\", base_state = \\\"/b\\\"}" s)
                     [policy true, policy false]);

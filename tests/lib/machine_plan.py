@@ -64,6 +64,11 @@ def decode_plan(plan):
         expand(index, ("key",))
         for field in ("modules", "owners"):
             index[field] = [[strings[name], strings[row]] for name, row in index[field]]
+    for generator in plan.get("generators", []):
+        expand(generator, ("theory",))
+        for output in generator["outputs"]:
+            expand(output, ("declaration", "path"))
+        generator["waits"] = [strings[name] for name in generator["waits"]]
     return plan
 
 
@@ -104,6 +109,11 @@ def slice_for(base, changes, sources=()):
     """The part of a base plan that `--base-slice` reads for these changes."""
     changed = {change["path"] for change in changes}
     records = {record["key"]: record for record in base["records"]}
+    if base.get("unplanned_edits"):
+        planned = {row["file"]["path"] for row in
+                   [record["facts"] for record in base["records"] if record["facts"]] + base["entry_sources"]}
+        changes = [dict(change, planned=False) if change["kind"] == "modified" and change["path"] not in planned
+                   else change for change in changes]
     dirty = set()
     deps_dirty = set()
     for key, record in records.items():
@@ -158,7 +168,7 @@ def slice_for(base, changes, sources=()):
                 if guard["path"] in changed or guard["reason"] == "source_alias_changed"],
         entry_sources=[row for row in base["entry_sources"] if row["file"]["path"] in changed],
         split_libraries=base["split_libraries"], sources=list(sources),
-        **({"roots": base["roots"]} if "roots" in base else {}),
+        **{name: base[name] for name in ("roots", "generators") if name in base},
     )
 
 

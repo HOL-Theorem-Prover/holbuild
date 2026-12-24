@@ -805,7 +805,7 @@ This recovery preserves manifest, timeout, parent-hash and load-order checks.
   | `publish`, `toolchain`, `internal` | retried, until the action has been claimed `MAX_ATTEMPTS` times |
   | `disk` | retried once; a second `disk` in a row, or `MAX_ATTEMPTS` claims, is final |
   | `input-missing` naming a theory of the batch other than the action itself or one that depends on it | that theory is built again and the action waits for it, until the action has been claimed `MAX_ATTEMPTS` times |
-  | any other `input-missing` (a blob, a theory cached at export, or one that can't be the action's input) | retried, since a restore that fails on a network error reports its input missing too; after `MAX_ATTEMPTS` claims the batch fails with `resubmit: …`, naming the theory as `theory <input_key>` or the blob as `blob <sha256>`; after a theory (`; also missing …`) it names, deduplicated, every other input the result names in `missing-more` and those the batch's unfinished actions last reported missing that the batch doesn't rebuild itself (kept in the coordinator process's memory, so after a restart or on another replica it names fewer; a blob named first stays alone, for older clients); the client resubmits, for theories with them rebuilt (and every theory that depends on them, when an action of the batch reported in `failure_detail` that a theory `does not match its parents`), for a blob after uploading the batch's sources again, while the batch names a theory no earlier resubmission was for or the first blob, up to 5 times in all, and otherwise the next build exports a new batch |
+  | any other `input-missing` (a blob, a theory cached at export, or one that can't be the action's input) | retried, since a restore that fails on a network error reports its input missing too; after `MAX_ATTEMPTS` claims the batch fails with `resubmit: …`, naming the theory as `theory <input_key>` or the blob as `blob <sha256>`; after a theory (`; also missing …`) it names, deduplicated, every other input the result names in `missing-more` and those the batch's unfinished actions last reported missing that the batch doesn't rebuild itself (kept in the coordinator process's memory, so after a restart or on another replica it names fewer; a blob named first stays alone, for older clients); the client resubmits, for theories with them rebuilt (and every theory that depends on them, when an action of the batch reported in `failure_detail` that a theory `does not match its parents`), for a blob after uploading the batch's sources again, while the batch names a theory no earlier resubmission was for or the first blob, up to 32 times, and otherwise the next build exports a new batch |
   | `unavailable` | retried without counting the claim, `MAX_INTERRUPTIONS` times; after that like `internal` |
   | `ahead-abandoned` | from an action claimed ahead: back to waiting without counting the claim, and claimed only once its parents are done from then on; from any other, like `internal` |
   | `declined` | given back unstarted by a worker that ECS refused scale-in protection: retried without counting the claim or an interruption, and not counted towards the host's quarantine. Coordinators before it reject the result, so the action waits for its lease to expire: upgrade the coordinator before workers, and roll a coordinator back only once no worker sending `declined` is left |
@@ -1573,6 +1573,11 @@ migration code predates `0024`, run `alembic downgrade 0023` with the new image
 to restore the previous indexes.
 
 [Proof calls over HTTP](CALLS.md) documents the versioned call protocol.
+
+Upgrade all coordinator replicas before workers that send diagnostics with
+`unavailable` call finishes. Roll back those workers before the coordinator.
+Older coordinators reject these finishes with HTTP 422, so a worker retries
+until it can finish or reaches its lease or drain deadline.
 
 ### Rolling out edit-check goal differences
 

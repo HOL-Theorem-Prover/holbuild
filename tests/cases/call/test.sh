@@ -45,6 +45,7 @@ cat > "$project/src/FailScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib ParentTheory;
 val _ = new_theory "Fail";
 structure Socket = struct end;
+structure CallTestMeta = Meta;
 
 Theorem failing:
   T /\ T
@@ -58,6 +59,8 @@ SML
 cat > "$project/src/HoleScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Hole";
+structure CallTestMeta = Meta;
+structure Meta = struct end;
 
 Theorem holey:
   T /\ T
@@ -74,6 +77,26 @@ open HolKernel ParentTheory;
 val _ = new_theory "Warm";
 val _ = save_thm ("warmed", parent);
 val _ = export_theory ();
+SML
+  cat > "$tmpdir/load-theory.sml" <<SML
+val _ =
+  let
+    val _ = if List.exists (fn name => name = "expModTheory") (CallTestMeta.loaded ())
+            then raise Fail "expModTheory already loaded at the point" else ()
+    val {hits, misses, writes} = TheoryModules.statistics ();
+    val limit = !CallTestMeta.theoryModuleWriteLimit;
+    val _ = CallTestMeta.load "expModTheory";
+    val thm = DB.fetch "expMod" "exp_mod_binary_eqn";
+    val _ = if Theory.uptodate_thm thm andalso null (Thm.hyp thm) then ()
+            else raise Fail "invalid modular exponentiation theorem";
+    val after_load = TheoryModules.statistics ();
+    val out = TextIO.openOut "$tmpdir/theory-module-result";
+    val stats = [#hits after_load - hits, #misses after_load - misses,
+                 #writes after_load - writes, limit]
+  in
+    TextIO.output (out, String.concatWith " " (map Int.toString stats));
+    TextIO.closeOut out
+  end;
 SML
 fi
 
@@ -116,6 +139,13 @@ fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
     (QUse.use "$tmpdir/observe-first.sml";
      if QUse.hadError () then raise Fail "could not read saved printer count"
      else emit {checked = true, text = "read saved printer count"})
+  else if arguments = "theory-module" then
+    let
+      val _ = QUse.use "$tmpdir/load-theory.sml"
+      val _ = if QUse.hadError () then raise Fail "could not load stock theory" else ()
+      val input = TextIO.openIn "$tmpdir/theory-module-result"
+      val text = TextIO.inputAll input before TextIO.closeIn input
+    in emit {checked = true, text = text} end
   else let
     val about = term_text (#2 statement) ^ " | " ^ String.concatWith "," (map goal_text goals)
     val _ = emit {checked = false, text = about}

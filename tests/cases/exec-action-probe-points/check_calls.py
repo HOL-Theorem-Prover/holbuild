@@ -418,7 +418,7 @@ def kept_index(store: Path) -> list[str]:
 
 
 def context_files(evidence: list[str], family: Path) -> dict[int, Path]:
-    rows = (line.split() for line in evidence if line.startswith("context "))
+    rows = (line.split() for line in evidence if line.startswith(("context ", "context-ref ")))
     return {int(fields[3]): family / fields[5] for fields in rows}
 
 
@@ -443,6 +443,23 @@ def check_nearest_context(
     phases = replay(place, "done", "FleetTest.describe")
     assert "name=call-replay-context\t" not in phases, phases
     assert "name=call-replay-deps\tstatus=ok" in phases, phases
+
+
+def check_damaged_context_index(store: Path, replay: Callable[[], str]) -> None:
+    index, = (store / "checked-index.lease").glob("checked-*/current")
+    original = index.read_text()
+    evidence = original.splitlines()
+    assert any(line.startswith("context-ref ") for line in evidence), evidence
+    damaged = [
+        line.rsplit(" ", 1)[0] + " truncated" if line.startswith("context-ref ") else line
+        for line in evidence
+    ]
+    try:
+        index.write_text("\n".join([*damaged, "modules truncated abc", ""]))
+        phases = replay()
+        assert "name=call-replay-deps\tstatus=ok" in phases, phases
+    finally:
+        index.write_text(original)
 
 
 def check_staged_input_context(
@@ -537,6 +554,105 @@ def check_stopped_replay_saves(
     assert worker.outcome == "done" and not worker.replayed, worker.frames
 
 
+def check_large_input_copy(
+    cache: Path, remote: Path, worker: CallCoordinator, tactic: bytes, call: Callable[[str], None],
+) -> None:
+    length = 17 * 1024 * 1024
+    prefix = b"call input"
+    digest = put_blob(remote / "cas", prefix.ljust(length, b"\0"))
+    original = remote / "cas" / digest
+    cached = cache / "blobs" / digest
+
+    def use_verified_input() -> None:
+        call(digest)
+        assert worker.outcome == "done" and worker.frames == [("candidate", tactic)], worker.detail
+        assert sha256(cached.read_bytes()).hexdigest() == digest
+
+    with patch.dict(os.environ, HOLBUILD_NO_BLOB_HARDLINKS="1"):
+        use_verified_input()
+        hidden = original.with_suffix(".hidden")
+        original.rename(hidden)
+        try:
+            use_verified_input()
+            cached.unlink()
+            with cached.open("wb") as corrupt:
+                corrupt.write(prefix)
+                corrupt.seek(length - 1)
+                corrupt.write(b"x")
+            call(digest)
+            assert worker.outcome == "failed" and not worker.frames, worker.detail
+        finally:
+            hidden.rename(original)
+        use_verified_input()
+
+
+def check_module_staging(
+    worker: CallCoordinator, worker_args: argparse.Namespace, call: Callable[[str], None],
+    cached_module: Path, cached_data: Path, scratch_parent: Path, evictable: Path,
+) -> None:
+    across_mounts = scratch_parent.stat().st_dev != cached_module.stat().st_dev
+    with TemporaryDirectory(prefix="call-modules-", dir=scratch_parent) as scratch:
+        staging = Path(scratch)
+
+        def check_module(*, linked: bool) -> None:
+            staged, = staging.glob("holbuild-*/call-*/launch-*/files/FleetTest.pmo")
+            assert staged.is_symlink() == (linked and across_mounts)
+            assert staged.samefile(cached_module) == linked
+            if linked:
+                assert staged.stat().st_mode & 0o777 == 0o444
+
+        with patch.dict(os.environ, TMPDIR=scratch):
+            cached_module.unlink()
+            with patch.object(worker, "on_candidate", lambda: check_module(linked=False)):
+                call("find")
+            with patch.object(worker, "on_candidate", lambda: check_module(linked=True)):
+                call("write-input")
+            assert cached_data.read_bytes() == b"call input"
+
+            if across_mounts:
+                # Admission can leave the staged symlink dangling.
+                evictable.mkdir(parents=True)
+                manifest = evictable / "manifest"
+                manifest.write_text(f"holbuild-cache-action-v2\nblob sig {cached_module.name}\n")
+                os.utime(manifest, (1, 1))
+                worker_args.cache_limit_gb = 0
+                with patch.object(worker, "on_candidate", lambda: check_module(linked=False)):
+                    call("find")
+                assert not evictable.exists()
+
+
+def check_replay_module_eviction(
+    worker: CallCoordinator, cached_module: Path, scratch_parent: Path, call: Callable[[], None],
+) -> None:
+    cached = cached_module.stat()
+    across_mounts = scratch_parent.stat().st_dev != cached.st_dev
+    candidate = "0:¬F".encode()
+    with TemporaryDirectory(prefix="replay-modules-", dir=scratch_parent) as scratch:
+        def evict_after_first_result() -> None:
+            count = sum(kind == "candidate" for kind, _ in worker.frames)
+            staged = list(Path(scratch).glob("holbuild-*/call-*/launch-*/solver-*/files/FleetTest.pmo"))
+            assert len(staged) == count
+            for path in staged:
+                assert path.is_symlink() == across_mounts
+                if across_mounts:
+                    assert path.readlink() == cached_module
+                linked = path.stat()
+                assert (linked.st_dev, linked.st_ino) == (cached.st_dev, cached.st_ino)
+            if count == 1:
+                cached_module.unlink()
+
+        with patch.dict(os.environ, TMPDIR=scratch), patch.object(worker, "on_candidate", evict_after_first_result):
+            call()
+
+    if across_mounts:
+        assert worker.outcome == "unavailable", worker.frames
+        assert worker.detail is not None and "FleetTest.pmo" in worker.detail
+        assert worker.candidate() == candidate
+    else:
+        assert worker.outcome == "done" and not worker.saved, worker.frames
+        assert [value for kind, value in worker.frames if kind == "candidate"] == [candidate, candidate]
+
+
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
     retained_spec: str, retained_scratch_spec: str, retained_extra_spec: str, passing_spec: str, built_scratch_spec: str,
@@ -588,11 +704,26 @@ def main(
     tactic = b"ACCEPT_TAC TRUTH"
     evictable = cache / "actions" / "unused-call-cache-entry"
     sweep = Sweep(binary, generation, unrelated.generation(cache), evictable)
+    cached_module = cache / "blobs" / module
     with closing(CallPins(cache, worker)) as pins:
         check_waiting_reservation(root, worker_args,
                                   lambda: check_default_timing(worker, lambda: call(pins, point, "find"), tactic))
         assert generation.is_file()
         check_input_cache(cache, remote, data, worker, tactic, lambda arguments: call(pins, point, arguments))
+        check_large_input_copy(cache, remote, worker, tactic,
+                               lambda digest: call(pins, point, "write-large-input", input_sha=digest))
+        tmpfs = Path("/dev/shm")
+        cross_mount = tmpfs.is_dir() and os.access(tmpfs, os.W_OK) and tmpfs.stat().st_dev != cache.stat().st_dev
+        scratch_parent = tmpfs if cross_mount else root
+
+        def call_with_module(arguments: str) -> None:
+            call(pins, point, arguments)
+            assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
+
+        check_module_staging(
+            worker, worker_args, call_with_module, cached_module, cache / "blobs" / data, scratch_parent, evictable,
+        )
+
         worker_args.cache_limit_gb = 0
         # Subsequent calls must use this worker's saved copy.
         published.unlink()
@@ -725,9 +856,15 @@ def main(
         call(pins, first, "find", entry="FleetTest.observe")
         assert worker.outcome == "done" and not worker.replayed, worker.frames
         combined = header + "placeholders=true\n" + location(base, f"before {earlier}", f"before {before_after}")
-        call(pins, base, "private", selector=combined, entry="FleetTest.observe")
-        assert worker.outcome == "done" and not worker.saved, worker.frames
-        assert [value for kind, value in worker.frames if kind == "candidate"] == ["0:¬F".encode(), "0:¬F".encode()], worker.frames
+        worker_args.cache_limit_gb = 4
+
+        def call_two_stops() -> None:
+            call(pins, base, "private", selector=combined, entry="FleetTest.observe")
+
+        for scratch_parent in ((root, tmpfs) if cross_mount else (root,)):
+            if not cached_module.exists():
+                put_blob(cache / "blobs", (root / "FleetTest.pmo").read_bytes())
+            check_replay_module_eviction(worker, cached_module, scratch_parent, call_two_stops)
         call(pins, base, "find", selector=location(base, f"step {base.field('decl_start')} step:0 - 1"),
              entry="FleetTest.describe")
         assert worker.outcome == "done" and worker.saved, worker.frames
@@ -762,6 +899,8 @@ def main(
         return timing.read_text()
 
     with patch.dict(os.environ, HOLBUILD_CACHE=str(kept)), closing(CallPins(kept, worker)) as pins:
+        check_damaged_context_index(kept / "checkpoint-store",
+                                    lambda: replay_at(pins, retained, f"before {before}", "done"))
         early = recall.index(b"Theorem recall_nearer:")
         check_nearest_context(kept / "checkpoint-store", retained.field("family"), early, before,
                               lambda place, outcome, entry: replay_at(pins, retained, place, outcome, entry))

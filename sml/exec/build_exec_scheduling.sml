@@ -7,6 +7,7 @@ local
   structure ProofSetup = HolbuildBuildExecProofSetup
   structure TheoryActions = HolbuildBuildExecTheoryActions
   structure LocalBuild = HolbuildBuildExecLocalBuild
+  structure Schedule = HolbuildBuildSchedule
 in
 fun prepare_ahead_child tc root loads {stage, dir, share} =
   let
@@ -170,12 +171,12 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
     await_result ()
   end
 
-fun build_speculative {check, observe_child, current_log_dir} options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node =
+fun build_speculative {check, observe_child, current_log_dir, make_action} options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node =
   let
     val root = Base.project_artifact_root project
     val policy = LocalBuild.speculative_policy (TheoryActions.checkpoint_policy_for_node options project node)
     val key = HolbuildBuildPlan.input_key_for keys node ^ ".spec" ^ name
-    val action = LocalBuild.speculative_action root plan keys toolchain_key view key node
+    val action = LocalBuild.speculative_action make_action root plan keys toolchain_key view key node
     val stage = TheoryActions.action_stage root action
     val checkpoint_root = OS.Path.concat(run_dir, "checkpoints/" ^ name)
     val log_dir = getOpt (current_log_dir, OS.Path.concat (run_dir, "logs/" ^ name))
@@ -254,8 +255,7 @@ fun raise_build_failures failures =
           else raise Base.BuildFailure {message = msg, artifacts = artifacts, confirmed = confirmed}
         end
 
-fun build_serial prepare_probe is_settled is_failed dat_hash_cache status (options : ProofSetup.build_options)
-                 tc project base_context plan keys toolchain_key budget_state =
+fun build_serial build_one is_failed status (options : ProofSetup.build_options) project plan budget_state =
   let
     val blocked = ref (Redblackmap.mkDict String.compare)
     val failures = ref []
@@ -272,7 +272,7 @@ fun build_serial prepare_probe is_settled is_failed dat_hash_cache status (optio
                HolbuildStatus.skip status (Base.status_identity node) cause;
                SOME HolbuildStatus.UpToDate)
           | [] =>
-              SOME (LocalBuild.build_one prepare_probe is_settled is_failed NONE dat_hash_cache status options tc project base_context plan keys toolchain_key node)
+              SOME (build_one NONE node)
               handle Thread.Interrupt => raise Thread.Interrupt
                    | e =>
                        (report_build_failure status node e;
@@ -296,1068 +296,298 @@ fun build_serial prepare_probe is_settled is_failed dat_hash_cache status (optio
   end
 
 local
-fun register_dependencies plan nodes node_id {remaining_deps, dependents, deps_of} =
-  Vector.appi
-    (fn (id, node) =>
-        let val deps = map node_id (HolbuildBuildPlan.direct_project_deps plan node)
-        in
-          Array.update (remaining_deps, id, length deps);
-          Array.update (deps_of, id, deps);
-          List.app (fn dep => Array.update (dependents, dep, id :: Array.sub (dependents, dep))) deps
-        end)
-    nodes
-
-(* Restore-only builds take ready nodes in list order and skip the O(N * E / 8) descendant counts. *)
-fun rank_dependencies ranked node_count dependents =
+fun run_workers jobs worker =
   let
-    val critical_depth = Array.array (node_count, ~1)
-    fun depth id =
-      if Array.sub (critical_depth, id) >= 0 then Array.sub (critical_depth, id)
-      else
-        let val d = List.foldl (fn (c, m) => Int.max (m, 1 + depth c)) 0 (Array.sub (dependents, id))
-        in Array.update (critical_depth, id, d); d end
-    val descendant_count = Array.array (node_count, 0)
-    val _ =
-      if not ranked then ()
-      else
-      let
-        val width = (node_count + 7) div 8
-        val sets = Array.array (node_count, NONE : Word8Array.array option)
-        fun mark set id =
-          Word8Array.update (set, id div 8,
-                             Word8.orb (Word8Array.sub (set, id div 8), Word8.<< (0w1, Word.fromInt (id mod 8))))
-        fun descendants id =
-          case Array.sub (sets, id) of
-              SOME set => set
-            | NONE =>
-                let val set = Word8Array.array (width, 0w0)
-                in
-                  List.app (fn c => let val below = descendants c
-                                    in Word8Array.modifyi (fn (i, w) => Word8.orb (w, Word8Array.sub (below, i))) set;
-                                       mark set c
-                                    end)
-                    (Array.sub (dependents, id));
-                  Array.update (sets, id, SOME set);
-                  set
-                end
-        fun bits w = if w = 0w0 then 0 else Word8.toInt (Word8.andb (w, 0w1)) + bits (Word8.>> (w, 0w1))
-      in
-        List.app (fn id => Array.update (descendant_count, id,
-                                         Word8Array.foldl (fn (w, n) => n + bits w) 0 (descendants id)))
-          (List.tabulate (node_count, fn id => id))
-      end
-    fun outranks (a, b) =
-      depth a > depth b orelse (depth a = depth b andalso Array.sub (descendant_count, a) > Array.sub (descendant_count, b))
-
-    fun first_matching matches skipped ids =
-      case ids of
-          [] => NONE
-        | id :: rest =>
-            if matches id then SOME (id, List.revAppend (skipped, rest))
-            else first_matching matches (id :: skipped) rest
-
-    fun best_matching matches ids =
-      if not ranked then first_matching matches [] ids
-      else
-      case List.filter matches ids of
-          [] => NONE
-        | first :: rest =>
-            let val best = List.foldl (fn (id, b) => if outranks (id, b) then id else b) first rest
-            in SOME (best, List.filter (fn id => id <> best) ids) end
-  in
-    {depth = depth, best_matching = best_matching}
-  end
-
-fun failure_priority project is_settled nodes deps_of =
-  let
-    val node_count = Vector.length nodes
-    val failed_prefix_priority = Array.array (node_count, false)
-    val priority_focus = Array.array (node_count, false)
-    val priority_focus_remaining = ref 0
-    val priority_mode = ref false
-
-    fun mark_priority_focus id =
-      if Array.sub (priority_focus, id) then ()
-      else
-        (Array.update (priority_focus, id, true);
-         priority_focus_remaining := !priority_focus_remaining + 1;
-         List.app mark_priority_focus (Array.sub (deps_of, id)))
-
-    fun mark_priority_root (id, node) =
-      let val has = not (is_settled node) andalso
-                    (Checkpoints.node_has_failed_prefix_checkpoint project node handle _ => false)
-      in
-        Array.update (failed_prefix_priority, id, has);
-        if has then (priority_mode := true; mark_priority_focus id) else ()
-      end
-
-    val _ = Vector.appi mark_priority_root nodes
-  in
-    {failed_prefix_priority = failed_prefix_priority, priority_focus = priority_focus,
-     priority_focus_remaining = priority_focus_remaining, priority_mode = priority_mode}
-  end
-
-datatype work =
-    PlainWork of int
-  | CommitWork of int * LocalBuild.speculative_result
-  | OutlineWork of int * int * (HolbuildBuildPlan.node * string) list
-  (* Each late parent's producer is its attempt generation or NONE for a plain build. *)
-  | AttemptWork of int * int * (HolbuildBuildPlan.node * string) list * (int * int option) list
-
-fun parallel_worker {next_work, worker_exit, run_outline, run_attempt, build_node, complete_build, finish_failure,
-                     nodes, status} () =
-  let
-    fun loop () =
-      case next_work () of
-          NONE => worker_exit ()
-        | SOME (OutlineWork (id, gen, view)) => (run_outline id gen view; loop ())
-        | SOME (AttemptWork (id, gen, view, late)) => (run_attempt id gen view late; loop ())
-        | SOME (CommitWork (id, result)) =>
-            (* A pipelined commit saves no checkpoints. *)
-            build id false (fn node => build_node (SOME result) node before Base.remove_tree (#stage_root result))
-        | SOME (PlainWork id) => build id true (build_node NONE)
-    and build id may_checkpoint run =
-      let val node = Vector.sub (nodes, id)
-      in
-        ((complete_build id may_checkpoint node (run node);
-          loop ())
-         handle e =>
-           ((report_build_failure status node e
-             handle IO.Io _ => ());
-            finish_failure id (reported_failure e);
-            loop ()))
-      end
-  in
-    loop ()
-  end
-
-fun run_workers jobs worker wait_workers_result =
-  let
-    val threads = List.tabulate (jobs, fn _ => Thread.fork (worker, []))
-    val result = wait_workers_result ()
+    val mutex = Mutex.mutex ()
+    val exited = ConditionVar.conditionVar ()
+    val active = ref jobs
+    fun leave () =
+      (Mutex.lock mutex; active := !active - 1; ConditionVar.broadcast exited; Mutex.unlock mutex)
+    fun run () = (worker () handle e => (leave (); raise e); leave ())
+    val threads = List.tabulate (jobs, fn _ => Thread.fork (run, []))
+    fun wait () = if !active = 0 then () else (ConditionVar.wait (exited, mutex); wait ())
     fun join () =
-      if List.exists Thread.isActive threads then (OS.Process.sleep (Time.fromReal 0.05); join ())
-      else ()
+      if List.exists Thread.isActive threads then (OS.Process.sleep (Time.fromReal 0.05); join ()) else ()
   in
-    join ();
-    result
+    Mutex.lock mutex; wait (); Mutex.unlock mutex;
+    join ()
+  end
+
+fun set_proof_threads jobs =
+  Base.pipeline_proof_threads :=
+    (case Option.mapPartial Int.fromString (OS.Process.getEnv "HOLBUILD_PROOF_THREADS") of
+         SOME n => if n > 0 then n
+                   else raise Base.Error ("HOLBUILD_PROOF_THREADS must be a positive integer, not " ^ Int.toString n)
+       | NONE => Int.min (4, jobs))
+
+fun create_schedule is_settled dat_hash_cache status (options : ProofSetup.build_options) tc project plan keys
+                    toolchain_key jobs nodes =
+  let
+    val root = Base.project_artifact_root project
+    val pipelining = LocalBuild.pipeline_enabled options
+    val context_tactics = pipelining andalso LocalBuild.has_context_tactics tc
+    val key_index = HolbuildBuildPlan.build_key_index (Vector.foldr op:: [] nodes)
+    fun node_id node = HolbuildBuildPlan.indexed_key_id key_index (HolbuildBuildPlan.key node)
+    fun node id = Vector.sub (nodes, id)
+    fun input_key id = HolbuildBuildPlan.input_key_for keys (node id)
+    val outline_skips =
+      ref (Binaryset.addList (Binaryset.empty String.compare, if pipelining then LocalBuild.read_outline_skips root else []))
+    fun may_pipeline id =
+      context_tactics andalso #kind (HolbuildBuildPlan.source_of (node id)) = HolbuildSourceIndex.TheoryScript andalso
+      not (is_settled (node id)) andalso LocalBuild.pipelinable options project plan (node id) andalso
+      not (Binaryset.member (!outline_skips, input_key id))
+    (* Before parents finish, the scheduler probes with private hashes so it never
+       memoizes digests of outputs that another worker might replace. *)
+    fun cuts_off {final} id =
+      let
+        val (deps_key, hashes) =
+          if final then (ProofSetup.deps_output_key, dat_hash_cache)
+          else (ProofSetup.probe_deps_output_key, Checkpoints.new_file_hash_cache ())
+      in
+        not (TheoryActions.force_node options project (node id)) andalso
+        Option.isSome
+          (LocalBuild.early_cutoff_metadata deps_key hashes (#allow_cache_timeout_discrepancy options)
+             (TheoryActions.checkpoint_policy_for_node options project (node id)) project plan (input_key id) toolchain_key (node id))
+      end
+      handle _ => false
+    fun emit effect =
+      case effect of
+          Schedule.Discard ({stage_root, ...} : LocalBuild.speculative_result) => Base.remove_tree stage_root
+        | Schedule.Skip {id, cause} => HolbuildStatus.skip status (Base.status_identity (node id)) cause
+        | Schedule.NeverPipeline id =>
+            (outline_skips := Binaryset.add (!outline_skips, input_key id);
+             LocalBuild.add_outline_skip root (input_key id))
+        | Schedule.Trace line => LocalBuild.pipeline_trace line
+  in
+    Schedule.create
+      {deps = Vector.map (map node_id o HolbuildBuildPlan.direct_project_deps plan) nodes,
+       name = HolbuildBuildPlan.logical_name o node, jobs = jobs,
+       ranked = not (#restore_only options), fail_fast = #fail_fast options, pipelining = pipelining,
+       (* Under machine memory admission a child waiting ahead would hold a
+          lease its late parent's build may need. *)
+       allow_ahead = not (Option.isSome (!HolbuildMachineMemory.settings)),
+       is_theory = fn id => #kind (HolbuildBuildPlan.source_of (node id)) = HolbuildSourceIndex.TheoryScript,
+       has_failed_prefix = fn id =>
+         not (is_settled (node id)) andalso
+         (Checkpoints.node_has_failed_prefix_checkpoint project (node id) handle _ => false),
+       may_pipeline = may_pipeline, cuts_off = cuts_off, emit = emit}
   end
 in
-fun build_parallel prepare_probe is_settled is_failed dat_hash_cache status options tc project base_context plan keys toolchain_key jobs budget_state =
+fun build_parallel build_one is_settled is_failed dat_hash_cache status (options : ProofSetup.build_options)
+                   tc project base_context plan keys toolchain_key jobs budget_state =
   let
     (* A serial up-to-date scan would repeat the unchanged prefix before workers can start. *)
     val selected = HolbuildBuildPlan.selected_nodes plan
-    val node_count = length selected
     val nodes = Vector.fromList selected
-    val key_index = HolbuildBuildPlan.build_key_index selected
-    val remaining_deps = Array.array (node_count, 0)
-    val dependents = Array.array (node_count, [] : int list)
-    val ready = ref ([] : int list)
-    val priority_ready_count = ref 0
-    val mutex = Mutex.mutex ()
-    val cv = ConditionVar.conditionVar ()
-    val running = ref 0
-    val priority_running = ref 0
-    val completed = ref 0
-    val active = ref jobs
-    val active_nodes = Array.array (node_count, false)
-    fun int_compare (left : int, right : int) =
-      if left < right then LESS else if left > right then GREATER else EQUAL
-    val active_ids : int Binaryset.set ref = ref (Binaryset.empty int_compare)
-    (* Keep dispatch closed from the protected-family snapshot through eviction.
-       Consecutive refreshes hand off directly to avoid a dispatch gap. *)
-    val checkpoint_maintenance_owner = ref (NONE : int option)
-    val checkpoint_maintenance_queue = ref ([] : int list)
-    val failures = ref ([] : (string * exn) list)
-    val skipped = Array.array (node_count, false)
-
-    (* Each outline or attempt has a run-wide generation and its transitive outline dependencies. *)
-    val pipelining = LocalBuild.pipeline_enabled options
+    fun node id = Vector.sub (nodes, id)
     val root = Base.project_artifact_root project
+    val pipelining = LocalBuild.pipeline_enabled options
+    val outlines_dir = OS.Path.concat (root, ".holbuild/outline")
     val run_dir =
-      OS.Path.concat(root, ".holbuild/outline/" ^
-                        LargeInt.toString (SysWord.toLargeInt (Posix.Process.pidToWord (Posix.ProcEnv.getpid ()))))
-    datatype outline_state =
-        ONone | OOff
-      | ORunning of int * int Binaryset.set
-      | OReady of int * string * int Binaryset.set
-    datatype attempt_state =
-        ANone | AOff
-      | AQueued of int * int Binaryset.set
-      | ARunning of int * int Binaryset.set
-      | ADone of int * int Binaryset.set * LocalBuild.speculative_result
-    datatype 'a speculation = Succeeded of 'a | NotCold | Failed of string | Abandoned of string
-    val deps_of = Array.array (node_count, [] : int list)
-    val committed = Array.array (node_count, false)
-    val plain_started = Array.array (node_count, false)
-    val outline = Array.array (node_count, ONone)
-    val attempt = Array.array (node_count, ANone)
-    val outline_owner = Array.array (node_count, NONE : (int * Thread.thread) option)
-    val attempt_owner = Array.array (node_count, NONE : (int * Thread.thread) option)
-    val cold = Array.array (node_count, NONE : bool option)
-    val outline_unchanged = Array.array (node_count, false)
-    val waiting_ahead = ref ([] : (int * int) list)
-    val started_ahead = Array.array (node_count, false)
-    val no_ahead = Array.array (node_count, false)
-    (* A late parent's outline cannot tell whether its current on-disk outputs will cut off. *)
-    val ahead_cuts_off = Array.array (node_count, NONE : bool option)
-    val ahead_cap = Int.min (6, jobs div 3)
-    val ahead_candidates = ref ([] : int list)
-    val ahead_listed = Array.array (node_count, false)
-    val outline_skips = ref (Binaryset.addList (Binaryset.empty String.compare,
-                                          if pipelining then LocalBuild.read_outline_skips root else []))
-    val next_gen = ref 0
-    val outline_queue = ref ([] : (int * int) list)
-    val attempt_queue = ref ([] : (int * int) list)
-    val commit_queue = ref ([] : (int * LocalBuild.speculative_result) list)
-    val counts = {outlines = ref 0, outline_failures = ref 0, gate_failures = ref 0,
-                  attempt_failures = ref 0, withheld = ref 0}
-    val _ = if pipelining then Base.remove_tree (OS.Path.concat(root, ".holbuild/outline")) else ()
-    val _ = Base.pipeline_proof_threads :=
-              (case Option.mapPartial Int.fromString (OS.Process.getEnv "HOLBUILD_PROOF_THREADS") of
-                   SOME n => if n > 0 then n
-                             else raise Base.Error ("HOLBUILD_PROOF_THREADS must be a positive integer, not " ^ Int.toString n)
-                 | NONE => Int.min (4, jobs))
-    val context_tactics = pipelining andalso LocalBuild.has_context_tactics tc
-
-    fun node_name id = HolbuildBuildPlan.logical_name (Vector.sub (nodes, id))
-
-    fun node_id node = HolbuildBuildPlan.indexed_key_id key_index (HolbuildBuildPlan.key node)
-
+      OS.Path.concat (outlines_dir, LargeInt.toString (SysWord.toLargeInt (Posix.Process.pidToWord (Posix.ProcEnv.getpid ()))))
+    val _ = if pipelining then Base.remove_tree outlines_dir else ()
+    val _ = set_proof_threads jobs
     val checkpoints_possible = List.exists (LocalBuild.node_may_create_checkpoints options project) selected
 
-    val empty_protected_bases : string Binaryset.set = Binaryset.empty String.compare
+    val mutex = Mutex.mutex ()
+    val changed = ConditionVar.conditionVar ()
+    (* The mutex guards these three. *)
+    val schedule = create_schedule is_settled dat_hash_cache status options tc project plan keys toolchain_key jobs nodes
+    val failures = ref ([] : (string * exn) list)
+    (* Built nodes refreshing the checkpoint budget, one at a time: the head has
+       its turn. No work starts between its look at what is building and the end
+       of its eviction. *)
+    val refreshing = ref ([] : int list)
 
-    fun mark_active_node id =
-      (Array.update (active_nodes, id, true);
-       active_ids := Binaryset.add (!active_ids, id))
+    fun locked f =
+      (Mutex.lock mutex; f () before Mutex.unlock mutex)
+      handle e => (Mutex.unlock mutex; raise e)
+    fun update f = locked (fn () => f () before ConditionVar.broadcast changed)
+    fun wait_until ready = if ready () then () else (ConditionVar.wait (changed, mutex); wait_until ready)
 
-    fun clear_active_node id =
-      (Array.update (active_nodes, id, false);
-       active_ids := (Binaryset.delete (!active_ids, id) handle Binaryset.NotFound => !active_ids))
-
-    val _ = register_dependencies plan nodes node_id
-      {remaining_deps = remaining_deps, dependents = dependents, deps_of = deps_of}
-    val {depth, best_matching} = rank_dependencies (not (#restore_only options)) node_count dependents
-    val {failed_prefix_priority, priority_focus, priority_focus_remaining, priority_mode} =
-      failure_priority project is_settled nodes deps_of
-
-    fun failed_prefix_priority_node id = Array.sub (failed_prefix_priority, id)
-
-    fun add_ready id =
-      (if failed_prefix_priority_node id then
-         priority_ready_count := !priority_ready_count + 1
-       else ();
-       ready := id :: !ready)
-
-    fun signal () = ConditionVar.broadcast cv
-    fun lock () = Mutex.lock mutex
-    fun unlock () = Mutex.unlock mutex
-
-    fun priority_focus_node id = Array.sub (priority_focus, id)
-
-    fun note_ready_pop priority =
-      if priority then priority_ready_count := !priority_ready_count - 1 else ()
-
-    fun pop_ready () =
+    fun next_work () =
       let
-        fun take matches priority =
-          case best_matching matches (!ready) of
-              SOME (id, remaining) => (ready := remaining; note_ready_pop (priority id); SOME (id, priority id))
-            | NONE => NONE
-      in
-        if null (!ready) then NONE
-        else if !priority_mode andalso !priority_focus_remaining > 0 then
-          take priority_focus_node failed_prefix_priority_node
-        else
-          (priority_mode := false;
-           if !priority_ready_count > 0 andalso List.exists failed_prefix_priority_node (!ready) then
-             take failed_prefix_priority_node (fn _ => true)
-           else if !priority_running > 0 then NONE
-           else take (fn _ => true) (fn _ => false))
-      end
+        val worker = Thread.self ()
+        fun next () =
+          (wait_until (fn () => Schedule.stopped schedule orelse null (!refreshing));
+           case Schedule.next schedule (fn () => HolbuildProcessGroup.kill_thread_children worker) of
+               Schedule.Work work => SOME work
+             | Schedule.Finished => NONE
+             | Schedule.Wait => (ConditionVar.wait (changed, mutex); next ()))
+      in locked next end
 
-    fun is_theory id =
-      #kind (HolbuildBuildPlan.source_of (Vector.sub (nodes, id))) = HolbuildSourceIndex.TheoryScript
+    fun outline_base gen = OS.Path.concat (run_dir, Int.toString gen)
+    fun load_view view = LocalBuild.outline_view root (map (fn (id, base) => (node id, base)) view)
+    fun error_of run = (run (); NONE) handle e => SOME (build_error_message e)
 
-    fun speculable id =
-      let val node = Vector.sub (nodes, id)
-      in
-        context_tactics andalso is_theory id andalso not (is_settled node) andalso Array.sub (cold, id) <> SOME false andalso
-        LocalBuild.pipelinable options project plan node andalso
-        not (failed_prefix_priority_node id) andalso
-        not (Binaryset.member (!outline_skips, HolbuildBuildPlan.input_key_for keys node))
-      end
-
-    fun outlinable id =
-      not (null (Array.sub (dependents, id))) andalso (not (is_theory id) orelse speculable id)
-
-    (* Before parents finish, the scheduler probes with private hashes so it never
-       memoizes digests of outputs that another worker might replace. *)
-    fun cuts_off id =
+    fun run_outline (run as {id, gen}) view =
       let
-        val node = Vector.sub (nodes, id)
-        val (deps_key, hashes) =
-          if Array.sub (remaining_deps, id) = 0 then (ProofSetup.deps_output_key, dat_hash_cache)
-          else (ProofSetup.probe_deps_output_key, Checkpoints.new_file_hash_cache ())
+        val base = outline_base gen
+        val error = error_of (fn () => LocalBuild.build_outline project plan (load_view view) base (node id))
       in
-        not (TheoryActions.force_node options project node) andalso
-        Option.isSome
-          (LocalBuild.early_cutoff_metadata deps_key hashes (#allow_cache_timeout_discrepancy options)
-             (TheoryActions.checkpoint_policy_for_node options project node) project plan toolchain_key node)
+        update (fn () => Schedule.outline_finished schedule run {base = base, error = error})
       end
-      handle _ => false
 
-    fun new_gen () = (next_gen := !next_gen + 1; !next_gen)
-
-    fun view_of consumed =
-      map (fn id =>
-              case Array.sub (outline, id) of
-                  OReady (_, base, _) => (Vector.sub (nodes, id), base)
-                | _ => raise Base.Error ("internal error: the outline of " ^ node_name id ^ " is gone"))
-          (Binaryset.listItems consumed)
-
-    fun pop_outline () =
-      case !outline_queue of
-          [] => NONE
-        | (id, gen) :: rest =>
-            (outline_queue := rest;
-             case Array.sub (outline, id) of
-                 ORunning (current, consumed) =>
-                   if current = gen andalso not (Array.sub (committed, id)) andalso not (Array.sub (skipped, id)) then
-                     (Array.update (outline_owner, id, SOME (gen, Thread.self ()));
-                      SOME (OutlineWork (id, gen, view_of consumed)))
-                   else pop_outline ()
-               | _ => pop_outline ())
-
-    fun available id =
-      Array.sub (committed, id) orelse (case Array.sub (outline, id) of OReady _ => true | _ => false)
-
-    fun consumed_by deps =
-      List.foldl
-        (fn (dep, acc) =>
-            if Array.sub (committed, dep) then acc
-            else case Array.sub (outline, dep) of
-                     OReady (_, _, consumed) => Binaryset.add (Binaryset.union (acc, consumed), dep)
-                   | _ => acc)
-        (Binaryset.empty int_compare) deps
-
-    fun producing id =
-      Array.sub (active_nodes, id) orelse Option.isSome (Array.sub (outline_owner, id)) orelse
-      (case Array.sub (attempt, id) of ARunning _ => true | ADone _ => true | _ => false)
-
-    (* A plain or committing parent uses NONE; an attempt uses its generation. *)
-    fun producer id =
-      case Array.sub (attempt, id) of ARunning (gen, _) => SOME gen | ADone (gen, _, _) => SOME gen | _ => NONE
-
-    fun late_parent id =
-      not (available id) andalso is_theory id andalso producing id andalso
-      not (case producer id of SOME g => List.exists (fn (w, _) => w = g) (!waiting_ahead) | NONE => false) andalso
-      List.all available (Array.sub (deps_of, id))
-
-    fun has_eligible_child id =
-      List.exists (fn c => List.all (fn d => d = id orelse available d orelse producing d) (Array.sub (deps_of, c)))
-        (Array.sub (dependents, id))
-
-    fun note_ahead_candidate id =
-      if Array.sub (ahead_listed, id) then ()
-      else (Array.update (ahead_listed, id, true); ahead_candidates := id :: !ahead_candidates)
-
-    fun dispatched id = List.app note_ahead_candidate (Array.sub (dependents, id))
-
-    fun start_attempt id gen consumed late =
-      (Array.update (attempt, id, ARunning (gen, consumed));
-       if outlinable id then Array.update (outline, id, ORunning (gen, consumed)) else ();
-       Array.update (attempt_owner, id, SOME (gen, Thread.self ()));
-       dispatched id;
-       SOME (AttemptWork (id, gen, view_of consumed, late)))
-
-    fun pop_commit () =
-      case !commit_queue of
-          [] => NONE
-        | (id, result) :: rest =>
-            (commit_queue := rest; mark_active_node id; dispatched id; SOME (CommitWork (id, result)))
-
-    fun best_attempt () =
+    fun publish_theory_outline (run as {id, gen}) stage =
       let
-        fun current (id, gen) =
-          not (Array.sub (committed, id)) andalso not (Array.sub (skipped, id)) andalso
-          (case Array.sub (attempt, id) of AQueued (g, _) => g = gen | _ => false)
-        val _ = attempt_queue := List.filter current (!attempt_queue)
+        val base = outline_base gen
+        fun publish view =
+          case error_of (fn () => LocalBuild.install_theory_outline root plan (load_view view) stage base (node id)) of
+              SOME error => update (fn () => Schedule.outline_not_published schedule run error)
+            | NONE =>
+                let val unchanged = not (Option.isSome (LocalBuild.outline_mismatch root run_dir base (node id)))
+                in update (fn () => Schedule.outline_published schedule run {base = base, unchanged = unchanged}) end
       in
-        Option.map #1 (best_matching (fn _ => true) (map #1 (!attempt_queue)))
+        Option.app publish (locked (fn () => Schedule.attempt_view schedule run))
       end
-
-    fun take_attempt id =
-      case (List.find (fn (queued, _) => queued = id) (!attempt_queue), Array.sub (attempt, id)) of
-          (SOME (_, gen), AQueued (_, consumed)) =>
-            (attempt_queue := List.filter (fn (queued, _) => queued <> id) (!attempt_queue);
-             start_attempt id gen consumed [])
-        | _ => NONE
-
-    (* An attempt may wait on a parent only after that parent's own late inputs arrive. *)
-    fun ahead_of id =
-      let val deps = Array.sub (deps_of, id)
-      in
-        if Array.sub (no_ahead, id) orelse not (List.all (fn d => available d orelse late_parent d) deps) then NONE
-        else
-          case List.filter (not o available) deps of
-              [] => NONE
-            | late =>
-                if not (speculable id) then NONE
-                else
-                  let
-                    val cut =
-                      case Array.sub (ahead_cuts_off, id) of
-                          SOME known => known
-                        | NONE => let val known = cuts_off id in Array.update (ahead_cuts_off, id, SOME known); known end
-                  in
-                    if cut then NONE else SOME late
-                  end
-      end
-
-    fun best_ahead () =
-      (* Under machine memory admission a child waiting ahead would hold a
-         lease its late parent's build may need. *)
-      if not pipelining orelse Option.isSome (!HolbuildMachineMemory.settings) orelse
-         length (!waiting_ahead) >= ahead_cap orelse jobs - !running <= 1 then NONE
-      else
-        let
-          fun waits id =
-            not (Array.sub (committed, id)) andalso not (Array.sub (skipped, id)) andalso
-            not (Array.sub (plain_started, id)) andalso Array.sub (remaining_deps, id) > 0 andalso
-            (case Array.sub (attempt, id) of ANone => true | _ => false)
-          val (kept, gone) = List.partition waits (!ahead_candidates)
-          val _ = List.app (fn id => Array.update (ahead_listed, id, false)) gone
-          val _ = ahead_candidates := kept
-        in
-          Option.map #1 (best_matching (Option.isSome o ahead_of) kept)
-        end
-
-    fun start_ahead id =
-      case ahead_of id of
-          NONE => NONE
-        | SOME late =>
-            let
-              val gen = new_gen ()
-              (* A late parent's new outline can add transitive outline dependencies. *)
-              fun consumed_of p =
-                case Array.sub (attempt, p) of
-                    ARunning (_, consumed) => consumed
-                  | _ => Binaryset.empty int_compare
-              val consumed =
-                List.foldl (fn (p, acc) => Binaryset.union (acc, consumed_of p))
-                  (consumed_by (Array.sub (deps_of, id))) late
-            in
-              waiting_ahead := (gen, length late) :: !waiting_ahead;
-              Array.update (started_ahead, id, true);
-              LocalBuild.pipeline_trace ("dispatch ahead: " ^ node_name id ^ " (late " ^
-                              String.concatWith ", " (map node_name late) ^ ")");
-              start_attempt id gen consumed (map (fn p => (p, producer p)) late)
-            end
-
-    (* Pipelining must leave a worker after serving every equally deep ready node. *)
-    fun dispatch_ready (id, priority) =
-      if pipelining andalso speculable id then
-        let
-          val free = jobs - !running
-          val ahead_of_it = length (List.filter (fn r => depth r >= depth id) (!ready))
-          val pipelined = outlinable id andalso has_eligible_child id andalso 1 + ahead_of_it < free
-        in
-          LocalBuild.pipeline_trace ("dispatch " ^ (if pipelined then "pipelined" else "plain") ^ ": " ^
-                          node_name id ^ " (ranked ahead " ^ Int.toString ahead_of_it ^
-                          ", free " ^ Int.toString free ^ ")");
-          if pipelined then
-            (Array.update (plain_started, id, false);
-             start_attempt id (new_gen ()) (Binaryset.empty int_compare) [])
-          else (mark_active_node id; dispatched id;
-                SOME (PlainWork id))
-        end
-      else
-        (mark_active_node id;
-         dispatched id;
-         if priority then priority_running := !priority_running + 1 else ();
-         SOME (PlainWork id))
-
-    (* After commits and outlines, depth ties favor ready builds, then attempts, then load-ahead. *)
-    fun pop_work () =
-      case pop_commit () of
-          SOME work => SOME work
-        | NONE =>
-            case pop_outline () of
-                SOME work => SOME work
-              | NONE =>
-                  let
-                    (* A retained failure's focus prerequisites go before any speculation. *)
-                    val focused = !priority_mode andalso !priority_focus_remaining > 0
-                    val ready_pick = pop_ready ()
-                    val first = case ready_pick of SOME (_, priority) => priority orelse focused | NONE => false
-                    val attempt_pick = best_attempt ()
-                    val ahead_pick = if first then NONE else best_ahead ()
-                    fun beats (SOME a) (SOME b) = depth a > depth b
-                      | beats (SOME _) NONE = true
-                      | beats NONE _ = false
-                    fun put_back () = Option.app (fn (id, _) => add_ready id) ready_pick
-                    val ready_id = Option.map #1 ready_pick
-                  in
-                    if first then dispatch_ready (valOf ready_pick)
-                    else if beats attempt_pick ready_id andalso not (beats ahead_pick attempt_pick) then
-                      (put_back (); take_attempt (valOf attempt_pick))
-                    else if beats ahead_pick ready_id andalso beats ahead_pick attempt_pick then
-                      (put_back (); start_ahead (valOf ahead_pick))
-                    else
-                      case ready_pick of
-                          SOME pick => dispatch_ready pick
-                        | NONE => NONE
-                  end
-
-    fun next_work_locked () =
-            if #fail_fast options andalso not (null (!failures)) then NONE
-            else if Option.isSome (!checkpoint_maintenance_owner) then
-              (ConditionVar.wait (cv, mutex); next_work_locked ())
-            else
-              case pop_work () of
-                  SOME work => (running := !running + 1; SOME work)
-                | NONE =>
-                    if !completed = node_count andalso !running = 0 then NONE
-                    else (ConditionVar.wait (cv, mutex); next_work_locked ())
-
-    fun with_lock f =
-      (lock (); f () before unlock ())
-      handle e => (unlock (); raise e)
-
-    fun next_work () = with_lock next_work_locked
-
-    fun stop_owner owners id gen =
-      case Array.sub (owners, id) of
-          SOME (owner_gen, thread) =>
-            if owner_gen = gen then
-              (HolbuildProcessGroup.kill_thread_children thread; Array.update (owners, id, NONE))
-            else ()
-        | NONE => ()
-
-    (* While dependencies are provisional, withhold speculation on an expected cutoff
-       only when their outlines agree with the outputs currently on disk. *)
-    fun consider_locked id =
-      if Array.sub (committed, id) orelse Array.sub (skipped, id) then ()
-      else
-        let
-          (* A parent's outline or commit can change whether it cuts off. *)
-          val _ = Array.update (ahead_cuts_off, id, NONE)
-          val deps = Array.sub (deps_of, id)
-          val all_available = pipelining andalso List.all available deps
-          val _ =
-            case Array.sub (outline, id) of
-                ONone =>
-                  if all_available andalso not (is_theory id) andalso outlinable id then
-                    let val gen = new_gen ()
-                    in
-                      Array.update (outline, id, ORunning (gen, consumed_by deps));
-                      outline_queue := !outline_queue @ [(id, gen)]
-                    end
-                  else ()
-              | _ => ()
-          val _ =
-            case Array.sub (attempt, id) of
-                ANone =>
-                  if not (Array.sub (plain_started, id)) andalso Array.sub (remaining_deps, id) > 0 andalso
-                     all_available andalso speculable id then
-                    let
-                      val consumed = consumed_by deps
-                      fun unchanged p = not (is_theory p) orelse Array.sub (outline_unchanged, p)
-                    in
-                      if List.all unchanged (Binaryset.listItems consumed) andalso cuts_off id then
-                        (Array.update (attempt, id, AOff);
-                         LocalBuild.pipeline_trace ("cutoff expected: " ^ node_name id))
-                      else
-                        let val gen = new_gen ()
-                        in
-                          Array.update (attempt, id, AQueued (gen, consumed));
-                          attempt_queue := !attempt_queue @ [(id, gen)]
-                        end
-                    end
-                  else if pipelining andalso Array.sub (remaining_deps, id) > 0 then note_ahead_candidate id
-                  else ()
-              | _ => ()
-          fun make_ready () =
-            (if speculable id andalso cuts_off id then Array.update (cold, id, SOME false) else ();
-             Array.update (plain_started, id, true);
-             add_ready id)
-        in
-          if Array.sub (plain_started, id) orelse Array.sub (remaining_deps, id) > 0 then ()
-          else
-            case Array.sub (attempt, id) of
-                ADone (_, _, result) =>
-                  (Array.update (plain_started, id, true);
-                   commit_queue := !commit_queue @ [(id, result)])
-              | ARunning _ => ()
-              | AQueued (gen, _) =>
-                  (* An attempt on the spine stays queued, on built parents. *)
-                  if outlinable id andalso not (cuts_off id) then
-                    Array.update (attempt, id, AQueued (gen, Binaryset.empty int_compare))
-                  else (Array.update (attempt, id, ANone); make_ready ())
-              | _ => make_ready ()
-        end
-
-    (* Anything that transitively loaded the invalid outline must be dropped. *)
-    fun drop_consumers_locked p =
-      let
-        fun uses consumed = Binaryset.member (consumed, p)
-        fun drop id =
-          let
-            val outline_hit =
-              case Array.sub (outline, id) of
-                  ORunning (gen, consumed) =>
-                    uses consumed andalso (stop_owner outline_owner id gen; true)
-                | OReady (_, _, consumed) => uses consumed
-                | _ => false
-            val attempt_hit =
-              case Array.sub (attempt, id) of
-                  AQueued (_, consumed) => uses consumed
-                | ARunning (gen, consumed) =>
-                    uses consumed andalso (stop_owner attempt_owner id gen; true)
-                | ADone (_, consumed, {stage_root, ...}) =>
-                    uses consumed andalso (Base.remove_tree stage_root; true)
-                | _ => false
-          in
-            if outline_hit then
-              (Array.update (outline, id, ONone); LocalBuild.pipeline_trace ("dropped outline: " ^ node_name id))
-            else ();
-            if attempt_hit then
-              (Array.update (attempt, id, ANone);
-               (* An attempt started ahead doesn't start ahead again. *)
-               if Array.sub (started_ahead, id) then Array.update (no_ahead, id, true) else ();
-               LocalBuild.pipeline_trace ("dropped attempt: " ^ node_name id))
-            else ();
-            outline_hit orelse attempt_hit
-          end
-      in
-        List.app consider_locked (List.filter drop (List.tabulate (node_count, fn id => id)))
-      end
-
-    fun release_dependent child_id =
-      (Array.update (remaining_deps, child_id, Array.sub (remaining_deps, child_id) - 1);
-       consider_locked child_id)
-
-    fun finish_priority_focus id =
-      if priority_focus_node id then priority_focus_remaining := !priority_focus_remaining - 1 else ()
-
-    fun finish_priority id =
-      (finish_priority_focus id;
-       if failed_prefix_priority_node id then priority_running := !priority_running - 1 else ())
-
-    fun active_node_ids_snapshot_locked () =
-      Binaryset.listItems (!active_ids)
-
-    fun protected_bases_for_ids ids =
-      Binaryset.listItems
-        (List.foldl
-           (* Children resume only their own heap. Deps load from .uo/.dat and need no checkpoint protection. *)
-           (fn (id, acc) =>
-               Binaryset.add
-                 (acc, Checkpoints.checkpoint_base project (Vector.sub (nodes, id))))
-           empty_protected_bases
-           ids)
-
-    fun finish_success_transition_locked id =
-      (running := !running - 1;
-       clear_active_node id;
-       finish_priority id;
-       completed := !completed + 1;
-       Array.update (committed, id, true);
-       List.app release_dependent (Array.sub (dependents, id)))
-
-    fun wait_for_no_checkpoint_maintenance_locked () =
-      case !checkpoint_maintenance_owner of
-          NONE => ()
-        | SOME _ =>
-            (ConditionVar.wait (cv, mutex);
-             wait_for_no_checkpoint_maintenance_locked ())
-
-    fun finish_success id =
-      with_lock
-        (fn () =>
-            (wait_for_no_checkpoint_maintenance_locked ();
-             finish_success_transition_locked id;
-             signal ()))
-
-    fun enqueue_checkpoint_maintenance_locked id =
-      case !checkpoint_maintenance_owner of
-          NONE => checkpoint_maintenance_owner := SOME id
-        | SOME _ =>
-            checkpoint_maintenance_queue := !checkpoint_maintenance_queue @ [id]
-
-    fun wait_for_checkpoint_maintenance_turn_locked id =
-      case !checkpoint_maintenance_owner of
-          SOME owner =>
-            if owner = id then ()
-            else
-              (ConditionVar.wait (cv, mutex);
-               wait_for_checkpoint_maintenance_turn_locked id)
-        | NONE => raise Base.Error "checkpoint maintenance owner disappeared"
-
-    fun begin_checkpoint_maintenance id =
-      with_lock
-        (fn () =>
-            let
-              val _ = enqueue_checkpoint_maintenance_locked id
-              val _ = wait_for_checkpoint_maintenance_turn_locked id
-            in
-              (* The completing node is still active here.  So are workers that
-                 completed during an earlier pass and are waiting their turn. *)
-              protected_bases_for_ids (active_node_ids_snapshot_locked ())
-            end)
-
-    fun advance_checkpoint_maintenance_locked id =
-      case !checkpoint_maintenance_owner of
-          SOME owner =>
-            if owner <> id then raise Base.Error "checkpoint maintenance owner mismatch"
-            else
-              (case !checkpoint_maintenance_queue of
-                   [] => checkpoint_maintenance_owner := NONE
-                 | next :: rest =>
-                     (checkpoint_maintenance_owner := SOME next;
-                      checkpoint_maintenance_queue := rest))
-        | NONE => raise Base.Error "checkpoint maintenance finished without an owner"
-
-    fun finish_checkpoint_maintenance id =
-      with_lock
-        (fn () =>
-            (finish_success_transition_locked id;
-             advance_checkpoint_maintenance_locked id;
-             signal ()))
-
-    fun skip_descendants cause id =
-      if Array.sub (skipped, id) then ()
-      else
-        let val node = Vector.sub (nodes, id)
-        in
-          Array.update (skipped, id, true);
-          completed := !completed + 1;
-          finish_priority_focus id;
-          (case Array.sub (attempt, id) of ARunning (gen, _) => stop_owner attempt_owner id gen | _ => ());
-          (case Array.sub (outline, id) of ORunning (gen, _) => stop_owner outline_owner id gen | _ => ());
-          HolbuildStatus.skip status (Base.status_identity node) cause;
-          List.app (skip_descendants cause) (Array.sub (dependents, id))
-        end
-
-    fun finish_failure id e =
-      let
-        val first_failure =
-          with_lock
-            (fn () =>
-                let
-                  val _ = running := !running - 1
-                  val _ = clear_active_node id
-                  val _ = finish_priority id
-                  val _ = completed := !completed + 1
-                  val first = null (!failures)
-                  val node = Vector.sub (nodes, id)
-                  val name = HolbuildBuildPlan.logical_name node
-                  val _ = if is_failed node then () else failures := (name, e) :: !failures
-                  val _ = if #fail_fast options then ()
-                          else List.app (skip_descendants name) (Array.sub (dependents, id))
-                in
-                  signal ();
-                  first
-                end)
-      in
-        if first_failure andalso #fail_fast options then HolbuildToolchain.cleanup_active_children () else ()
-      end
-
-    fun worker_exit () =
-      with_lock (fn () => (active := !active - 1; signal ()))
-
-    fun speculation_stopped_locked () =
-      #fail_fast options andalso not (null (!failures))
 
     (* The first call for a theory checks whether it would build from source,
        outside the lock: the check may copy a remote cache entry. *)
-    fun cold_node id =
-      case with_lock (fn () => Array.sub (cold, id)) of
-          SOME value => value
+    fun is_cold id =
+      case locked (fn () => Schedule.known_cold schedule id) of
+          SOME cold => cold
         | NONE =>
-            let val value = LocalBuild.builds_from_source options project keys (Vector.sub (nodes, id))
-            in with_lock (fn () => Array.update (cold, id, SOME value)); value end
+            let val cold = LocalBuild.builds_from_source options project keys (node id)
+            in locked (fn () => Schedule.note_cold schedule id cold); cold end
 
-    fun speculate run =
-      run () handle LocalBuild.AheadAbandoned msg => Abandoned msg | e => Failed (build_error_message e)
-
-    fun finish_outline_locked id gen base outcome =
-      (running := !running - 1;
-       (case Array.sub (outline, id) of
-            ORunning (current, consumed) =>
-              if current <> gen orelse speculation_stopped_locked () orelse Array.sub (skipped, id) then ()
-              else
-                (Array.update (outline_owner, id, NONE);
-                 case outcome of
-                     Succeeded () =>
-                       (Array.update (outline, id, OReady (gen, base, consumed));
-                        #outlines counts := !(#outlines counts) + 1;
-                        LocalBuild.pipeline_trace ("outline ready: " ^ node_name id);
-                        List.app consider_locked (Array.sub (dependents, id)))
-                   | NotCold => Array.update (outline, id, OOff)
-                   | Abandoned _ => Array.update (outline, id, OOff)
-                   | Failed msg =>
-                       (Array.update (outline, id, OOff);
-                        #outline_failures counts := !(#outline_failures counts) + 1;
-                        LocalBuild.pipeline_trace ("outline failed: " ^ node_name id ^ "\n" ^ msg)))
-          | _ => ());
-       signal ())
-
-    fun finish_attempt_locked id gen outcome =
-      let
-        fun drop () = case outcome of Succeeded {stage_root, ...} => Base.remove_tree stage_root | _ => ()
+    (* Where the attempt loads a late parent from, once it is there. *)
+    fun arrived run (late as {parent, ...} : Schedule.late_parent) =
+      let val stem = Base.load_stem (node parent)
       in
-        running := !running - 1;
-        waiting_ahead := List.filter (fn (g, _) => g <> gen) (!waiting_ahead);
-        (case Array.sub (attempt, id) of
-             ARunning (current, consumed) =>
-               if current <> gen orelse speculation_stopped_locked () orelse Array.sub (skipped, id) then drop ()
-               else
-                 (Array.update (attempt_owner, id, NONE);
-                  (* An outline it never published won't come, unless the
-                     theory starts over. *)
-                  (case Array.sub (outline, id) of
-                       ORunning (g, _) =>
-                         if g <> gen then ()
-                         else Array.update (outline, id, case outcome of Abandoned _ => ONone | _ => OOff)
-                     | _ => ());
-                  case outcome of
-                      Succeeded result =>
-                        (Array.update (attempt, id, ADone (gen, consumed, result));
-                         (case Base.withheld_outline (#stage result) of
-                              SOME reason =>
-                                (#withheld counts := !(#withheld counts) + 1;
-                                 LocalBuild.pipeline_trace ("outline withheld: " ^ node_name id ^ " (" ^ reason ^ ")"))
-                            | NONE => ());
-                         LocalBuild.pipeline_trace ("attempt done: " ^ node_name id))
-                    | NotCold => (Array.update (cold, id, SOME false); Array.update (attempt, id, AOff))
-                    | Failed msg =>
-                        (* It builds again without deferring its proofs, now
-                           and in later builds of the same input. *)
-                        (Array.update (attempt, id, AOff);
-                         #attempt_failures counts := !(#attempt_failures counts) + 1;
-                         let val key = HolbuildBuildPlan.input_key_for keys (Vector.sub (nodes, id))
-                         in outline_skips := Binaryset.add (!outline_skips, key); LocalBuild.add_outline_skip root key end;
-                         LocalBuild.pipeline_trace ("attempt failed: " ^ node_name id ^ "\n" ^ msg))
-                    | Abandoned msg =>
-                        (Array.update (attempt, id, ANone);
-                         Array.update (no_ahead, id, true);
-                         LocalBuild.pipeline_trace ("ahead abandoned: " ^ node_name id ^ " (" ^ msg ^ ")"));
-                  consider_locked id)
-           | _ => drop ());
-        signal ()
+        case update (fn () => Schedule.late_parent_arrived schedule run late) of
+            Schedule.Built => SOME stem
+          | Schedule.Outlined base => SOME (LocalBuild.outline_path root base stem)
+          | Schedule.Pending => NONE
+          | Schedule.Gone reason => raise LocalBuild.AheadAbandoned reason
       end
 
-    fun run_outline id gen view =
+    fun load_ahead (run as {gen, ...}) outlines late =
       let
-        val base = OS.Path.concat(run_dir, Int.toString gen)
-        val outcome =
-          speculate
-            (fn () => (LocalBuild.build_outline project plan (LocalBuild.outline_view root view) base (Vector.sub (nodes, id));
-                       Succeeded ()))
-      in
-        with_lock (fn () => finish_outline_locked id gen base outcome)
-      end
-
-    fun publish_theory_outline id gen stage =
-      let
-        val base = OS.Path.concat(run_dir, Int.toString gen)
-        fun current () =
-          not (speculation_stopped_locked ()) andalso
-          (case Array.sub (outline, id) of ORunning (g, _) => g = gen | _ => false)
-        fun loaded () =
-          if current () then (case Array.sub (outline, id) of ORunning (_, consumed) => SOME (view_of consumed) | _ => NONE)
-          else NONE
-      in
-        case with_lock loaded of
-          NONE => ()
-        | SOME view =>
-          case speculate (fn () => (LocalBuild.install_theory_outline root plan (LocalBuild.outline_view root view) stage base
-                                      (Vector.sub (nodes, id));
-                                    Succeeded ())) of
-              Succeeded () =>
-                let val unchanged = LocalBuild.outline_mismatch root run_dir base (Vector.sub (nodes, id)) = NONE
-                in
-                  with_lock
-                    (fn () =>
-                        if not (current ()) then ()
-                        else
-                          case Array.sub (outline, id) of
-                              ORunning (_, consumed) =>
-                                (Array.update (outline_unchanged, id, unchanged);
-                                 Array.update (outline, id, OReady (gen, base, consumed));
-                                 #outlines counts := !(#outlines counts) + 1;
-                                 LocalBuild.pipeline_trace ("outline ready: " ^ node_name id);
-                                 List.app consider_locked (Array.sub (dependents, id));
-                                 signal ())
-                            | _ => ())
-                end
-            | outcome =>
-                with_lock
-                  (fn () =>
-                      (if current () then Array.update (outline, id, OOff) else ();
-                       #outline_failures counts := !(#outline_failures counts) + 1;
-                       LocalBuild.pipeline_trace ("outline failed: " ^ node_name id ^
-                                       (case outcome of Failed msg => "\n" ^ msg | _ => ""))))
-      end
-
-    (* Abandon load-ahead if the parent switches producers before the attempt loads it. *)
-    fun arrived id gen (p, p_producer) =
-      with_lock
-        (fn () =>
-            let
-              fun gone why = raise LocalBuild.AheadAbandoned why
-              val stem = Base.load_stem (Vector.sub (nodes, p))
-              val same_build =
-                case p_producer of
-                    SOME _ => producer p = p_producer
-                  | NONE => Array.sub (active_nodes, p) andalso producer p = NONE
-              fun note consumed =
-                (Array.update (attempt, id, ARunning (gen, consumed));
-                 (case Array.sub (outline, id) of
-                      ORunning (g, _) => if g = gen then Array.update (outline, id, ORunning (gen, consumed)) else ()
-                    | _ => ());
-                 waiting_ahead :=
-                   List.mapPartial (fn (g, n) => if g <> gen then SOME (g, n) else if n > 1 then SOME (g, n - 1) else NONE)
-                     (!waiting_ahead);
-                 LocalBuild.pipeline_trace ("ahead arrived: " ^ node_name p ^ " for " ^ node_name id);
-                 signal ())
-              fun other consumed =
-                if Array.sub (committed, p) then (note consumed; SOME stem)
-                else if same_build then NONE
-                else gone ("the build of " ^ node_name p ^ " it started ahead of stopped")
-            in
-              case Array.sub (attempt, id) of
-                  ARunning (current, consumed) =>
-                    if current <> gen orelse speculation_stopped_locked () orelse Array.sub (skipped, id) then
-                      gone "the attempt was dropped"
-                    else
-                      (* An outline is what the attempt predicted P's
-                         manifest from; a built P comes only without one. *)
-                      (case Array.sub (outline, p) of
-                           OReady (g, base, outlined) =>
-                             if p_producer = SOME g then
-                               (note (Binaryset.add (Binaryset.union (consumed, outlined), p));
-                                SOME (LocalBuild.outline_path root base stem))
-                             else other consumed
-                         | _ => other consumed)
-                | _ => gone "the attempt was dropped"
-            end)
-
-    fun run_attempt id gen view late =
-      let
-        val node = Vector.sub (nodes, id)
-        val outlines = LocalBuild.outline_view root view
-        val dir = OS.Path.concat(run_dir, "ahead-" ^ Int.toString gen)
+        val dir = OS.Path.concat (run_dir, "ahead-" ^ Int.toString gen)
+        val parents = map (fn late as {parent, ...} : Schedule.late_parent => (node parent, late)) late
+        fun late_node stem = List.find (fn (parent, _) => Base.load_stem parent = stem) parents
         fun stand_in parent = LocalBuild.outline_path root dir (Base.load_stem parent)
-        val late_nodes = map (fn (p, _) => Vector.sub (nodes, p)) late
-        val ahead_view =
-          fn stem => case List.find (fn parent => Base.load_stem parent = stem) late_nodes of
-                         SOME parent => SOME (stand_in parent)
-                       | NONE => outlines stem
-        val ahead =
-          if null late then NONE
-          else
-            SOME (load_ahead_locally
-                    {tc = tc, root = root, plan = plan, base_context = base_context, view = ahead_view, dir = dir,
-                     late = late_nodes, stand_in = stand_in, check = fn () => (), observe_child = fn _ => (),
-                     arrived = fn parent =>
-                       arrived id gen (valOf (List.find (fn (p, _) => p = node_id parent) late))})
+        fun view stem = case late_node stem of SOME (parent, _) => SOME (stand_in parent) | NONE => outlines stem
+        fun arrived_node parent = arrived run (#2 (valOf (late_node (Base.load_stem parent))))
+        val load =
+          load_ahead_locally
+            {tc = tc, root = root, plan = plan, base_context = base_context, view = view, dir = dir,
+             late = map #1 parents, stand_in = stand_in, check = fn () => (), observe_child = fn _ => (),
+             arrived = arrived_node}
+      in {view = view, load = SOME load, clean = fn () => Base.remove_tree dir} end
+
+    fun run_attempt (run as {id, gen}) view late =
+      let
+        val outlines = load_view view
+        val {view, load, clean} =
+          if null late then {view = outlines, load = NONE, clean = fn () => ()} else load_ahead run outlines late
+        fun build () =
+          build_speculative {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE,
+                             make_action = TheoryActions.theory_action} options tc project
+            base_context plan keys toolchain_key run_dir view (Int.toString gen) (publish_theory_outline run) load (node id)
         val outcome =
-          speculate
-            (fn () =>
-                if not (cold_node id) then NotCold
-                else
-                  Succeeded
-                    (build_speculative {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE} options tc project base_context plan keys toolchain_key run_dir
-                       (if null late then outlines else ahead_view) (Int.toString gen)
-                       (publish_theory_outline id gen) ahead node))
-        val _ = if null late then () else Base.remove_tree dir
+          (if not (is_cold id) then Schedule.NotCold
+           else
+             let val result = build ()
+             in Schedule.Succeeded {result = result, withheld_outline = Base.withheld_outline (#stage result)} end)
+          handle LocalBuild.AheadAbandoned reason => Schedule.Abandoned reason
+               | e => Schedule.Failed (build_error_message e)
       in
-        with_lock (fn () => finish_attempt_locked id gen outcome)
+        clean ();
+        update (fn () => Schedule.attempt_finished schedule run outcome)
       end
 
-    (* A mismatching final export invalidates everything that consumed its outline. *)
     fun check_gate id =
       let
-        val base =
-          with_lock
-            (fn () =>
-                case Array.sub (outline, id) of
-                    OReady (_, base, _) => SOME base
-                  | ORunning (gen, _) =>
-                      (stop_owner outline_owner id gen; Array.update (outline, id, OOff); NONE)
-                  | _ => (Array.update (outline, id, OOff); NONE))
-        val node = Vector.sub (nodes, id)
+        fun mismatch base =
+          if #kind (HolbuildBuildPlan.source_of (node id)) = HolbuildSourceIndex.TheoryScript
+          then LocalBuild.outline_mismatch root run_dir base (node id)
+          else NONE
+        fun check base =
+          let val mismatch = mismatch base
+          in update (fn () => Schedule.gate_checked schedule id {mismatch = mismatch}) end
       in
-        case base of
-            NONE => ()
-          | SOME base =>
-              case if is_theory id then LocalBuild.outline_mismatch root run_dir base node else NONE of
-                  NONE => LocalBuild.pipeline_trace ("gate passed: " ^ node_name id)
-                | SOME reason =>
-                (LocalBuild.pipeline_trace ("gate failed: " ^ node_name id ^ " (" ^ reason ^ ")");
-                 LocalBuild.add_outline_skip root (HolbuildBuildPlan.input_key_for keys node);
-                 with_lock
-                   (fn () =>
-                       (#gate_failures counts := !(#gate_failures counts) + 1;
-                        outline_skips := Binaryset.add (!outline_skips, HolbuildBuildPlan.input_key_for keys node);
-                        Array.update (outline, id, OOff);
-                        drop_consumers_locked id;
-                        signal ())))
+        Option.app check (locked (fn () => Schedule.open_gate schedule id))
       end
 
-    fun complete_build id may_checkpoint node outcome =
+    (* A child resumes only its own heap, so only what is building needs its
+       checkpoints. That includes this node and those waiting for their turn. *)
+    fun refresh_checkpoints id =
+      let
+        fun wait_for_turn () = (refreshing := !refreshing @ [id]; wait_until (fn () => hd (!refreshing) = id))
+        fun end_turn () = refreshing := List.filter (fn other => other <> id) (!refreshing)
+        fun protected_bases () =
+          Binaryset.listItems
+            (Binaryset.addList (Binaryset.empty String.compare,
+                                map (Checkpoints.checkpoint_base project o node) (Schedule.building schedule)))
+        fun refresh () =
+          let val protected = locked (fn () => (wait_for_turn (); protected_bases ()))
+          in
+            Option.app (fn state => LocalBuild.refresh_checkpoint_budget_after_node state project (node id) protected)
+              budget_state;
+            update (fn () => (Schedule.built schedule id; end_turn ()))
+          end
+      in
+        refresh () handle e => (update end_turn; raise e)
+      end
+
+    fun complete_build id saves_checkpoints =
       (if pipelining then check_gate id else ();
-       if may_checkpoint andalso checkpoints_possible andalso
-          LocalBuild.outcome_may_create_checkpoints options project node outcome then
-         let val protected = begin_checkpoint_maintenance id
-         in
-           Option.app (fn state => LocalBuild.refresh_checkpoint_budget_after_node state project node protected)
-             budget_state;
-           finish_checkpoint_maintenance id
-         end
-       else finish_success id)
+       if saves_checkpoints then refresh_checkpoints id
+       else update (fn () => (wait_until (fn () => null (!refreshing)); Schedule.built schedule id)))
 
-    fun build_node speculated node =
-      LocalBuild.build_one prepare_probe is_settled is_failed speculated dat_hash_cache status options tc project base_context
-        plan keys toolchain_key node
+    fun add_failure name e = failures := (name, e) :: !failures
+    fun fail record =
+      if update (fn () => null (!failures) before record ()) andalso #fail_fast options
+      then HolbuildToolchain.cleanup_active_children () else ()
 
-    fun wait_workers_locked () =
-      if !active = 0 then ()
-      else (ConditionVar.wait (cv, mutex); wait_workers_locked ())
+    fun fail_build id e =
+      let val known = is_failed (node id)
+      in
+        fail (fn () =>
+            (if known then () else add_failure (HolbuildBuildPlan.logical_name (node id)) e;
+             Schedule.failed schedule {id = id, known = known}))
+      end
 
-    fun wait_workers_result () =
-      (lock (); wait_workers_locked (); rev (!failures) before unlock ())
-      handle e => (unlock (); raise e)
+    (* The build says whether it saves checkpoints. *)
+    fun build_node id build =
+      case SOME (build ())
+           handle e =>
+             (report_build_failure status (node id) e handle IO.Io _ => ();
+              fail_build id (reported_failure e);
+              NONE) of
+          SOME saves_checkpoints => complete_build id saves_checkpoints
+        | NONE => ()
 
-    fun remove_speculation () =
-      (Array.app (fn ADone (_, _, {stage_root, ...}) => Base.remove_tree stage_root | _ => ()) attempt;
-       Base.remove_tree run_dir)
+    fun run work =
+      case work of
+          Schedule.Outline (run, view) => run_outline run view
+        | Schedule.Attempt (run, view, late) => run_attempt run view late
+        | Schedule.Commit (id, result) =>
+            (* A pipelined commit saves no checkpoints. *)
+            build_node id
+              (fn () => (ignore (build_one (SOME result) (node id)); Base.remove_tree (#stage_root result);
+                         false))
+        | Schedule.Build id =>
+            build_node id
+              (fn () =>
+                  let val outcome = build_one NONE (node id)
+                  in
+                    checkpoints_possible andalso
+                    LocalBuild.outcome_may_create_checkpoints options project (node id) outcome
+                  end)
 
-    val _ = List.app consider_locked (List.tabulate (node_count, fn id => id))
+    (* An error outside a node's own build may leave the schedule half updated. *)
+    fun worker () =
+      let fun loop () = case next_work () of NONE => () | SOME work => (run work; loop ())
+      in loop () handle e => fail (fn () => (Schedule.abort schedule; add_failure "build scheduler" e)) end
   in
-    let
-      val worker =
-        parallel_worker
-          {next_work = next_work, worker_exit = worker_exit, run_outline = run_outline, run_attempt = run_attempt,
-           build_node = build_node, complete_build = complete_build, finish_failure = finish_failure,
-           nodes = nodes, status = status}
-      val result = run_workers jobs worker wait_workers_result
-      val {outlines, outline_failures, gate_failures, attempt_failures, withheld} = counts
-    in
-      if pipelining then
-        (remove_speculation ();
-         LocalBuild.pipeline_trace ("summary: outlines=" ^ Int.toString (!outlines) ^
-                         " outline_failures=" ^ Int.toString (!outline_failures) ^
-                         " gate_failures=" ^ Int.toString (!gate_failures) ^
-                         " attempt_failures=" ^ Int.toString (!attempt_failures) ^
-                         " withheld=" ^ Int.toString (!withheld)))
-      else ();
-      raise_build_failures result
-    end
+    run_workers jobs worker;
+    if pipelining then
+      let val summary = Schedule.close schedule
+      in Base.remove_tree run_dir; LocalBuild.pipeline_trace summary end
+    else ();
+    raise_build_failures (rev (!failures))
   end
 end
 
@@ -1630,9 +860,14 @@ fun build_checked (settled : settled option) failed (options : ProofSetup.build_
       fun run () =
         let
           val stop_prefetch = start_remote_cache_prefetch options project plan keys jobs no_entry
+          fun build_one speculated node =
+            LocalBuild.build_one prepare_probe is_settled is_failed speculated dat_hash_cache status options tc project
+              base_context plan keys toolchain_key node
           fun build_nodes () =
-            if jobs <= 1 then build_serial prepare_probe is_settled is_failed dat_hash_cache status options tc project base_context plan keys toolchain_key budget_state
-            else build_parallel prepare_probe is_settled is_failed dat_hash_cache status options tc project base_context plan keys toolchain_key jobs budget_state
+            if jobs <= 1 then build_serial build_one is_failed status options project plan budget_state
+            else
+              build_parallel build_one is_settled is_failed dat_hash_cache status options tc project base_context plan keys
+                toolchain_key jobs budget_state
         in
           (build_nodes (); stop_prefetch ())
           handle e => (stop_prefetch (); raise e)

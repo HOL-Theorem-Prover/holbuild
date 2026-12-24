@@ -68,9 +68,11 @@ path = "examples/Crypto/Keccak"
 manifest = "shims/keccak.toml"
 ```
 
-Local dependency overrides and schema 1 path dependencies are intentionally not
-part of the current model. `.holconfig.toml` remains schema-checked for local
-build settings such as jobs, excludes, and tactic timeout.
+Schema 1 path dependencies are intentionally not part of the current model. A
+developer's own source for a dependency goes in the uncommitted `.holconfig.toml`,
+as `[overrides.<name>]` with a `path` or a `git` repository. That file is
+schema-checked and also holds local build settings such as jobs, excludes, and
+tactic timeout.
 
 ## Dependency-managed mode
 
@@ -518,7 +520,9 @@ planner lock, run each theory under its own lock and claim extra outputs under t
 registry lock. `plan --json --base-slice` reads the supplied snapshot without
 taking either project lock and requires the snapshot to stay stable while it
 runs. With the base plan's tables it resolves the snapshot's packages for a
-dependency edit, and takes both as a full plan does. `run-theory` runs offline: its
+dependency edit, and takes both as a full plan does. Planning runs no theories:
+with `--generated-inputs` the caller runs the theories that write planning's
+inputs, in the order the plan gives, and plans again. `run-theory` runs offline: its
 dependencies come from the checkout and the local cache only. The default
 job count may come from local config or CPU detection because HOL/PolyML heaps can
 be memory-heavy and path-sensitive artifact installs need conservative discipline.

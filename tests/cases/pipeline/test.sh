@@ -369,6 +369,20 @@ require_grep "pipeline: attempt failed: ATheory" "$log"
 require_grep "deferred proofs depend on each other" "$log"
 require_same_as_unpipelined cycle CTheory A B C
 
+# A failed deferred build that can't be remembered ends the build with the
+# error: here the file it is written to links into a missing directory.
+rm -rf "$tmpdir/cycle/.holbuild"
+mkdir -p "$tmpdir/cycle/.holbuild/plan"
+ln -s "$tmpdir/missing/outline-skip" "$tmpdir/cycle/.holbuild/plan/outline-skip"
+status=0
+(cd "$tmpdir/cycle" && HOLBUILD_CACHE_TRACE=1 timeout 300 "$HOLBUILD_BIN" -j4 build --no-cache CTheory) > "$tmpdir/unremembered.log" 2>&1 || status=$?
+if [[ $status == 0 || $status == 124 ]]; then
+  echo "expected the unwritable outline-skip file to fail the build, not status $status" >&2
+  cat "$tmpdir/unremembered.log" >&2
+  exit 1
+fi
+require_grep "outline-skip" "$tmpdir/unremembered.log"
+
 # A deferred proof that never ends, though it ended in place: its tactic
 # waits while a reference the script sets after the theorem holds.  It is
 # stopped at the deferred-proof bound (lowered here), and A builds again
