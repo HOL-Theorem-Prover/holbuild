@@ -2441,164 +2441,84 @@ async def test_cancelled_repeat_never_regains_a_hold_from_an_in_flight_ranking(
     assert key not in coordinator.holds.check_keys()
 
 
-async def _repeat_with_a_live_peer(
+async def test_pull_of_a_repeat_newly_unblocked_by_expiry_uses_fleet_routing(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
-    *,
-    burst_fallback: bool = False,
-) -> tuple[UUID, UUID, datetime]:
+) -> None:
     coordinator.settings.warm_workers = 4
     await save_repeat(http, cache)
     coordinator.report_worker("home", "home-ordinary", ["standard"], idle=True)
-    if burst_fallback:
-        coordinator.report_host(make_host_report("away", rank=1))
-        coordinator.report_worker("away", "away-ordinary", ["high", "standard"])
     coordinator.report_worker("away", "away-check", ["standard"], kind="check", host_workers=16)
+    batch = await submit_as(http, "edit", "repeat")
+    key = batch, input_key("edit")
+    first_ready = coordinator.holds.checks[key].at
+    assert first_ready is not None and coordinator.check_routes[key].ordinary_bypass("home")
     peer = UUID(await submit(http, ["edit"], probe="false"))
     async with coordinator.engine.begin() as conn:
         await conn.execute(records.actions.update().where(records.action_batch == peer).values(tier="high"))
     blocking = await coordinator.claim(["high"], "blocking-peer")
     assert blocking is not None and blocking.batch_id == peer
-    now = coordinator.clock()
-    coordinator.clock = lambda: now
-    batch = await submit_as(http, "edit", "repeat", priority=2)
-    key = batch, input_key("edit")
-    first_ready = coordinator.holds.checks[key].at
-    assert first_ready is not None and coordinator.check_routes[key].ordinary_bypass("home")
-    return batch, peer, first_ready
-
-
-async def _expire_repeat_peer(coordinator: Coordinator, peer: UUID, first_ready: datetime) -> None:
-    expiry = first_ready + timedelta(microseconds=1)
     async with coordinator.engine.begin() as conn:
-        await conn.execute(records.leases.update().where(records.lease_batch == peer).values(expires_at=expiry))
-    coordinator.clock = lambda: expiry
+        now = await conn.scalar(sa.select(sa.func.now()))
+        assert now is not None
+        await conn.execute(records.leases.update().where(records.lease_batch == peer).values(expires_at=now))
+    assert now > first_ready
+    assert coordinator.holds.checks[key].at == first_ready
+    coordinator.clock = lambda: now
 
-
-async def test_pull_of_a_repeat_newly_unblocked_by_expiry_uses_fleet_routing(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
-) -> None:
-    batch, peer, first_ready = await _repeat_with_a_live_peer(http, coordinator, cache)
-    await _expire_repeat_peer(coordinator, peer, first_ready)
     picked = await claim(http, worker="away", host=asdict(make_host_report("away")))
     assert picked is not None and picked["batch_id"] == str(batch)
 
 
-async def test_count_wakes_an_away_worker_when_the_published_repeat_is_unblocked(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+@pytest.mark.parametrize(
+    ("cancelled", "saver_busy"),
+    [(1, False), (3, False), (1, True)],
+    ids=["line-shrinks", "all-demand-cancelled", "saver-takes-build"],
+)
+async def test_counted_ordinary_saver_repeat_does_not_deduct_other_builds(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, cancelled: int, saver_busy: bool,
 ) -> None:
-    batch, peer, first_ready = await _repeat_with_a_live_peer(http, coordinator, cache)
-    away = asyncio.create_task(claim(http, worker="away", host=asdict(make_host_report("away")), wait_s=10))
-    try:
-        await wait_until(lambda: any(w.worker == "away" for w in coordinator.claim_waiters), 2)
-        waiter = next(w for w in coordinator.claim_waiters if w.worker == "away")
-        await _expire_repeat_peer(coordinator, peer, first_ready)
-        assert coordinator.holds.checks[batch, input_key("edit")].at == first_ready
-        await coordinator.queue()
-        assert waiter.wake.done()
-        picked = await asyncio.wait_for(away, 1)
-        assert picked is not None and picked["batch_id"] == str(batch)
-        assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
-        await coordinator.queue()
-        assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
-    finally:
-        away.cancel()
-        await asyncio.gather(away, return_exceptions=True)
-
-
-@pytest.mark.parametrize("shrinks", [True, False], ids=["shrinks", "unchanged"])
-async def test_count_refreshes_an_ordinary_saver_hold_after_installing_the_packing_line(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, shrinks: bool,
-) -> None:
-    coordinator.settings.warm_workers = 1
+    coordinator.settings.warm_workers = 2
     await save_repeat(http, cache)
     now = coordinator.clock()
     coordinator.clock = lambda: now
-    coordinator.report_host(make_host_report("home", rank=1))
-    coordinator.report_worker("home", "home-ordinary", ["high", "standard"], idle=True)
-    coordinator.report_worker("warm", "warm-check", ["standard"], kind="check", host_workers=16, draining=True)
-    other = UUID(await submit(http, ["one", "two"], probe="false"))
-    async with coordinator.engine.begin() as conn:
-        await conn.execute(records.actions.update().where(records.action_batch == other).values(tier="high"))
+    saver = make_host_report("home", rank=1)
+    warm = make_host_report("warm")
+    coordinator.report_worker("home", "home-ordinary", ["high", "standard"], idle=True, host_report=saver)
+    coordinator.report_worker("home", "home-check", ["standard"], kind="check", host_workers=16, draining=True)
+    for worker in ("warm-ordinary", "warm-other"):
+        coordinator.report_worker("warm", worker, ["standard"], idle=True, host_report=warm)
+    other = [UUID(await submit(http, [name], probe="false")) for name in ("one", "two", "three")]
+    high = None
+    if saver_busy:
+        high = UUID(await submit(http, ["high-job"], probe="false"))
+        async with coordinator.engine.begin() as conn:
+            await conn.execute(records.actions.update().where(records.action_batch == high).values(tier="high"))
     await coordinator.queue()
-    assert coordinator.ready_builds == 2
-    if shrinks:
-        assert await coordinator.cancel(other) == "cancelled"
-        assert coordinator.ready_builds == 2
-
-    warm = asyncio.create_task(claim(http, worker="warm", host=asdict(make_host_report("warm")), wait_s=10))
-    try:
-        await wait_until(lambda: any(w.worker == "warm" for w in coordinator.claim_waiters), 2)
-        waiter = next(w for w in coordinator.claim_waiters if w.worker == "warm")
-        batch = await submit_as(http, "edit", "repeat")
-        key = batch, input_key("edit")
-        route = coordinator.check_routes[key]
-        assert route.ordinary_bypass("home")
-        assert route.until is not None and route.until > now
-        coordinator.check_timers[key].cancel()
-        assert not waiter.wake.done()
-
-        await coordinator.queue()
-        if shrinks:
-            assert coordinator.ready_builds == 0
-            assert waiter.wake.done()
-            wake = waiter.wake.result()
-            assert wake is not None and wake.check is not None and wake.check.key == key
-            picked = await asyncio.wait_for(warm, 1)
-            assert picked is not None and picked["batch_id"] == str(batch)
-            assert coordinator.ready_builds == coordinator.claimable["standard"] == 0
-            await coordinator.queue()
-            assert coordinator.ready_builds == coordinator.claimable["standard"] == 0
-        else:
-            assert coordinator.ready_builds == 2
-            assert coordinator.check_routes[key] == route
-            assert not waiter.wake.done()
-    finally:
-        warm.cancel()
-        await asyncio.gather(warm, return_exceptions=True)
-
-
-@pytest.mark.parametrize("snapshot", ["before_cursor_execute", "after_cursor_execute"])
-async def test_count_settles_an_unblocked_repeat_granted_during_its_read(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, snapshot: str,
-) -> None:
-    batch, peer, first_ready = await _repeat_with_a_live_peer(http, coordinator, cache)
-    await submit(http, ["other"], probe="false")
-    await _expire_repeat_peer(coordinator, peer, first_ready)
-
-    async def grant(_connection: asyncpg.Connection) -> None:
-        picked = await claim(http, worker="away", host=asdict(make_host_report("away")))
-        assert picked is not None and picked["batch_id"] == str(batch)
-
-    def count_boundary(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
-        if context.compiled.statement is sql.COUNT_UNFINISHED:
-            conn.connection.dbapi_connection.run_async(grant)
-
-    with sql_listener(coordinator.engine.sync_engine, snapshot, count_boundary):
-        counts = (await coordinator.queue()).counts
-    assert counts.ready_standard == (1 if snapshot == "before_cursor_execute" else 2)
-    assert coordinator.claimable["standard"] == coordinator.ready_builds == 1
+    assert coordinator.ready_builds == 3 + int(saver_busy)
+    batch = await submit_as(http, "edit", "repeat", priority=2)
+    key = batch, input_key("edit")
+    assert coordinator.check_routes[key].ordinary_bypass("home")
+    for batch_id in other[:cancelled]:
+        assert await coordinator.cancel(batch_id) == "cancelled"
     await coordinator.queue()
-    assert coordinator.claimable["standard"] == coordinator.ready_builds == 1
+    remaining = len(other) - cancelled
+    assert coordinator.claimable["standard"] == remaining
+    assert coordinator.ready_builds == remaining + int(saver_busy)
+    assert coordinator.check_routes[key].ordinary_bypass("home")
 
-
-@pytest.mark.parametrize("count", ["queue", "scale"])
-async def test_count_keeps_an_unblocked_repeat_out_of_the_fleet_when_a_burst_host_is_preferred(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, count: str,
-) -> None:
-    batch, peer, first_ready = await _repeat_with_a_live_peer(http, coordinator, cache, burst_fallback=True)
-    await _expire_repeat_peer(coordinator, peer, first_ready)
-    if count == "queue":
-        await coordinator.queue()
+    if high is not None:
+        busy = await claim(http, "high", "home-ordinary", host=asdict(saver))
+        assert busy is not None and busy["batch_id"] == str(high)
+        assert coordinator.ready_high == 0
+        assert not coordinator.check_routes[key].ordinary_bypass("home")
+        picked = await claim(http, worker="warm-ordinary", host=asdict(warm))
     else:
-        await coordinator.scale()
-    assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
-    picked = await claim(
-        http, "high", "away-ordinary", host={"id": "away", "rank": 1}, also_claim=["standard"],
-    )
+        assert "home" not in coordinator._kept_hosts(1, "standard")
+        picked = await claim(http, "high", "home-ordinary", host=asdict(saver), also_claim=["standard"])
     assert picked is not None and picked["batch_id"] == str(batch)
-    assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == remaining
     await coordinator.queue()
-    assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == remaining
 
 
 async def test_ordinary_saver_holds_do_not_keep_a_burst_tail(
@@ -2627,6 +2547,38 @@ async def test_ordinary_saver_holds_do_not_keep_a_burst_tail(
     assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
     await coordinator.queue()
     assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
+
+
+async def test_a_requeued_ordinary_saver_repeat_is_deducted_after_it_is_counted(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    await save_repeat(http, cache)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.report_worker("home", "home-ordinary", ["standard"], idle=True)
+    coordinator.report_worker("home", "home-check", ["standard"], kind="check", host_workers=16, draining=True)
+    batch = await submit_as(http, "edit", "repeat", priority=2)
+    await submit(http, ["other"], probe="false")
+    key = batch, input_key("edit")
+    assert coordinator.check_routes[key].ordinary_bypass("home")
+    await coordinator.queue()
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
+    coordinator.report_worker("home", "home-ordinary", ["standard"], draining=True)
+    first = await claim(http, worker="away-one", host=asdict(make_host_report("away")))
+    assert first is not None and first["batch_id"] == str(batch)
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
+    await coordinator.queue()
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
+
+    assert (await complete(http, first["attempt_token"], result("edit", "failed", "unavailable"))).is_success
+    await coordinator.released()
+    await coordinator.queue()
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == 2
+    second = await claim(http, worker="away-two", host=asdict(make_host_report("away")))
+    assert second is not None and second["batch_id"] == str(batch)
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
+    await coordinator.queue()
+    assert coordinator.ready_builds == coordinator.claimable["standard"] == 1
 
 
 @pytest.mark.parametrize("hint_only", [False, True])

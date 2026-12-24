@@ -46,13 +46,6 @@ class CheckRouting:
     def ordinary_bypass(self, host: str | None) -> bool:
         return host in self.hosts and self.ordinary_hold
 
-    @property
-    def ordinary_saver_hold(self) -> bool:
-        return (
-            self.saver is not None and self.ordinary_bypass(self.saver)
-            and not self.publication and self.released is None and self.refusing_host != self.saver
-        )
-
     def dispatch(self, host: str | None) -> str | None:
         if host is None:
             return None
@@ -168,7 +161,11 @@ class Holds:
     def _track_ordinary_check(self, check: ReadyCheck, route: CheckRouting) -> None:
         if (held := self.ordinary_checks.get(check.key)) is not None and held[0] != check.at:
             del self.ordinary_checks[check.key]
-        if check.at is not None and route.saver is not None and route.ordinary_saver_hold:
+        if (
+            check.at is not None and route.saver is not None
+            and route.ordinary_hold and not route.publication and route.released is None
+            and route.refusing_host != route.saver
+        ):
             self.ordinary_checks[check.key] = (check.at, route.saver)
 
     def check_keys(self) -> set[tuple[UUID, str]]:

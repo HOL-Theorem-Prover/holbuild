@@ -564,11 +564,10 @@ def lease(fleet: Fleet) -> dict[str, SqlParameter]:
     return {"batch_id": fleet.fresh, "input_key": fleet.arrival.keys("running")[0]}
 
 
-def count_params(fleet: Fleet, outlined: list[UUID], *, held: bool = False) -> dict[str, SqlParameter]:
+def count_params(fleet: Fleet, outlined: list[UUID], *, held: bool = False) -> dict[str, list[UUID] | list[str] | list[bool]]:
     keys = fleet.arrival.keys("ready")[:2] if held else []
     return {
         "outlined": outlined, "check_batches": [fleet.fresh] * len(keys), "check_keys": keys, "held": [True] * len(keys),
-        "check_ready_at": [now()] * len(keys),
     }
 
 
@@ -1213,13 +1212,8 @@ async def test_completion_queries_probe_fresh_batches_by_key(coordinator: Coordi
             check_buffers(ended, 12_000)
             assert await conn.scalar(sa.select(r.batch_state).where(r.batch_id == finished)) == "done"
 
-            check_ready = now()
-            await conn.execute(
-                r.actions.update().where(r.action_batch == source, r.action_key == key(1)).values(ready_at=check_ready)
-            )
             counts: dict[str, SqlParameter] = {
                 "outlined": [], "check_batches": [source], "check_keys": [key(1)], "held": [True],
-                "check_ready_at": [check_ready],
             }
             active = await explain(conn, sql.COUNT_ACTIVE, counts, buffers=True)
             assert active.plan.rows_handled() <= 45_000, active

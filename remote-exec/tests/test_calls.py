@@ -2924,6 +2924,8 @@ async def test_direct_grant_cancels_wake_on_receiving_replica(
         listener = tasks.create_task(receiver.calls.listen())
         try:
             await notify_backend(receiver)
+            saver = make_host_report("saver")
+            receiver.report_worker(saver.id, "target", ["standard"], kind="check", host_report=saver)
             with (
                 receiver.calls.waiting(
                     make_host_report("saver"), "sibling", "ordinary", accept_edits=False, accept_goal_differences=False
@@ -2938,9 +2940,7 @@ async def test_direct_grant_cancels_wake_on_receiving_replica(
                 ExitStack() as target_stack,
             ):
                 target = target_stack.enter_context(
-                    receiver.calls.waiting(
-                        make_host_report("saver"), "target", "check", accept_edits=False, accept_goal_differences=False
-                    )
+                    receiver.calls.waiting(saver, "target", "check", accept_edits=False, accept_goal_differences=False)
                 )
                 call_id = await start_call(http, point.request("late-notify-grant"))
                 await asyncio.wait_for(target.future, timeout=2)
