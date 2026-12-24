@@ -44,7 +44,8 @@ local
                plan_deps : string option, delta : string option, load_index : string option, write_cone : bool}
   type request = {target : string, source : run_source, control_fd : int option, late : string list,
                   tool_cache : string option, scratch : string list, session_checkpoints : string option,
-                  checkpoint_target : bool, first_changed : int option, flags : string list, edit_base : string option}
+                  checkpoint_target : bool, failed_prefix_only : bool, first_changed : int option, flags : string list,
+                  edit_base : string option}
 
   fun required name value =
     case value of SOME text => text | NONE => raise Options.Error ("run-theory requires " ^ name)
@@ -69,6 +70,7 @@ local
       val tool_cache = ref NONE
       val scratch = ref []
       val checkpoint_target = ref false
+      val failed_prefix_only = ref false
       val session_checkpoints = ref NONE
       val first_changed = ref NONE
       val edit_base = ref NONE
@@ -101,6 +103,7 @@ local
               (first_changed := SOME (Wire.parse_fd name text); flags))
           | ("--edit-base-sha", _) => path name (fn text => (edit_base := SOME text; flags))
           | ("--checkpoint-target", NONE) => (checkpoint_target := true; Options.Consume flags)
+          | ("--failed-prefix-only", NONE) => (failed_prefix_only := true; Options.Consume flags)
           | ("--generated-inputs", NONE) => (HolbuildSourceIndex.take_generated_inputs (); Options.Consume flags)
           | ("--force", SOME "theory") => Options.Consume (raw :: flags)
           | ("--allow-cache-timeout-discrepancy", NONE) => Options.Consume (raw :: flags)
@@ -110,6 +113,15 @@ local
         if !checkpoint_target andalso List.exists (fn flag =>
           flag = "--check-only" orelse flag = "--skip-checkpoints" orelse flag = "--no-checkpoint-saves") flags
         then raise Options.Error "--checkpoint-target requires checkpoint saves for a build"
+        else ()
+      val _ =
+        if not (!failed_prefix_only) then ()
+        else if not (isSome (!session_checkpoints)) then
+          raise Options.Error "--failed-prefix-only requires --session-checkpoints"
+        else if !checkpoint_target orelse List.exists (fn flag =>
+          flag = "--probes-may-follow" orelse flag = "--skip-checkpoints" orelse flag = "--no-checkpoint-saves" orelse
+          flag = "--scan-failures") flags
+        then raise Options.Error "--failed-prefix-only cannot be combined with --checkpoint-target, --probes-may-follow, --skip-checkpoints, --no-checkpoint-saves or --scan-failures"
         else ()
       val _ =
         if null (!late) orelse isSome (!control_fd) then ()
@@ -169,7 +181,16 @@ local
           else raise Options.Error ("invalid --scratch-input " ^ HolbuildHash.quote path)
         end
       val scratch = map scratch_path (rev (!scratch))
+      val _ =
+        case descriptor of
+            SOME {policy, ...} =>
+              if !failed_prefix_only andalso
+                 (Proof.probe_points_enabled policy orelse not (Proof.checkpoint_saves_enabled policy))
+              then raise Options.Error "--failed-prefix-only cannot be used with a descriptor that marks probe points or disables checkpoint saves"
+              else ()
+          | NONE => ()
       val checkpoint_target =
+        not (!failed_prefix_only) andalso
         case descriptor of
             SOME {policy, ...} =>
               Proof.checkpoint_target_enabled policy orelse Proof.probe_points_enabled policy
@@ -179,7 +200,7 @@ local
       {target = target, source = source, control_fd = !control_fd, late = rev (!late),
        tool_cache = Option.map HolbuildProject.absolute_from_cwd (!tool_cache), scratch = scratch,
        session_checkpoints = Option.map HolbuildProject.absolute_from_cwd (!session_checkpoints),
-       checkpoint_target = checkpoint_target,
+       checkpoint_target = checkpoint_target, failed_prefix_only = !failed_prefix_only,
        first_changed = !first_changed, flags = flags, edit_base = edit_base}
     end
 
@@ -420,11 +441,15 @@ local
     if session then (if marked then NONE else SOME "session-edit")
     else SOME ("run-theory:" ^ root)
 
-  fun record_checked {checkpoint_cache, checkout, identity, action, tc, start, carry_previous, source,
+  fun descriptor_policy (request : request) descriptor =
+    let val policy = Descriptor.policy descriptor
+    in if #failed_prefix_only request then Proof.without_checkpoint_target policy else policy end
+
+  fun record_checked send (request : request) {checkpoint_cache, checkout, identity, action, tc, start, carry_previous, source,
                       declaration_ends, theorem_checkpoints, heap_key, policy, parents_match, deps_output_key}
       {publishable, context_paths, resumed, declaration_path, handles, continuations, resume_before,
        prefix_complete, source_hash, saves_before_contexts = _} =
-    if not publishable then ()
+    if not publishable orelse (#failed_prefix_only request andalso null continuations) then ()
     else
       let
         val store = Storage.share_store checkpoint_cache
@@ -434,7 +459,7 @@ local
           {action = action, deps_output_key = deps_output_key, handles = handles, continuations = continuations}
         val parents = Checked.recorded_parents evidence points
       in
-        if parents_match parents then
+        if parents_match parents andalso
           Checked.with_slot checkpoint_cache checkout identity (fn slot =>
             Checked.write slot
               {generation = Actions.run_stamp start, carry_previous = carry_previous,
@@ -445,6 +470,8 @@ local
                theorem_checkpoints = theorem_checkpoints, evidence = evidence, points = points,
                deps_output_key = deps_output_key, heap_key = heap_key, timeouts = Proof.proof_timeouts policy,
                preload_family = NONE})
+           andalso #failed_prefix_only request
+        then send "failed_prefix_saved" [Status.json_string_field "source_sha256" source_hash]
         else ()
       end
       handle e as IO.Io _ => Base.warn ("could not retain checked states: " ^ General.exnMessage e)
@@ -490,7 +517,7 @@ local
     let
       val {input_key, package, logical, relative_path, source_file, outputs, ...} = action
       val edit_base = #edit_base request
-      val policy = Descriptor.policy descriptor
+      val policy = descriptor_policy request descriptor
       val offset = getOpt (#first_changed request, size source)
       val _ = if offset <= size source then () else raise Options.Error "--first-changed-byte exceeds script size"
       val warm = case view of SavedCone _ => true | RestoredCone _ => false
@@ -627,7 +654,7 @@ local
             tc policy checkpoint_root action source
           val declaration_ends = map #2 (#spans (#declarations checkpoints))
           val theorem_checkpoints = #theorem_checkpoints checkpoints
-          val record = record_checked
+          val record = record_checked send request
             {checkpoint_cache = checkpoint_cache, checkout = checkout, identity = identity, action = action, tc = tc,
              start = start, carry_previous = true, source = source,
              declaration_ends = declaration_ends, theorem_checkpoints = theorem_checkpoints,
@@ -1087,7 +1114,7 @@ local
         then SOME (Descriptor.plan_load_index 1 {root = root, holdir = discovery_holdir} plan)
         else NONE
       val _ = Option.app (fn expected =>
-        if Descriptor.run_contract (Descriptor.policy expected) = Descriptor.run_contract policy andalso
+        if Descriptor.run_contract (descriptor_policy request expected) = Descriptor.run_contract policy andalso
            #deps_key (Descriptor.action expected) = Proof.dependency_input_context_key toolchain_key plan keys node andalso
            Option.map #key load_index = SOME (Descriptor.load_index_key expected)
         then Descriptor.validate expected tc (Plan.source_hash plan node)
@@ -1350,7 +1377,7 @@ local
                  | HolbuildFileLock.Error msg => Base.warn msg
           fun record evidence =
             Option.app (fn deps_key =>
-              record_checked
+              record_checked send request
                 {checkpoint_cache = checkpoint_cache, checkout = checkout, identity = identity,
                  action = action, tc = tc, start = start, carry_previous = not replay, source = source,
                  declaration_ends = declaration_ends, theorem_checkpoints = #theorem_checkpoints checkpoints,

@@ -32,6 +32,7 @@ structure Group = HolbuildProcessGroup
 structure Diagnostics = HolbuildBuildExecWorkerDiagnostics
 structure Path = OS.Path
 structure P = Posix.Process
+structure FS = Posix.FileSys
 
 datatype fallback = Cone | State | Replay
 datatype ending = Completed | Cancelled | Interrupted | Limit | MemoryRefused | Unavailable of string | Failed of string | Stale | Refused of string
@@ -70,39 +71,87 @@ fun phase name start finish =
 fun require_running stop =
   case stop () of NONE => () | SOME ending => raise Ended ending
 
+fun module_identity stat path =
+  let val st = stat path
+  in
+    if FS.ST.isReg st then
+      SOME (SysWord.toString (FS.devToWord (FS.ST.dev st)) ^ ":" ^
+            SysWord.toString (FS.inoToWord (FS.ST.ino st)))
+    else NONE
+  end
+  handle OS.SysErr _ => NONE
+
 fun materialize stop remote dir chain (request : Request.t) =
   let
     val cache = HolbuildCache.cache_root ()
     val files = Path.concat (dir, "files")
-    fun fetch destination sha =
+    fun destination name = Path.concat (files, name)
+    fun fetch path sha =
       let
         val _ = require_running stop
         val source = HolbuildCache.blob_path cache sha
       in
         case remote of
-            SOME remote => Inputs.restore_spec_blob remote {hash = sha, dst = destination}
+            SOME remote => Inputs.copy_call_blob remote {hash = sha, dst = path}
           | NONE =>
               if not (Storage.file_exists source) then raise Ended (Failed ("the cache has no blob " ^ sha))
               else if HolbuildFileUtil.checked_regular_sha256 (fn () => require_running stop)
-                {source = source, copy_to = SOME destination} = sha
+                {source = source, copy_to = SOME path} = sha
               then () else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt"))
       end
-    fun put {input, name} =
+    fun copy name sha =
       let
-        val sha = HolbuildRunInputs.resolve (fn () => require_running stop) remote input
-        val destination = Path.concat (files, name)
-        val mode = Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr]
-        val fd = Posix.FileSys.createf (destination, Posix.FileSys.O_WRONLY, Posix.FileSys.O.excl, mode)
+        val mode = FS.S.flags [FS.S.irusr, FS.S.iwusr]
+        val fd = FS.createf (destination name, FS.O_WRONLY, FS.O.excl, mode)
       in
         Posix.IO.close fd;
-        fetch destination sha
+        fetch (destination name) sha
       end
+    fun resolve {input, name} =
+      (name, HolbuildRunInputs.resolve (fn () => require_running stop) remote input)
+    fun link name sha =
+      let
+        val blob = Path.mkAbsolute
+          {path = HolbuildCache.blob_path cache sha, relativeTo = OS.FileSys.getDir ()}
+        val path = destination name
+        val read_only = FS.S.flags [FS.S.irusr, FS.S.irgrp, FS.S.iroth]
+        fun stage_link () =
+          FS.link {old = blob, new = path}
+          handle e as OS.SysErr (_, SOME err) =>
+            if err = Posix.Error.xdev then FS.symlink {old = blob, new = path} else raise e
+      in
+        Option.map (fn id =>
+          (FS.chmod (blob, read_only); HolbuildCache.touch blob;
+           stage_link (); id))
+          (module_identity FS.lstat blob)
+      end
+      handle OS.SysErr _ => NONE
+    fun stage input =
+      let
+        val (name, sha) = resolve input
+        val id = if isSome remote then link name sha else NONE
+      in
+        if isSome id then () else copy name sha;
+        (name, sha, id)
+      end
+    fun ready (name, _, NONE) = name
+      | ready (name, sha, SOME id) =
+          if module_identity FS.stat (destination name) = SOME id then
+            (HolbuildCacheRequestStats.local_hits HolbuildCacheRequestStats.Blob 1;
+             name ^ "\t" ^ id)
+          else
+            (Base.remove_file (destination name);
+             (copy name sha
+              handle Inputs.ActionFailed (Inputs.InputMissing _, _) =>
+                raise Ended (Unavailable ("call module left the cache: " ^ name)));
+             name)
+    val _ = OS.FileSys.mkDir files
+    val modules = map stage (#modules request)
+    val _ = List.app (fn input => let val (name, sha) = resolve input in copy name sha end) (#data request)
+    val _ = fetch (Path.concat (dir, "arguments")) (#arguments request)
+    val _ = Base.write_text (Path.concat (dir, "chain")) (String.concatWith "\n" (map String.toString chain))
   in
-    OS.FileSys.mkDir files;
-    List.app put (#modules request @ #data request);
-    fetch (Path.concat (dir, "arguments")) (#arguments request);
-    Base.write_text (Path.concat (dir, "chain")) (String.concatWith "\n" (map String.toString chain));
-    Base.write_text (Path.concat (dir, "modules")) (String.concatWith "\n" (map #name (#modules request)))
+    fn () => Base.write_text (Path.concat (dir, "modules")) (String.concatWith "\n" (map ready modules))
   end
 
 fun signal target sigval =
@@ -412,7 +461,7 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                 val cwd = if isSome replay then directory else call_dir
                 val argv = (if null env then [] else "env" :: env) @
                   HolbuildToolchain.theory_run_argv tc @ ["--noconfig", "--poly", file]
-                val _ = HolbuildToolchain.time_phase "call-inputs"
+                val ready_inputs = HolbuildToolchain.time_phase "call-inputs"
                   (fn () => materialize stop remote call_dir chain request)
                 val channel = listen_in call_dir
                 fun report_result restored ending =
@@ -423,6 +472,8 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                     | _ => report ending
                 fun launch lease admitted =
                   let
+                    val _ = ready_inputs ()
+                    val _ = require_running stop
                     val _ = HolbuildHolSharedCache.note_hol_start ()
                     fun launch_child run = with_child_tree call_dir lease (fn prefix => fn reap_writers =>
                       let
@@ -537,16 +588,21 @@ fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check
                 else deliver tag text
               end
         fun run_pinned (state : HolbuildSavedPoint.state, provenance, stores) =
-          (pinned "ok"; check ();
-           start (toolchain check) request stop (Option.map #remote fleet) (before_admit stores)
+          let
+            val _ = pinned "ok"
+            val _ = check ()
+            val tc = toolchain check
+            val _ = List.app HolbuildCache.touch stores
+          in
+            start tc request stop (Option.map #remote fleet) (before_admit stores)
              (send provenance) report report_error (fn dir => fn run =>
                (Option.app (fn _ => HolbuildActionSandbox.enable (dir, dir)) fleet;
                 run {directory = dir, env = [], chain = #chain state, replay = NONE, provenance = provenance,
-                     publish = fn () => []})))
+                     publish = fn () => []}))
+          end
       in
         (case fleet of
-             NONE => HolbuildSavedPoint.with_call_state check point
-                       (fn (state, provenance) => run_pinned (state, provenance, []))
+             NONE => HolbuildSavedPoint.with_call_state check point run_pinned
            | SOME {remote, attempt, ...} =>
                HolbuildSavedPoint.with_fleet_state check remote attempt point run_pinned)
         handle e => (if !pin_recorded then () else pinned "fail"; raise e)

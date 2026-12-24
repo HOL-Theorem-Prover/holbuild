@@ -32,6 +32,7 @@ class CheckRouting:
     until: datetime | None = None
     publication: bool = False
     released: SaverUnavailable | None = None
+    ordinary_hold: bool = False
 
     def offers(self, host: str | None, kind: WorkerKind) -> bool:
         if kind == "check":
@@ -39,7 +40,7 @@ class CheckRouting:
         return not self.hosts or host in self.hosts
 
     def ordinary_bypass(self, host: str | None) -> bool:
-        return host in self.hosts and (self.saver is None or self.publication)
+        return host in self.hosts and self.ordinary_hold
 
     def dispatch(self, host: str | None) -> str | None:
         if host is None:
@@ -74,7 +75,7 @@ class Holds:
 
     def route_check(
         self, check: ReadyCheck, host_tracker: HostTracker, saver: str | None,
-        first_hosts: Callable[[], frozenset[str]], now: datetime, tick: float, *, deps: str | None = None,
+        first_hosts: Callable[[str | None], frozenset[str]], now: datetime, tick: float, *, deps: str | None = None,
         include_pending: bool = False, memory_report: HostReport | None = None,
     ) -> CheckRouting:
         refused = self.refusing_hosts.get(check.key)
@@ -84,8 +85,10 @@ class Holds:
             saver, check.tier, now, include_pending=include_pending, memory_report=memory_report,
         )
         route = CheckRouting(saver, refused, unavailable)
-        if check.at is None or refused == saver:
+        if check.at is None:
             return route
+        if refused == saver:
+            return self._check_hold(check, first_hosts, now, route)
         until = max(
             (min(check.at + timedelta(seconds=publication_cap(key)), item.deadline_at)
              for key in (check.theory, deps) if key is not None
@@ -93,27 +96,27 @@ class Holds:
             default=None,
         )
         if until is not None and until > now:
-            return replace(route, hosts=frozenset({saver}), until=until, publication=True)
+            return replace(route, hosts=frozenset({saver}), until=until, publication=True, ordinary_hold=True)
         released = self.released_checks.get(check.key)
         if released is not None and released.at == check.at and (cause := released.causes.get(saver)) is not None:
-            return replace(route, released=cause)
-        if unavailable is not None:
-            return replace(route, released=unavailable)
+            route = replace(route, released=cause)
+        elif unavailable is not None:
+            route = replace(route, released=unavailable)
         return self._check_hold(check, first_hosts, now, route)
 
     @staticmethod
     def _check_hold(
-        check: ReadyCheck, first_hosts: Callable[[], frozenset[str]], now: datetime, route: CheckRouting,
+        check: ReadyCheck, first_hosts: Callable[[str | None], frozenset[str]], now: datetime, route: CheckRouting,
     ) -> CheckRouting:
         if check.at is None:
             return route
         until = check.at + timedelta(seconds=LOCALITY_HOLD_SECONDS)
         if until <= now:
             return route
-        hosts = first_hosts() if route.saver is None else frozenset({route.saver})
-        if not hosts:
-            return route
-        return replace(route, hosts=hosts, until=until)
+        if route.saver is not None and route.released is None and route.refusing_host != route.saver:
+            return replace(route, hosts=frozenset({route.saver}), until=until)
+        hosts = first_hosts(route.refusing_host)
+        return replace(route, hosts=hosts, until=until, ordinary_hold=True) if hosts else route
 
     def after_last_grant(self, check: ReadyCheck) -> bool:
         granted = self.last_grants.get(check.key)

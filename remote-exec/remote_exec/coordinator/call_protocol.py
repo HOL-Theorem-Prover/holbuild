@@ -529,8 +529,8 @@ class CallFinish(BaseModel):
     def validate_finish(self) -> "CallFinish":
         if self.saved and not self.replayed:
             raise ValueError("only a replay can save a state")
-        if self.detail is not None and self.outcome != "failed":
-            raise ValueError("only a failed call can carry a failure diagnostic")
+        if self.detail is not None and self.outcome not in {"failed", "unavailable"}:
+            raise ValueError("only failed and unavailable outcomes can carry a failure diagnostic")
         return self
 
 
