@@ -313,8 +313,12 @@ built_scratch_path=$(log_of built-scratch | sed -n 's/^recall scratch: //p')
 [[ -n $built_scratch_path && ! -e $built_scratch_path ]]
 require_no_grep '^preload_family=' "$tmpdir/worker-built-scratch/$checked_indexes"/checked-*/current
 
+cp "$project/src/RecallScript.sml" "$tmpdir/Recall.original"
+printf '\n(* Distinct action with the same dependencies. *)\n' >> "$project/src/RecallScript.sml"
 exec_action_client action-spec --upload --probes-may-follow RecallTheory > "$tmpdir/portable-shared.batch"
+mv "$tmpdir/Recall.original" "$project/src/RecallScript.sml"
 spec_portable_shared=$(action_field "$tmpdir/portable-shared.batch" marked:RecallTheory 4)
+[[ -n $spec_portable_shared ]]
 HOLBUILD_PROBE_LEASE=13cfab40-502a-420f-94b3-2ec92f91572a run_exec_action_worker portable-shared \
   "$tmpdir/worker-built-scratch" "$spec_portable_shared" "$tmpdir/cwd-built-scratch" --checkout kept --share-deps-heap
 expect_exec_action portable-shared 0 "status=built"
