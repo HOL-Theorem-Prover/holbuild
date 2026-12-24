@@ -325,14 +325,13 @@ fun action_checkpoints tc policy checkpoint_root action source_text =
   action_checkpoints_with NONE tc policy checkpoint_root action source_text
 
 (* Failed-prefix checkpoints can have descendants created by a successful resume. *)
-fun run_theory_action_checkpoints check_cancelled inputs_stand retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
-                                 tc root checkout checkpoint_root base_context resume (action : Base.theory_action) sources
-      {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, deps = _} =
+fun run_theory_action_checkpoints
+      (request as {checkpoints = {theorem_checkpoints, declaration_checkpoints, ...}, ...} : TheoryActions.theory_run)
+      (hooks as {retrying, ...} : TheoryActions.run_hooks)
+      ({resume, policy, early_failure} : TheoryActions.attempt) =
   let
     fun run_attempt resume failure policy =
-      TheoryActions.run_theory_action check_cancelled inputs_stand retrying observe_child observe_checked on_verdict failure speculative_log cache_allowed policy
-        tc root checkout checkpoint_root base_context resume action sources
-        boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
+      TheoryActions.run_theory_action request hooks {resume = resume, early_failure = failure, policy = policy}
     fun run resume retries_left =
       run_attempt resume early_failure policy
       handle Base.RetryInvalidCheckpoint =>
@@ -357,8 +356,15 @@ fun build_theory_action inputs_stand cache_allowed policy tc root checkout check
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints (fn () => ()) inputs_stand (fn () => ()) (fn _ => ()) NONE NONE NONE NONE cache_allowed policy tc root checkout checkpoint_root base_context NONE action
-        {original_source = source_text, script_source = source_text, completion_checkout = completion_checkout root} checkpoints
+      run_theory_action_checkpoints
+        {action = action, tc = tc, root = root, checkout = checkout, checkpoint_root = checkpoint_root,
+         base_context = base_context, cache_allowed = cache_allowed, speculative_log = NONE,
+         sources = {original_source = source_text, script_source = source_text, completion_checkout = completion_checkout root},
+         checkpoints = checkpoints}
+        {check_cancelled = #check_cancelled TheoryActions.no_hooks, inputs_stand = inputs_stand,
+         retrying = #retrying TheoryActions.no_hooks, observe_child = #observe_child TheoryActions.no_hooks,
+         observe_checked = NONE, on_verdict = NONE}
+        {resume = NONE, policy = policy, early_failure = NONE}
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
     generated_metadata
