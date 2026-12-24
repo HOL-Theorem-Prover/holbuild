@@ -325,7 +325,7 @@ fun create_schedule is_settled dat_hash_cache status (options : ProofSetup.build
   let
     val root = Base.project_artifact_root project
     val pipelining = LocalBuild.pipeline_enabled options
-    val context_tactics = pipelining andalso LocalBuild.has_context_tactics tc
+    val context_tactics = pipelining andalso HolbuildToolchain.has_context_tactics tc
     val key_index = HolbuildBuildPlan.build_key_index (Vector.foldr op:: [] nodes)
     fun node_id node = HolbuildBuildPlan.indexed_key_id key_index (HolbuildBuildPlan.key node)
     fun node id = Vector.sub (nodes, id)
@@ -482,8 +482,9 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
         val {view, load, clean} =
           if null late then {view = outlines, load = NONE, clean = fn () => ()} else load_ahead run outlines late
         fun build () =
+          (if #use_cache options then LocalBuild.write_proof_runtime_module tc else ();
           build_speculative {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE} options tc project
-            base_context plan keys toolchain_key run_dir view (Int.toString gen) (publish_theory_outline run) load (node id)
+            base_context plan keys toolchain_key run_dir view (Int.toString gen) (publish_theory_outline run) load (node id))
         val outcome =
           (if not (is_cold id) then Schedule.NotCold
            else

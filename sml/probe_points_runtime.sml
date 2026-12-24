@@ -51,7 +51,22 @@ val _ =
      end handle _ => ())
   else ();
 
-structure HolbuildProbePoints =
+structure HolbuildProbeContext =
+struct
+  val guard : unit -> unit -> bool =
+    Option.getOpt (HolbuildProbeContextInit.holbuild_take (), fn () => fn () => false)
+end;
+
+structure HolbuildProbeContextInit = struct end;
+
+(* A functor since a loaded Poly/ML module may hold no mutable state: see
+   exec/proof_runtime_module.sml. *)
+functor HolbuildProbePointsOf
+  (structure HolbuildCheckpointSaveRuntime : sig
+     val file_exists : string -> bool
+     val ok_path : string -> string
+     val write_text_atomically : string -> string -> unit
+   end) =
 struct
 
 type config = {points_dir : string, generations_dir : string, family : string, scan_family : string, scan_started : string,
@@ -138,7 +153,7 @@ local
   fun holbuild_parent_rows () = ()
   fun holbuild_current () = ()
   fun holbuild_captured () = ()
-  val context_guard = Option.getOpt (HolbuildProbeContextInit.holbuild_take (), fn () => fn () => false)
+  val context_guard = HolbuildProbeContext.guard
   val abort_parents : (string list * (unit -> bool)) option ref = ref NONE
 
   fun clear_abort_after f =
@@ -748,6 +763,4 @@ val hole_hook : ((int * int) * Abbrev.goal -> unit) ref = ref (fn _ => ())
 
 fun hole span (tactic : Tactical.tactic) : Tactical.tactic = fn g => (!hole_hook (span, g); tactic g)
 
-end
-
-structure HolbuildProbeContextInit = struct end;
+end;

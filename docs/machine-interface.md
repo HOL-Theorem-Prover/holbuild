@@ -258,6 +258,10 @@ write nothing, and the exit status is still 0. A key means the same module on ev
 machine with exactly the same HOL at the same path, so you can copy the files between
 them.
 
+The command also stores holbuild's own proof code as a module if the cache has none
+yet, even with an empty list. Without it, each run that starts from saved dependencies
+first compiles that code, which takes about a second. No event names this module.
+
 ## Probe points
 
 `build --probes-may-follow` marks the targets, for a program that wants to try tactics

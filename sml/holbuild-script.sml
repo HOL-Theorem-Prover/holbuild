@@ -160,6 +160,7 @@ use "sml/plan/theory_spans.sml";
 use "sml/cache/cache.sml";
 use "sml/plan/tactic_timeout_policy.sml";
 use "sml/exec/build_exec_base.sml";
+use "sml/exec/proof_runtime_module.sml";
 use "sml/exec/build_exec_checkpoint_storage.sml";
 use "sml/exec/build_exec_theory_cache.sml";
 use "sml/exec/build_exec_proof_setup.sml";

@@ -203,6 +203,17 @@ Modules depend on the host's base saved state, so they stay outside portable
 theory artifacts and action keys; cache GC and remote-worker byte limits
 account for them separately.
 
+The store also keeps the proof runtime compiled, as one module per toolchain
+and version of the runtime's sources (`sml/exec/proof_runtime_module.sml`). A
+script run from a deps heap loads it instead of compiling the runtime, and
+compiles the sources if it's missing or doesn't load. The module holds the
+runtime as functors, which the script applies to the heap's own
+`HolbuildRuntime` and `HolbuildCheckpointSaveRuntime`: a checkpoint save copies
+the state a process took from a module, and code running at that moment would
+keep writing to the original. A local build writes the module before its first
+theory child, `call` before it admits a replay, `write-modules` before the
+listed theories, and a remote worker in the writer below.
+
 On a remote worker an action only reads the store, so that no action can
 plant a module another one loads. After a theory action's result, built
 or failed, the worker first fetches from the remote cache the missing

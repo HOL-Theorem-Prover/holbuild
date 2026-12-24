@@ -235,7 +235,7 @@ struct
              {git, load_index_key, plan_deps_key, keys, targets} =
     let
       val root = Base.project_artifact_root project
-      val pipeline = LocalBuild.pipeline_enabled options andalso LocalBuild.has_context_tactics tc
+      val pipeline = LocalBuild.pipeline_enabled options andalso HolbuildToolchain.has_context_tactics tc
       val targets = Binaryset.addList (Binaryset.empty String.compare, targets)
       val policy_of = Actions.checkpoint_policy_for_node options project
       val digest = Proof.dependency_input_digest_for_chunks theory_key

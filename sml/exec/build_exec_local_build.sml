@@ -343,6 +343,11 @@ fun run_theory_action_checkpoints check_cancelled retrying observe_child observe
     run resume (length theorem_checkpoints + length declaration_checkpoints + 1)
   end
 
+(* Before a local build's child: writing the module costs about what the
+   child then saves, and later children load it too. *)
+fun write_proof_runtime_module tc =
+  HolbuildProofRuntimeModule.write_if_missing tc (Time.+ (Time.now (), Time.fromSeconds 60))
+
 fun build_theory_action cache_allowed policy tc root checkout checkpoint_root base_context (action : Base.theory_action) =
   let
     val source_text = Base.read_text (#source_file action)
@@ -578,6 +583,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
        build_theory_action cache_allowed policy tc root (#root project) checkpoint_root base_context action
        before Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE))
       handle e => (Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE); raise e)
+    val _ = if cache_allowed then write_proof_runtime_module tc else ()
     val deps_loaded = Checkpoints.deps_loaded_path (TheoryActions.action_checkpoint_base checkpoint_root action) (#deps_key action)
     val prior = file_stamp deps_loaded
     (* Also after a failure: a stored heap HOL couldn't resume from was
@@ -1280,12 +1286,6 @@ fun pipelinable_machine_theory policy plan node =
   (not (ProofSetup.theorem_saves_enabled policy) orelse
    not (ProofSetup.checkpoint_target_enabled policy)) andalso
   pipeline_compatible policy plan node
-
-(* Deferred proofs run in the context their goal was stated in, which needs
-   the context-taking tactics of TC's HOL. *)
-fun has_context_tactics (tc : HolbuildToolchain.t) =
-  String.isSubstring "val TAC_PROOF_in" (Base.read_text (OS.Path.concat(#holdir tc, "src/1/Tactical.sig")))
-  handle IO.Io _ => false
 
 fun outline_skip_path root = OS.Path.concat(root, ".holbuild/plan/outline-skip")
 

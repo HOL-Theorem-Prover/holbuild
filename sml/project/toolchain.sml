@@ -16,6 +16,7 @@ structure HolbuildToolchain : sig
   val cleanup_active_children: unit -> unit
   val command: string list -> string
   val file_hash: string -> string
+  val has_context_tactics: t -> bool
   val hash_chunks: string list -> string
   val hash_text: string -> string
   val hol : t -> string
@@ -464,6 +465,12 @@ fun sml_string s =
       | #"\n" => "\\n"
       | #"\t" => "\\t"
       | c => str c) s ^ "\""
+
+(* Deferred proofs run in the context their goal was stated in, which needs
+   the context-taking tactics of TC's HOL. *)
+fun has_context_tactics (tc : t) =
+  String.isSubstring "val TAC_PROOF_in" (HolbuildFileUtil.read_text (Path.concat(#holdir tc, "src/1/Tactical.sig")))
+  handle IO.Io _ => false
 
 fun sml_list values = "[" ^ String.concatWith ", " (map sml_string values) ^ "]"
 
