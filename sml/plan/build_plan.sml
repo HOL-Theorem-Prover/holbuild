@@ -42,6 +42,7 @@ structure HolbuildBuildPlan : sig
   val canonical_fields: string list -> string
   val canonical_list: string -> string list -> string list
   val changed_input: t -> string option
+  val declares_source: string -> bool
   val default_source_name: string -> string -> string
   val dependencies: t -> node -> HolbuildDependencies.t
   val dependency_cache_path: HolbuildSourceIndex.source -> string
@@ -388,20 +389,18 @@ fun dependencies plan node = deps_of (analysis_state plan) node
 fun source_hash plan node = source_hash_of (analysis_state plan) node
 fun dependency_graph ({dependency_graph, ...} : t) = dependency_graph
 
-(* The extra outputs of NODE that discovery would find as SML sources (.sml
-   or .sig): not in a directory or file it skips, such as a dot-directory. *)
+(* Whether discovery would find an extra output as an SML source (.sml or
+   .sig): not in a directory or file it skips, such as a dot-directory. *)
+fun declares_source declaration =
+  case rev (path_components declaration) of
+      name :: dirs =>
+        (path_has_suffix ".sml" name orelse path_has_suffix ".sig" name) andalso
+        not (String.isPrefix "." name) andalso
+        not (List.exists HolbuildSourceIndex.skip_dir dirs)
+    | [] => false
+
 fun generated_sources plan node =
-  let
-    fun discoverable declaration =
-      case rev (path_components declaration) of
-          name :: dirs =>
-            (path_has_suffix ".sml" name orelse path_has_suffix ".sig" name) andalso
-            not (String.isPrefix "." name) andalso
-            not (List.exists HolbuildSourceIndex.skip_dir dirs)
-        | [] => false
-  in
-    map (extra_output_path node) (List.filter discoverable (#extra_outputs (dependencies plan node)))
-  end
+  map (extra_output_path node) (List.filter declares_source (#extra_outputs (dependencies plan node)))
 
 (* The selected theories that write SML sources discovery finds.  Until such
    a theory runs, its sources are missing or may be stale, so the plan cannot

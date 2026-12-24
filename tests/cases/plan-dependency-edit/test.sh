@@ -522,10 +522,15 @@ def older_plan():
 
 
 def unread_generator():
-    p = Project("unread-generator", {"src/GenScript.sml": script("Gen", body=extra("holbuild_extra_outputs", "GenML.sml")),
-                                     TOP: script("Top", ["Middle", "Gen"])}).start()
-    p.same({SIDE: script("Side", body="(* content *)\n")})
-    p.refused({SIDE: script("Side", body="val _ = GenML.n;\n")})
+    # Discovery skips a dot directory, unless a manifest lists it.
+    listed = {"holproject.toml": FILES["holproject.toml"].replace('members = ["src"', 'members = ["src", "src/.emit"'),
+              "src/.emit/note": ""}
+    for name, written, files, answer in (("found", "GenML.sml", {}, Project.refused), ("listed", ".emit/GenML.sml", listed, Project.refused),
+                                         ("skipped", ".emit/GenML.sml", {}, Project.same)):
+        p = Project(f"unread-{name}", {"src/GenScript.sml": script("Gen", body=extra("holbuild_extra_outputs", written)),
+                                       TOP: script("Top", ["Middle", "Gen"]), **files}).start()
+        p.same({SIDE: script("Side", body="(* content *)\n")})
+        answer(p, {SIDE: script("Side", ["Left"])})
 
 
 def usage():
