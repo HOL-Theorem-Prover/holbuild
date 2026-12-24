@@ -271,7 +271,7 @@ fun run () =
     fun run_entry () =
       case replay of
           SOME script => run_replay script
-        | NONE => (load_state false; send_frame "hello" ""; invoke "."; finish "done" "")
+        | NONE => (load_state false; send_frame "hello" ""; invoke (OS.FileSys.getDir ()); finish "done" "")
 
   in
     (run_entry ()

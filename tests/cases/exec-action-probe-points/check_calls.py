@@ -429,25 +429,27 @@ def check_large_input_copy(
 
 def check_module_staging(
     worker: CallCoordinator, worker_args: argparse.Namespace, call: Callable[[str], None],
-    cached_module: Path, cached_data: Path, scratch_parent: Path, evictable: Path,
+    cached_module: Path, cached_library: Path, cached_data: Path, scratch_parent: Path, evictable: Path,
 ) -> None:
     across_mounts = scratch_parent.stat().st_dev != cached_module.stat().st_dev
+    cached = {"FleetTest.pmo": cached_module, "library.pmo": cached_library}
     with TemporaryDirectory(prefix="call-modules-", dir=scratch_parent) as scratch:
         staging = Path(scratch)
 
-        def check_module(*, linked: bool) -> None:
+        def check_files(*, linked: bool) -> None:
             files = list(staging.glob("holbuild-*/call-*/launch-*/files/*.pmo"))
-            assert sorted(file.name for file in files) == ["FleetTest.pmo", "library.pmo"]
+            assert sorted(file.name for file in files) == sorted(cached)
             for file in files:
                 assert file.is_symlink() == (linked and across_mounts)
-                assert file.samefile(cached_module) == linked
+                assert file.samefile(cached[file.name]) == linked
                 assert file.stat().st_mode & 0o777 == 0o444
 
         with patch.dict(os.environ, TMPDIR=scratch):
-            cached_module.unlink()
-            with patch.object(worker, "on_candidate", lambda: check_module(linked=False)):
+            for blob in cached.values():
+                blob.unlink()
+            with patch.object(worker, "on_candidate", lambda: check_files(linked=False)):
                 call("find")
-            with patch.object(worker, "on_candidate", lambda: check_module(linked=True)):
+            with patch.object(worker, "on_candidate", lambda: check_files(linked=True)):
                 call("write-input")
             assert cached_data.read_bytes() == b"call input"
 
@@ -455,18 +457,19 @@ def check_module_staging(
                 # Admission can leave the staged symlink dangling.
                 evictable.mkdir(parents=True)
                 manifest = evictable / "manifest"
-                manifest.write_text(f"holbuild-cache-action-v2\nblob sig {cached_module.name}\n")
+                manifest.write_text(f"holbuild-cache-action-v2\nblob sig {cached_module.name}\nblob sml {cached_library.name}\n")
                 os.utime(manifest, (1, 1))
                 worker_args.cache_limit_gb = 0
-                with patch.object(worker, "on_candidate", lambda: check_module(linked=False)):
+                with patch.object(worker, "on_candidate", lambda: check_files(linked=False)):
                     call("find")
                 assert not evictable.exists()
 
 
 def check_replay_module_eviction(
-    worker: CallCoordinator, cached_module: Path, scratch_parent: Path, call: Callable[[], None],
+    worker: CallCoordinator, cached_module: Path, cached_library: Path, scratch_parent: Path,
+    call: Callable[[], None],
 ) -> None:
-    across_mounts = scratch_parent.stat().st_dev != cached_module.stat().st_dev
+    across_mounts = scratch_parent.stat().st_dev != cached_module.parent.stat().st_dev
     candidate = "0:¬F".encode()
     with TemporaryDirectory(prefix="replay-modules-", dir=scratch_parent) as scratch:
         def check_copies() -> None:
@@ -476,7 +479,8 @@ def check_replay_module_eviction(
                 assert not path.is_symlink() and path.stat().st_mode & 0o777 == 0o444
 
         with patch.dict(os.environ, TMPDIR=scratch), patch.object(worker, "on_candidate", check_copies):
-            cached_module.unlink()
+            cached_module.unlink(missing_ok=True)
+            cached_library.unlink(missing_ok=True)
             call()
         assert worker.outcome == "done" and not worker.saved, worker.frames
         cached = cached_module.stat()
@@ -499,7 +503,7 @@ def check_replay_module_eviction(
 
     if across_mounts:
         assert worker.outcome == "unavailable", worker.frames
-        assert worker.detail == "call file left the cache: library.pmo"
+        assert worker.detail == "call file left the cache: FleetTest.pmo"
         assert worker.candidate() == candidate
     else:
         assert worker.outcome == "done" and not worker.saved, worker.frames
@@ -520,6 +524,7 @@ def main(
     executable.parent.mkdir(parents=True)
     executable.symlink_to(Path(binary).resolve())
     module = put_blob(remote / "cas", (root / "FleetTest.pmo").read_bytes())
+    library = put_blob(remote / "cas", b"prepared library")
     data = put_blob(remote / "cas", b"call input")
     worker = CallCoordinator(url)
     releases = Releases(str(root / "releases"), "", url, None, baked_root=str(baked), drain=worker.drain)
@@ -535,7 +540,7 @@ def main(
             selector = f"handle={saved.handle}\n"
         request = (
             f"holbuild-call-request-v1\n{selector}file={saved.field('file')}\ndeps={saved.field('deps')}\n"
-            f"entry={entry}\nmodule={module} FleetTest.pmo\nread-only={module} library.pmo\ndata={input_sha} input.save\n"
+            f"entry={entry}\nmodule={module} FleetTest.pmo\nread-only={library} library.pmo\ndata={input_sha} input.save\n"
             f"arguments={argument_sha}\ninvocation={uuid4()}\n"
         )
         claim = CallClaim(
@@ -557,7 +562,7 @@ def main(
     tactic = b"ACCEPT_TAC TRUTH"
     evictable = cache / "actions" / "unused-call-cache-entry"
     sweep = Sweep(binary, generation, unrelated.generation(cache), evictable)
-    cached_module = cache / "blobs" / module
+    cached_module, cached_library = cache / "blobs" / module, cache / "blobs" / library
     with closing(CallPins(cache, worker)) as pins:
         check_waiting_reservation(root, worker_args,
                                   lambda: check_default_timing(worker, lambda: call(pins, point, "find"), tactic))
@@ -593,7 +598,8 @@ def main(
             assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
 
         check_module_staging(
-            worker, worker_args, call_with_module, cached_module, cache / "blobs" / data, scratch_parent, evictable,
+            worker, worker_args, call_with_module, cached_module, cached_library, cache / "blobs" / data,
+            scratch_parent, evictable,
         )
 
         worker_args.cache_limit_gb = 0
@@ -720,9 +726,7 @@ def main(
             call(pins, base, "private", selector=combined, entry="FleetTest.observe")
 
         for scratch_parent in ((root, tmpfs) if cross_mount else (root,)):
-            if not cached_module.exists():
-                put_blob(cache / "blobs", (root / "FleetTest.pmo").read_bytes())
-            check_replay_module_eviction(worker, cached_module, scratch_parent, call_two_stops)
+            check_replay_module_eviction(worker, cached_module, cached_library, scratch_parent, call_two_stops)
         call(pins, base, "find", selector=location(base, f"step {base.field('decl_start')} step:0 - 1"),
              entry="FleetTest.describe")
         assert worker.outcome == "done" and worker.saved, worker.frames

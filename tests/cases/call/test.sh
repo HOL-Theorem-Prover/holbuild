@@ -175,6 +175,7 @@ fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
             emit {checked = true, text =
               text ^ " " ^ LargeInt.toString (SysWord.toLargeInt (Posix.FileSys.inoToWord inode))}
           end
+      | "leave" => (OS.FileSys.chDir "/"; raise Fail "solver left")
       | "limits" => emit {checked = false, text = HolbuildCall.limits () ^ " " ^ Int.toString (HolbuildCall.cores ())}
       | "scan" =>
           let

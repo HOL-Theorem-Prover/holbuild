@@ -1162,6 +1162,22 @@ with call(failed, "read", large_option) as child:
     assert "is corrupt" in frames()[-1][1]
 put_blob(b"large")
 read_large(linked=False)
+with call(failed, "leave", large_option) as child:
+    check(child, "failed", candidate)
+    assert "solver left" in frames()[-1][1]
+
+# A symlink in the cache names a file that belongs to the caller.
+prepared = root / "prepared"
+large.rename(prepared)
+prepared.chmod(0o644)
+large.symlink_to(prepared)
+for _ in range(2):
+    with call(failed, "read", large_option) as child:
+        assert wait_for_exit(child, timeout=30) == 0, frames()
+    assert frames()[-2][1].split()[0] == "large"
+    assert large.is_symlink() and prepared.stat().st_mode & 0o777 == 0o644
+put_blob(b"large")
+read_large(linked=False)
 
 tmpfs = Path("/dev/shm")
 if os.access(tmpfs, os.W_OK) and tmpfs.stat().st_dev != cache.stat().st_dev:

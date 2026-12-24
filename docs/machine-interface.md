@@ -402,9 +402,10 @@ fleet in the remote cache. Names are single path components, all different.
 Each call gets its own writable copy of a `data` file. A module or `read-only` file
 can't be written: holbuild links it from the cache, so use `read-only` for a large file
 that the function only reads. holbuild never loads a `read-only` file itself, but a
-module may open it while it loads. A file that you put in the cache yourself is checked
-and made read-only by the first call that names it. If a linked file is removed from
-the cache while the call needs it, the call ends as `unavailable`.
+module may open it while it loads. Leave a file that you put in the cache yourself
+writable: the first call that names it checks it and makes it read-only. A symlink there
+is followed, and its file is copied and checked for each call. If a linked file is
+removed from the cache while the call needs it, the call ends as `unavailable`.
 
 A handle without a saved state makes holbuild run the script up to that point first.
 Instead of a handle, you can name places in a script that a marked build has run:

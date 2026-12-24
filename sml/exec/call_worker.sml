@@ -86,8 +86,9 @@ val write_bits = FS.S.flags [FS.S.iwusr, FS.S.iwgrp, FS.S.iwoth]
 
 fun writable path = FS.S.anySet (write_bits, FS.ST.mode (FS.lstat path))
 
+(* A mode change through a symlink would reach a file outside the cache. *)
 fun protect path =
-  if writable path then FS.chmod (path, read_only_mode) else ()
+  if writable path andalso FS.ST.isReg (FS.lstat path) then FS.chmod (path, read_only_mode) else ()
 
 fun materialize stop remote dir chain (request : Request.t) =
   let
