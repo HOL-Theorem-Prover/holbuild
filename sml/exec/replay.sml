@@ -43,7 +43,7 @@ structure HolbuildReplay : sig
   (* Saves the contexts an accepted check left out, until the saves have taken
      three times as long as the replays. *)
   val save_contexts : (unit -> unit) -> HolbuildToolchain.t -> staged -> identity -> saved option kept ->
-    {from_start : bool, oom_score : int option,
+    {from_start : bool, oom_score : int option, lease : Posix.IO.file_desc option,
      retain : HolbuildBuildExecSharedCheckpoints.Checked.slot ->
        {declaration : HolbuildBuildExecSharedCheckpoints.Checked.declaration, path : string,
         restored : string list, deps_heap : string option, parents : (string * string) list} -> saved -> bool} ->
@@ -273,7 +273,7 @@ fun next_target contexts (rows : Checked.declaration list) =
   in choose 0 rows end
 
 fun save_contexts check tc (staged as {stage, checkpoints, store, environment, action, policy, source, analysis, ...} : staged)
-      identity (kept as {heap_key, accepted, parents_match, ...}) {from_start, oom_score, retain} =
+      (identity : identity) (kept as {heap_key, accepted, parents_match, ...}) {from_start, oom_score, lease, retain} =
   let
     val {theorem_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val base = TC.base_state tc
@@ -313,12 +313,16 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
         val load_failure = "could not load checked state"
         fun run direct =
           let
+            (* The heap with the dependencies, at byte 0, records no run. *)
+            val validate = if before_byte = 0 then ""
+                           else Actions.session_state_check load_failure (#probe_inputs identity) (#plumbing identity)
             val restore_files =
-              if null restored orelse isSome direct then []
+              if null restored orelse isSome direct andalso validate = "" then []
               else
                 let val restore = Path.concat (stage, "holbuild-resume-point.sml")
                 in
-                  Base.write_text restore (Actions.load_hierarchy_code load_failure restored ^
+                  Base.write_text restore
+                    ((if isSome direct then "" else Actions.load_hierarchy_code load_failure restored) ^ validate ^
                     "val _ = TextIO.closeOut (TextIO.openOut " ^ TC.sml_string restored_ok ^ ");\n");
                   [restore]
                 end
@@ -326,7 +330,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
               TC.theory_run_argv tc @ ["--noconfig", "--holstate", Option.getOpt (direct, base)] @
               restore_files @ [Path.concat (stage, "holbuild-child-policy.sml")] @
               (if null restored then [preload] else []) @ [start_script]
-            fun launch run = HolbuildProcessGroup.run_shell (TC.child_script [] oom_score stage argv run log NONE)
+            fun launch run = HolbuildProcessGroup.run_shell_inheriting lease (TC.child_script [] oom_score stage argv run log NONE)
             val _ = HolbuildHolSharedCache.note_hol_start ()
             val status = HolbuildActionSandbox.launch argv launch (fn status => status)
           in
@@ -334,11 +338,12 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
             else
               let val message = Cache.child_log_detail log
               in
-                case direct of
-                    SOME leaf => if Actions.native_checkpoint_load_rejected leaf message then run NONE else false
-                  | NONE => if not (null restored) andalso not (Storage.file_exists restored_ok) andalso
-                               String.isSubstring load_failure message
-                            then raise RestoreFailed else false
+                if getOpt (Option.map (fn leaf => Actions.native_checkpoint_load_rejected leaf message) direct, false)
+                then run NONE
+                else if not (null restored) andalso not (Storage.file_exists restored_ok) andalso
+                        String.isSubstring load_failure message
+                then raise RestoreFailed
+                else false
               end
           end
       in

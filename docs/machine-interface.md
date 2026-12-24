@@ -227,6 +227,8 @@ Events have a `type`:
 | `failed_prefix_saved` | with `--failed-prefix-only`, a failed proof's state is ready for the next run |
 | `abandoned` | it was cancelled, or was started before its parents were ready and can't go on; `why` says which |
 | `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs. In `timings`, `rstmodrejn` counts the saved states refused for a missing or changed theory module |
+| `prepared_state` | `--prepare` is about to add a state by renaming the file `pending`; with its `boundary`, `bytes`, `replayed_us` and `save_us` |
+| `preparation` | `--prepare` is over; `result` is `finished`, `unused` if nothing was worth saving, or `stale` if the saved states aren't this script's or a newer run replaced them |
 | `cone_index` | the index asked for with `--write-cone-index` is ready |
 | `modules_need` | [theory modules](#sharing-theory-modules) that the cache lacks |
 | `tool_cache_need`, `tool_cache_written` | files that you can keep elsewhere |
@@ -280,6 +282,13 @@ A `verdict` has:
   run with `--write-cone-index`.
 - `--call FILE --results-fd N` runs a [solver](#calls-without-a-saved-state) at places
   in the script instead of checking it.
+- `--prepare` on a run with `--deps-output-key` and `--session-checkpoints` replays the
+  script you ran last instead of checking it, and saves more states where replay takes
+  longest. The next edit then resumes closer to its change. It takes no edit options or
+  `--failed-prefix-only`, gives no verdict, and refuses a descriptor planned to save no
+  checkpoints. You can kill it at any time: a state is added whole or not at all. Kill
+  it before you check the theory again in the same directory, or that check waits until
+  it ends.
 
 With `--control-fd`, you can also send lines to a run, for example `{"type":"cancel"}`.
 `run-script` runs a script in a theory's context and has its own events. `man holbuild`

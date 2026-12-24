@@ -483,10 +483,15 @@ sig
      theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list,
      parents_match : (string * string) list -> bool} ->
     (edit_state option -> 'a) -> 'a
-  val retain_prepared : slot -> {attempt : string, action : Base.theory_action, source : string,
+  val generation : slot -> string option
+  (* Adds a context to the record of ATTEMPT and, if given, GENERATION.
+     Calls REPORT right before the rename from PENDING that adds it. *)
+  val retain_prepared : slot -> {attempt : string, generation : string option,
+      action : Base.theory_action, source : string,
       base : string, restored : string list, deps_heap : string option, declaration : declaration,
       path : string, parents : (string * string) list, timeouts : ProofSetup.proof_timeouts,
-      staging : string, report : string -> unit}
+      staging : string,
+      report : {state : string, boundary : int, bytes : Position.int, pending : string} -> unit}
       -> state option
   val accept_cached : slot -> {generation : string, deps_output_key : string, heap_key : string} ->
                       string -> WorkerInputs.action_spec -> bool
@@ -1048,6 +1053,8 @@ struct
         | NONE => run NONE
     end
 
+  fun generation ({path, ...} : slot) = CheckpointStorage.checked_generation false (Path.dir path)
+
   fun new_generation ({path, ...} : slot) generation replace =
     let
       val dir = Path.dir path
@@ -1069,60 +1076,67 @@ struct
     end
 
   fun retain_prepared (slot as {store, path = index} : slot)
-        {attempt, action, source, base, restored, deps_heap, declaration, path, parents, timeouts, staging, report} =
+        {attempt, generation = expected, action, source, base, restored, deps_heap, declaration, path, parents, timeouts,
+         staging, report} =
     let
-      val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = Path.concat (Path.dir index, ".write.lock")}
       fun same_boundary (state : state) = #boundary state = #boundary declaration
-      fun retain (record as {family, contexts, declarations, ...} : record) =
-        if #attempt record <> attempt orelse
+      (* What killed runs left. A worker clears its own through the markers. *)
+      fun remove_pending () =
+        Base.remove_trees (map (fn name => Path.concat (Path.dir index, name))
+          (List.filter (String.isPrefix ".retain-") (HolbuildFileUtil.directory_names (Path.dir index))))
+      fun missing_from (record as {family, contexts, ...} : record) =
+        if #attempt record <> attempt orelse (isSome expected andalso generation slot <> expected) orelse
            List.exists (fn state => same_boundary state andalso context_files_available store family state andalso
              context_modules_available store family state) contexts then NONE
-        else
-          let
-            val publish = TheoryActions.checkpoint_publisher store family base
-            val saved = TheoryActions.store_checked_contexts store family publish source
-              {restored = restored, deps_heap = deps_heap}
-              [{start = #start declaration, boundary = #boundary declaration, path = path}]
-            fun commit ({start, boundary, prefix, state, files, modules} : TheoryActions.context_reference) =
-              let
-                val retained : state =
-                  {start = start, boundary = boundary, prefix = prefix_key action prefix,
-                   reference = state, id = state, kind = Context timeouts, deps_key = #deps_key record,
-                   deps_output_key = #deps_output_key record, parents = parents, files = files,
-                   modules = NewModules modules}
-                fun kept (d : declaration) =
-                  if #boundary d = boundary then
-                    {start = #start d, boundary = boundary, prefix = #prefix d,
-                     elapsed_us = #elapsed_us d, finished = #finished d, kept = true, timing_complete = #timing_complete d}
-                  else d
-                val merged : record =
-                  {input_key = #input_key record, attempt = attempt, source_hash = #source_hash record,
-                   family = family, inputs = #inputs record, runtime = #runtime record,
-                   deps_key = #deps_key record, deps_output_key = #deps_output_key record, heap_key = #heap_key record,
-                   preload_family = #preload_family record, prefix_complete = #prefix_complete record,
-                   declarations = map kept declarations,
-                   contexts = retained :: List.filter (not o same_boundary) contexts, points = #points record}
-                val generation = valOf (CheckpointStorage.checked_generation false (Path.dir index))
-                val number = Int.toString boundary
-                val marker = Path.concat (staging, "retain-" ^ number)
-                val pending_dir = Path.concat (Path.dir index, ".retain-" ^ HolbuildTempPath.suffix ())
-                val pending = Path.concat (pending_dir, "index")
-                val bytes = Position.toString (OS.FileSys.fileSize path)
-                (* Keep the replacement on the index mount. The directory
-                   distinguishes a completed rename from slot eviction. *)
-                val _ = Posix.FileSys.symlink
-                  {old = Path.mkAbsolute {path = pending, relativeTo = OS.FileSys.getDir ()}, new = marker}
-                val _ = OS.FileSys.mkDir pending_dir
-                val _ = write_index_with HolbuildFileUtil.write_text pending generation (#inputs record) merged
-                val _ = report ("retained " ^ state ^ " " ^ bytes ^ " " ^ number)
-                val _ = OS.FileSys.rename {old = pending, new = index}
-              in retained end
-          in Option.map (commit o #1) (List.getItem saved) end
-      fun update () = Option.mapPartial retain (read slot)
-    in
-      (update () before HolbuildFileLock.release lock)
-      handle e => (HolbuildFileLock.release lock; raise e)
-    end
+        else SOME record
+      fun commit ({start, boundary, prefix, state, files, modules} : TheoryActions.context_reference)
+                 (record as {family, contexts, declarations, ...} : record) =
+        let
+          val retained : state =
+            {start = start, boundary = boundary, prefix = prefix_key action prefix,
+             reference = state, id = state, kind = Context timeouts, deps_key = #deps_key record,
+             deps_output_key = #deps_output_key record, parents = parents, files = files,
+             modules = NewModules modules}
+          fun kept (d : declaration) =
+            if #boundary d = boundary then
+              {start = #start d, boundary = boundary, prefix = #prefix d,
+               elapsed_us = #elapsed_us d, finished = #finished d, kept = true, timing_complete = #timing_complete d}
+            else d
+          val merged : record =
+            {input_key = #input_key record, attempt = attempt, source_hash = #source_hash record,
+             family = family, inputs = #inputs record, runtime = #runtime record,
+             deps_key = #deps_key record, deps_output_key = #deps_output_key record, heap_key = #heap_key record,
+             preload_family = #preload_family record, prefix_complete = #prefix_complete record,
+             declarations = map kept declarations,
+             contexts = retained :: List.filter (not o same_boundary) contexts, points = #points record}
+          val marker = Path.concat (staging, "retain-" ^ Int.toString boundary)
+          val pending_dir = Path.concat (Path.dir index, ".retain-" ^ HolbuildTempPath.suffix ())
+          val pending = Path.mkAbsolute {path = Path.concat (pending_dir, "index"), relativeTo = OS.FileSys.getDir ()}
+          (* Keep the replacement on the index mount. The directory
+             distinguishes a completed rename from slot eviction. *)
+          val _ = if isSome expected then remove_pending () else ()
+          val _ = Posix.FileSys.symlink {old = pending, new = marker}
+          val _ = OS.FileSys.mkDir pending_dir
+          val _ = write_index_with HolbuildFileUtil.write_text pending (valOf (generation slot)) (#inputs record) merged
+          val _ = report {state = state, boundary = boundary, bytes = OS.FileSys.fileSize path, pending = pending}
+          val _ = OS.FileSys.rename {old = pending, new = index}
+          val _ = if isSome expected then Base.remove_tree pending_dir else ()
+        in retained end
+      (* Storing a state can take long. A check writing its own record waits
+         only for the index. *)
+      fun retain ({family, ...} : record) =
+        let
+          val publish = TheoryActions.checkpoint_publisher store family base
+          val saved = TheoryActions.store_checked_contexts store family publish source
+            {restored = restored, deps_heap = deps_heap}
+            [{start = #start declaration, boundary = #boundary declaration, path = path}]
+          fun update context = Option.map (commit context) (Option.mapPartial missing_from (read slot))
+        in
+          Option.mapPartial (fn (context, _) =>
+            HolbuildFileLock.with_exclusive_path_wait {path = Path.concat (Path.dir index, ".write.lock")}
+              (fn () => update context)) (List.getItem saved)
+        end
+    in Option.mapPartial retain (Option.mapPartial missing_from (read slot)) end
 
   fun trace_declarations generation ({prefix_complete, declarations, ...} : record) =
     HolbuildStatus.preparation_declarations {generation = generation, prefix_complete = prefix_complete}
