@@ -109,11 +109,18 @@ class _Bridge:
 
 class _Attempt:
     def __init__(
-        self, coordinator: Coordinator, claim: CallClaim, pins: CallPins, preparations: PreparationQueue | None
+        self,
+        coordinator: Coordinator,
+        claim: CallClaim,
+        pins: CallPins,
+        preparations: PreparationQueue | None,
+        *,
+        checks_only: bool,
     ) -> None:
         self.coordinator = coordinator
         self.claim = claim
         self.pins = pins
+        self.checks_only = checks_only
         self.cancelled = False
         received = now_us()
         deadline_us = claim.edit_deadline_us(received)
@@ -242,7 +249,8 @@ class _Attempt:
                 return "done"
             case [b"stale"]:
                 return "stale_handle"
-            case [b"unavailable", _]:
+            case [b"unavailable", detail]:
+                self._set_detail(detail.decode(errors="replace"))
                 return "unavailable"
             case [b"cancelled"] | [b"interrupted"]:
                 return "cancelled"
@@ -255,8 +263,11 @@ class _Attempt:
             case _:
                 return self.fail(f"the call driver ended with status {status.decode(errors='replace')}")
 
-    def fail(self, detail: str) -> FinishOutcome:
+    def _set_detail(self, detail: str) -> None:
         self.detail = detail.replace("\x00", "\ufffd")[:CALL_DETAIL_LIMIT]
+
+    def fail(self, detail: str) -> FinishOutcome:
+        self._set_detail(detail)
         return "failed"
 
     def prepare(self, body: bytes, heap: int) -> None:
@@ -301,7 +312,7 @@ class _Attempt:
                     replayed=self.replayed,
                     saved=self.saved,
                     phase_ms=self.phase_ms,
-                    detail=self.detail if outcome == "failed" else None,
+                    detail=self.detail if outcome in {"failed", "unavailable"} else None,
                     preparation=self.preparation,
                 )
                 return
@@ -313,11 +324,16 @@ class _Attempt:
                 time.sleep(delay)
 
 
-def _admit(bridge: _Bridge, cooperate_dir: str | None, process: subprocess.Popen[bytes]) -> PendingStart | None:
+def _admit(
+    bridge: _Bridge,
+    cooperate_dir: str | None,
+    process: subprocess.Popen[bytes],
+    attempt_token: str | None,
+) -> PendingStart | None:
     if cooperate_dir is None:
         bridge.answer()
         return None
-    with CheckMemory(cooperate_dir).reserve() as pending:
+    with CheckMemory(cooperate_dir).reserve(attempt=attempt_token, caller="call") as pending:
         if pending.refusal is not None:
             bridge.answer(False)
             return None
@@ -343,7 +359,8 @@ def _serve(
                 attempt.family = frame.body.decode("ascii")
                 bridge.answer()
             case "admit":
-                admission = _admit(bridge, cooperate_dir, process)
+                token = str(attempt.claim.attempt_token) if attempt.checks_only else None
+                admission = _admit(bridge, cooperate_dir, process, token)
             case "edit-build" | "edit-probes-ready":
                 # A refused reservation lets the driver emit a typed decline.
                 bridge.answer(attempt.append(frame.tag, frame.body, tick))
@@ -418,8 +435,7 @@ def _drive(
         ]
         timing = root / "call-timing"
         env = _driver_env(head.version, releases, attempt, timing)
-        checks_only = cast(bool, getattr(args, "checks_only", False))
-        if checks_only and cooperate_dir is not None:
+        if attempt.checks_only and cooperate_dir is not None:
             check_preparation_env(env)
         supports_handoff = tuple(map(int, head.version.split("."))) >= _FIRST_EDIT_HANDOFF_DRIVER_RELEASE
         with (
@@ -596,7 +612,8 @@ def run_call(
     *,
     reaper: Reaper | None = None,
 ) -> bool:
-    attempt = _Attempt(coordinator, claim, pins, preparations)
+    checks_only = cast(bool, getattr(args, "checks_only", False))
+    attempt = _Attempt(coordinator, claim, pins, preparations, checks_only=checks_only)
     with Lease(
         coordinator, str(claim.attempt_token), claim.lease_s, protection, claimed=started, renew=attempt.heartbeat
     ).held(phases) as lease:

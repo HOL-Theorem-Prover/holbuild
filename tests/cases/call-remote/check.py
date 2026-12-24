@@ -56,8 +56,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         requests.append((self.path, self.headers.get("Authorization")))
-        if state["mode"] == "unavailable":
-            self.answer(200, b'{"type":"tail","cursor":0,"state":"failed","outcome":"unavailable"}\n')
+        if state["mode"] in ("unavailable", "module-unavailable"):
+            tail = {"type": "tail", "cursor": 0, "state": "failed", "outcome": "unavailable"}
+            if state["mode"] == "module-unavailable":
+                tail["detail"] = "call module left the cache: FleetTest.pmo"
+            self.answer(200, json.dumps(tail).encode() + b"\n")
             return
         if state["mode"] in ("failed", "legacy-failed"):
             tail = {"type": "tail", "cursor": 0, "state": "failed", "outcome": "failed"}
@@ -194,6 +197,7 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
 
     for mode, expected in [
         ("unavailable", b"unavailable the saved generation is absent"),
+        ("module-unavailable", b"unavailable call module left the cache: FleetTest.pmo"),
         ("failed", 'failed HOL exited before the solver finished\r\n\x1b[31mwrapper: could not start "HOL" λ\x1b[0m'.encode()),
         ("legacy-failed", b"failed the fleet solver did not finish"),
         ("collected", b"did not return all result frames"),

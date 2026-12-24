@@ -549,7 +549,7 @@ if (Path(holdir) / "tools-poly/poly/theory_modules.ML").is_file():
 index, = session.glob("checkpoint-store/checked-index.lease/*/current")
 rows = index.read_text().splitlines()
 family, = [row.removeprefix("family=") for row in rows if row.startswith("family=")]
-latest = max((row.split() for row in rows if row.startswith("context ")), key=lambda row: int(row[3]))
+latest = max((row.split() for row in rows if row.startswith("context-ref ")), key=lambda row: int(row[3]))
 saved = session / "checkpoint-store" / family / latest[5]
 held = saved.with_suffix(".held")
 saved.rename(held)

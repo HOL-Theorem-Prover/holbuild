@@ -274,10 +274,16 @@ fun validate {json, trknl, tool_cache}
     else ()
   end
 
+type plan_options =
+  {skip_checkpoints : bool, proof_steps : bool,
+   options : {force_targets : string list, checkpoint_targets : string list,
+              check_only_targets : string list, node_tactic_timeouts : HolbuildTacticTimeoutPolicy.timeouts}
+              -> HolbuildBuildExecProofSetup.build_options}
+
 fun plan_options {trknl, restore_only}
     (flags as {force, use_cache, no_checkpoint_saves, checkpoint_seconds, fail_fast, all_checkpoints,
                proof_scope, heavy_tactic_timeout, scan_failures, trace_steps, repl_on_failure, emit_output_hashes,
-               allow_cache_timeout_discrepancy, promote_preload, goal_differences, probes_may_follow, ...} : flags) =
+               allow_cache_timeout_discrepancy, promote_preload, goal_differences, probes_may_follow, ...} : flags) : plan_options =
   let
     val (skip_checkpoints, proof_steps) = effective_proof_flags trknl flags
     fun options {force_targets, checkpoint_targets, check_only_targets, node_tactic_timeouts} : ProofSetup.build_options =

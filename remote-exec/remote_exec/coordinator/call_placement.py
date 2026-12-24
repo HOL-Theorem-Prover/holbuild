@@ -171,7 +171,7 @@ class CallPlacement:
             check,
             self.hosts,
             target,
-            frozenset,
+            lambda _refusing_host: frozenset(),
             now,
             asyncio.get_running_loop().time(),
             memory_report=report if kind == "check" and host == target else None,

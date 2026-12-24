@@ -93,6 +93,7 @@ fun show_version_json () =
        json_string_field "runtime" (HolbuildBuildExecProofSetup.runtime_identity ()),
        json_string_field "manifest" HolbuildTheoryCacheManifest.header,
        json_int_field "cutoff" HolbuildBuildExecTheoryCache.cutoff_version,
+       json_bool_field "generated_inputs" true,
        json_string_field "theory_manifest" HolbuildBuildExecProofSetup.theory_manifest_version]
   in
     print (json_fields fields)
@@ -259,6 +260,8 @@ fun command_text "build" =
     \--base-slice FILE reads a prior plan slice and reports a delta or typed fallback.\n\
     \--plan-deps-delta-out FILE writes a cumulative overlay for a base slice.\n\
     \--base-plan-deps-delta FILE carries forward the prior overlay.\n\
+    \--generated-inputs accepts theories whose outputs planning reads: the\n\
+    \generated files present are taken as current, and the plan lists them.\n\
     \--base-load-index FILE and --base-plan-deps FILE, the tables of the base plan, let\n\
     \the delta cover edits that change dependencies.\n\
     \" ^ theory_run_options ^
@@ -275,6 +278,7 @@ fun command_text "build" =
     \Repeat --late-parent THEORY to wait for dependencies on that descriptor.\n\
     \Takes the run options of plan and also --max-heap MB, --force=theory,\n\
     \  --checkpoint-target, --allow-cache-timeout-discrepancy, --tool-cache-dir PATH,\n\
+    \  --generated-inputs (use the generated files present),\n\
     \  --scratch-input FILE (repeatable), --edit-base-sha SHA256, --scan-failures SECONDS.\n\
     \--scan-failures cannot be combined with --tool-cache-dir.\n\
     \Use --descriptor FILE --cone-index-dir DIR --deps-output-key KEY --holdir PATH\n\
@@ -285,6 +289,7 @@ fun command_text "build" =
     \Use --load-index FILE or --plan-deps FILE to seed missing planner tables.\n\
     \Use --first-changed-byte N to count only proof steps reaching past the edit.\n\
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
+    \With --failed-prefix-only it reads DIR and saves only a failed proof there.\n\
     \Use --call FILE --results-fd N to run a solver at places in a checked script.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
@@ -294,6 +299,7 @@ fun command_text "build" =
     \    [--input SHA256|RUN_KEY:OUTPUT]... [--load NAME]... [--stage THEORY]...\n\
     \    (--output NAME... | --streams) [--toolchain-exact SHA256]\n\
     \    [--timeout SECONDS] [--held FILE] [--fetch-only] [--probe-point HANDLE]\n\
+    \    [--generated-inputs]\n\
     \    --cache-dir DIR --event-fd N [--control-fd M]\n\n\
     \Run offline in the selected theory context using the local cache.\n\
     \Write JSON events on N and optionally read cache readiness and cancellation on M.\n\
@@ -371,6 +377,9 @@ fun command_text "build" =
     \modes also run their HOL session on a worker. Checks with configured\n\
     \[run].loads rerun every time so those loads' output is included.\n\
     \--remote-only requires --remote-exec. --priority N sets batch priority.\n\n\
+    \--keep-generated FILE=KEY (repeatable) keeps a generated file as it is while\n\
+    \its generator's input key is KEY. --generated-inputs starts from the files\n\
+    \that dependency packages' theories have already generated.\n\n\
     \Global options: see `holbuild --help`. Full reference: man holbuild.\n"
   | command_text "buildhol" =
     "Usage:\n\

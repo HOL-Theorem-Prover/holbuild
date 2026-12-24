@@ -59,6 +59,7 @@ fun parse args =
           | ("--timeout", _) => one timeout_s timeout
           | ("--held", _) => one held (fn x => x)
           | ("--fetch-only", NONE) => Options.set_flag fetch_only
+          | ("--generated-inputs", NONE) => (HolbuildSourceIndex.take_generated_inputs (); Options.Consume ())
           | ("--probe-point", _) => one probe HolbuildCallRequest.probe_point
           | _ => raise Error ("unknown run-script argument: " ^ raw)
       end

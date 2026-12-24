@@ -427,7 +427,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path.parent.mkdir(parents=True, exist_ok=True)
         # Into place whole, so a concurrent GET of the same object never reads it half-written.
         partial = path.with_name(f".{path.name}.{threading.get_ident()}.partial")
-        partial.write_bytes(data)
+        chunk_size = 64 * 1024
+        # Bound both the writes and the buffer that may combine them.
+        with partial.open("wb", buffering=chunk_size) as output:
+            for offset in range(0, len(data), chunk_size):
+                output.write(data[offset : offset + chunk_size])
         os.replace(partial, path)
         self.gate_action_put(action_sequence, "after", key=path.name)
         self.send_response(201)

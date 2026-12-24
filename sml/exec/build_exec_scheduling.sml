@@ -171,12 +171,12 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
     await_result ()
   end
 
-fun build_speculative {check, observe_child, current_log_dir} options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node =
+fun build_speculative {check, observe_child, current_log_dir, make_action} options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node =
   let
     val root = Base.project_artifact_root project
     val policy = LocalBuild.speculative_policy (TheoryActions.checkpoint_policy_for_node options project node)
     val key = HolbuildBuildPlan.input_key_for keys node ^ ".spec" ^ name
-    val action = LocalBuild.speculative_action root plan keys toolchain_key view key node
+    val action = LocalBuild.speculative_action make_action root plan keys toolchain_key view key node
     val stage = TheoryActions.action_stage root action
     val checkpoint_root = OS.Path.concat(run_dir, "checkpoints/" ^ name)
     val log_dir = getOpt (current_log_dir, OS.Path.concat (run_dir, "logs/" ^ name))
@@ -347,7 +347,7 @@ fun create_schedule is_settled dat_hash_cache status (options : ProofSetup.build
         not (TheoryActions.force_node options project (node id)) andalso
         Option.isSome
           (LocalBuild.early_cutoff_metadata deps_key hashes (#allow_cache_timeout_discrepancy options)
-             (TheoryActions.checkpoint_policy_for_node options project (node id)) project plan toolchain_key (node id))
+             (TheoryActions.checkpoint_policy_for_node options project (node id)) project plan (input_key id) toolchain_key (node id))
       end
       handle _ => false
     fun emit effect =
@@ -482,7 +482,8 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
         val {view, load, clean} =
           if null late then {view = outlines, load = NONE, clean = fn () => ()} else load_ahead run outlines late
         fun build () =
-          build_speculative {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE} options tc project
+          build_speculative {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE,
+                             make_action = TheoryActions.theory_action} options tc project
             base_context plan keys toolchain_key run_dir view (Int.toString gen) (publish_theory_outline run) load (node id)
         val outcome =
           (if not (is_cold id) then Schedule.NotCold

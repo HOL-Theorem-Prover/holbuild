@@ -133,6 +133,44 @@ go through its rows:
 3. Join the fields of the row, the first included, with byte `0x01`, and add a
    newline.
 
+### When theories write files that others read
+
+Planning runs no theories, so `plan --json` refuses a target if a theory in the plan
+writes SML sources, or a file that another one [reads](manifest.md#files-a-script-writes).
+With `--generated-inputs` it plans from the generated files that are there, for a
+program that runs those theories itself and then plans again. Give the option to
+`run-theory` and `run-script` too, so that they leave these files as they are.
+
+The plan then has two more fields:
+
+- `generators` has a row for each theory that writes such files. `outputs` gives the
+  `declaration` and `path` of each file, and `waits` names the other generators whose
+  files it, or a theory it depends on, may read. Texts are positions in `strings`.
+- `complete` is false if a file that a theory declares it reads hasn't been written
+  yet. The plan then covers only the generators that don't depend on such a file, and
+  their dependencies, and `--base-slice` can't start from it. If there are none,
+  planning fails.
+
+Run the generators whose `waits` are all settled, meaning their files won't change any
+more, then plan again:
+
+- A generator named in `waits` but missing from the plan isn't settled.
+- `waits` goes by the names in a script, so generators can seem to wait for each other.
+  When each of them does, run them all.
+- Generators can keep changing each other's files, so limit the rounds.
+- `complete` doesn't cover SML sources. Check that every file in `outputs` exists.
+
+Read a generated file by its declared name. Once the file is written, planning fails if
+it reads it under another name, through a symbolic link for example. Before that, planning
+doesn't see it under such a name: it reports a named file as missing, and `generators`
+leaves out the theory that writes a file a directory or glob would find. `run-theory`
+gives a theory only the files that its plan found, so its result fits its input key.
+
+`check` replaces a generated file that differs from what its theory writes.
+`--keep-generated FILE=KEY` keeps an edited one while `KEY` is still the theory's input
+key. A fresh `check` can fail when generators read each other's files or a theory names
+a file that isn't there yet: build the theories that write them first.
+
 ### After an edit
 
 `plan --json --base-slice FILE` plans again from part of an earlier plan and the files
@@ -186,6 +224,7 @@ Events have a `type`:
 | `failed` | the run ended without storing it |
 | `proof_failure`, `point_ready` | from a scan, as in a build |
 | `outline_ready` | the theory can be loaded by its children before its proofs are checked |
+| `failed_prefix_saved` | with `--failed-prefix-only`, a failed proof's state is ready for the next run |
 | `abandoned` | it was cancelled, or was started before its parents were ready and can't go on; `why` says which |
 | `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs. In `timings`, `rstmodrejn` counts the saved states refused for a missing or changed theory module |
 | `cone_index` | the index asked for with `--write-cone-index` is ready |
@@ -224,6 +263,12 @@ A `verdict` has:
   A run resumes only from states made with the same `--tool-cache-dir` and
   `--scratch-input`. A run with `--no-checkpoint-saves`, and without `--probes-may-follow`
   or `--scan-failures`, resumes only from states made with neither, whatever it has itself.
+- `--failed-prefix-only` with `--session-checkpoints DIR` resumes from the states in
+  `DIR` but saves only a failed proof, for a theory that you don't expect to edit
+  next. A run that passes saves nothing and leaves `DIR` as it was. If a failed proof's
+  state was saved, `failed_prefix_saved` comes before `failed`, and its `source_sha256`
+  is the `--edit-base-sha` for the next run. Otherwise keep the one you have. A theory that
+  takes no checkpoints, like those of a dependency package by default, never saves one.
 - `--probes-may-follow` keeps the states of failed steps and puts their handles in the
   verdict.
 - `--edit-base-sha SHA256` names the script you ran last, to resume from its states.
@@ -339,6 +384,8 @@ The first line is `holbuild-call-request-v1`. Each other line is `KEY=VALUE`:
 
 Files are named by content. Put them in the local cache as `blobs/SHA256`, or for a
 fleet in the remote cache. Names are single path components, all different.
+Keep fleet module files read-only. A worker may read them directly from its blob
+cache. Each call receives its own writable copies of `data` and `producer-data`.
 
 A handle without a saved state makes holbuild run the script up to that point first.
 Instead of a handle, you can name places in a script that a marked build has run:
@@ -397,7 +444,7 @@ The results file is a sequence of frames. Each is a line `TAG LENGTH`, then exac
 | `completed` | the function returned |
 | `cancelled`, `interrupted`, `limit` | stopped by SIGTERM, by SIGINT, or after `wall` seconds |
 | `memory-refused` | not enough memory |
-| `unavailable WHY` | the state is gone or can't be used |
+| `unavailable WHY` | the state or a cached module was lost or can't be used |
 | `stale` | the theory was checked again since the scan |
 | `refused NAME` | a theorem before the point failed |
 | `failed WHY` | the function raised an exception, or HOL ended |

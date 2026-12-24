@@ -2836,7 +2836,7 @@ fun theory_parent_hashes_match dat_hash_cache plan node metadata_text =
 
 fun up_to_date_metadata dat_hash_cache allow_timeout_discrepancy checkpoint_policy project plan input_key node =
   if List.all (output_exists_for_node node) (output_paths checkpoint_policy plan node) andalso
-     List.all Storage.file_exists (Base.source_extra_output_paths plan node) andalso
+     Base.extra_outputs_stand plan input_key node andalso
      sml_like_manifests_current plan node then
     case Storage.current_metadata (TheoryCache.metadata_path project node) of
         SOME text =>
