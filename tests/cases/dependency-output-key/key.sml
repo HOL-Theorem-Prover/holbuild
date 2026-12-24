@@ -1,20 +1,4 @@
-use "tests/lib/diagnostic-prerequisites.sml";
-val () = List.app use
-  ["vendor/hol/src/portableML/SHA1.sig",
-   "vendor/hol/src/portableML/SHA1.sml",
-   "vendor/hol/src/portableML/DatHeader.sig",
-   "vendor/hol/src/portableML/DatHeader.sml",
-   "sml/core/sync_set.sml",
-   "sml/plan/checkpoint_store.sml",
-   "sml/plan/theory_diagnostics.sml",
-   "sml/project/project_lock.sml",
-   "sml/plan/theory_spans.sml",
-   "sml/cache/cache.sml",
-   "sml/plan/tactic_timeout_policy.sml",
-   "sml/exec/build_exec_base.sml",
-   "sml/exec/build_exec_checkpoint_storage.sml",
-   "sml/exec/build_exec_theory_cache.sml",
-   "sml/exec/build_exec_proof_setup.sml"];
+use "sml/holbuild-script.sml";
 
 structure Plan = HolbuildBuildPlan
 structure Setup = HolbuildBuildExecProofSetup
