@@ -581,6 +581,29 @@ and when resuming an edit or running a call. The project root and cache
 directory can differ across runs that use the same installed toolchain.
 The package, relative source path, dependency outputs and project object
 paths relative to the project root must match the saved state.
+.B \-\-failed\-prefix\-only
+resumes from the states in that directory but isn't a request to checkpoint
+the theory, even if its descriptor says that it is a target.
+A run that passes saves nothing and leaves the states there as they were.
+If a proof fails or times out, the run saves the state it reached, keeps the
+earlier states that still fit, and sends a
+.B failed_prefix_saved
+event with the digest of the script,
+.IR source_sha256 ,
+before
+.BR failed .
+Pass that digest as
+.B \-\-edit\-base\-sha
+to resume there. Without the event, the directory is as it was before the run.
+This option requires
+.B \-\-session\-checkpoints
+and can't be combined with marked probe points,
+.BR \-\-skip\-checkpoints ,
+.B \-\-no\-checkpoint\-saves
+or
+.BR \-\-scan\-failures .
+A theory whose descriptor says that it takes no checkpoints, like every theory
+of a dependency package by default, runs and saves nothing.
 .BI \-\-call " FILE"
 and
 .BI \-\-results\-fd " N"
