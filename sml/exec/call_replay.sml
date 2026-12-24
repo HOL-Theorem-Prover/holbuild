@@ -208,16 +208,19 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
           then SOME (#deps_output_key record) else NONE
         fun retain slot {declaration, path, restored, deps_heap, parents} _ =
           isSome (Checked.retain_prepared slot
-            {attempt = attempt, action = action, source = source, base = TC.base_state tc, restored = restored,
+            {attempt = attempt, generation = NONE, action = action, source = source, base = TC.base_state tc,
+             restored = restored,
              deps_heap = deps_heap, declaration = declaration, path = path, parents = parents,
-             timeouts = Setup.proof_timeouts policy, staging = dir, report = report})
+             timeouts = Setup.proof_timeouts policy, staging = dir,
+             report = fn {state, boundary, bytes, ...} => report (String.concatWith " "
+               ["retained", state, Position.toString bytes, Int.toString boundary])})
       in
         case Replay.save_contexts (fn () => ()) tc staged
                {probe_inputs = attempt, plumbing = [], probe_attempt = attempt, lease = ""}
                {cache = cache, checkout = checkout, heap_key = heap_key, module_store = NONE, accepted = accepted,
                 parents_match = Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec),
                 with_dependencies = with_dependencies (fn () => ()) tc staged heap_key}
-               {from_start = true, oom_score = SOME Cache.theory_child_oom_score, retain = retain} of
+               {from_start = true, oom_score = SOME Cache.theory_child_oom_score, lease = lease, retain = retain} of
             Replay.Finished => "finished"
           | Replay.Unused => "unused"
           | Replay.Stopped => "stale"

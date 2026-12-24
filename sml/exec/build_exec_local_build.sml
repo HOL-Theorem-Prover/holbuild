@@ -262,6 +262,10 @@ fun declaration_checkpoints_for_action policy checkpoint_root (action : Base.the
              "; building without termination-definition checkpoints for this theory\n" ^ msg);
        [])
 
+fun declaration_scan (action : Base.theory_action) source_text =
+  HolbuildTheorySpans.scan_declarations (#source_file action) source_text
+  handle HolbuildTheoryCheckpoints.Error _ => {spans = [], line_pragmas = []}
+
 fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theory_action) source_text =
   let
     (* On a failed combined scan, retrying either request would reread the same source. *)
@@ -298,13 +302,11 @@ fun action_checkpoints_with early tc policy checkpoint_root (action : Base.theor
         (#termination_diagnostics source_spans)
     val declaration_checkpoints =
       declaration_checkpoints_for_action policy checkpoint_root action source_text termination_diagnostics
-    val no_declarations = {spans = [], line_pragmas = []}
     val declarations =
       case scanned of SOME scan => #declarations scan
       | NONE =>
-          if ProofSetup.proof_steps_enabled policy orelse not (ProofSetup.timed_declarations policy) then no_declarations
-          else HolbuildTheorySpans.scan_declarations (#source_file action) source_text
-               handle HolbuildTheoryCheckpoints.Error _ => no_declarations
+          if ProofSetup.proof_steps_enabled policy orelse not (ProofSetup.timed_declarations policy) then {spans = [], line_pragmas = []}
+          else declaration_scan action source_text
     val termination_checkpoints =
       if null declaration_checkpoints orelse not (ProofSetup.has_staged_termination tc) then []
       else ProofSetup.termination_checkpoint_specs (TheoryActions.proof_engine policy) (ProofSetup.tactic_timeout policy)
