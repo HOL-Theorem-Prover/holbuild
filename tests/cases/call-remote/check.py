@@ -56,12 +56,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         requests.append((self.path, self.headers.get("Authorization")))
-        if state["mode"] in ("unavailable", "unavailable-detail", "unavailable-empty"):
+        if state["mode"] in ("unavailable", "module-unavailable", "unavailable-detail", "unavailable-empty"):
             tail = {"type": "tail", "cursor": 0, "state": "failed", "outcome": "unavailable"}
-            if state["mode"] == "unavailable-detail":
-                tail["detail"] = "timed out waiting for edit probe points"
-            elif state["mode"] == "unavailable-empty":
-                tail["detail"] = ""
+            details = {
+                "module-unavailable": "call module left the cache: FleetTest.pmo",
+                "unavailable-detail": "timed out waiting for edit probe points",
+                "unavailable-empty": "",
+            }
+            if state["mode"] in details:
+                tail["detail"] = details[state["mode"]]
             self.answer(200, json.dumps(tail).encode() + b"\n")
             return
         if state["mode"] in ("failed", "legacy-failed"):
@@ -199,6 +202,7 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
 
     for mode, expected in [
         ("unavailable", b"unavailable the saved state or a required input is unavailable"),
+        ("module-unavailable", b"unavailable call module left the cache: FleetTest.pmo"),
         ("unavailable-detail", b"unavailable timed out waiting for edit probe points"),
         ("unavailable-empty", b"unavailable the saved state or a required input is unavailable"),
         ("failed", 'failed HOL exited before the solver finished\r\n\x1b[31mwrapper: could not start "HOL" λ\x1b[0m'.encode()),

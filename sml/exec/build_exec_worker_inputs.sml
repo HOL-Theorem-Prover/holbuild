@@ -577,8 +577,8 @@ fun fetch_spec_blob_from remote (request as {dst, ...}) =
   (Base.ensure_parent dst;
    stage_spec_blob HolbuildCache.fetch_blob HolbuildCache.publish_blob remote request)
 
-fun restore_spec_blob remote request =
-  stage_spec_blob HolbuildCache.restore_blob keep_verified_call_blob (SOME remote) request
+fun copy_call_blob remote request =
+  stage_spec_blob HolbuildCache.fetch_blob keep_verified_call_blob (SOME remote) request
 
 end
 

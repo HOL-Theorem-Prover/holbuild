@@ -261,18 +261,20 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
             val _ = Record.call_cursor := SOME 0
             val tail = ref NONE
             fun ending text =
-              case HTTP.json_string_field "outcome" text of
-                  SOME "unavailable" =>
-                    Worker.Unavailable
-                      (case Option.getOpt (record_field text "detail", "") of
-                           "" => "the saved state or a required input is unavailable"
-                         | detail => detail)
-                | SOME "stale_handle" => Worker.Unavailable "the checked point is stale"
-                | _ => case required "state" text of
-                           "done" => Worker.Completed
-                         | "cancelled" => Worker.Cancelled
-                         | _ => Worker.Failed (Option.getOpt (record_field text "detail",
-                                                             "the fleet solver did not finish"))
+              let fun detail fallback = Option.getOpt (record_field text "detail", fallback)
+              in
+                case HTTP.json_string_field "outcome" text of
+                    SOME "unavailable" =>
+                      Worker.Unavailable
+                        (case detail "" of
+                             "" => "the saved state or a required input is unavailable"
+                           | why => why)
+                  | SOME "stale_handle" => Worker.Unavailable "the checked point is stale"
+                  | _ => case required "state" text of
+                             "done" => Worker.Completed
+                           | "cancelled" => Worker.Cancelled
+                           | _ => Worker.Failed (detail "the fleet solver did not finish")
+              end
             fun consume line =
               case HTTP.json_string_field "type" line of
                   SOME "frame" =>

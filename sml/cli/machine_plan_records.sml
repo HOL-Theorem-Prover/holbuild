@@ -23,7 +23,8 @@ structure HolbuildMachinePlanRecords : sig
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
      boundary : ancestor list, libraries : (string * string) list,
      load_index_key : string option, plan_deps_key : string option,
-     roots : string list option, split_libraries : string list, sources : string list}
+     roots : string list option, split_libraries : string list, sources : string list,
+     has_generators : bool option}
   val version : int
   type encoding = {text : string -> string, texts : string list -> string, descriptor : string -> string}
   val inline : (string -> string) -> encoding
@@ -117,7 +118,8 @@ struct
      guards : guard list, entry_sources : facts list, records : source list, nodes : theory list,
      boundary : ancestor list, libraries : (string * string) list,
      load_index_key : string option, plan_deps_key : string option,
-     roots : string list option, split_libraries : string list, sources : string list}
+     roots : string list option, split_libraries : string list, sources : string list,
+     has_generators : bool option}
 
   fun file encode ({path, sha256} : file) = Out.object [str encode "path" path, str encode "sha256" sha256]
   fun facts ({text, texts, ...} : encoding) ({file = input, dependencies} : facts) =
@@ -331,6 +333,7 @@ struct
        boundary = map (parse_ancestor source_keys) boundary, libraries = map parse_library (array (get "libraries")),
        load_index_key = optional_key json "load_index_key", plan_deps_key = optional_key json "plan_deps_key",
        roots = optional_texts "roots", split_libraries = getOpt (optional_texts "split_libraries", []),
-       sources = getOpt (optional_texts "sources", [])}
+       sources = getOpt (optional_texts "sources", []),
+       has_generators = Option.map (not o null o array) (find json "generators")}
     end
 end

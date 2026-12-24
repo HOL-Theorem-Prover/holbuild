@@ -146,10 +146,42 @@ fun existing_extra_output_hash path =
     (SOME (HolbuildHash.file_sha256 path) handle IO.Io _ => NONE | OS.SysErr _ => NONE)
   else NONE
 
-fun install_staged_extra_output staged destination =
-  case existing_extra_output_hash destination of
-      SOME hash => if HolbuildHash.file_sha256 staged = hash then () else copy_binary staged destination
-    | NONE => copy_binary staged destination
+local
+  (* The generated files to keep, each with the input key it was written under. *)
+  val kept = ref (NONE : {path : string, input_key : string} list option)
+  fun is_kept file =
+    case !kept of
+        SOME files => List.exists (fn other => other = file) files
+      | NONE => HolbuildSourceIndex.takes_generated_inputs ()
+in
+(* Without a list, --generated-inputs keeps every generated file. *)
+fun keep_generated_files files = kept := SOME files
+
+(* Whether the file at PATH stays when a generator whose input key is INPUT_KEY
+   would install its own. *)
+fun extra_output_in_place input_key path new_hash =
+  HolbuildFileUtil.readable path andalso is_kept {path = path, input_key = input_key} orelse
+  (case existing_extra_output_hash path of
+       SOME hash => new_hash () = hash
+     | NONE => false)
+
+(* Whether NODE's extra outputs can stand without running or restoring it: not
+   when one was to be kept only under another input key. *)
+fun extra_outputs_stand plan input_key node =
+  let
+    fun is_expired path =
+      case !kept of
+          SOME files => List.exists (fn {path = other, ...} => other = path) files andalso
+                        not (is_kept {path = path, input_key = input_key})
+        | NONE => false
+  in
+    List.all (fn path => HolbuildFileUtil.readable path andalso not (is_expired path)) (source_extra_output_paths plan node)
+  end
+end
+
+fun install_staged_extra_output input_key staged destination =
+  if extra_output_in_place input_key destination (fn () => HolbuildHash.file_sha256 staged) then ()
+  else copy_binary staged destination
 
 fun logical_name node = HolbuildBuildPlan.logical_name node
 fun package node = HolbuildBuildPlan.package node

@@ -829,7 +829,7 @@ index, = store.glob("checked-index.lease/*/current")
 rows = index.read_text().splitlines()
 assert f"source={sha256(unstored_source).hexdigest()}" in rows, rows
 family = next(row.removeprefix("family=") for row in rows if row.startswith("family="))
-contexts = [row.split() for row in rows if row.startswith("context ")]
+contexts = [row.split() for row in rows if row.startswith("context-ref ")]
 assert any(int(fields[2]) >= len(PASSED) and (store / family / fields[5]).is_file() for fields in contexts), rows
 
 lost_source = PASSED + b"\n(* worker lost before export *)\n"
@@ -881,7 +881,13 @@ caught_source = PASSED.replace(
             OS.FileSys.remove (c_module ^ ".ui");
             OS.FileSys.remove ("../../../obj/src/.hol/objs/C" ^ "Theory.ui"))
     val c_loaded = (load ("../../../obj/src/C" ^ "Theory"); true) handle _ => false
-  in if c_loaded then ignore (save_thm ("loaded_after_rerun", TRUTH)) else () end
+  in
+    if c_loaded then ignore (save_thm ("loaded_after_rerun", TRUTH))
+    else OS.Process.atExit (fn () =>
+      if OS.FileSys.access ("holbuild-theory-parents.txt", []) then
+        TextIO.closeOut (TextIO.openOut (c_module ^ ".first-run-exited"))
+      else ())
+  end
   else ();''',
 )
 failing_source = caught_source.replace(
@@ -893,6 +899,7 @@ build(failing_seed, "caught-load-failure")
 failing_edit = failing_source.replace(b"if false then\n  let", b"if true then\n  let")
 failed_retry = edit(failing_edit, failing_seed, "caught-load-failure", previous=failing_source, check_hydrate_retry=True)
 assert failed_retry["verdict"] == "failed" and "loaded C after rerun" in failed_retry["detail"], failed_retry
+assert (ROOT / "caught-load-failure/action/.holbuild/obj/src/CTheory.first-run-exited").is_file()
 
 SCRIPT.write_bytes(caught_source)
 caught_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
@@ -1292,7 +1299,7 @@ untimed, = (line for line in pending if line.startswith("untimed="))
 partial, = [int(at) for at in untimed.removeprefix("untimed=").split(",")]
 assert partial == PASSED.index(b"Theorem edited:"), untimed
 replay_preparation(offer, "prepare-timing")
-kept = [line.split() for line in index.read_text().splitlines() if line.startswith("context ")]
+kept = [line.split() for line in index.read_text().splitlines() if line.startswith("context-ref ")]
 assert any(int(row[2]) > len(PASSED) for row in kept), kept
 
 

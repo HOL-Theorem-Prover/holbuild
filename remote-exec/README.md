@@ -1574,6 +1574,11 @@ to restore the previous indexes.
 
 [Proof calls over HTTP](CALLS.md) documents the versioned call protocol.
 
+Upgrade all coordinator replicas before workers that send diagnostics with
+`unavailable` call finishes. Roll back those workers before the coordinator.
+Older coordinators reject these finishes with HTTP 422, so a worker retries
+until it can finish or reaches its lease or drain deadline.
+
 ### Rolling out edit-check goal differences
 
 Upgrade every coordinator replica to a version that accepts the

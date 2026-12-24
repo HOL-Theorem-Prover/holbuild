@@ -3327,6 +3327,9 @@ with path.open("a+") as lock, socket.socket(socket.AF_UNIX) as bridge:
 
         signal.signal(signal.SIGTERM, stopped)
     emit("candidate", b"worker proof")
+    if "invocation=module-evicted\\n" in request:
+        emit("status", b"unavailable prepared module library.pmo was lost")
+        sys.exit(0)
     if "invocation=lost-lease\\n" in request:
         signal.pause()
     if "invocation=killed\\n" in request:
@@ -3406,14 +3409,19 @@ async def worker_claim(
 
 
 @pytest.mark.parametrize(
-    ("invocation", "detail"),
+    ("invocation", "outcome", "detail"),
     [
-        ("wrapper-failure", 'HOL exited before the solver finished\nwrapper: could not start "HOL"\n' + "x" * 10000),
-        ("refused-replay", "the replay stopped at the failed proof of ev_step_ok_initial_fmp"),
-        ("refused-replay-long", "the replay stopped at the failed proof of long\ufffd" + "x" * 10000),
-        ("limit-status", "the call driver ended with status limit"),
+        (
+            "wrapper-failure",
+            "failed",
+            'HOL exited before the solver finished\nwrapper: could not start "HOL"\n' + "x" * 10000,
+        ),
+        ("refused-replay", "failed", "the replay stopped at the failed proof of ev_step_ok_initial_fmp"),
+        ("refused-replay-long", "failed", "the replay stopped at the failed proof of long\ufffd" + "x" * 10000),
+        ("limit-status", "failed", "the call driver ended with status limit"),
+        ("module-evicted", "unavailable", "prepared module library.pmo was lost"),
     ],
-    ids=["wrapper-failure", "refused", "refused-long", "other-status"],
+    ids=["wrapper-failure", "refused", "refused-long", "other-status", "module-evicted"],
 )
 async def test_worker_relays_the_drivers_failure_detail_to_client(
     http: httpx.AsyncClient,
@@ -3423,12 +3431,16 @@ async def test_worker_relays_the_drivers_failure_detail_to_client(
     server: Server,
     tmp_path: Path,
     invocation: str,
+    outcome: str,
     detail: str,
 ) -> None:
     claim = await worker_claim(http, server, point.request(invocation))
     finish_path = f"{attempt_path(str(claim.call_id), str(claim.attempt_token))}/finish"
-    oversized = await http.post(finish_path, json={"outcome": "failed", "detail": "x" * 8193}, headers=WORKER)
+    oversized = await http.post(finish_path, json={"outcome": outcome, "detail": "x" * 8193}, headers=WORKER)
     assert oversized.status_code == 422
+    if outcome == "unavailable":
+        invalid = await http.post(finish_path, json={"outcome": "done", "detail": detail}, headers=WORKER)
+        assert invalid.status_code == 422
     worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
     pins = CallPins(tmp_path, worker)
     try:
@@ -3443,9 +3455,13 @@ async def test_worker_relays_the_drivers_failure_detail_to_client(
             Phases(),
             time.monotonic(),
         )
-        *_, tail = await follow(http, str(claim.call_id))
-        assert tail["state"] == tail["outcome"] == "failed"
+        *frames, tail = await follow(http, str(claim.call_id))
+        assert tail["state"] == "failed" and tail["outcome"] == outcome
         assert tail["detail"] == detail[:CALL_DETAIL_LIMIT]
+        if outcome == "unavailable":
+            [result_frame] = frames
+            assert result_frame["frame"]["kind"] == "candidate"
+            assert b64decode(result_frame["frame"]["content"]) == b"worker proof"
         assert (await follow(replica, str(claim.call_id)))[-1] == tail
         path = f"/v1/calls/{claim.call_id}/follow"
         assert (await http.get(path)).status_code == 401

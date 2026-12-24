@@ -247,17 +247,27 @@ class HostTracker:
     def has_sightings(self, host: str, kind: WorkerKind) -> bool:
         return host in self._sightings(kind)
 
-    def first_check_workers_present(self, host: str, tier: str, now: datetime) -> bool:
-        return (
-            any(
-                not sighting.draining and "high" in sighting.tiers and tier in sighting.tiers
-                and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
-                for _, sighting in self.ordinary_workers(host)
-            )
-            and any(
-                not sighting.draining and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
-                for sighting in self.check_workers.get(host, {}).values()
-            )
+    def has_idle_ordinary_worker(
+        self, host: str, tier: str, now: datetime, *, include_pending: bool = False, burst_only: bool = False,
+    ) -> bool:
+        active = list(self._active_children(now, host=host, include_pending=include_pending))
+        limit = self._room_limit(host, "ordinary")
+        if limit is not None and len(active) >= limit:
+            return False
+        busy = {lease.worker for lease in active}
+        return any(
+            tier in sighting.tiers and not sighting.draining
+            and (not burst_only or "high" in sighting.tiers)
+            and worker not in busy and self._active(host, worker, now)
+            for worker, sighting in self.ordinary_workers(host)
+        )
+
+    def first_check_workers_present(
+        self, host: str, tier: str, now: datetime, *, include_pending: bool = False,
+    ) -> bool:
+        return self.has_idle_ordinary_worker(host, tier, now, include_pending=include_pending, burst_only=True) and any(
+            not sighting.draining and (now - sighting.at).total_seconds() < HOST_REPORT_SECONDS
+            for sighting in self.check_workers.get(host, {}).values()
         )
 
     def check_status(self, host: str) -> list[CheckWorkerStatus]:

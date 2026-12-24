@@ -73,15 +73,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         while not (control / f"{stem}-release").exists():
             time.sleep(0.01)
 
-    def gate_action_put(self, sequence, position):
+    def gate_action_put(self, sequence: int | None, position: str, *, key: str | None = None) -> None:
         if control is None or sequence is None:
             return
-        stem = f"action-put-{sequence}-{position}"
-        if not (control / f"{stem}-enable").exists():
-            return
-        (control / f"{stem}-event").write_text("observed\n", encoding="utf-8")
-        while not (control / f"{stem}-release").exists():
-            time.sleep(0.01)
+        stems = [f"action-put-{sequence}-{position}"]
+        if key is not None:
+            stems.append(f"action-put-key-{key}-{position}")
+        for stem in stems:
+            if not (control / f"{stem}-enable").exists():
+                continue
+            (control / f"{stem}-event").write_text("observed\n", encoding="utf-8")
+            while not (control / f"{stem}-release").exists():
+                time.sleep(0.01)
 
     def gate_action_get(self) -> None:
         if control is None or not self.path.startswith("/ac/"):
@@ -451,9 +454,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path.parent.mkdir(parents=True, exist_ok=True)
         # Into place whole, so a concurrent GET of the same object never reads it half-written.
         partial = path.with_name(f".{path.name}.{threading.get_ident()}.partial")
-        partial.write_bytes(data)
+        chunk_size = 64 * 1024
+        # Bound both the writes and the buffer that may combine them.
+        with partial.open("wb", buffering=chunk_size) as output:
+            for offset in range(0, len(data), chunk_size):
+                output.write(data[offset : offset + chunk_size])
         os.replace(partial, path)
-        self.gate_action_put(action_sequence, "after")
+        self.gate_action_put(action_sequence, "after", key=path.name)
         self.send_response(201)
         self.end_headers()
 
