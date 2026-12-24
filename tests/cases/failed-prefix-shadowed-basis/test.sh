@@ -32,6 +32,8 @@ Ancestors bool
 Libs appLib
 
 datatype script_stage = compile | phrase | finish | reader | generated;
+structure Portable = struct val pack = 1 end;
+(* LINE in a comment does not renumber the source. *)
 
 Theorem before_shadow:
   T
@@ -88,3 +90,4 @@ if ! build "$tmpdir/fixed.log"; then
   exit 1
 fi
 require_grep "ATheory built" "$tmpdir/fixed.log"
+require_no_grep '^holbuild script-timing kind=gap ' "$project/.holbuild/logs/current/failed-prefix-shadowed-basis/ATheory/build.log"

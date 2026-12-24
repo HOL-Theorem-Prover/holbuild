@@ -46,6 +46,15 @@ SML
 (cd "$project" && "$HOLBUILD_BIN" --json build ShadowClientTheory) > "$tmpdir/json-build.log" 2>&1
 require_file "$project/.holbuild/obj/src/ShadowClientTheory.dat"
 
+# A project library can shadow the interrupt structures before script start.
+cat >> "$project/src/ShadowSize.sml" <<'SML'
+structure Portable = struct val pack = 1 end;
+structure Thread = struct val pack = 1 end;
+SML
+(cd "$project" && "$HOLBUILD_BIN" --json build --skip-checkpoints --force ShadowClientTheory) > "$tmpdir/interrupt-build.log" 2>&1
+require_file "$project/.holbuild/obj/src/ShadowClientTheory.dat"
+sed -i '/^structure \(Portable\|Thread\) = struct val pack = 1 end;$/d' "$project/src/ShadowSize.sml"
+
 # Avoid the checkpoint runtime's own Position dependency in this case.
 cat >> "$project/src/ShadowSize.sml" <<'SML'
 structure Position = struct open Position val toString = 64 end;

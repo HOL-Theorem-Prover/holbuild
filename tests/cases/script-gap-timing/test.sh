@@ -73,6 +73,21 @@ build_timing TimingTheory
 require_grep '^holbuild script-timing kind=tail seconds=.* longest-phrase=[0-9][0-9]*-101 ' "$log"
 sed -i '/^#(LINE=100)$/d' "$project/src/TimingScript.sml"
 
+cp "$project/src/TimingScript.sml" "$tmpdir/original.sml"
+sed -i '/^val slow_evaluation/{i local
+s/^/  /
+a in\n  val evaluation = slow_evaluation\nend;
+}' "$project/src/TimingScript.sml"
+extent() {
+  awk '/^#\(LINE=100\)$/ {delta = 100 - NR} /^local$/ {first = NR + delta} /^end;$/ {print first "-" (NR + delta)}' "$project/src/TimingScript.sml"
+}
+build_timing TimingTheory
+require_grep "^holbuild script-timing kind=tail seconds=.* longest-phrase=$(extent) " "$log"
+sed -i '/^Theorem second/i #(LINE=100)' "$project/src/TimingScript.sml"
+build_timing TimingTheory
+require_grep "^holbuild script-timing kind=tail seconds=.* longest-phrase=$(extent) " "$log"
+mv "$tmpdir/original.sml" "$project/src/TimingScript.sml"
+
 cat > "$project/src/CompoundScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "Compound";

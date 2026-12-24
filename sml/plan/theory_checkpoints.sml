@@ -65,6 +65,10 @@ structure HolbuildTheoryCheckpoints : sig
   | Inline
   type termination = termination
   exception Error of string
+  datatype script_fragment = Generated of string | SourceSlice of int * int
+  val stage_source: string -> {offset: int, line: int, col: int option} list -> script_fragment list ->
+    {text: string, ranges: (int * int * int) list}
+  val script_clock_file: string
   val file_pragma: string -> string
   val generated_code_pragma: string -> string
   val instrument:
@@ -84,7 +88,7 @@ structure HolbuildTheoryCheckpoints : sig
      source_name: string,
      start_offset: int,
      tactic_timeout: real option,
-     termination_repl: string option, terminations: termination list, timeout_marker: string option, goal_differences: bool, trace_all: bool} -> string
+     termination_repl: string option, terminations: termination list, timeout_marker: string option, goal_differences: bool, trace_all: bool} -> script_fragment list
   val runtime_reinstall_prelude:
    {checkpoint_enabled: bool,
      checkpoint_seconds: real,
@@ -260,6 +264,8 @@ fun declaration_timing_prelude timeout_marker =
      "val _ = HolbuildProbePoints.load (Option.map OS.Path.dir (" ^ option_string_sml timeout_marker ^ "));",
      "val _ = OS.Process.atExit HolbuildProbePoints.finish_declarations;"]
 
+val script_clock_file = ".hol/holbuild-script-clock.sml"
+
 fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all} =
   ["val _ = HolbuildProofRuntime.install {checkpoint_enabled = " ^
      (if checkpoint_enabled then "true" else "false") ^
@@ -274,8 +280,7 @@ fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed
      ", goal_differences = " ^ Bool.toString goal_differences ^
      ", trace_all = " ^ (if trace_all then "true" else "false") ^
      ", plan_only_marker = NONE : string option};",
-   "val _ = (CompilerSpecific.quietbind \"val _ = HolbuildScriptTiming.clock := SOME (HolbuildProofRuntime.hol_part_end_ref, HolbuildProofRuntime.hol_phases_ref);\" " ^
-   "handle e as Portable.Interrupt => PolyML.Exception.reraise e | _ => ());"] @
+   "val _ = HolbuildBindScriptDiagnostic " ^ HolbuildToolchain.sml_string script_clock_file ^ ";"] @
   (case (scan_failures, timeout_marker) of
        (SOME ({directory, groups, ...} : scan), SOME path) =>
          let
@@ -372,6 +377,51 @@ fun line_pragma ({line, col, ...} : position) =
     in pragma ^ CharVector.tabulate (Int.max (0, col - 1 - size pragma), fn _ => #" ") end
   else "#(LINE=" ^ Int.toString (line - 1) ^ ")\n" ^ CharVector.tabulate (col - 1, fn _ => #" ")
 
+datatype script_fragment = Generated of string | SourceSlice of int * int
+
+(* Number only the copied fragments. A pragma within a copy starts a new
+   range because it resets both the original and staged line counters. *)
+fun stage_source source line_pragmas fragments =
+  let
+    val content = ref ([] : string list)
+    val ranges = ref ([] : (int * int * int) list)
+    val staged = ref 0
+    val position = ref start_position
+    val pending = ref line_pragmas
+    fun write text = (content := text :: !content; staged := !staged + size text)
+    fun pragma ({offset, line, col} : {offset : int, line : int, col : int option}) =
+      let val prior = advance_position source (!position) offset
+      in position := {offset = offset, line = line, col = Option.getOpt (col, #col prior)} end
+    fun add mark_first original_first original_last =
+      if original_first >= original_last then () else
+      let
+        val here = advance_position source (!position) original_first
+        val mark_last = mark_first + original_last - original_first
+      in
+        position := here;
+        ranges := (mark_first, mark_last, #line here) :: !ranges
+      end
+    fun mark base first last at =
+      case !pending of
+          next :: rest =>
+            let val offset = #offset next in
+              if offset >= last then add (base + at - first) at last
+              else
+                (add (base + at - first) at offset;
+                 pragma next;
+                 pending := rest;
+                 mark base first last (Int.max (at, offset)))
+            end
+        | [] => add (base + at - first) at last
+    fun fragment (Generated text) = write text
+      | fragment (SourceSlice (first, last)) =
+          (mark (!staged) first last first;
+           write (String.substring (source, first, last - first)))
+  in
+    List.app fragment fragments;
+    {text = String.concat (rev (!content)), ranges = rev (!ranges)}
+  end
+
 fun source_line_pragma source offset =
   line_pragma (advance_position source start_position offset)
 
@@ -434,7 +484,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
     val code_pragma = generated_code_pragma source
     val deferred = ref 0
     fun one_line text = String.map (fn #"\n" => #" " | c => c) text
-    fun source_slice i j = String.substring(source, i, j - i)
+    fun source_slice i j = SourceSlice (i, j)
     fun active_checkpoint ({boundary, ...} : checkpoint) = boundary > start_offset
     fun active_declaration_checkpoint ({boundary, ...} : declaration_checkpoint) = boundary > start_offset
     fun active_termination ({definition_start, ...} : termination) = definition_start >= start_offset
@@ -542,7 +592,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  (use_runtime_source "sml/termination_checkpoint_runtime.sml") ^ ";"])
     fun loop pos events acc =
       case events of
-          [] => String.concat (rev (source_slice pos n :: acc))
+          [] => rev (source_slice pos n :: acc)
         | CheckpointEvent (checkpoint as {theorem_start, boundary, tactic_start, tactic_end, ...}) :: rest =>
             if boundary <= start_offset then loop pos rest acc
             else
@@ -551,16 +601,14 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                 val boundary_pragma = resume_at boundary
                 fun emit setup opening closing after =
                   loop boundary rest
-                    (boundary_pragma ::
-                     after ::
-                     "\n" ::
+                    (Generated boundary_pragma ::
+                     Generated ("\n" ^ after) ::
                      source_slice tactic_end boundary ::
-                     closing ::
+                     Generated closing ::
                      source_slice tactic_start tactic_end ::
-                     opening ::
+                     Generated opening ::
                      source_slice theorem_start tactic_start ::
-                     theorem_pragma ::
-                     setup ::
+                     Generated (setup ^ theorem_pragma) ::
                      source_slice pos theorem_start ::
                      acc)
                 fun next () = let val k = !deferred in deferred := k + 1; Int.toString k end
@@ -611,11 +659,11 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
             if boundary <= start_offset orelse boundary < pos then loop pos rest acc
             else
               loop boundary rest
-                (resume_at boundary ::
-                 save_context_line proof_runtime
+                (Generated (resume_at boundary) ::
+                 Generated (save_context_line proof_runtime
                    {label = "definition_context:" ^ #safe_name declaration_checkpoint,
                     context_path = #context_path declaration_checkpoint,
-                    context_ok = #context_ok declaration_checkpoint} ::
+                    context_ok = #context_ok declaration_checkpoint}) ::
                  source_slice pos boundary ::
                  acc)
         | (event as DeclarationTimingEvent {start, boundary, begin}) :: rest =>
@@ -625,8 +673,9 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                          else "end_declaration ()"
             in
               if offset < pos then loop pos rest acc
-              else loop offset rest (timing_at offset ::
-                  ("\nval _ = HolbuildProbePoints." ^ call ^ ";\n") :: source_slice pos offset :: acc)
+              else loop offset rest
+                (Generated ("\nval _ = HolbuildProbePoints." ^ call ^ ";\n" ^ timing_at offset) ::
+                 source_slice pos offset :: acc)
             end
         | TerminationEvent (termination as {definition_start, boundary, tactic_start, tactic_end, ...}, checkpoint) :: rest =>
             if definition_start < pos then loop pos rest acc
@@ -636,16 +685,13 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                 val boundary_pragma = resume_at boundary
               in
                 loop boundary rest
-                (boundary_pragma ::
-                 end_termination_line termination ::
+                (Generated (end_termination_line termination ^ boundary_pragma) ::
                  source_slice tactic_end boundary ::
-                 termination_tactic_suffix checkpoint termination ::
+                 Generated (termination_tactic_suffix checkpoint termination) ::
                  source_slice tactic_start tactic_end ::
-                 termination_tactic_prefix termination ::
+                 Generated (termination_tactic_prefix termination) ::
                  source_slice definition_start tactic_start ::
-                 definition_pragma ::
-                 begin_termination_line termination ::
-                 staged_runtime checkpoint ::
+                 Generated (staged_runtime checkpoint ^ begin_termination_line termination ^ definition_pragma) ::
                  source_slice pos definition_start ::
                  acc)
               end
@@ -654,8 +700,8 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
        else "val _ = HolbuildAbortDeclaration := HolbuildProbePoints.abort_declaration;\n")
     val start_pragma = resume_at start_offset
   in
-    String.concat [code_pragma, prelude_text, file_pragma source_name, start_pragma,
-                   loop start_offset (sorted_events ()) []]
+    Generated (code_pragma ^ prelude_text ^ file_pragma source_name ^ start_pragma) ::
+    loop start_offset (sorted_events ()) []
   end
 
 end

@@ -210,7 +210,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
       let
         val _ = check ()
         val preload = write_inputs staged
-        val _ = Base.write_text generated
+        val _ = Base.write_theory_source generated (#source_file action) source declarations
           (Setup.instrumented_source NONE policy NONE true (SOME timeout) (#source_name action)
              source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations)
         val restore =
@@ -296,20 +296,22 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
         val _ = Base.remove_file evidence
         val _ = Base.remove_file timing
         val _ = Base.remove_file restored_ok
-        val _ = Base.write_text generated
+        val prefix = String.substring (source, 0, boundary)
+        val _ = Base.write_theory_source generated (#source_file action) prefix declarations
               (Setup.instrumented_source NONE policy NONE false (SOME timeout) (#source_name action)
-            (String.substring (source, 0, boundary)) before_byte
+            prefix before_byte
             (List.filter (fn cp => #boundary cp <= boundary) theorem_checkpoints) []
             (List.filter (fn t => #boundary t <= boundary) termination_diagnostics)
             {spans = List.filter (fn (_, stop) => stop <= boundary) (#spans declarations),
-             line_pragmas = List.filter (fn {offset, ...} => offset <= boundary) (#line_pragmas declarations)} ^
-           "\nval _ = HolbuildProbePoints.finish_declarations ();\n" ^
+             line_pragmas = List.filter (fn {offset, ...} => offset <= boundary) (#line_pragmas declarations)} @
+           [HolbuildTheoryCheckpoints.Generated
+           ("\nval _ = HolbuildProbePoints.finish_declarations ();\n" ^
            "val _ = let val began = Time.now () in\n" ^
            "HolbuildCheckpointSaveRuntime.save_checkpoint {label = \"prepared_context\", default_share = false, " ^
            "path = " ^ TC.sml_string save ^ ", ok_text = \"holbuild-prepared-context-v1\\n\", " ^
            "depth = HolbuildRuntime.save_hierarchy_depth ()};\n" ^
            "HolbuildRuntime.write_lines " ^ TC.sml_string timing ^
-           " [LargeInt.toString (Time.toMicroseconds (Time.- (Time.now (), began)))] end;\n")
+           " [LargeInt.toString (Time.toMicroseconds (Time.- (Time.now (), began)))] end;\n")])
         val load_failure = "could not load checked state"
         fun run direct =
           let

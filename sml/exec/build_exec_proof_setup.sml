@@ -954,14 +954,16 @@ fun dependency_context_key project toolchain_key plan keys node =
     (deps_output_key project toolchain_key plan node)
 
 fun plain_source_from_checkpoint source_name source_text start_offset =
-  String.concat
-    [if start_offset <= 0 then ""
-     else HolbuildTheoryCheckpoints.generated_code_pragma source_text ^
-          Base.checkpoint_save_runtime_line () ^ "\n" ^
-          "val _ = HolbuildRuntime.restore_prover();\n",
-     HolbuildTheoryCheckpoints.file_pragma source_name,
-     HolbuildTheoryCheckpoints.source_line_pragma source_text start_offset,
-     String.extract(source_text, Int.max(0, start_offset), NONE)]
+  let
+    open HolbuildTheoryCheckpoints
+    val prelude =
+      if start_offset <= 0 then ""
+      else generated_code_pragma source_text ^ Base.checkpoint_save_runtime_line () ^ "\n" ^
+           "val _ = HolbuildRuntime.restore_prover();\n"
+  in
+    [Generated (prelude ^ file_pragma source_name ^ source_line_pragma source_text start_offset),
+     SourceSlice (Int.max (0, start_offset), size source_text)]
+  end
 
 fun mentions_at_identifier_start text word =
   let
@@ -1524,10 +1526,10 @@ fun failed_prefix_resume_source prefix_source policy scan contexts timeout_marke
          runtime_installed = true,
          defer = fn _ => HolbuildTheoryCheckpoints.Inline}
   in
-    String.concat
+    HolbuildTheoryCheckpoints.Generated (String.concat
       [HolbuildTheoryCheckpoints.generated_code_pragma source, prelude,
        HolbuildTheoryCheckpoints.file_pragma source_name, #1 resumed_timing,
-       begin_record, replay_block, finish_record, kept_context, #2 resumed_timing, suffix]
+       begin_record, replay_block, finish_record, kept_context, #2 resumed_timing]) :: suffix
   end
 
 datatype failure_repl_checkpoint =
