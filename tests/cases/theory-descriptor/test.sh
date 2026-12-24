@@ -380,11 +380,16 @@ assert captured[-1]["manifest_sha256"] == output["manifest_sha256"]
 assert "name=run-theory.descriptor.analysis\t" in hit_timing.read_text()
 assert list((fresh_cache / "checkpoint-store").glob("probe-deps-*/deps_loaded.save"))
 assert list(fresh_session.glob("checkpoint-store/checked-index.lease/*/current"))
+loaded_need = proof_runtime_need(captured)
+loaded_list = Path(loaded_need["list"]).read_text()
+assert bool(loaded_list) == bool(loaded_need["modules"]), (loaded_need, loaded_list)
 code, events, log = run_saved(original, "--session-checkpoints", str(fresh_session),
                               "--first-changed-byte", "0", cone_receipt=cold_receipt,
                               cache_dir=fresh_cache, cwd=cold_root)
 assert code == 0 and events[-1]["manifest_sha256"] == output["manifest_sha256"], (events, log)
-assert proof_runtime_need(events)["modules"] == [], events
+saved_need = proof_runtime_need(events)
+assert saved_need["modules"] == [] and Path(saved_need["list"]).read_text() == "", saved_need
+assert Path(loaded_need["list"]).read_text() == loaded_list, "a later run changed an earlier run's list"
 
 # An install can fail after writing Theory.sml and Theory.dat. A failed
 # fallback must not leave either those files or the previous load manifests.

@@ -680,8 +680,8 @@ If holbuild's own compiled proof code is missing from the cache, the event has
 .I proof_runtime
 set to true, and
 .I modules
-may be empty. A run that loads no parents then sends the event just before its
-verdict.
+may be empty. A run that hasn't sent the event looks for that code again just
+before its verdict, because a run from saved dependencies loads no parents.
 The run itself writes no module.
 .TP
 .B write\-modules \-\-holdir \fIPATH\fR \-\-list \fIFILE\fR \-\-event\-fd \fIN\fR [\fB\-\-trknl\fR]

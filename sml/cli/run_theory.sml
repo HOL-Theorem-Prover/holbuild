@@ -405,22 +405,25 @@ local
     end
 
   (* FIND gives the missing theory modules and lists them in the file it is
-     given.  A run checks once: before it loads its parents, or before its
-     verdict if it started from saved ones.
+     given.  A run checks before it loads its parents and before its verdict,
+     until it has sent the event.  An earlier run's caller may still have to read
+     its list, so a run without missing theory modules leaves that file alone.
      Module files only speed up loads, so a failure here loses no output. *)
   fun modules_need send log_dir tc =
     let
-      val checked = ref false
+      val sent = ref false
+      fun list_file name = Path.concat (log_dir, name)
       fun check find =
         let
-          val list = Path.concat (log_dir, "theory-modules.list")
           val _ = Base.ensure_dir log_dir
-          val missing = find list
+          val filled = list_file "theory-modules.list"
+          val missing = find filled
+          val list = if null missing then list_file "no-theory-modules.list" else filled
           val runtime = RuntimeModule.missing tc
           fun row (name, key) =
             Wire.object [Status.json_string_field "key" key, Status.json_string_field "name" name]
         in
-          if null missing andalso not runtime then ()
+          if null missing andalso not runtime then false
           else
             (if null missing then Base.write_text list "" else ();
              send "modules_need"
@@ -428,13 +431,14 @@ local
                  Status.json_string_field "holdir" (#holdir tc),
                  Status.json_string_field "list" list,
                  Wire.field "modules" (Wire.array (map row missing))]
-                @ (if runtime then [Status.json_bool_field "proof_runtime" true] else [])))
+                @ (if runtime then [Status.json_bool_field "proof_runtime" true] else []));
+             true)
         end
         handle Thread.Interrupt => raise Thread.Interrupt
              | e as Wire.EventOutput _ => raise e
-             | e => Base.warn ("theory modules not checked: " ^ General.exnMessage e)
+             | e => (Base.warn ("theory modules not checked: " ^ General.exnMessage e); false)
     in
-      fn find => if !checked then () else (checked := true; check find)
+      fn find => if !sent then () else sent := check find
     end
 
   fun missing_theory_modules count root tc wanted list =

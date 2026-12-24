@@ -308,7 +308,8 @@ library.
 holbuild's own proof code is a module too. Without it, each run that starts from saved
 dependencies first compiles that code, which takes about a second. If it's missing, the
 event has `"proof_runtime": true`. `modules` is then empty if no theory module is
-missing, and a run that loads no parents sends the event just before its verdict.
+missing. A run that hasn't sent the event looks for this module again just before its
+verdict, because a run from saved dependencies loads no parents.
 
 After the run, write them in the same directory:
 
