@@ -2269,14 +2269,16 @@ async def test_repeat_uses_its_burst_savers_idle_ordinary_worker_when_checks_are
 
 
 @pytest.mark.parametrize(
-    ("state", "preferred"),
+    ("state", "preferred", "path"),
     [
-        ("warm", False), ("warm", True), ("busy", False), ("busy", True),
-        ("tail", True), ("short", True), ("refused", True),
+        ("warm", False, "push"), ("warm", True, "push"),
+        ("busy", False, "push"), ("busy", True, "push"),
+        ("warm", True, "pull"), ("busy", True, "pull"),
+        ("tail", True, "push"), ("short", True, "push"), ("refused", True, "push"),
     ],
 )
-async def test_released_repeat_prefers_its_parked_ordinary_saver(
-    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, state: str, preferred: bool,
+async def test_released_repeat_prefers_its_ordinary_saver(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, state: str, preferred: bool, path: str,
 ) -> None:
     coordinator.settings.warm_workers = 1 if state == "tail" else 4
     burst = state in {"busy", "tail", "refused"}
@@ -2318,6 +2320,9 @@ async def test_released_repeat_prefers_its_parked_ordinary_saver(
             (away, ["standard"], "check"), (away, away_tiers, "ordinary"), (home, home_tiers, "ordinary"),
         ):
             worker = f"{host.id}-{kind}"
+            if path == "pull" and kind == "ordinary":
+                coordinator.report_worker(host.id, worker, tiers, idle=True, host_report=host)
+                continue
             tasks[worker] = asyncio.create_task(poll(host, tiers, kind))
             await wait_until(lambda: any(w.worker == worker for w in coordinator.claim_waiters), 2)
         if refused is None:
@@ -2325,7 +2330,10 @@ async def test_released_repeat_prefers_its_parked_ordinary_saver(
         else:
             assert (await complete(http, refused["attempt_token"], result("edit", "failed", "memory_refused"))).is_success
         winner = "home-ordinary" if state in {"warm", "busy"} else "away-ordinary"
-        picked = await asyncio.wait_for(asyncio.shield(tasks[winner]), 2)
+        if path == "pull":
+            picked = await claim(http, home_tiers[0], winner, host=asdict(home), also_claim=home_tiers[1:])
+        else:
+            picked = await asyncio.wait_for(asyncio.shield(tasks[winner]), 2)
         assert picked is not None and picked["batch_id"] == str(batch)
     finally:
         for task in tasks.values():
