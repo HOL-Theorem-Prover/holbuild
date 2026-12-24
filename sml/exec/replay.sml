@@ -211,7 +211,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
         val _ = check ()
         val preload = write_inputs staged
         val _ = Base.write_text generated
-          (Setup.instrumented_source NONE policy NONE true (SOME timeout) (#source_name action)
+          (Setup.instrumented_source tc NONE policy NONE true (SOME timeout) (#source_name action)
              source boundary theorem_checkpoints declaration_checkpoints termination_diagnostics declarations)
         val restore =
           if null restored then "val _ = use " ^ TC.sml_string preload ^ ";\n"
@@ -297,7 +297,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
         val _ = Base.remove_file timing
         val _ = Base.remove_file restored_ok
         val _ = Base.write_text generated
-              (Setup.instrumented_source NONE policy NONE false (SOME timeout) (#source_name action)
+              (Setup.instrumented_source tc NONE policy NONE false (SOME timeout) (#source_name action)
             (String.substring (source, 0, boundary)) before_byte
             (List.filter (fn cp => #boundary cp <= boundary) theorem_checkpoints) []
             (List.filter (fn t => #boundary t <= boundary) termination_diagnostics)

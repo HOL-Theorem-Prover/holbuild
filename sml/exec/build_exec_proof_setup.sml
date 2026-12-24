@@ -73,7 +73,7 @@ val heap_runtime_source_files =
    exported by holbuild with the same sources. *)
 val runtime_source_files =
   heap_runtime_source_files @
-  ["sml/proof_runtime.sml", "sml/probe_points_runtime.sml", "sml/termination_checkpoint_runtime.sml", "sml/tactic_compat_runtime.sml", "sml/diagnostic_limits.sml", "sml/deferred_proofs_runtime.sml"] @
+  HolbuildProofRuntimeModule.sources @ ["sml/termination_checkpoint_runtime.sml"] @
   map (fn file => Base.normalize_path (Path.concat("sml/analyser", file)))
       HolbuildHolSharedCache.analyser_source_files
 
@@ -889,33 +889,33 @@ fun remember_output_digests project toolchain_key plan nodes =
     digests
   end
 
+fun output_lines_key lines = HolbuildToolchain.hash_text (String.concat ("holbuild-deps-output-v1\n" :: lines))
+
 fun deps_output_key_for key_of deps digest =
   let
-    fun line dep = Option.map (fn hash => key_of dep ^ " " ^ hash) (digest dep)
+    fun line dep = Option.map (fn hash => key_of dep ^ " " ^ hash ^ "\n") (digest dep)
     val lines = map line deps
   in
-    if List.all Option.isSome lines then
-      SOME (HolbuildToolchain.hash_text (KV.render ("holbuild-deps-output-v1" :: map valOf lines)))
-    else NONE
+    if List.all Option.isSome lines then SOME (output_lines_key (map valOf lines)) else NONE
   end
 
 fun render_deps_output_key deps digest = deps_output_key_for HolbuildBuildPlan.key deps digest
 
 fun deps_output_key_with fresh plan node =
   let
-    val deps = HolbuildBuildPlan.transitive_project_deps plan node
-    fun cached dep = HolbuildBuildPlan.cached_output_digest plan dep
-    val computed =
-      case List.filter (fn dep => not (Option.isSome (cached dep))) deps of
-          [] => []
-        | missing => fresh missing
-    fun digest dep =
-      case cached dep of
-          SOME digest => SOME digest
-        | NONE =>
-            Option.map #2
-              (List.find (fn (node, _) => HolbuildBuildPlan.key node = HolbuildBuildPlan.key dep) computed)
-  in render_deps_output_key deps digest end
+    fun collect digest_of = HolbuildBuildPlan.dependency_output_lines plan digest_of node
+    fun with_fresh missing =
+      let
+        val computed =
+          List.foldl (fn ((dep, digest), index) => Binarymap.insert (index, HolbuildBuildPlan.key dep, digest))
+            (Binarymap.mkDict String.compare) (fresh missing)
+      in collect (fn dep => Binarymap.peek (computed, HolbuildBuildPlan.key dep)) end
+    val remembered = collect (fn _ => NONE)
+    val {lines, missing} =
+      if null (#missing remembered) then remembered else with_fresh (#missing remembered)
+  in
+    if null missing then SOME (output_lines_key lines) else NONE
+  end
 
 (* build_one invalidates the digest after the outputs become final. *)
 fun deps_output_key project toolchain_key plan node =
@@ -1357,7 +1357,7 @@ fun termination_repl_output policy timeout_marker =
 
 (* SHARE_FAILED_PREFIX: the script runs from the toolchain's base state with
    no deps heap (proof_runtime.sml). *)
-fun instrumented_source defer_proofs policy scan share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations (declarations : HolbuildTheoryCheckpoints.declaration_scan) =
+fun instrumented_source tc defer_proofs policy scan share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations (declarations : HolbuildTheoryCheckpoints.declaration_scan) =
   let val steps = proof_steps_enabled policy in
   if steps orelse not (null (#spans declarations)) then
     HolbuildTheoryCheckpoints.instrument
@@ -1377,7 +1377,8 @@ fun instrumented_source defer_proofs policy scan share_failed_prefix timeout_mar
        scan_failures = scan,
        goal_differences = goal_differences policy,
        trace_all = trace_steps policy,
-       runtime_installed = false,
+       runtime = SOME {proof_runtime = HolbuildProofRuntimeModule.proof_runtime_prelude tc,
+                       probe_points = HolbuildProofRuntimeModule.probe_points_prelude tc},
        defer = case defer_proofs of
                    SOME groups => checkpoint_deferral groups source_text checkpoints
                  | NONE => (fn _ => HolbuildTheoryCheckpoints.Inline)}
@@ -1521,7 +1522,7 @@ fun failed_prefix_resume_source prefix_source policy scan contexts timeout_marke
          goal_differences = goal_differences policy,
          trace_all = trace_steps policy,
          (* The resumed theorem and the suffix share the prelude's runtime. *)
-         runtime_installed = true,
+         runtime = NONE,
          defer = fn _ => HolbuildTheoryCheckpoints.Inline}
   in
     String.concat

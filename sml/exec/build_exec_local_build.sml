@@ -325,14 +325,13 @@ fun action_checkpoints tc policy checkpoint_root action source_text =
   action_checkpoints_with NONE tc policy checkpoint_root action source_text
 
 (* Failed-prefix checkpoints can have descendants created by a successful resume. *)
-fun run_theory_action_checkpoints check_cancelled inputs_stand retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
-                                 tc root checkout checkpoint_root base_context resume (action : Base.theory_action) sources
-      {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, deps = _} =
+fun run_theory_action_checkpoints
+      (request as {checkpoints = {theorem_checkpoints, declaration_checkpoints, ...}, ...} : TheoryActions.theory_run)
+      (hooks as {retrying, ...} : TheoryActions.run_hooks)
+      ({resume, policy, early_failure} : TheoryActions.attempt) =
   let
     fun run_attempt resume failure policy =
-      TheoryActions.run_theory_action check_cancelled inputs_stand retrying observe_child observe_checked on_verdict failure speculative_log cache_allowed policy
-        tc root checkout checkpoint_root base_context resume action sources
-        boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
+      TheoryActions.run_theory_action request hooks {resume = resume, early_failure = failure, policy = policy}
     fun run resume retries_left =
       run_attempt resume early_failure policy
       handle Base.RetryInvalidCheckpoint =>
@@ -345,6 +344,11 @@ fun run_theory_action_checkpoints check_cancelled inputs_stand retrying observe_
     run resume (length theorem_checkpoints + length declaration_checkpoints + 1)
   end
 
+(* Before a local build's child: writing the module costs about what the
+   child then saves, and later children load it too. *)
+fun write_proof_runtime_module tc =
+  HolbuildProofRuntimeModule.write_if_missing tc (Time.+ (Time.now (), Time.fromSeconds 60))
+
 fun completion_checkout root = SOME ("run-theory:" ^ root)
 
 fun build_theory_action inputs_stand cache_allowed policy tc root checkout checkpoint_root base_context (action : Base.theory_action) =
@@ -352,8 +356,15 @@ fun build_theory_action inputs_stand cache_allowed policy tc root checkout check
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
     val generated_metadata =
-      run_theory_action_checkpoints (fn () => ()) inputs_stand (fn () => ()) (fn _ => ()) NONE NONE NONE NONE cache_allowed policy tc root checkout checkpoint_root base_context NONE action
-        {original_source = source_text, script_source = source_text, completion_checkout = completion_checkout root} checkpoints
+      run_theory_action_checkpoints
+        {action = action, tc = tc, root = root, checkout = checkout, checkpoint_root = checkpoint_root,
+         base_context = base_context, cache_allowed = cache_allowed, speculative_log = NONE,
+         sources = {original_source = source_text, script_source = source_text, completion_checkout = completion_checkout root},
+         checkpoints = checkpoints}
+        {check_cancelled = #check_cancelled TheoryActions.no_hooks, inputs_stand = inputs_stand,
+         retrying = #retrying TheoryActions.no_hooks, observe_child = #observe_child TheoryActions.no_hooks,
+         observe_checked = NONE, on_verdict = NONE}
+        {resume = NONE, policy = policy, early_failure = NONE}
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
     generated_metadata
@@ -581,6 +592,7 @@ fun build_theory_from inputs_stand dat_hash_cache cache_allowed policy tc projec
        build_theory_action inputs_stand cache_allowed policy tc root (#root project) checkpoint_root base_context action
        before Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE))
       handle e => (Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE); raise e)
+    val _ = if cache_allowed then write_proof_runtime_module tc else ()
     val deps_loaded = Checkpoints.deps_loaded_path (TheoryActions.action_checkpoint_base checkpoint_root action) (#deps_key action)
     val prior = file_stamp deps_loaded
     (* Also after a failure: a stored heap HOL couldn't resume from was
@@ -1333,12 +1345,6 @@ fun pipelinable_machine_theory policy plan node =
   (not (ProofSetup.theorem_saves_enabled policy) orelse
    not (ProofSetup.checkpoint_target_enabled policy)) andalso
   pipeline_compatible policy plan node
-
-(* Deferred proofs run in the context their goal was stated in, which needs
-   the context-taking tactics of TC's HOL. *)
-fun has_context_tactics (tc : HolbuildToolchain.t) =
-  String.isSubstring "val TAC_PROOF_in" (Base.read_text (OS.Path.concat(#holdir tc, "src/1/Tactical.sig")))
-  handle IO.Io _ => false
 
 fun outline_skip_path root = OS.Path.concat(root, ".holbuild/plan/outline-skip")
 

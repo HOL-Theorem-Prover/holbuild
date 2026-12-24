@@ -95,6 +95,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
        until a deadline (see fill_module_store): the files it reads from the
        action root, and the writer given the root it finds them in. *)
     val write_modules = ref NONE
+    (* A theory action's toolchain, whose proof runtime module is written
+       after the result too. *)
+    val runtime_toolchain = ref (NONE : HolbuildToolchain.t option)
     fun cancel _ =
       if !cancelled then () else
       (cancelled := true;
@@ -1166,7 +1169,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         val pipelined =
           not (isSome edit) andalso pipeline andalso #pipeline spec andalso not forced andalso not (#probe_points spec) andalso null (#extra_outputs spec) andalso
           not (#check_only spec) andalso
-          LocalBuild.has_context_tactics tc
+          HolbuildToolchain.has_context_tactics tc
         val _ = phase "baseload" (fn () =>
           base_loaded := Run.base_loaded_modules
             {check_cancelled = check_cancelled, record_phase = fn entry => phases := entry :: !phases} tc)
@@ -1369,6 +1372,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                          phases := ("preloaded", 1) :: !phases)
                       val run = {context = fn () => !choice, ready = ready, release = release, stop = stop,
                                  active = fn () => not (!stopped) andalso not (#done child ()),
+                                 released = fn () => !released,
                                  child = child, admission = admission, observation = observation}
                       val _ = saved_preload := SOME {states = states, deps = #1 (hd states), started = started, run = run}
                     in () end
@@ -1768,6 +1772,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         fun set_write_modules () =
           if !HolbuildActionSandbox.child_completed andalso Shared.module_writer_supported tc
           then write_modules := SOME (fn () => Modules.prepare_module_writer remote root tc cone) else ()
+        val _ = runtime_toolchain := SOME tc
         val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec cutoff)
         val _ = note_heap_key_inputs tc spec cutoff action
         val _ = (cone_modules := NONE; Modules.store_missing_modules := NONE)
@@ -1797,7 +1802,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               if isSome scan
               then (Inputs.ProofFailure, msg)
               else Diagnostics.classify_run_failure_with_status status stage log_path oom_before msg
-            val failure_log = if isSome scan then Actions.first_scan_failure_log stage else log_path
+            val failure_log = if isSome scan then HolbuildTheoryFailureScan.first_scan_failure_log stage else log_path
           in
             if failure = Inputs.ProofFailure andalso Diagnostics.lost_restored_file (!resident) root msg failure_log then
               (Base.remove_file resident_file;
@@ -2340,19 +2345,24 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 end
               else NONE
             fun execute resume =
-              LocalBuild.run_theory_action_checkpoints check_cancelled (fn () => true) reset_checked observe_child
-                (if #probe_points spec then SOME observe_checked else NONE)
-                (case edit of NONE => scan_observer | SOME {emit, ...} =>
-                  SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
-                   replay_until = SOME (!first_changed),
-                   scan_report = SOME (emit "edit-failure" o Json.json_fields), proof_failure = NONE,
-                   scan_log = SOME {row_limit = NONE, ready = fn bounds => scan_log_bounds := bounds},
-                   point_ready =
-                     if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
-                     then SOME (report_point emit) else NONE})
-                early_failure (if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE) true policy tc
-                root (getOpt (checkout, root)) checkpoint_root base_context resume action
-                {original_source = original_source, script_source = source_text, completion_checkout = checkout} checkpoints
+              LocalBuild.run_theory_action_checkpoints
+                {action = action, tc = tc, root = root, checkout = getOpt (checkout, root), checkpoint_root = checkpoint_root,
+                 base_context = base_context, cache_allowed = true,
+                 speculative_log = if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE,
+                 sources = {original_source = original_source, script_source = source_text, completion_checkout = checkout},
+                 checkpoints = checkpoints}
+                {check_cancelled = check_cancelled, inputs_stand = #inputs_stand Actions.no_hooks,
+                 retrying = reset_checked, observe_child = observe_child,
+                 observe_checked = if #probe_points spec then SOME observe_checked else NONE,
+                 on_verdict = case edit of NONE => scan_observer | SOME {emit, ...} =>
+                   SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
+                     replay_until = SOME (!first_changed),
+                     scan_report = SOME (emit "edit-failure" o Json.json_fields), proof_failure = NONE,
+                     scan_log = SOME {row_limit = NONE, ready = fn bounds => scan_log_bounds := bounds},
+                     point_ready =
+                       if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
+                       then SOME (report_point emit) else NONE}}
+                {resume = resume, policy = policy, early_failure = early_failure}
             fun edit_run (request : Edit.request) =
               let
                 fun replay () = execute (SOME Actions.ReplayEdit)
@@ -3132,16 +3142,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
       (* The next action owns the checkpoint root. *)
       (sweep writer_checkpoints true;
        if !cancelled then none "cancelled" else
+       (Base.ensure_dir (OS.Path.concat (writer_root, ".holbuild"));
+       HolbuildActionSandbox.enable (writer_root, writer_checkpoints);
+       Option.app (fn tc => HolbuildProofRuntimeModule.write_if_missing tc (deadline ())) (!runtime_toolchain);
        case writer of
-           SOME (staged, write) =>
-             (if staged then HolbuildActionSandbox.enable (writer_root, writer_checkpoints) else ();
-              write writer_root (deadline ()))
-         | NONE => none "unscheduled")
+           SOME (_, write) => write writer_root (deadline ())
+         | NONE => none "unscheduled"))
     val {ms, installed, missing, probed, fetched, published, trace} =
       case post_result of
           SOME _ => sweep_and_write ()
         | NONE => none (if !cancelled then "cancelled" else "busy")
-    val _ = case writer of SOME (true, _) => HolbuildRemoveTree.remove_untrusted writer_root | _ => ()
+    val _ = HolbuildRemoveTree.remove_untrusted writer_root
     val _ = Option.app HolbuildFileLock.release post_result
     val _ =
       HolbuildStatus.message_stderr

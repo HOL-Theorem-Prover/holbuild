@@ -1152,7 +1152,7 @@ fun write_child_policy_with {module_cache = use_module_cache} tc path =
     if use_module_cache then HolbuildCache.touch store else ();
     write_text path
       ("(* HOL discovers sibling stages at startup; they can disappear during a load. *)\n" ^
-       "val _ = Meta.loadPath := List.filter (fn dir => not " ^
+       "val _ = Meta.loadPath := List.filter (fn dir => Bool.not " ^
        "(String.isSubstring \"/.holbuild/stage/\" (dir ^ \"/\"))) (!Meta.loadPath);\n" ^
        artifact_layout_line tc (FS.fullPath (Path.dir path)) ^ "\n" ^
        String.concat
@@ -1356,7 +1356,7 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
      "  fun line () = #line (fileline ()) + 1",
      "in",
      (* HOL's uncaught exception can otherwise share the last line of script output. *)
-     "  (while not (eof ()) do (",
+     "  (while Bool.not (eof ()) do (",
      "    " ^ compile_one ^ ";",
      "    " ^ clear_error ^ "if !HolbuildQUseFailOnError andalso QUse.hadError () then " ^
        (if time_declarations then "(" ^ abort ^ failure_event ^ "OS.Process.exit OS.Process.failure)" else "OS.Process.exit OS.Process.failure") ^

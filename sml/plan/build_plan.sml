@@ -39,7 +39,6 @@ structure HolbuildBuildPlan : sig
   val analysis_state: t -> HolbuildComponentProvider.analysis_state
   val build_key_index: node list -> (string * int) vector
   val cached_dependency_context_key: t -> node -> string -> string option
-  val cached_output_digest: t -> node -> string option
   val canonical_fields: string list -> string
   val canonical_list: string -> string list -> string list
   val changed_input: t -> string option
@@ -47,6 +46,10 @@ structure HolbuildBuildPlan : sig
   val dependencies: t -> node -> HolbuildDependencies.t
   val dependency_cache_path: HolbuildSourceIndex.source -> string
   val dependency_reason_text: dependency_reason -> string
+  (* What a node's dependencies add to its deps_output_key, in
+     transitive_project_deps' order, and those without a digest.  The function
+     gives digests for dependencies with none remembered. *)
+  val dependency_output_lines: t -> (node -> string option) -> node -> {lines: string list, missing: node list}
   val describe: (node -> string list) -> string -> t -> unit
   val direct_external_libs: t -> node -> string list
   val direct_external_theories: t -> node -> string list
@@ -361,7 +364,7 @@ type t =
    selected_adjacency : int list Vector.vector,
    dependency_closure_cache : node list option array,
    dependency_context_key_cache : (string * string) option array,
-   output_digest_cache : string option array,
+   output_line_cache : string option array,
    extra_inputs_key_cache : string option option array,
    input_expansions : (string, input_expansion) Binarymap.dict ref,
    input_hashes : (string, string) Binarymap.dict ref,
@@ -678,19 +681,33 @@ fun remember_dependency_context_key
   Array.update(dependency_context_key_cache, plan_node_id plan node,
                SOME (context_id, value))
 
-(* A node's output digest, memoized while its outputs stay as they are; see
-   output_digest in build_exec.sml. *)
-fun cached_output_digest (plan as {output_digest_cache, ...} : t) node =
-  Array.sub(output_digest_cache, plan_node_id plan node)
+fun output_line node digest = key node ^ " " ^ digest ^ "\n"
 
-fun remember_output_digest (plan as {output_digest_cache, ...} : t) node digest =
-  Array.update(output_digest_cache, plan_node_id plan node, SOME digest)
+(* A node's output line, memoized while its outputs stay as they are; see
+   output_digest in build_exec_proof_setup.sml. *)
+fun remember_output_digest (plan as {output_line_cache, ...} : t) node digest =
+  Array.update(output_line_cache, plan_node_id plan node, SOME (output_line node digest))
 
-fun forget_output_digest (plan as {output_digest_cache, ...} : t) node =
-  Array.update(output_digest_cache, plan_node_id plan node, NONE)
+fun forget_output_digest (plan as {output_line_cache, ...} : t) node =
+  Array.update(output_line_cache, plan_node_id plan node, NONE)
 
-fun forget_output_digests ({output_digest_cache, ...} : t) =
-  Array.modify (fn _ => NONE) output_digest_cache
+fun forget_output_digests ({output_line_cache, ...} : t) =
+  Array.modify (fn _ => NONE) output_line_cache
+
+fun dependency_output_lines (plan as {output_line_cache, selected_node_index, ...} : t) digest_of node =
+  let
+    fun collect (id, (lines, missing)) =
+      case Array.sub(output_line_cache, id) of
+          SOME line => (line :: lines, missing)
+        | NONE =>
+            let val dep = Vector.sub(selected_node_index, id)
+            in
+              case digest_of dep of
+                  SOME digest => (output_line dep digest :: lines, missing)
+                | NONE => (lines, dep :: missing)
+            end
+    val (lines, missing) = project_dependency_fold plan collect node ([], [])
+  in {lines = rev lines, missing = rev missing} end
 
 (* The script's own directory in the root package; in a dependency, its
    directory under the package's extra-output root, so that no project writes
@@ -1013,7 +1030,7 @@ fun assemble {nodes, name_index, roots, selected, analysis, dependency_graph, ho
        build_selected_adjacency selected_key_index selected dependency_graph,
      dependency_closure_cache = Array.array(length selected, NONE),
      dependency_context_key_cache = Array.array(length selected, NONE),
-     output_digest_cache = Array.array(length selected, NONE),
+     output_line_cache = Array.array(length selected, NONE),
      extra_inputs_key_cache = Array.array(length selected, NONE),
      input_expansions = ref (Binarymap.mkDict String.compare),
      input_hashes = ref (Binarymap.mkDict String.compare),
