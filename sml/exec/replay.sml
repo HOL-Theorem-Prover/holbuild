@@ -157,13 +157,14 @@ fun from_contexts check ({module_store, ...} : 'a kept) store family contexts ru
     fun try_context (state : Checked.state) =
       let
         val {restored, deps_heap} = Actions.checked_context_ancestry (Actions.store_path store family) (#files state)
+        val references = SOME (Checked.state_modules state) handle Base.Error _ => NONE
         val launched = ref false
         fun unavailable error = if !launched then raise error else NONE
       in
-        SOME (HolbuildSavedPoint.with_pinned_modules check module_store (rev restored) (Checked.state_modules state)
-          (fn modules =>
+        Option.map (fn refs =>
+          HolbuildSavedPoint.with_pinned_modules check module_store (rev restored) refs (fn modules =>
             (launched := true;
-             run {boundary = #boundary state, restored = restored, deps_heap = deps_heap, modules = modules})))
+             run {boundary = #boundary state, restored = restored, deps_heap = deps_heap, modules = modules}))) references
         handle RestoreFailed => NONE
              | e as HolbuildSavedPoint.Unavailable _ => unavailable e
              | e as HolbuildFileLock.Error _ => unavailable e
