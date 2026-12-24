@@ -915,6 +915,13 @@ for transport in native cli no-zstd gzip; do
   )
 done
 rm "$tmpdir/control/cas-stale-miss-$one_blob" "$tmpdir/control/cas-gzip-$one_blob"
+# A descriptor from a rejected wrapper must not constrain a later unlisted fetch.
+sed "s/^blob $one_blob .*/blob $one_blob 0/" "$tmpdir/listed-entry" > "$tmpdir/control/ac-stale-$one_ac"
+run_action revalidated-stale-size 0 --remote-exec "$coordinator" --output marker --output piece \
+  --script "$runner/produce-one.sml" hol:bool
+[[ $(line revalidated-stale-size HOL:boolTheory cached) == "$one" ]]
+[[ $(posts) == "$before" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
 mv "$tmpdir/listed-entry" "$(ac_file "$one")"
 
 for damage in missing corrupt; do

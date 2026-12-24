@@ -1547,14 +1547,14 @@ fun run_entry get_action run_key outputs =
         end
         handle Base.Error _ => NONE
 
-fun use_remote_run_entry remote key outputs {retry_missing, search_replicas} use_outputs =
+fun use_remote_run_entry remote key outputs {retry_missing, search_replicas} use_entry =
   let
     fun read revalidated =
-      Option.map (use_outputs revalidated o #outputs) (HolbuildRemoteCache.get_run_entry remote key (SOME outputs))
+      Option.map (use_entry revalidated) (HolbuildRemoteCache.get_run_entry remote key (SOME outputs))
     fun retry () = HolbuildRemoteCache.revalidating (fn () =>
       HolbuildRemoteCache.required (fn () =>
         if search_replicas then
-          HolbuildRemoteCache.find_run_entry remote key (SOME outputs) (use_outputs true o #outputs)
+          HolbuildRemoteCache.find_run_entry remote key (SOME outputs) (use_entry true)
         else Option.join (read true)))
   in
     case read false of
@@ -1564,8 +1564,8 @@ fun use_remote_run_entry remote key outputs {retry_missing, search_replicas} use
   end
 
 fun run_already_done remote run_key outputs =
-  Option.isSome (use_remote_run_entry remote run_key outputs {retry_missing = false, search_replicas = false} (fn _ => fn found =>
-    if List.all (HolbuildRemoteCache.blob_served_required remote o #2) found
+  Option.isSome (use_remote_run_entry remote run_key outputs {retry_missing = false, search_replicas = false} (fn _ => fn entry =>
+    if List.all (HolbuildRemoteCache.blob_served_required remote o #2) (#outputs entry)
     then SOME () else NONE))
 
 fun run_node_name node = Base.package node ^ ":" ^ Base.logical_name node
@@ -2018,21 +2018,20 @@ fun fetch_run_outputs dir run fetch = with_run_outputs lock_fetched_run dir run 
 
 fun prefetch_run remote dir outputs (run : run) =
   let
-    fun fetch tmp (output, hash) =
+    fun stage revalidated ({outputs, blobs, ...} : HolbuildRemoteCache.run_entry) =
       let
-        val download = if HolbuildRemoteCache.has_blob remote hash then HolbuildRemoteCache.fetch_blob
-                       else HolbuildRemoteCache.fetch_unlisted_blob
+        val sizes = Redblackmap.fromList String.compare (map (fn {sha256, size} => (sha256, size)) blobs)
+        fun fetch tmp (output, hash) =
+          case HolbuildRemoteCache.fetch_run_output remote
+                 {hash = hash, dst = Path.concat (tmp, output), size = Redblackmap.peek (sizes, hash)} of
+              HolbuildCacheBackend.Hit => true
+            | HolbuildCacheBackend.Miss => false
+            | HolbuildCacheBackend.Corrupt detail => raise HolbuildRemoteCache.Unavailable detail
       in
-        case download remote {hash = hash, dst = Path.concat (tmp, output)} of
-            HolbuildCacheBackend.Hit => true
-          | HolbuildCacheBackend.Miss => false
-          | HolbuildCacheBackend.Corrupt detail => raise HolbuildRemoteCache.Unavailable detail
-      end
-    fun stage revalidated found =
-      Option.map #2 (stage_run_outputs lock_fetched_run dir run (fn tmp =>
-        if HolbuildRemoteCache.required (fn () => List.all (fetch tmp) found)
-        then SOME () else NONE))
-      handle e as HolbuildRemoteCache.Unavailable _ => if revalidated then raise e else NONE
+        Option.map #2 (stage_run_outputs lock_fetched_run dir run (fn tmp =>
+          if HolbuildRemoteCache.required (fn () => List.all (fetch tmp) outputs)
+          then SOME () else NONE))
+      end handle e as HolbuildRemoteCache.Unavailable _ => if revalidated then raise e else NONE
   in
     use_remote_run_entry remote (#run_key run) outputs
       {retry_missing = HolbuildRemoteCache.reads_required (), search_replicas = true} stage

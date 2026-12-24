@@ -1041,16 +1041,16 @@ fun probe_action cache key =
        | e as Unavailable _ => raise e
        | _ => ActionUnreadable
 
-type run_entry = {text : string, outputs : (string * string) list}
+type run_entry = {text : string, outputs : (string * string) list, blobs : blob_entry list}
 
-fun decode_run_entry key names text : run_entry =
+fun decode_run_entry key names {manifest = text, blobs} : run_entry =
   let
     val outputs = HolbuildTheoryCacheManifest.run_manifest_outputs key text
     val _ = Option.app (fn expected =>
       if HolbuildTheoryCacheManifest.run_outputs_named expected outputs then ()
       else raise Unavailable ("unexpected outputs in remote run entry " ^ key)) names
   in
-    {text = text, outputs = outputs}
+    {text = text, outputs = outputs, blobs = blobs}
   end handle HolbuildTheoryCacheManifest.Error msg =>
     raise Unavailable ("invalid remote run entry " ^ key ^ ": " ^ msg)
 
@@ -1058,7 +1058,7 @@ fun decode_run_entry key names text : run_entry =
    an invalid run manifest is instead an unavailable run entry. The
    consumer inspects outputs after the metadata request has finished, so
    its CAS requests can use the cache's transport breaker independently. *)
-fun find_run_entry_using missing cache key names use_entry =
+fun find_run_entry cache key names use_entry =
   let
     fun read [] = NONE
       | read urls =
@@ -1087,24 +1087,23 @@ fun find_run_entry_using missing cache key names use_entry =
           in
             case status of
                 SOME (url, HolbuildHttp.Response 200) =>
-                  let val entry = decode_run_entry key names (remember_action cache (valOf (!parsed)))
+                  let
+                    val metadata = valOf (!parsed)
+                    val entry = decode_run_entry key names metadata
+                    val _ = remember_action cache metadata
                   in
                     case use_entry entry of
                         SOME result => SOME result
                       | NONE => read (List.filter (fn candidate => candidate <> url) urls)
                   end
-              | SOME (url, HolbuildHttp.Response 404) =>
-                  if !corrupt then unreadable ("corrupt remote action entry " ^ key)
-                  else (missing url; NONE)
+              | SOME (_, HolbuildHttp.Response 404) =>
+                  if !corrupt then unreadable ("corrupt remote action entry " ^ key) else NONE
               | _ => unreadable ("could not read remote action entry " ^ key)
           end
   in
     Stats.manifest_read key;
     read (action_urls cache key)
   end
-
-fun find_run_entry cache key names use_entry =
-  find_run_entry_using (fn _ => ()) cache key names use_entry
 
 fun get_run_entry cache key names = find_run_entry cache key names SOME
 
@@ -1182,7 +1181,7 @@ fun repair_run_action_replicas cache
       case traced "GET" url download (fn () => get {url = url, dst = download, timeout = stall_timeout_seconds}) of
           HolbuildHttp.Response 404 => NONE
         | HolbuildHttp.Response 200 =>
-            (SOME (decode (#manifest (metadata_manifest (File.read_text download))))
+            (SOME (decode (metadata_manifest (File.read_text download)))
              handle Error detail => unavailable url detail)
         | result as HolbuildHttp.Response code =>
             (if transient result then on_transient else unavailable) url ("GET returned HTTP " ^ Int.toString code)
@@ -1336,26 +1335,23 @@ fun put_run_action check cache names {key, text} =
   if disabled () then HolbuildCacheBackend.Skipped
   else
     let
-      val missed = ref NONE
       val get = get_status_using NONE (revalidation_headers true)
       fun before_put observe url put =
-        (check ();
-         if !missed = SOME url then (missed := NONE; put ())
-         else
-           let
-             val result = traced "GET" url "/dev/null" (fn () =>
-               get {url = url, dst = "/dev/null", timeout = stall_timeout_seconds})
-             val _ = observe result
-           in
-             case result of
-                 HolbuildHttp.Response 404 => (check (); put ())
-               (* A resident goes through the worker's checked reconciliation. *)
-               | HolbuildHttp.Response code =>
-                   if successful_put_code code then HolbuildHttp.Response 409 else result
-               | _ => result
-           end)
+        let
+          val _ = check ()
+          val result = traced "GET" url "/dev/null" (fn () =>
+            get {url = url, dst = "/dev/null", timeout = stall_timeout_seconds})
+          val _ = observe result
+        in
+          case result of
+              HolbuildHttp.Response 404 => (check (); put ())
+            (* A resident goes through the worker's checked reconciliation. *)
+            | HolbuildHttp.Response code =>
+                if successful_put_code code then HolbuildHttp.Response 409 else result
+            | _ => result
+        end
     in
-      case find_run_entry_using (fn url => missed := SOME url) cache key (SOME names) SOME of
+      case get_run_entry cache key (SOME names) of
           SOME existing =>
             if #text existing = text then HolbuildCacheBackend.AlreadyPresent
             else HolbuildCacheBackend.Conflict (hd (action_urls cache key))
@@ -1471,20 +1467,22 @@ fun fetch_cas_blob active get cache {hash, dst, timeout, size} =
        | e as Unavailable _ => raise e
        | e => HolbuildCacheBackend.Corrupt (General.exnMessage e)
 
+fun fetch_listed_blob active cache {hash, dst, size} =
+  let
+    val large = large_blob size
+    (* Guarded reads run inside the fill's bounded transfer pool. *)
+    val headers = revalidation_headers (reads_revalidate ())
+    val get = if large andalso not (Option.isSome active) then get_status_parallel_decode headers
+              else get_status_using active headers
+    val timeout = if large then large_blob_stall_timeout_seconds else stall_timeout_seconds
+  in
+    fetch_cas_blob active get cache {hash = hash, dst = dst, timeout = timeout, size = SOME size}
+  end
+
 fun fetch_blob_using active cache {hash, dst} =
   case lookup_blob cache hash of
       NONE => HolbuildCacheBackend.Miss
-    | SOME {size, ...} =>
-        let
-          val large = large_blob size
-          (* Guarded reads run inside the fill's bounded transfer pool. *)
-          val headers = revalidation_headers (reads_revalidate ())
-          val get = if large andalso not (Option.isSome active) then get_status_parallel_decode headers
-                    else get_status_using active headers
-          val timeout = if large then large_blob_stall_timeout_seconds else stall_timeout_seconds
-        in
-          fetch_cas_blob active get cache {hash = hash, dst = dst, timeout = timeout, size = SOME size}
-        end
+    | SOME {size, ...} => fetch_listed_blob active cache {hash = hash, dst = dst, size = size}
 
 val fetch_blob = fetch_blob_using NONE
 fun fetch_blob_while active = fetch_blob_using (SOME active)
@@ -1495,6 +1493,11 @@ fun fetch_unlisted_blob_within timeout cache {hash, dst} =
 
 fun fetch_unlisted_blob cache (request as {hash, ...}) =
   fetch_unlisted_blob_within (blob_stall_timeout cache hash) cache request
+
+fun fetch_run_output cache {hash, dst, size} =
+  case size of
+      SOME bytes => fetch_listed_blob NONE cache {hash = hash, dst = dst, size = bytes}
+    | NONE => fetch_unlisted_blob_within stall_timeout_seconds cache {hash = hash, dst = dst}
 
 fun put_blob cache {hash, src} =
   let

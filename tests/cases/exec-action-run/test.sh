@@ -228,10 +228,18 @@ repaired_first=$(output_blob "$run_key" first)
 require_grep "^$tmpdir/worker-run-repair/action\$" "$repaired_first"
 cp "$entry" "$tmpdir/run-live"
 
+# A cached negative response must not authorize overwriting an origin hit.
+ac=${entry##*/}
+touch "$tmpdir/control/ac-stale-miss-$ac"
+run_exec_action_in_worker_dir run-stale-404 "$spec"
+cmp "$entry" "$tmpdir/run-live"
+expect_exec_action run-stale-404 3 status=failed failure=publish
+require_grep 'publishstart:[0-9]' "$tmpdir/run-stale-404.result"
+rm "$tmpdir/control/ac-stale-miss-$ac"
+
 # The origin changes between the initial lookup and publication, while
 # ordinary GETs still see the old entry.
 control=$tmpdir/control
-ac=${entry##*/}
 cp "$tmpdir/run-dangling" "$entry"
 for name in ac-stale ac-stale-next; do
   cp "$tmpdir/run-dangling" "$control/$name-$ac"

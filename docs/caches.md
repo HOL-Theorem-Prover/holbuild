@@ -173,7 +173,9 @@ none.
 
 An entry for a [script run](remote-builds.md#running-a-script-on-workers) can
 outlive its output files. After a missing output, readers revalidate the entry
-to pick up repairs behind a cache proxy. A rerun repairs remote entries only
+to pick up repairs behind a cache proxy. The selected entry supplies any size
+checks for its output downloads. A worker revalidates a missing entry on each
+destination before inserting a result. A rerun repairs remote entries only
 where a referenced file is confirmed missing. A complete conflicting result
 blocks repair. A matching result whose files are available can be accepted
 when another replica is temporarily unavailable and no entry needs repair.

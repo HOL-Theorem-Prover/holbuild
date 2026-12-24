@@ -268,6 +268,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.send_response(int((control / name).read_text()))
                     self.end_headers()
                     return
+            if not no_cache and (control / f"ac-stale-miss-{key}").exists():
+                self.send_response(404)
+                self.end_headers()
+                return
             # control/ac-stale-<key>: an entry a cache in front of the store
             # still serves after the store's was replaced, until a GET with
             # Cache-Control: no-cache has it check its copy.  A
