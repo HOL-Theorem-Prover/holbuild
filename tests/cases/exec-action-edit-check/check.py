@@ -187,7 +187,9 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
          from_shared_heap=False, worker_failure=None, lose_worker=False, refuse_build=False,
          check_failed_point_timing=False, goal_differences=False, on_registered=lambda: None, request_extra=b"",
          on_failure=None, on_point=None, on_prepare=None, prepare=True, *, check_hydrate_retry=False,
-         check_release_order=False, claim_order=None, cache_limit_gb=100, cache_min_free_gb=0):
+         check_release_order=False, without_shared_restore=False, checked_launch_rejected=False, claim_order=None,
+         cache_limit_gb=100,
+         cache_min_free_gb=0):
     record = RECORD if record is None else record
     identifier = uuid4()
     request = edit_check_request(
@@ -236,12 +238,18 @@ def edit(source, seed, cache="worker", previous=ORIGINAL, on_verdict=lambda _: N
                 if worker_failure:
                     output.seek(0)
                     assert worker_failure in output.read()
-                if from_shared_heap:
+                if from_shared_heap or without_shared_restore:
                     output.seek(0)
-                    assert any(
-                        line.startswith("holbuild shared-heap lookup ") and line.rstrip().endswith("result=hit")
-                        for line in output
-                    ), "the worker did not restore the dependency heap from the shared store"
+                    lookups = [line for line in output if line.startswith("holbuild shared-heap lookup ")]
+                    if from_shared_heap:
+                        assert any(line.rstrip().endswith("result=hit") for line in lookups), lookups
+                    else:
+                        assert not lookups, lookups
+                        assert result["used_state"] and result["statistics"]["phases_ms"]["restore"] == 0, result
+                if checked_launch_rejected:
+                    output.seek(0)
+                    log = output.read()
+                    assert "retrying without the checked state after a failed resume" in log, log
                 if check_failed_point_timing:
                     output.seek(0)
                     lines = output.readlines()
@@ -542,7 +550,7 @@ def at_verdict(result):
     assert set(probes.glob("probe-*/*.gen")) == prior_generations
 
 
-failure = edit(below, b, on_verdict=at_verdict, check_release_order=True)
+failure = edit(below, b, on_verdict=at_verdict, check_release_order=True, without_shared_restore=True)
 assert set(probes.glob("probe-*/*.gen")) - prior_generations
 assert failure["statistics"]["executions"] == 1, failure
 assert parent_reads() == [ac]
@@ -796,7 +804,8 @@ def seed_conflicting_manifest(cache, action):
 # An old local entry under this key must not stand in for this edit's output.
 local_entry = seed_conflicting_manifest("worker", passing_spec.action)
 previous_manifest = local_entry.read_bytes()
-passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below, check_failed_point_timing=True)
+passed = edit(PASSED, Seed(failure["action"], b.spec), previous=below, check_failed_point_timing=True,
+              without_shared_restore=True)
 assert passed["verdict"] == "passed", passed
 assert passed["statistics"]["executions"] == 1, passed
 assert [len(part) for part in passed["used_state"].split(".")] == [64, 64], passed
@@ -951,6 +960,23 @@ for directory in ("checkpoints", "checkpoint-store"):
         shutil.rmtree(path)
 off_host = edit(PASSED, b, "peer", from_shared_heap=True)
 assert off_host["verdict"] == "passed" and off_host["statistics"]["executions"] == 3, off_host
+
+# Keep the readable parent chain but omit the state containing the continuation.
+# Verification can pass, then HOL must reject that launch and replay.
+build(b, "rejected-state", expected=1)
+rejected_store = ROOT / "rejected-state" / "checkpoint-store"
+rejected_index, = rejected_store.glob("checked-index.lease/*/current")
+rows = rejected_index.read_text().splitlines()
+family, = (row.removeprefix("family=") for row in rows if row.startswith("family="))
+reference, = (row.split(" ")[5] for row in rows if row.startswith("failed-step "))
+generation = rejected_store / family / f"{reference}.gen"
+rows = generation.read_text().splitlines(keepends=True)
+assert rows[0].startswith("state ") and rows[1].startswith("state "), rows
+generation.write_text("".join(rows[1:]))
+retried = edit(PASSED, b, "rejected-state", from_shared_heap=True, checked_launch_rejected=True)
+assert retried["verdict"] == "passed" and "used_state" not in retried, retried
+assert retried["statistics"]["executions"] == off_host["statistics"]["executions"], retried
+
 hole_source = PASSED.replace(b"Theorem edited:\n  T\nProof\n  ALL_TAC >> simp[]",
                              b"Theorem edited:\n  T /\\ T\nProof\n  conj_tac >- cheat >- simp[]")
 with_hole = edit(hole_source, Seed(off_host["action"], b.spec), "peer", previous=PASSED, check_release_order=True)

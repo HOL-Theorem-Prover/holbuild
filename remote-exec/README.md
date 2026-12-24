@@ -1003,10 +1003,12 @@ of ordinary workers. Use `--host-workers B` when setting that count directly.
 `--cooperate-margin-gib 3` sets the shared budget to the host's total memory
 minus 3 GiB. Check workers take eligible re-checks saved on their host.
 Ordinary workers take first checks. With `B` ordinary workers, the coordinator
-admits checks up to `B + floor(3 * B / 32)` total actions. Ordinary workers
-need room below `B`. Check workers stay up while idle and do not request
-scale-in protection. Repeated infrastructure failures quarantine check
-workers separately from ordinary workers. One check worker may probe
+admits checks up to `B + max(M, floor(N * B / 32))` total actions.
+`REMOTE_EXEC_CHECKS_ABOVE_BASE_MIN` sets `M` (default 0) and
+`REMOTE_EXEC_CHECKS_ABOVE_BASE_PER_32` sets `N` (default 3).
+Ordinary workers need room below `B`. Check workers stay up while idle and
+do not request scale-in protection. Repeated infrastructure failures quarantine
+check workers separately from ordinary workers. One check worker may probe
 recovery each minute by taking an otherwise eligible re-check on its host.
 Disk quarantine blocks both kinds of workers.
 

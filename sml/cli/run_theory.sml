@@ -676,14 +676,18 @@ local
           fun execute resume parents =
             let
               fun run check =
-               LocalBuild.run_theory_action_checkpoints check (fn () => true)
-                 (fn () => if warm then missing_state "saved state could not be resumed" else ()) observe observer
-                 (SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
-                        report = SOME proved, scan_report = NONE, proof_failure = SOME (fn row => proof_failure := row),
-                        point_ready = NONE, scan_log = NONE, replay_until = NONE,
-                        validate = SOME (validate parents)}) NONE NONE false policy
-                 tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
-                 {original_source = source, script_source = source, completion_checkout = checkout} checkpoints
+                LocalBuild.run_theory_action_checkpoints
+                  {action = action, tc = tc, root = root, checkout = Descriptor.checkout descriptor,
+                   checkpoint_root = checkpoint_root, base_context = context, cache_allowed = false, speculative_log = NONE,
+                   sources = {original_source = source, script_source = source, completion_checkout = checkout},
+                   checkpoints = checkpoints}
+                  {check_cancelled = check, inputs_stand = fn () => true,
+                   retrying = fn () => if warm then missing_state "saved state could not be resumed" else (),
+                   observe_child = observe, observe_checked = observer,
+                   on_verdict = SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
+                     report = SOME proved, scan_report = NONE, proof_failure = SOME (fn row => proof_failure := row),
+                     point_ready = NONE, scan_log = NONE, replay_until = NONE, validate = SOME (validate parents)}}
+                  {resume = resume, policy = policy, early_failure = NONE}
             in
               if warm then (loaded (); run check)
               else with_marker marker loaded (fn marker_check => run (fn () => (marker_check (); check ())))
@@ -1212,7 +1216,7 @@ local
       val can_speculate = not (isSome edit_base)
       val pipelined =
         can_speculate andalso Control.present control andalso not forced andalso LocalBuild.pipeline_enabled options andalso
-        LocalBuild.pipelinable_machine_theory policy plan node andalso LocalBuild.has_context_tactics tc andalso
+        LocalBuild.pipelinable_machine_theory policy plan node andalso HolbuildToolchain.has_context_tactics tc andalso
         (null late orelse not (isSome (!HolbuildMachineMemory.settings)))
       fun visit (dep, seen) =
         if Binaryset.member (seen, Plan.key dep) then seen
@@ -1522,16 +1526,21 @@ local
           fun execute resume =
             let
               fun run directory selected = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
-                LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ())) (fn () => true)
-                  require_restored observe observer
-                  (SOME {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
-                         report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
-                         time_steps = true, report = SOME proved, scan_report = SOME (send "proof_failure"),
-                         proof_failure = SOME (fn row => proof_failure := row),
-                         point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
-                         validate = Option.map validate cached}) NONE NONE false policy
-                  tc root (#root project) directory context resume action
-                  {original_source = source, script_source = source, completion_checkout = checkout} selected)
+                LocalBuild.run_theory_action_checkpoints
+                  {action = action, tc = tc, root = root, checkout = #root project, checkpoint_root = directory,
+                   base_context = context, cache_allowed = false, speculative_log = NONE,
+                   sources = {original_source = source, script_source = source, completion_checkout = checkout},
+                   checkpoints = selected}
+                  {check_cancelled = fn () => (marker_check (); check ()), inputs_stand = fn () => true, retrying = require_restored,
+                   observe_child = observe, observe_checked = observer,
+                   on_verdict = SOME
+                     {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
+                      report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
+                      time_steps = true, report = SOME proved, scan_report = SOME (send "proof_failure"),
+                      proof_failure = SOME (fn row => proof_failure := row),
+                      point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
+                      validate = Option.map validate cached}}
+                  {resume = resume, policy = policy, early_failure = NONE})
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
                   {update_store = saves, rejected = count_rejected_module}
