@@ -2000,7 +2000,7 @@ fun run_events interrupted holdir maxheap jobs args =
                  val _ = check ()
                  val check_control = if Control.present control then SOME check else NONE
                  val tc as {holdir, maxheap, kernel_variant} =
-                   HolbuildCliMachinePlan.toolchain check_control holdir maxheap (#flags request)
+                   HolbuildCliMachinePlan.toolchain {load_heap = true} check_control holdir maxheap (#flags request)
                  val descriptor = Option.map (fn {resolve, ...} => resolve (SOME holdir)) descriptor
                  (* Planning keeps the discovery path. Heaps and modules
                     use the physical installation across run roots. *)

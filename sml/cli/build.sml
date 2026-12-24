@@ -420,7 +420,7 @@ fun machine_plan_command json holdir maxheap jobs args =
              explicit_targets = not (null targets), options = edit_options options})
         | NONE =>
       let
-        val tc = HolbuildCliMachinePlan.toolchain NONE holdir NONE flags
+        val tc = HolbuildCliMachinePlan.toolchain {load_heap = false} NONE holdir NONE flags
         val theories = RunClient.toolchain_theories (#holdir tc)
         fun write project key planned =
           emit (HolbuildCliMachinePlan.render jobs {load_index = load_index, plan_deps = plan_deps} request tc theories project key planned)

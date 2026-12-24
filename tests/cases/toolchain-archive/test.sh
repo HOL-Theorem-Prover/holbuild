@@ -155,6 +155,19 @@ mv "$tmpdir/hidden-entry" "$entry"
 [[ $(wc -l < "$request_log") == "$requests_before" ]]
 [[ $(wc -l < "$build_count") -eq 1 ]]
 
+cat > "$tmpdir/hold_lease.py" <<'PY'
+import fcntl, os, sys, time
+path, held, release = sys.argv[1:4]
+fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+fcntl.lockf(fd, fcntl.LOCK_SH)
+open(held, "w").close()
+deadline = time.time() + 300
+while not os.path.exists(release) and time.time() < deadline:
+    time.sleep(0.01)
+os.close(fd)
+os.remove(held)
+PY
+
 # Cold restore-only prepares the same entry using the published archive.
 (
   export GIT_TRACE="$tmpdir/restore.git"
@@ -183,11 +196,37 @@ mv "$tmpdir/hidden-entry" "$entry"
   # A command that may start HOL here loads the restored heap first, once, and
   # restores the entry again when it doesn't load.
   printf '#!/bin/sh\nexit 1\n' > "$published_holdir/bin/hol"
+  run_script=(run-script --context HOL:bool --script TinyScript.sml --streams --cache-dir "$cache" --event-fd 1)
+  run_theory=(run-theory --target TinyTheory --input-key "$(printf '0%.0s' {1..64})" --event-fd 1)
+  : > "$tmpdir/no-modules"
+  expect_toolchain_command unstartable-run-script 3 1 "${run_script[@]}"
+  expect_toolchain_command unstartable-run-theory 3 1 "${run_theory[@]}"
+  expect_toolchain_command unstartable-write-modules 0 1 --holdir "$published_holdir" \
+    write-modules --list "$tmpdir/no-modules" --event-fd 1
+  require_grep 'HOL toolchain is not ready' "$tmpdir/unstartable-write-modules.err"
+  # Another process uses the entry, so it stays until that process is done.
+  python3 "$tmpdir/hold_lease.py" "$cache/hol-toolchains/.locks/hol-toolchain-$(basename "$entry").lock.usage" \
+    "$tmpdir/unstartable-held" "$tmpdir/unstartable-release" &
+  until [[ -e $tmpdir/unstartable-held ]]; do kill -0 $!; sleep 0.01; done
+  expect_toolchain_command unstartable-in-use 1 1 --remote-cache "$remote_url" buildhol
+  require_grep 'another process is using it' "$tmpdir/unstartable-in-use.err"
+  expect_remote_only unstartable-kept 0 --remote-cache "$remote_url" buildhol --remote-only
+  touch "$tmpdir/unstartable-release"
+  wait $!
+  expect_toolchain_command unstartable-offline 1 1 --offline buildhol
+  require_file "$entry/build.ok"
   expect_toolchain_command restore-unstartable 0 2 --remote-cache "$remote_url" buildhol
   mv "$entry" "$tmpdir/repaired-entry"
   expect_toolchain_command restore-again 0 0 --remote-cache "$remote_url" buildhol --restore-only
-  expect_toolchain_command restore-first-use 0 1 --remote-cache "$remote_url" buildhol
-  expect_toolchain_command restore-second-use 0 0 --remote-cache "$remote_url" buildhol
+  # The fake HOL stops these after they have their toolchain.
+  expect_toolchain_command restore-plan 1 0 plan --json TinyTheory
+  expect_toolchain_command restore-fetch 4 0 "${run_script[@]/--streams/--output=result}" --fetch-only
+  expect_toolchain_command restore-first-use 4 1 "${run_script[@]}"
+  expect_toolchain_command restore-second-use 4 0 "${run_script[@]}"
+  # A build.ok cut short says nothing about the heap.
+  : > "$entry/build.ok"
+  expect_toolchain_command cut-short-first-use 0 1 --remote-cache "$remote_url" buildhol
+  expect_toolchain_command cut-short-second-use 0 0 --remote-cache "$remote_url" buildhol
   [[ $(wc -l < "$build_count") -eq 1 ]]
   [[ $(grep -c '^PUT ' "$request_log") -eq "$published_put_count" ]]
   mv "$entry" "$tmpdir/restored-entry"
@@ -622,18 +661,6 @@ rm -rf "$cache/hol-toolchains"
 reconcile_entry=$(dirname "$(tail -n 1 "$tmpdir/reconcile-setup.log")")
 original_blob=$(grep -o 'blob=[0-9a-f]*' "$original_action" | cut -d= -f2)
 [[ $(< "$reconcile_entry/archive-blob") = "$original_blob" ]]
-cat > "$tmpdir/hold_lease.py" <<'PY'
-import fcntl, os, sys, time
-path, held, release = sys.argv[1:4]
-fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
-fcntl.lockf(fd, fcntl.LOCK_SH)
-open(held, "w").close()
-deadline = time.time() + 300
-while not os.path.exists(release) and time.time() < deadline:
-    time.sleep(0.01)
-os.close(fd)
-os.remove(held)
-PY
 cat > "$tmpdir/lock_probe.py" <<'PY'
 import fcntl, os, sys
 path, mode = sys.argv[1:3]

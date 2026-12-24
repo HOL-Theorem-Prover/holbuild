@@ -61,7 +61,7 @@ fun project_hol_holdir acquire kernel_variant project =
   end
 
 fun acquire_toolchain remote_only jobs =
-  if remote_only then HolbuildHolSharedCache.require_ready_with_kernel
+  if remote_only then HolbuildHolSharedCache.require_ready_with_kernel {load_heap = false}
   else HolbuildHolSharedCache.ensure_built_with_kernel jobs
 
 fun toolchain_using acquire kernel_variant maxheap : HolbuildToolchain.t =
