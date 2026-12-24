@@ -9,8 +9,8 @@ source "$SCRIPT_DIR/../../lib.sh"
 
 # A resume compiles holbuild's proof runtime after the script's own opens, so
 # the runtime must not depend on top-level Basis names a project library can
-# shadow.  appLib binds app to a term function, as a library a script opens
-# can.
+# shadow.  appLib binds app and not to term functions, as a library a script
+# opens can.
 
 tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
@@ -23,6 +23,7 @@ cat > "$project/src/appLib.sml" <<'SML'
 structure appLib =
 struct
   fun app f args : Term.term = Term.list_mk_comb (f, args)
+  val not = boolSyntax.mk_neg
 end
 SML
 
@@ -63,8 +64,8 @@ expect_failure() {
 # The first build compiles the runtime before the script's opens.
 expect_failure "$tmpdir/seed.log" "seed failure"
 
-# Editing the statement resumes from the earlier theorem's context, with app
-# in scope; the resumed proof fails again and saves a failed-prefix checkpoint.
+# Editing the statement resumes from the earlier theorem's context, with
+# them in scope; the resumed proof fails again and saves a failed-prefix checkpoint.
 replace_once "$project/src/AScript.sml" '/\ 3 = 3' '/\ 3 = 3 /\ T'
 expect_failure "$tmpdir/context.log" "seed failure"
 require_grep "from: theorem-context checkpoint after before_shadow" "$tmpdir/context.log"

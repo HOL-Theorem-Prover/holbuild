@@ -1216,7 +1216,7 @@ local
       val can_speculate = not (isSome edit_base)
       val pipelined =
         can_speculate andalso Control.present control andalso not forced andalso LocalBuild.pipeline_enabled options andalso
-        LocalBuild.pipelinable_machine_theory policy plan node andalso LocalBuild.has_context_tactics tc andalso
+        LocalBuild.pipelinable_machine_theory policy plan node andalso HolbuildToolchain.has_context_tactics tc andalso
         (null late orelse not (isSome (!HolbuildMachineMemory.settings)))
       fun visit (dep, seen) =
         if Binaryset.member (seen, Plan.key dep) then seen

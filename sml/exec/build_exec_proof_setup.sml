@@ -73,7 +73,7 @@ val heap_runtime_source_files =
    exported by holbuild with the same sources. *)
 val runtime_source_files =
   heap_runtime_source_files @
-  ["sml/proof_runtime.sml", "sml/probe_points_runtime.sml", "sml/termination_checkpoint_runtime.sml", "sml/tactic_compat_runtime.sml", "sml/diagnostic_limits.sml", "sml/deferred_proofs_runtime.sml"] @
+  HolbuildProofRuntimeModule.sources @ ["sml/termination_checkpoint_runtime.sml"] @
   map (fn file => Base.normalize_path (Path.concat("sml/analyser", file)))
       HolbuildHolSharedCache.analyser_source_files
 
@@ -1357,7 +1357,7 @@ fun termination_repl_output policy timeout_marker =
 
 (* SHARE_FAILED_PREFIX: the script runs from the toolchain's base state with
    no deps heap (proof_runtime.sml). *)
-fun instrumented_source defer_proofs policy scan share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations (declarations : HolbuildTheoryCheckpoints.declaration_scan) =
+fun instrumented_source tc defer_proofs policy scan share_failed_prefix timeout_marker source_name source_text start_offset checkpoints declaration_checkpoints terminations (declarations : HolbuildTheoryCheckpoints.declaration_scan) =
   let val steps = proof_steps_enabled policy in
   if steps orelse not (null (#spans declarations)) then
     HolbuildTheoryCheckpoints.instrument
@@ -1377,7 +1377,8 @@ fun instrumented_source defer_proofs policy scan share_failed_prefix timeout_mar
        scan_failures = scan,
        goal_differences = goal_differences policy,
        trace_all = trace_steps policy,
-       runtime_installed = false,
+       runtime = SOME {proof_runtime = HolbuildProofRuntimeModule.proof_runtime_prelude tc,
+                       probe_points = HolbuildProofRuntimeModule.probe_points_prelude tc},
        defer = case defer_proofs of
                    SOME groups => checkpoint_deferral groups source_text checkpoints
                  | NONE => (fn _ => HolbuildTheoryCheckpoints.Inline)}
@@ -1521,7 +1522,7 @@ fun failed_prefix_resume_source prefix_source policy scan contexts timeout_marke
          goal_differences = goal_differences policy,
          trace_all = trace_steps policy,
          (* The resumed theorem and the suffix share the prelude's runtime. *)
-         runtime_installed = true,
+         runtime = NONE,
          defer = fn _ => HolbuildTheoryCheckpoints.Inline}
   in
     String.concat

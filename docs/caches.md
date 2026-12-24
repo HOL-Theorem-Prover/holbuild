@@ -35,7 +35,7 @@ In the cache directory, which is `--cache-dir`, else `$HOLBUILD_CACHE`, else
 |---|---|
 | `actions`, `blobs` | cached theories: an entry for each, and their files |
 | `hol-toolchains` | built HOLs |
-| `theory-modules` | theories' data in a form HOL loads faster, for HOL versions that support it |
+| `theory-modules` | theories' data, and holbuild's own proof code, in a form HOL loads faster, where HOL and Poly/ML support it |
 | `checkpoint-store` | heaps with a theory's dependencies loaded, shared by all checkouts |
 | `git` | mirrors and checkouts of dependencies |
 | `analysis` | the dependencies found in each source |
