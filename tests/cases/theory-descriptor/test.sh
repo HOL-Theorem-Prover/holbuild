@@ -408,8 +408,8 @@ delta = json.loads(subprocess.check_output([*base, "plan", "--json", "--base-sli
 assert delta["nodes"] == [edited], delta
 analysis_entry, = set((cache / "analysis").iterdir()) - analysis_before
 os.utime(analysis_entry, ns=(0, 0))
-load_dir = cone_root / "loads"
-load_dir.rename(work / "original-loads")
+load_dir = cone_root / "load-tables"
+load_dir.rename(work / "original-load-tables")
 code, events, log = run_saved(edited, "--load-index", str(handoff), cone_receipt=receipt)
 assert code == 3 and events[0]["reason"] == "invalid_cone" and not load_dir.exists(), (events, log)
 code, warm, log = run_saved(edited, "--edit-base-sha", digest(original_text), "--load-index", str(load_index),
@@ -447,7 +447,7 @@ assert {path.name for path in warm_artifacts} >= {
 assert target_artifacts(Path.cwd()) == warm_artifacts
 target_loads = [text for path, text in warm_artifacts.items() if path.name == "TargetTheory.uo"]
 assert all(any(line.endswith(b"/src/generated/OffGraph") for line in text.splitlines()) for text in target_loads)
-assert len(list((cone_root / "loads").glob("*/modules/OffGraph"))) == 1
+assert (load_dir / original_plan["load_index_key"]).read_bytes() == load_index.read_bytes()
 
 goal_differences = plan("--goal-differences")
 assert goal_differences["run_contract"] != edited["run_contract"]
@@ -763,8 +763,12 @@ with subprocess.Popen(command(original, *cold_flags, "--edit-base-sha", digest(o
 assert not list((cold_root / ".holbuild").rglob("*.save"))
 assert all(path.is_file() for path in shared_preloads)
 (cold_root / source).write_text(edited_text)
+# A failing saved run looks nothing up in the load index, so a cut-off one stays unnoticed.
+table = load_dir / original_plan["load_index_key"]
+table.write_bytes(load_index.read_bytes()[:-1])
 code, events, log = run_saved(failed_node, "--edit-base-sha", digest(edited_text))
 assert code == 1 and events[-1]["kind"] == "proof", (events, log)
+assert table.exists()
 
 # The ordinary machine run has neither a session nor a parent observer.
 log_path, = Path(".holbuild/logs/current").rglob("TargetTheory/build.log")
@@ -797,6 +801,11 @@ source.write_text(passing_text)
 (minimal / source).write_text(passing_text)
 passing = plan()
 code, events, log = run_saved(passing, "--edit-base-sha", digest(failed_text))
+assert code == 3 and events[-2]["type"] == "verdict" and events[-2]["ok"], (events, log)
+assert events[-1]["kind"] == "publish" and events[-1]["detail"].endswith("load index digest mismatch"), (events, log)
+assert not table.exists()
+code, events, log = run_saved(passing, "--edit-base-sha", digest(failed_text), "--load-index", str(load_index),
+                              cone_receipt=receipt)
 assert code == 0 and events[-1]["type"] == "outputs", (events, log)
 assert passing["self_key"] != failed_node["self_key"]
 

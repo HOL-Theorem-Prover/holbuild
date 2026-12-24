@@ -817,6 +817,7 @@ local
                  val detail =
                    case e of Actions.ScriptFailure detail => detail
                            | Failure.ActionFailed (_, detail) => detail
+                           | Cone.Invalid detail => detail
                            | _ => Schedule.build_error_message e
                  val missing_output =
                    case (e, #outcome (!(!observation))) of
@@ -874,13 +875,12 @@ local
                | ConeRoot {directory, deps_output_key, load_index, ...} =>
                    let
                      val index = Cone.read_at directory {deps_key = deps_key, deps_output_key = deps_output_key}
-                     val _ = Option.app (Cone.write_load_index directory o Descriptor.read_load_index index_key) load_index
+                     val _ = Option.app (fn seed => Cone.seed_load_index directory {key = index_key, seed = seed}) load_index
                    in index end
            val relaxed = List.exists (fn flag => flag = "--allow-cache-timeout-discrepancy") (#flags request)
            val _ = if relaxed then () else Cone.check_timeouts index (Descriptor.dependency_timeouts descriptor)
          in index end)
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
-             | Descriptor.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val _ =
         case (cone, #plan_deps_key (Descriptor.dependency_context descriptor)) of
             (ConeRoot {directory, plan_deps, ...}, SOME key) =>
@@ -945,10 +945,8 @@ local
         handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
       val index_key = Descriptor.load_index_key descriptor
       val resolver =
-        (Option.app (Cone.write_load_index directory o Descriptor.read_load_index index_key) load_index;
-         Cone.resolver_at directory discovery_holdir index_key)
+        Cone.resolver_at directory discovery_holdir {key = index_key, seed = load_index}
         handle Cone.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
-             | Descriptor.Invalid detail => raise IncrementalFallback (InvalidCone, detail)
       val relaxed = List.exists (fn flag => flag = "--allow-cache-timeout-discrepancy") (#flags request)
       val snapshot = HolbuildDescriptorDependencies.restore
         {root = root, tc = tc, discovery_holdir = discovery_holdir, dependencies = dependencies, resolver = resolver,
