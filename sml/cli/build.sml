@@ -605,7 +605,6 @@ fun run identity_prefix toolchain cli_jobs args =
     val _ = if probes_may_follow then
               (HolbuildResubmit.track_executable (); HolbuildHolSharedCache.track_poly_selection ();
                HolbuildManifestUtil.track_checkout_reads ()) else ()
-    val tc = toolchain ()
     (* Automatic GC evicts and reindexes checkpoints, which a build under
        --no-checkpoint-saves leaves as they were. *)
     val gc_after = not dry_run andalso not no_checkpoint_saves
@@ -650,6 +649,7 @@ fun run identity_prefix toolchain cli_jobs args =
       else if !wait_for_heaps andalso (detach orelse Option.isSome attach) then
         raise Error "--wait-for-heaps confirms the heaps of the batch it submits: remove --detach or --attach"
       else ()
+    val tc = toolchain ()
     fun execute mode =
       ((prebuild mode tc cli_jobs parsed;
         HolbuildBuildExecScheduling.print_probe_logs ())

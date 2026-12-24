@@ -111,6 +111,8 @@ expect_unready() {
   expect_remote_only "$state-build" 75 "$@" build "${coordinator[@]}" TinyTheory
   expect_remote_only "$state-plan" 75 "$@" build --dry-run --remote-only TinyTheory
   expect_remote_only "$state-routed-plan" 75 "$@" build --dry-run "${coordinator[@]}" TinyTheory
+  expect_toolchain_command "$state-detached-plan" 1 0 "$@" build --dry-run --detach "${coordinator[@]}" TinyTheory
+  require_grep 'submits no batch' "$tmpdir/$state-detached-plan.err"
   expect_remote_only "$state-check" 75 "$@" check "${coordinator[@]}" TinyTheory
   expect_remote_only "$state-run-action" 75 "$@" run-action "${coordinator[@]}" \
     --script TinyScript.sml --outputs-dir out --streams hol:bool
