@@ -1242,7 +1242,7 @@ fun take_attached_child () =
 
 type preloaded_child =
   {context : unit -> string option, ready : string option, release : unit -> unit,
-   active : unit -> bool, stop : unit -> unit,
+   active : unit -> bool, released : unit -> bool, stop : unit -> unit,
    observation : TheoryCache.child_observation ref,
    child : {wait : unit -> unit * Time.time, done : unit -> bool, stop : unit -> unit},
    admission : (int * LargeInt.int) * (int * LargeInt.int)}
@@ -1588,7 +1588,7 @@ type generated_metadata = {parents : string list, mldeps : string list}
 fun child_outcome ({start, ...} : child_plan) =
   case start of
       Attached _ => NONE
-    | Preloaded {observation, ...} => #outcome (!observation)
+    | Preloaded {released, observation, ...} => if released () then #outcome (!observation) else NONE
     | Launch observation => #outcome (!observation)
 
 fun child_exited_with_error child =

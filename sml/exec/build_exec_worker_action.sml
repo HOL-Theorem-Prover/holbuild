@@ -1369,6 +1369,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                          phases := ("preloaded", 1) :: !phases)
                       val run = {context = fn () => !choice, ready = ready, release = release, stop = stop,
                                  active = fn () => not (!stopped) andalso not (#done child ()),
+                                 released = fn () => !released,
                                  child = child, admission = admission, observation = observation}
                       val _ = saved_preload := SOME {states = states, deps = #1 (hd states), started = started, run = run}
                     in () end
