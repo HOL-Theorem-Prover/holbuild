@@ -876,6 +876,7 @@ fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spe
       ["--noconfig", "--holstate", HolbuildToolchain.base_state tc, prelude, script_arg]
     val stdout = Base.in_root root ".holbuild/run-stdout"
     val streams = #streams spec
+    val oom_score = SOME TheoryCache.theory_child_oom_score
     val oom_before = Diagnostics.cgroup_oom_kills ()
     val _ = check_cancelled ()
     val outcome =
@@ -883,7 +884,7 @@ fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spe
         if streams orelse isSome (#startup spec) orelse isSome token then
           Option.map (fn {status, cpu_ms, peak_mb} =>
                          (record_usage {cpu_ms = cpu_ms, peak_mb = peak_mb}; status))
-            (HolbuildToolchain.run_tracked_in_dir_checked token cwd env argv
+            (HolbuildToolchain.run_tracked_in_dir_checked token oom_score cwd env argv
               {stdout = if streams then stdout else log, stderr = if streams then SOME log else NONE,
                status_file = Base.in_root root ".holbuild/run-status",
                timeout = Option.map (Time.fromSeconds o LargeInt.fromInt) (#timeout spec)})
@@ -892,9 +893,10 @@ fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spe
             val argv = "env" :: env @ argv
             val {status, timed_out} =
               case #timeout spec of
-                  SOME seconds => HolbuildToolchain.run_in_dir_to_file_until src argv log
+                  SOME seconds => HolbuildToolchain.run_in_dir_to_file_until oom_score src argv log
                                     (Time.fromSeconds (LargeInt.fromInt seconds))
-                | NONE => {status = HolbuildToolchain.run_in_dir_to_file src argv log, timed_out = false}
+                | NONE => {status = HolbuildToolchain.run_scored_in_dir_to_file oom_score src argv log,
+                           timed_out = false}
           in
             if timed_out then NONE
             else case TheoryCache.death_signal status of
