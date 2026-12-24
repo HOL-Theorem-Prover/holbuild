@@ -2243,7 +2243,10 @@ async def test_released_check_placement(
 @pytest.mark.parametrize("path", ["push", "pull"])
 @pytest.mark.parametrize(
     "state",
-    ["busy", "warm", "full", "short", "tail", "refused", "expired", "check_reading", "stale", "quarantined", "no_idle"],
+    [
+        "busy", "warm", "full", "short", "tail", "refused", "expired",
+        "check_reading", "check_reading_ordinary", "stale", "quarantined", "no_idle",
+    ],
 )
 async def test_ordinary_repeat_saver_routing(
     http: httpx.AsyncClient,
@@ -2260,7 +2263,7 @@ async def test_ordinary_repeat_saver_routing(
     coordinator.settings.warm_workers = 1 if state == "tail" else 4
     now = coordinator.clock()
     coordinator.clock = lambda: now
-    if state in {"check_reading", "stale"}:
+    if state in {"check_reading", "check_reading_ordinary", "stale"}:
         now -= timedelta(seconds=120)
         await save_repeat(http, cache)
         now += timedelta(seconds=120)
@@ -2297,8 +2300,11 @@ async def test_ordinary_repeat_saver_routing(
         coordinator.report_worker(home.id, "home-check", ["standard"], kind="check", draining=True)
     elif state == "quarantined":
         coordinator.report_host(replace(home, disk_free=0))
-    elif state == "check_reading":
-        coordinator.report_worker(home.id, "home-check", ["standard"], kind="check", host_report=home)
+    elif state in {"check_reading", "check_reading_ordinary"}:
+        coordinator.report_worker(
+            home.id, "home-check", ["standard"], kind="check", host_report=home,
+            draining=state == "check_reading_ordinary",
+        )
 
     async def poll(host: HostReport, *, wait_s: int = 0) -> dict[str, Any] | None:
         is_burst = (host.id == home.id and burst) or (host.id == away.id and away_burst)
@@ -2311,7 +2317,7 @@ async def test_ordinary_repeat_saver_routing(
             wait_s=wait_s,
         )
 
-    held = state in {"busy", "warm", "expired", "check_reading"}
+    held = state in {"busy", "warm", "expired", "check_reading", "check_reading_ordinary"}
     winner = home if held and state != "expired" else away
     # A free check worker takes this case; its only fresh memory report is its own.
     winning_check = state == "check_reading"
@@ -2348,6 +2354,9 @@ async def test_ordinary_repeat_saver_routing(
         else:
             batch = await submit_as(http, "edit", "repeat")
 
+        if state == "check_reading_ordinary":
+            assert coordinator.check_routes[batch, input_key("edit")].ordinary_bypass(home.id)
+
         if state == "expired":
             if path == "pull":
                 assert await poll(away) is None
@@ -2361,7 +2370,7 @@ async def test_ordinary_repeat_saver_routing(
                 coordinator.report_worker(home.id, "home-ordinary", home_tiers)
 
         if path == "push":
-            if state == "warm":
+            if state in {"warm", "check_reading_ordinary"}:
                 assert any(w.worker == "away-ordinary" for w in coordinator.claim_waiters)
                 picked = await poll(home)
             else:
@@ -2379,6 +2388,7 @@ async def test_ordinary_repeat_saver_routing(
             "busy": "on_target",
             "warm": "on_target",
             "check_reading": "on_target",
+            "check_reading_ordinary": "on_target",
             "expired": "target_not_waiting",
             "full": "target_full",
             "short": "target_down",
@@ -2493,6 +2503,58 @@ async def test_count_wakes_an_away_worker_when_the_published_repeat_is_unblocked
     finally:
         away.cancel()
         await asyncio.gather(away, return_exceptions=True)
+
+
+@pytest.mark.parametrize("shrinks", [True, False], ids=["shrinks", "unchanged"])
+async def test_count_refreshes_an_ordinary_saver_hold_after_installing_the_packing_line(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, shrinks: bool,
+) -> None:
+    coordinator.settings.warm_workers = 1
+    await save_repeat(http, cache)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.report_host(make_host_report("home", rank=1))
+    coordinator.report_worker("home", "home-ordinary", ["high", "standard"], idle=True)
+    coordinator.report_worker("warm", "warm-check", ["standard"], kind="check", host_workers=16, draining=True)
+    other = UUID(await submit(http, ["one", "two"], probe="false"))
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(records.actions.update().where(records.action_batch == other).values(tier="high"))
+    await coordinator.queue()
+    assert coordinator.ready_builds == 2
+    if shrinks:
+        assert await coordinator.cancel(other) == "cancelled"
+        assert coordinator.ready_builds == 2
+
+    warm = asyncio.create_task(claim(http, worker="warm", host=asdict(make_host_report("warm")), wait_s=10))
+    try:
+        await wait_until(lambda: any(w.worker == "warm" for w in coordinator.claim_waiters), 2)
+        waiter = next(w for w in coordinator.claim_waiters if w.worker == "warm")
+        batch = await submit_as(http, "edit", "repeat")
+        key = batch, input_key("edit")
+        route = coordinator.check_routes[key]
+        assert route.ordinary_bypass("home")
+        assert route.until is not None and route.until > now
+        coordinator.check_timers[key].cancel()
+        assert not waiter.wake.done()
+
+        await coordinator.queue()
+        if shrinks:
+            assert coordinator.ready_builds == 0
+            assert waiter.wake.done()
+            wake = waiter.wake.result()
+            assert wake is not None and wake.check is not None and wake.check.key == key
+            picked = await asyncio.wait_for(warm, 1)
+            assert picked is not None and picked["batch_id"] == str(batch)
+            assert coordinator.ready_builds == coordinator.claimable["standard"] == 0
+            await coordinator.queue()
+            assert coordinator.ready_builds == coordinator.claimable["standard"] == 0
+        else:
+            assert coordinator.ready_builds == 2
+            assert coordinator.check_routes[key] == route
+            assert not waiter.wake.done()
+    finally:
+        warm.cancel()
+        await asyncio.gather(warm, return_exceptions=True)
 
 
 @pytest.mark.parametrize("snapshot", ["before_cursor_execute", "after_cursor_execute"])

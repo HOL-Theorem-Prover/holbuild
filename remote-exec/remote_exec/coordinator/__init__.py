@@ -3759,6 +3759,7 @@ class Coordinator:
             "high": max(0, counts.claimable_high - since["high"]),
             "standard": max(0, counts.claimable_standard - since["standard"]),
         }
+        self._refresh_check_wakes()
         increases = Counter(self.claimable) - Counter(previous)
         if increases:
             self.made_ready += 1
