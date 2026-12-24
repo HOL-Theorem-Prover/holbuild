@@ -249,13 +249,16 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
         val _ = children := 0
         val _ = Base.ensure_parent (#source_file action)
         val _ = Base.write_text (#source_file action) text
-        val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} =
-          LocalBuild.action_checkpoints tc policy checkpoint_root action text
-        val _ = Actions.run_theory_action (fn () => ()) (fn () => ())
-          (fn _ => children := !children + 1) observe NONE NONE NONE false policy
-          tc replay replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
-          (SOME (Actions.CheckedFailedPoint point)) action {original_source = text, script_source = text, completion_checkout = NONE}
-          boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
+        val checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action text
+        val theorem_checkpoints = #theorem_checkpoints checkpoints
+        val _ = Actions.run_theory_action
+          {action = action, tc = tc, root = replay, checkout = replay, checkpoint_root = checkpoint_root,
+           base_context = HolbuildBuildExecTheoryCache.toolchain_base_context tc, cache_allowed = false,
+           speculative_log = NONE, sources = {original_source = text, script_source = text, completion_checkout = NONE},
+           checkpoints = checkpoints}
+          {check_cancelled = #check_cancelled Actions.no_hooks, retrying = #retrying Actions.no_hooks,
+           observe_child = fn _ => children := !children + 1, observe_checked = observe, on_verdict = NONE}
+          {resume = SOME (Actions.CheckedFailedPoint point), policy = policy, early_failure = NONE}
       in
         #boundary (valOf (List.find (fn c => #theorem_start c = #start point) theorem_checkpoints))
       end
