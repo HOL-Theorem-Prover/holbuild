@@ -113,6 +113,10 @@ expect_unready() {
   expect_remote_only "$state-routed-plan" 75 "$@" build --dry-run "${coordinator[@]}" TinyTheory
   expect_toolchain_command "$state-detached-plan" 1 0 "$@" build --dry-run --detach "${coordinator[@]}" TinyTheory
   require_grep 'submits no batch' "$tmpdir/$state-detached-plan.err"
+  expect_toolchain_command "$state-json-plan" 1 0 "$@" --json build --dry-run --remote-only TinyTheory
+  require_grep 'does not support build --dry-run' "$tmpdir/$state-json-plan.out"
+  expect_toolchain_command "$state-unread-timeout" 1 0 "$@" build --skip-proof-steps --tactic-timeout 5 TinyTheory
+  require_grep 'requires proof steps' "$tmpdir/$state-unread-timeout.err"
   expect_remote_only "$state-check" 75 "$@" check "${coordinator[@]}" TinyTheory
   expect_remote_only "$state-run-action" 75 "$@" run-action "${coordinator[@]}" \
     --script TinyScript.sml --outputs-dir out --streams hol:bool
@@ -176,6 +180,14 @@ mv "$tmpdir/hidden-entry" "$entry"
   rm "$entry/hol-source.manifest.toml"
   expect_toolchain_command restore-missing-manifest 0 0 --remote-cache "$remote_url" buildhol --restore-only
   expect_remote_only restore-now-ready 0 --remote-cache "$remote_url" buildhol --remote-only
+  # A command that may start HOL here loads the restored heap first, once, and
+  # restores the entry again when it doesn't load.
+  printf '#!/bin/sh\nexit 1\n' > "$published_holdir/bin/hol"
+  expect_toolchain_command restore-unstartable 0 2 --remote-cache "$remote_url" buildhol
+  mv "$entry" "$tmpdir/repaired-entry"
+  expect_toolchain_command restore-again 0 0 --remote-cache "$remote_url" buildhol --restore-only
+  expect_toolchain_command restore-first-use 0 1 --remote-cache "$remote_url" buildhol
+  expect_toolchain_command restore-second-use 0 0 --remote-cache "$remote_url" buildhol
   [[ $(wc -l < "$build_count") -eq 1 ]]
   [[ $(grep -c '^PUT ' "$request_log") -eq "$published_put_count" ]]
   mv "$entry" "$tmpdir/restored-entry"

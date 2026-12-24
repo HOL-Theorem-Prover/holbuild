@@ -299,9 +299,6 @@ fun run_once mode tc cli_jobs (prepared : Planner.prepared option)
     val _ = HolbuildBuildExecBase.show_probe_handles := probes_may_follow
     val jobs = if repl_on_failure then 1 else Project.effective_jobs project cli_jobs
     val _ = HolbuildDependencies.set_analyser_jobs jobs
-    val _ = BuildOptions.validate
-      {json = HolbuildStatus.json_mode (), trknl = trknl,
-       tool_cache = isSome (!HolbuildBuildExecBase.tool_cache_dir)} flags
     val purpose =
       case mode of
           UsePlan {checkpoint_targets, check_only_targets, ...} =>
@@ -324,10 +321,18 @@ fun run_once mode tc cli_jobs (prepared : Planner.prepared option)
       | RemoteExec remote => with_build_lock execution "build" (fn () => remote_build execution remote)
   end
 
-fun prebuild mode tc cli_jobs parsed = run_once mode tc cli_jobs NONE parsed
+fun validate kernel_variant flags =
+  BuildOptions.validate
+    {json = HolbuildStatus.json_mode (), trknl = HolbuildToolchain.kernel_variant_tracing kernel_variant,
+     tool_cache = isSome (!HolbuildBuildExecBase.tool_cache_dir)} flags
+
+fun run_validated mode (tc : HolbuildToolchain.t) cli_jobs prepared (parsed as (flags, _)) =
+  (validate (#kernel_variant tc) flags; run_once mode tc cli_jobs prepared parsed)
+
+fun prebuild mode tc cli_jobs parsed = run_validated mode tc cli_jobs NONE parsed
 
 fun with_theory_plan transfer run {checkpoint_target, check_only} tc jobs parsed =
-  run_once (UsePlan {transfer = transfer, run = fn project => fn options => fn plan => fn key => fn keys => fn _ =>
+  run_validated (UsePlan {transfer = transfer, run = fn project => fn options => fn plan => fn key => fn keys => fn _ =>
                        run project options plan key keys, run_targets = NONE,
                      checkpoint_targets = fn targets => if checkpoint_target then targets else [],
                      check_only_targets = fn targets => if check_only then targets else []})
@@ -486,7 +491,7 @@ fun run_with_stages mode tc cli_jobs (request : RunClient.run_request) (flags, t
           val {index, components} = Project.prepare_source_index "run-action" (Project.resolution_for_toolchain tc) project
           val targets = BP.unique_strings (targets @ select index)
         in
-          run_once mode tc cli_jobs (SOME {project = project, index = index, components = components}) (flags, targets)
+          run_validated mode tc cli_jobs (SOME {project = project, index = index, components = components}) (flags, targets)
         end
 
 fun run_action_command tc cli_jobs args =
@@ -585,6 +590,7 @@ fun build_watch tc cli_jobs (parsed as ({probes_may_follow, ...}, _)) =
 fun run identity_prefix toolchain cli_jobs args =
   let
     val _ = HolbuildDiagnosticLimits.validate ()
+    val kernel_variant = Project.command_kernel args
     val (batch_priority, args) = BuildOptions.split_build_priority args
     val priority = Option.getOpt (batch_priority, 0)
     val (batch_deadline, args) = BuildOptions.split_batch_deadline args
@@ -595,8 +601,8 @@ fun run identity_prefix toolchain cli_jobs args =
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
     val wait_for_heaps = ref false
     val args = Options.split_switches [("--wait-for-heaps", wait_for_heaps)] args
-    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves,
-                    probes_may_follow, library_warnings, ...}, _) =
+    val parsed as (flags as {dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves,
+                             probes_may_follow, library_warnings, ...}, _) =
       BuildOptions.split_build_flags args
     val _ =
       if library_warnings andalso (dry_run orelse watch orelse detach orelse Option.isSome attach orelse check_only)
@@ -649,9 +655,10 @@ fun run identity_prefix toolchain cli_jobs args =
       else if !wait_for_heaps andalso (detach orelse Option.isSome attach) then
         raise Error "--wait-for-heaps confirms the heaps of the batch it submits: remove --detach or --attach"
       else ()
+    val _ = validate (kernel_variant) flags
     val tc = toolchain ()
     fun execute mode =
-      ((prebuild mode tc cli_jobs parsed;
+      ((run_once mode tc cli_jobs NONE parsed;
         HolbuildBuildExecScheduling.print_probe_logs ())
        handle Thread.Interrupt => raise Thread.Interrupt
             | e => ((HolbuildBuildExecScheduling.print_probe_logs () handle Thread.Interrupt => raise Thread.Interrupt | _ => ());
