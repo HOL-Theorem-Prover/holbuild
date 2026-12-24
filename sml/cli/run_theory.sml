@@ -518,19 +518,36 @@ local
           fun load_deps dep =
             if not (theory dep) orelse is_late dep then predicted dep
             else objects_loaded (LocalBuild.lines_of (Base.read_text (Base.in_root root (stem dep) ^ ".uo")))
-          fun visit (dep, seen) =
-            if Binaryset.member (seen, node_key dep) then seen
-            else List.foldl visit (Binaryset.add (seen, node_key dep)) (load_deps dep)
-          val loaded = if null pending then empty else List.foldl visit empty (preload_deps target)
-          fun reachable dep = Binaryset.member (loaded, node_key dep)
-        in {late_nodes = List.filter reachable pending, reachable = reachable, load_deps = load_deps} end
+          fun visit (dep, (loaded, dependents)) =
+            let val key = node_key dep in
+              if Binaryset.member (loaded, key) then (loaded, dependents)
+              else
+                let
+                  val parents = load_deps dep
+                  fun link (parent, index) =
+                    let val parent_key = node_key parent
+                    in Binarymap.insert (index, parent_key, key :: getOpt (Binarymap.peek (index, parent_key), [])) end
+                in List.foldl visit (Binaryset.add (loaded, key), List.foldl link dependents parents) parents end
+            end
+          val no_dependents = Binarymap.mkDict String.compare
+          val (loaded, dependents) =
+            if null pending then (empty, no_dependents)
+            else List.foldl visit (empty, no_dependents) (preload_deps target)
+          val late_nodes = List.filter (fn dep => Binaryset.member (loaded, node_key dep)) pending
+          (* Generated ML loads need not follow plan order. *)
+          fun mark (key, affected) =
+            if Binaryset.member (affected, key) then affected
+            else List.foldl mark (Binaryset.add (affected, key))
+                   (getOpt (Binarymap.peek (dependents, key), []))
+          val affected = List.foldl mark empty (map node_key late_nodes)
+        in {late_nodes = late_nodes, affected = fn dep => Binaryset.member (affected, node_key dep)} end
     in {named_late = named_late, is_late = is_late, pending = pending, late_loads = late_loads} end
 
   fun run_speculative
       {root, cache, tc, checkout, policy, context, action : Base.theory_action, source, log_dir, control,
        check, check_inputs, send, loaded, watch_log, observe, allow_timeout_discrepancy, publish_tools}
       {deps, pending, late_nodes, node_key, logical, stem, literal_mldeps, input_key, load_stem, theory,
-       preload_loads, reachable, load_deps, theory_deps, theory_contract, build_library, restore}
+       preload_loads, affected, theory_deps, theory_contract, build_library, restore}
       {observed_phases, validate_export, passing_verdict, publish} =
     let
       val late_loaded = Binaryset.addList (Binaryset.empty String.compare, map node_key late_nodes)
@@ -544,16 +561,13 @@ local
       val arrivals = ref (Binarymap.mkDict String.compare)
       fun stem_at dir dep = LocalBuild.outline_path root dir (stem dep)
       fun is_loaded dep = Binaryset.member (late_loaded, node_key dep)
-      fun mark_view (dep, (affected, views)) =
-        if reachable dep andalso not (is_loaded dep) andalso
-           List.exists (fn parent => Binaryset.member (affected, node_key parent))
-             (load_deps dep)
-        then (Binaryset.add (affected, node_key dep),
-              Binarymap.insert (views, stem dep, stem_at library_dir dep))
-        else (affected, views)
+      fun mark_view (dep, views) =
+        if affected dep andalso not (is_loaded dep)
+        then Binarymap.insert (views, stem dep, stem_at library_dir dep)
+        else views
       val no_views = Binarymap.mkDict String.compare
       val dependency_views =
-        if null late_nodes then no_views else #2 (List.foldl mark_view (late_loaded, no_views) deps)
+        if null late_nodes then no_views else List.foldl mark_view no_views deps
       val ahead_views = List.foldl (fn (dep, views) =>
         Binarymap.insert (views, stem dep, stem_at ahead_dir dep)) dependency_views late_nodes
       fun view stem = Binarymap.peek (ahead_views, stem)
@@ -608,7 +622,8 @@ local
                 then raise Options.Error "unexpected parent outline key" else ()
               val staged = stem_at loaded_dir dep
               val destination = stem_at ahead_dir dep
-              fun dat_path parent = LocalBuild.view_stem view (stem parent) ^ ".dat"
+              fun dat_path parent =
+                (if is_loaded parent then stem_at ahead_dir parent else Base.in_root root (stem parent)) ^ ".dat"
               val _ =
                 (restore_snapshot dep (getOpt (outline, dep_key)) staged;
                  if Actions.dat_parent_hashes_match_in (Storage.new_file_hash_cache ()) logical (theory_deps dep) (staged ^ ".dat") dat_path
@@ -1150,7 +1165,11 @@ local
       HolbuildFileLock.with_exclusive_path_wait_checked check {path = run_lock_path root action} (fn () =>
         let val locked_started = Time.toMicroseconds (Time.now ())
         in
-          ((build_or_restore locked_started handle e => report_failure locked_started e) before Base.remove_tree stage_root)
+          ((build_or_restore locked_started
+            handle e => (report_failure locked_started e
+              handle changed as HolbuildDescriptorDependencies.InputsChanged _ =>
+                report_failure locked_started changed))
+           before Base.remove_tree stage_root)
           handle e => (Base.remove_tree stage_root; raise e)
         end)
     end
@@ -1303,7 +1322,7 @@ local
         if is_late dep then ()
         else (if named_late dep then await_parent_final control (input_key dep) else (); install dep)
       val _ = List.app restore dependencies
-      val {late_nodes, reachable, load_deps} = late_loads target
+      val {late_nodes, affected} = late_loads target
       val recorded = ref NONE
       fun cone () =
         case !recorded of
@@ -1356,7 +1375,7 @@ local
         {deps = dependencies, pending = pending, late_nodes = late_nodes, node_key = node_key, logical = logical,
          stem = stem, input_key = input_key, literal_mldeps = literal_mldeps,
          load_stem = #load_stem resolver, theory = theory, preload_loads = preload_loads,
-         reachable = reachable, load_deps = load_deps, theory_deps = theory_deps, theory_contract = theory_contract,
+         affected = affected, theory_deps = theory_deps, theory_contract = theory_contract,
          build_library = build_library, restore = install} else NONE
       fun theory_path ({stem, ...} : PlanDeps.theory) =
         (Actions.theory_name_from_logical (Path.file stem), path stem)
@@ -1942,7 +1961,7 @@ local
               val _ = Cache.write_local_theory_manifests plan node metadata
               val manifest = publish NONE (Base.staged_extra_output_path stage) metadata
             in SOME (manifest, SOME (elapsed ())) end
-          val {late_nodes, reachable, load_deps} = late_loads node
+          val {late_nodes, affected} = late_loads node
           val _ = if null late_nodes then () else Base.before_fresh_preload := report_modules late_nodes
           val _ = prepare_tools ()
         in
@@ -1955,7 +1974,7 @@ local
              logical = Base.logical_name, stem = Base.load_stem, input_key = input_key,
              literal_mldeps = literal_mldeps,
              load_stem = Cache.plan_load_stem plan, theory = theory, preload_loads = Base.preload_loads root plan,
-             reachable = reachable, load_deps = load_deps, theory_deps = Actions.project_theory_deps plan,
+             affected = affected, theory_deps = Actions.project_theory_deps plan,
              theory_contract = theory_contract, build_library = LocalBuild.outline_plan_library root plan,
              restore = restore false}
             {observed_phases = observed_phases, validate_export = validate_export,

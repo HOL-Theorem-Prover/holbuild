@@ -667,6 +667,49 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
     assert retry_release.is_file() and "SeedLib.sml" in events[-1]["why"], (events, log)
     assert not retry_loaded.exists() and not any(event["type"] == "verdict" for event in events), events
 
+    failure_gate = work / "child-exit-gate"
+    failure_gate.mkdir()
+    failure_ready = failure_gate / "ready"
+    failure_release = failure_gate / "release"
+    exit_text = child_text.replace("val _ = ();", f'''
+val _ = TextIO.closeOut (TextIO.openOut {json.dumps(str(failure_ready))});
+val _ = wait_for_release "HOLBUILD_TEST_FAILURE_RELEASE";
+val _ = OS.Process.exit OS.Process.failure;
+''')
+    pipeline_child.write_text(exit_text)
+    child_script.write_text(exit_text)
+    exit_plan = child_plan("--skip-checkpoints")
+    exit_node = next(node for node in exit_plan["nodes"] if node["id"] == "ChildTheory")
+
+    for edited in (False, True):
+        failure_release.unlink(missing_ok=True)
+        failure_ready.unlink(missing_ok=True)
+        directory = work / f"child-exit-{edited}"
+
+        def release_child_exit(process, _send):
+            wait_for_marker(process, failure_gate, failure_ready.name)
+            if edited:
+                change_library()
+            failure_release.touch()
+
+        try:
+            code, events, log = controlled(
+                exit_node, *cold_args(exit_plan, directory), "--force=theory", "--write-cone-index",
+                cwd=minimal_pipeline, on_start=release_child_exit,
+                env={**pipeline_env, "HOLBUILD_TEST_FAILURE_RELEASE": str(failure_release)})
+        finally:
+            seed_lib.write_bytes(library_bytes)
+        if edited:
+            assert code == 3 and events[-1]["type"] == "abandoned", (events, log)
+            assert "SeedLib.sml" in events[-1]["why"], events
+            assert not any(event["type"] in ("cone_index", "verdict", "outputs") for event in events), events
+            assert not list(directory.rglob("keys")), events
+        else:
+            assert code == 1 and events[-1]["type"] == "failed", (events, log)
+            assert any(event["type"] == "verdict" and not event["ok"] for event in events), events
+    pipeline_child.write_text(child_text)
+    child_script.write_text(child_text)
+
     deferred = child_plan("--skip-checkpoints", "--skip-proof-steps")
     deferred_child = next(node for node in deferred["nodes"] if node["id"] == "ChildTheory")
     assert deferred_child["pipeline"]
@@ -842,13 +885,14 @@ QED
         "Theorem relay: T\nProof\n  simp[]\nQED\n")
     routed_source = pipeline_src / "RoutedScript.sml"
     routed_source.write_text(
-        "Theory Routed\nAncestors Relay\n\nTheorem routed: T\nProof\n  ACCEPT_TAC RelayTheory.relay\nQED\n")
-    with pipeline_config.open("a") as config:
-        config.write('\n[actions.RelayTheory]\ndeps = ["SeedLib"]\n')
+        "Theory Routed\nAncestors Relay\nLibs SeedLib\n\nTheorem routed: T\n"
+        "Proof\n  ACCEPT_TAC RelayTheory.relay\nQED\n")
+    (pipeline_src / "AboveScript.sml").write_text(
+        "Theory Above\nAncestors Routed\n\nTheorem above: T\nProof\n  ACCEPT_TAC RoutedTheory.routed\nQED\n")
     routed_plan = load_plan(subprocess.check_output(
-        [*pipeline_plan, "--skip-checkpoints", "RoutedTheory"], cwd=pipeline_root, env=pipeline_env))
+        [*pipeline_plan, "--skip-checkpoints", "AboveTheory"], cwd=pipeline_root, env=pipeline_env))
     routed_nodes = {node["id"]: node for node in routed_plan["nodes"]}
-    relay_node, routed_node = (routed_nodes[name] for name in ("RelayTheory", "RoutedTheory"))
+    relay_node, routed_node, above_node = (routed_nodes[name] for name in ("RelayTheory", "RoutedTheory", "AboveTheory"))
     routed_args = cold_args(routed_plan, work / "relay-cones")
     code, events, log = controlled(relay_node, *routed_args)
     assert code == 0, (events, log)
@@ -876,6 +920,22 @@ QED
         code, events, log = controlled(routed_node, *routed_args, *names, cwd=sparse, early=early, react=finish_routed)
         assert code == 0 and any(event["type"] == "outline_ready" for event in events), (events, log)
         assert events[-1]["cutoff"] == direct[-1]["cutoff"], (events, direct)
+
+    routed_outline, = [event["outline_key"] for event in direct if event["type"] == "outline_ready"]
+    sparse = work / "above-routed"
+    shutil.copytree(pipeline_src, sparse / "src", ignore=shutil.ignore_patterns(
+        "SeedScript.sml", "OrderScript.sml", "RelayScript.sml", "RoutedScript.sml"))
+
+    def finish_above(event, send):
+        if event["type"] == "outline_ready":
+            send("parent_final", input_key=seed_node["input_key"])
+            send("parent_final", input_key=routed_node["input_key"])
+
+    code, events, log = controlled(
+        above_node, *routed_args, "--late-parent", "SeedTheory", "--late-parent", "RoutedTheory", cwd=sparse,
+        early=(parent_outline, ("parent_outline", {"input_key": routed_node["input_key"], "outline_key": routed_outline})),
+        react=finish_above)
+    assert code == 0 and any(event["type"] == "outline_ready" for event in events), (events, log)
 
 
 original_text = source.read_text()
