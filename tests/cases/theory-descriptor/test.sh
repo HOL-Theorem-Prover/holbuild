@@ -674,7 +674,7 @@ if "val TAC_PROOF_in" in Path(holdir, "src/1/Tactical.sig").read_text():
     exit_text = child_text.replace("val _ = ();", f'''
 val _ = TextIO.closeOut (TextIO.openOut {json.dumps(str(failure_ready))});
 val _ = wait_for_release "HOLBUILD_TEST_FAILURE_RELEASE";
-val _ = OS.Process.exit OS.Process.failure;
+val _ = OS.Process.exit OS.Process.success;
 ''')
     pipeline_child.write_text(exit_text)
     child_script.write_text(exit_text)
@@ -705,7 +705,7 @@ val _ = OS.Process.exit OS.Process.failure;
             assert not any(event["type"] in ("cone_index", "verdict", "outputs") for event in events), events
             assert not list(directory.rglob("keys")), events
         else:
-            assert code == 1 and events[-1]["type"] == "failed", (events, log)
+            assert code == 1 and events[-1]["type"] == "failed" and events[-1]["kind"] == "proof", (events, log)
             assert any(event["type"] == "verdict" and not event["ok"] for event in events), events
     pipeline_child.write_text(child_text)
     child_script.write_text(child_text)
