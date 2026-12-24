@@ -89,6 +89,7 @@ class Settings(BaseSettings):
     # Coordinator._local_entry and _held. False claims and wakes as without it.
     locality: bool = True
     checks_above_base_per_32: int = Field(default=3, ge=0)
+    checks_above_base_min: int = Field(default=0, ge=0)
     warm_workers: int = 0
     # Burst hosts of rank 0 (On-Demand) that keep it; the others, which took workers Spot (rank 1) couldn't launch
     # hosts for, rank 2, behind Spot, so they empty once Spot is back. See Coordinator._burst_ranks.

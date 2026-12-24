@@ -699,7 +699,7 @@ class Coordinator:
         # The copies other batches' workers built that releases are to mark done, by batch and key, with the
         # builder's log and whether the copy's batch loads ahead; see complete. Claims here pass over them meanwhile.
         self.peers_done: dict[UUID, dict[str, PeerResult]] = {}
-        self.hosts = HostTracker(settings.checks_above_base_per_32)
+        self.hosts = HostTracker(settings.checks_above_base_per_32, settings.checks_above_base_min)
         self.memory_log = MemoryLog(self.hosts)
         # The attempt tokens of the leases whose action published its outline (see outlined), oldest first.
         self.outlined_tokens: dict[UUID, None] = {}
