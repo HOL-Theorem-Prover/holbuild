@@ -81,7 +81,8 @@ struct
       (* An edit could add a reader of a source that a theory writes. *)
       fun writes_source row =
         case #theory (PlanDeps.entry row) of
-            SOME {extra_outputs, ...} => List.exists (Plan.declares_source o #1) extra_outputs
+            SOME {extra_outputs, ...} =>
+              List.exists (isSome o Index.source_module o OS.Path.file o #1) extra_outputs
           | NONE => false
       val _ = require (not (List.exists writes_source (PlanDeps.rows table)))
       val base_rows = by (#key o #keys o PlanDeps.entry) (PlanDeps.rows table)

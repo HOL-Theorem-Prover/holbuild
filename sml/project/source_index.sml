@@ -42,8 +42,12 @@ structure HolbuildSourceIndex : sig
   val names_member: HolbuildProject.package -> string -> bool
   (* What discovery makes of a file at the relative path in a package with this identity. *)
   val source_at: HolbuildProject.package -> string -> string -> source option
-  (* Whether discovery of the package takes the file at its relative path, in a directory it scans. *)
+  (* Whether discovery of the package takes the file at its relative path. *)
   val discovers_file: HolbuildProject.package -> string -> bool
+  (* Whether discovery that scans the package's members under ROOT would reach
+     PATH if a file were there.  PLACES gives the places a path is read through,
+     the last being where it ends; PATH is a first place. *)
+  val reaches_file: (string -> string list) -> HolbuildProject.package -> {root: string, path: string} -> bool
   val discover_package : (string * t) list -> HolbuildProject.package -> t
   val discover_prepared_with_inventories :
     {observe_dirs: bool} -> (string * t) list -> HolbuildPackagePrepare.t ->
@@ -601,14 +605,33 @@ fun names_member package rel =
       (HolbuildProject.package_members package)
   end
 
+fun reaches_file places package {root, path} =
+  let
+    fun shown member rel = normalize_path (join member rel)
+    val is_excluded = excluded (HolbuildProject.package_excludes package) (HolbuildProject.package_exclude_globs package)
+    fun in_member member =
+      let
+        val found = places (normalize_path (HolbuildProject.abs_under root member))
+        val top = List.last found
+        fun walked "" = true
+          | walked dir =
+              not (skip_dir (filename dir)) andalso not (is_link (join top dir)) andalso
+              not (is_excluded (shown member dir)) andalso
+              not (isSome (HolbuildManifestUtil.select_manifest_in (join top dir))) andalso walked (dirname dir)
+        val rel = relative_path top path
+      in
+        (path = hd found andalso not (is_excluded (normalize_path member))) orelse
+        (path <> top andalso member_contains top path andalso not (String.isPrefix "." (filename rel)) andalso
+         not (is_excluded (shown member rel)) andalso walked (dirname rel))
+      end
+  in List.exists in_member (HolbuildProject.package_members package) end
+
 fun discovers_file package rel =
   let
     val root = HolbuildProject.package_root package
-    val path = join root rel
+    val path = normalize_path (join root rel)
   in
-    List.exists (fn member => member_contains (HolbuildProject.abs_under root member) path)
-      (HolbuildProject.package_members package) andalso
-    not (excluded (HolbuildProject.package_excludes package) (HolbuildProject.package_exclude_globs package) rel) andalso
+    reaches_file (fn path => [path]) package {root = root, path = path} andalso
     classified_entry (dirname path) (filename path) = SOME ("f" ^ filename path)
   end
 
