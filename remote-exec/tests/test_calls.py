@@ -3411,10 +3411,10 @@ async def worker_claim(
         ),
         ("refused-replay", "failed", "the replay stopped at the failed proof of ev_step_ok_initial_fmp"),
         ("refused-replay-long", "failed", "the replay stopped at the failed proof of long\ufffd" + "x" * 10000),
-        ("limit-status", "failed", "the call driver ended with status limit"),
+        ("limit-status", "failed", "the proof call reached its wall limit"),
         ("module-evicted", "unavailable", "prepared module library.pmo was lost"),
     ],
-    ids=["wrapper-failure", "refused", "refused-long", "other-status", "module-evicted"],
+    ids=["wrapper-failure", "refused", "refused-long", "wall-limit", "module-evicted"],
 )
 async def test_worker_relays_the_drivers_failure_detail_to_client(
     http: httpx.AsyncClient,
