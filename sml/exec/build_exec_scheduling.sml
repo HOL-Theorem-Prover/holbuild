@@ -191,7 +191,7 @@ fun build_speculative {check, observe_child, current_log_dir, make_action} optio
         val generated_metadata =
           LocalBuild.with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
-                LocalBuild.run_theory_action_checkpoints check (fn () => ()) observe_child NONE NONE NONE
+                LocalBuild.run_theory_action_checkpoints check (fn () => true) (fn () => ()) observe_child NONE NONE NONE
                   (SOME {log_dir = log_dir, time_steps = isSome current_log_dir}) false policy tc root (#root project) checkpoint_root base_context NONE
                   action {original_source = source_text, script_source = deferred, completion_checkout = NONE}
                   (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
@@ -334,7 +334,8 @@ fun create_schedule is_settled dat_hash_cache status (options : ProofSetup.build
       ref (Binaryset.addList (Binaryset.empty String.compare, if pipelining then LocalBuild.read_outline_skips root else []))
     fun may_pipeline id =
       context_tactics andalso #kind (HolbuildBuildPlan.source_of (node id)) = HolbuildSourceIndex.TheoryScript andalso
-      not (is_settled (node id)) andalso LocalBuild.pipelinable options project plan (node id) andalso
+      not (is_settled (node id)) andalso HolbuildBuildPlan.inputs_stand plan (node id) andalso
+      LocalBuild.pipelinable options project plan (node id) andalso
       not (Binaryset.member (!outline_skips, input_key id))
     (* Before parents finish, the scheduler probes with private hashes so it never
        memoizes digests of outputs that another worker might replace. *)
@@ -936,7 +937,8 @@ fun settle_deferred (settled : settled option) (options : ProofSetup.build_optio
       let val key = HolbuildBuildPlan.key node
       in
         if not (Binaryset.member (needed, key)) orelse is_checked node then false
-        else if List.exists (fn dep => Binaryset.member (!unsettled, HolbuildBuildPlan.key dep))
+        else if not (HolbuildBuildPlan.inputs_stand plan node) orelse
+                List.exists (fn dep => Binaryset.member (!unsettled, HolbuildBuildPlan.key dep))
                   (HolbuildBuildPlan.direct_project_deps plan node) then
           (unsettled := Binaryset.add (!unsettled, key); false)
         else

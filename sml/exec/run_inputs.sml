@@ -6,7 +6,10 @@ structure HolbuildRunInputs : sig
   val parse : string -> t
   val text : t -> string
   val with_lock : (unit -> unit) -> string -> (unit -> 'a) -> 'a
-  val resolve : (unit -> unit) -> HolbuildRemoteCache.t option -> t -> string
+  val find_outputs : (unit -> unit) -> HolbuildRemoteCache.t option ->
+    string -> ((string * string) list -> 'a option) -> 'a option
+  val resolve_outputs : (unit -> unit) -> HolbuildRemoteCache.t option ->
+    string -> (string * string) list
 end =
 struct
 
@@ -38,21 +41,20 @@ fun with_lock check key f =
     HolbuildFileLock.with_exclusive_path_wait_checked check {path = path} f
   end
 
-fun resolve _ _ (Blob sha) = sha
-  | resolve check remote (Output {key, name}) =
-      let
-        fun missing () = raise Error ("no cached producer output " ^ key ^ ":" ^ name)
-        fun find manifest =
-          case List.find (fn (output, _) => output = name)
-                 (HolbuildTheoryCacheManifest.run_manifest_outputs key manifest) of
-              SOME (_, sha) => sha
-            | NONE => missing ()
-        fun fetch get =
-          (check (); case get key of NONE => missing () | SOME manifest => find manifest)
-      in
-        case remote of
-            NONE => with_lock check key (fn () => fetch (HolbuildCache.get_action (HolbuildCache.cache_root ())))
-          | SOME cache => HolbuildRemoteCache.required (fn () => fetch (HolbuildRemoteCache.get_action cache))
-      end
+fun find_outputs check remote key use =
+  case remote of
+      NONE =>
+        Option.mapPartial use (with_lock check key (fn () =>
+          (check ();
+           Option.map (HolbuildTheoryCacheManifest.run_manifest_outputs key)
+             (HolbuildCache.get_action (HolbuildCache.cache_root ()) key))))
+    | SOME cache => HolbuildRemoteCache.required (fn () =>
+        HolbuildRemoteCache.revalidating (fn () =>
+          (check (); HolbuildRemoteCache.find_run_entry cache key NONE (use o #outputs))))
+
+fun resolve_outputs check remote key =
+  case find_outputs check remote key SOME of
+      NONE => raise Error ("no cached producer entry " ^ key)
+    | SOME outputs => outputs
 
 end

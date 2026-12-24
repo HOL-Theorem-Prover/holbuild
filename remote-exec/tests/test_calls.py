@@ -2007,8 +2007,12 @@ async def test_an_inflight_run_is_joined_by_another_submit_a_run_and_a_call(http
     assert (await batch(http, follower))["actions"][0]["state"] == "waiting"
     key = input_key("combine")
     child = await run_batch(batch_text(["consumer"]) + f"run-input {key} piece\n")
-    request = point.request("producer-data") + f"producer-data={key} piece data.bin\n"
+    request = (
+        point.request("producer-files") + f"producer-data={key} piece data.bin\nproducer-module={key} piece Solver.uo\n"
+    )
     call_id = await start_call(http, request)
+    cache.publish_run("combine", "piece", sha256(b"expired bytes").hexdigest())
+    cache.stale_run_outputs[ac_key("combine")] = cache.run_outputs[ac_key("combine")]
     digest = sha256(b"the producer's bytes").hexdigest()
     cache.publish_run("combine", "piece", digest)
     assert await claim(http) is None
@@ -2022,7 +2026,10 @@ async def test_an_inflight_run_is_joined_by_another_submit_a_run_and_a_call(http
     call = await call_claim(http)
     assert call.status_code == 200
     assert call.json()["call_id"] == call_id
-    assert f"data={digest} data.bin" in call.json()["request"].splitlines()
+    files = call.json()["request"].splitlines()
+    assert f"data={digest} data.bin" in files
+    assert f"module={digest} Solver.uo" in files
+    assert not any(line.startswith("producer-") for line in files)
     assert await start_call(http, request) == call_id
 
 

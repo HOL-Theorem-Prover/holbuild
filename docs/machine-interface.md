@@ -166,7 +166,8 @@ doesn't see it under such a name: it reports a named file as missing, and `gener
 leaves out the theory that writes a file a directory or glob would find. `run-theory`
 gives a theory only the files that its plan found, so its result fits its input key.
 
-`check` replaces a generated file that differs from what its theory writes.
+When `check` builds a theory or takes it from a cache, it replaces a generated file that
+differs from what the theory writes. If the theory is up to date, an edited file stays.
 `--keep-generated FILE=KEY` keeps an edited one while `KEY` is still the theory's input
 key. A fresh `check` can fail when generators read each other's files or a theory names
 a file that isn't there yet: build the theories that write them first.
@@ -188,8 +189,9 @@ your project, for example one that you replaced with a local path.
 A file that couldn't be read for the earlier plan counts as added, and one that can't
 be read now as deleted.
 
-If the edit changes dependencies, the `reason` is `dependency_facts_changed`. Run the
-command again from the root of the snapshot. Give it the tables that the earlier plan
+If the edit changes dependencies, the `reason` is `dependency_facts_changed`. If the
+earlier plan has `generators`, make a full plan. Otherwise run the command again from
+the root of the snapshot. Give it the tables that the earlier plan
 wrote as `--base-load-index` and `--base-plan-deps`, and add `--plan-deps-delta-out`.
 An answer of type `need_sources` has the `paths` of files that the slice lacks: add
 them and run it again.
@@ -227,6 +229,8 @@ Events have a `type`:
 | `failed_prefix_saved` | with `--failed-prefix-only`, a failed proof's state is ready for the next run |
 | `abandoned` | it was cancelled, or was started before its parents were ready and can't go on; `why` says which |
 | `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs. In `timings`, `rstmodrejn` counts the saved states refused for a missing or changed theory module |
+| `prepared_state` | `--prepare` is about to add a state by renaming the file `pending`; with its `boundary`, `bytes`, `replayed_us` and `save_us` |
+| `preparation` | `--prepare` is over; `result` is `finished`, `unused` if nothing was worth saving, or `stale` if the saved states aren't this script's or a newer run replaced them |
 | `cone_index` | the index asked for with `--write-cone-index` is ready |
 | `modules_need` | [theory modules](#sharing-theory-modules) that the cache lacks |
 | `tool_cache_need`, `tool_cache_written` | files that you can keep elsewhere |
@@ -280,6 +284,13 @@ A `verdict` has:
   run with `--write-cone-index`.
 - `--call FILE --results-fd N` runs a [solver](#calls-without-a-saved-state) at places
   in the script instead of checking it.
+- `--prepare` on a run with `--deps-output-key` and `--session-checkpoints` replays the
+  script you ran last instead of checking it, and saves more states where replay takes
+  longest. The next edit then resumes closer to its change. It takes no edit options or
+  `--failed-prefix-only`, gives no verdict, and refuses a descriptor planned to save no
+  checkpoints. You can kill it at any time: a state is added whole or not at all. Kill
+  it before you check the theory again in the same directory, or that check waits until
+  it ends.
 
 With `--control-fd`, you can also send lines to a run, for example `{"type":"cancel"}`.
 `run-script` runs a script in a theory's context and has its own events. `man holbuild`
@@ -444,7 +455,7 @@ The results file is a sequence of frames. Each is a line `TAG LENGTH`, then exac
 | `completed` | the function returned |
 | `cancelled`, `interrupted`, `limit` | stopped by SIGTERM, by SIGINT, or after `wall` seconds |
 | `memory-refused` | not enough memory |
-| `unavailable WHY` | the state or a cached module was lost or can't be used |
+| `unavailable WHY` | the state or a required input is unavailable |
 | `stale` | the theory was checked again since the scan |
 | `refused NAME` | a theorem before the point failed |
 | `failed WHY` | the function raised an exception, or HOL ended |

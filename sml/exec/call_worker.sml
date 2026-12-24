@@ -92,12 +92,21 @@ fun materialize stop remote dir chain (request : Request.t) =
         val source = HolbuildCache.blob_path cache sha
       in
         case remote of
-            SOME remote => Inputs.copy_call_blob remote {hash = sha, dst = path}
+            SOME remote =>
+              (Inputs.copy_call_blob remote {hash = sha, dst = path}
+               handle Inputs.ActionFailed (Inputs.InternalFailure, msg) =>
+                 raise HolbuildRemoteCache.Unavailable msg)
           | NONE =>
-              if not (Storage.file_exists source) then raise Ended (Failed ("the cache has no blob " ^ sha))
-              else if HolbuildFileUtil.checked_regular_sha256 (fn () => require_running stop)
-                {source = source, copy_to = SOME path} = sha
-              then () else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt"))
+              let
+                val digest = HolbuildFileUtil.checked_regular_sha256 (fn () => require_running stop)
+                  {source = source, copy_to = SOME path}
+                  handle e as IO.Io {name, function = "open_regular", cause = OS.SysErr (_, SOME code)} =>
+                    if name = source andalso code = Posix.Error.noent then
+                      raise Inputs.ActionFailed (Inputs.InputMissing ["blob " ^ sha], "the cache has no blob " ^ sha)
+                    else raise e
+              in
+                if digest = sha then () else raise Ended (Failed ("the cache blob " ^ sha ^ " is corrupt"))
+              end
       end
     fun copy name sha =
       let
@@ -107,8 +116,6 @@ fun materialize stop remote dir chain (request : Request.t) =
         Posix.IO.close fd;
         fetch (destination name) sha
       end
-    fun resolve {input, name} =
-      (name, HolbuildRunInputs.resolve (fn () => require_running stop) remote input)
     fun link name sha =
       let
         val blob = Path.mkAbsolute
@@ -126,33 +133,44 @@ fun materialize stop remote dir chain (request : Request.t) =
           (module_identity FS.lstat blob)
       end
       handle OS.SysErr _ => NONE
-    fun stage input =
+    val modules = map (fn {name, ...} => (name, ref NONE)) (#modules request)
+    fun stage {hash, dst} =
       let
-        val (name, sha) = resolve input
-        val id = if isSome remote then link name sha else NONE
+        val _ = require_running stop
+        val name = Path.file dst
       in
-        if isSome id then () else copy name sha;
-        (name, sha, id)
+        case List.find (fn (module, _) => module = name) modules of
+            SOME (_, staged) =>
+              let val id = if isSome remote then link name hash else NONE
+              in
+                if isSome id then () else copy name hash;
+                staged := Option.map (fn id => (hash, id)) id
+              end
+          | NONE => copy name hash
       end
-    fun ready (name, _, NONE) = name
-      | ready (name, sha, SOME id) =
-          if module_identity FS.stat (destination name) = SOME id then
-            (HolbuildCacheRequestStats.local_hits HolbuildCacheRequestStats.Blob 1;
-             name ^ "\t" ^ id)
-          else
-            (Base.remove_file (destination name);
-             (copy name sha
-              handle Inputs.ActionFailed (Inputs.InputMissing _, _) =>
-                raise Ended (Unavailable ("call module left the cache: " ^ name)));
-             name)
+    fun ready (name, staged) =
+      case !staged of
+          NONE => name
+        | SOME (sha, id) =>
+            if module_identity FS.stat (destination name) = SOME id then
+              (HolbuildCacheRequestStats.local_hits HolbuildCacheRequestStats.Blob 1;
+               name ^ "\t" ^ id)
+            else
+              (Base.remove_file (destination name);
+               (copy name sha
+                handle Inputs.ActionFailed (Inputs.InputMissing _, _) =>
+                  raise Ended (Unavailable ("call module left the cache: " ^ name)));
+               name)
+    fun input_path {input, name} = (input, destination name)
     val _ = OS.FileSys.mkDir files
-    val modules = map stage (#modules request)
-    val _ = List.app (fn input => let val (name, sha) = resolve input in copy name sha end) (#data request)
+    val _ = Inputs.stage_run_inputs (fn () => require_running stop) remote stage
+      (map input_path (#modules request @ #data request))
     val _ = fetch (Path.concat (dir, "arguments")) (#arguments request)
     val _ = Base.write_text (Path.concat (dir, "chain")) (String.concatWith "\n" (map String.toString chain))
   in
     fn () => Base.write_text (Path.concat (dir, "modules")) (String.concatWith "\n" (map ready modules))
   end
+  handle Inputs.ActionFailed (Inputs.InputMissing _, msg) => raise Ended (Failed msg)
 
 fun signal target sigval =
   Posix.Process.kill (target, sigval)
@@ -534,11 +552,13 @@ fun execute (request : Request.t) lost connect can_write operate =
     fun classify (Ended ending) = ending
       | classify (IO.Io {cause, ...}) = Failed (General.exnMessage cause)
       | classify (HolbuildSavedPoint.Unavailable msg) = Unavailable msg
+      | classify (HolbuildRemoteCache.Unavailable msg) = Unavailable msg
       | classify HolbuildSavedPoint.Stale = Stale
       | classify HolbuildReplay.Stale = Stale
       | classify (OS.SysErr (msg, _)) = Failed msg
       | classify (Base.Error msg) = Failed msg
       | classify (HolbuildRunInputs.Error msg) = Failed msg
+      | classify (Inputs.ActionFailed (_, msg)) = Failed msg
       | classify (HolbuildFileLock.Error msg) = Failed msg
       | classify (HolbuildMachineMemory.Error msg) = Failed msg
       | classify e = Failed (General.exnMessage e)

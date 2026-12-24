@@ -291,6 +291,8 @@ fun command_text "build" =
     \Use --session-checkpoints DIR to share checked states across attempts.\n\
     \With --failed-prefix-only it reads DIR and saves only a failed proof there.\n\
     \Use --call FILE --results-fd N to run a solver at places in a checked script.\n\
+    \Use --prepare on a saved run with --session-checkpoints to save more checked\n\
+    \states for the next edit instead of checking.\n\
     \" ^ theory_run_options ^
     "See man holbuild for details.\n"
   | command_text "run-script" =

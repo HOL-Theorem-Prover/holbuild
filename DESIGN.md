@@ -414,8 +414,8 @@ dependencies whose expanded contents are hashed into the action key. Manifest
 entries are package-root-relative; source files may also declare source-file-relative
 extra dependencies with static literal `holbuild_extra_deps [...]` annotations.
 Entries may name files, directories, or simple globs (which skip `.holbuild/`
-directories inside them), and entries are staged so matching relative
-filesystem reads work during the action.
+directories inside them and the scratch files holbuild renames into place), and
+entries are staged so matching relative filesystem reads work during the action.
 
 Before loading dependencies or running a theory script, each HOL child removes
 `.holbuild/stage` and its subdirectories from `Meta.loadPath`. HOL's project
@@ -682,6 +682,17 @@ dependencies are built, key it on dependency input keys (a worker re-keys it,
 below), and so does `run --from` unless every dependency's metadata matches its
 current input key, since `run` builds nothing and the outputs on disk may be
 stale.
+
+A theory's extra output can be another theory's extra input, and keys are computed
+from the files as planning found them. So when installing extra outputs changes a
+planned input, or what an input's directory or glob matches, the plan marks every node
+that reads it and every node above those. A marked theory runs on the new files and its
+dependents load the result, but nothing is stored under its key: no cache entry,
+checkpoint or metadata. The next build plans with the new files, and stores the result
+under their key. If the input changes while a theory that reads it is running, that
+theory runs again. A remote action spec holds the inputs of its theory and of the
+libraries below it, and names the theories below by key, so only a change to those
+inputs rules it out. Files that other programs change during a build aren't tracked.
 
 ### Early cutoff on remote workers
 

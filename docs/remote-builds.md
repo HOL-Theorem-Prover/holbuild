@@ -152,7 +152,7 @@ The [command record](machine-interface.md#command-records) says whether this was
 
 ## Running a script on workers
 
-`run-action` runs a script once for each target, a theory that the script can load,
+`run-action` runs a script for each target, a theory that the script can load,
 and fetches the files that the script writes. It is meant for tools that extract
 something from many theories.
 
@@ -170,8 +170,14 @@ The script writes each `--output` to the directory in `HOLBUILD_RUN_OUTPUT_DIR`.
 name can have letters, digits, `.`, `_` and `-`, and can't start with `.`. The
 [other variables](worker-formats.md#the-scripts-environment) tell it which theory it
 runs for, and it loads that theory itself. If it ends normally and wrote every
-output, the result is cached. The same script with the same inputs then doesn't run
-again. A script that fails is tried again next time.
+output, the result is cached and reused on the same inputs while the outputs are
+available. A run can execute again under the same key to recover an evicted or
+expired output. A script that fails is tried again next time.
+
+The client downloads and verifies cache hits in temporary directories during
+planning. It releases the project lock before submitting or following the batch,
+and installs the verified outputs when collecting results. Interrupted clients
+discard their temporary downloads.
 
 ### Results
 
@@ -210,7 +216,9 @@ isn't built.
   library first.
 - `--input` gives the script a file from the cache, or `RUN_KEY:OUTPUT`, an output of
   another run. It finds them as `1`, `2` and so on in `HOLBUILD_RUN_INPUT_DIR`. The
-  other run may still be going, since its key is known beforehand.
+  other run may still be going, since its key is known beforehand. Remote workers
+  revalidate the producer's entry before staging its inputs and use one entry
+  for all named outputs it takes from that producer.
 - `--stage THEORY`, with the target `hol:bool`, makes a theory available for the
   script to load by itself.
 - `--streams` replaces `--output`. The script always runs, and you get `STDOUT`,

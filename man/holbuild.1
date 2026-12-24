@@ -628,6 +628,16 @@ the status is
 and the same call with
 .B \-\-plan\-deps\-key
 restores them.
+.B \-\-prepare
+on a saved run with
+.B \-\-session\-checkpoints
+replays the last checked script and saves more checked states where replay
+takes longest, so that a later edit resumes closer to its change. It emits
+.B prepared_state
+for each state and a closing
+.B preparation
+event instead of a verdict, and can be killed at any time. A check of the same
+theory in the same directory waits for it, so kill it first.
 Edit requests wait for the final outputs of any late parents
 before starting HOL.
 The

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import gzip
 import http.server
 import os
 import pathlib
@@ -66,6 +67,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             stem = f"download-gate-{digest}"
         if not (control / f"{stem}-enable").exists():
             return
+        if (control / f"{stem}-skip-first").exists() and self.claim_get_hold(control / f"{stem}-skipped"):
+            return
         (control / f"{stem}-event").write_text("observed\n", encoding="utf-8")
         while not (control / f"{stem}-release").exists():
             time.sleep(0.01)
@@ -95,6 +98,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             count_file = control / "action-get-count"
             count = int(count_file.read_text()) if count_file.exists() else 0
             count_file.write_text(str(count + 1))
+        skip = control / "action-get-skip"
+        if skip.exists() and count < int(skip.read_text()):
+            return
         while not (control / "action-get-release").exists():
             time.sleep(0.01)
 
@@ -199,6 +205,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
             marker.unlink()
             return True
 
+    def intercept_cas_get(self) -> bool:
+        if control is None or not self.path.startswith("/cas/"):
+            return False
+        digest = urllib.parse.urlparse(self.path).path.rsplit("/", 1)[-1]
+        self.gate_download(digest)
+        status = control / f"cas-get-status-{digest}"
+        restored = control / f"cas-then-{digest}"
+        stale_miss = control / f"cas-stale-miss-{digest}"
+        no_cache = "no-cache" in self.headers.get("Cache-Control", "").lower()
+        if status.exists():
+            code = int(status.read_text())
+        elif stale_miss.exists() and not no_cache:
+            code = 404
+        elif restored.exists():
+            # A publisher restores the blob after this miss.
+            os.replace(restored, root / "cas" / digest)
+            code = 404
+        else:
+            return False
+        self.send_response(code)
+        self.end_headers()
+        return True
+
+    def encode_blob(self, path: pathlib.Path) -> tuple[bytes, str | None]:
+        data = path.read_bytes()
+        if "/cas/" in self.path:
+            if control is not None and (control / f"cas-gzip-{path.name}").exists():
+                return gzip.compress(data), "gzip"
+            if "zstd" in self.headers.get("Accept-Encoding", ""):
+                return zstd_encode(data), "zstd"
+        return data, None
+
     def do_GET(self):
         self.record_request()
         self.meet_action_and_cas_gets()
@@ -230,6 +268,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.send_response(int((control / name).read_text()))
                     self.end_headers()
                     return
+            if not no_cache and (control / f"ac-stale-miss-{key}").exists():
+                self.send_response(404)
+                self.end_headers()
+                return
             # control/ac-stale-<key>: an entry a cache in front of the store
             # still serves after the store's was replaced, until a GET with
             # Cache-Control: no-cache has it check its copy.  A
@@ -253,14 +295,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(data)
                     return
-        if control is not None and self.path.startswith("/cas/"):
-            digest = urllib.parse.urlparse(self.path).path.rsplit("/", 1)[-1]
-            self.gate_download(digest)
-            status = control / f"cas-get-status-{digest}"
-            if status.exists():
-                self.send_response(int(status.read_text()))
-                self.end_headers()
-                return
+        if self.intercept_cas_get():
+            return
         path = self.object_path()
         if path is None:
             return
@@ -269,15 +305,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         self.gate_download()
-        data = path.read_bytes()
-        compressed = "/cas/" in self.path and "zstd" in self.headers.get(
-            "Accept-Encoding", ""
-        )
-        if compressed:
-            data = zstd_encode(data)
+        data, encoding = self.encode_blob(path)
         self.send_response(200)
-        if compressed:
-            self.send_header("Content-Encoding", "zstd")
+        if encoding is not None:
+            self.send_header("Content-Encoding", encoding)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

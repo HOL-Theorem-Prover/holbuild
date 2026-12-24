@@ -1468,7 +1468,7 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
     fun materialize_extras () =
       let
         val extras = #extra_hashes (#blobs entry)
-        fun record staged = Base.materialize_extra_outputs project node extra_output_paths
+        fun record staged = Base.materialize_extra_outputs project plan node extra_output_paths
           (fn () => install_extra_outputs input_key staged)
       in
         if null extras then record []

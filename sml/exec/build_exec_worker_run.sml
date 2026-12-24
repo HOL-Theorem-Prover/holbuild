@@ -768,7 +768,7 @@ fun require_exact_toolchain tc NONE = ()
       end
 
 fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spec) log
-    {output_dir, chain, token, record_usage, on_streams, on_outputs} =
+    {fetch_input, output_dir, chain, token, record_usage, on_streams, on_outputs} =
   let
     val src = Base.in_root root ".holbuild/run-src"
     val scratch = Base.in_root root ".holbuild/run-scratch"
@@ -778,21 +778,21 @@ fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spe
           SOME path => (Base.in_root root path, script)
         | NONE => (src, run_script_name)
     val input_dir = Base.in_root root ".holbuild/run-inputs"
-    val keyed_inputs = ListPair.mapEq (fn (n, input) =>
-      {hash = HolbuildRunInputs.resolve check_cancelled remote input,
-       dst = Path.concat (input_dir, Int.toString n)})
-      (List.tabulate (length (#run_inputs spec), fn i => i + 1), #run_inputs spec)
-      handle HolbuildRunInputs.Error msg => raise WorkerInputs.action_failed (WorkerInputs.InputMissing []) msg
+    val run_inputs = #run_inputs spec
     val files =
       {hash = #sha256 (#script spec), dst = script} ::
       map (fn {path, sha256, ...} => {hash = sha256, dst = Path.concat (src, path)}) (#supports spec) @
-      map (fn {path, sha256, ...} => {hash = sha256, dst = Base.in_root root path}) (#context_scripts spec @ #inputs spec) @ keyed_inputs
+      map (fn {path, sha256, ...} => {hash = sha256, dst = Base.in_root root path}) (#context_scripts spec @ #inputs spec)
     val {libraries, deps, libs, orders} = #deps spec
     val deps = {libraries = libraries, libs = libs, orders = orders,
                 deps = deps @ (case (#context_theory spec, chain) of (SOME theory, []) => [theory] | _ => [])}
     val resident = Resident.empty ()
     val _ = check_cancelled ()
     val _ = hydrate root resident files deps
+    val _ = WorkerInputs.stage_run_inputs check_cancelled remote fetch_input
+      (ListPair.mapEq (fn (i, input) => (input, Path.concat (input_dir, Int.toString (i + 1))))
+        (List.tabulate (length run_inputs, fn i => i), run_inputs))
+      handle HolbuildRunInputs.Error msg => raise WorkerInputs.action_failed (WorkerInputs.InputMissing []) msg
     val _ = check_cancelled ()
     val theory_deps = run_deps spec
     fun theory_stem target = Base.in_root root (#stem (theory_for theory_deps target))
@@ -870,12 +870,13 @@ fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spe
        "HOLBUILD_RUN_SOURCE=" ^ source,
        "HOLBUILD_RUN_OUTPUT_DIR=" ^ output_dir,
        "HOLBUILD_RUN_SCRATCH=" ^ scratch] @
-      (if null keyed_inputs then [] else ["HOLBUILD_RUN_INPUT_DIR=" ^ input_dir])
+      (if null run_inputs then [] else ["HOLBUILD_RUN_INPUT_DIR=" ^ input_dir])
     val argv =
       HolbuildToolchain.hol_subcommand_argv tc "run" @
       ["--noconfig", "--holstate", HolbuildToolchain.base_state tc, prelude, script_arg]
     val stdout = Base.in_root root ".holbuild/run-stdout"
     val streams = #streams spec
+    val oom_score = SOME TheoryCache.theory_child_oom_score
     val oom_before = Diagnostics.cgroup_oom_kills ()
     val _ = check_cancelled ()
     val outcome =
@@ -883,7 +884,7 @@ fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spe
         if streams orelse isSome (#startup spec) orelse isSome token then
           Option.map (fn {status, cpu_ms, peak_mb} =>
                          (record_usage {cpu_ms = cpu_ms, peak_mb = peak_mb}; status))
-            (HolbuildToolchain.run_tracked_in_dir_checked token cwd env argv
+            (HolbuildToolchain.run_tracked_in_dir_checked token oom_score cwd env argv
               {stdout = if streams then stdout else log, stderr = if streams then SOME log else NONE,
                status_file = Base.in_root root ".holbuild/run-status",
                timeout = Option.map (Time.fromSeconds o LargeInt.fromInt) (#timeout spec)})
@@ -892,9 +893,10 @@ fun execute_run hol_phase check_cancelled hydrate remote root tc (spec : run_spe
             val argv = "env" :: env @ argv
             val {status, timed_out} =
               case #timeout spec of
-                  SOME seconds => HolbuildToolchain.run_in_dir_to_file_until src argv log
+                  SOME seconds => HolbuildToolchain.run_in_dir_to_file_until oom_score src argv log
                                     (Time.fromSeconds (LargeInt.fromInt seconds))
-                | NONE => {status = HolbuildToolchain.run_in_dir_to_file src argv log, timed_out = false}
+                | NONE => {status = HolbuildToolchain.run_scored_in_dir_to_file oom_score src argv log,
+                           timed_out = false}
           in
             if timed_out then NONE
             else case TheoryCache.death_signal status of
@@ -986,26 +988,58 @@ fun exec_run (hol_phase, publish_phase) check_cancelled remote root tc (spec : r
             output
           end
         val outputs = map publish_output paths
+        val key = #run_key spec
         val manifest =
           HolbuildTheoryCacheManifest.run_manifest_text
-            {input_key = #run_key spec, parent = Option.map #key (#context_theory spec),
-                             outputs = outputs}
-        val _ = check_cancelled ()
-        val _ =
-          HolbuildRemoteCache.put_action remote HolbuildCacheBackend.PutIfAbsentOrSame
-            {key = #run_key spec, text = manifest}
+            {input_key = key, parent = Option.map #key (#context_theory spec), outputs = outputs}
+        fun put () =
+          let
+            val _ = check_cancelled ()
+            val result =
+              HolbuildRemoteCache.put_run_action check_cancelled remote (#outputs spec)
+                {key = key, text = manifest}
+          in check_cancelled (); result end
+        fun read_back () = HolbuildRemoteCache.required
+          (fn () => HolbuildRemoteCache.get_run_entry remote key (SOME (#outputs spec)))
+        fun no_entry () = raise WorkerInputs.ActionFailed
+          (WorkerInputs.PublishFailure, "the remote cache holds no entry for the run after publishing")
+        fun conflict () = raise WorkerInputs.ActionFailed
+          (WorkerInputs.PublishFailure, "the remote cache holds different outputs for the run")
+        fun lost_blob files =
+          List.exists (not o HolbuildRemoteCache.blob_served_required remote o #2)
+            (Base.unique_by #2 files)
+        fun confirm_repair () =
+          case read_back () of
+              NONE => raise HolbuildRemoteCache.Unavailable ("could not read the repaired run cache entry " ^ key)
+            | SOME resident =>
+                if lost_blob (#outputs resident) then
+                  raise HolbuildRemoteCache.Unavailable
+                    ("could not replace remote run cache entry " ^ key ^ ", whose blobs the cache lost")
+                else if #outputs resident = outputs then () else conflict ()
+        fun reconcile () = HolbuildRemoteCache.revalidating (fn () =>
+          case read_back () of
+              NONE => (ignore (HolbuildRemoteCache.required put); confirm_repair ())
+            | SOME resident =>
+                (HolbuildRemoteCache.repair_run_action_replicas remote
+                   {key = key, entry = {text = manifest, outputs = outputs}, attempts = 3,
+                    allow_unreachable = #outputs resident = outputs,
+                    lost_blob = lost_blob, conflict = conflict, check_cancelled = check_cancelled,
+                    begin_repair = fn () =>
+                      (check_cancelled ();
+                       Base.warn ("replacing remote run cache entry " ^ key ^ ": the cache no longer holds all of its blobs"))};
+                 confirm_repair ()))
       in
-        case HolbuildRemoteCache.required (fn () => RemoteClient.remote_run_entry remote (#run_key spec) (#outputs spec)) of
-            NONE => raise WorkerInputs.ActionFailed
-              (WorkerInputs.PublishFailure, "the remote cache holds no entry for the run after publishing")
-          | SOME (resident, _) =>
-              if TheoryCache.cache_manifest_outputs_equal (#run_key spec) manifest resident then ()
-              else raise WorkerInputs.ActionFailed
-                (WorkerInputs.PublishFailure, "the remote cache holds different outputs for the run")
+        case put () of
+            HolbuildCacheBackend.Published =>
+              (case read_back () of
+                   NONE => no_entry ()
+                 | SOME resident => if #outputs resident = outputs then () else reconcile ())
+          | _ => reconcile ()
       end)
   in
     execute_run hol_phase check_cancelled hydrate (SOME remote) root tc spec log
-      {output_dir = Base.in_root root ".holbuild/run-output", chain = [], token = NONE,
+      {fetch_input = WorkerInputs.fetch_spec_blob remote,
+       output_dir = Base.in_root root ".holbuild/run-output", chain = [], token = NONE,
        record_usage = record_usage, on_streams = on_streams, on_outputs = on_outputs}
   end
 
