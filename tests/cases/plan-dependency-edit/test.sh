@@ -521,6 +521,13 @@ def older_plan():
     p.refused(more)
 
 
+def unread_generator():
+    p = Project("unread-generator", {"src/GenScript.sml": script("Gen", body=extra("holbuild_extra_outputs", "GenML.sml")),
+                                     TOP: script("Top", ["Middle", "Gen"])}).start()
+    p.same({SIDE: script("Side", body="(* content *)\n")})
+    p.refused({SIDE: script("Side", body="val _ = GenML.n;\n")})
+
+
 def usage():
     p = Project("usage").start()
     p.write(TOP, script("Top", ["Middle", "Left"]))
@@ -586,7 +593,7 @@ def random_edits(seed):
 CASES = [parents, libraries, unplanned, unmarked, unplanned_link, unplanned_unreadable, unplanned_artifacts,
          readable_edits, no_plan, dropped_input, dropped_alias, listed_files, generated_source, script_signature, source_dir,
          split_library, undecodable_path, selected_run, targets, git_dependency, overridden_dependency, aliased_source,
-         older_plan, generated_inputs, usage,
+         older_plan, generated_inputs, unread_generator, usage,
          *map(policy, POLICIES), *REFUSED, *UNPLANNED_REFUSED, *map(random_edits, range(4))]
 with ThreadPoolExecutor(int(os.environ.get("HOLBUILD_TEST_JOBS", "2"))) as pool:
     runs = [pool.submit(case) for case in reversed(CASES)]

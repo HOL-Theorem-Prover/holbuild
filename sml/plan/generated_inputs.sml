@@ -8,6 +8,11 @@ structure HolbuildGeneratedInputs : sig
      the generators that don't depend on one. *)
   type t = {generators: generator list, ready: generator list, lacking: HolbuildBuildPlan.node list}
   val find: HolbuildBuildPlan.t -> t
+  (* A selected node that needs an SML source which a selected theory writes,
+     whether or not it is there: it names the module, or is that source or a
+     link to it. *)
+  val reader: HolbuildBuildPlan.t ->
+    {reader: HolbuildBuildPlan.node, file: string, generator: HolbuildBuildPlan.node} option
   (* Raises HolbuildBuildPlan.Error if a plan of the whole selection or a part of
      it read a file that a selected theory writes under another name than one that
      is listed.  WHOLE is the plan that FIND was given, and ROOT the project's,
@@ -66,6 +71,15 @@ fun written_sources plan =
         | outputs => List.filter (is_source (BP.generated_sources plan node)) (map #2 outputs)
   end
 
+fun by_module files =
+  group (List.mapPartial (fn file as (path, _) =>
+    Option.map (fn (_, name) => (name, file)) (Index.source_module (Path.file path))) files)
+
+fun mentions plan node =
+  List.mapPartial
+    (fn BP.SymbolicDependency {name, reason, ...} => if reason = BP.DeclaredExtraInput then NONE else SOME name)
+    (BP.symbolic_dependencies plan node)
+
 (* Whether an extra input a node names isn't there, once a [[generate]] command
    that makes it has run. *)
 fun lacks_extra_input plan node =
@@ -96,13 +110,8 @@ fun find plan =
       List.exists (fn (path, _) => Redblackset.member (unwritten, path)) (extra_inputs node) orelse
       lacks_extra_input plan node) selected
     val lacking_keys = string_set (map BP.key lacking)
-    val modules = group (List.concat (map (fn node =>
-      List.mapPartial (fn path => Option.map (fn (_, name) => (name, node)) (Index.source_module (Path.file path)))
-        (sources node)) selected))
-    fun mentioned node =
-      List.concat (map
-        (fn BP.SymbolicDependency {name, reason, ...} => if reason = BP.DeclaredExtraInput then [] else modules name)
-        (BP.symbolic_dependencies plan node))
+    val modules = by_module (List.concat (map (fn node => map (fn path => (path, node)) (sources node)) selected))
+    fun mentioned node = map #2 (List.concat (map modules (mentions plan node)))
     fun generator node =
       let
         val own = sources node
@@ -145,6 +154,27 @@ fun trail place path =
        let val target = FS.readLink here
        in trail place (if Path.isAbsolute target then target else Path.concat (Path.dir here, target)) end
      else [])
+  end
+
+fun reader plan =
+  let val selected = BP.selected_nodes plan
+  in
+    case List.concat (map (fn node => map (fn path => (path, node)) (BP.generated_sources plan node)) selected) of
+        [] => NONE
+      | written =>
+          let
+            val place = place_in_real_dir ()
+            val modules = by_module written
+            val places = group (map (fn file as (path, _) => (place path, file)) (List.filter (FileUtil.readable o #1) written))
+            fun first _ [] = NONE
+              | first needed (node :: rest) =
+                  case needed node of
+                      (file, generator) :: _ => SOME {reader = node, file = file, generator = generator}
+                    | [] => first needed rest
+            fun named node = List.concat (map modules (mentions plan node))
+            fun is_one node =
+              modules (BP.logical_name node) @ List.concat (map places (trail place (#source_path (BP.source_of node))))
+          in case first named selected of NONE => first is_one selected | found => found end
   end
 
 fun check {root, whole, plan} (generated : t) =

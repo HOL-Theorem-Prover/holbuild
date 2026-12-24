@@ -203,8 +203,8 @@ val _ = new_theory "Use";
 val _ = export_theory();
 SML
   echo 'structure UseLib = struct val y = GenML.x + 1 end' > "$p/src/UseLib.sml"
-  local rejected='machine plan cannot include theories that generate SML sources: GenTheory'
-  HOLBUILD_PLAN_RECORD=off reject_machine_plan "$p" "$rejected" GenTheory
+  local rejected='machine plan cannot include theories that generate SML sources: UseLib needs src/GenML.sml, which GenTheory writes'
+  HOLBUILD_PLAN_RECORD=off reject_machine_plan "$p" "$rejected" GenTheory UseLib
   require_no_file "$p/src/GenML.sml"
   (cd "$p" && "$HOLBUILD_BIN" plan --json ATheory) > "$tmpdir/ordinary-plan.json"
   require_a_plan "$tmpdir/ordinary-plan.json"
@@ -221,7 +221,7 @@ SML
   # An edit to the writer plans in full, runs it first, and records the
   # plan made after it.
   sed -i 's/x = 42/x = 43/' "$p/src/GenScript.sml"
-  reject_machine_plan "$p" "$rejected" ATheory UseTheory
+  reject_machine_plan "$p" 'machine plan cannot key theory-generated extra inputs for UseTheory' ATheory UseTheory
   require_grep "x = 42" "$p/src/GenML.sml"
   expect_build "full (GenTheory writes SML sources and is not up to date)" "$p" "$tmpdir/generated3.log"
   require_grep "holbuild: plan: full (theories that write SML sources ran)" "$tmpdir/generated3.log"

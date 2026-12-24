@@ -42,6 +42,7 @@ structure HolbuildBuildPlan : sig
   val canonical_fields: string list -> string
   val canonical_list: string -> string list -> string list
   val changed_input: t -> string option
+  val declares_source: string -> bool
   val default_source_name: string -> string -> string
   val dependencies: t -> node -> HolbuildDependencies.t
   val dependency_cache_path: HolbuildSourceIndex.source -> string
@@ -389,20 +390,18 @@ fun dependencies plan node = deps_of (analysis_state plan) node
 fun source_hash plan node = source_hash_of (analysis_state plan) node
 fun dependency_graph ({dependency_graph, ...} : t) = dependency_graph
 
-(* The extra outputs of NODE that discovery would find as SML sources (.sml
-   or .sig): not in a directory or file it skips, such as a dot-directory. *)
+(* Whether discovery would find an extra output as an SML source (.sml or
+   .sig): not in a directory or file it skips, such as a dot-directory. *)
+fun declares_source declaration =
+  case rev (path_components declaration) of
+      name :: dirs =>
+        (path_has_suffix ".sml" name orelse path_has_suffix ".sig" name) andalso
+        not (String.isPrefix "." name) andalso
+        not (List.exists HolbuildSourceIndex.skip_dir dirs)
+    | [] => false
+
 fun generated_sources plan node =
-  let
-    fun discoverable declaration =
-      case rev (path_components declaration) of
-          name :: dirs =>
-            (path_has_suffix ".sml" name orelse path_has_suffix ".sig" name) andalso
-            not (String.isPrefix "." name) andalso
-            not (List.exists HolbuildSourceIndex.skip_dir dirs)
-        | [] => false
-  in
-    map (extra_output_path node) (List.filter discoverable (#extra_outputs (dependencies plan node)))
-  end
+  map (extra_output_path node) (List.filter declares_source (#extra_outputs (dependencies plan node)))
 
 (* The selected theories that write SML sources discovery finds.  Until such
    a theory runs, its sources are missing or may be stale, so the plan cannot
@@ -935,21 +934,36 @@ fun build_resolved_dependency_graph components analysis lookup selected =
      unresolved = unresolved, reverse = reverse}
   end
 
-fun reject_graph_unresolved (graph : resolved_dependency_graph) selected =
+fun reject_graph_unresolved analysis (graph : resolved_dependency_graph) selected =
   let
+    fun generator name =
+      let
+        fun output node =
+          Option.map (fn declaration => (node, declaration))
+            (List.find (fn declaration =>
+               Option.map #2 (HolbuildSourceIndex.source_module (Path.file declaration)) = SOME name)
+               (#extra_outputs (deps_of analysis node)))
+      in
+        case List.mapPartial output selected of
+            [] => ""
+          | (node, declaration) :: _ =>
+              "; " ^ logical_name node ^ " generates it as " ^ package node ^ ":" ^
+              normalize_path (Path.concat (Path.dir (relative_path node), declaration))
+      end
     fun check node =
       case graph_values (#unresolved graph) node of
           [] => ()
         | {name, reason = DeclaredActionDependency, ...} :: _ =>
             raise HolbuildProject.Error ("unresolved action dependency " ^ name ^ " in " ^
-                                        package node ^ ":" ^ relative_path node)
+                                        package node ^ ":" ^ relative_path node ^ generator name)
         | {name, reason = ExtractedHoldepMention, ...} :: _ =>
             raise HolbuildProject.Error ("unknown theory " ^ name ^ " in " ^
                                          package node ^ ":" ^ relative_path node ^
-                                         ": no source in the project, its packages or HOL provides it")
+                                         ": no source in the project, its packages or HOL provides it" ^
+                                         generator name)
         | {name, ...} :: _ =>
             raise HolbuildProject.Error ("unresolved load " ^ name ^ " in " ^
-                                         package node ^ ":" ^ relative_path node)
+                                         package node ^ ":" ^ relative_path node ^ generator name)
   in List.app check selected end
 
 fun write_test_dependency_graph (graph : resolved_dependency_graph) =
@@ -1061,7 +1075,7 @@ fun plan_roots components analysis holdir sources roots_of =
       HolbuildToolchain.time_phase "dependency.toposort"
         (fn () => topo_sort_resolved reachable roots dependency_graph)
     val _ = write_test_dependency_graph dependency_graph
-    val _ = reject_graph_unresolved dependency_graph selected
+    val _ = reject_graph_unresolved analysis dependency_graph selected
     val _ = reject_source_uses analysis selected
     val _ = validate_extra_output_ownership analysis selected
   in
