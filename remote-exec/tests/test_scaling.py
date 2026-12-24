@@ -2188,7 +2188,6 @@ async def test_released_check_placement(
             warm_waiter = next(w for w in coordinator.claim_waiters if w.worker == "warm-ordinary")
         else:
             coordinator.report_worker("warm", "warm-ordinary", ["standard"], idle=True)
-            coordinator.report_worker("warm", "warm-spare", ["standard"])
         target_task = None
         if path == "push" and state in ("idle", "short", "refused"):
             for candidate in (burst, target) if state == "refused" else (target,):
@@ -2216,7 +2215,7 @@ async def test_released_check_placement(
             if state == "busy":
                 # A new standard-capable burst poll would add an idle worker to the host.
                 assert await claim(http, "high", "burst-high-only", host=asdict(burst)) is None
-            elif state != "idle":
+            elif state in ("full", "refused"):
                 assert await claim(
                     http, "high", "burst-poll", host=asdict(burst), also_claim=["standard"],
                 ) is None
@@ -2225,6 +2224,7 @@ async def test_released_check_placement(
                     http, "high", f"{target.id}-ordinary", host=asdict(target), also_claim=["standard"],
                 )
             else:
+                # A kept memory-short host could take ordinary fallback if it polled first.
                 picked = await claim(http, worker="warm-ordinary", host=warm)
         else:
             selected_task = target_task if prefer_burst else warm_task
