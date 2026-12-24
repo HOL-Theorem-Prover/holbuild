@@ -9,7 +9,8 @@ from pathlib import Path
 
 from machine_plan import load_plan
 
-binary, work, holdir = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+binary = os.environ.get("REAL_HOLBUILD_BIN", sys.argv[1])
+work, holdir = Path(sys.argv[2]), sys.argv[3]
 base = [binary, "--cache-dir", str(work / "cache")]
 # The suite saves a state after every declaration, which leaves none to prepare.
 env = {name: value for name, value in os.environ.items() if name != "HOLBUILD_CHECKPOINT_EVERY_CONTEXT"}
