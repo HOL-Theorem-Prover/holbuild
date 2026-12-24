@@ -341,7 +341,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
              {action = passing_action, deps_output_key = deps_output_key, handles = handles, continuations = continuations}
       in ignore (Checked.write slot
         {generation = Actions.run_stamp (Time.now ()), carry_previous = true, attempt = "resumed", inputs = SOME inputs, action = passing_action,
-         base_state = base_state, portable_inputs = false,
+         base_state = base_state, context_use = Checked.CheckedOnly,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed = resumed, evidence = Checked.read_evidence declaration_path,
          points = points, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
          prefix_complete = prefix_complete,
@@ -514,7 +514,7 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
              before restore ()) handle e => (restore (); raise e)
           fun write generation heap new_timeouts text ends = ignore (Checked.write slot
             {generation = StringCvt.padLeft #"0" 24 generation, carry_previous = true, attempt = attempt, inputs = SOME inputs, action = action,
-             base_state = base_state, portable_inputs = false,
+             base_state = base_state, context_use = Checked.CheckedOnly,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed = NONE, resume_before = edit,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
              points = [], deps_output_key = cone_key, heap_key = heap, timeouts = new_timeouts, preload_family = NONE})
@@ -613,7 +613,7 @@ val _ =
         in
           Checked.write slot
             {generation = "899999999999999999999999", carry_previous = true, attempt = "old", inputs = SOME inputs, action = action,
-             base_state = base_state, portable_inputs = false,
+             base_state = base_state, context_use = Checked.CheckedOnly,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed = NONE, resume_before = 0,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],
              points = [], deps_output_key = "unused", heap_key = "unused", timeouts = timeouts, preload_family = NONE}

@@ -472,7 +472,7 @@ local
           Checked.with_slot checkpoint_cache checkout identity (fn slot =>
             Checked.write slot
               {generation = Actions.run_stamp start, carry_previous = carry_previous,
-               attempt = "", inputs = NONE, portable_inputs = false, action = action, base_state = Toolchain.base_state tc,
+               attempt = "", inputs = NONE, context_use = Checked.CheckedOnly, action = action, base_state = Toolchain.base_state tc,
                source = source, source_hash = source_hash, context_paths = context_paths,
                resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
                declaration_ends = declaration_ends,
@@ -1058,8 +1058,7 @@ local
         in
           replay staged
             {cache = cache, checkout = checkout, heap_key = heap_key, module_store = SOME module_store,
-             parents_match = parents_match, with_dependencies = with_dependencies, accepted = accepted,
-             use_context = fn _ => true}
+             parents_match = parents_match, with_dependencies = with_dependencies, accepted = accepted}
         end
       val stage_root = Storage.stage_root_at root (#input_key action)
     in
@@ -1122,7 +1121,8 @@ local
             Replay.save_contexts check tc staged
               {probe_inputs = Actions.probe_run_inputs (Cache.script_inputs ()) tc action, plumbing = Actions.probe_plumbing (),
                probe_attempt = "", lease = ""}
-              kept {from_start = false, oom_score = SOME Cache.ahead_child_oom_score, lease = lease, retain = retain})
+              kept {from_start = false, oom_score = SOME Cache.ahead_child_oom_score, lease = lease,
+                    use_context = fn _ => true, retain = retain})
           handle Replay.Stale => Replay.Stopped
         end
       fun run staged (kept : Replay.saved option Replay.kept) =

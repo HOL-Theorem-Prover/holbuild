@@ -1525,7 +1525,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                         ignore (Shared.Checked.write slot
                           {generation = generation, carry_previous = true, attempt = attempt_id,
                            inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE} (!marked_spec) spec deps),
-                           portable_inputs = false,
+                           context_use = Shared.Checked.CheckedOnly,
                            action = action, base_state = HolbuildToolchain.base_state tc,
                            source = source, source_hash = #sha256 (#source spec), context_paths = [],
                            resumed = NONE, resume_before = size source, prefix_complete = true,
@@ -2172,7 +2172,11 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                                   {generation = checked_generation, carry_previous = true, attempt = attempt_id,
                                    inputs = SOME (Shared.Checked.inputs {edit_goal_differences = NONE, edit_scan_failures = NONE}
                                                     (!marked_spec) spec (valOf (#deps checkpoints))),
-                                   portable_inputs = portable_replay_state,
+                                   context_use =
+                                     if portable_replay_state then Shared.Checked.Portable
+                                     else if portable_inputs andalso not marked_check_only andalso not (isSome edit) then
+                                       Shared.Checked.LocationOnly (#input_key action)
+                                     else Shared.Checked.CheckedOnly,
                                    action = action, base_state = HolbuildToolchain.base_state tc,
                                    source = original_source, source_hash = source_hash, context_paths = context_paths,
                                    resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,

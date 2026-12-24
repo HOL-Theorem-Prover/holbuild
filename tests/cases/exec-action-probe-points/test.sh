@@ -319,10 +319,15 @@ exec_action_client action-spec --upload --probes-may-follow RecallTheory > "$tmp
 mv "$tmpdir/Recall.original" "$project/src/RecallScript.sml"
 spec_portable_shared=$(action_field "$tmpdir/portable-shared.batch" marked:RecallTheory 4)
 [[ -n $spec_portable_shared ]]
-HOLBUILD_PROBE_LEASE=13cfab40-502a-420f-94b3-2ec92f91572a run_exec_action_worker portable-shared \
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=1 HOLBUILD_PROBE_LEASE=13cfab40-502a-420f-94b3-2ec92f91572a \
+  run_exec_action_worker portable-shared \
   "$tmpdir/worker-built-scratch" "$spec_portable_shared" "$tmpdir/cwd-built-scratch" --checkout kept --share-deps-heap
 expect_exec_action portable-shared 0 "status=built"
 require_grep 'restored shared deps-loaded heap' "$tmpdir/portable-shared.log"
+shared_index=$(printf '%s\n' "$tmpdir/worker-built-scratch/$checked_indexes"/checked-*/current)
+require_grep '^context-ref ' "$shared_index"
+require_no_grep '^portable-context ' "$shared_index"
+require_no_grep '^preload_family=' "$shared_index"
 printf '%s\n' "$spec_portable_shared" > "$tmpdir/portable-shared.spec"
 printf '%s\n' "$(block_of portable-shared)" > "$tmpdir/portable-shared.handles"
 

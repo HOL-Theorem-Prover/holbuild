@@ -928,8 +928,9 @@ def main(
         assert not worker.saved, worker.frames
         portable_shared = Point((root / "portable-shared.spec").read_text().strip(),
                                 (root / "portable-shared.handles").read_text().splitlines()[0])
-        phases = replay_at(pins, portable_shared, f"before {before}", "done")
-        assert "name=call-replay-context\t" not in phases and "name=call-replay-deps\t" not in phases, phases
+        phases = replay_at(pins, portable_shared, f"before {before}", "done", "FleetTest.nearest")
+        assert "name=call-replay-context\tstatus=ok" in phases, phases
+        assert not worker.saved, worker.frames
 
     extra = root / "worker-retained-extra"
     retained_extra = Point(retained_extra_spec, (root / "retained-extra.handles").read_text().splitlines()[0])

@@ -46,6 +46,9 @@ per line.
   order. Each solver runs in its own process at the boundary. An optional
   `statement` is the SHA-256 of a HOL term in a cache blob, parsed at each
   boundary. `placeholders=true` skips earlier proofs and disables state saves.
+  A location call can use a checked context kept for replay of the same
+  action when no portable context is usable. This path returns no
+  before-declaration handle. Use the location again for a follow-up.
 - `entry` names the qualified SML function. `arguments` is the SHA-256 of
   its arguments blob. Each `module` and `data` line contains `SHA256 NAME`.
   Use `producer-module=KEY OUTPUT NAME` or `producer-data=KEY OUTPUT NAME`

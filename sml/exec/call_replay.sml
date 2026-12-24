@@ -147,7 +147,6 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
             {cache = cache, checkout = checkout, heap_key = heap_key, module_store = NONE, parents_match = fn _ => true,
              accepted = fn (record : Checked.record) =>
                if #source_hash record = file then SOME (#deps_output_key cone) else NONE,
-             use_context = #portable,
              with_dependencies = with_dependencies check tc staged portable_inputs heap_key}
           end
       in if present andalso portable_inputs then Option.map from_cone cutoff else NONE end
@@ -235,10 +234,10 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
         case Replay.save_contexts (fn () => ()) tc staged
                {probe_inputs = attempt, plumbing = [], probe_attempt = attempt, lease = ""}
                {cache = cache, checkout = checkout, heap_key = heap_key, module_store = NONE, accepted = accepted,
-                use_context = fn context => not portable_inputs orelse #portable context,
                 parents_match = Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec),
                 with_dependencies = with_dependencies (fn () => ()) tc staged portable_inputs heap_key}
-               {from_start = true, oom_score = SOME Cache.theory_child_oom_score, lease = lease, retain = retain} of
+               {from_start = true, oom_score = SOME Cache.theory_child_oom_score, lease = lease, retain = retain,
+                use_context = fn context => not portable_inputs orelse #context_use context = Checked.Portable} of
             Replay.Finished => "finished"
           | Replay.Unused => "unused"
           | Replay.Stopped => "stale"
