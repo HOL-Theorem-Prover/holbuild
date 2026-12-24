@@ -196,15 +196,17 @@ fun with_plan_options ({purpose, project, tc, flags = {check_only, ...}, effecti
           MachinePlan _ =>
             if HolbuildSourceIndex.takes_generated_inputs () then ()
             else
-              (Option.app (fn {reader, file, generator} =>
-                 raise Error ("machine plan cannot include theories that generate SML sources: " ^
-                              BP.logical_name reader ^ " needs " ^
-                              HolbuildSourceIndex.relative_path (#root project) file ^
-                              ", which " ^ BP.logical_name generator ^ " writes"))
-                 (HolbuildGeneratedInputs.reader plan);
-               Option.app (fn node =>
-                 raise Error ("machine plan cannot key theory-generated extra inputs for " ^ BP.logical_name node))
-                 (BP.generated_extra_input_consumer plan))
+              let
+                fun reject reason {reader, file, generator} =
+                  raise Error (reason ^ ": " ^ BP.logical_name reader ^ " needs " ^
+                               HolbuildSourceIndex.relative_path (#root project) file ^
+                               ", which " ^ BP.logical_name generator ^ " writes")
+              in
+                Option.app (reject "machine plan cannot include theories that generate SML sources")
+                  (HolbuildGeneratedInputs.reader plan);
+                Option.app (reject "machine plan cannot key theory-generated extra inputs")
+                  (BP.generated_extra_input_consumer plan)
+              end
         | Build => ()
     val checkpoints = checkpoint_targets_for project index targets
     val checkpoints =

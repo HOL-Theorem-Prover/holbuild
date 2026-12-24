@@ -64,7 +64,7 @@ structure HolbuildBuildPlan : sig
   val extra_output_path: node -> string -> string
   val forget_output_digest: t -> node -> unit
   val forget_output_digests: t -> unit
-  val generated_extra_input_consumer: t -> node option
+  val generated_extra_input_consumer: t -> {reader: node, file: string, generator: node} option
   val generated_source_owner_nodes: t -> node list
   val generated_source_owners: t -> string list
   val generated_sources: t -> node -> string list
@@ -1427,14 +1427,18 @@ fun generated_extra_input_consumer plan =
     val selected = selected_nodes plan
     fun outputs node =
       if #kind (source_of node) = HolbuildSourceIndex.TheoryScript then
-        map (extra_output_path node) (#extra_outputs (dependencies plan node))
+        map (fn declaration => (extra_output_path node declaration, node)) (#extra_outputs (dependencies plan node))
       else []
     val files = List.concat (map outputs selected)
     fun generated node decl =
-      List.exists (fn {names, ...} => List.exists names files) (input_places plan node decl)
+      List.concat (map (fn {names, ...} => List.filter (names o #1) files) (input_places plan node decl))
+    fun first [] = NONE
+      | first (node :: rest) =
+          case List.concat (map (generated node) (extra_input_decls plan node)) of
+              (file, generator) :: _ => SOME {reader = node, file = file, generator = generator}
+            | [] => first rest
   in
-    if null files then NONE
-    else List.find (fn node => List.exists (generated node) (extra_input_decls plan node)) selected
+    if null files then NONE else first selected
   end
 
 (* Watch the declaring scripts and nearest existing overlay ancestor for outputs not on disk yet. *)

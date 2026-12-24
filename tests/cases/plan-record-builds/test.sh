@@ -221,7 +221,7 @@ SML
   # An edit to the writer plans in full, runs it first, and records the
   # plan made after it.
   sed -i 's/x = 42/x = 43/' "$p/src/GenScript.sml"
-  reject_machine_plan "$p" 'machine plan cannot key theory-generated extra inputs for UseTheory' ATheory UseTheory
+  reject_machine_plan "$p" 'machine plan cannot key theory-generated extra inputs: UseTheory needs src/GenML.sml, which GenTheory writes' ATheory UseTheory
   require_grep "x = 42" "$p/src/GenML.sml"
   expect_build "full (GenTheory writes SML sources and is not up to date)" "$p" "$tmpdir/generated3.log"
   require_grep "holbuild: plan: full (theories that write SML sources ran)" "$tmpdir/generated3.log"
@@ -270,7 +270,7 @@ val _ = export_theory ();
 SML
   done
   for name in "${names[@]}"; do
-    reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs for ${name}Theory" "${name}Theory"
+    reject_machine_plan "$p" "machine plan cannot key theory-generated extra inputs: ${name}Theory needs src/results/message.txt, which ATheory writes" "${name}Theory"
   done
   (cd "$p" && "$HOLBUILD_BIN" plan --json ATheory) > "$tmpdir/text-owner-plan.json"
   require_a_plan "$tmpdir/text-owner-plan.json"

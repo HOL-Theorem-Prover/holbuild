@@ -333,7 +333,7 @@ cat >> "$reader/holproject.toml" <<'TOML'
 [actions.UseTheory]
 extra_deps = ["src/data.txt"]
 TOML
-refused_reader 'machine plan cannot key theory-generated extra inputs for UseTheory' UseTheory
+refused_reader 'machine plan cannot key theory-generated extra inputs: UseTheory needs src/data.txt, which DataTheory writes' UseTheory
 
 # A dependency package's generator writes into this project's own state.
 maker=$tmpdir/maker
