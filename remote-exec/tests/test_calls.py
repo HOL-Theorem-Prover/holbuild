@@ -2006,7 +2006,9 @@ async def test_an_inflight_run_is_joined_by_another_submit_a_run_and_a_call(http
     key = input_key("combine")
     child = await run_batch(batch_text(["consumer"]) + f"run-input {key} piece\n")
     request = (
-        point.request("producer-files") + f"producer-data={key} piece data.bin\nproducer-module={key} piece Solver.uo\n"
+        point.request("producer-files")
+        + f"producer-data={key} piece data.bin\nproducer-module={key} piece Solver.uo\n"
+        + f"producer-read-only={key} piece library.pmo\n"
     )
     call_id = await start_call(http, request)
     cache.publish_run("combine", "piece", sha256(b"expired bytes").hexdigest())
@@ -2027,6 +2029,7 @@ async def test_an_inflight_run_is_joined_by_another_submit_a_run_and_a_call(http
     files = call.json()["request"].splitlines()
     assert f"data={digest} data.bin" in files
     assert f"module={digest} Solver.uo" in files
+    assert f"read-only={digest} library.pmo" in files
     assert not any(line.startswith("producer-") for line in files)
     assert await start_call(http, request) == call_id
 
@@ -3471,17 +3474,35 @@ async def test_worker_relays_the_drivers_failure_detail_to_client(
         worker.close()
 
 
-@pytest.mark.parametrize("source_missing", [False, True], ids=["old-release", "missing-spec"])
-async def test_worker_reports_source_unavailable(
+@pytest.mark.parametrize(
+    ("fields", "version", "source_missing", "outcome", "detail"),
+    [
+        ("", "0.15.75", False, "unavailable", None),
+        ("", "0.15.75", True, "unavailable", None),
+        (
+            f"read-only={'a' * 64} library.pmo\n",
+            "0.15.98",
+            False,
+            "failed",
+            "A call with read-only files requires holbuild 0.15.99 or later.",
+        ),
+    ],
+    ids=["old-release", "missing-spec", "read-only"],
+)
+async def test_worker_refuses_a_driver_it_cannot_use(
     http: httpx.AsyncClient,
     replica: httpx.AsyncClient,
     point: Point,
     proof_call_driver: Releases,
     server: Server,
     tmp_path: Path,
+    fields: str,
+    version: str,
     source_missing: bool,
+    outcome: str,
+    detail: str | None,
 ) -> None:
-    claim = await worker_claim(http, server, point.request("old-release"), version="0.15.75")
+    claim = await worker_claim(http, server, point.request("old-release") + fields, version=version)
     if source_missing:
         del server.specs[claim.source_spec_sha256]
     worker = WorkerCoordinator(str(replica.base_url), WORKER_TOKEN, drain=proof_call_driver.drain)
@@ -3499,7 +3520,8 @@ async def test_worker_reports_source_unavailable(
             time.monotonic(),
         )
         [tail] = await follow(http, str(claim.call_id))
-        assert tail["outcome"] == "unavailable"
+        assert tail["outcome"] == outcome
+        assert detail is None or tail["detail"] == detail
         assert not Path(proof_call_driver.root).exists()
     finally:
         await asyncio.to_thread(pins.close)

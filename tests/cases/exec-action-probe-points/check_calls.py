@@ -436,11 +436,12 @@ def check_module_staging(
         staging = Path(scratch)
 
         def check_module(*, linked: bool) -> None:
-            staged, = staging.glob("holbuild-*/call-*/launch-*/files/FleetTest.pmo")
-            assert staged.is_symlink() == (linked and across_mounts)
-            assert staged.samefile(cached_module) == linked
-            if linked:
-                assert staged.stat().st_mode & 0o777 == 0o444
+            files = list(staging.glob("holbuild-*/call-*/launch-*/files/*.pmo"))
+            assert sorted(file.name for file in files) == ["FleetTest.pmo", "library.pmo"]
+            for file in files:
+                assert file.is_symlink() == (linked and across_mounts)
+                assert file.samefile(cached_module) == linked
+                assert file.stat().st_mode & 0o777 == 0o444
 
         with patch.dict(os.environ, TMPDIR=scratch):
             cached_module.unlink()
@@ -465,10 +466,21 @@ def check_module_staging(
 def check_replay_module_eviction(
     worker: CallCoordinator, cached_module: Path, scratch_parent: Path, call: Callable[[], None],
 ) -> None:
-    cached = cached_module.stat()
-    across_mounts = scratch_parent.stat().st_dev != cached.st_dev
+    across_mounts = scratch_parent.stat().st_dev != cached_module.stat().st_dev
     candidate = "0:¬F".encode()
     with TemporaryDirectory(prefix="replay-modules-", dir=scratch_parent) as scratch:
+        def check_copies() -> None:
+            copies = list(Path(scratch).glob("holbuild-*/call-*/launch-*/solver-*/files/*.pmo"))
+            assert copies
+            for path in copies:
+                assert not path.is_symlink() and path.stat().st_mode & 0o777 == 0o444
+
+        with patch.dict(os.environ, TMPDIR=scratch), patch.object(worker, "on_candidate", check_copies):
+            cached_module.unlink()
+            call()
+        assert worker.outcome == "done" and not worker.saved, worker.frames
+        cached = cached_module.stat()
+
         def evict_after_first_result() -> None:
             count = sum(kind == "candidate" for kind, _ in worker.frames)
             staged = list(Path(scratch).glob("holbuild-*/call-*/launch-*/solver-*/files/FleetTest.pmo"))
@@ -487,7 +499,7 @@ def check_replay_module_eviction(
 
     if across_mounts:
         assert worker.outcome == "unavailable", worker.frames
-        assert worker.detail is not None and "FleetTest.pmo" in worker.detail
+        assert worker.detail == "call file left the cache: library.pmo"
         assert worker.candidate() == candidate
     else:
         assert worker.outcome == "done" and not worker.saved, worker.frames
@@ -523,7 +535,7 @@ def main(
             selector = f"handle={saved.handle}\n"
         request = (
             f"holbuild-call-request-v1\n{selector}file={saved.field('file')}\ndeps={saved.field('deps')}\n"
-            f"entry={entry}\nmodule={module} FleetTest.pmo\ndata={input_sha} input.save\n"
+            f"entry={entry}\nmodule={module} FleetTest.pmo\nread-only={module} library.pmo\ndata={input_sha} input.save\n"
             f"arguments={argument_sha}\ninvocation={uuid4()}\n"
         )
         claim = CallClaim(

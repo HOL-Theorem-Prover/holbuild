@@ -164,6 +164,17 @@ fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
       | "partial" => partial emit
       | "detached-helper" => detached_helper ()
       | "write" => write "files/data" "changed"
+      | "read" =>
+          let
+            val path = "files/large"
+            val _ = (write path "changed"; raise Fail "a read-only file was written") handle IO.Io _ => ()
+            val input = TextIO.openIn path
+            val text = TextIO.inputAll input before TextIO.closeIn input
+            val inode = Posix.FileSys.ST.ino (Posix.FileSys.stat path)
+          in
+            emit {checked = true, text =
+              text ^ " " ^ LargeInt.toString (SysWord.toLargeInt (Posix.FileSys.inoToWord inode))}
+          end
       | "limits" => emit {checked = false, text = HolbuildCall.limits () ^ " " ^ Int.toString (HolbuildCall.cores ())}
       | "scan" =>
           let
@@ -179,6 +190,11 @@ end;
 val (base_id, _) = hd (PolyML.SaveState.showHierarchyWithIds ());
 PolyML.SaveState.saveDependentModule
   ("$tmpdir/CallTest.pmo", {sigs = [], structs = ["CallTest"], functors = [], onStartup = NONE}, [(base_id, "")]);
+fun open_evicted () =
+  (Posix.FileSys.unlink (Posix.FileSys.readlink "files/large");
+   TextIO.closeIn (TextIO.openIn "files/large"));
+PolyML.SaveState.saveDependentModule
+  ("$tmpdir/Evict.pmo", {sigs = [], structs = [], functors = [], onStartup = SOME open_evicted}, [(base_id, "")]);
 SML
 (cd "$project" && "$HOLBUILD_BIN" run "$tmpdir/compile.sml") > "$tmpdir/compile.log" 2>&1 || { cat "$tmpdir/compile.log" >&2; exit 1; }
 require_file "$tmpdir/CallTest.pmo"

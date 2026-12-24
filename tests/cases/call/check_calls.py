@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from struct import unpack
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from typing import BinaryIO
 
@@ -71,6 +72,7 @@ def put_blob(data: bytes) -> str:
     key = hashlib.sha256(data).hexdigest()
     path = cache / "blobs" / key
     path.parent.mkdir(exist_ok=True)
+    path.unlink(missing_ok=True)
     path.write_bytes(data)
     return key
 
@@ -1138,6 +1140,38 @@ with call(failed, "write", f"data={data} data") as child:
     check(child, "completed", candidate)
 assert (cache / "blobs" / data).read_bytes() == b"unchanged"
 
+large = cache / "blobs" / put_blob(b"large")
+large_option = f"read-only={large.name} large"
+
+
+def read_large(*, linked: bool, tmpdir: str | None = None) -> None:
+    with call(failed, "read", large_option, tmpdir=tmpdir) as child:
+        assert wait_for_exit(child, timeout=30) == 0, frames()
+    text, inode = frames()[-2][1].split()
+    assert text == "large" and (int(inode) == large.stat().st_ino) == linked
+    assert large.read_bytes() == b"large" and large.stat().st_mode & 0o777 == 0o444
+
+
+# The first call checks a file that the caller put in the cache. Later ones link it.
+read_large(linked=False)
+read_large(linked=True)
+large.chmod(0o644)
+large.write_bytes(b"other")
+with call(failed, "read", large_option) as child:
+    check(child, "failed")
+    assert "is corrupt" in frames()[-1][1]
+put_blob(b"large")
+read_large(linked=False)
+
+tmpfs = Path("/dev/shm")
+if os.access(tmpfs, os.W_OK) and tmpfs.stat().st_dev != cache.stat().st_dev:
+    with TemporaryDirectory(prefix="call-files-", dir=tmpfs) as scratch:
+        read_large(linked=True, tmpdir=scratch)
+        evict = put_blob((root / "Evict.pmo").read_bytes())
+        with call(failed, "once", f"module={evict} Evict.pmo", large_option, tmpdir=scratch) as child:
+            check(child, "unavailable")
+            assert frames()[-1][1] == "unavailable call file left the cache: large"
+
 case_probe = root / "case-probe"
 case_probe.touch()
 case_alias = case_probe.with_name("CASE-PROBE").exists()
@@ -1152,11 +1186,10 @@ with call(failed, "once", f"data={data} calltest.pmo", command_prefix=command) a
         check(child, "completed", candidate)
 if linux:
     opens = staging_trace.read_text().splitlines()
-    for name in ("CallTest.pmo", "calltest.pmo"):
-        assert any(
-            f'/files/{name}"' in line and "O_CREAT" in line and "O_EXCL" in line
-            for line in opens
-        ), name
+    assert any(
+        '/files/calltest.pmo"' in line and "O_CREAT" in line and "O_EXCL" in line
+        for line in opens
+    )
 
 ready = generation(failed)
 result_pipe = root / "results-pipe"
