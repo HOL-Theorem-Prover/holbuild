@@ -176,6 +176,10 @@ fun run_manifest_text {input_key, parent, outputs} =
      (case parent of SOME key => ["parent " ^ key] | NONE => []) @
      map (fn (name, hash) => "blob output:" ^ name ^ " " ^ hash) outputs)
 
+fun run_outputs_named expected (outputs : (string * string) list) =
+  let fun names xs = Redblackset.listItems (Redblackset.fromList String.compare xs)
+  in length expected = length outputs andalso names expected = names (map #1 outputs) end
+
 fun run_manifest_outputs input_key text =
   let
     fun line (text, (saw_header, saw_input, saw_kind, parents, outputs)) =

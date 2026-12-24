@@ -8,7 +8,7 @@ structure HolbuildHttp : sig
   val deadline: unit -> Time.time option
   val deadline_elapsed: unit -> bool
   val get_with_headers: (unit -> unit) option -> {dst: string, headers: string list, timeout: int, url: string} -> result
-  val get_zstd: {dst: string, timeout: int, url: string} -> result * encoding
+  val get_zstd: {dst: string, headers: string list, timeout: int, url: string} -> result * encoding
   val head: {headers: string list, timeout: int, url: string} -> result
   val head_refresh_mark: {headers: string list, timeout: int, url: string} -> result * bool
   val max_transfer_seconds: int
@@ -622,11 +622,11 @@ fun get_with_headers check_active {url, dst, headers, timeout} =
 datatype encoding = Identity | Zstd | OtherEncoding
 
 (* Request zstd with automatic decoding disabled. *)
-fun get_zstd {url, dst, timeout} =
+fun get_zstd {url, dst, headers, timeout} =
   Foreign.Memory.alloca (0w1, fn encoding =>
     let
       val result =
-        with_header_list ["Accept-Encoding: zstd"] (fn header_list =>
+        with_header_list ("Accept-Encoding: zstd" :: headers) (fn header_list =>
           let
             fun set_options easy =
               (check "HTTPGET" (setopt_long (easy, CURLOPT_HTTPGET, 1));

@@ -91,8 +91,9 @@ point record. The solver can read the same declaration lists through
 The terminal line has `type: "tail"`, `cursor`, `state`, `outcome`,
 `off_host` and `collected`. The state is `done`, `failed` or `cancelled`.
 A successful call that used no replay has a null outcome when its saver host is unknown.
-A failed proof call can include `detail`, the bounded failure diagnostic
-from its completing worker. Older workers may omit it.
+A failed or unavailable proof call can include `detail`, a bounded diagnostic
+from its completing worker or a coordinator diagnostic. The client reports
+the diagnostic if supplied. Older peers may omit it.
 For a proof call, `ready_at` is when the request became claimable after
 resolving any producer inputs. Its batch status records the number of grants
 in `attempts` and the most recent grant's `worker` and `last_claimed_at`.
@@ -365,9 +366,10 @@ completion endpoints refuse it, and ordinary build hints have no effect.
   The worker reaps optional driver cleanup separately. The newest attempt may set the
   call's status while it holds a lease. A finish without that lease returns
   the current tail. `unavailable` reports that the named generation cannot be
-  opened, its source spec has expired, a prepared module was lost, or the
-  source build used a release without a call driver. `memory_refused` returns
-  a proof call for another worker and ends an edit with `unavailable`.
+  opened, its source spec has expired, a required input was lost or cannot
+  be read or validated, or the source build used a release without a call
+  driver. `memory_refused` returns a proof call for another worker and ends
+  an edit with `unavailable`.
 - `POST /v1/call-work/pins` takes `{"call_ids":[...]}` and returns
   `{"release":[...]}` for the collected or expired calls in the list.
 

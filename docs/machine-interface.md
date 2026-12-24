@@ -455,7 +455,7 @@ The results file is a sequence of frames. Each is a line `TAG LENGTH`, then exac
 | `completed` | the function returned |
 | `cancelled`, `interrupted`, `limit` | stopped by SIGTERM, by SIGINT, or after `wall` seconds |
 | `memory-refused` | not enough memory |
-| `unavailable WHY` | the state or a cached module was lost or can't be used |
+| `unavailable WHY` | the state or a required input is unavailable |
 | `stale` | the theory was checked again since the scan |
 | `refused NAME` | a theorem before the point failed |
 | `failed WHY` | the function raised an exception, or HOL ended |
