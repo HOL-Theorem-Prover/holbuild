@@ -903,10 +903,38 @@ FINISH_IF_DONE = sa.text(
 # Both also count, as state ``claimable``, the ready builds a claim could take, for the deferral of claims
 # (Coordinator._defers): one per key and spec, as single-flight leases those once, and none another batch's live
 # lease holds back, as CLAIM_ACTION takes none.
-TRACKED_CHECKS = (
-    "WITH tracked AS (SELECT * FROM unnest(CAST(:check_batches AS uuid[]), CAST(:check_keys AS text[]), "
-    "CAST(:held AS boolean[])) AS keys(batch_id, input_key, held)) "
+_check_hold = sa.column("held", sa.Boolean())
+_check_ready_at = sa.column("ready_at", r.ts)
+_check_keys = sa.func.unnest(
+    sa.cast(sa.bindparam("check_batches"), postgresql.ARRAY(r.uuid)),
+    sa.cast(sa.bindparam("check_keys"), postgresql.ARRAY(r.string)),
+    sa.cast(sa.bindparam("held"), postgresql.ARRAY(_check_hold.type)),
+    sa.cast(sa.bindparam("check_ready_at"), postgresql.ARRAY(r.ts)),
+).table_valued(r.action_batch, r.action_key, _check_hold, _check_ready_at).render_derived(name="keys")
+_check_expected = r.alias_column(_check_keys, _check_ready_at)
+_observed_check = (
+    sa.select(
+        r.action_tier,
+        sa.case(
+            (_check_expected.is_not(None), _action_claimable.is_not_distinct_from(_check_expected)),
+            else_=r.alias_column(_check_keys, _check_hold),
+        ).label("held"),
+    )
+    .where(
+        r.action_batch == r.alias_column(_check_keys, r.action_batch),
+        r.action_key == r.alias_column(_check_keys, r.action_key),
+        r.action_state == sa.literal_column("'ready'"),
+    )
+    .correlate(_check_keys)
+    .offset(sa.literal_column("0"))
+    .lateral("a")
 )
+_tracked_checks = (
+    sa.select(_check_keys.c.batch_id, _check_keys.c.input_key, _observed_check.c.tier, _observed_check.c.held)
+    .select_from(_check_keys.join(_observed_check, sa.true()))
+    .compile(dialect=postgresql.dialect(paramstyle="named"))
+)
+TRACKED_CHECKS = f"WITH tracked AS ({_tracked_checks}) "
 COUNT_CLAIMABLE = (
     "SELECT 'claimable', c.tier, c.class, false, count(DISTINCT (c.input_key, c.spec_sha256)) FROM actions c "
     "WHERE c.state = 'ready' AND c.class = 'build' "
@@ -914,9 +942,7 @@ COUNT_CLAIMABLE = (
     f"AND (c.input_key, c.spec_sha256) NOT IN {LEASED_SPECS} GROUP BY c.tier, c.class"
 )
 OBSERVED_CHECKS = (
-    "UNION ALL SELECT 'tracked', a.tier, 'build', false, tracked.held::int, tracked.batch_id, tracked.input_key "
-    "FROM tracked CROSS JOIN LATERAL (SELECT a.tier FROM actions a WHERE a.batch_id = tracked.batch_id "
-    "AND a.input_key = tracked.input_key AND a.state = 'ready' OFFSET 0) a"
+    "UNION ALL SELECT 'tracked', tier, 'build', false, held::int, batch_id, input_key FROM tracked"
 )
 _work_by_batch = (
     sa.select(r.action_batch, r.action_state, r.action_tier, r.action_class.label("action_class"),

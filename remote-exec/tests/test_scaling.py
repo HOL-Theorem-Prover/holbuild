@@ -2431,32 +2431,140 @@ async def test_cancelled_repeat_never_regains_a_hold_from_an_in_flight_ranking(
     assert key not in coordinator.holds.check_keys()
 
 
-async def test_pull_of_a_repeat_newly_unblocked_by_expiry_uses_fleet_routing(
+async def _repeat_with_a_live_peer(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
-) -> None:
+    *,
+    burst_fallback: bool = False,
+) -> tuple[UUID, UUID, datetime]:
     coordinator.settings.warm_workers = 4
     await save_repeat(http, cache)
     coordinator.report_worker("home", "home-ordinary", ["standard"], idle=True)
+    if burst_fallback:
+        coordinator.report_host(make_host_report("away", rank=1))
+        coordinator.report_worker("away", "away-ordinary", ["high", "standard"])
     coordinator.report_worker("away", "away-check", ["standard"], kind="check", host_workers=16)
-    batch = await submit_as(http, "edit", "repeat")
-    key = batch, input_key("edit")
-    first_ready = coordinator.holds.checks[key].at
-    assert first_ready is not None and coordinator.check_routes[key].ordinary_bypass("home")
     peer = UUID(await submit(http, ["edit"], probe="false"))
     async with coordinator.engine.begin() as conn:
         await conn.execute(records.actions.update().where(records.action_batch == peer).values(tier="high"))
     blocking = await coordinator.claim(["high"], "blocking-peer")
     assert blocking is not None and blocking.batch_id == peer
-    async with coordinator.engine.begin() as conn:
-        now = await conn.scalar(sa.select(sa.func.now()))
-        assert now is not None
-        await conn.execute(records.leases.update().where(records.lease_batch == peer).values(expires_at=now))
-    assert now > first_ready
-    assert coordinator.holds.checks[key].at == first_ready
+    now = coordinator.clock()
     coordinator.clock = lambda: now
+    batch = await submit_as(http, "edit", "repeat", priority=2)
+    key = batch, input_key("edit")
+    first_ready = coordinator.holds.checks[key].at
+    assert first_ready is not None and coordinator.check_routes[key].ordinary_bypass("home")
+    return batch, peer, first_ready
 
+
+async def _expire_repeat_peer(coordinator: Coordinator, peer: UUID, first_ready: datetime) -> None:
+    expiry = first_ready + timedelta(microseconds=1)
+    async with coordinator.engine.begin() as conn:
+        await conn.execute(records.leases.update().where(records.lease_batch == peer).values(expires_at=expiry))
+    coordinator.clock = lambda: expiry
+
+
+async def test_pull_of_a_repeat_newly_unblocked_by_expiry_uses_fleet_routing(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    batch, peer, first_ready = await _repeat_with_a_live_peer(http, coordinator, cache)
+    await _expire_repeat_peer(coordinator, peer, first_ready)
     picked = await claim(http, worker="away", host=asdict(make_host_report("away")))
     assert picked is not None and picked["batch_id"] == str(batch)
+
+
+async def test_count_wakes_an_away_worker_when_the_published_repeat_is_unblocked(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    batch, peer, first_ready = await _repeat_with_a_live_peer(http, coordinator, cache)
+    away = asyncio.create_task(claim(http, worker="away", host=asdict(make_host_report("away")), wait_s=10))
+    try:
+        await wait_until(lambda: any(w.worker == "away" for w in coordinator.claim_waiters), 2)
+        waiter = next(w for w in coordinator.claim_waiters if w.worker == "away")
+        await _expire_repeat_peer(coordinator, peer, first_ready)
+        assert coordinator.holds.checks[batch, input_key("edit")].at == first_ready
+        await coordinator.queue()
+        assert waiter.wake.done()
+        picked = await asyncio.wait_for(away, 1)
+        assert picked is not None and picked["batch_id"] == str(batch)
+        assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
+        await coordinator.queue()
+        assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
+    finally:
+        away.cancel()
+        await asyncio.gather(away, return_exceptions=True)
+
+
+@pytest.mark.parametrize("snapshot", ["before_cursor_execute", "after_cursor_execute"])
+async def test_count_settles_an_unblocked_repeat_granted_during_its_read(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, snapshot: str,
+) -> None:
+    batch, peer, first_ready = await _repeat_with_a_live_peer(http, coordinator, cache)
+    await submit(http, ["other"], probe="false")
+    await _expire_repeat_peer(coordinator, peer, first_ready)
+
+    async def grant(_connection: asyncpg.Connection) -> None:
+        picked = await claim(http, worker="away", host=asdict(make_host_report("away")))
+        assert picked is not None and picked["batch_id"] == str(batch)
+
+    def count_boundary(conn, _cursor, _statement, _parameters, context, _executemany) -> None:
+        if context.compiled.statement is sql.COUNT_UNFINISHED:
+            conn.connection.dbapi_connection.run_async(grant)
+
+    with sql_listener(coordinator.engine.sync_engine, snapshot, count_boundary):
+        counts = (await coordinator.queue()).counts
+    assert counts.ready_standard == (1 if snapshot == "before_cursor_execute" else 2)
+    assert coordinator.claimable["standard"] == coordinator.ready_builds == 1
+    await coordinator.queue()
+    assert coordinator.claimable["standard"] == coordinator.ready_builds == 1
+
+
+@pytest.mark.parametrize("count", ["queue", "scale"])
+async def test_count_keeps_an_unblocked_repeat_out_of_the_fleet_when_a_burst_host_is_preferred(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, count: str,
+) -> None:
+    batch, peer, first_ready = await _repeat_with_a_live_peer(http, coordinator, cache, burst_fallback=True)
+    await _expire_repeat_peer(coordinator, peer, first_ready)
+    if count == "queue":
+        await coordinator.queue()
+    else:
+        await coordinator.scale()
+    assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
+    picked = await claim(
+        http, "high", "away-ordinary", host={"id": "away", "rank": 1}, also_claim=["standard"],
+    )
+    assert picked is not None and picked["batch_id"] == str(batch)
+    assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
+    await coordinator.queue()
+    assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
+
+
+async def test_ordinary_saver_holds_do_not_keep_a_burst_tail(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache,
+) -> None:
+    coordinator.settings.warm_workers = 1
+    await save_repeat(http, cache)
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+    coordinator.report_worker("home", "home-ordinary", ["standard"], idle=True)
+    coordinator.report_host(make_host_report("tail", rank=1))
+    coordinator.report_worker("tail", "tail-ordinary", ["high", "standard"])
+    coordinator.report_worker("tail", "tail-check", ["standard"], kind="check", host_workers=16)
+    first = await submit_as(http, "first-edit", "repeat", priority=2)
+    second = await submit_as(http, "second-edit", "repeat")
+    for batch, action in ((first, "first-edit"), (second, "second-edit")):
+        assert coordinator.check_routes[batch, input_key(action)].ordinary_bypass("home")
+
+    await coordinator.queue()
+    assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
+    assert coordinator._defers("standard", coordinator._waiter_rank(["high", "standard"], "tail", 1), ahead_only=False)
+    assert await coordinator.cancel(second) == "cancelled"
+    await coordinator.queue()
+    picked = await coordinator.claim(["standard"], "home-ordinary", host_id="home")
+    assert picked is not None and picked.batch_id == first
+    assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
+    await coordinator.queue()
+    assert coordinator.claimable["standard"] == coordinator.ready_builds == 0
 
 
 @pytest.mark.parametrize("hint_only", [False, True])

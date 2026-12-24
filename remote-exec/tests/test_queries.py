@@ -568,6 +568,7 @@ def count_params(fleet: Fleet, outlined: list[UUID], *, held: bool = False) -> d
     keys = fleet.arrival.keys("ready")[:2] if held else []
     return {
         "outlined": outlined, "check_batches": [fleet.fresh] * len(keys), "check_keys": keys, "held": [True] * len(keys),
+        "check_ready_at": [],
     }
 
 
@@ -1213,7 +1214,7 @@ async def test_completion_queries_probe_fresh_batches_by_key(coordinator: Coordi
             assert await conn.scalar(sa.select(r.batch_state).where(r.batch_id == finished)) == "done"
 
             counts: dict[str, SqlParameter] = {
-                "outlined": [], "check_batches": [source], "check_keys": [key(1)], "held": [True],
+                "outlined": [], "check_batches": [source], "check_keys": [key(1)], "held": [True], "check_ready_at": [],
             }
             active = await explain(conn, sql.COUNT_ACTIVE, counts, buffers=True)
             assert active.plan.rows_handled() <= 45_000, active

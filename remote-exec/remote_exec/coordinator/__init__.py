@@ -627,10 +627,12 @@ class _PackingLine:
 class _PackingRead:
     number: int
     tracked: dict[tuple[UUID, str], ReadyCheck]
-    excluded: set[tuple[UUID, str]]
+    excluded: dict[tuple[UUID, str], datetime | None]
     observed: set[tuple[UUID, str]] = field(default_factory=set)
     held: Counter[str] = field(default_factory=Counter)
     leased: Counter[str] = field(default_factory=Counter)
+    deducted: set[tuple[UUID, str]] = field(default_factory=set)
+    deferred_grants: dict[tuple[UUID, str], str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3745,6 +3747,9 @@ class Coordinator:
                 self.holds.checks.pop(key)
                 self._clear_check_wake(key)
         since, held = read.leased, read.held
+        for key, tier in read.deferred_grants.items():
+            if key in read.observed and key not in read.deducted:
+                since[tier] += 1
         self.ready_builds = max(
             0, counts.ready_standard + counts.ready_high - counts.ready_run - since.total() - held.total()
         )
@@ -3764,10 +3769,12 @@ class Coordinator:
                     break
 
     def _leased_build(self, ranking: "Ranking", tier: str, key: tuple[UUID, str], *, held_check: bool) -> None:
-        # Each read deducted its own held rows before this grant.
+        # A stale ordinary saver hold may have been counted in the database snapshot.
         for read in self.packing_reads:
             if key not in read.excluded:
                 read.leased[tier] += 1
+            elif read.excluded[key] is not None:
+                read.deferred_grants[key] = tier
         if not held_check:
             self.leased[tier] += 1
             self.claimable[tier] = max(0, self.claimable.get(tier, 0) - 1)
@@ -5356,11 +5363,17 @@ class Coordinator:
         now = self.clock()
         tracked = self.holds.checks.copy()
         check_hosts = self._check_hosts_by_tier(now)
-        excluded = {
-            key
-            for key, check in tracked.items()
-            if self.hosts.host_bases and self._route_check(check, now, check_hosts=check_hosts).hosts
-        }
+        excluded: dict[tuple[UUID, str], datetime | None] = {}
+        if self.hosts.host_bases:
+            for key, check in tracked.items():
+                route = self._route_check(check, now, check_hosts=check_hosts)
+                if route.hosts:
+                    excluded[key] = (
+                        check.at
+                        if route.ordinary_saver_hold
+                        and not check_hosts.preferred(check.tier, False, route.refusing_host)
+                        else None
+                    )
         self.packing_sequence += 1
         read = _PackingRead(self.packing_sequence, tracked, excluded)
         self.packing_reads.add(read)
@@ -5384,7 +5397,7 @@ class Coordinator:
         high_runs: defaultdict[str, int] = defaultdict(int)
         priorities: defaultdict[str, int] = defaultdict(int)
         tracked = read.tracked if read is not None else {}
-        excluded = read.excluded if read is not None else set[tuple[UUID, str]]()
+        excluded = read.excluded if read is not None else {}
         rows = await conn.execute(
             statement,
             {
@@ -5392,6 +5405,7 @@ class Coordinator:
                 "check_batches": [batch for batch, _ in tracked],
                 "check_keys": [key for _, key in tracked],
                 "held": [key in excluded for key in tracked],
+                "check_ready_at": [excluded.get(key) for key in tracked],
             },
         )
         for row in map(records.CountedActions.model_validate, rows.mappings()):
@@ -5430,8 +5444,11 @@ class Coordinator:
     def _observe_tracked_count(row: records.CountedActions, read: _PackingRead | None) -> bool:
         if row.state != "tracked" or read is None or row.batch_id is None or row.input_key is None:
             return False
-        read.observed.add((row.batch_id, row.input_key))
+        key = row.batch_id, row.input_key
+        read.observed.add(key)
         read.held[row.tier] += row.n
+        if row.n and key in read.deferred_grants:
+            read.deducted.add(key)
         return True
 
     async def sweep(self) -> None:
