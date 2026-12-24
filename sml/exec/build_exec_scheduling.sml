@@ -191,10 +191,16 @@ fun build_speculative {check, observe_child, current_log_dir, make_action} optio
         val generated_metadata =
           LocalBuild.with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
-                LocalBuild.run_theory_action_checkpoints check (fn () => true) (fn () => ()) observe_child NONE NONE NONE
-                  (SOME {log_dir = log_dir, time_steps = isSome current_log_dir}) false policy tc root (#root project) checkpoint_root base_context NONE
-                  action {original_source = source_text, script_source = deferred, completion_checkout = NONE}
-                  (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
+                LocalBuild.run_theory_action_checkpoints
+                  {action = action, tc = tc, root = root, checkout = #root project, checkpoint_root = checkpoint_root,
+                   base_context = base_context, cache_allowed = false,
+                   speculative_log = SOME {log_dir = log_dir, time_steps = isSome current_log_dir},
+                   sources = {original_source = source_text, script_source = deferred, completion_checkout = NONE},
+                   checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action deferred}
+                  {check_cancelled = check, inputs_stand = #inputs_stand TheoryActions.no_hooks,
+                   retrying = #retrying TheoryActions.no_hooks, observe_child = observe_child,
+                   observe_checked = NONE, on_verdict = NONE}
+                  {resume = NONE, policy = policy, early_failure = NONE})
         val _ =
           if Checkpoints.path_exists (Base.stage_finalized_marker stage) then ()
           else raise Base.Error (Base.logical_name node ^ ": the pipelined build ended before its deferred proofs were finalized")

@@ -1369,6 +1369,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                          phases := ("preloaded", 1) :: !phases)
                       val run = {context = fn () => !choice, ready = ready, release = release, stop = stop,
                                  active = fn () => not (!stopped) andalso not (#done child ()),
+                                 released = fn () => !released,
                                  child = child, admission = admission, observation = observation}
                       val _ = saved_preload := SOME {states = states, deps = #1 (hd states), started = started, run = run}
                     in () end
@@ -1797,7 +1798,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               if isSome scan
               then (Inputs.ProofFailure, msg)
               else Diagnostics.classify_run_failure_with_status status stage log_path oom_before msg
-            val failure_log = if isSome scan then Actions.first_scan_failure_log stage else log_path
+            val failure_log = if isSome scan then HolbuildTheoryFailureScan.first_scan_failure_log stage else log_path
           in
             if failure = Inputs.ProofFailure andalso Diagnostics.lost_restored_file (!resident) root msg failure_log then
               (Base.remove_file resident_file;
@@ -2340,19 +2341,24 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 end
               else NONE
             fun execute resume =
-              LocalBuild.run_theory_action_checkpoints check_cancelled (fn () => true) reset_checked observe_child
-                (if #probe_points spec then SOME observe_checked else NONE)
-                (case edit of NONE => scan_observer | SOME {emit, ...} =>
-                  SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
-                   replay_until = SOME (!first_changed),
-                   scan_report = SOME (emit "edit-failure" o Json.json_fields), proof_failure = NONE,
-                   scan_log = SOME {row_limit = NONE, ready = fn bounds => scan_log_bounds := bounds},
-                   point_ready =
-                     if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
-                     then SOME (report_point emit) else NONE})
-                early_failure (if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE) true policy tc
-                root (getOpt (checkout, root)) checkpoint_root base_context resume action
-                {original_source = original_source, script_source = source_text, completion_checkout = checkout} checkpoints
+              LocalBuild.run_theory_action_checkpoints
+                {action = action, tc = tc, root = root, checkout = getOpt (checkout, root), checkpoint_root = checkpoint_root,
+                 base_context = base_context, cache_allowed = true,
+                 speculative_log = if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE,
+                 sources = {original_source = original_source, script_source = source_text, completion_checkout = checkout},
+                 checkpoints = checkpoints}
+                {check_cancelled = check_cancelled, inputs_stand = #inputs_stand Actions.no_hooks,
+                 retrying = reset_checked, observe_child = observe_child,
+                 observe_checked = if #probe_points spec then SOME observe_checked else NONE,
+                 on_verdict = case edit of NONE => scan_observer | SOME {emit, ...} =>
+                   SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
+                     replay_until = SOME (!first_changed),
+                     scan_report = SOME (emit "edit-failure" o Json.json_fields), proof_failure = NONE,
+                     scan_log = SOME {row_limit = NONE, ready = fn bounds => scan_log_bounds := bounds},
+                     point_ready =
+                       if OS.Process.getEnv "HOLBUILD_EDIT_POINT_READY" = SOME "1"
+                       then SOME (report_point emit) else NONE}}
+                {resume = resume, policy = policy, early_failure = early_failure}
             fun edit_run (request : Edit.request) =
               let
                 fun replay () = execute (SOME Actions.ReplayEdit)
