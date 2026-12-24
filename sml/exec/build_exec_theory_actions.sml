@@ -2605,25 +2605,22 @@ fun parent_hash_metadata_lines plan node =
         end
     | _ => []
 
-fun dependency_context_lines project plan keys toolchain_key node =
-  case #kind (HolbuildBuildPlan.source_of node) of
-      HolbuildSourceIndex.TheoryScript =>
-        ["dependency_context_key=" ^ ProofSetup.dependency_context_key project toolchain_key plan keys node]
-    | _ => []
-
 fun node_self_input_key checkpoint_policy plan toolchain_key node =
   HolbuildBuildPlan.self_input_key plan (fn _ => ProofSetup.policy_config_lines checkpoint_policy)
     toolchain_key node
 
-(* What early cutoff compares on a later key miss: the theory's own inputs and
-   what its dependencies produced when it was built. *)
-fun early_cutoff_lines checkpoint_policy project plan toolchain_key node =
+(* On a later key miss, early cutoff compares the theory's own inputs and what
+   its dependencies produced when it was built. *)
+fun dependency_key_lines checkpoint_policy project plan keys toolchain_key node =
   case #kind (HolbuildBuildPlan.source_of node) of
       HolbuildSourceIndex.TheoryScript =>
-        ("self_input_key=" ^ node_self_input_key checkpoint_policy plan toolchain_key node) ::
-        (case ProofSetup.deps_output_key project toolchain_key plan node of
-             SOME key => ["deps_output_key=" ^ key]
-           | NONE => [])
+        let val outputs_key = ProofSetup.deps_output_key project toolchain_key plan node
+        in
+          ["dependency_context_key=" ^
+             ProofSetup.dependency_context_key_for_outputs toolchain_key plan keys node outputs_key,
+           "self_input_key=" ^ node_self_input_key checkpoint_policy plan toolchain_key node] @
+          (case outputs_key of SOME key => ["deps_output_key=" ^ key] | NONE => [])
+        end
     | _ => []
 
 fun action_policy_lines plan node =
@@ -2661,8 +2658,7 @@ fun metadata_core_lines checkpoint_policy proof_timeout project plan keys input_
      "package=" ^ #package source,
      "logical=" ^ #logical_name source,
      "source=" ^ #relative_path source] @
-    dependency_context_lines project plan keys toolchain_key node @
-    early_cutoff_lines checkpoint_policy project plan toolchain_key node @
+    dependency_key_lines checkpoint_policy project plan keys toolchain_key node @
     parent_hash_metadata_lines plan node @
     proof_timeout_lines proof_timeout node @
     action_policy_lines plan node
