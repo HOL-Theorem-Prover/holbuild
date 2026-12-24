@@ -889,33 +889,33 @@ fun remember_output_digests project toolchain_key plan nodes =
     digests
   end
 
+fun output_lines_key lines = HolbuildToolchain.hash_chunks ("holbuild-deps-output-v1\n" :: lines)
+
 fun deps_output_key_for key_of deps digest =
   let
-    fun line dep = Option.map (fn hash => key_of dep ^ " " ^ hash) (digest dep)
+    fun line dep = Option.map (fn hash => key_of dep ^ " " ^ hash ^ "\n") (digest dep)
     val lines = map line deps
   in
-    if List.all Option.isSome lines then
-      SOME (HolbuildToolchain.hash_text (KV.render ("holbuild-deps-output-v1" :: map valOf lines)))
-    else NONE
+    if List.all Option.isSome lines then SOME (output_lines_key (map valOf lines)) else NONE
   end
 
 fun render_deps_output_key deps digest = deps_output_key_for HolbuildBuildPlan.key deps digest
 
 fun deps_output_key_with fresh plan node =
   let
-    val deps = HolbuildBuildPlan.transitive_project_deps plan node
-    fun cached dep = HolbuildBuildPlan.cached_output_digest plan dep
-    val computed =
-      case List.filter (fn dep => not (Option.isSome (cached dep))) deps of
-          [] => []
-        | missing => fresh missing
-    fun digest dep =
-      case cached dep of
-          SOME digest => SOME digest
-        | NONE =>
-            Option.map #2
-              (List.find (fn (node, _) => HolbuildBuildPlan.key node = HolbuildBuildPlan.key dep) computed)
-  in render_deps_output_key deps digest end
+    fun collect digest_of = HolbuildBuildPlan.dependency_output_lines plan digest_of node
+    fun with_fresh missing =
+      let
+        val computed =
+          List.foldl (fn ((dep, digest), index) => Binarymap.insert (index, HolbuildBuildPlan.key dep, digest))
+            (Binarymap.mkDict String.compare) (fresh missing)
+      in collect (fn dep => Binarymap.peek (computed, HolbuildBuildPlan.key dep)) end
+    val remembered = collect (fn _ => NONE)
+    val {lines, missing} =
+      if null (#missing remembered) then remembered else with_fresh (#missing remembered)
+  in
+    if null missing then SOME (output_lines_key lines) else NONE
+  end
 
 (* build_one invalidates the digest after the outputs become final. *)
 fun deps_output_key project toolchain_key plan node =
