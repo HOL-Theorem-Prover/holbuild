@@ -829,7 +829,7 @@ index, = store.glob("checked-index.lease/*/current")
 rows = index.read_text().splitlines()
 assert f"source={sha256(unstored_source).hexdigest()}" in rows, rows
 family = next(row.removeprefix("family=") for row in rows if row.startswith("family="))
-contexts = [row.split() for row in rows if row.startswith("context ")]
+contexts = [row.split() for row in rows if row.startswith("context-ref ")]
 assert any(int(fields[2]) >= len(PASSED) and (store / family / fields[5]).is_file() for fields in contexts), rows
 
 lost_source = PASSED + b"\n(* worker lost before export *)\n"
@@ -1299,7 +1299,7 @@ untimed, = (line for line in pending if line.startswith("untimed="))
 partial, = [int(at) for at in untimed.removeprefix("untimed=").split(",")]
 assert partial == PASSED.index(b"Theorem edited:"), untimed
 replay_preparation(offer, "prepare-timing")
-kept = [line.split() for line in index.read_text().splitlines() if line.startswith("context ")]
+kept = [line.split() for line in index.read_text().splitlines() if line.startswith("context-ref ")]
 assert any(int(row[2]) > len(PASSED) for row in kept), kept
 
 

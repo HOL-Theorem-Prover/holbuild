@@ -626,8 +626,19 @@ def main(
         assert phases.count("name=call-start-hol\t") == 1, phases
         store = kept / "checkpoint-store"
         index, = (store / "checked-index.lease").glob("checked-*/current")
-        evidence = index.read_text().splitlines()
-        saved_context, = (line.split()[5] for line in evidence if line.startswith("context "))
+        index_text = index.read_text()
+        evidence = index_text.splitlines()
+        saved_context, = (line.split()[5] for line in evidence if line.startswith("context-ref "))
+        damaged = [
+            line.rsplit(" ", 1)[0] + " truncated" if line.startswith("context-ref ") else line
+            for line in evidence
+        ]
+        try:
+            index.write_text("\n".join([*damaged, "modules truncated abc", ""]))
+            phases = replay_retained("end", "done")
+            assert "name=call-replay-deps\tstatus=ok" in phases, phases
+        finally:
+            index.write_text(index_text)
         preload_family, = (line.removeprefix("preload_family=") for line in evidence if line.startswith("preload_family="))
         context_file = store / retained.field("family") / saved_context
         # A readable state with the wrong parent passes module inspection but cannot load in the hierarchy.

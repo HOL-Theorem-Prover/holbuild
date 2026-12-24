@@ -1172,6 +1172,18 @@ for steps, failing in (('FAIL_TAC "seed"', True),
                 repaired_index = index.read_text()
                 assert f"source={repaired_sha}\n" in repaired_index, repaired_index
                 assert not any(line.startswith("failed-step ") for line in repaired_index.splitlines()), repaired_index
+                header, *rows = repaired_index.splitlines()
+                # The older reader still needs this header to fence generations.
+                assert header == "holbuild-checked-theory-v1"
+                lists = {row.split(" ", 2)[1]: row.split(" ", 2)[2] for row in rows if row.startswith("modules ")}
+                legacy_rows = [header]
+                for row in rows:
+                    if row.startswith("context-ref "):
+                        fields, _, module_id = row.removeprefix("context-ref ").rpartition(" ")
+                        legacy_rows.append(f"context {fields} {lists[module_id] if module_id else ''}")
+                    elif not row.startswith("modules "):
+                        legacy_rows.append(row)
+                index.write_text("\n".join(legacy_rows) + "\n")
                 second_script.write_bytes(second_script.read_bytes() + b"\nval _ = ();\n")
                 after_repair = session_run(second_root, second_cache, "--check-only", "--edit-base-sha", repaired_sha,
                                            session_dir=edit_session, selected_holdir=str(second_holdir), mark=False, env=edit_env)
