@@ -19,7 +19,13 @@
    dependencies than it does run in place (metis's search depends on the
    global variable counter), so the data equals a plain build's in all
    the digest covers but not always byte for byte. *)
-structure HolbuildDeferred =
+functor HolbuildDeferredOf
+  (structure HolbuildRuntime : sig
+     val normalize_theory_export : string -> unit
+     val sexp_coded_thydata : string -> bool
+     val sha1_string : string -> string
+     val write_text : string -> string -> unit
+   end) =
 struct
   val marker_base = 1000000
   val oracle_prefix = "holbuild_deferred_"

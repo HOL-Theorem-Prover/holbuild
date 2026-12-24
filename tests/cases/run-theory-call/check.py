@@ -212,11 +212,22 @@ assert verdict["proof_source"] == {"file": sha256(edited), "deps": seed.source["
 # A proof that fails on the way refuses the place, unless the caller takes placeholders.
 broken = check(original.replace("T /\\ (F \\/ T)\nProof\n  conj_tac", "T /\\ (F \\/ T)\nProof\n  NO_TAC"), marked)
 assert not broken.passed and broken.source["file"] == sha256(broken.text), broken
+modules = work / "modules"
+modules.touch()
+subprocess.run([binary, "--holdir", holdir, "write-modules", "--list", str(modules), "--event-fd", "1"],
+               cwd=project, env=env, capture_output=True, check=True, timeout=60)
+# A HOL directory reached by a link has a store of its own, so the build above may have written another one.
+runtime = max((cache / "theory-modules").glob("*/proof-runtime-*.module"), key=lambda path: path.stat().st_mtime, default=None)
+assert runtime or os.environ.get("HOLBUILD_TEST_REQUIRE_THEORY_MODULES") != "1"
 for where in ("warm", "cold"):
     write_request(broken, *before(broken, "third"))
     assert [text for tag, text in call(broken, where, "refused second") if tag != "replay-us"] == ["second"]
     write_request(broken, *before(broken, "third"), "placeholders=true")
     assert records(call(broken, where, "completed")) == ["T | "]
+    if runtime:
+        # That replay starts from the dependencies, and doesn't compile the proof runtime.
+        write_request(broken, *before(broken, "third"), "placeholders=true", arguments=str(runtime))
+        assert records(call(broken, where, "completed")) == ["T |  | true"]
 
 # A library that only the first solver misses says nothing about the script.
 write_request(seed, *before(seed, "first", "third"), arguments="load")

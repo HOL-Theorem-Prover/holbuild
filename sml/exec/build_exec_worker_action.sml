@@ -95,6 +95,9 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
        until a deadline (see fill_module_store): the files it reads from the
        action root, and the writer given the root it finds them in. *)
     val write_modules = ref NONE
+    (* A theory action's toolchain, whose proof runtime module is written
+       after the result too. *)
+    val runtime_toolchain = ref (NONE : HolbuildToolchain.t option)
     fun cancel _ =
       if !cancelled then () else
       (cancelled := true;
@@ -1166,7 +1169,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         val pipelined =
           not (isSome edit) andalso pipeline andalso #pipeline spec andalso not forced andalso not (#probe_points spec) andalso null (#extra_outputs spec) andalso
           not (#check_only spec) andalso
-          LocalBuild.has_context_tactics tc
+          HolbuildToolchain.has_context_tactics tc
         val _ = phase "baseload" (fn () =>
           base_loaded := Run.base_loaded_modules
             {check_cancelled = check_cancelled, record_phase = fn entry => phases := entry :: !phases} tc)
@@ -1769,6 +1772,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
         fun set_write_modules () =
           if !HolbuildActionSandbox.child_completed andalso Shared.module_writer_supported tc
           then write_modules := SOME (fn () => Modules.prepare_module_writer remote root tc cone) else ()
+        val _ = runtime_toolchain := SOME tc
         val action = Inputs.spec_theory_action root spec (Run.cutoff_context spec cutoff)
         val _ = note_heap_key_inputs tc spec cutoff action
         val _ = (cone_modules := NONE; Modules.store_missing_modules := NONE)
@@ -3138,16 +3142,17 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
       (* The next action owns the checkpoint root. *)
       (sweep writer_checkpoints true;
        if !cancelled then none "cancelled" else
+       (Base.ensure_dir (OS.Path.concat (writer_root, ".holbuild"));
+       HolbuildActionSandbox.enable (writer_root, writer_checkpoints);
+       Option.app (fn tc => HolbuildProofRuntimeModule.write_if_missing tc (deadline ())) (!runtime_toolchain);
        case writer of
-           SOME (staged, write) =>
-             (if staged then HolbuildActionSandbox.enable (writer_root, writer_checkpoints) else ();
-              write writer_root (deadline ()))
-         | NONE => none "unscheduled")
+           SOME (_, write) => write writer_root (deadline ())
+         | NONE => none "unscheduled"))
     val {ms, installed, missing, probed, fetched, published, trace} =
       case post_result of
           SOME _ => sweep_and_write ()
         | NONE => none (if !cancelled then "cancelled" else "busy")
-    val _ = case writer of SOME (true, _) => HolbuildRemoveTree.remove_untrusted writer_root | _ => ()
+    val _ = HolbuildRemoveTree.remove_untrusted writer_root
     val _ = Option.app HolbuildFileLock.release post_result
     val _ =
       HolbuildStatus.message_stderr
