@@ -1021,7 +1021,7 @@ fun prepare_local_replay record (options : ProofSetup.build_options) tc project 
             val policy = TheoryActions.checkpoint_policy_for_node options project node
             fun unavailable msg = (Base.warn ("cannot record local replay for " ^ Base.logical_name node ^ ": " ^ msg); NONE)
           in
-            if not (ProofSetup.probe_points_enabled policy) then NONE
+            if not (ProofSetup.probe_points_enabled policy andalso HolbuildBuildPlan.inputs_stand plan node) then NONE
             else publish node policy
                  handle Base.Error msg => unavailable msg
                       | e as IO.Io _ => unavailable (General.exnMessage e)
@@ -1199,6 +1199,18 @@ fun export_action_specs (options : ProofSetup.build_options) tc project plan key
         let val included = uncached_in (uncached_actions @ unavailable)
         in List.filter (fn (node, _) => included node) actions
         end
+    (* A spec ships its theory's inputs, and its worker loads the libraries
+       below; the theories below come from the cache or are in the batch. *)
+    val (theories, libraries) = List.partition is_theory_node (HolbuildBuildPlan.replaced_inputs plan)
+    fun node_keys nodes = key_set (map (HolbuildBuildPlan.input_key_for keys) nodes)
+    val (theories, libraries) = (node_keys theories, node_keys libraries)
+    fun takes_replaced (action as (_, {input_key})) =
+      Binaryset.member (theories, input_key) orelse meets libraries action
+    val _ =
+      case List.find takes_replaced uncached_actions of
+          SOME (node, _) =>
+            raise Base.Error ("extra input files changed since the build was planned: " ^ Base.logical_name node)
+        | NONE => ()
     val uncached = uncached_in uncached_actions
     val toolchain_line = spec_toolchain_line tc project
     val spec_dir = Path.concat(root, ".holbuild/action-specs")
@@ -1543,17 +1555,30 @@ fun run_entry get_action run_key outputs =
     | SOME text =>
         let val found = TheoryCache.run_manifest_outputs run_key text
         in
-          if Storage.sort_strings (map #1 found) = Storage.sort_strings outputs then SOME (text, found) else NONE
+          if HolbuildTheoryCacheManifest.run_outputs_named outputs found then SOME (text, found) else NONE
         end
         handle Base.Error _ => NONE
 
-fun remote_run_entry remote = run_entry (HolbuildRemoteCache.get_action remote)
+fun use_remote_run_entry remote key outputs {retry_missing, search_replicas} use_entry =
+  let
+    fun read revalidated =
+      Option.map (use_entry revalidated) (HolbuildRemoteCache.get_run_entry remote key (SOME outputs))
+    fun retry () = HolbuildRemoteCache.revalidating (fn () =>
+      HolbuildRemoteCache.required (fn () =>
+        if search_replicas then
+          HolbuildRemoteCache.find_run_entry remote key (SOME outputs) (use_entry true)
+        else Option.join (read true)))
+  in
+    case read false of
+        SOME (SOME found) => SOME found
+      | SOME NONE => retry ()
+      | NONE => if retry_missing then retry () else NONE
+  end
 
 fun run_already_done remote run_key outputs =
-  case remote_run_entry remote run_key outputs of
-      SOME (_, found) =>
-        List.all (fn (_, sha) => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.blob_present remote sha)) found
-    | NONE => false
+  Option.isSome (use_remote_run_entry remote run_key outputs {retry_missing = false, search_replicas = false} (fn _ => fn entry =>
+    if List.all (HolbuildRemoteCache.blob_served_required remote o #2) (#outputs entry)
+    then SOME () else NONE))
 
 fun run_node_name node = Base.package node ^ ":" ^ Base.logical_name node
 
@@ -1938,37 +1963,96 @@ fun run_output_dir dir name =
 fun with_run_output_lock check final =
   HolbuildFileLock.with_exclusive_path_wait_checked check {path = final ^ ".lock"}
 
-fun with_run_outputs lock dir ({name, context, run_key} : run) fetch =
+type staged_run_outputs = {install : unit -> unit, discard : unit -> unit}
+
+local
+  val stage_lock = Mutex.mutex ()
+  val stage_paths = ref (SOME (Binaryset.empty String.compare))
+
+  fun with_stage_lock f =
+    (Mutex.lock stage_lock;
+     (f () before Mutex.unlock stage_lock) handle e => (Mutex.unlock stage_lock; raise e))
+
+  fun while_staging f =
+    with_stage_lock (fn () =>
+      case !stage_paths of SOME paths => f paths | NONE => raise Thread.Interrupt)
+
+  fun forget paths path =
+    stage_paths := SOME (Binaryset.delete (paths, path) handle Binaryset.NotFound => paths)
+in
+fun discard_staged_run_outputs () =
+  let
+    val paths = with_stage_lock (fn () =>
+      let val paths = !stage_paths in stage_paths := NONE; paths end)
+    (* Detach the directory before deleting it. Transfers can still write
+       through open descriptors, but they can no longer open new files here. *)
+    fun discard path =
+      let
+        val detached = path ^ ".discard"
+      in
+        Base.remove_tree ((FS.rename {old = path, new = detached}; detached) handle OS.SysErr _ => path)
+      end
+  in
+    Option.app (Binaryset.app discard) paths
+  end
+
+fun stage_run_outputs lock dir ({name, context, run_key} : run) fetch =
   let
     val final = run_output_dir dir name
     val tmp = HolbuildTempPath.near final ".fetch"
-    fun cleanup () = Base.remove_tree tmp
-    val _ = (cleanup (); Base.ensure_dir tmp)
-    val _ = if HolbuildFileUtil.is_dir tmp then () else raise Base.Error ("run-action: could not create " ^ tmp)
+    fun cleanup () = with_stage_lock (fn () =>
+      Option.app (fn paths => (Base.remove_tree tmp; forget paths tmp)) (!stage_paths))
+    fun prepare () = while_staging (fn paths =>
+      (stage_paths := SOME (Binaryset.add (paths, tmp));
+       Base.ensure_dir tmp;
+       if HolbuildFileUtil.is_dir tmp then () else raise Base.Error ("run-action: could not create " ^ tmp)))
+    fun install () = lock final (fn () => while_staging (fn paths =>
+      (Base.remove_tree final; FS.rename {old = tmp, new = final}; forget paths tmp)))
+      handle e => (cleanup (); raise e)
+    fun ready () = while_staging (fn _ =>
+      (Base.write_text (Path.concat (tmp, "KEY")) (run_key ^ "\n");
+       Base.write_text (Path.concat (tmp, "CONTEXT")) (context ^ "\n")))
   in
-    (case fetch tmp of
+    (prepare ();
+     case fetch tmp of
          NONE => (cleanup (); NONE)
-       | SOME result =>
-           (Base.write_text (Path.concat (tmp, "KEY")) (run_key ^ "\n");
-            Base.write_text (Path.concat (tmp, "CONTEXT")) (context ^ "\n");
-            lock final (fn () => (Base.remove_tree final; FS.rename {old = tmp, new = final}));
-            SOME result))
+       | SOME result => (ready (); SOME (result, {install = install, discard = cleanup})))
     handle e => (cleanup (); raise e)
   end
+end
 
-fun fetch_run_outputs dir run fetch =
-  with_run_outputs (with_run_output_lock (fn () => ())) dir run fetch
+fun with_run_outputs lock dir run fetch =
+  Option.map (fn (result, {install, ...}) => (install (); result)) (stage_run_outputs lock dir run fetch)
 
-fun fetch_run remote dir outputs (run : run) =
-  case remote_run_entry remote (#run_key run) outputs of
-      NONE => false
-    | SOME (_, found) =>
-        Option.isSome (fetch_run_outputs dir run (fn tmp =>
-          if List.all (fn (output, hash) =>
-               HolbuildRemoteCache.required (fn () =>
-                 HolbuildRemoteCache.fetch_blob remote {hash = hash, dst = Path.concat (tmp, output)}) =
-               HolbuildCacheBackend.Hit) found
+val lock_fetched_run = with_run_output_lock (fn () => ())
+
+fun fetch_run_outputs dir run fetch = with_run_outputs lock_fetched_run dir run fetch
+
+fun prefetch_run remote dir outputs (run : run) =
+  let
+    fun stage revalidated ({outputs, blobs, ...} : HolbuildRemoteCache.run_entry) =
+      let
+        val sizes = Redblackmap.fromList String.compare (map (fn {sha256, size} => (sha256, size)) blobs)
+        fun fetch tmp (output, hash) =
+          case HolbuildRemoteCache.fetch_run_output remote
+                 {hash = hash, dst = Path.concat (tmp, output), size = Redblackmap.peek (sizes, hash)} of
+              HolbuildCacheBackend.Hit => true
+            | HolbuildCacheBackend.Miss => false
+            | HolbuildCacheBackend.Corrupt detail => raise HolbuildRemoteCache.Unavailable detail
+      in
+        Option.map #2 (stage_run_outputs lock_fetched_run dir run (fn tmp =>
+          if HolbuildRemoteCache.required (fn () => List.all (fetch tmp) outputs)
           then SOME () else NONE))
+      end handle e as HolbuildRemoteCache.Unavailable _ => if revalidated then raise e else NONE
+  in
+    use_remote_run_entry remote (#run_key run) outputs
+      {retry_missing = HolbuildRemoteCache.reads_required (), search_replicas = true} stage
+  end
+
+fun fetch_run remote dir outputs run =
+  case prefetch_run remote dir outputs run of
+      SOME {install, ...} => (install (); true)
+    | NONE => false
 
 fun fetch_run_streams remote dir (run : run) {log, accepts, queued} =
   fetch_run_outputs dir run (fn tmp =>
@@ -1976,12 +2060,12 @@ fun fetch_run_streams remote dir (run : run) {log, accepts, queued} =
       val out = Path.concat (tmp, "STDOUT")
       val err = Path.concat (tmp, "STDERR")
       fun save (result : stream_result) =
-        (Base.write_text (Path.concat (tmp, "STATUS")) (stream_status_text (#status result) ^ "\n"); SOME result)
+        (HolbuildFileUtil.write_text_atomic (Path.concat (tmp, "STATUS")) (stream_status_text (#status result) ^ "\n"); SOME result)
       fun fetch dst hash =
         HolbuildRemoteCache.required (fn () =>
           HolbuildRemoteCache.fetch_unlisted_blob remote {hash = hash, dst = dst}) = HolbuildCacheBackend.Hit
     in
-      if queued then (Base.write_text out ""; Base.write_text err "";
+      if queued then (HolbuildFileUtil.write_text_atomic out ""; HolbuildFileUtil.write_text_atomic err "";
                       save {status = QueuedTimeout, paths = NONE})
       else
         case log of

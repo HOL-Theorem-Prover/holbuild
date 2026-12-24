@@ -15,7 +15,7 @@ source "$SCRIPT_DIR/../../lib/remote_exec.sh"
 
 tmpdir=$(make_temp_dir)
 cleanup() {
-  cleanup_pids TERM "${run_pid:-}" "${server_pid:-}" "${coordinator_pid:-}"
+  cleanup_pids TERM "${run_pid:-}" "${server_pid:-}" "${backup_pid:-}" "${coordinator_pid:-}"
   cleanup_temp_dir "$tmpdir" "$1"
 }
 trap 'cleanup "$?"' EXIT
@@ -40,9 +40,13 @@ cd "$tmpdir/worker-cwd"
 # A worker that trusts no HOL repository rejects every spec.
 untrusted=()
 [[ ! -e "$state/untrusted" ]] || untrusted=(HOLBUILD_EXEC_TRUSTED_HOL_REPOSITORIES=/unconfigured=master)
+cache_urls="$remote_url"
+if [[ -f "$state/cache-urls" ]]; then
+  cache_urls=\$(cat "$state/cache-urls")
+fi
 awk '\$1 == "action" { print \$2, \$4, \$5 }' "\$1" | while read -r key spec theory; do
   echo "\$theory" >> "$state/ran"
-  env "\${untrusted[@]}" HOLBUILD_CACHE="$tmpdir/worker-cache" "$HOLBUILD_BIN" --remote-cache "$remote_url" \
+  env "\${untrusted[@]}" HOLBUILD_CACHE="$tmpdir/worker-cache" HOLBUILD_REMOTE_CACHE_PREFERRED_URLS="$remote_url" "$HOLBUILD_BIN" --remote-cache "\$cache_urls" \
     exec-action "\$spec" --cache-limit-gb 1000 --result "$state/result-\$key" \
     >> "$tmpdir/worker.log" 2>&1 || true
   if [[ -e "$state/drop-log" ]]; then
@@ -173,8 +177,19 @@ PY
 
 # Two targets, one cached: only the other is submitted, with the profile;
 # C's entry is published from the local cache first.
-run two 0 --remote-exec "$coordinator" --profile p1 --script "$runner/run.sml" rr:CTheory hol:bool
+touch "$state/hold"
+run two 0 --remote-exec "$coordinator" --profile p1 --script "$runner/run.sml" rr:CTheory hol:bool &
+run_pid=$!
+wait_for_log_count ' rr:CTheory$' "$state/b2.batch" 1 30 "$run_pid"
+script other.sml other
+run concurrent 0 --script "$runner/other.sml" hol:bool
+concurrent_key=$(line concurrent HOL:boolTheory done)
+[[ $(< "$out/HOL/boolTheory/KEY") == "$concurrent_key" ]]
+rm "$state/hold"
+wait "$run_pid"
+run_pid=
 [[ $(line two HOL:boolTheory cached) == "$hol_key" ]]
+[[ $(< "$out/HOL/boolTheory/KEY") == "$hol_key" ]]
 c_run=$(line two rr:CTheory done)
 require_grep '^POST /v1/batches?class=run&profile=p1&join=true ' "$state/requests.log"
 [[ $(grep -c ' rr:CTheory$' "$state/b2.batch") -eq 1 ]]
@@ -193,6 +208,49 @@ if find "$project/.holbuild/run-specs" -type f 2>/dev/null | grep .; then
   echo "run-action --remote-exec left its uploaded specs" >&2; exit 1
 fi
 
+# An unreadable entry leaves the other cached and submitted targets usable.
+before=$(posts)
+unreadable=$(ac_file "$c_run")
+unreadable_status=$tmpdir/control/ac-get-status-${unreadable##*/}
+for response in 403 503 corrupt; do
+  out=$tmpdir/out-$response
+  uncached=()
+  case "$response" in
+    403) uncached=(rr:ATheory); printf '403\n' > "$unreadable_status" ;;
+    503) printf '503\n' > "$unreadable_status" ;;
+    corrupt)
+      mv "$unreadable" "$tmpdir/run-entry"
+      printf 'broken manifest\n' > "$unreadable"
+      ;;
+  esac
+  run "unreadable-$response" 75 --remote-exec "$coordinator" --script "$runner/run.sml" \
+    hol:bool rr:CTheory "${uncached[@]}"
+  [[ $(line "unreadable-$response" HOL:boolTheory cached) == "$hol_key" ]]
+  [[ $(line "unreadable-$response" rr:CTheory missing) == "$c_run" ]]
+  [[ $(< "$out/HOL/boolTheory/KEY") == "$hol_key" ]]
+  [[ $(< "$out/HOL/boolTheory/first") == HOL:boolTheory ]]
+  if [[ "$response" == 403 ]]; then
+    line unreadable-403 rr:ATheory "failed script" > /dev/null
+  fi
+  if [[ "$response" == corrupt ]]; then
+    mv "$tmpdir/run-entry" "$unreadable"
+  else
+    rm "$unreadable_status"
+  fi
+done
+[[ $(posts) == "$((before + 1))" ]]
+
+before=$(posts)
+blob=$(awk '$1 == "blob" && $2 == "output:first" { print $3 }' "$unreadable")
+[[ -n "$blob" ]]
+blob_status=$tmpdir/control/cas-get-status-$blob
+echo 403 > "$blob_status"
+run unreadable-blob 75 --remote-exec "$coordinator" --script "$runner/run.sml" rr:CTheory
+[[ $(line unreadable-blob rr:CTheory missing) == "$c_run" ]]
+[[ $(posts) == "$before" ]]
+rm "$blob_status"
+out=$tmpdir/out
+
 # --fetch-only fetches what the cache holds and submits nothing, without a
 # coordinator; what it lacks is missing.
 rm -rf "$out"
@@ -200,7 +258,6 @@ before=$(posts)
 run fetch 0 --fetch-only --script "$runner/run.sml" rr:CTheory
 [[ $(line fetch rr:CTheory cached) == "$c_run" ]]
 [[ $(< "$out/rr/CTheory/first") == rr:CTheory ]]
-script other.sml other
 run fetch-missing 0 --fetch-only --script "$runner/other.sml" rr:CTheory
 other_run=$(line fetch-missing rr:CTheory missing)
 [[ $(posts) == "$before" ]]
@@ -422,6 +479,28 @@ streams repeat 0 --script "$runner/exit-0.sml"
 [[ $(posts) == "$((before + 1))" ]]
 [[ $(line repeat HOL:boolTheory done) == "$(line exit-0 HOL:boolTheory done)" ]]
 cmp "$stream_dir/STDOUT" <(printf 'out\n')
+
+if [[ -w /proc/self/oom_score_adj ]]; then
+  for mode in tracked timed untimed; do
+    cat > "$runner/oom-score.sml" <<SML
+val input = TextIO.openIn "/proc/self/oom_score_adj";
+val score = TextIO.inputAll input before TextIO.closeIn input;
+val output = TextIO.openOut
+  (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR"), "$mode"));
+val _ = (TextIO.output (output, score); TextIO.closeOut output; print score);
+SML
+    options=(--output "$mode")
+    score_file=$stream_dir/$mode
+    case $mode in
+      tracked) options=(--streams); score_file=$stream_dir/STDOUT ;;
+      timed) options+=(--option timeout=60) ;;
+    esac
+    run_action "oom-score-$mode" 0 --remote-exec "$coordinator" --remote-only \
+      --script "$runner/oom-score.sml" "${options[@]}" hol:bool
+    line "oom-score-$mode" HOL:boolTheory done > /dev/null
+    require_grep '^200$' "$score_file"
+  done
+fi
 
 cat > "$runner/timeout.sml" <<'SML'
 val _ = (print "partial\n"; TextIO.flushOut TextIO.stdOut);
@@ -725,12 +804,14 @@ require_no_file "$(ac_file "$interrupted_key")"
 # understood by the local and fleet runners, which see the same staged data.
 for payload in one two three; do
   cat > "$runner/produce-$payload.sml" <<SML
-val out = TextIO.openOut (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR"), "piece"));
-val _ = (TextIO.output (out, "$payload"); TextIO.closeOut out);
+fun write name text =
+  let val out = TextIO.openOut (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR"), name))
+  in TextIO.output (out, text); TextIO.closeOut out end;
+val _ = (write "piece" "$payload"; write "marker" "marker");
 SML
-  run_action "fleet-$payload" 0 --remote-exec "$coordinator" --output piece --script "$runner/produce-$payload.sml" hol:bool
+  run_action "fleet-$payload" 0 --remote-exec "$coordinator" --output marker --output piece --script "$runner/produce-$payload.sml" hol:bool
   line "fleet-$payload" HOL:boolTheory done > "$tmpdir/$payload.key"
-  run_action "local-$payload" 0 --output piece --script "$runner/produce-$payload.sml" hol:bool
+  run_action "local-$payload" 0 --output marker --output piece --script "$runner/produce-$payload.sml" hol:bool
   [[ $(line "local-$payload" HOL:boolTheory done) == "$(< "$tmpdir/$payload.key")" ]]
 done
 cat > "$runner/combine.sml" <<'SML'
@@ -744,12 +825,165 @@ SML
 one=$(< "$tmpdir/one.key")
 two=$(printf two | sha256sum | cut -d' ' -f1)
 three=$(< "$tmpdir/three.key")
+one_entry=$tmpdir/cache/actions/$one/manifest
+one_blob=$(printf one | sha256sum | cut -d' ' -f1)
+stale_blob=$(printf expired | sha256sum | cut -d' ' -f1)
+marker=$(printf marker | sha256sum | cut -d' ' -f1)
+old_marker=$(printf old-marker | sha256sum | cut -d' ' -f1)
+one_ac=$(exec_action_cache_key "$one")
+stale=$tmpdir/stale
+mkdir -p "$stale/actions/$one" "$stale/blobs" "$stale/cas"
+sed -e "s/$one_blob/$stale_blob/" -e "s/$marker/$old_marker/" "$one_entry" > "$stale/actions/$one/manifest"
+printf expired > "$stale/blobs/$stale_blob"
+printf old-marker > "$stale/blobs/$old_marker"
+cp "$stale/blobs/$old_marker" "$remote_root/cas/$old_marker"
+cp "$stale/blobs/$old_marker" "$tmpdir/cache/blobs/$old_marker"
+python3 "$SCRIPT_DIR/../../fixtures/remote_cache_entry.py" "$stale" "$one" "$stale/cas" "$stale/entry"
+
+before=$(posts)
+cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
+run_action repaired-hit 0 --remote-exec "$coordinator" --output marker --output piece --script "$runner/produce-one.sml" hol:bool
+[[ $(line repaired-hit HOL:boolTheory cached) == "$one" ]]
+[[ $(posts) == "$before" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+
+cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
+run_action repaired-fetch 0 --fetch-only --output marker --output piece --script "$runner/produce-one.sml" hol:bool
+[[ $(line repaired-fetch HOL:boolTheory cached) == "$one" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+
+main_url=$remote_url main_pid=$server_pid
+backup_root=$tmpdir/backup
+start_remote_cache_server "$backup_root" "$tmpdir/backup-server"
+backup_url=$remote_url backup_pid=$server_pid
+remote_url=$main_url server_pid=$main_pid
+mkdir -p "$backup_root/ac"
+mv "$(ac_file "$one")" "$backup_root/ac/$one_ac"
+cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
+HOLBUILD_REMOTE_CACHE_PREFERRED_URLS=$main_url remote_url=$main_url,$backup_url \
+  run_action repaired-backup 0 --remote-exec "$coordinator" --output marker --output piece \
+    --script "$runner/produce-one.sml" hol:bool
+[[ $(line repaired-backup HOL:boolTheory cached) == "$one" ]]
+[[ $(posts) == "$before" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+# The preferred origin may still hold a dangling manifest even after
+# another replica has accepted the rebuilt result. A broken outer wrapper
+# on the preferred node likewise cannot hide the readable backup.
+for damage in dangling corrupt; do
+  if [[ $damage == dangling ]]; then
+    cp "$stale/entry" "$(ac_file "$one")"
+  else
+    printf 'broken manifest\n' > "$(ac_file "$one")"
+  fi
+  HOLBUILD_REMOTE_CACHE_PREFERRED_URLS=$main_url remote_url=$main_url,$backup_url \
+    run_action "backup-$damage" 0 --remote-exec "$coordinator" --output marker --output piece \
+      --script "$runner/produce-one.sml" hol:bool
+  [[ $(line "backup-$damage" HOL:boolTheory cached) == "$one" ]]
+  [[ $(posts) == "$before" ]]
+  cmp "$out/HOL/boolTheory/piece" <(printf one)
+done
+
+# A dependent must restage the surviving marker together with the piece
+# recovered from the backup, even when the preferred entry never changes.
+cp "$stale/entry" "$(ac_file "$one")"
+printf '%s\n' "$main_url,$backup_url" > "$state/cache-urls"
+{ printf '(* backup producer *)\n'; cat "$runner/combine.sml"; } > "$runner/combine-backup.sml"
+HOLBUILD_REMOTE_CACHE_PREFERRED_URLS=$main_url remote_url=$main_url,$backup_url \
+  run_action combine-backup 0 --remote-exec "$coordinator" --script "$runner/combine-backup.sml" \
+    --output combined --input "$one:marker" --input "$one:piece" hol:bool
+line combine-backup HOL:boolTheory done > /dev/null
+cmp "$out/HOL/boolTheory/combined" <(printf markerone)
+rm "$state/cache-urls"
+mv "$backup_root/ac/$one_ac" "$(ac_file "$one")"
+
+# A damaged proxy wrapper must be revalidated even without a backup.
+before=$(posts)
+printf 'broken manifest\n' > "$tmpdir/control/ac-stale-$one_ac"
+run_action revalidated-wrapper 0 --remote-exec "$coordinator" --output marker --output piece \
+  --script "$runner/produce-one.sml" hol:bool
+[[ $(line revalidated-wrapper HOL:boolTheory cached) == "$one" ]]
+[[ $(posts) == "$before" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+mv "$(ac_file "$one")" "$tmpdir/valid-wrapper"
+printf 'broken manifest\n' > "$(ac_file "$one")"
+run_action unreadable-wrapper 75 --remote-exec "$coordinator" --output marker --output piece \
+  --script "$runner/produce-one.sml" hol:bool
+[[ $(posts) == "$before" ]]
+mv "$tmpdir/valid-wrapper" "$(ac_file "$one")"
+
+# A proxy can retain a negative CAS response after the bytes are restored.
+# Retry the same manifest through each download path without submitting a run.
+touch "$tmpdir/control/cas-stale-miss-$one_blob"
+run_action revalidated-listed 0 --remote-exec "$coordinator" --output marker --output piece \
+  --script "$runner/produce-one.sml" hol:bool
+[[ $(line revalidated-listed HOL:boolTheory cached) == "$one" ]]
+[[ $(posts) == "$before" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+
+mv "$(ac_file "$one")" "$tmpdir/listed-entry"
+sed "/^blob $one_blob /d" "$tmpdir/listed-entry" > "$(ac_file "$one")"
+for transport in native cli no-zstd gzip; do
+  (
+    case $transport in
+      cli) export HOLBUILD_TEST_LIBCURL=libholbuild-test-no-such-curl.so ;;
+      no-zstd) export HOLBUILD_TEST_LIBZSTD=libholbuild-test-no-such-zstd.so ;;
+      gzip) touch "$tmpdir/control/cas-gzip-$one_blob" ;;
+    esac
+    run_action "revalidated-unlisted-$transport" 0 --remote-exec "$coordinator" --output marker --output piece \
+      --script "$runner/produce-one.sml" hol:bool
+    [[ $(line "revalidated-unlisted-$transport" HOL:boolTheory cached) == "$one" ]]
+    [[ $(posts) == "$before" ]]
+    cmp "$out/HOL/boolTheory/piece" <(printf one)
+  )
+done
+rm "$tmpdir/control/cas-stale-miss-$one_blob" "$tmpdir/control/cas-gzip-$one_blob"
+# A descriptor from a rejected wrapper must not constrain a later unlisted fetch.
+sed "s/^blob $one_blob .*/blob $one_blob 0/" "$tmpdir/listed-entry" > "$tmpdir/control/ac-stale-$one_ac"
+run_action revalidated-stale-size 0 --remote-exec "$coordinator" --output marker --output piece \
+  --script "$runner/produce-one.sml" hol:bool
+[[ $(line revalidated-stale-size HOL:boolTheory cached) == "$one" ]]
+[[ $(posts) == "$before" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+mv "$tmpdir/listed-entry" "$(ac_file "$one")"
+
+for damage in missing corrupt; do
+  cp "$stale/actions/$one/manifest" "$one_entry"
+  if [[ $damage == corrupt ]]; then
+    printf damaged > "$tmpdir/cache/blobs/$stale_blob"
+  fi
+  run_action "local-repair-$damage" 0 --output marker --output piece --script "$runner/produce-one.sml" hol:bool
+  [[ $(line "local-repair-$damage" HOL:boolTheory done) == "$one" ]]
+  require_grep "^blob output:piece $one_blob\$" "$one_entry"
+done
+
 combine() {
   local label=$1 first=$2 second=$3
   shift 3
   run_action "$label" 0 --script "$runner/combine.sml" --output combined \
     --input "$first" --input "$second" "$@" hol:bool
 }
+# A surviving blob cannot tell a consumer that it resolved the current entry.
+cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
+touch "$tmpdir/control/ac-stale-keep-$one_ac"
+combine combine-survivor "$one:marker" "$two" --remote-exec "$coordinator"
+cmp "$out/HOL/boolTheory/combined" <(printf markertwo)
+rm "$tmpdir/control/ac-stale-$one_ac" "$tmpdir/control/ac-stale-keep-$one_ac"
+
+# A concurrent repair changes the entry after the worker's first read.
+# The following miss must restage even the marker that already downloaded.
+cp "$(ac_file "$one")" "$tmpdir/control/ac-then-$one_ac"
+cp "$stale/entry" "$(ac_file "$one")"
+combine combine-pair "$one:marker" "$one:piece" --remote-exec "$coordinator"
+cmp "$out/HOL/boolTheory/combined" <(printf markerone)
+
+rm "$remote_root/cas/$one_blob"
+echo 200 > "$tmpdir/control/cas-head-status-$one_blob"
+run_action head-hit 0 --remote-exec "$coordinator" --output marker --output piece --script "$runner/produce-one.sml" hol:bool
+[[ $(line head-hit HOL:boolTheory done) == "$one" ]]
+cmp "$out/HOL/boolTheory/piece" <(printf one)
+rm "$tmpdir/control/cas-head-status-$one_blob"
+
+cp "$stale/entry" "$tmpdir/control/ac-stale-$one_ac"
 combine combine-fleet "$one:piece" "$two" --remote-exec "$coordinator"
 combined=$(line combine-fleet HOL:boolTheory done)
 cmp "$out/HOL/boolTheory/combined" <(printf onetwo)
@@ -772,3 +1006,66 @@ line local-failure rr:CTheory done > /dev/null
 run_action local-stream-failure 0 --streams --script "$runner/local-failure.sml" rr:ATheory hol:bool
 line local-stream-failure rr:ATheory 'failed script' > /dev/null
 line local-stream-failure HOL:boolTheory done > /dev/null
+
+# A client may exit while cached outputs are still private, either during
+# preflight or while following a batch with an uncached target.
+python3 - "$HOLBUILD_BIN" "$tmpdir" "$project" "$remote_url" "$coordinator" "$one_blob" <<'PYTEST'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+binary, directory, project, cache, coordinator, piece = sys.argv[1:]
+binary = os.environ.get("REAL_HOLBUILD_BIN", binary)
+root = Path(directory)
+argv = [binary, "--remote-cache", cache, "run-action", "--remote-exec", coordinator,
+        "--outputs-dir", str(root / "out"), "--script", str(root / "runner/produce-one.sml"),
+        "--output", "marker", "--output", "piece", "hol:bool", "hol:list"]
+key = root / "out/HOL/boolTheory/KEY"
+previous = key.read_bytes()
+state = root / "coordinator"
+control = root / "control"
+requests = state / "requests.log"
+hold = state / "hang"
+gate = control / f"download-gate-{piece}-enable"
+event = control / f"download-gate-{piece}-event"
+release = control / f"download-gate-{piece}-release"
+
+def test_interrupt(marker, reached, sig, keep_batch):
+    marker.touch()
+    with (root / "client-interrupted.log").open("w") as log:
+        process = subprocess.Popen(
+            argv, cwd=project, stdout=log, stderr=log,
+            env={**os.environ, "HOLBUILD_KEEP_BATCH_ON_INTERRUPT": str(int(keep_batch))},
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while not reached():
+                if process.poll() is not None or time.monotonic() > deadline:
+                    raise AssertionError(f"client never reached {marker.name}")
+                time.sleep(0.01)
+            assert list((root / "out").rglob("*.fetch")), "client did not stage the cached run"
+            process.send_signal(sig)
+            assert process.wait(timeout=15) == 1, "interrupted client did not exit with status 1"
+            leftovers = list((root / "out").rglob("*.fetch*"))
+            assert not leftovers, leftovers
+            assert key.read_bytes() == previous, "interruption replaced the published outputs"
+        finally:
+            marker.unlink(missing_ok=True)
+            if marker == gate:
+                release.touch()
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+for sig, keep_batch in [(signal.SIGINT, False), (signal.SIGTERM, True)]:
+    offset = requests.stat().st_size
+    def following():
+        with requests.open() as log:
+            log.seek(offset)
+            return any(line.startswith("GET /v1/batches/") and "/events" in line for line in log)
+    test_interrupt(hold, following, sig, keep_batch)
+test_interrupt(gate, event.exists, signal.SIGTERM, False)
+PYTEST

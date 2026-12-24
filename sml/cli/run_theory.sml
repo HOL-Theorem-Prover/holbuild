@@ -563,7 +563,7 @@ local
                    checkpoint_root = checkpoint_root, base_context = context, cache_allowed = false, speculative_log = NONE,
                    sources = {original_source = source, script_source = source, completion_checkout = checkout},
                    checkpoints = checkpoints}
-                  {check_cancelled = check,
+                  {check_cancelled = check, inputs_stand = fn () => true,
                    retrying = fn () => if warm then missing_state "saved state could not be resumed" else (),
                    observe_child = Report.observe report, observe_checked = observer,
                    on_verdict = SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
@@ -1305,7 +1305,8 @@ local
                  base_context = context, cache_allowed = false, speculative_log = NONE,
                  sources = {original_source = source, script_source = source, completion_checkout = checkout},
                  checkpoints = selected}
-                {check_cancelled = fn () => (marker_check (); check ()), retrying = require_restored,
+                {check_cancelled = fn () => (marker_check (); check ()), inputs_stand = fn () => true,
+                 retrying = require_restored,
                  observe_child = Report.observe report, observe_checked = observer,
                  on_verdict = SOME
                    {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),

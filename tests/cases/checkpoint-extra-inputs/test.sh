@@ -178,12 +178,13 @@ fi
 require_no_resume_from failed-prefix "$tmpdir/SourceFailedTheory-two.log"
 require_flag SourceFailedTheory F
 
-# Remove the original input after resuming, before the driver rechecks its inputs.
-cat >> "$project/src/SourceCtxScript.sml" <<SML
+# Remove the input after planning, before the theory that declares it runs.
+cat > "$project/src/RemoverScript.sml" <<SML
+Theory Remover
 val _ = OS.FileSys.remove "$project/data/source_ctx.txt"
 SML
+sed -i '1a Ancestors Remover' "$project/src/SourceCtxScript.sml"
 status=0
 build SourceCtxTheory "$tmpdir/missing-input.log" || status=$?
 [[ $status == 1 ]]
-require_grep "from: theorem-context checkpoint after checkpoint_marker" "$tmpdir/missing-input.log"
 require_grep "SourceCtxTheory failed: extra dependency not found: .*source_ctx.txt" "$tmpdir/missing-input.log"

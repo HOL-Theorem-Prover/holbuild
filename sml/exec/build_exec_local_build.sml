@@ -344,7 +344,9 @@ fun run_theory_action_checkpoints
     run resume (length theorem_checkpoints + length declaration_checkpoints + 1)
   end
 
-fun build_theory_action cache_allowed policy tc root checkout checkpoint_root base_context (action : Base.theory_action) =
+fun completion_checkout root = SOME ("run-theory:" ^ root)
+
+fun build_theory_action inputs_stand cache_allowed policy tc root checkout checkpoint_root base_context (action : Base.theory_action) =
   let
     val source_text = Base.read_text (#source_file action)
     val checkpoints = action_checkpoints tc policy checkpoint_root action source_text
@@ -352,9 +354,12 @@ fun build_theory_action cache_allowed policy tc root checkout checkpoint_root ba
       run_theory_action_checkpoints
         {action = action, tc = tc, root = root, checkout = checkout, checkpoint_root = checkpoint_root,
          base_context = base_context, cache_allowed = cache_allowed, speculative_log = NONE,
-         sources = {original_source = source_text, script_source = source_text, completion_checkout = SOME ("run-theory:" ^ root)},
+         sources = {original_source = source_text, script_source = source_text, completion_checkout = completion_checkout root},
          checkpoints = checkpoints}
-        TheoryActions.no_hooks {resume = NONE, policy = policy, early_failure = NONE}
+        {check_cancelled = #check_cancelled TheoryActions.no_hooks, inputs_stand = inputs_stand,
+         retrying = #retrying TheoryActions.no_hooks, observe_child = #observe_child TheoryActions.no_hooks,
+         observe_checked = NONE, on_verdict = NONE}
+        {resume = NONE, policy = policy, early_failure = NONE}
   in
     if ProofSetup.checkpoint_saves_enabled policy then ProofSetup.remove_failed_prefix_checkpoints (#theorem_checkpoints checkpoints) else ();
     generated_metadata
@@ -544,7 +549,7 @@ fun finish_theory project plan node (action : Base.theory_action) policy generat
   in
     if ProofSetup.checks_only policy then () else
     (Base.claim_extra_outputs project plan node extra_output_paths;
-     Base.materialize_extra_outputs project node extra_output_paths (fn () =>
+     Base.materialize_extra_outputs project plan node extra_output_paths (fn () =>
        List.app
          (fn declaration =>
            Base.install_staged_extra_output (#input_key action) (Base.staged_extra_output_path stage declaration)
@@ -553,11 +558,10 @@ fun finish_theory project plan node (action : Base.theory_action) policy generat
      TheoryCache.write_local_theory_manifests plan node generated_metadata)
   end
 
-fun build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node =
+fun build_theory_from inputs_stand dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node
+      (action : Base.theory_action) =
   let
     val root = Base.project_artifact_root project
-    val action = TheoryActions.theory_action root plan keys toolchain_key
-                   (ProofSetup.dependency_context_key project toolchain_key plan keys node) node
     val checkpoint_root = Checkpoints.default_checkpoint_root root
     (* Placing a stored heap writes the checkpoint tree, and publishing
        one replaces the store's: neither under --no-checkpoint-saves. *)
@@ -580,7 +584,7 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
                    loads = #loads action}}
     fun run_action () =
       (Thread.setLocal (TheoryActions.fresh_preload_fill_tag, if cache_allowed then SOME fill else NONE);
-       build_theory_action cache_allowed policy tc root (#root project) checkpoint_root base_context action
+       build_theory_action inputs_stand cache_allowed policy tc root (#root project) checkpoint_root base_context action
        before Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE))
       handle e => (Thread.setLocal (TheoryActions.fresh_preload_fill_tag, NONE); raise e)
     val deps_loaded = Checkpoints.deps_loaded_path (TheoryActions.action_checkpoint_base checkpoint_root action) (#deps_key action)
@@ -588,12 +592,49 @@ fun build_theory dat_hash_cache cache_allowed policy tc project base_context pla
     (* Also after a failure: a stored heap HOL couldn't resume from was
        replaced here by a fresh one, which the store takes in its place. *)
     fun publish_heap () =
-      Option.app (fn location => publish_local_heap location (#deps_key action) deps_loaded prior placed) heap_location
+      if inputs_stand () then
+        Option.app (fn location => publish_local_heap location (#deps_key action) deps_loaded prior placed) heap_location
+      else ()
     val generated_metadata = run_action () handle e => (publish_heap (); raise e)
     val _ = publish_heap ()
   in
     finish_theory project plan node action policy generated_metadata;
     Base.remove_tree (Checkpoints.stage_root_at root (#input_key action))
+  end
+
+fun discard_run_state policy root action =
+  let val base = TheoryActions.action_checkpoint_base (Checkpoints.default_checkpoint_root root) action
+  in
+    Base.remove_tree (TheoryActions.probe_points_path base);
+    if ProofSetup.checkpoint_saves_enabled policy then Checkpoints.remove_checkpoint_family base else ();
+    if isSome (ProofSetup.scan_failures policy)
+    then Base.remove_tree (TheoryActions.completed_proofs_path (completion_checkout root) action) else ()
+  end
+
+(* False if another theory's install replaced this one's inputs before it had
+   read them: the result is then not the one its key stands for, and only this
+   build uses it. *)
+fun build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node =
+  let
+    val root = Base.project_artifact_root project
+    fun inputs_stand () = HolbuildBuildPlan.inputs_stand plan node
+    fun action_with make =
+      make root plan keys toolchain_key (ProofSetup.dependency_context_key project toolchain_key plan keys node) node
+    fun build inputs_stand cache_allowed policy action =
+      build_theory_from inputs_stand dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node action
+    fun build_unkept () =
+      (build (fn () => true) false (ProofSetup.without_probes (ProofSetup.without_checkpoints policy))
+         (action_with TheoryActions.unkeyed_theory_action);
+       false)
+    fun build_keyed () =
+      let val action = action_with TheoryActions.theory_action
+      in
+        (build inputs_stand cache_allowed policy action; true)
+        handle e => (if inputs_stand () then () else discard_run_state policy root action; raise e)
+      end
+  in
+    if inputs_stand () then build_keyed () handle TheoryActions.InputsReplaced => build_unkept ()
+    else build_unkept ()
   end
 
 (* Deferred settlement leaves aliases for the next export to publish in parallel. *)
@@ -817,16 +858,25 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
         (HolbuildHolSharedCache.local_build_needed := true;
          raise Base.Error (not_in_remote_cache (Base.logical_name node)))
       else
-      case speculated of
-          SOME result =>
-            (commit_speculative dat_hash_cache options project plan keys toolchain_key node result;
-             HolbuildStatus.Built)
-        | NONE =>
-      (build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node;
-       invalidate_node_dat_hash ();
-       TheoryActions.write_metadata (#emit_output_hashes options) policy (ProofSetup.tactic_timeout policy)
-         project plan keys input_key toolchain_key node;
-       HolbuildStatus.Built)
+        let
+          fun build () =
+            let val keyed = build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node
+            in
+              invalidate_node_dat_hash ();
+              if keyed then
+                TheoryActions.write_metadata (#emit_output_hashes options) policy (ProofSetup.tactic_timeout policy)
+                  project plan keys input_key toolchain_key node
+              else ()
+            end
+        in
+          (case speculated of
+               SOME result =>
+                 if HolbuildBuildPlan.inputs_stand plan node then
+                   commit_speculative dat_hash_cache options project plan keys toolchain_key node result
+                 else (Base.remove_tree (#stage_root result); build ())
+             | NONE => build ());
+          HolbuildStatus.Built
+        end
     (* The metadata goes before the outputs are replaced, so outputs of an
        interrupted restore or build are never taken for those of the last one
        (by the up-to-date check or early cutoff). *)
@@ -846,14 +896,16 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                 build_from_source ())))
     fun reuse_outputs text =
       (Base.remove_tree stage;
-       if cache_allowed then
-         case HolbuildKVCodec.find "input_key" (HolbuildKVCodec.lines text) of
-             SOME old_key => alias_cache_entry old_key input_key
-           | NONE => ()
+       if HolbuildBuildPlan.inputs_stand plan node then
+         (if cache_allowed then
+            case HolbuildKVCodec.find "input_key" (HolbuildKVCodec.lines text) of
+                SOME old_key => alias_cache_entry old_key input_key
+              | NONE => ()
+          else ();
+          TheoryActions.write_metadata (#emit_output_hashes options) policy
+            (if allow_timeout_discrepancy then TheoryActions.metadata_proof_timeout text else ProofSetup.tactic_timeout policy)
+            project plan keys input_key toolchain_key node)
        else ();
-       TheoryActions.write_metadata (#emit_output_hashes options) policy
-         (if allow_timeout_discrepancy then TheoryActions.metadata_proof_timeout text else ProofSetup.tactic_timeout policy)
-         project plan keys input_key toolchain_key node;
        TheoryCache.cache_trace ("early cutoff: " ^ Base.logical_name node ^ " (dependency outputs unchanged)");
        HolbuildStatus.UpToDate)
     (* Check-only leaves outputs and metadata intact. A worker handles remote-only cache entries. *)
@@ -889,7 +941,7 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
                  HolbuildHolSharedCache.local_build_needed := true;
                  raise Base.Error (not_in_remote_cache (Base.logical_name node)))
               else
-                (build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node;
+                (ignore (build_theory dat_hash_cache cache_allowed policy tc project base_context plan keys toolchain_key node);
                  HolbuildStatus.Built)
       end
     val status =
@@ -919,8 +971,10 @@ fun build_node speculated dat_hash_cache options tc project base_context plan ke
         HolbuildStatus.UpToDate
       else
         (TheoryActions.build_sml_like plan node suffix;
-         TheoryActions.write_metadata (#emit_output_hashes options) ProofSetup.no_checkpoint_policy
-           (ProofSetup.tactic_timeout ProofSetup.no_checkpoint_policy) project plan keys input_key toolchain_key node;
+         if HolbuildBuildPlan.inputs_stand plan node then
+           TheoryActions.write_metadata (#emit_output_hashes options) ProofSetup.no_checkpoint_policy
+             (ProofSetup.tactic_timeout ProofSetup.no_checkpoint_policy) project plan keys input_key toolchain_key node
+         else ();
          HolbuildStatus.Built)
   in
     case #kind (HolbuildBuildPlan.source_of node) of

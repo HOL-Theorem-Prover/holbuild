@@ -264,7 +264,11 @@ fun run ({url, headers} : remote) body (request : HolbuildCallRequest.t) output 
               let fun detail fallback = Option.getOpt (record_field text "detail", fallback)
               in
                 case HTTP.json_string_field "outcome" text of
-                    SOME "unavailable" => Worker.Unavailable (detail "the saved generation is absent")
+                    SOME "unavailable" =>
+                      Worker.Unavailable
+                        (case detail "" of
+                             "" => "the saved state or a required input is unavailable"
+                           | why => why)
                   | SOME "stale_handle" => Worker.Unavailable "the checked point is stale"
                   | _ => case required "state" text of
                              "done" => Worker.Completed
