@@ -2331,15 +2331,15 @@ fun settle_failure
           {parents = current_parents path, failure = SOME detail, scan = Option.mapPartial FailureScan.summary scan}
       end
     val _ =
-      ((if answered orelse isSome rejected then ()
-        else
-          (validate_attempt verdict false edit_parents;
-           case (Option.mapPartial #report observer, edit_parents) of
-               (SOME report, SOME path) =>
-                 if (checked orelse Option.map #edit observer <> SOME true) andalso Storage.file_exists path
-                 then report_failure report path else ()
-             | _ => if scan_failed scan orelse child_exited_with_error child then record () else ()));
-       if Storage.file_exists build_log then finish_footer reports checked else ())
+      if answered orelse isSome rejected then ()
+      else
+        (validate_attempt verdict false edit_parents;
+         case (Option.mapPartial #report observer, edit_parents) of
+             (SOME report, SOME path) =>
+               if (checked orelse Option.map #edit observer <> SOME true) andalso Storage.file_exists path
+               then report_failure report path else ()
+           | _ => if scan_failed scan orelse child_exited_with_error child then record () else ())
+    val _ = (if Storage.file_exists build_log then finish_footer reports checked else ())
       handle Base.Error reason => raise Base.Error (msg ^ "\n" ^ reason)
     val _ = check_cancelled ()
   in
