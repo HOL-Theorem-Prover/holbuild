@@ -2347,7 +2347,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                  speculative_log = if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE,
                  sources = {original_source = original_source, script_source = source_text, completion_checkout = checkout},
                  checkpoints = checkpoints}
-                {check_cancelled = check_cancelled, retrying = reset_checked, observe_child = observe_child,
+                {check_cancelled = check_cancelled, inputs_stand = #inputs_stand Actions.no_hooks,
+                 retrying = reset_checked, observe_child = observe_child,
                  observe_checked = if #probe_points spec then SOME observe_checked else NONE,
                  on_verdict = case edit of NONE => scan_observer | SOME {emit, ...} =>
                    SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,

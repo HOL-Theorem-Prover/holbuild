@@ -229,6 +229,10 @@ fun build_input_keys tc project options plan key =
   HolbuildBuildPlan.input_keys (TheoryActions.build_config_lines_for_node options project)
     (action_toolchain_key tc key) plan
 
+fun closure_input_keys tc project options plan key nodes =
+  HolbuildBuildPlan.closure_input_keys (TheoryActions.build_config_lines_for_node options project)
+    (action_toolchain_key tc key) plan nodes
+
 fun target_theories plan =
   List.filter (fn node => #kind (HolbuildBuildPlan.source_of node) = HolbuildSourceIndex.TheoryScript)
     (HolbuildBuildPlan.root_nodes plan)

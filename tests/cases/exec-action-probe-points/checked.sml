@@ -256,7 +256,8 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
            base_context = HolbuildBuildExecTheoryCache.toolchain_base_context tc, cache_allowed = false,
            speculative_log = NONE, sources = {original_source = text, script_source = text, completion_checkout = NONE},
            checkpoints = checkpoints}
-          {check_cancelled = #check_cancelled Actions.no_hooks, retrying = #retrying Actions.no_hooks,
+          {check_cancelled = #check_cancelled Actions.no_hooks, inputs_stand = #inputs_stand Actions.no_hooks,
+           retrying = #retrying Actions.no_hooks,
            observe_child = fn _ => children := !children + 1, observe_checked = observe, on_verdict = NONE}
           {resume = SOME (Actions.CheckedFailedPoint point), policy = policy, early_failure = NONE}
       in
