@@ -305,6 +305,11 @@ has the cache's module `store`, the `key` and `name` of each missing module, the
 `holdir` and a `list` file. It may leave out a theory that is reached only through a
 library.
 
+holbuild's own proof code is a module too. Without it, each run that starts from saved
+dependencies first compiles that code, which takes about a second. If it's missing, the
+event has `"proof_runtime": true`. `modules` is then empty if no theory module is
+missing, and a run that loads no parents sends the event just before its verdict.
+
 After the run, write them in the same directory:
 
 ```sh
@@ -317,9 +322,8 @@ write nothing, and the exit status is still 0. A key means the same module on ev
 machine with exactly the same HOL at the same path, so you can copy the files between
 them.
 
-The command also stores holbuild's own proof code as a module if the cache has none
-yet, even with an empty list. Without it, each run that starts from saved dependencies
-first compiles that code, which takes about a second. No event names this module.
+The command also stores the proof code's module if it's missing. `modules_written` doesn't
+name that file.
 
 ## Probe points
 

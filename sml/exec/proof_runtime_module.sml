@@ -17,6 +17,8 @@ structure HolbuildProofRuntimeModule : sig
   val proof_runtime_prelude : HolbuildToolchain.t -> string
   val probe_points_prelude : HolbuildToolchain.t -> string
   val deferred_proofs_prelude : HolbuildToolchain.t -> string
+  (* Whether write_if_missing has a module to write. *)
+  val missing : HolbuildToolchain.t -> bool
   (* Runs HOL, which reserves its own memory: the caller holds no
      reservation.  Tries once per process, until the time given. *)
   val write_if_missing : HolbuildToolchain.t -> Time.time -> unit
@@ -199,21 +201,23 @@ fun write_module tc store path deadline =
       end
   in (write () handle e => (clean (); raise e)); clean () end
 
+fun missing tc =
+  not (List.exists HolbuildFileUtil.path_exists
+    [module_path tc, Path.concat (Base.module_store tc, ".proof-runtime-unsupported")])
+
 val tried = HolbuildSyncSet.create ()
 
 fun write_if_missing tc deadline =
   let
     val store = Base.module_store tc
     val path = module_path tc
-    fun settled () =
-      List.exists HolbuildFileUtil.path_exists [path, Path.concat (store, ".proof-runtime-unsupported")]
   in
-    if settled () orelse not (HolbuildSyncSet.try_add tried path) then ()
+    if not (missing tc) orelse not (HolbuildSyncSet.try_add tried path) then ()
     else
       HolbuildCache.with_module_store_writer store
         {busy = fn () => (),
          held = fn lock =>
-           if HolbuildFileLock.at_path lock andalso not (settled ()) then write_module tc store path deadline else ()}
+           if HolbuildFileLock.at_path lock andalso missing tc then write_module tc store path deadline else ()}
   end
   handle Thread.Interrupt => raise Thread.Interrupt
        | e => Base.warn ("proof runtime module not written: " ^ General.exnMessage e)
