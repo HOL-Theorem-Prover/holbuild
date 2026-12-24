@@ -104,21 +104,25 @@ end
 fun module_path tc = Path.concat (Base.module_store tc, name (TC.has_context_tactics tc))
 
 (* Each use runs only if the structure isn't bound: a saved context already
-   holds the runtime, and reinstalls it. *)
+   holds the runtime, and reinstalls it.  The script's own opens can come
+   first, so the code names nothing of the Basis unqualified. *)
 fun prelude {structure_name, functor_name, prerequisites, sources, application} module =
   let
     val bound =
       "Option.isSome (#lookupFunct PolyML.globalNameSpace " ^ TC.sml_string functor_name ^ ")"
     fun load path =
-      "if " ^ bound ^ " orelse not (OS.FileSys.access (" ^ TC.sml_string path ^ ", [])) then () \
-      \else (General.ignore (PolyML.SaveState.loadModule " ^ TC.sml_string path ^
+      "if " ^ bound ^ " then () else if OS.FileSys.access (" ^ TC.sml_string path ^ ", []) \
+      \then (General.ignore (PolyML.SaveState.loadModule " ^ TC.sml_string path ^
       ") handle holbuild_exn as Portable.Interrupt => PolyML.Exception.reraise holbuild_exn \
-      \| holbuild_exn => TextIO.output (TextIO.stdErr, \"holbuild: compiling the proof runtime, as its module didn't load: \" ^ \
-      \General.exnMessage holbuild_exn ^ \"\\n\"))"
-    val steps =
-      prerequisites @
-      (case module of SOME path => [load path] | NONE => []) @
-      ["if " ^ bound ^ " then () else (" ^ String.concatWith "; " sources ^ ")", evaluate_code application]
+      \| holbuild_exn => TextIO.output (TextIO.stdErr, String.concat \
+      \[\"holbuild: compiling the proof runtime, as its module didn't load: \", \
+      \General.exnMessage holbuild_exn, \"\\n\"])) else ()"
+    val compile = "(" ^ String.concatWith "; " sources ^ ")"
+    val functors =
+      case module of
+          SOME path => [load path, "if " ^ bound ^ " then () else " ^ compile]
+        | NONE => [compile]
+    val steps = prerequisites @ functors @ [evaluate_code application]
   in
     "val _ = " ^
     Checkpoints.if_structure_missing structure_name ("(" ^ String.concatWith "; " steps ^ ")") ^ ";\n"

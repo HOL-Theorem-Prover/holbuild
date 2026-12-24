@@ -15,15 +15,17 @@ use_case_cache "$tmpdir/cache"
 project=$tmpdir/project
 write_simple_project "$project" proof-runtime
 write_action_theorem "$project" A bool a_true 'simp[]'
+# write_b TACTIC [STATEMENT [TACTIC]]: B's second proof ends with the first
+# tactic; the others replace the first theorem.
 write_b() {
   cat > "$project/src/BScript.sml" <<SML
 Theory B
 Ancestors A
 
 Theorem b_first:
-  T
+  ${2:-T}
 Proof
-  simp[]
+  ${3:-simp[]}
 QED
 
 Theorem b_second:
@@ -84,10 +86,12 @@ require_no_grep 'kind=runtime name=proof_runtime.sml ' "$project/.holbuild/logs/
 [[ -z $(find "$HOLBUILD_CACHE/theory-modules" -name '.proof-runtime*') ]]
 
 failing='FAIL_TAC "b_second broken"'
+from_deps='from: deps-loaded checkpoint'
 sleeping='(fn g => (OS.Process.sleep (Time.fromSeconds 60); ALL_TAC g))'
 
 # run_failures DIR COUNTS: B fails and then times out, each without saved
-# states to start from; the outcomes go to DIR.
+# states to start from and again from the dependency heap, which an edited
+# first theorem leaves as the only one; the outcomes go to DIR.
 run_failures() {
   local heap
   mkdir "$1"
@@ -111,12 +115,36 @@ SML
   require_grep 'from: failed-prefix checkpoint in b_second' "$1/fixed.log"
   compiled '0 0' "$1/fixed.log"
 
+  write_b "$failing" 'T \/ F'
+  fails "$1/failing-from-deps.log" BTheory
+  require_grep "$from_deps" "$1/failing-from-deps.log"
+  compiled "$2" "$1/failing-from-deps.log"
+  outcome "$1/failing-from-deps.log" > "$1/failing-from-deps"
+  write_b 'simp[]' 'F \/ T'
+  passes "$1/passing-from-deps.log" --force=theory BTheory
+  require_grep "$from_deps" "$1/passing-from-deps.log"
+  compiled "$2" "$1/passing-from-deps.log"
+
+  # The failed prefix is the first state this process saves.  The point is
+  # recorded after it.
+  forget_states
+  write_b 'simp[]' 'T /\ T' 'conj_tac >- simp[] >- FAIL_TAC "b_first broken"'
+  fails "$1/marked.log" --probes-may-follow BTheory
+  compiled "$2" "$1/marked.log"
+  sed -nE 's/^(holbuild probe-point.*\tkind=failed.*\tstate=saved)\t.*/\1/p' "$b_log" > "$1/marked"
+  [[ $(wc -l < "$1/marked") == 1 ]]
+
   forget_states
   write_b "$sleeping"
   fails "$1/timeout.log" --tactic-timeout 1 BTheory
   compiled "$2" "$1/timeout.log"
   outcome "$1/timeout.log" > "$1/timeout"
   require_grep 'timed out' "$1/timeout"
+  write_b "$sleeping" 'T \/ F'
+  fails "$1/timeout-from-deps.log" --tactic-timeout 1 BTheory
+  require_grep "$from_deps" "$1/timeout-from-deps.log"
+  compiled "$2" "$1/timeout-from-deps.log"
+  outcome "$1/timeout-from-deps.log" > "$1/timeout-from-deps"
 }
 
 run_failures "$tmpdir/module" '0 0'
@@ -147,11 +175,53 @@ QED
 SML
 passes "$tmpdir/records.log" RecordsTheory
 
+# A run resumed from a theorem's context keeps the runtime that the context
+# holds: applying the functors again would make new references.
+write_kept() {
+  cat > "$project/src/KeptScript.sml" <<SML
+Theory Kept
+Ancestors A
+
+val kept = HolbuildProbePoints.execution_count;
+
+Theorem kept_first:
+  T
+Proof
+  simp[]
+QED
+
+val _ = if kept = HolbuildProbePoints.execution_count then ()
+        else raise Fail "the resumed run applied the runtime's functors again";
+
+Theorem kept_second:
+  $1
+Proof
+  simp[]
+QED
+SML
+}
+write_kept T
+passes "$tmpdir/kept.log" KeptTheory
+write_kept 'T /\ T'
+passes "$tmpdir/kept-resumed.log" KeptTheory
+require_grep 'from: theorem-context checkpoint after kept_first' "$tmpdir/kept-resumed.log"
+
+# Another proof runtime is used in a pipelined run too, whose preload has
+# loaded the module already.
+cp "$SCRIPT_DIR/../../../sml/proof_runtime.sml" "$tmpdir/other_runtime.sml"
+printf 'val _ = print "the other proof runtime\\n";\n' >> "$tmpdir/other_runtime.sml"
+write_b 'simp[]'
+HOLBUILD_CACHE_TRACE=1 HOLBUILD_PROOF_IR_RUNTIME=$tmpdir/other_runtime.sml passes "$tmpdir/other.log" --tactic-timeout 1 -j4 --force=project BTheory
+require_grep 'pipeline: dispatch pipelined: ATheory' "$tmpdir/other.log"
+require_grep 'the other proof runtime' "$project/.holbuild/logs/current/proof-runtime/ATheory/build.log"
+
 # A damaged module is reported, and the sources compiled.
 printf 'not a module\n' > "$tmpdir/damaged"
 mv "$tmpdir/damaged" "$module"
 run_failures "$tmpdir/sources" '1 1'
-for run in failing timeout; do diff "$tmpdir/module/$run" "$tmpdir/sources/$run"; done
+for run in failing failing-from-deps marked timeout timeout-from-deps; do
+  diff "$tmpdir/module/$run" "$tmpdir/sources/$run"
+done
 
 # So they are, silently, without a module where Poly/ML can't make one.
 mv "$module" "$tmpdir/damaged"

@@ -54,10 +54,13 @@ use "$SCRIPT_DIR/../../../sml/call_runtime.sml";
 structure ProbeTest =
 struct
 val text = Parse.term_to_string
+fun loaded module =
+  List.exists (fn id => id = #1 (PolyML.SaveState.getModuleInfo module)) (PolyML.SaveState.showLoadedModules ())
 fun entry ({goals, statement, arguments, emit} : HolbuildCall.input) =
   (if arguments = "load" then Meta.load "noSuchLib" handle Fail _ => () else ();
    emit {checked = false,
-         text = text (#2 statement) ^ " | " ^ String.concatWith "," (map (text o #2 o #goal) goals)};
+         text = text (#2 statement) ^ " | " ^ String.concatWith "," (map (text o #2 o #goal) goals) ^
+                (if String.isPrefix "/" arguments then " | " ^ Bool.toString (loaded arguments) else "")};
    if arguments = "fail" then raise Fail "the solver failed" else ())
 end;
 val (base_id, _) = hd (PolyML.SaveState.showHierarchyWithIds ());

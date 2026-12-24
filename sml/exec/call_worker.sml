@@ -644,9 +644,6 @@ fun requested toolchain spec (request : Request.t) (fleet : fleet option) {check
                        if isSome remote then raise e else raise Ended (Unavailable msg)
                    | e as Inputs.ActionFailed (Inputs.SpecRejected, msg) =>
                        if isSome remote then raise e else raise Ended (Unavailable msg)
-            (* Before the call reserves memory. *)
-            val _ = HolbuildToolchain.time_phase "call-runtime-module"
-              (fn () => HolbuildProofRuntimeModule.write_if_missing tc (Time.+ (Time.now (), Time.fromSeconds 60)))
           in start tc request stop remote (before_admit tc) deliver report report_error prepare end
         fun unavailable () = raise Ended (Unavailable "no local source build for the requested action and attempt")
       in

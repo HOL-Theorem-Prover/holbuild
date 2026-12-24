@@ -227,7 +227,6 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
       end)
       end)
   in
-    HolbuildProofRuntimeModule.write_if_missing (toolchain ()) (Time.+ (Time.now (), Time.fromSeconds 60));
     Option.getOpt (HolbuildMachineMemory.reserve_preparation next_charge_mb replay, "memory")
   end
 

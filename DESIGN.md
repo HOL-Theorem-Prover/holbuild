@@ -211,8 +211,8 @@ runtime as functors, which the script applies to the heap's own
 `HolbuildRuntime` and `HolbuildCheckpointSaveRuntime`: a checkpoint save copies
 the state a process took from a module, and code running at that moment would
 keep writing to the original. A local build writes the module before its first
-theory child, `call` before it admits a replay, `write-modules` before the
-listed theories, and a remote worker in the writer below.
+theory child, `write-modules` before the listed theories, and a remote worker in
+the writer below. `call` and `run-theory` only load it.
 
 On a remote worker an action only reads the store, so that no action can
 plant a module another one loads. After a theory action's result, built
