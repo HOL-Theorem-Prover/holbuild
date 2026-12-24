@@ -981,7 +981,7 @@ hole_source = PASSED.replace(b"Theorem edited:\n  T\nProof\n  ALL_TAC >> simp[]"
                              b"Theorem edited:\n  T /\\ T\nProof\n  conj_tac >- cheat >- simp[]")
 with_hole = edit(hole_source, Seed(off_host["action"], b.spec), "peer", previous=PASSED, check_release_order=True)
 assert with_hole["verdict"] == "passed" and with_hole["publication"]["status"] == "ready", with_hole
-discard_worker_caches("caught-load", "caught-load-failure", "peer")
+discard_worker_caches("caught-load", "caught-load-failure", "peer", "rejected-state")
 assert edit(PASSED, b, record=replace(RECORD, theory="editcheck:CTheory"))["reason"] == "stale_seed"
 assert edit(PASSED, b, previous=b"no such source")["reason"] == "source_unavailable"
 # Keep the HOL runtime, but make its analyser unavailable in this worker's cache.
