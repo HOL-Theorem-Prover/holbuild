@@ -39,7 +39,6 @@ structure HolbuildBuildPlan : sig
   val analysis_state: t -> HolbuildComponentProvider.analysis_state
   val build_key_index: node list -> (string * int) vector
   val cached_dependency_context_key: t -> node -> string -> string option
-  val cached_output_digest: t -> node -> string option
   val canonical_fields: string list -> string
   val canonical_list: string -> string list -> string list
   val changed_input: t -> string option
@@ -47,6 +46,10 @@ structure HolbuildBuildPlan : sig
   val dependencies: t -> node -> HolbuildDependencies.t
   val dependency_cache_path: HolbuildSourceIndex.source -> string
   val dependency_reason_text: dependency_reason -> string
+  (* What a node's dependencies add to its deps_output_key, in
+     transitive_project_deps' order, and those without a digest.  The function
+     gives digests for dependencies with none remembered. *)
+  val dependency_output_lines: t -> (node -> string option) -> node -> {lines: string list, missing: node list}
   val describe: (node -> string list) -> string -> t -> unit
   val direct_external_libs: t -> node -> string list
   val direct_external_theories: t -> node -> string list
@@ -74,6 +77,15 @@ structure HolbuildBuildPlan : sig
   val input_hashes: t -> (string * string) list
   val input_key_for: (string, 'a) Binarymap.dict -> node -> 'a
   val input_keys: (node -> string list) -> string -> t -> (string, string) Binarymap.dict
+  (* The keys of the given nodes and everything below them. *)
+  val closure_input_keys: (node -> string list) -> string -> t -> node list -> (string, string) Binarymap.dict
+  (* Whether the node's extra inputs, and those of everything below it, are
+     still the files its key was made from, as far as installing_outputs saw. *)
+  val inputs_stand: t -> node -> bool
+  (* The nodes whose own extra inputs aren't. *)
+  val replaced_inputs: t -> node list
+  (* Runs an install that replaces or removes files at these paths. *)
+  val installing_outputs: t -> string list -> (unit -> unit) -> unit
   val key: node -> string
   val known_input_key: t -> node -> known_input_key option
   val list_dir: string -> string list
@@ -338,6 +350,8 @@ type known_input_key =
   {toolchain_key : string, config_lines : string list, dep_keys : string list,
    input_key : string, extra_inputs_key : string option}
 
+datatype input_state = Planned | Replaced | AboveReplaced
+
 type t =
   {universe : node list,
    roots : node list,
@@ -350,11 +364,13 @@ type t =
    selected_adjacency : int list Vector.vector,
    dependency_closure_cache : node list option array,
    dependency_context_key_cache : (string * string) option array,
-   output_digest_cache : string option array,
+   output_line_cache : string option array,
    extra_inputs_key_cache : string option option array,
    input_expansions : (string, input_expansion) Binarymap.dict ref,
    input_hashes : (string, string) Binarymap.dict ref,
    changed_input : string option ref,
+   install_mutex : Mutex.mutex,
+   input_states : input_state array,
    declared_outputs : (string, (string * string list) list) Binarymap.dict ref,
    known_input_keys : known_input_key option array,
    package_tiers : (string * int) list,
@@ -665,19 +681,33 @@ fun remember_dependency_context_key
   Array.update(dependency_context_key_cache, plan_node_id plan node,
                SOME (context_id, value))
 
-(* A node's output digest, memoized while its outputs stay as they are; see
-   output_digest in build_exec.sml. *)
-fun cached_output_digest (plan as {output_digest_cache, ...} : t) node =
-  Array.sub(output_digest_cache, plan_node_id plan node)
+fun output_line node digest = key node ^ " " ^ digest ^ "\n"
 
-fun remember_output_digest (plan as {output_digest_cache, ...} : t) node digest =
-  Array.update(output_digest_cache, plan_node_id plan node, SOME digest)
+(* A node's output line, memoized while its outputs stay as they are; see
+   output_digest in build_exec_proof_setup.sml. *)
+fun remember_output_digest (plan as {output_line_cache, ...} : t) node digest =
+  Array.update(output_line_cache, plan_node_id plan node, SOME (output_line node digest))
 
-fun forget_output_digest (plan as {output_digest_cache, ...} : t) node =
-  Array.update(output_digest_cache, plan_node_id plan node, NONE)
+fun forget_output_digest (plan as {output_line_cache, ...} : t) node =
+  Array.update(output_line_cache, plan_node_id plan node, NONE)
 
-fun forget_output_digests ({output_digest_cache, ...} : t) =
-  Array.modify (fn _ => NONE) output_digest_cache
+fun forget_output_digests ({output_line_cache, ...} : t) =
+  Array.modify (fn _ => NONE) output_line_cache
+
+fun dependency_output_lines (plan as {output_line_cache, selected_node_index, ...} : t) digest_of node =
+  let
+    fun collect (id, (lines, missing)) =
+      case Array.sub(output_line_cache, id) of
+          SOME line => (line :: lines, missing)
+        | NONE =>
+            let val dep = Vector.sub(selected_node_index, id)
+            in
+              case digest_of dep of
+                  SOME digest => (output_line dep digest :: lines, missing)
+                | NONE => (lines, dep :: missing)
+            end
+    val (lines, missing) = project_dependency_fold plan collect node ([], [])
+  in {lines = rev lines, missing = rev missing} end
 
 (* The script's own directory in the root package; in a dependency, its
    directory under the package's extra-output root, so that no project writes
@@ -1000,11 +1030,13 @@ fun assemble {nodes, name_index, roots, selected, analysis, dependency_graph, ho
        build_selected_adjacency selected_key_index selected dependency_graph,
      dependency_closure_cache = Array.array(length selected, NONE),
      dependency_context_key_cache = Array.array(length selected, NONE),
-     output_digest_cache = Array.array(length selected, NONE),
+     output_line_cache = Array.array(length selected, NONE),
      extra_inputs_key_cache = Array.array(length selected, NONE),
      input_expansions = ref (Binarymap.mkDict String.compare),
      input_hashes = ref (Binarymap.mkDict String.compare),
      changed_input = ref NONE,
+     install_mutex = Mutex.mutex (),
+     input_states = Array.array(length selected, Planned),
      declared_outputs = ref (Binarymap.mkDict String.compare),
      known_input_keys = Array.array(length selected, NONE),
      package_tiers =
@@ -1159,7 +1191,7 @@ fun files_under tracked abs rel (files, dirs) =
     if directory then
       List.foldl (fn (name, acc) => files_under tracked (Path.concat(abs, name)) (join rel name) acc)
         (files, watched :: dirs)
-        (List.filter (fn name => name <> ".holbuild") (list_dir abs))
+        (List.filter (fn name => name <> ".holbuild" andalso not (HolbuildTempPath.is_near name)) (list_dir abs))
     else if readable abs then
       ((rel, abs) :: files, if tracked andalso HolbuildSourceIndex.is_link abs then watched :: dirs else dirs)
     else (files, watched :: dirs)
@@ -1493,27 +1525,79 @@ fun snapshot_input_hash ({input_hashes, ...} : t) path =
       SOME hash => hash
     | NONE => raise Error ("missing planned extra input digest for " ^ path)
 
+fun hash_changed (path, hash) =
+  file_hash path <> hash handle Error _ => true | HolbuildProject.Error _ => true
+
+fun expansion_changed plan node decl =
+  sort_input_files (#files (expand_input plan node decl)) <> snapshot_input_files plan node decl
+  handle Error _ => true | HolbuildProject.Error _ => true
+
 fun changed_input (plan as {changed_input, ...} : t) =
   if isSome (!changed_input) orelse
      HolbuildComponentProvider.generator_runs (analysis_state plan) = 0
   then !changed_input
   else
     let
-      fun changed_hash (path, hash) =
-        (file_hash path <> hash handle Error _ => true | HolbuildProject.Error _ => true)
-      fun changed_expansion node decl =
-        (sort_input_files (#files (expand_input plan node decl)) <> snapshot_input_files plan node decl
-         handle Error _ => true | HolbuildProject.Error _ => true)
       fun first_changed_expansion [] = NONE
         | first_changed_expansion (node :: rest) =
-            case List.find (changed_expansion node) (extra_input_decls plan node) of
+            case List.find (expansion_changed plan node) (extra_input_decls plan node) of
                 SOME (_, base, decl) => SOME (if Path.isAbsolute decl then decl else Path.concat (base, decl))
               | NONE => first_changed_expansion rest
     in
-      case List.find changed_hash (input_hashes plan) of
+      case List.find hash_changed (input_hashes plan) of
           SOME (path, _) => SOME path
         | NONE => first_changed_expansion (selected_nodes plan)
     end
+
+fun with_install_mutex ({install_mutex, ...} : t) f =
+  (Mutex.lock install_mutex;
+   (f () handle e => (Mutex.unlock install_mutex; raise e)) before Mutex.unlock install_mutex)
+
+fun mark_replaced_inputs (plan as {input_states, selected_node_index, selected_adjacency, ...} : t) expand paths =
+  let
+    val checked = ref (Binarymap.mkDict String.compare)
+    fun replaced node (decl as (_, base, rel)) =
+      let val key = expansion_key (#package (source_of node)) base rel
+      in
+        case Binarymap.peek (!checked, key) of
+            SOME changed => changed
+          | NONE =>
+              let
+                val changed =
+                  expand andalso expansion_changed plan node decl orelse
+                  List.exists (fn (_, abs) => member abs paths) (snapshot_input_files plan node decl)
+              in checked := Binarymap.insert (!checked, key, changed); changed end
+      end
+    fun mark (id, node) =
+      if Array.sub(input_states, id) = Replaced then ()
+      else if List.exists (replaced node) (extra_input_decls plan node) then Array.update(input_states, id, Replaced)
+      else if List.exists (fn dep => Array.sub(input_states, dep) <> Planned) (Vector.sub(selected_adjacency, id)) then
+        Array.update(input_states, id, AboveReplaced)
+      else ()
+  in if expand orelse not (null paths) then Vector.appi mark selected_node_index else () end
+
+(* An input can name an output through a link, so files are matched by identity. *)
+fun installing_outputs plan paths install =
+  if null paths then install ()
+  else with_install_mutex plan (fn () =>
+    let
+      fun id path = SOME (FS.fileId path) handle OS.SysErr _ => NONE
+      val ids = List.mapPartial id paths
+      fun is_output (path, _) = case id path of SOME file => member file ids | NONE => false
+      val inputs = List.filter is_output (input_hashes plan)
+      val creates = List.exists (not o readable) paths
+      fun mark () =
+        mark_replaced_inputs plan (creates orelse List.exists (not o readable o #1) inputs)
+          (map #1 (List.filter hash_changed inputs))
+    in (install () handle e => (mark (); raise e)); mark () end)
+
+fun inputs_stand (plan as {input_states, ...} : t) node =
+  with_install_mutex plan (fn () => Array.sub(input_states, plan_node_id plan node) = Planned)
+
+fun replaced_inputs (plan as {input_states, selected_node_index, ...} : t) =
+  with_install_mutex plan (fn () =>
+    Vector.foldri (fn (id, node, nodes) => if Array.sub(input_states, id) = Replaced then node :: nodes else nodes)
+      [] selected_node_index)
 
 fun extra_input_lines_key [] = NONE
   | extra_input_lines_key lines =
@@ -1653,10 +1737,8 @@ fun action_extra_input_lines plan node =
 
 fun keyed_project_dep name input_key = name ^ "@" ^ input_key
 
-fun action_parts_with plan config_lines_for_node toolchain_key keys node =
+fun action_parts_from inputs plan config_lines_for_node toolchain_key keys node =
   let
-    val inputs = extra_input_lines plan node
-    val _ = remember_extra_inputs_key plan node inputs
     fun project_dep {key, name} =
       case Binarymap.peek (keys, key) of
           SOME input_key => keyed_project_dep name input_key
@@ -1666,8 +1748,8 @@ fun action_parts_with plan config_lines_for_node toolchain_key keys node =
     {parts = parts, text = action_text_of parts (source_hash_of (analysis_state plan) node)}
   end
 
-fun action_text_with plan config_lines_for_node toolchain_key keys node =
-  #text (action_parts_with plan config_lines_for_node toolchain_key keys node)
+fun action_parts_with plan config_lines_for_node toolchain_key keys node =
+  action_parts_from (action_extra_input_lines plan node) plan config_lines_for_node toolchain_key keys node
 
 (* Name project dependencies without their keys so cutoff can compare a node apart from its dependencies. *)
 fun self_key template extra source_hash =
@@ -1695,7 +1777,10 @@ fun input_key_with (plan as {known_input_keys, extra_inputs_key_cache, ...} : t)
     val config_lines = config_lines_for_node node
     val dep_keys = map (lookup_key keys) (direct_project_deps plan node)
     fun fresh () =
-      let val input_key = hash_text (action_text_with plan config_lines_for_node toolchain_key keys node)
+      let
+        val inputs = extra_input_lines plan node
+        val _ = remember_extra_inputs_key plan node inputs
+        val input_key = hash_text (#text (action_parts_from inputs plan config_lines_for_node toolchain_key keys node))
       in
         Array.update(known_input_keys, id,
           SOME {toolchain_key = toolchain_key, config_lines = config_lines, dep_keys = dep_keys,
@@ -1722,17 +1807,16 @@ fun known_input_key (plan as {known_input_keys, ...} : t) node =
 fun remember_input_key (plan as {known_input_keys, ...} : t) node known =
   Array.update(known_input_keys, plan_node_id plan node, SOME known)
 
-fun compute_input_keys_with plan config_lines_for_node toolchain_key =
-  List.foldl
-    (fn (node, keys) => add_input_key_with plan config_lines_for_node toolchain_key (node, keys))
-    (Binarymap.mkDict String.compare) (selected_nodes plan)
-
-fun input_keys_with plan config_lines_for_node toolchain_key =
-  HolbuildToolchain.time_phase "build.keys"
-    (fn () => compute_input_keys_with plan config_lines_for_node toolchain_key)
+fun keys_of_nodes config_lines_for_node toolchain_key plan nodes =
+  HolbuildToolchain.time_phase "build.keys" (fn () =>
+    List.foldl (add_input_key_with plan config_lines_for_node toolchain_key)
+      (Binarymap.mkDict String.compare) nodes)
 
 fun input_keys config_lines_for_node toolchain_key plan =
-  input_keys_with plan config_lines_for_node toolchain_key
+  keys_of_nodes config_lines_for_node toolchain_key plan (selected_nodes plan)
+
+fun closure_input_keys config_lines_for_node toolchain_key plan nodes =
+  keys_of_nodes config_lines_for_node toolchain_key plan (selected_closure plan nodes)
 
 fun input_key_for keys node = lookup_key keys node
 

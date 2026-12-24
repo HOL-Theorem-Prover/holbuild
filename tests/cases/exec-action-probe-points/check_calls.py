@@ -211,6 +211,25 @@ def check_local_replay(binary: str, root: Path, locations: tuple[str, ...], pari
     handle, = (line for line in build().splitlines() if line.startswith("holbuild probe-point\t"))
     first = local_selector(record, locations[0])
     assert call(first, b"completed") == [parity[0]]
+    producer = root / "produce.sml"
+    producer.write_text(
+        'val dir = valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR");\n'
+        'val out = TextIO.openOut (OS.Path.concat (dir, "data"));\n'
+        'val _ = (TextIO.output (out, "payload"); TextIO.closeOut out);\n'
+    )
+    produced = subprocess.run(
+        [binary, "run-action", "--outputs-dir", root / "local-produced",
+         "--script", producer, "--output", "data", "hol:bool"],
+        cwd=project, env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert produced.returncode == 0, produced.stdout + produced.stderr
+    _, producer_key, status = produced.stdout.split()
+    assert status == "done", produced.stdout
+    assert not call(f"producer-data={producer_key} unknown input\n{first}", b"failed no cached producer output ")
+    missing = sha256(b"absent input").hexdigest()
+    assert not call(f"data={missing} input\n{first}", b"failed the cache has no blob ")
+    (cache / "blobs" / sha256(b"payload").hexdigest()).unlink()
+    assert not call(f"producer-data={producer_key} data input\n{first}", b"failed the cache has no blob ")
     assert call(handle_selector(handle), b"completed") == [parity[1]]
     assert call(local_selector(record, locations[1]), b"completed") == [b"T*"]
     assert call(local_selector(record, locations[2]), b"completed") == ["T ∧ T*".encode()]
@@ -531,6 +550,25 @@ def main(
         check_waiting_reservation(root, worker_args,
                                   lambda: check_default_timing(worker, lambda: call(pins, point, "find"), tactic))
         assert generation.is_file()
+        # The coordinator dispatches the producer's compiled module as a digest.
+        (cache / "blobs" / module).unlink()
+        forbidden = root / "cache-control" / f"cas-get-status-{module}"
+        forbidden.write_text("403")
+        try:
+            call(pins, point, "find")
+            assert worker.outcome == "unavailable" and not worker.frames, worker.detail
+            assert worker.detail is not None and module in worker.detail, worker.detail
+        finally:
+            forbidden.unlink()
+        module_path = remote / "cas" / module
+        module_bytes = module_path.read_bytes()
+        module_path.write_bytes(b"bad bytes")
+        try:
+            call(pins, point, "find")
+            assert worker.outcome == "unavailable" and not worker.frames, worker.detail
+            assert worker.detail is not None and module in worker.detail, worker.detail
+        finally:
+            module_path.write_bytes(module_bytes)
         check_input_cache(cache, remote, data, worker, tactic, lambda arguments: call(pins, point, arguments))
         check_large_input_copy(cache, remote, worker, tactic,
                                lambda digest: call(pins, point, "write-large-input", input_sha=digest))

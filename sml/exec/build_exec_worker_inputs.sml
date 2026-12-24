@@ -600,6 +600,45 @@ fun fetch_spec_text_using fetch {hash, dst} =
 fun fetch_spec_text_from remote = fetch_spec_text_using (fetch_spec_blob_from remote)
 
 fun fetch_spec_blob remote = fetch_spec_blob_from (SOME remote)
+
+fun stage_run_inputs check remote fetch inputs =
+  let
+    fun group ((HolbuildRunInputs.Blob hash, dst), (blobs, groups)) =
+          ({hash = hash, dst = dst} :: blobs, groups)
+      | group ((HolbuildRunInputs.Output {key, name}, dst), (blobs, groups)) =
+          let val members = Option.getOpt (Binarymap.peek (groups, key), [])
+          in (blobs, Binarymap.insert (groups, key, (name, dst) :: members)) end
+    val (blobs, groups) = List.foldr group ([], Binarymap.mkDict String.compare) inputs
+    fun producer (key, members) =
+      let
+        fun stage outputs =
+          let
+            fun place (name, dst) =
+              case List.find (fn (output, _) => output = name) outputs of
+                  SOME (_, hash) =>
+                    (fetch {hash = hash, dst = dst}
+                     handle ActionFailed (InternalFailure, msg) => raise HolbuildRemoteCache.Unavailable msg)
+                | NONE => raise HolbuildRunInputs.Error ("no cached producer output " ^ key ^ ":" ^ name)
+          in List.app place members end
+        (* A call can stage an output as a hard link into the cache. *)
+        fun unlink (_, dst) =
+          OS.FileSys.remove dst handle e as OS.SysErr (_, code) =>
+            if code = SOME Posix.Error.noent then () else raise e
+        fun try_outputs outputs =
+          (stage outputs; SOME ())
+          handle ActionFailed (InputMissing _, _) => (List.app unlink members; NONE)
+      in
+        stage (HolbuildRunInputs.resolve_outputs check remote key)
+        handle e as ActionFailed (InputMissing _, _) =>
+          (List.app unlink members;
+           case HolbuildRunInputs.find_outputs check remote key try_outputs of
+               SOME () => ()
+             | NONE => raise e)
+      end
+  in
+    Scheduling.transfer_all (fn stage => stage ())
+      (map (fn blob => fn () => fetch blob) blobs @ map (fn group => fn () => producer group) (Binarymap.listItems groups))
+  end
 fun fetch_spec_text remote = fetch_spec_text_from (SOME remote)
 
 (* Restores a theory the action depends on, or the action's own entry, into
@@ -1566,13 +1605,6 @@ fun resident_differs_only_in_dat remote root (spec : action_spec) mine resident 
              ("could not verify remote cache entry " ^ #input_key spec ^ ": " ^ msg)
        | _ => false
 
-(* Whether the remote cache lost a blob ENTRY names, so that no build can
-   restore it.  It GETs each blob, since a node can answer HEAD for one its
-   store lost, which is how remote_entry_satisfies took the entry for a hit. *)
-fun remote_entry_lost_blob remote entry =
-  not (List.all (fn sha => HolbuildRemoteCache.required (fn () => HolbuildRemoteCache.blob_served remote sha))
-                (HolbuildCacheTransfer.unique_blobs entry))
-
 fun local_entry_manifest key =
   case HolbuildCache.get_action (Cache.cache_root ()) key of
       SOME text => text
@@ -1637,15 +1669,15 @@ fun publish_action_entry remote root (spec : action_spec) =
       end
     fun publish_resident resident =
       if Manifest.retired_theory_manifest key resident orelse matches resident then publish (SOME resident)
-      else if remote_entry_lost_blob remote resident then
+      else if HolbuildRemoteCache.action_lost_blob remote resident then
         let
           fun lost_blob text =
-            remote_entry_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
+            HolbuildRemoteCache.action_lost_blob remote text handle HolbuildRemoteCache.Unavailable _ => false
           val _ = Base.warn ("replacing remote cache entry " ^ key ^ ": the cache no longer holds all of its blobs")
         in
           case repair_and_read lost_blob of
               observed as SOME text =>
-                if remote_entry_lost_blob remote text then
+                if HolbuildRemoteCache.action_lost_blob remote text then
                   raise HolbuildRemoteCache.Unavailable
                     ("could not replace remote cache entry " ^ key ^ ", whose blobs the cache lost")
                 else publish observed

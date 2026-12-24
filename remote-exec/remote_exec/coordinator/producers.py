@@ -271,7 +271,7 @@ class RunProducers:
         missing = False
         for node in ranked_nodes(self._nodes, ac_key):
             try:
-                response = await self._cache.get(f"{node}/ac/{ac_key}")
+                response = await self._cache.get(f"{node}/ac/{ac_key}", headers={"Cache-Control": "no-cache"})
             except httpx.HTTPError:
                 failed = True
                 continue

@@ -129,6 +129,117 @@ fun check_manifest_journal () =
     let val token = valOf (token_at generation)
     in remove Drop; expect_gap token end
   end
+
+fun check_detached_run_stage () =
+  let
+    val cache = Backend.filesystem (join (tmp, "detached-cache"))
+    val source = join (tmp, "large-run-output")
+    val _ = write_text source (CharVector.tabulate (16 * 1024 * 1024, fn _ => #"x"))
+    val hash = HolbuildHash.file_sha256 source
+    val _ = assert "could not seed the large run output"
+      (Backend.publish_blob cache {hash = hash, src = source} = Published)
+    val stage = join (tmp, "run.fetch")
+    val output = join (stage, "output")
+    val _ = OS.FileSys.mkDir stage
+    val _ = OS.FileSys.rmDir stage
+  in
+    (* The interrupt handler removed the stage before the local hit started copying. *)
+    let val result = Backend.fetch_blob_in_directory cache {hash = hash, dst = output}
+    in
+      assert "large local cache hit recreated a detached run stage" (not (HolbuildFileUtil.path_exists stage));
+      assert "detached run stage accepted a local cache hit" (result <> Hit)
+    end
+  end
+
+fun check_run_replacement () =
+  let
+    val cache = Backend.filesystem (join (tmp, "run-cache"))
+    val key = HolbuildHash.string_sha256 "run action"
+    val source = join (tmp, "run-output")
+    fun output bytes =
+      let
+        val _ = write_text source bytes
+        val hash = HolbuildHash.string_sha256 bytes
+        val _ = assert "could not seed the run output" (Backend.publish_blob cache {hash = hash, src = source} = Published)
+        val text = HolbuildTheoryCacheManifest.run_manifest_text
+          {input_key = key, parent = NONE, outputs = [("output", hash)]}
+      in (hash, {key = key, text = text}) end
+    val (old_hash, old) = output "first result"
+    val (_, fresh) = output "second result"
+    fun publish check entry = Backend.put_run_action check cache entry
+    fun expect_conflict entry =
+      case publish (fn () => fail "conflict attempted publication") entry of
+          Conflict _ => ()
+        | _ => fail "accepted a different complete run"
+    exception Cancel
+    fun cancel_under_lock () =
+      let
+        val path = Backend.action_lock cache key
+        val excluded =
+          case Posix.Process.fork () of
+              NONE => Posix.Process.exit
+                (if isSome (HolbuildFileLock.try_acquire_removable {path = path}) then 0w1 else 0w0)
+            | SOME pid => #2 (Posix.Process.waitpid (Posix.Process.W_CHILD pid, [])) = Posix.Process.W_EXITED
+      in
+        assert "eviction could acquire the run's publication lock" excluded;
+        raise Cancel
+      end
+  in
+    assert "could not seed a run" (publish (fn () => ()) old = Published);
+    expect_conflict fresh;
+    let val blob = Backend.blob_path cache old_hash
+    in
+      OS.FileSys.remove blob;
+      OS.FileSys.mkDir blob;
+      expect_conflict fresh;
+      assert "unreadable blob allowed replacement" (Backend.get_action cache key = SOME (#text old));
+      OS.FileSys.rmDir blob
+    end;
+    ((ignore (publish cancel_under_lock fresh); fail "cancelled run was published") handle Cancel => ());
+    assert "cancel replaced the dangling run" (Backend.get_action cache key = SOME (#text old));
+    assert "cancel left a staged manifest"
+      (HolbuildFileUtil.directory_names (OS.Path.dir (Backend.action_manifest cache key)) = ["manifest"]);
+    assert "could not repair the dangling run" (publish (fn () => ()) fresh = Published);
+    expect_conflict old;
+    assert "repair did not publish the new run" (Backend.get_action cache key = SOME (#text fresh))
+  end
+
+fun check_local_producer_retry () =
+  let
+    val cache = join (tmp, "producer-cache")
+    val _ = HolbuildCacheConfig.set_cache_root cache
+    val key = HolbuildHash.string_sha256 "local producer"
+    val source = join (tmp, "producer-source")
+    fun blob text =
+      let
+        val hash = HolbuildHash.string_sha256 text
+        val _ = write_text source text
+        val _ = assert "could not seed producer output" (HolbuildCache.publish_blob cache {hash = hash, src = source} = Published)
+      in hash end
+    val old_a = blob "old first"
+    val old_b = blob "old second"
+    val new_a = blob "new first"
+    val new_b = blob "new second"
+    fun publish a b =
+      HolbuildCache.put_run_action (fn () => ()) cache
+        {key = key, text = HolbuildTheoryCacheManifest.run_manifest_text
+           {input_key = key, parent = NONE, outputs = [("first", a), ("second", b)]}}
+    val a = join (tmp, "first")
+    val b = join (tmp, "second")
+    fun fetch (request as {hash, dst}) =
+      (if hash = old_b then
+         (assert "first member was not staged" (HolbuildFileUtil.read_text a = "old first");
+          OS.FileSys.remove (HolbuildCache.blob_path cache old_b);
+          assert "could not repair producer" (publish new_a new_b = Published))
+       else ();
+       HolbuildBuildExecWorkerInputs.fetch_spec_blob_from NONE request)
+    fun output name = HolbuildRunInputs.Output {key = key, name = name}
+  in
+    assert "could not seed producer" (publish old_a old_b = Published);
+    HolbuildBuildExecWorkerInputs.stage_run_inputs (fn () => ()) NONE fetch [(output "first", a), (output "second", b)];
+    assert "producer group was not restaged"
+      (HolbuildFileUtil.read_text a = "new first" andalso HolbuildFileUtil.read_text b = "new second")
+  end
 end
 
 local
@@ -462,6 +573,9 @@ val _ = case HolbuildFSCacheBackend.put_action cache HolbuildCacheBackend.PutIfA
 val _ = resident_is weak;
 in
   check_manifest_journal ();
+  check_run_replacement ();
+  check_detached_run_stage ();
+  check_local_producer_retry ();
   print "filesystem cache backend tests passed\n"
 end) handle e => fail (General.exnMessage e);
 SML

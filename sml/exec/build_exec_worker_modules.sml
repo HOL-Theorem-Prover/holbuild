@@ -1183,6 +1183,7 @@ fun stored_module_keys tc missing =
 (* Writes the modules a load LIST names (module_key_inventory) that the
    store lacks; the store's files for them, each as its key and path. *)
 fun write_listed_modules list root tc =
+  (HolbuildProofRuntimeModule.write_if_missing tc (Time.+ (Time.now (), module_writer_budget));
   if Shared.module_writer_supported tc then
     let
       fun theory line =
@@ -1195,7 +1196,7 @@ fun write_listed_modules list root tc =
       val keys = module_remote_keys root tc (missing_modules stored (#expected cone))
       val _ = write_missing_modules NONE root tc cone (Time.+ (Time.now (), module_writer_budget))
     in stored_module_keys tc keys end
-  else []
+  else [])
 
 fun fill_module_store_before_child {root, tc, wanted} =
   case HolbuildRemoteCacheConfig.url () of

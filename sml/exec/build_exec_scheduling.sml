@@ -191,10 +191,16 @@ fun build_speculative {check, observe_child, current_log_dir, make_action} optio
         val generated_metadata =
           LocalBuild.with_outline_watch stage (fn () => on_outline stage)
             (fn () =>
-                LocalBuild.run_theory_action_checkpoints check (fn () => ()) observe_child NONE NONE NONE
-                  (SOME {log_dir = log_dir, time_steps = isSome current_log_dir}) false policy tc root (#root project) checkpoint_root base_context NONE
-                  action {original_source = source_text, script_source = deferred, completion_checkout = NONE}
-                  (LocalBuild.action_checkpoints tc policy checkpoint_root action deferred))
+                LocalBuild.run_theory_action_checkpoints
+                  {action = action, tc = tc, root = root, checkout = #root project, checkpoint_root = checkpoint_root,
+                   base_context = base_context, cache_allowed = false,
+                   speculative_log = SOME {log_dir = log_dir, time_steps = isSome current_log_dir},
+                   sources = {original_source = source_text, script_source = deferred, completion_checkout = NONE},
+                   checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action deferred}
+                  {check_cancelled = check, inputs_stand = #inputs_stand TheoryActions.no_hooks,
+                   retrying = #retrying TheoryActions.no_hooks, observe_child = observe_child,
+                   observe_checked = NONE, on_verdict = NONE}
+                  {resume = NONE, policy = policy, early_failure = NONE})
         val _ =
           if Checkpoints.path_exists (Base.stage_finalized_marker stage) then ()
           else raise Base.Error (Base.logical_name node ^ ": the pipelined build ended before its deferred proofs were finalized")
@@ -325,7 +331,7 @@ fun create_schedule is_settled dat_hash_cache status (options : ProofSetup.build
   let
     val root = Base.project_artifact_root project
     val pipelining = LocalBuild.pipeline_enabled options
-    val context_tactics = pipelining andalso LocalBuild.has_context_tactics tc
+    val context_tactics = pipelining andalso HolbuildToolchain.has_context_tactics tc
     val key_index = HolbuildBuildPlan.build_key_index (Vector.foldr op:: [] nodes)
     fun node_id node = HolbuildBuildPlan.indexed_key_id key_index (HolbuildBuildPlan.key node)
     fun node id = Vector.sub (nodes, id)
@@ -334,7 +340,8 @@ fun create_schedule is_settled dat_hash_cache status (options : ProofSetup.build
       ref (Binaryset.addList (Binaryset.empty String.compare, if pipelining then LocalBuild.read_outline_skips root else []))
     fun may_pipeline id =
       context_tactics andalso #kind (HolbuildBuildPlan.source_of (node id)) = HolbuildSourceIndex.TheoryScript andalso
-      not (is_settled (node id)) andalso LocalBuild.pipelinable options project plan (node id) andalso
+      not (is_settled (node id)) andalso HolbuildBuildPlan.inputs_stand plan (node id) andalso
+      LocalBuild.pipelinable options project plan (node id) andalso
       not (Binaryset.member (!outline_skips, input_key id))
     (* Before parents finish, the scheduler probes with private hashes so it never
        memoizes digests of outputs that another worker might replace. *)
@@ -482,9 +489,10 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
         val {view, load, clean} =
           if null late then {view = outlines, load = NONE, clean = fn () => ()} else load_ahead run outlines late
         fun build () =
+          (if #use_cache options then LocalBuild.write_proof_runtime_module tc else ();
           build_speculative {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE,
                              make_action = TheoryActions.theory_action} options tc project
-            base_context plan keys toolchain_key run_dir view (Int.toString gen) (publish_theory_outline run) load (node id)
+            base_context plan keys toolchain_key run_dir view (Int.toString gen) (publish_theory_outline run) load (node id))
         val outcome =
           (if not (is_cold id) then Schedule.NotCold
            else
@@ -936,7 +944,8 @@ fun settle_deferred (settled : settled option) (options : ProofSetup.build_optio
       let val key = HolbuildBuildPlan.key node
       in
         if not (Binaryset.member (needed, key)) orelse is_checked node then false
-        else if List.exists (fn dep => Binaryset.member (!unsettled, HolbuildBuildPlan.key dep))
+        else if not (HolbuildBuildPlan.inputs_stand plan node) orelse
+                List.exists (fn dep => Binaryset.member (!unsettled, HolbuildBuildPlan.key dep))
                   (HolbuildBuildPlan.direct_project_deps plan node) then
           (unsettled := Binaryset.add (!unsettled, key); false)
         else

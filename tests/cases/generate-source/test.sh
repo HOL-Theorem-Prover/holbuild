@@ -49,6 +49,9 @@ count = Path(sys.argv[3])
 out.parent.mkdir(parents=True, exist_ok=True)
 out.write_text(src.read_text())
 count.write_text(count.read_text() + "x" if count.exists() else "x")
+oom_score = Path("/proc/self/oom_score_adj")
+if oom_score.is_file():
+    count.with_suffix(".oom-score").write_text(oom_score.read_text())
 PY
 cat > "$project/scripts/gen_theory.py" <<'PY'
 from pathlib import Path
@@ -106,6 +109,9 @@ require_file "$project/.holbuild/obj/gen/GTheory.dat"
 require_grep "generated spec: first" "$project/gen/GScript.sml"
 [[ "$(wc -c < "$project/data/copy.count" | tr -d ' ')" = "1" ]] || { echo "copy generator did not run once" >&2; exit 1; }
 [[ "$(wc -c < "$project/data/theory.count" | tr -d ' ')" = "1" ]] || { echo "theory generator did not run once" >&2; exit 1; }
+if [[ -r /proc/self/oom_score_adj ]]; then
+  cmp /proc/self/oom_score_adj "$project/data/copy.oom-score"
+fi
 
 second_log=$tmpdir/second.log
 (cd "$project" && "$HOLBUILD_BIN" --verbose build GTheory) > "$second_log"

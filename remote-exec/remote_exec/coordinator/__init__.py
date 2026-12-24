@@ -473,6 +473,9 @@ class _BuildChoice:
     only_held: bool
 
 
+_CheckHosts = Callable[[str, bool, str | None, str | None], frozenset[str]]
+
+
 @dataclass
 class _BuildScan:
     ranking: Ranking
@@ -480,6 +483,7 @@ class _BuildScan:
     now: datetime
     kept: Callable[[str], set[str]]
     check_enabled: bool
+    check_hosts: _CheckHosts
     preferred: RankEntry | None
     hint: Hint | None
     hint_priority: int | None
@@ -1731,7 +1735,10 @@ class Coordinator:
         )
         now = self.clock()
         check = row.check
-        route = self._usable_check(check, ctx, now) if check is not None and self.hosts.host_bases else None
+        check_hosts = self._check_hosts_by_tier(now)
+        route = (
+            self._usable_check(check, ctx, now, check_hosts) if check is not None and self.hosts.host_bases else None
+        )
         if not self._lease_allowed(row, ctx, reading, route):
             return None
         key = theory_key(row.theory, row.checkout)
@@ -1744,7 +1751,7 @@ class Coordinator:
             if not admission.allowed:
                 return None
             room = admission.observation
-        self._note_grant(ctx.observation, token, check, route, now)
+        self._note_grant(ctx.observation, token, check, route, now, check_hosts)
         update = records.lease_action(row.batch_id, row.input_key, ctx.worker, ahead=bool(ahead_parents))
         try:
             row_state = records.ActionGrant.model_validate((await conn.execute(update)).mappings().one())
@@ -1780,11 +1787,14 @@ class Coordinator:
         check: ReadyCheck | None,
         route: CheckRouting | None,
         now: datetime,
+        check_hosts: _CheckHosts,
     ) -> None:
         if observation is not None:
             observation.token = token
             observation.held_check = (
-                check is not None and route is not None and bool(self._route_check(check, now).hosts)
+                check is not None
+                and route is not None
+                and bool(self._route_check(check, now, check_hosts=check_hosts).hosts)
             )
 
     def _lease_allowed(
@@ -2188,38 +2198,97 @@ class Coordinator:
                 )
         return None
 
-    def _route_check(self, check: ReadyCheck, now: datetime, *, include_pending: bool = False) -> CheckRouting:
+    def _route_check(
+        self,
+        check: ReadyCheck,
+        now: datetime,
+        *,
+        include_pending: bool = False,
+        check_hosts: _CheckHosts | None = None,
+    ) -> CheckRouting:
         saver = self.locality_index.last_host.get(check.theory)
         loop = asyncio.get_running_loop()
         return self.holds.route_check(
             check,
             self.hosts,
             saver,
-            lambda: self._first_check_hosts(check.tier, now),
+            lambda refusing_host: (check_hosts or self._check_hosts_by_tier(now))(
+                check.tier,
+                include_pending,
+                refusing_host,
+                saver,
+            ),
             now,
             loop.time(),
             deps=self.locality_index.deps_key(check.theory),
             include_pending=include_pending,
         )
 
-    def _first_check_hosts(self, tier: str, now: datetime) -> frozenset[str]:
-        kept = self._kept_hosts(1, tier, include_full_check_hosts=True)
+    def _check_hosts_by_tier(self, now: datetime) -> _CheckHosts:
+        @functools.cache
+        def kept(tier: str) -> set[str]:
+            return self._kept_hosts(1, tier)
+
+        @functools.cache
+        def eligible(tier: str, include_pending: bool) -> tuple[str, ...]:
+            return self._first_check_hosts(tier, now, kept, include_pending=include_pending)
+
+        @functools.cache
+        def preferred(tier: str, include_pending: bool, refusing_host: str | None) -> frozenset[str]:
+            hosts = eligible(tier, include_pending)
+            if refusing_host is not None:
+                hosts = tuple(host for host in hosts if host != refusing_host)
+            return frozenset(hosts[: (len(hosts) + 1) // 2])
+
+        def with_saver(
+            tier: str,
+            include_pending: bool,
+            refusing_host: str | None,
+            saver: str | None,
+        ) -> frozenset[str]:
+            hosts = preferred(tier, include_pending, refusing_host)
+            if (
+                hosts
+                and saver is not None
+                and saver not in hosts
+                and saver != refusing_host
+                and self.hosts.quarantine(saver, self.clock) is None
+                and not self.hosts.memory_short(saver, self.clock)
+                and self.hosts.has_memory_reading(saver, now)
+                and self.hosts.has_idle_ordinary_worker(saver, tier, now, include_pending=include_pending)
+                and saver in kept(tier)
+            ):
+                return hosts | {saver}
+            return hosts
+
+        return with_saver
+
+    def _first_check_hosts(
+        self,
+        tier: str,
+        now: datetime,
+        kept: Callable[[str], set[str]],
+        *,
+        include_pending: bool,
+    ) -> tuple[str, ...]:
         hosts = sorted(
             self._waiter_rank(["high"], host, self.hosts.reports[host].report.rank)
-            for host in kept & self.hosts.host_bases.keys() & self.hosts.reports.keys()
-            if not self.hosts.memory_short(host, self.clock) and self.hosts.first_check_workers_present(host, tier, now)
+            for host in kept(tier) & self.hosts.host_bases.keys() & self.hosts.reports.keys()
+            if not self.hosts.memory_short(host, self.clock)
+            and self.hosts.first_check_workers_present(host, tier, now, include_pending=include_pending)
         )
-        return frozenset(rank.host_id for rank in hosts[: (len(hosts) + 1) // 2])
+        return tuple(rank.host_id for rank in hosts)
 
     def _usable_check(
         self,
         check: ReadyCheck,
         ctx: ClaimCtx,
         now: datetime,
+        check_hosts: _CheckHosts | None = None,
     ) -> CheckRouting | None:
         if not self.holds.after_last_grant(check):
             return None
-        route = self._route_check(check, now, include_pending=True)
+        route = self._route_check(check, now, include_pending=True, check_hosts=check_hosts)
         if ctx.kind != "check" or ctx.host_id is None:
             return route
         if self.hosts.draining(ctx.host_id, ctx.worker):
@@ -2235,7 +2304,13 @@ class Coordinator:
             return replace(route, unavailable=unavailable)
         return route
 
-    def _check_preference(self, ranking: Ranking, ctx: ClaimCtx, now: datetime) -> RankEntry | None:
+    def _check_preference(
+        self,
+        ranking: Ranking,
+        ctx: ClaimCtx,
+        now: datetime,
+        check_hosts: _CheckHosts,
+    ) -> RankEntry | None:
         if not self.hosts.host_bases or not ranking.checks:
             return None
         preferred: list[RankEntry] = []
@@ -2245,7 +2320,7 @@ class Coordinator:
                 continue
             if ctx.kind == "check" and self.locality_index.last_host.get(check.theory) != ctx.host_id:
                 continue
-            route = self._usable_check(check, ctx, now)
+            route = self._usable_check(check, ctx, now, check_hosts)
             if (
                 route is not None
                 and route.offers(ctx.host_id, ctx.kind)
@@ -2265,12 +2340,13 @@ class Coordinator:
         ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
         now = self.clock()
         check_enabled = bool(self.hosts.host_bases)
+        check_hosts = self._check_hosts_by_tier(now)
 
         def kept_lines(tier: str) -> set[str]:
             ready = sum(
                 (tier != "high" or entry.tier == "high")
                 and entry.key not in ranking.exhausted
-                and (not check_enabled or self._rank_reaches_fleet(ranking, entry, now))
+                and (not check_enabled or self._rank_reaches_fleet(ranking, entry, now, check_hosts))
                 for entry in ranking.heap
             )
             return self._kept_hosts(ready + 1, tier)
@@ -2282,7 +2358,8 @@ class Coordinator:
             now,
             kept,
             check_enabled,
-            self._check_preference(ranking, ctx, now),
+            check_hosts,
+            self._check_preference(ranking, ctx, now, check_hosts),
             ctx.hint,
             None if ctx.hint is None else next((e.neg_priority for e in ranking.heap if e.key == ctx.hint[:2]), None),
             bool(ctx.held_tiers),
@@ -2304,10 +2381,11 @@ class Coordinator:
                 return _BuildAttempt(row=claimed)
             ranking.forget_granted_heads(self.recent_build_grants, self.build_grant_sequence)
             now = scan.now = self.clock()
+            check_hosts = scan.check_hosts = self._check_hosts_by_tier(now)
             kept.cache_clear()
             competitor_kept.cache_clear()
             if ctx.kind == "check":
-                scan.preferred = self._check_preference(ranking, ctx, now)
+                scan.preferred = self._check_preference(ranking, ctx, now, check_hosts)
 
     def _choose_build(
         self,
@@ -2342,7 +2420,7 @@ class Coordinator:
             hinted, tried_hint = self._hint_build(scan, entry)
             fits = tried_hint and self._held_here(ranking, (hinted or entry).key, ctx.host_id, scan.kept)
         else:
-            route = self._usable_check(check, ctx, scan.now)
+            route = self._usable_check(check, ctx, scan.now, scan.check_hosts)
             if route is None:
                 ranking.exhausted.add(entry.key)
                 return None
@@ -2756,10 +2834,11 @@ class Coordinator:
         if host_id is None:
             return frozenset()
         now = self.clock()
+        check_hosts = self._check_hosts_by_tier(now)
         check_tiers = {
             check.tier
             for check in self.holds.checks.values()
-            if check.tier in tiers and self._route_check(check, now).ordinary_bypass(host_id)
+            if check.tier in tiers and self._route_check(check, now, check_hosts=check_hosts).ordinary_bypass(host_id)
         }
         if not self.settings.locality or not self.locality_index.host_keys.get(host_id):
             return frozenset(check_tiers)
@@ -3087,7 +3166,6 @@ class Coordinator:
         tier: str = "standard",
         *,
         ahead: bool = False,
-        include_full_check_hosts: bool = False,
     ) -> set[str]:
         """Pack enough hosts for the tier's live leases and ready work, leaving other burst hosts to drain.
 
@@ -3110,9 +3188,7 @@ class Coordinator:
             self._burst_ranks(now),
         )
         hosts = [
-            capacity
-            for host in self.hosts.workers
-            if (capacity := self._packing_capacity(host, packing, include_full_check_hosts)) is not None
+            capacity for host in self.hosts.workers if (capacity := self._packing_capacity(host, packing)) is not None
         ]
         if burst_only:
             demand = self.ready_high if tier == "high" else self.ready_builds
@@ -3148,9 +3224,7 @@ class Coordinator:
             and self._waiter_available(w, full)
         )
 
-    def _packing_capacity(
-        self, host: str, packing: _HostPacking, include_full_check_hosts: bool
-    ) -> _HostCapacity | None:
+    def _packing_capacity(self, host: str, packing: _HostPacking) -> _HostCapacity | None:
         fresh = [
             "high" in sighting.tiers
             for _, sighting in self.hosts.ordinary_workers(host)
@@ -3163,7 +3237,7 @@ class Coordinator:
         report = observation.report if observation is not None else None
         rank = packing.ranks.get(host, 0 if report is None else report.rank)
         slots = self._packing_slots(host, packing, report)
-        if not slots and not (include_full_check_hosts and host in packing.full):
+        if not slots:
             return None
         # Fuller burst hosts first, so a partly drained one lies beyond the line and empties.
         burst = all(fresh)
@@ -3316,9 +3390,17 @@ class Coordinator:
             for key in stale:
                 self.rankings.pop(key, None)
 
-    def _rank_reaches_fleet(self, ranking: Ranking, entry: RankEntry, now: datetime) -> bool:
+    def _rank_reaches_fleet(
+        self,
+        ranking: Ranking,
+        entry: RankEntry,
+        now: datetime,
+        check_hosts: _CheckHosts,
+    ) -> bool:
         check = ranking.checks.get(entry.key)
-        return check is None or (self.holds.after_last_grant(check) and not self._route_check(check, now).hosts)
+        return check is None or (
+            self.holds.after_last_grant(check) and not self._route_check(check, now, check_hosts=check_hosts).hosts
+        )
 
     def _waiter_available(self, waiter: ClaimWaiter, full: set[str]) -> bool:
         host = waiter.rank.host_id
@@ -3367,9 +3449,10 @@ class Coordinator:
         *,
         changed_only: bool = False,
         new_ready: bool = False,
+        check_hosts: _CheckHosts | None = None,
     ) -> bool:
         now = self.clock()
-        route = self._route_check(check, now)
+        route = self._route_check(check, now, check_hosts=check_hosts)
         previous = self.check_routes.get(check.key)
         if changed_only and route == previous:
             return False
@@ -3399,6 +3482,8 @@ class Coordinator:
         # A saver can still be reading its ranking when the offer arrives.
         if (saver := route.saver) is not None and route.offers(saver, "check"):
             self.check_ready[saver] += 1
+        if not self.claim_waiters:
+            return False
         waiters = (
             w
             for w in self.claim_waiters
@@ -3408,7 +3493,9 @@ class Coordinator:
             and (not saver_only or (w.kind == "check" and w.rank.host_id == route.saver))
             and self._waiter_has_room(w, now)
         )
-        kept = self._kept_hosts(int(not route.hosts), check.tier)
+        kept: set[str] = (
+            set() if route.ordinary_hold or saver_only else self._kept_hosts(int(not route.hosts), check.tier)
+        )
         chosen = min(
             (
                 w
@@ -3425,8 +3512,11 @@ class Coordinator:
         return True
 
     def _refresh_check_wakes(self) -> None:
+        if not self.holds.checks:
+            return
+        check_hosts = self._check_hosts_by_tier(self.clock())
         for check in self.holds.checks.values():
-            self._wake_check(check, changed_only=True)
+            self._wake_check(check, changed_only=True, check_hosts=check_hosts)
 
     def _wake_ready(self, batch_id: UUID, row: records.ReadyAction, ready: int) -> None:
         theory = theory_key(row.theory, row.checkout)
@@ -3668,14 +3758,16 @@ class Coordinator:
         }
         if not waiting:
             return
-        now = asyncio.get_running_loop().time()
+        tick = asyncio.get_running_loop().time()
+        now = self.clock()
+        check_hosts = self._check_hosts_by_tier(now)
         left = [
             e
             for e in ranking.heap
             if e.tier in waiting
             and e.key not in ranking.exhausted
-            and self.holds.builds.get(e.key, (0.0, now))[1] <= now
-            and (not self.hosts.host_bases or self._rank_reaches_fleet(ranking, e, self.clock()))
+            and self.holds.builds.get(e.key, (0.0, tick))[1] <= tick
+            and (not self.hosts.host_bases or self._rank_reaches_fleet(ranking, e, now, check_hosts))
         ]
         if left:
             self._wake_claim(min(left).tier, new_ready=False)
@@ -5239,8 +5331,11 @@ class Coordinator:
     async def _read_counts(self, conn: AsyncConnection, statement: sa.TextClause) -> _QueueRead:
         now = self.clock()
         tracked = self.holds.checks.copy()
+        check_hosts = self._check_hosts_by_tier(now)
         excluded = {
-            key for key, check in tracked.items() if self.hosts.host_bases and self._route_check(check, now).hosts
+            key
+            for key, check in tracked.items()
+            if self.hosts.host_bases and self._route_check(check, now, check_hosts=check_hosts).hosts
         }
         self.packing_sequence += 1
         read = _PackingRead(self.packing_sequence, tracked, excluded)
