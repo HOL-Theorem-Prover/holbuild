@@ -109,6 +109,8 @@ expect_unready() {
   local coordinator=(--remote-exec "$remote_url" --remote-only)
   expect_remote_only "$state-buildhol" 75 "$@" buildhol --remote-only
   expect_remote_only "$state-build" 75 "$@" build "${coordinator[@]}" TinyTheory
+  expect_remote_only "$state-plan" 75 "$@" build --dry-run --remote-only TinyTheory
+  expect_remote_only "$state-routed-plan" 75 "$@" build --dry-run "${coordinator[@]}" TinyTheory
   expect_remote_only "$state-check" 75 "$@" check "${coordinator[@]}" TinyTheory
   expect_remote_only "$state-run-action" 75 "$@" run-action "${coordinator[@]}" \
     --script TinyScript.sml --outputs-dir out --streams hol:bool
@@ -159,7 +161,7 @@ mv "$tmpdir/hidden-entry" "$entry"
   expect_toolchain_command restore-rejected 75 0 --remote-cache "$remote_url" buildhol --restore-only
   require_no_file "$entry"
   mv "$tmpdir/hidden-action" "${action_files[0]}"
-  expect_toolchain_command restore-present 0 1 --remote-cache "$remote_url" buildhol --restore-only
+  expect_toolchain_command restore-present 0 0 --remote-cache "$remote_url" buildhol --restore-only
   [[ $(< "$tmpdir/restore-present.out") == "$published_holdir" ]]
   mv "$entry/theory-toolchain" "$tmpdir/hidden-theory-toolchain"
   mv "${action_files[0]}" "$tmpdir/hidden-action"
@@ -170,7 +172,7 @@ mv "$tmpdir/hidden-entry" "$entry"
   mv "$tmpdir/hidden-theory-toolchain" "$entry/theory-toolchain"
 
   rm "$entry/hol-source.manifest.toml"
-  expect_toolchain_command restore-missing-manifest 0 1 --remote-cache "$remote_url" buildhol --restore-only
+  expect_toolchain_command restore-missing-manifest 0 0 --remote-cache "$remote_url" buildhol --restore-only
   expect_remote_only restore-now-ready 0 --remote-cache "$remote_url" buildhol --remote-only
   [[ $(wc -l < "$build_count") -eq 1 ]]
   [[ $(grep -c '^PUT ' "$request_log") -eq "$published_put_count" ]]
@@ -890,6 +892,10 @@ invalid_restore archive-blob-link 'archive contains archive-blob'
 invalid_restore missing-executable 'failed final validation'
 invalid_restore missing-holmake 'failed final validation'
 invalid_restore corrupt-heap 'failed final validation'
+expect_toolchain_command archive-corrupt-heap 75 1 \
+  --offline buildhol --restore-only --archive "$tmpdir/mutated-corrupt-heap.tar"
+require_grep 'failed final validation' "$tmpdir/archive-corrupt-heap.err"
+require_no_file "$entry"
 
 python3 "$tmpdir/mutate_archive.py" \
   "$original_archive" "$tmpdir/mutated-index.tar" "${action_files[0]}" "$remote_root/cas" corrupt-index
@@ -897,7 +903,7 @@ builds_before_replace=$(wc -l < "$build_count")
 mkdir -p "$(dirname "$entry")"
 mv "$tmpdir/restored-entry" "$entry"
 rm "$entry/theory-toolchain"
-expect_toolchain_command restore-rollback 75 1 --remote-cache "$remote_url" buildhol --restore-only
+expect_toolchain_command restore-rollback 75 0 --remote-cache "$remote_url" buildhol --restore-only
 require_grep 'restored HOL toolchain failed final validation' "$tmpdir/restore-rollback.err"
 require_file "$entry/build.ok"
 require_file "$heap"

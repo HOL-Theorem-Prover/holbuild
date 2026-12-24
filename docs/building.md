@@ -96,7 +96,7 @@ itself, use Holmake.
 
 `buildhol --restore-only` takes the toolchain from the cache or the
 [remote cache](caches.md#the-remote-cache), and fails with status 75 rather than
-build it.
+build it. It starts no HOL.
 
 Without a remote cache, a file can carry the toolchain to another machine:
 
@@ -166,7 +166,8 @@ checkpoints from the project, but not from the cache.
   writes no outputs for them. A target that is up to date passes without running,
   and what the targets depend on is built as usual. It doesn't notice a problem in
   exporting the theory.
-- `--dry-run` says what would be built.
+- `--dry-run` says what would be built. It plans on this machine. With `--remote-only`
+  it fails with status 75 rather than build HOL first.
 
 ## Checking for cheats and axioms
 

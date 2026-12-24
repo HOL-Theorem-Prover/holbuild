@@ -797,12 +797,12 @@ fun heap_loads k =
       (confine (HolbuildProcessGroup.run_shell_inheriting_checked NONE NONE note_hol_start) command)
   end
 
-fun complete_toolchain_contents k =
+fun complete_toolchain_contents {load_heap} k =
   let val holdir = holdir_for_key k
   in
     built holdir andalso
     theory_toolchain_built k andalso
-    heap_loads k andalso
+    (not load_heap orelse heap_loads k) andalso
     clean k holdir
   end
 
@@ -848,12 +848,12 @@ fun record_archive_blob k hash = write_file (archive_blob_for_key k) (hash ^ "\n
 fun recorded_archive_blob k =
   SOME (trim (HolbuildFileUtil.read_text (archive_blob_for_key k))) handle IO.Io _ => NONE
 
-fun check_installed k =
+fun check_installed load_heap k =
   let val failed = "restored HOL toolchain failed final validation"
   in
     signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_RENAMED";
     wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_RENAMED_GATE";
-    if complete_toolchain_contents k handle Error reason => raise Unchecked (failed ^ ": " ^ reason)
+    if complete_toolchain_contents load_heap k handle Error reason => raise Unchecked (failed ^ ": " ^ reason)
     then ()
     else raise HolbuildToolchainArchive.Rejected failed
   end
@@ -866,7 +866,7 @@ fun restore_entry k =
              {remote = HolbuildRemoteCache.remote url, identity = archive_identity k,
               final_dir = entry_dir_for_key k} of
           SOME hash =>
-            (check_installed k;
+            (check_installed {load_heap = true} k;
              record_archive_blob k hash;
              write_file (ok_for_key k) "ok\n";
              Restored)
@@ -897,7 +897,7 @@ fun publish_entry {replace} k =
   case HolbuildRemoteCacheConfig.url () of
       NONE => true
     | SOME url =>
-        ((if path_exists (ok_for_key k) andalso complete_toolchain_contents k then
+        ((if path_exists (ok_for_key k) andalso complete_toolchain_contents {load_heap = true} k then
             case HolbuildToolchainArchive.publish
                    {remote = HolbuildRemoteCache.remote url,
                     identity = archive_identity k,
@@ -994,7 +994,7 @@ fun with_toolchain_lock_now k f =
 (* Keep the old entry through setup so a failed swap can roll back. After it goes to trash,
    write build.ok last. A kill in between makes the next use restore from the remote.
    HASH names the remote blob the archive came from, if it came from one. *)
-fun install_archive_entry k {hash, staging_dir} =
+fun install_archive_entry load_heap k {hash, staging_dir} =
   let
     val final = entry_dir_for_key k
     val replacing = path_exists final
@@ -1007,7 +1007,7 @@ fun install_archive_entry k {hash, staging_dir} =
   in
     (if replacing then FS.rename {old = final, new = aside} else ();
      HolbuildToolchainArchive.install_staged {staging_dir = staging_dir, final_dir = final};
-     check_installed k;
+     check_installed load_heap k;
      if hol_source_manifest_built k then () else generate_hol_source_manifest k;
      ignore (build_analyser k);
      signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_REPLACE_COMPLETED";
@@ -1062,7 +1062,7 @@ fun reconcile_with_published k =
                          wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_STAGED_GATE";
                          (* An action may have taken the entry while it was staged. *)
                          Option.isSome (with_exclusive_lease k (fn () =>
-                           install_archive_entry k {hash = SOME hash, staging_dir = staging_dir}))))
+                           install_archive_entry {load_heap = true} k {hash = SOME hash, staging_dir = staging_dir}))))
                before HolbuildToolchainArchive.cleanup_staging final)
               handle e => (HolbuildToolchainArchive.cleanup_staging final; raise e)
             (* Keep the local entry if republishing fails. Checking the checkout
@@ -1202,17 +1202,18 @@ fun restore_only_with_kernel archive req =
     fun unavailable reason = (local_build_needed := true; failed reason)
     val in_use = "the incomplete entry is in use"
     (* False when another process uses the entry the archive would replace. *)
-    fun install staged =
-      if not (path_exists final) then (install_archive_entry k staged; true)
+    fun install load_heap staged =
+      if not (path_exists final) then (install_archive_entry load_heap k staged; true)
       else
-        Option.isSome (with_exclusive_lease k (fn () => install_archive_entry k staged)) orelse
+        Option.isSome (with_exclusive_lease k (fn () => install_archive_entry load_heap k staged)) orelse
         (HolbuildToolchainArchive.cleanup_staging final; false)
     fun restore_file path =
       (if readable path then () else failed ("cannot read the archive " ^ path);
        HolbuildTar.require_gnu () handle HolbuildTar.Error reason => failed reason;
-       if install {hash = NONE,
-                   staging_dir = HolbuildToolchainArchive.stage_archive
-                                   {archive_path = path, identity = archive_identity k, final_dir = final}}
+       if install {load_heap = true}
+            {hash = NONE,
+             staging_dir = HolbuildToolchainArchive.stage_archive
+                             {archive_path = path, identity = archive_identity k, final_dir = final}}
        then () else failed in_use)
       handle HolbuildToolchainArchive.Rejected reason => unavailable reason
            | HolbuildToolchainArchive.Error reason => failed reason
@@ -1223,7 +1224,8 @@ fun restore_only_with_kernel archive req =
                final_dir = final} of
            NONE => unavailable "no archive in the remote cache"
          | SOME {hash, staging_dir} =>
-             if install {hash = SOME hash, staging_dir = staging_dir} then () else unavailable in_use)
+             (* The publisher loaded this heap before it stored the archive. *)
+             if install {load_heap = false} {hash = SOME hash, staging_dir = staging_dir} then () else unavailable in_use)
       handle HolbuildToolchainArchive.Rejected reason => unavailable reason
            | HolbuildToolchainArchive.Error reason => unavailable reason
            | Unchecked reason => unavailable reason

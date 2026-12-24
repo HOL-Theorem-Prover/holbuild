@@ -624,11 +624,13 @@ fun run identity_prefix toolchain cli_jobs args =
         raise Error "--batch-deadline cannot be used with --detach"
       else if Option.isSome speculative_loading andalso not (Option.isSome url) then
         raise Error "--speculative-loading needs --remote-exec URL"
-      else if not (Option.isSome url) andalso (remote_only orelse detach orelse Option.isSome attach) then
+      else if dry_run andalso (detach orelse Option.isSome attach orelse !wait_for_heaps) then
+        raise Error "--dry-run submits no batch: remove --detach, --attach or --wait-for-heaps"
+      else if not (Option.isSome url) andalso not dry_run andalso
+              (remote_only orelse detach orelse Option.isSome attach) then
         raise Error "--remote-only, --detach and --attach need --remote-exec URL"
-      else if Option.isSome url andalso
-              (watch orelse dry_run orelse repl_on_failure) then
-        raise Error "--remote-exec does not support --watch, --dry-run or --repl-on-failure"
+      else if Option.isSome url andalso (watch orelse repl_on_failure) then
+        raise Error "--remote-exec does not support --watch or --repl-on-failure"
       (* A check-only pass is recorded from the batch's report alone, which
          only a batch this build submits and follows is known to match. *)
       else if check_only andalso (detach orelse Option.isSome attach) then
@@ -656,7 +658,7 @@ fun run identity_prefix toolchain cli_jobs args =
                     raise e);
        if gc_after andalso not detach then HolbuildCliGc.automatic (SOME o Project.load) else ())
   in
-    case url of
+    case if dry_run then NONE else url of
         SOME url =>
           let
             val deadline =

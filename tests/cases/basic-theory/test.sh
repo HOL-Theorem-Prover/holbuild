@@ -79,6 +79,20 @@ if grep -q 'build\.exec\.node\|build\.exec\.checkpoint_budget\|build\.exec\.publ
   exit 1
 fi
 
+# A plan submits nothing, so --remote-only needs no coordinator and one it names isn't contacted.
+(cd "$project" && "$HOLBUILD_BIN" build --dry-run ATheory) > "$tmpdir/plan"
+(cd "$project" && "$HOLBUILD_BIN" build --dry-run --remote-only ATheory) > "$tmpdir/remote-only-plan"
+(cd "$project" && "$HOLBUILD_BIN" build --dry-run --remote-exec http://127.0.0.1:9 --remote-only ATheory) \
+  > "$tmpdir/routed-plan"
+cmp "$tmpdir/plan" "$tmpdir/remote-only-plan"
+cmp "$tmpdir/plan" "$tmpdir/routed-plan"
+if (cd "$project" && "$HOLBUILD_BIN" build --dry-run --remote-exec http://127.0.0.1:9 --detach ATheory) \
+    > "$tmpdir/detached-plan" 2>&1; then
+  echo "a plan was detached" >&2
+  exit 1
+fi
+require_grep 'submits no batch' "$tmpdir/detached-plan"
+
 skip_proof_timing=$tmpdir/skip-proof.tool-timing
 (cd "$project" && HOLBUILD_TIMING_LOG="$skip_proof_timing" "$HOLBUILD_BIN" build --dry-run --skip-proof-steps ATheory) > /dev/null
 require_grep $'^phase\tname=build\.plan\tstatus=ok\tms=' "$skip_proof_timing"
