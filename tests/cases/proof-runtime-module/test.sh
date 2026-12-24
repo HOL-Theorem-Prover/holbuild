@@ -48,26 +48,30 @@ fails() {
     exit 1
   fi
 }
-b_logs=$project/.holbuild/logs/current/proof-runtime/BTheory
+b_log=$project/.holbuild/logs/current/proof-runtime/BTheory/build.log
 # compiled COUNTS LOG: how often B's last run compiled the proof runtime, and
 # how often it said why.
 compiled() {
   local rows notes
-  rows=$(cat "$b_logs"/*.log | grep -c 'kind=runtime name=proof_runtime.sml ' || true)
-  notes=$(cat "$b_logs"/*.log | grep -c "compiling the proof runtime, as its module didn't load" || true)
+  rows=$(grep -c 'kind=runtime name=proof_runtime.sml ' "$b_log" || true)
+  notes=$(grep -c "compiling the proof runtime, as its module didn't load" "$b_log" || true)
   [[ "$rows $notes" == "$1" ]] ||
-    { echo "$2: $rows compiles and $notes notes, not $1" >&2; cat "$b_logs"/*.log >&2; exit 1; }
+    { echo "$2: $rows compiles and $notes notes, not $1" >&2; cat "$b_log" >&2; exit 1; }
 }
 forget_states() { rm -rf "$tmpdir/project/.holbuild/checkpoints" "$tmpdir/cache/checkpoint-store"; }
 # What a failed run leaves: its output without times, and its saved states.
+# How many timing rows end the log decides if the excerpt has a blank line,
+# and with it if the last line names the log.
 outcome() {
-  grep -v -e '^holbuild ' -e 'compiling the proof runtime' "$1" | sed -E 's/[0-9]+(\.[0-9]+)?(ms|s)\b/TIME/g'
+  grep -v -e '^holbuild ' -e 'compiling the proof runtime' "$1" |
+    sed -E -e '/^$/d' -e 's/ instrumented log: [^ ]+//' -e 's/[0-9]+(\.[0-9]+)?(ms|s)\b/TIME/g'
   (cd "$project/.holbuild/checkpoints" && find . -type f | LC_ALL=C sort)
 }
 
 # The first build that runs a theory writes the module, and that theory's run
 # loads it.
-passes "$tmpdir/a.log" ATheory
+# At the shortest limit used below, so that no later build repeats A.
+passes "$tmpdir/a.log" --tactic-timeout 1 ATheory
 module=$(find "$HOLBUILD_CACHE/theory-modules" -name 'proof-runtime-*.module')
 if [[ -z $module ]]; then
   [[ ${HOLBUILD_TEST_REQUIRE_THEORY_MODULES:-0} != 1 ]] ||

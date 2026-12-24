@@ -109,8 +109,8 @@ fun prelude {structure_name, functor_name, prerequisites, sources, application} 
       "Option.isSome (#lookupFunct PolyML.globalNameSpace " ^ TC.sml_string functor_name ^ ")"
     fun load path =
       "if " ^ bound ^ " orelse not (OS.FileSys.access (" ^ TC.sml_string path ^ ", [])) then () \
-      \else (PolyML.SaveState.loadModule " ^ TC.sml_string path ^
-      " handle holbuild_exn as Thread.Thread.Interrupt => PolyML.Exception.reraise holbuild_exn \
+      \else (General.ignore (PolyML.SaveState.loadModule " ^ TC.sml_string path ^
+      ") handle holbuild_exn as Portable.Interrupt => PolyML.Exception.reraise holbuild_exn \
       \| holbuild_exn => TextIO.output (TextIO.stdErr, \"holbuild: compiling the proof runtime, as its module didn't load: \" ^ \
       \General.exnMessage holbuild_exn ^ \"\\n\"))"
     val steps =
