@@ -4,6 +4,7 @@ structure HolbuildCallEntry : sig
       arguments : string, emit : {checked : bool, text : string} -> unit} -> unit) ->
     ('saved -> {statement : 'goal, goals : 'goal list, focus : int}) -> 'saved option -> unit
   val run : unit -> unit
+  val set_read_only_modules : (unit -> unit) -> unit
   val replay_ready : string list -> unit
   val solve : (unit -> unit) -> unit
   val finish_replay : unit -> unit
@@ -132,18 +133,29 @@ fun module_identity path =
   end
   handle OS.SysErr _ => NONE
 
+val read_only_modules = ref (fn () => ())
+fun set_read_only_modules setter = read_only_modules := setter
+
 fun load_state base =
   let
     (* Keep the compiled transport across the namespace restore. The
        solver and point are bound together against the restored HOL types. *)
     val ns = PolyML.globalNameSpace
     val bridge = valOf (#lookupStruct ns "HolbuildCallEntry")
+    (* The restored script may shadow Meta. Keep the original HOL binding. *)
+    val _ = case #lookupStruct ns "Meta" of
+        SOME meta =>
+          if isSome (#lookupVal (PolyML.NameSpace.Structures.contents meta) "theoryModuleWriteLimit")
+          then evaluate "val _ = HolbuildCallEntry.set_read_only_modules (fn () => Meta.theoryModuleWriteLimit := 0);"
+          else ()
+      | NONE => ()
     val paths = map (valOf o String.fromString) (String.tokens (fn c => c = #"\n") (read_file "chain"))
   in
     ((if base then PolyML.SaveState.loadState (hd paths) else PolyML.SaveState.loadHierarchy paths)
      handle Fail msg => raise StateUnavailable msg
           | e as OS.SysErr _ => raise StateUnavailable (General.exnMessage e));
-    #enterStruct ns ("HolbuildCallEntry", bridge)
+    #enterStruct ns ("HolbuildCallEntry", bridge);
+    (!read_only_modules) ()
   end
 
 fun run () =
