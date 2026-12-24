@@ -53,6 +53,13 @@ spec_b=$(action_field "$tmpdir/batch.txt" marked:BTheory 4)
 [[ -n "$spec_a" && -n "$spec_b" ]] || { cat "$tmpdir/batch.txt" >&2; exit 1; }
 
 worker() { run_exec_action_in_worker_dir "$@"; }
+discard_workers() {
+  local name
+  for name in "$@"; do
+    cleanup_temp_dir "$tmpdir/worker-$name" 0
+    cleanup_temp_dir "$tmpdir/cwd-$name" 0
+  done
+}
 log_of() { cat "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/$1.result")"; }
 block_of() { log_of "$1" | awk '/^holbuild probe-points:$/ {b = 1; buf = ""; next} /^holbuild probe-points-end$/ {if (b) last = buf; b = 0; next} b {buf = buf $0 "\n"} END {printf "%s", last}'; }
 point_generation() {
@@ -86,6 +93,7 @@ for mode in ordinary marked; do
   expect_exec_action "location-$mode" 0 "status=built"
   if [[ $mode == ordinary ]]; then require_no_grep '^toolchain-exact=' "$tmpdir/location-$mode.result"; fi
   require_grep '^script-lines: 101,101,200,0$' <(log_of "location-$mode")
+  discard_workers "location-$mode"
 done
 
 base_stamp=$(stat -c '%h %z' "$HOLDIR/bin/hol.state")
@@ -328,11 +336,15 @@ expect_exec_action compile-call 0 "status=built"
 exec_action_client run-action --fetch-only --outputs-dir "$tmpdir/compiled" "${producer[@]}" > "$tmpdir/compile-call.fetch"
 require_grep "^HOL:boolTheory $module_key cached$" "$tmpdir/compile-call.fetch"
 cp "$tmpdir/compiled/HOL/boolTheory/FleetTest.pmo" "$tmpdir/FleetTest.pmo"
+discard_workers compile-call
 use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing"
+discard_workers replay passing retained
+cleanup_temp_dir "$use_call_cache" 0
+cleanup_temp_dir "$tmpdir/local-replay" 0
 
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"
@@ -348,6 +360,7 @@ moved_point=$(point_generation moved failed)
 [[ ${first_point%%.*} == "${moved_point%%.*}" && $first_point != "$moved_point" ]]
 mv "$project/moved/BScript.sml" "$project/src/"
 mv "$tmpdir/original-project.toml" "$project/holproject.toml"
+discard_workers failed
 
 # A non-proof batch verdict prints the retained worker log through the bounded
 # diagnostic tail. Attaching is done by a client that did not mark the build.
@@ -411,6 +424,7 @@ require_grep '^holbuild hol-phases holscriptend=' <(log_of export-failure)
 require_grep '^context-ref ' "$tmpdir/worker-export-failure/$checked_indexes"/checked-*/current
 [[ $(exec_action_phase_ms export-failure keptfilebytes) -gt 0 ]]
 [[ $(exec_action_phase_ms export-failure checkpointsaves) -gt 0 ]]
+discard_workers export-failure
 
 worker killed "$(action_field "$tmpdir/batch.txt" marked:CTheory 4)"
 expect_exec_action killed 3 "status=failed" "failure=internal"
@@ -418,6 +432,7 @@ require_grep '^proof-attempt=' "$tmpdir/killed.result"
 log_of killed > "$tmpdir/killed-action.log"
 require_grep $'^holbuild proof-execution\t.*\tfinished$' "$tmpdir/killed-action.log"
 [[ $(grep -c $'^holbuild proof-execution\t.*\tfinished$' "$tmpdir/killed-action.log") == 1 ]]
+discard_workers killed
 
 # A stopped child reports completed saves but leaves the accepted index in place.
 cache=$tmpdir/worker-built
@@ -794,6 +809,7 @@ finish_failed_worker damaged-preload
 require_grep 'not retaining the deps-loaded heap' "$tmpdir/damaged-preload.log"
 [[ -z $(find "$damage_cache/checkpoint-store" -path '*/probe-deps-*/deps_loaded.save') ]]
 [[ -z $(find "$damage_cache/checkpoint-store" -path '*/checked-*/current') ]]
+discard_workers damaged-preload
 
 # Removing all declarations still records the accepted marked check.
 cat > "$project/src/DScript.sml" <<'SML'
@@ -865,6 +881,9 @@ new_deps=$(block_of rejected-cone | sed -n 's/.*\tdeps=\([0-9a-f]*\)\t.*/\1/p')
 [[ -n $new_deps && $old_deps != "$new_deps" ]]
 cmp "$tmpdir/empty.index" "$empty_index"
 [[ $(exec_action_phase_ms rejected-cone keptfilebytes) == "$heap_bytes" ]]
+cleanup_pids TERM "$coordinator_pid"
+coordinator_pid=""
+discard_workers empty-cold
 
 # The first marked check keeps a shared preload even when it saves no context.
 for share in share-heaps share-deps-heap; do
@@ -947,6 +966,14 @@ run_exec_action_worker shared-prefix-resume "$seed_cache" "$shared_resume_spec" 
 expect_exec_action shared-prefix-resume 0 "status=built"
 [[ $(exec_action_phase_ms shared-prefix-resume resfpn) == 1 ]]
 require_grep 'restored shared standalone failed_prefix checkpoint' "$tmpdir/shared-prefix-resume.log"
+discard_workers share-heaps-seed share-deps-heap-seed
+for directory in "$tmpdir"/{share-heaps-seed-store,share-deps-heap-seed-store,shared-prefix-seed-worker,shared-prefix-failed-worker,shared-prefix-heap-worker}; do
+  cleanup_temp_dir "$directory" 0
+done
+if [[ -n "$other_fs" ]]; then
+  cleanup_temp_dir "$other_fs" 0
+  other_fs=""
+fi
 
 # A partial staged sidecar must never become an immutable generation.
 write_action_theorem "$project" D P d_thm 'cheat'
@@ -979,6 +1006,8 @@ require_grep 'incomplete probe point metadata' "$tmpdir/truncated.log"
 [[ $(exec_action_phase_ms truncated checkpointsaves) -gt 0 ]]
 find "$cache/checkpoint-store" -name '*.gen' | LC_ALL=C sort > "$tmpdir/after.gen"
 cmp "$tmpdir/before.gen" "$tmpdir/after.gen"
+discard_workers built
+cleanup_temp_dir "$continuation_cache" 0
 
 # Returning to already cached text advances the same checkout without a new save.
 worker cache-cycle-a "$spec_cached_check" --checkout rewind

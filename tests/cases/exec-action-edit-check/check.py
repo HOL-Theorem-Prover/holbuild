@@ -122,6 +122,12 @@ def build(seed, cache="worker", expected=0, options=()):
             "--cache-limit-gb", "100", *options, expected=expected)
 
 
+def discard_worker_caches(*caches: str) -> None:
+    if os.environ.get("HOLBUILD_KEEP_TEST_LOGS") != "all":
+        for cache in caches:
+            shutil.rmtree(ROOT / cache)
+
+
 def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
                      on_registered, on_failure, on_point, on_prepare):
     with listener.accept()[0] as connection, connection.makefile("rb") as frames:
@@ -329,6 +335,7 @@ parent.unlink()
 build(a, "alternate")
 replacement = parent.read_bytes()
 assert replacement != first_parent
+discard_worker_caches("alternate")
 parent.write_bytes(first_parent)
 build(b, expected=1)
 
@@ -343,6 +350,7 @@ recovered_source = PASSED + b"\n(* recover a truncated index *)\n"
 recovered = edit(recovered_source, b, "damaged-index")
 assert recovered["verdict"] == "passed", recovered
 assert f"source={sha256(recovered_source).hexdigest()}" in damaged_index.read_text().splitlines()
+discard_worker_caches("damaged-index")
 
 
 def replay_preparation(offer, cache, work_root=ROOT):
@@ -417,11 +425,9 @@ val _ =
         seed = action_specs("--probes-may-follow", "--tool-cache", "prepare",
                             "--scratch-input", str(scratch), "BTheory")["editcheck:BTheory"]
         build(seed, "prepare", expected=1)
-        build(seed, "prepare-cold", expected=1)
         created = time_ns() // 1000
         accepted = edit(checked, seed, "prepare", previous=previous, on_prepare=offers.append,
                         claim_order=(created, created))
-        edit(checked, seed, "prepare-cold", previous=previous, on_prepare=offers.append, prepare=False)
         assert offers, accepted
         offer, = offers
         late_offers = []
@@ -448,18 +454,24 @@ val _ =
         edited = checked.replace(b"Theorem first:\n  T", b"Theorem first:\n  F")
         spec = Seed(accepted["action"], seed.spec)
         resumed = edit(edited, spec, "prepare", previous=checked, prepare=False)
-        from_dependencies = edit(edited, spec, "prepare-cold", previous=checked, prepare=False)
         assert resumed["used_state"] in retained, (resumed, evidence)
-        assert resumed["verdict"] == from_dependencies["verdict"] == "failed", (resumed, from_dependencies)
-        assert resumed["goal_log"] == from_dependencies["goal_log"]
-        cold_replay = from_dependencies["statistics"]["phases_ms"]["replay"]
-        prepared_replay = resumed["statistics"]["phases_ms"]["replay"]
-        assert cold_replay >= 150 and cold_replay - prepared_replay >= 150, (cold_replay, prepared_replay)
         after = checked + b"\n(* retain the earlier state in a new source family *)\n"
         carried = edit(after, spec, "prepare", previous=edited, prepare=False)
         assert carried["verdict"] == "passed", carried
         used = edit(edited, Seed(carried["action"], seed.spec), "prepare", previous=after, prepare=False)
         assert used["used_state"] == resumed["used_state"], (resumed, used)
+        discard_worker_caches("prepare")
+
+        build(seed, "prepare-cold", expected=1)
+        cold_offers = []
+        edit(checked, seed, "prepare-cold", previous=previous, on_prepare=cold_offers.append, prepare=False)
+        assert not cold_offers, cold_offers
+        from_dependencies = edit(edited, spec, "prepare-cold", previous=checked, prepare=False)
+        assert resumed["verdict"] == from_dependencies["verdict"] == "failed", (resumed, from_dependencies)
+        assert resumed["goal_log"] == from_dependencies["goal_log"]
+        cold_replay = from_dependencies["statistics"]["phases_ms"]["replay"]
+        prepared_replay = resumed["statistics"]["phases_ms"]["replay"]
+        assert cold_replay >= 150 and cold_replay - prepared_replay >= 150, (cold_replay, prepared_replay)
 
         # Fill the declaration evidence before the unchanged slow declaration runs.
         cap = b'''val _ = HolbuildProbePoints.declaration_row
@@ -482,6 +494,7 @@ val _ =
 
 
 exercise_preparation()
+discard_worker_caches("prepare-cold")
 
 
 statement = ORIGINAL.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ (1:num)")
@@ -586,6 +599,7 @@ def check_source_upload_overlaps_hol(cache: str, *, reject: bool) -> None:
 
 check_source_upload_overlaps_hol("source-gate", reject=False)
 check_source_upload_overlaps_hol("source-refusal", reject=True)
+discard_worker_caches("source-gate", "source-refusal")
 
 build(d, "cone-race")
 build(b, "cone-race", expected=1)
@@ -606,6 +620,7 @@ for evicted, verdict in ((d, "failed"), (c, "declined")):
         assert result["reason"] == "cone_changed", result
     else:
         assert "original failure" in result["detail"], result
+discard_worker_caches("cone-race", "cone-race-gc")
 
 build(b, "above", expected=1)
 above = ORIGINAL.replace(b"simp[]", b'FAIL_TAC "failure above the saved step"', 1)
@@ -691,6 +706,7 @@ SCRIPT.write_bytes(multi_base)
 diff_failure = edit(diff_source, multi_seed, "wide-goals", previous=multi_base,
                     goal_differences=True, on_verdict=diff_at_verdict)
 assert diff_failure["registered"] == {"input_key": diff_spec.action, "spec_sha256": diff_spec.spec}
+discard_worker_caches("wide-goals")
 SCRIPT.write_bytes(ORIGINAL)
 
 
@@ -701,6 +717,7 @@ mutated = ORIGINAL.replace(
 )
 mutation = edit(mutated, b, "above")
 assert mutation["verdict"] == "failed" and "failure after theory mutation" in mutation["detail"], mutation
+discard_worker_caches("above")
 
 # With a separate blob mount, losing a symbolic link's target is a worker
 # failure even when HOL has already reported a failed proof.
@@ -732,6 +749,7 @@ if shared_memory.is_dir() and os.access(shared_memory, os.W_OK) and shared_memor
              previous=scratch_proof, worker_failure="a scratch input left the worker's cache",
              request_extra=b"scan_failures=5\n", on_failure=scratch_reports.append)
         assert [report["theorem"] for report in scratch_reports] == ["edited"], scratch_reports
+    discard_worker_caches("evicted")
 
 SCRIPT.write_bytes(PASSED)
 passing_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
@@ -841,6 +859,7 @@ lost_spec = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
 assert lost_spec.action == lost["action"]
 build(lost_spec, "ordinary")
 assert lost_entry.is_file()
+discard_worker_caches("ordinary")
 
 # The exporter runs in the script's namespace, where rows is a constructor.
 after = PASSED + b"\ndatatype layout = rows | columns;\n"
@@ -936,6 +955,7 @@ hole_source = PASSED.replace(b"Theorem edited:\n  T\nProof\n  ALL_TAC >> simp[]"
                              b"Theorem edited:\n  T /\\ T\nProof\n  conj_tac >- cheat >- simp[]")
 with_hole = edit(hole_source, Seed(off_host["action"], b.spec), "peer", previous=PASSED, check_release_order=True)
 assert with_hole["verdict"] == "passed" and with_hole["publication"]["status"] == "ready", with_hole
+discard_worker_caches("caught-load", "caught-load-failure", "peer")
 assert edit(PASSED, b, record=replace(RECORD, theory="editcheck:CTheory"))["reason"] == "stale_seed"
 assert edit(PASSED, b, previous=b"no such source")["reason"] == "source_unavailable"
 # Keep the HOL runtime, but make its analyser unavailable in this worker's cache.
@@ -949,6 +969,7 @@ for name in ("hol", "build.ok", "theory-toolchain", "hol-source.manifest.toml", 
 assert edit(PASSED, b, "fresh")["reason"] == "analysis_failed"
 check_only = action_specs("--probes-may-follow", "--check-only", "BTheory")["editcheck:BTheory"]
 assert edit(PASSED, check_only)["reason"] == "ineligible_seed"
+discard_worker_caches("fresh", "worker")
 SCRIPT.write_bytes(ORIGINAL)
 skip_checkpoints = action_specs("--probes-may-follow", "--skip-checkpoints", "BTheory")["editcheck:BTheory"]
 changed_statement = PASSED.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ T")
@@ -966,6 +987,7 @@ legacy = Seed(b.action, legacy_key)
 build(legacy, "legacy-checkpoint-policy", expected=1)
 without_theorem_checkpoints = edit(changed_statement, legacy, "legacy-checkpoint-policy", on_prepare=offers.append)
 assert without_theorem_checkpoints["verdict"] == "passed" and not offers, (without_theorem_checkpoints, offers)
+discard_worker_caches("legacy-checkpoint-policy")
 for source, cache in ((PASSED, "stale-pass"), (below, "stale-fail")):
     parent.write_bytes(first_parent)
     build(b, cache, expected=1)
@@ -993,6 +1015,8 @@ for source, cache in ((PASSED, "stale-pass"), (below, "stale-fail")):
     selected = run.executions + decline.proof_executions(RECORD)
     assert deducted_proof_time_us(selected, 0) == deducted_proof_time_us(run.executions, 0) > 0
     assert local_manifest.read_bytes() == replacement.split(b"manifest-text-v1\n", 1)[1]
+
+discard_worker_caches("stale-pass")
 
 # Give the generation check a state this checkout just used.
 before_generation = edit(below, b, "stale-fail")
@@ -1035,6 +1059,7 @@ raced = pending.result()
 assert raced["verdict"] == "declined" and raced["reason"] == "parent_changed", raced
 assert local_manifest.read_bytes() == new_text
 parent.write_bytes(replacement)
+discard_worker_caches("stale-miss")
 
 output_header = b"""
 fun holbuild_extra_outputs (_ : string list) = ();
@@ -1074,6 +1099,7 @@ assert exported["publication"]["status"] == "not_stored", exported
 assert "extra output hook failed" in exported["publication"]["error"], exported
 assert exported["publication"]["phases_ms"]["export"] >= 20, exported
 assert not (ROOT / "remote" / "ac" / cache_key(exported["action"])).exists()
+discard_worker_caches("stale-fail")
 
 # An ordinary worker recheck records the declaration even with proof steps disabled.
 slow_declaration = b"val _ = OS.Process.sleep (Time.fromMilliseconds 120);"
@@ -1106,6 +1132,7 @@ for options in ((), ("--skip-proof-steps",)):
     recorded, = (row for row in rows if row["start"] == text.index(slow_declaration))
     assert recorded["finished"] and recorded["elapsed_us"] >= 100_000, recorded
 
+discard_worker_caches("checkpoint-policy")
 print("PASS edit checks resume, bind source and revalidate only the parents before each verdict")
 
 
@@ -1266,6 +1293,7 @@ assert b"option tool-cache=scan-tools" in (CAS / tool_spec.spec).read_bytes()
 tool_result = ROOT / "tool-scan-ordinary.result"
 build(tool_spec, "scan", expected=4, options=("--scan-frames", "--result", str(tool_result)))
 assert "detail=scan-failures excludes a persistent tool cache for ordinary builds" in tool_result.read_text()
+discard_worker_caches("scan")
 
 
 # The checked theorem's suffix timing survives in the next revision.
@@ -1301,6 +1329,7 @@ assert partial == PASSED.index(b"Theorem edited:"), untimed
 replay_preparation(offer, "prepare-timing")
 kept = [line.split() for line in index.read_text().splitlines() if line.startswith("context-ref ")]
 assert any(int(row[2]) > len(PASSED) for row in kept), kept
+discard_worker_caches("prepare-timing")
 
 
 def exercise_edited_proof_replay():
@@ -1355,6 +1384,7 @@ def exercise_scan_replay_without_save_wait():
 
 
 exercise_scan_replay_without_save_wait()
+discard_worker_caches("replay-prefix")
 
 
 def check_edit_cache_sweep(seed: Seed) -> None:
@@ -1380,6 +1410,7 @@ def check_edit_cache_sweep(seed: Seed) -> None:
 
 
 check_edit_cache_sweep(b)
+discard_worker_caches("edit-cache-sweep")
 
 
 def check_edit_cache_cap(seed: Seed) -> None:
