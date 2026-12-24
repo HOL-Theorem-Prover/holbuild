@@ -436,6 +436,11 @@ time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" \
     "$spec_retained" "$spec_retained_scratch" "$spec_retained_extra" "$spec_passing" "$spec_built_scratch"
 
+# Later cases check which shared records they publish into an empty store.
+recall_heap=$(sed -n 's/^heap-key=//p' "$tmpdir/built-scratch.result")
+[[ -n $recall_heap ]]
+rm "$tmpdir/remote/ac/$(exec_action_cache_key "$recall_heap")"
+
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"
 mv "$project/src/BScript.sml" "$project/moved/"
