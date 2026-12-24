@@ -278,7 +278,9 @@ A `verdict` has:
 - `--prepare` on a run with `--deps-output-key` and `--session-checkpoints` replays the
   script you ran last instead of checking it, and saves more states where replay takes
   longest. The next edit then resumes closer to its change. It takes no edit options and
-  gives no verdict. You can kill it at any time: a state is added whole or not at all.
+  gives no verdict, and refuses a descriptor planned to save no checkpoints. You can kill
+  it at any time: a state is added whole or not at all. Kill it before you check the
+  theory again in the same directory, or that check waits until it ends.
 
 With `--control-fd`, you can also send lines to a run, for example `{"type":"cancel"}`.
 `run-script` runs a script in a theory's context and has its own events. `man holbuild`

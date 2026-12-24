@@ -43,7 +43,7 @@ structure HolbuildReplay : sig
   (* Saves the contexts an accepted check left out, until the saves have taken
      three times as long as the replays. *)
   val save_contexts : (unit -> unit) -> HolbuildToolchain.t -> staged -> identity -> saved option kept ->
-    {from_start : bool, oom_score : int option,
+    {from_start : bool, oom_score : int option, lease : Posix.IO.file_desc option,
      retain : HolbuildBuildExecSharedCheckpoints.Checked.slot ->
        {declaration : HolbuildBuildExecSharedCheckpoints.Checked.declaration, path : string,
         restored : string list, deps_heap : string option, parents : (string * string) list} -> saved -> bool} ->
@@ -272,7 +272,7 @@ fun next_target contexts (rows : Checked.declaration list) =
   in choose 0 rows end
 
 fun save_contexts check tc (staged as {stage, checkpoints, store, environment, action, policy, source, analysis, ...} : staged)
-      (identity : identity) (kept as {heap_key, accepted, parents_match, ...}) {from_start, oom_score, retain} =
+      (identity : identity) (kept as {heap_key, accepted, parents_match, ...}) {from_start, oom_score, lease, retain} =
   let
     val {theorem_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val base = TC.base_state tc
@@ -329,7 +329,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
               TC.theory_run_argv tc @ ["--noconfig", "--holstate", Option.getOpt (direct, base)] @
               restore_files @ [Path.concat (stage, "holbuild-child-policy.sml")] @
               (if null restored then [preload] else []) @ [start_script]
-            fun launch run = HolbuildProcessGroup.run_shell (TC.child_script [] oom_score stage argv run log NONE)
+            fun launch run = HolbuildProcessGroup.run_shell_inheriting lease (TC.child_script [] oom_score stage argv run log NONE)
             val _ = HolbuildHolSharedCache.note_hol_start ()
             val status = HolbuildActionSandbox.launch argv launch (fn status => status)
           in

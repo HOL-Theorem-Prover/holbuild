@@ -997,10 +997,21 @@ local
       fun run checkpoint_root =
         let
           val _ = HolbuildDependencies.configure_analyser_for_holdir (#holdir tc)
+          (* A replay stops at declarations, which the scan leaves out when
+             the policy records none. *)
           val analysis = Toolchain.time_phase "replay-analyse" (fn () =>
-            LocalBuild.action_checkpoints_with
-              (SOME (fn () => HolbuildTheorySpans.scan_cached_proof_ir (#source_file action) source source_hash))
-              tc policy checkpoint_root action source)
+            let
+              val {boundaries, theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, deps} =
+                LocalBuild.action_checkpoints_with
+                  (SOME (fn () => HolbuildTheorySpans.scan_cached_proof_ir (#source_file action) source source_hash))
+                  tc policy checkpoint_root action source
+            in
+              {boundaries = boundaries, theorem_checkpoints = theorem_checkpoints,
+               declaration_checkpoints = declaration_checkpoints, termination_diagnostics = termination_diagnostics,
+               declarations = if Proof.proof_steps_enabled policy then declarations
+                              else LocalBuild.declaration_scan action source,
+               deps = deps}
+            end)
           val _ = Actions.prepare_theory_stage false true true tc root action
           val staged : Replay.staged =
             {root = root, stage = Actions.action_stage root action, checkpoints = checkpoint_root,
@@ -1058,6 +1069,8 @@ local
   fun execute_preparation root emit check request (resolved as {tc, descriptor, source, action, ...} : resolved) =
     let
       val policy = Descriptor.policy descriptor
+      val _ = if Proof.session_records_nothing policy
+              then raise Options.Error "--prepare requires a descriptor that saves checkpoints" else ()
       val checkout = checked_checkout true (Proof.probe_points_enabled policy) root
       (* A saved context joins the record it was replayed from, so all its keys must match. *)
       fun matches heap_key (record : Checked.record) =
@@ -1078,11 +1091,11 @@ local
                path = path, parents = parents, timeouts = Proof.proof_timeouts policy, staging = #stage staged,
                report = report saved})
         in
-          HolbuildMachineMemory.with_reservation (fn lease => HolbuildProcessGroup.with_parent_group lease (fn () =>
+          HolbuildMachineMemory.with_reservation (fn lease =>
             Replay.save_contexts check tc staged
               {probe_inputs = Actions.probe_run_inputs (Cache.script_inputs ()) tc action, plumbing = Actions.probe_plumbing (),
                probe_attempt = "", lease = ""}
-              kept {from_start = false, oom_score = SOME Cache.ahead_child_oom_score, retain = retain}))
+              kept {from_start = false, oom_score = SOME Cache.ahead_child_oom_score, lease = lease, retain = retain})
           handle Replay.Stale => Replay.Stopped
         end
       fun run staged (kept : Replay.saved option Replay.kept) =

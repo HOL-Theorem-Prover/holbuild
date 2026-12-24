@@ -220,7 +220,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
                {cache = cache, checkout = checkout, heap_key = heap_key, module_store = NONE, accepted = accepted,
                 parents_match = Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec),
                 with_dependencies = with_dependencies (fn () => ()) tc staged heap_key}
-               {from_start = true, oom_score = SOME Cache.theory_child_oom_score, retain = retain} of
+               {from_start = true, oom_score = SOME Cache.theory_child_oom_score, lease = lease, retain = retain} of
             Replay.Finished => "finished"
           | Replay.Unused => "unused"
           | Replay.Stopped => "stale"

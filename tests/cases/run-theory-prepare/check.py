@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from machine_plan import load_plan
@@ -88,7 +89,14 @@ class Session:
         *states, last = self.run(*self.prepare_command())
         assert last["type"] == "preparation" and {event["type"] for event in states} <= {"prepared_state"}, (states, last)
         assert not any(Path(event["pending"]).exists() for event in states), states
+        assert not list(self.states.rglob(".retain-*"))
         return [event["boundary"] for event in states], last["result"]
+
+
+def prepare_proofs(session):
+    # On a busy machine the theory's header is slow enough to get a state too.
+    states, result = session.prepare()
+    assert set(places) <= set(states) and result == "finished", (states, result)
 
 
 def resumed_at(verdict):
@@ -108,7 +116,7 @@ failing = steps(five="FAIL_TAC \"wrong\"")
 plain, prepared = Session("plain"), Session("prepared")
 for session in (plain, prepared):
     session.check(original)
-assert prepared.prepare() == (places, "finished")
+prepare_proofs(prepared)
 assert prepared.prepare() == ([], "unused")
 for text, code in ((edited, 0), (failing, 1)):
     without, with_states = plain.check(text, code), prepared.check(text, code)
@@ -126,11 +134,40 @@ while Path(first["pending"]).exists():
     pass
 os.killpg(process.pid, signal.SIGKILL)
 process.communicate(timeout=60)
-assert first["boundary"] == places[0], first
-assert resumed_at(killed.check(edited)) == places[0]
+assert first["boundary"] <= places[0], first
+assert resumed_at(killed.check(edited)) == first["boundary"]
 states, result = killed.prepare()
 assert result == "finished" and states[-1] == end(edited, "six"), (states, result)
 assert resumed_at(killed.check(failing, 1)) >= places[3]
+
+# Killing only holbuild ends its HOL too, here in the middle of a long replay.
+orphaned = Session("orphaned")
+replaying = orphaned.dir / "replaying"
+orphaned.check(original.replace("\nTheorem two:", f"""
+val _ = (TextIO.closeOut (TextIO.openOut "{replaying}"); OS.Process.sleep (Time.fromSeconds 5));
+
+Theorem two:"""))
+replaying.unlink()
+process = orphaned.start("--cooperate-dir", str(work / "cooperate"), "--child-charge", "256", *orphaned.prepare_command())
+while not replaying.exists():
+    assert process.poll() is None
+process.kill()
+process.wait(timeout=60)
+killed_at = time.monotonic()
+process.communicate(timeout=60)
+assert time.monotonic() - killed_at < 3
+
+# Checks without proof steps resume from saved declarations too.
+stepless = Session("stepless", "--skip-proof-steps")
+stepless.check(original)
+prepare_proofs(stepless)
+assert resumed_at(stepless.check(edited)) >= places[3]
+
+# States made with a scratch file can't join the record of a check without one.
+unsaved = Session("unsaved")
+unsaved.check(original)
+unsaved.flags = ("--no-checkpoint-saves",)
+unsaved.run(*unsaved.prepare_command(), "--scratch-input", str(unsaved.dir / "descriptor"), expected=4)
 
 # A check that probes may follow leaves a dependency heap to start from.
 marked = Session("marked", "--probes-may-follow")

@@ -1040,6 +1040,10 @@ struct
          staging, report} =
     let
       fun same_boundary (state : state) = #boundary state = #boundary declaration
+      (* What killed runs left. A worker clears its own through the markers. *)
+      fun remove_pending () =
+        Base.remove_trees (map (fn name => Path.concat (Path.dir index, name))
+          (List.filter (String.isPrefix ".retain-") (HolbuildFileUtil.directory_names (Path.dir index))))
       fun missing_from (record as {family, contexts, ...} : record) =
         if #attempt record <> attempt orelse (isSome expected andalso generation slot <> expected) orelse
            List.exists (fn state => same_boundary state andalso context_files_available store family state andalso
@@ -1070,11 +1074,13 @@ struct
           val pending = Path.mkAbsolute {path = Path.concat (pending_dir, "index"), relativeTo = OS.FileSys.getDir ()}
           (* Keep the replacement on the index mount. The directory
              distinguishes a completed rename from slot eviction. *)
+          val _ = if isSome expected then remove_pending () else ()
           val _ = Posix.FileSys.symlink {old = pending, new = marker}
           val _ = OS.FileSys.mkDir pending_dir
           val _ = write_index_with HolbuildFileUtil.write_text pending (valOf (generation slot)) (#inputs record) merged
           val _ = report {state = state, boundary = boundary, bytes = OS.FileSys.fileSize path, pending = pending}
           val _ = OS.FileSys.rename {old = pending, new = index}
+          val _ = if isSome expected then Base.remove_tree pending_dir else ()
         in retained end
       (* Storing a state can take long. A check writing its own record waits
          only for the index. *)
