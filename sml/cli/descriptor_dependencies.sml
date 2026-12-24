@@ -125,7 +125,11 @@ struct
               val _ = exact_timeouts := (!exact_timeouts andalso Cache.cache_timeout_satisfies false requested_timeout (#proof_timeout entry))
               val roles = [("dat", dat), ("sig", sig_hash), ("sml", sml_hash)] @ !manifest_hashes @
                           (case trace_hash of NONE => [] | SOME hash => [("trace", hash)])
-            in digest [] (doubled roles @ map (fn (name, hash) => ("extra " ^ name, hash)) extra_hashes) end
+              (* The file in place can differ from the cache's. *)
+              fun installed (name, hash) =
+                ("extra " ^ name,
+                 if HolbuildSourceIndex.takes_generated_inputs () then HolbuildHash.file_sha256 (extra name) else hash)
+            in digest [] (doubled roles @ map installed extra_hashes) end
         in restore () handle e => (clean (); raise e) end
       fun restore_entry ({keys, source_file, timeout, library, theory, ...} : PlanDeps.entry) =
         (check ();

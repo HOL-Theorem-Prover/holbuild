@@ -8,7 +8,7 @@ structure HolbuildSavedPoint : sig
   val readable : string list -> bool
   val with_state : (unit -> unit) -> string option -> HolbuildCallRequest.point -> (state -> 'a) -> 'a
   val with_call_state : (unit -> unit) -> HolbuildCallRequest.point ->
-    (state * HolbuildBuildExecTheoryActions.scan_provenance option -> 'a) -> 'a
+    (state * HolbuildBuildExecTheoryActions.scan_provenance option * string list -> 'a) -> 'a
   val with_fleet_state : (unit -> unit) -> HolbuildRemoteCache.t -> string -> HolbuildCallRequest.point ->
     (state * HolbuildBuildExecTheoryActions.scan_provenance option * string list -> 'a) -> 'a
   val with_modules : (unit -> unit) -> string option -> string list ->
@@ -193,7 +193,7 @@ fun with_state check expected_store point launch =
   else with_state_using check expected_store NONE point (fn (state, _, _) => launch state)
 
 fun with_call_state check point launch =
-  with_state_using check NONE NONE point (fn (state, provenance, _) => launch (state, provenance))
+  with_state_using check NONE NONE point launch
 
 fun with_fleet_state check remote attempt point launch =
   with_state_using check NONE (SOME (remote, attempt)) point launch

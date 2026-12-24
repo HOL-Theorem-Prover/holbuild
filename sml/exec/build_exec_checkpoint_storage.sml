@@ -73,16 +73,16 @@ fun stage_dat_replacements stage logical final_dat =
 
 fun default_checkpoint_root root = Path.concat(root, ".holbuild/checkpoints")
 
-fun local_tool_cache_key () =
+fun local_tool_cache_key dir =
   if HolbuildActionSandbox.active () then NONE
-  else Option.map HolbuildHash.string_sha256 (!Base.tool_cache_dir)
+  else Option.map HolbuildHash.string_sha256 dir
 
 val tool_cache_family_suffix = ".tools-"
 
 fun checkpoint_base_in checkpoint_root package relative_path =
   let
     val name =
-      case local_tool_cache_key () of
+      case local_tool_cache_key (!Base.tool_cache_dir) of
           SOME key => relative_path ^ tool_cache_family_suffix ^ key
         | NONE => relative_path
   in
@@ -1150,10 +1150,6 @@ fun expand_input plan node decl =
   #files (HolbuildBuildPlan.expand_input plan node decl)
   handle HolbuildBuildPlan.Error msg => raise Base.Error msg
        | HolbuildProject.Error msg => raise Base.Error msg
-
-fun extra_dep_lines plan node (decl as (label, _, name)) =
-  let val expanded = sort_strings (map (fn (rel, abs) => rel ^ "@" ^ HolbuildHash.file_sha256 abs) (expand_input plan node decl))
-  in (label ^ "_decl=" ^ name) :: map (fn s => label ^ "=" ^ s) expanded end
 
 fun current_metadata path = SOME (Base.read_text path) handle IO.Io _ => NONE
 

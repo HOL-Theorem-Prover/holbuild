@@ -14,11 +14,21 @@ source "$SCRIPT_DIR/../../lib/exec_action.sh"
 # context's root and publishes its declared outputs as one kind=run entry.
 
 tmpdir=$(make_temp_dir)
-trap 'cleanup_test_server "$tmpdir" "${server_pid:-}" "$?"' EXIT
+cleanup() {
+  local status=$?
+  if [[ -n "${repair_pid:-}" ]]; then
+    kill -TERM "$repair_pid" 2>/dev/null || true
+    touch "$repair_release"
+    wait "$repair_pid" || true
+  fi
+  cleanup_pids TERM "${second_pid:-}"
+  cleanup_test_server "$tmpdir" "${server_pid:-}" "$status"
+}
+trap cleanup EXIT
 unset HOLBUILD_REMOTE_CACHE_URL
 
 remote_root=$tmpdir/remote
-start_remote_cache_server "$remote_root" "$tmpdir/server"
+start_remote_cache_server "$remote_root" "$tmpdir/server" "$tmpdir/control"
 use_case_cache "$tmpdir/cache"
 
 project=$tmpdir/project
@@ -198,6 +208,278 @@ if grep -q '^log=' "$tmpdir/run.result"; then
   exit 1
 fi
 
+# Only a successful GET establishes a cache hit.
+echo 403 > "$tmpdir/control/cas-get-status-${first##*/}"
+run_exec_action_in_worker_dir run-forbidden "$spec"
+expect_exec_action run-forbidden 3 status=failed failure=unavailable
+rm "$tmpdir/control/cas-get-status-${first##*/}"
+
+# The action entry outlives its first blob. A new worker root changes the
+# output bytes, so rerunning must replace the entry, not just restore CAS.
+cp "$entry" "$tmpdir/run-dangling"
+mv "$first" "$tmpdir/run-lost"
+# A cache can still advertise a blob after its backing bytes disappear.
+echo 200 > "$tmpdir/control/cas-head-status-${first##*/}"
+run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 0 status=built "input-key=$run_key"
+rm "$tmpdir/control/cas-head-status-${first##*/}"
+repaired_first=$(output_blob "$run_key" first)
+[[ "$repaired_first" != "$first" ]]
+require_grep "^$tmpdir/worker-run-repair/action\$" "$repaired_first"
+cp "$entry" "$tmpdir/run-live"
+
+# A cached negative response must not authorize overwriting an origin hit.
+ac=${entry##*/}
+touch "$tmpdir/control/ac-stale-miss-$ac"
+run_exec_action_in_worker_dir run-stale-404 "$spec"
+cmp "$entry" "$tmpdir/run-live"
+expect_exec_action run-stale-404 3 status=failed failure=publish
+require_grep 'publishstart:[0-9]' "$tmpdir/run-stale-404.result"
+rm "$tmpdir/control/ac-stale-miss-$ac"
+
+# The origin changes between the initial lookup and publication, while
+# ordinary GETs still see the old entry.
+control=$tmpdir/control
+cp "$tmpdir/run-dangling" "$entry"
+for name in ac-stale ac-stale-next; do
+  cp "$tmpdir/run-dangling" "$control/$name-$ac"
+done
+cp "$tmpdir/run-live" "$control/ac-then-$ac"
+rm -f "$control/no-cache-gets"
+run_exec_action_in_worker_dir run-concurrent "$spec"
+expect_exec_action run-concurrent 3 status=failed failure=publish
+cmp "$entry" "$tmpdir/run-live"
+[[ $(grep -cFx "$ac" "$control/no-cache-gets") -ge 2 ]]
+
+# A corrupt origin response must not become permission to overwrite.
+cp "$tmpdir/run-dangling" "$entry"
+for name in ac-stale ac-stale-next; do
+  cp "$tmpdir/run-dangling" "$control/$name-$ac"
+done
+printf 'broken manifest\n' > "$control/ac-then-$ac"
+run_exec_action_in_worker_dir run-bad-entry "$spec"
+expect_exec_action run-bad-entry 3 status=failed failure=unavailable
+require_grep 'publishstart:[0-9]' "$tmpdir/run-bad-entry.result"
+printf 'broken manifest\n' | cmp - "$entry"
+
+# Rank the two nodes for this entry. The first node holds the dangling
+# manifest and the other holds a complete manifest with different outputs.
+main_url=$remote_url main_pid=$server_pid
+start_remote_cache_server "$tmpdir/remote-two" "$tmpdir/server-two" "$tmpdir/control-two"
+second_url=$remote_url second_pid=$server_pid
+remote_url=$main_url server_pid=$main_pid
+mkdir -p "$tmpdir/remote-two/ac" "$tmpdir/remote-two/cas"
+if [[ $(printf '%s:%s' "$main_url" "$ac" | sha256sum) > $(printf '%s:%s' "$second_url" "$ac" | sha256sum) ]]; then
+  lost_root=$remote_root lost_control=$control live_root=$tmpdir/remote-two live_control=$tmpdir/control-two
+else
+  lost_root=$tmpdir/remote-two lost_control=$tmpdir/control-two live_root=$remote_root live_control=$control
+fi
+cp "$tmpdir/run-dangling" "$lost_root/ac/$ac"
+cp "$tmpdir/run-live" "$live_root/ac/$ac"
+remote_url=$main_url,$second_url
+# The initial lookup finds the dangling preferred entry. The status
+# overrides apply to the backup's different output during repair.
+for status in 429 503; do
+  for node_control in "$lost_control" "$live_control"; do
+    printf '%s\n' "$status" > "$node_control/cas-get-status-${repaired_first##*/}"
+  done
+  run_exec_action_in_worker_dir "run-$status" "$spec"
+  expect_exec_action "run-$status" 3 status=failed failure=unavailable
+  require_grep 'publishstart:[0-9]' "$tmpdir/run-$status.result"
+  cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+  cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+done
+for node_control in "$lost_control" "$live_control"; do
+  rm "$node_control/cas-get-status-${repaired_first##*/}"
+done
+
+run_exec_action_in_worker_dir run-ring-conflict "$spec"
+expect_exec_action run-ring-conflict 3 status=failed failure=publish
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+
+# A transient preferred PUT must not overwrite an unread backup.
+rm "$lost_root/ac/$ac"
+printf '503\n' > "$lost_control/ac-put-status"
+run_exec_action_in_worker_dir run-failover-conflict "$spec"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+expect_exec_action run-failover-conflict 3 status=failed failure=publish
+require_grep 'publishstart:[0-9]' "$tmpdir/run-failover-conflict.result"
+
+# The same failure can route a new publication to an empty backup.
+rm "$live_root/ac/$ac"
+run_exec_action_in_worker_dir run-failover-empty "$spec"
+expect_exec_action run-failover-empty 0 status=built
+require_file "$live_root/ac/$ac"
+require_no_file "$lost_root/ac/$ac"
+rm "$lost_control/ac-put-status"
+cp "$tmpdir/run-dangling" "$lost_root/ac/$ac"
+cp "$tmpdir/run-live" "$live_root/ac/$ac"
+
+# The checksum can be correct while the inner manifest is invalid.
+python3 - "$tmpdir/run-live" "$tmpdir/run-bad-inner" <<'PYTEST'
+from hashlib import sha256
+from pathlib import Path
+from sys import argv
+
+wrapper, marker, manifest = Path(argv[1]).read_bytes().partition(b"manifest-text-v1\n")
+invalid = manifest.replace(b"kind=run\n", b"kind=bad\n")
+old_hash = sha256(manifest).hexdigest().encode()
+new_hash = sha256(invalid).hexdigest().encode()
+Path(argv[2]).write_bytes(wrapper.replace(old_hash, new_hash) + marker + invalid)
+PYTEST
+cp "$tmpdir/run-bad-inner" "$live_root/ac/$ac"
+run_exec_action_in_worker_dir run-ring-bad-inner "$spec"
+expect_exec_action run-ring-bad-inner 3 status=failed failure=unavailable
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-bad-inner"
+cp "$tmpdir/run-live" "$live_root/ac/$ac"
+
+# Rebuilding the preferred entry's exact bytes restores its CAS blob
+# but still conflicts with the backup's different result.
+run_exec_action_in_worker_dir run "$spec"
+expect_exec_action run 3 status=failed failure=publish
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+rm -f "$remote_root/cas/${first##*/}" "$tmpdir/remote-two/cas/${first##*/}"
+
+start_repair_worker() {
+  local name=$1 repair_dir=$tmpdir/worker-$1
+  repair_release=$2
+  mkdir -p "$repair_dir"
+  link_hol_toolchain_cache "$repair_dir/cache"
+  (
+    cd "$repair_dir"
+    export HOLBUILD_CACHE="$repair_dir/cache"
+    exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --remote-cache "$remote_url" exec-action "$spec" \
+      --cache-limit-gb 1000 --result "$tmpdir/$name.result"
+  ) > "$tmpdir/$name.log" 2>&1 &
+  repair_pid=$!
+}
+cancel_repair_worker() {
+  kill -TERM "$repair_pid"
+  sleep 0.2
+  touch "$repair_release"
+  worker_status=0
+  wait "$repair_pid" || worker_status=$?
+  repair_pid=
+}
+
+# Cancel during the second CAS check of the backup, after selection
+# and before the final manifest read. Neither replica should be written.
+mv "$repaired_first" "$tmpdir/run-cancel-blob"
+gate=$live_control/download-gate-${repaired_first##*/}
+touch "$gate-enable" "$gate-skip-first"
+start_repair_worker run-cancel-repair "$gate-release"
+wait_for_log_count '^observed$' "$gate-event" 1 30 "$repair_pid"
+cancel_repair_worker
+expect_exec_action run-cancel-repair 3 status=failed failure=unavailable
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+rm "$gate-enable" "$gate-skip-first" "$gate-skipped" "$gate-release" "$gate-event"
+mv "$tmpdir/run-cancel-blob" "$repaired_first"
+
+# A backup can regain its CAS blob without any change to its manifest.
+cp "$repaired_first" "$live_control/cas-then-${repaired_first##*/}"
+rm -f "$remote_root/cas/${repaired_first##*/}" "$tmpdir/remote-two/cas/${repaired_first##*/}"
+run_exec_action_in_worker_dir run-ring-restored "$spec"
+expect_exec_action run-ring-restored 3 status=failed failure=publish
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+require_file "$live_root/cas/${repaired_first##*/}"
+if [[ ! -e "$repaired_first" ]]; then
+  mv "$live_root/cas/${repaired_first##*/}" "$repaired_first"
+fi
+
+# A proxy can keep serving a cached CAS 404 after another publisher restores the blob.
+for node_control in "$lost_control" "$live_control"; do
+  touch "$node_control/cas-stale-miss-${repaired_first##*/}"
+done
+run_exec_action_in_worker_dir run-ring-stale-miss "$spec"
+expect_exec_action run-ring-stale-miss 3 status=failed failure=publish
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+for node_control in "$lost_control" "$live_control"; do
+  rm "$node_control/cas-stale-miss-${repaired_first##*/}"
+done
+
+# After repair's replica inspection sees a dangling copy, a concurrent
+# publisher replaces it. The subsequent read must protect the new entry.
+cp "$tmpdir/run-dangling" "$live_root/ac/$ac"
+cp "$tmpdir/run-live" "$live_control/ac-then-$ac"
+run_exec_action_in_worker_dir run-ring-race "$spec"
+expect_exec_action run-ring-race 3 status=failed failure=publish
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+
+echo 507 > "$lost_control/ac-put-status"
+run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 3 status=failed failure=unavailable
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+rm "$lost_control/ac-put-status"
+
+cp "$tmpdir/run-dangling" "$live_root/ac/$ac"
+echo 503 > "$live_control/ac-put-status"
+printf 'retry = 1\n' > "$tmpdir/curl-retry.conf"
+put_count() {
+  awk -v path="/ac/$ac" '$1 == "PUT" && $2 == path { count++ } END { print count+0 }' \
+    "$tmpdir/server/requests.log" "$tmpdir/server-two/requests.log"
+}
+before=$(put_count)
+HOLBUILD_REMOTE_CACHE_CURL_CONFIG=$tmpdir/curl-retry.conf run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 3 status=failed failure=unavailable
+require_grep 'using the curl command' "$tmpdir/run-repair.log"
+[[ $(put_count) == "$((before + 1))" ]] || { echo "curl retried the repair PUT" >&2; exit 1; }
+cmp "$lost_root/ac/$ac" "$tmpdir/run-dangling"
+cmp "$live_root/ac/$ac" "$tmpdir/run-dangling"
+rm "$live_control/ac-put-status"
+
+# The same worker root makes the rerun match the complete replica.
+cp "$tmpdir/run-live" "$live_root/ac/$ac"
+run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 0 status=built "input-key=$run_key"
+cmp "$lost_root/ac/$ac" "$tmpdir/run-live"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+remote_url=$main_url
+
+# The origin loses both the manifest and its blob while ordinary GETs
+# still see the old manifest. The rerun reproduces the same output bytes.
+rm "$entry" "$repaired_first"
+cp "$tmpdir/run-live" "$control/ac-stale-$ac"
+touch "$control/ac-stale-keep-$ac"
+
+# Pause the conditional PUT's GET. The cache hit check, the initial PUT
+# check, and both revalidations have made four reads by then.
+printf '%s\n' "$ac" > "$control/action-get-key"
+printf '4\n' > "$control/action-get-skip"
+touch "$control/action-get-enable"
+start_repair_worker run-cancel-republish "$control/action-get-release"
+wait_for_log_count '^5$' "$control/action-get-count" 1 30 "$repair_pid"
+cancel_repair_worker
+expect_exec_action run-cancel-republish 3 status=failed failure=unavailable
+[[ ! -e "$entry" ]] || { echo "cancelled worker published the expired entry" >&2; exit 1; }
+rm "$control/"{action-get-key,action-get-skip,action-get-enable,action-get-count,action-get-release}
+
+run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 0 status=built "input-key=$run_key"
+cmp "$entry" "$tmpdir/run-live"
+rm "$control/ac-stale-$ac" "$control/ac-stale-keep-$ac"
+
+# Restore an identical result when the backup cannot serve the action entry.
+cp "$tmpdir/run-live" "$lost_root/ac/$ac"
+cp "$tmpdir/run-live" "$live_root/ac/$ac"
+rm -f "$lost_root/cas/${repaired_first##*/}" "$live_root/cas/${repaired_first##*/}"
+echo 503 > "$live_control/ac-get-status-$ac"
+remote_url=$main_url,$second_url run_exec_action_in_worker_dir run-repair "$spec"
+expect_exec_action run-repair 0 status=built "input-key=$run_key"
+cmp "$lost_root/ac/$ac" "$tmpdir/run-live"
+cmp "$live_root/ac/$ac" "$tmpdir/run-live"
+if [[ ! -f "$repaired_first" ]]; then
+  mv "$tmpdir/remote-two/cas/${repaired_first##*/}" "$repaired_first"
+fi
+rm "$live_control/ac-get-status-$ac"
+
 # A changed context is a new run.
 cat >> "$project/src/CScript.sml" <<'SML'
 
@@ -210,9 +492,14 @@ SML
 exec_action_client build CTheory > /dev/null
 read -r run_key2 spec2 < <(export_run run.sml --support "$runner/data/conf.txt" --load helperLib run:CTheory)
 [[ "$run_key2" != "$run_key" ]]
-run_exec_action_in_worker_dir run2 "$spec2"
-expect_exec_action run2 0 status=built "input-key=$run_key2"
-require_file "$(ac_file "$run_key2")"
+# A new entry can publish while either rank of a two-node ring is down.
+for rank in primary backup; do
+  rm -f "$(ac_file "$run_key2")"
+  down=$(unreachable_cache_node "$main_url" "$(exec_action_cache_key "$run_key2")" "$rank")
+  remote_url=$down,$main_url run_exec_action_in_worker_dir "run2-$rank" "$spec2"
+  expect_exec_action "run2-$rank" 0 status=built "input-key=$run_key2"
+  require_file "$(ac_file "$run_key2")"
+done
 
 # A run in a toolchain theory's context has no parent.
 read -r hol_key hol_spec < <(export_run hol.sml hol:bool)
@@ -253,6 +540,39 @@ hol_first=$(output_blob "$hol_key" first)
 [[ $(sed -n 1p "$hol_first") == HOL:boolTheory ]] || { cat "$hol_first" >&2; exit 1; }
 [[ $(sed -n 3p "$hol_first") == */boolScript.sml ]] || { cat "$hol_first" >&2; exit 1; }
 printf '0\n' | cmp - "$(output_blob "$hol_key" second)"
+
+# A consumer distinguishes a missing producer from an unreadable one.
+read -r consumer_key consumer_spec < <(export_run hol.sml --input "$run_key:first" hol:bool)
+mv "$entry" "$tmpdir/producer-entry"
+run_exec_action_in_worker_dir producer-missing "$consumer_spec"
+expect_exec_action producer-missing 3 status=failed failure=input-missing
+mv "$tmpdir/producer-entry" "$entry"
+
+printf '403\n' > "$control/ac-get-status-$ac"
+run_exec_action_in_worker_dir producer-forbidden "$consumer_spec"
+expect_exec_action producer-forbidden 3 status=failed failure=unavailable
+rm "$control/ac-get-status-$ac"
+
+mv "$entry" "$tmpdir/producer-entry"
+printf 'broken manifest\n' > "$entry"
+run_exec_action_in_worker_dir producer-corrupt "$consumer_spec"
+expect_exec_action producer-corrupt 3 status=failed failure=unavailable
+cp "$tmpdir/run-bad-inner" "$entry"
+run_exec_action_in_worker_dir producer-bad-inner "$consumer_spec"
+expect_exec_action producer-bad-inner 3 status=failed failure=unavailable
+mv "$tmpdir/producer-entry" "$entry"
+
+producer_blob=$(output_blob "$run_key" first)
+printf '403\n' > "$control/cas-get-status-${producer_blob##*/}"
+run_exec_action_in_worker_dir producer-blob-forbidden "$consumer_spec"
+expect_exec_action producer-blob-forbidden 3 status=failed failure=unavailable
+rm "$control/cas-get-status-${producer_blob##*/}"
+mv "$producer_blob" "$tmpdir/producer-blob"
+printf 'bad bytes' > "$producer_blob"
+run_exec_action_in_worker_dir producer-blob-corrupt "$consumer_spec"
+expect_exec_action producer-blob-corrupt 3 status=failed failure=unavailable
+mv "$tmpdir/producer-blob" "$producer_blob"
+require_no_file "$(ac_file "$consumer_key")"
 
 # A script that raises, or leaves an output unwritten, fails as script, a
 # final failure, and nothing is cached.

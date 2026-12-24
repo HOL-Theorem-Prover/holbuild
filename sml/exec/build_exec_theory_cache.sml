@@ -170,6 +170,17 @@ val scratch_input_files : string list ref = ref []
 val scratch_input_bindings : (string * string) list ref = ref []
 val scratch_input_paths : string list ref = ref []
 
+(* What a script can read besides its action's own inputs. *)
+type script_inputs = {tool_cache : {name : string, dir : string} option, scratch : string list}
+
+val no_script_inputs : script_inputs = {tool_cache = NONE, scratch = []}
+
+fun script_inputs () : script_inputs =
+  {tool_cache = case (!tool_cache_name, !Base.tool_cache_dir) of
+                    (SOME name, SOME dir) => SOME {name = name, dir = dir}
+                  | _ => NONE,
+   scratch = !scratch_input_paths}
+
 val tool_cache_env = "HOLBUILD_TOOL_CACHE_DIR"
 val scratch_input_env = "HOLBUILD_SCRATCH_INPUT"
 
@@ -1410,6 +1421,11 @@ fun install_cache_entry {theory_blob, sml_text, object, refresh} input_key subje
     {proof_timeout = proof_timeout, sml_text = text}
   end
 
+fun install_extra_outputs input_key staged =
+  List.app (fn (path, hash, temp) =>
+    if Base.extra_output_in_place input_key path (fn () => hash) then ()
+    else Base.rename_replace {old = temp, new = path}) staged
+
 (* Restore a cache entry into a resolved action root. Install extras only
    after checking the theory header, and publish manifests last. *)
 fun install_local_cache_entry root input_key subject entry
@@ -1423,10 +1439,7 @@ fun install_local_cache_entry root input_key subject entry
         val temp = Base.temp_near (Path.concat (Path.dir path, "extra-output"))
         val _ = staged := (path, hash, temp) :: !staged
       in copy hash temp end
-    fun install () =
-      List.app (fn (path, hash, temp) =>
-        if Base.existing_extra_output_hash path = SOME hash then ()
-        else Base.rename_replace {old = temp, new = path}) (rev (!staged))
+    fun install () = install_extra_outputs input_key (rev (!staged))
     fun clean () = List.app (Base.remove_file o #3) (!staged)
     fun restore () =
       install_cache_entry
@@ -1455,11 +1468,8 @@ fun materialize_theory_cache keep_checkpoints allow_timeout_discrepancy project 
     fun materialize_extras () =
       let
         val extras = #extra_hashes (#blobs entry)
-        fun install staged () =
-          List.app (fn (path, hash, source) =>
-            if Base.existing_extra_output_hash path = SOME hash then ()
-            else Base.rename_replace {old = source, new = path}) staged
-        fun record staged = Base.materialize_extra_outputs project node extra_output_paths (install staged)
+        fun record staged = Base.materialize_extra_outputs project plan node extra_output_paths
+          (fn () => install_extra_outputs input_key staged)
       in
         if null extras then record []
         else

@@ -539,6 +539,19 @@ fun without_probes
     repl_on_failure = repl_on_failure, trknl = trknl, promote_preload = promote_preload,
     check_only = check_only, probe_points = false, scan_failures = scan_failures, goal_differences = goal_differences}
 
+(* The same policy for a theory that isn't a target: it saves only a failed
+   proof's prefix. *)
+fun without_checkpoint_target
+    (CheckpointPolicy {checkpoint, theorem_checkpoints, checkpoint_saves, checkpoint_seconds, proof_steps,
+      tactic_timeout, heavy_tactic_timeout, trace_steps, repl_on_failure, trknl, promote_preload, check_only,
+      scan_failures, probe_points, goal_differences, ...}) =
+  CheckpointPolicy {checkpoint = checkpoint, theorem_checkpoints = theorem_checkpoints,
+    checkpoint_saves = checkpoint_saves, checkpoint_target = false,
+    checkpoint_seconds = checkpoint_seconds, proof_steps = proof_steps, tactic_timeout = tactic_timeout,
+    heavy_tactic_timeout = heavy_tactic_timeout, trace_steps = trace_steps,
+    repl_on_failure = repl_on_failure, trknl = trknl, promote_preload = promote_preload,
+    check_only = check_only, probe_points = probe_points, scan_failures = scan_failures, goal_differences = goal_differences}
+
 fun trace_steps (CheckpointPolicy {trace_steps, ...}) = trace_steps
 fun repl_on_failure (CheckpointPolicy {repl_on_failure, ...}) = repl_on_failure
 fun trknl_enabled (CheckpointPolicy {trknl, ...}) = trknl
@@ -548,6 +561,17 @@ fun goal_differences (CheckpointPolicy {goal_differences, ...}) = goal_differenc
 fun probe_points_enabled (CheckpointPolicy {probe_points, ...}) = probe_points
 fun checked_evidence_enabled policy =
   probe_points_enabled policy orelse (checkpoint_enabled policy andalso isSome (Base.session_checkpoints ()))
+
+fun session_records_nothing policy =
+  isSome (Base.session_checkpoints ()) andalso not (checkpoint_saves_enabled policy) andalso
+  not (probe_points_enabled policy) andalso not (isSome (scan_failures policy))
+
+(* A state can remember the tool cache and scratch files its script was given,
+   so a state made with them is only for a run that is given the same ones.
+   One made without them suits any run.  A session run that records nothing
+   looks for those alone: its own states never reach a later run. *)
+fun resume_inputs policy =
+  if session_records_nothing policy then TheoryCache.no_script_inputs else TheoryCache.script_inputs ()
 
 fun preparation_recheck () = OS.Process.getEnv "HOLBUILD_REMOTE_PREPARATION_RECHECK" = SOME "1"
 fun timed_declarations policy = checked_evidence_enabled policy orelse preparation_recheck ()

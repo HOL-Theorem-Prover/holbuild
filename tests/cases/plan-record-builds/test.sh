@@ -6,6 +6,8 @@ _HOLDIR=$2
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../../lib.sh
 source "$SCRIPT_DIR/../../lib.sh"
+# shellcheck source=../../lib/generators.sh
+source "$SCRIPT_DIR/../../lib/generators.sh"
 export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 
 fail() { echo "$*" >&2; exit 1; }
@@ -22,6 +24,10 @@ tmpdir=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmpdir" "$?"' EXIT
 use_case_cache "$tmpdir/cache"
 export HOLBUILD_PLAN_RECORD=check
+
+sml_string() {
+  python3 -c 'import json, sys; print(json.dumps(open(sys.argv[1]).read()))' "$1"
+}
 
 make_project() {
   local dir=$1 extra=${2:-}
@@ -364,6 +370,33 @@ outputs = ["generated.txt"]'
   done
 }
 
+# GenTheory's edited text gives WriterTheory a file to write, and UseTheory
+# now reads it.  Planning stops for want of that file, but only after running
+# GenTheory, so the next build has it.
+generated_script_writes_input() {
+  local p=$tmpdir/generated-script next=$tmpdir/generated-script-next reads
+  mkdir -p "$next/src"
+  make_project "$p" '
+[actions.UseTheory]
+deps = ["WriterTheory"]'
+  write_action_theorem "$p" Use bool use_thm 'simp[]'
+  write_action_theorem "$p" Writer bool writer_thm 'simp[]'
+  write_generator "$p" Gen WriterScript.sml "$(sml_string "$p/src/WriterScript.sml")"
+  build "$p" "$tmpdir/script1.log" > /dev/null
+  write_generator "$next" Writer WriterML.sml '"structure WriterML = struct end\n"' \
+    'val () = let val out = TextIO.openOut "data.txt" in TextIO.output (out, "data\n"); TextIO.closeOut out end;'
+  sed -i 's/\["WriterML.sml"\]/["WriterML.sml", "data.txt"]/' "$next/src/WriterScript.sml"
+  write_generator "$p" Gen WriterScript.sml "$(sml_string "$next/src/WriterScript.sml")"
+  mapfile -t reads < <(read_input data.txt)
+  write_generator "$p" Use seen.txt "$(copy_of data.txt)" "${reads[@]}"
+  if (cd "$p" && "$HOLBUILD_BIN" build) > "$tmpdir/script2.log" 2>&1; then
+    fail "a build passed without the file that UseTheory reads"
+  fi
+  require_grep "extra dependency not found: .*data.txt" "$tmpdir/script2.log"
+  build "$p" "$tmpdir/script3.log" > /dev/null
+  require_grep data "$p/src/seen.txt"
+}
+
 unreadable_plan_input() {
   # Root can read these paths regardless of their mode bits.
   if [[ $EUID == 0 ]]; then return; fi
@@ -429,3 +462,4 @@ generated_extra_input
 generated_text_input
 generator_rewrites_input
 generator_removes_input
+generated_script_writes_input

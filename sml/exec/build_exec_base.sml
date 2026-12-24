@@ -55,11 +55,11 @@ val remove_tree = HolbuildRemoveTree.remove
 
 fun remove_trees paths = List.app remove_tree paths
 
-fun copy_binary src dst =
+fun copy_binary_using prepare src dst =
   let
     val input = BinIO.openIn src
       handle e => raise Error ("could not read " ^ src ^ ": " ^ General.exnMessage e)
-    val _ = ensure_parent dst
+    val _ = prepare dst
     val tmp = temp_near dst
     val output = BinIO.openOut tmp
       handle e => (BinIO.closeIn input; raise Error ("could not write " ^ dst ^ ": " ^ General.exnMessage e))
@@ -79,12 +79,16 @@ fun copy_binary src dst =
     handle e => (close_input (); close_output (); remove_file tmp; raise e)
   end
 
-fun link_or_copy_file src dst =
-  (ensure_parent dst;
-   remove_file dst;
-   if HolbuildActionSandbox.active () then copy_binary src dst
+val copy_binary = copy_binary_using ensure_parent
+val copy_binary_in_directory = copy_binary_using ignore
+
+fun link_or_copy_in_directory src dst =
+  (remove_file dst;
+   if HolbuildActionSandbox.active () then copy_binary_in_directory src dst
    else Posix.FileSys.link {old = src, new = dst}
-   handle OS.SysErr _ => copy_binary src dst)
+   handle OS.SysErr _ => copy_binary_in_directory src dst)
+
+fun link_or_copy_file src dst = (ensure_parent dst; link_or_copy_in_directory src dst)
 
 val read_text = HolbuildFileUtil.read_text
 
@@ -142,10 +146,42 @@ fun existing_extra_output_hash path =
     (SOME (HolbuildHash.file_sha256 path) handle IO.Io _ => NONE | OS.SysErr _ => NONE)
   else NONE
 
-fun install_staged_extra_output staged destination =
-  case existing_extra_output_hash destination of
-      SOME hash => if HolbuildHash.file_sha256 staged = hash then () else copy_binary staged destination
-    | NONE => copy_binary staged destination
+local
+  (* The generated files to keep, each with the input key it was written under. *)
+  val kept = ref (NONE : {path : string, input_key : string} list option)
+  fun is_kept file =
+    case !kept of
+        SOME files => List.exists (fn other => other = file) files
+      | NONE => HolbuildSourceIndex.takes_generated_inputs ()
+in
+(* Without a list, --generated-inputs keeps every generated file. *)
+fun keep_generated_files files = kept := SOME files
+
+(* Whether the file at PATH stays when a generator whose input key is INPUT_KEY
+   would install its own. *)
+fun extra_output_in_place input_key path new_hash =
+  HolbuildFileUtil.readable path andalso is_kept {path = path, input_key = input_key} orelse
+  (case existing_extra_output_hash path of
+       SOME hash => new_hash () = hash
+     | NONE => false)
+
+(* Whether NODE's extra outputs can stand without running or restoring it: not
+   when one was to be kept only under another input key. *)
+fun extra_outputs_stand plan input_key node =
+  let
+    fun is_expired path =
+      case !kept of
+          SOME files => List.exists (fn {path = other, ...} => other = path) files andalso
+                        not (is_kept {path = path, input_key = input_key})
+        | NONE => false
+  in
+    List.all (fn path => HolbuildFileUtil.readable path andalso not (is_expired path)) (source_extra_output_paths plan node)
+  end
+end
+
+fun install_staged_extra_output input_key staged destination =
+  if extra_output_in_place input_key destination (fn () => HolbuildHash.file_sha256 staged) then ()
+  else copy_binary staged destination
 
 fun logical_name node = HolbuildBuildPlan.logical_name node
 fun package node = HolbuildBuildPlan.package node
@@ -1668,9 +1704,10 @@ fun materialize_extra_outputs_at root owner scope outputs install =
 end
 end
 
-fun materialize_extra_outputs project node =
-  materialize_extra_outputs_at (project_artifact_root project) (extra_output_owner node)
-    (extra_output_scope project node)
+fun materialize_extra_outputs project plan node outputs install =
+  HolbuildBuildPlan.installing_outputs plan (outputs @ recorded_extra_outputs project node) (fn () =>
+    materialize_extra_outputs_at (project_artifact_root project) (extra_output_owner node)
+      (extra_output_scope project node) outputs install)
 
 (* Drops the ownership claims and action records of the theories of
    PACKAGES, whose extra-output roots were just emptied
