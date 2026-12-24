@@ -135,8 +135,13 @@ go through its rows:
 
 ### When theories write files that others read
 
-Planning runs no theories, so `plan --json` refuses a target if a theory in the plan
-writes SML sources, or a file that another one [reads](manifest.md#files-a-script-writes).
+Planning runs no theories, so `plan --json` refuses a target if something in the plan
+needs a file that a theory in the plan writes: a module that it loads or names, even if
+the file isn't there yet, or an input that it [declares](manifest.md#files-a-script-writes).
+It also refuses if a `[[generate]]` command has such an input, used or not. The message
+says what needs the file. Without targets the plan has every source of a project that
+sets no `roots`, so also a generated one that is there.
+
 With `--generated-inputs` it plans from the generated files that are there, for a
 program that runs those theories itself and then plans again. Give the option to
 `run-theory` and `run-script` too, so that they leave these files as they are.
@@ -190,7 +195,8 @@ A file that couldn't be read for the earlier plan counts as added, and one that 
 be read now as deleted.
 
 If the edit changes dependencies, the `reason` is `dependency_facts_changed`. If the
-earlier plan has `generators`, make a full plan. Otherwise run the command again from
+earlier plan has `generators`, make a full plan. The answer stays the same if a theory in
+it writes SML sources. Otherwise run the command again from
 the root of the snapshot. Give it the tables that the earlier plan
 wrote as `--base-load-index` and `--base-plan-deps`, and add `--plan-deps-delta-out`.
 An answer of type `need_sources` has the `paths` of files that the slice lacks: add

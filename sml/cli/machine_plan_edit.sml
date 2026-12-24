@@ -78,6 +78,17 @@ struct
         (map (fn package => (package, Index.source_graph_package_id package)) packages)
 
       val table = PlanDeps.load {path = #plan_deps tables, key = valOf (#plan_deps_key slice), delta = #delta tables}
+      (* An edit could add a reader of a source that a theory writes. *)
+      val scans_skipped = List.exists (List.exists (fn member =>
+        List.exists (fn arc => arc <> "." andalso Index.skip_dir arc) (String.fields (fn c => c = #"/") member))
+        o Project.package_members) packages
+      fun is_source file =
+        Plan.declares_source file orelse scans_skipped andalso isSome (Index.source_module (OS.Path.file file))
+      fun writes_source row =
+        case #theory (PlanDeps.entry row) of
+            SOME {extra_outputs, ...} => List.exists (is_source o #1) extra_outputs
+          | NONE => false
+      val _ = require (not (List.exists writes_source (PlanDeps.rows table)))
       val base_rows = by (#key o #keys o PlanDeps.entry) (PlanDeps.rows table)
       fun base_entry key = Option.map PlanDeps.entry (peek base_rows key)
       val rows_by_name = List.foldl (fn (row, names) =>
