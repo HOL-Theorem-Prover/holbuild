@@ -45,7 +45,8 @@ takes `--json` too. Most other commands refuse it, as do `--dry-run`, `--watch`,
 
 | `event` | When | Fields |
 |---|---|---|
-| `node_started` | a theory or module starts | the node's |
+| `node_started` | a theory or module starts its ordinary build or publication | the node's |
+| `build_attempt` | a local speculative theory attempt changes phase | the node's, `generation`, `phase`, `timestamp_ms`, and where applicable `duration_ms` and `detail` |
 | `node_finished` | it is done | the node's, `outcome`, `finished`, `total`, and `built_remotely` if true |
 | `node_failed` | it failed | the node's, `failure`, and `debug_artifacts` if kept |
 | `node_skipped` | something it needs failed | the node's, `reason` |
@@ -63,6 +64,27 @@ takes `--json` too. Most other commands refuse it, as do `--dry-run`, `--watch`,
 - The exit status says whether the build succeeded.
 - `from_cache` counts all theories restored from a cache, and `from_remote` those of
   them that this build copied from the remote cache.
+
+### Local pipelined attempts
+
+`generation` identifies an attempt within the build. `timestamp_ms` is a Unix
+timestamp. These events are flushed as they occur. An interrupted build may
+have an incomplete attempt.
+
+- `started` marks the HOL child launch. `script_started` measures startup and
+  ancestor loading, including any load-ahead waits. A wait can also report
+  `waiting_for_parent` and `parent_arrived` with the parent's name in `detail`.
+- `script_finished` measures script execution and `export_finished` reports the
+  export that precedes deferred proofs. `execution_finished` marks the end of
+  the HOL child, including deferred proofs and finalization after export.
+  Missing phase boundaries can occur when a child stops early.
+- `commit_ready` marks when a finished result can enter the commit queue.
+  `commit_started` measures time in that queue. `publishing` and `published`
+  bracket installation and cache publication for the staged result.
+- `failed`, `abandoned` and `discarded` give the attempt's outcome in the
+  respective cases, with a reason in `detail`. A completed speculative
+  execution only counts as a built theory when the normal node result is
+  emitted. An ordinary build, including a plain retry, uses the node events.
 
 ### Failures
 

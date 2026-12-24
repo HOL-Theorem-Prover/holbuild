@@ -169,6 +169,7 @@ use "sml/exec/theory_failure_scan.sml";
 use "sml/exec/theory_run_log.sml";
 use "sml/exec/build_exec_theory_actions.sml";
 use "sml/exec/run_theory_dependencies.sml";
+use "sml/exec/build_attempt_progress.sml";
 use "sml/exec/build_exec_local_build.sml";
 use "sml/exec/build_schedule.sml";
 use "sml/exec/build_exec_scheduling.sml";

@@ -1,6 +1,7 @@
 structure HolbuildBuildExecLocalBuild =
 struct
 local
+  structure Progress = HolbuildBuildAttemptProgress
   structure Base = HolbuildBuildExecBase
   structure Checkpoints = HolbuildBuildExecCheckpointStorage
   structure TheoryCache = HolbuildBuildExecTheoryCache
@@ -667,11 +668,11 @@ fun alias_cache_entry old_key new_key =
   handle e => Base.warn ("could not alias cache entry: " ^ General.exnMessage e)
 
 type speculative_result =
-  {stage_root : string, stage : string, log_dir : string,
+  {stage_root : string, stage : string, log_dir : string, progress : Progress.t option,
    generated_metadata : {parents : string list, mldeps : string list}}
 
 fun commit_speculative dat_hash_cache (options : ProofSetup.build_options) project plan keys toolchain_key node
-      ({stage_root, stage, log_dir, generated_metadata} : speculative_result) =
+      ({stage_root, stage, log_dir, generated_metadata, ...} : speculative_result) =
   let
     val policy = TheoryActions.checkpoint_policy_for_node options project node
     val input_key = HolbuildBuildPlan.input_key_for keys node
@@ -878,8 +879,11 @@ fun build_theory_node speculated dat_hash_cache (options : ProofSetup.build_opti
           (case speculated of
                SOME result =>
                  if HolbuildBuildPlan.inputs_stand plan node then
-                   commit_speculative dat_hash_cache options project plan keys toolchain_key node result
-                 else (Base.remove_tree (#stage_root result); build ())
+                   let fun install () = commit_speculative dat_hash_cache options project plan keys toolchain_key node result
+                   in case #progress result of SOME progress => Progress.publish progress install | NONE => install () end
+                 else
+                   (Option.app (fn p => Progress.finish p (Progress.Discarded "build inputs changed")) (#progress result);
+                    Base.remove_tree (#stage_root result); build ())
              | NONE => build ());
           HolbuildStatus.Built
         end
@@ -1035,8 +1039,11 @@ fun build_one prepare_probe is_settled is_failed speculated dat_hash_cache statu
         in
           (* Its outputs are final now; a digest taken earlier may be stale. *)
           HolbuildBuildPlan.forget_output_digest plan node;
-          HolbuildStatus.finish_node status identity outcome
-            (TheoryCache.ran_remotely (HolbuildBuildPlan.input_key_for keys node));
+          if Option.map Progress.published (Option.mapPartial #progress speculated) = SOME true then
+            HolbuildStatus.finish_published_node status identity
+          else
+            HolbuildStatus.finish_node status identity outcome
+              (TheoryCache.ran_remotely (HolbuildBuildPlan.input_key_for keys node));
           outcome
         end
   in
@@ -1844,31 +1851,50 @@ fun install_theory_outline root plan view stage base node =
   end
 
 (* The worker can finish before the watcher observes the marker; check it again after joining. *)
-fun with_outline_watch stage on_outline f =
+fun with_outline_watch_poll progress stage on_outline f =
   let
     val ready = OS.Path.concat(Base.stage_outline_dir stage, "ready")
     val mutex = Mutex.mutex ()
+    val changed = ConditionVar.conditionVar ()
     val finished = ref false
     val seen = ref false
+    val outcome = ref NONE
     fun locked g = (Mutex.lock mutex; g () before Mutex.unlock mutex)
-    fun published () = OS.FileSys.access (ready, []) handle OS.SysErr _ => false
-    fun claim () = locked (fn () => if !seen then false else (seen := true; true))
+    fun published () =
+      (case progress of NONE => true | SOME progress => Progress.armed progress) andalso
+      (OS.FileSys.access (ready, []) handle OS.SysErr _ => false)
+    fun observe_outline () =
+      if not (!seen) andalso published () then (seen := true; on_outline ()) else ()
+    fun observe_phases () = case progress of SOME p => Progress.poll p | NONE => false
+    fun pause () =
+      locked (fn () =>
+        (if !finished then () else
+           ignore (ConditionVar.waitUntil (changed, mutex, Time.now () + Time.fromMilliseconds 30));
+         not (!finished)))
     fun watch () =
-      if locked (fn () => !finished) then ()
-      else if published () then (if claim () then on_outline () else ())
-      else (OS.Process.sleep (Time.fromMilliseconds 30); watch ())
-    val failure = ref NONE
-    val watcher = Thread.fork (fn () => watch () handle e => failure := SOME e, [])
-    fun stop () =
-      (locked (fn () => finished := true);
-       while Thread.isActive watcher do OS.Process.sleep (Time.fromMilliseconds 10))
-    fun join () = (stop (); Option.app (fn e => raise e) (!failure))
-    val result = f () handle e => (join (); raise e)
+      (observe_outline ();
+       if (observe_phases () orelse not (!seen)) andalso pause () then watch () else ())
+    fun worker () =
+      let val result = (watch (); NONE) handle e => SOME e
+      in locked (fn () => (outcome := SOME result; ConditionVar.broadcast changed)) end
+    val _ = Thread.fork (worker, [])
+    fun join () =
+      let
+        fun wait () =
+          case !outcome of SOME result => result | NONE => (ConditionVar.wait (changed, mutex); wait ())
+      in
+        Option.app (fn e => raise e)
+          (locked (fn () => (finished := true; ConditionVar.broadcast changed; wait ())))
+      end
+    val result = f () handle e => (join (); ignore (observe_phases ()); raise e)
   in
     join ();
-    if published () andalso claim () then on_outline () else ();
+    observe_outline ();
+    ignore (observe_phases ());
     result
   end
+
+fun with_outline_watch stage on_outline f = with_outline_watch_poll NONE stage on_outline f
 
 exception AheadAbandoned of string
 

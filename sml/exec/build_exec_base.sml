@@ -1218,11 +1218,26 @@ fun withheld_outline stage =
 (* The build sets this from HOLBUILD_PROOF_THREADS or uses up to four of its jobs. *)
 val pipeline_proof_threads = ref 1
 
-fun phase_mark_expression name =
-  "(TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases " ^ name ^ "=\" ^ " ^
-  "LargeInt.toString (Time.toMilliseconds (Time.now ())) ^ \"\\n\"); TextIO.flushOut TextIO.stdErr)"
+val local_phase_log = ".hol/holbuild-local-phases"
+val script_start_mark = "holscriptstart"
+val script_end_mark = "holscriptend"
+val export_end_mark = "holexportend"
 
-(* Bind no names and start a fresh log line even after unterminated script output. *)
+fun phase_mark_expression name =
+  let
+    val copy =
+      if List.exists (fn mark => name = mark) [script_start_mark, script_end_mark, export_end_mark] then
+        "val _ = (if OS.FileSys.access (" ^ HolbuildToolchain.sml_string local_phase_log ^ ", []) then " ^
+        "let val out = TextIO.openAppend " ^ HolbuildToolchain.sml_string local_phase_log ^
+        " in TextIO.output (out, row ^ \"\\n\") before TextIO.closeOut out end else ()) " ^
+        "handle IO.Io _ => () | OS.SysErr _ => (); "
+      else ""
+  in
+    "(let val row = \"" ^ name ^ "=\" ^ LargeInt.toString (Time.toMilliseconds (Time.now ())); " ^
+    copy ^ "in TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases \" ^ row ^ \"\\n\"); " ^
+    "TextIO.flushOut TextIO.stdErr end)"
+  end
+
 fun phase_mark_line name = "val _ = " ^ phase_mark_expression name ^ ";"
 
 (* This stage file runs after the preload, including on checkpoint resume. *)
@@ -1335,7 +1350,7 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
     val recorder = if record_script_error then write_script_error_recorder (Path.dir path) else []
   in
   write_text path (String.concatWith "\n" (
-    [phase_mark_line "holscriptstart",
+    [phase_mark_line script_start_mark,
      "val _ = HolbuildRuntime.on_edit_script_failure := (fn () => (" ^ getOpt (failure_report, "()") ^ "));",
      "val HolbuildQUseFailOnError = ref false;"] @
     ["val _ = Listener.remove_listener Theory.delta_hook \"holbuild verdict\";"] @
@@ -1378,7 +1393,7 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
 fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only,
                            verdict_ready, edit_parents, scan} =
   let
-    val script_end = phase_mark_line "holscriptend"
+    val script_end = phase_mark_line script_end_mark
     val finish_declarations = if_structure_has "HolbuildProbePoints" ["finish_declarations"]
       "val _ = HolbuildProbePoints.finish_declarations ();"
     fun finish_edit path =
@@ -1411,7 +1426,7 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
                                        mldeps_report = mldeps_report} @
       ["val _ = " ^ export ^ ";"] @
       (if pipelined then
-         [phase_mark_line "holexportend",
+         [phase_mark_line export_end_mark,
           "val _ = HolbuildDeferred.publish_outline {sig_path = " ^ HolbuildToolchain.sml_string sig_path ^
           ", outline_dir = " ^ HolbuildToolchain.sml_string (stage_outline_dir (Path.dir path)) ^ "};",
           "val _ = HolbuildDeferred.prove_all " ^ Int.toString (!pipeline_proof_threads) ^ ";",
@@ -1420,7 +1435,7 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
             HolbuildToolchain.sml_string (stage_finalized_marker (Path.dir path)) ^ " \"\";"]
        else
          ["val _ = HolbuildRuntime.normalize_theory_export " ^ HolbuildToolchain.sml_string sig_path ^ ";",
-          phase_mark_line "holexportend"]) @
+          phase_mark_line export_end_mark]) @
       [peak_rss])
   in
     write_text path (String.concatWith "\n" lines ^ "\n")
