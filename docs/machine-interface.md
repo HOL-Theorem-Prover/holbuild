@@ -137,11 +137,11 @@ go through its rows:
 
 Planning runs no theories, so `plan --json` refuses a target if something in the plan
 needs a file that a theory in the plan writes: a module that it loads or names, even if
-the file isn't there yet, or an input that it
-[declares](manifest.md#files-a-script-writes). The message says what needs the file. A
-theory whose files nothing in the plan needs is planned like any other. Without
-targets the plan has every source of a project that sets no `roots`, so also a generated
-one that is there.
+the file isn't there yet, an input that it
+[declares](manifest.md#files-a-script-writes), or an input of the `[[generate]]` command
+that makes one of its files. The message says what needs the file. A theory whose files
+nothing in the plan needs is planned like any other. Without targets the plan has every
+source of a project that sets no `roots`, so also a generated one that is there.
 
 With `--generated-inputs` it plans from the generated files that are there, for a
 program that runs those theories itself and then plans again. Give the option to

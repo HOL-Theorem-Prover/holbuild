@@ -64,7 +64,6 @@ structure HolbuildBuildPlan : sig
   val extra_output_path: node -> string -> string
   val forget_output_digest: t -> node -> unit
   val forget_output_digests: t -> unit
-  val generated_extra_input_consumer: t -> {reader: node, file: string, generator: node} option
   val generated_source_owner_nodes: t -> node list
   val generated_source_owners: t -> string list
   val generated_sources: t -> node -> string list
@@ -941,6 +940,7 @@ fun reject_graph_unresolved analysis (graph : resolved_dependency_graph) selecte
         fun output node =
           Option.map (fn declaration => (node, declaration))
             (List.find (fn declaration =>
+               not (Option.isSome (HolbuildSourceIndex.extra_output_decl_problem declaration)) andalso
                Option.map #2 (HolbuildSourceIndex.source_module (Path.file declaration)) = SOME name)
                (#extra_outputs (deps_of analysis node)))
       in
@@ -1419,27 +1419,6 @@ fun input_places plan node (label, base, decl) =
       in {root = root, names = names} end
     val overlay = if Path.isAbsolute decl then NONE else input_overlay plan node (input_dir node label)
   in place base :: map place (case overlay of SOME dir => [dir] | NONE => []) end
-
-(* A selected theory whose extra input names a selected theory's extra
-   output: directly, through a directory holding it or with a glob. *)
-fun generated_extra_input_consumer plan =
-  let
-    val selected = selected_nodes plan
-    fun outputs node =
-      if #kind (source_of node) = HolbuildSourceIndex.TheoryScript then
-        map (fn declaration => (extra_output_path node declaration, node)) (#extra_outputs (dependencies plan node))
-      else []
-    val files = List.concat (map outputs selected)
-    fun generated node decl =
-      List.concat (map (fn {names, ...} => List.filter (names o #1) files) (input_places plan node decl))
-    fun first [] = NONE
-      | first (node :: rest) =
-          case List.concat (map (generated node) (extra_input_decls plan node)) of
-              (file, generator) :: _ => SOME {reader = node, file = file, generator = generator}
-            | [] => first rest
-  in
-    if null files then NONE else first selected
-  end
 
 (* Watch the declaring scripts and nearest existing overlay ancestor for outputs not on disk yet. *)
 fun expand_input plan node (label, base, decl) : input_expansion =

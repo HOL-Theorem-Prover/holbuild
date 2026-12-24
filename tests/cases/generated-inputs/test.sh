@@ -280,8 +280,10 @@ plain_plan() {
 }
 # refused_reader MESSAGE TARGET...
 refused_reader() {
-  if plain_plan "${@:2}" > "$tmpdir/reader.log" 2>&1; then
-    echo "a plan with a reader was not refused: $1" >&2
+  local status=0
+  plain_plan "${@:2}" > "$tmpdir/reader.log" 2>&1 || status=$?
+  if [[ $status != 4 ]]; then
+    echo "a plan with a reader gave exit status $status, not 4: $1" >&2
     exit 1
   fi
   require_grep "$1" "$tmpdir/reader.log"
@@ -334,6 +336,49 @@ cat >> "$reader/holproject.toml" <<'TOML'
 extra_deps = ["src/data.txt"]
 TOML
 refused_reader 'machine plan cannot key theory-generated extra inputs: UseTheory needs src/data.txt, which DataTheory writes' UseTheory
+
+make_reader input-link GenML.sml
+echo 'val n = 2' > "$reader/src/GenML.sml"
+ln -s GenML.sml "$reader/src/input.txt"
+cat >> "$reader/holproject.toml" <<'TOML'
+
+[actions.UseTheory]
+extra_deps = ["src/input.txt"]
+TOML
+needs UseTheory GenML.sml UseTheory
+
+make_reader command GenML.sml 'open Derived;'
+echo 'val n = 2' > "$reader/src/GenML.sml"
+cat >> "$reader/holproject.toml" <<'TOML'
+
+[[generate]]
+name = "copy"
+command = ["cp", "src/GenML.sml", "copy.txt"]
+inputs = ["src/GenML.sml"]
+outputs = ["copy.txt"]
+
+[[generate]]
+name = "derive"
+command = ["cp", "copy.txt", "src/Derived.sml"]
+inputs = ["copy.txt"]
+outputs = ["src/Derived.sml"]
+deps = ["copy"]
+TOML
+needs Derived GenML.sml UseTheory
+plain_plan GenTheory > "$tmpdir/unused-command.json"
+
+# Another script of the same name isn't the one that GenTheory writes.
+make_reader namesake examples/DemoScript.sml 'open DemoTheory;'
+write_generator "$reader" Demo demo.txt '"demo\n"'
+plain_plan UseTheory > "$tmpdir/namesake.json"
+
+make_reader absolute /none/MadeScript.sml
+cat >> "$reader/holproject.toml" <<'TOML'
+
+[actions.UseTheory]
+deps = ["MadeTheory"]
+TOML
+refused_reader 'unresolved action dependency MadeTheory in generated_reader:src/UseScript.sml' UseTheory
 
 # A dependency package's generator writes into this project's own state.
 maker=$tmpdir/maker

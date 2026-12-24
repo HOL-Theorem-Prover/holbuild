@@ -221,7 +221,7 @@ SML
   # An edit to the writer plans in full, runs it first, and records the
   # plan made after it.
   sed -i 's/x = 42/x = 43/' "$p/src/GenScript.sml"
-  reject_machine_plan "$p" 'machine plan cannot key theory-generated extra inputs: UseTheory needs src/GenML.sml, which GenTheory writes' ATheory UseTheory
+  reject_machine_plan "$p" 'machine plan cannot include theories that generate SML sources: UseTheory needs src/GenML.sml, which GenTheory writes' ATheory UseTheory
   require_grep "x = 42" "$p/src/GenML.sml"
   expect_build "full (GenTheory writes SML sources and is not up to date)" "$p" "$tmpdir/generated3.log"
   require_grep "holbuild: plan: full (theories that write SML sources ran)" "$tmpdir/generated3.log"
