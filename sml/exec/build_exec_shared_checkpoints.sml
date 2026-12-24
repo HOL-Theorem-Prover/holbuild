@@ -495,12 +495,13 @@ sig
       -> state option
   val accept_cached : slot -> {generation : string, deps_output_key : string, heap_key : string} ->
                       string -> WorkerInputs.action_spec -> bool
+  (* False if a later run has written the slot. *)
   val write : slot -> {generation : string, carry_previous : bool, attempt : string, inputs : inputs option,
                        action : Base.theory_action, base_state : string, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed : TheoryActions.edit_resume option, resume_before : int, prefix_complete : bool, declaration_ends : int list,
                        theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list, evidence : evidence, points : state list,
-                       deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option} -> unit
+                       deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option} -> bool
 end =
 struct
   structure Protocol = HolbuildAnalysisProtocol
@@ -1238,7 +1239,8 @@ struct
         (fn () => new_generation slot generation
           (fn () => publish (if carry_previous then read slot else NONE)))
     in
-      Option.app (trace_declarations generation) record
+      Option.app (trace_declarations generation) record;
+      isSome record
     end handle CheckpointStorage.UnusableState msg => raise Base.Error msg
 end
 

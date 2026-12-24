@@ -224,6 +224,7 @@ Events have a `type`:
 | `failed` | the run ended without storing it |
 | `proof_failure`, `point_ready` | from a scan, as in a build |
 | `outline_ready` | the theory can be loaded by its children before its proofs are checked |
+| `failed_prefix_saved` | with `--failed-prefix-only`, a failed proof's state is ready for the next run |
 | `abandoned` | it was cancelled, or was started before its parents were ready and can't go on; `why` says which |
 | `incremental_fallback` | a run from saved state isn't possible; run it with everything it needs. In `timings`, `rstmodrejn` counts the saved states refused for a missing or changed theory module |
 | `prepared_state` | `--prepare` is about to add a state by renaming the file `pending`; with its `boundary`, `bytes`, `replayed_us` and `save_us` |
@@ -264,6 +265,12 @@ A `verdict` has:
   A run resumes only from states made with the same `--tool-cache-dir` and
   `--scratch-input`. A run with `--no-checkpoint-saves`, and without `--probes-may-follow`
   or `--scan-failures`, resumes only from states made with neither, whatever it has itself.
+- `--failed-prefix-only` with `--session-checkpoints DIR` resumes from the states in
+  `DIR` but saves only a failed proof, for a theory that you don't expect to edit
+  next. A run that passes saves nothing and leaves `DIR` as it was. If a failed proof's
+  state was saved, `failed_prefix_saved` comes before `failed`, and its `source_sha256`
+  is the `--edit-base-sha` for the next run. Otherwise keep the one you have. A theory that
+  takes no checkpoints, like those of a dependency package by default, never saves one.
 - `--probes-may-follow` keeps the states of failed steps and puts their handles in the
   verdict.
 - `--edit-base-sha SHA256` names the script you ran last, to resume from its states.
@@ -277,10 +284,11 @@ A `verdict` has:
   in the script instead of checking it.
 - `--prepare` on a run with `--deps-output-key` and `--session-checkpoints` replays the
   script you ran last instead of checking it, and saves more states where replay takes
-  longest. The next edit then resumes closer to its change. It takes no edit options and
-  gives no verdict, and refuses a descriptor planned to save no checkpoints. You can kill
-  it at any time: a state is added whole or not at all. Kill it before you check the
-  theory again in the same directory, or that check waits until it ends.
+  longest. The next edit then resumes closer to its change. It takes no edit options or
+  `--failed-prefix-only`, gives no verdict, and refuses a descriptor planned to save no
+  checkpoints. You can kill it at any time: a state is added whole or not at all. Kill
+  it before you check the theory again in the same directory, or that check waits until
+  it ends.
 
 With `--control-fd`, you can also send lines to a run, for example `{"type":"cancel"}`.
 `run-script` runs a script in a theory's context and has its own events. `man holbuild`

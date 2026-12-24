@@ -1,6 +1,7 @@
 import contextlib
 import fcntl
 import io
+import json
 import os
 import signal
 import subprocess
@@ -181,7 +182,7 @@ def test_a_lease_the_process_itself_holds_is_not_a_hol_child(tmp_path: Path) -> 
 
 def test_process_tree_sums_only_anonymous_rss(monkeypatch: pytest.MonkeyPatch) -> None:
     children = {1: [2], 2: [3, 4], 3: [], 4: []}
-    monkeypatch.setattr(telemetry_module, "child_pids", children.__getitem__)
+    monkeypatch.setattr(telemetry_module, "child_pids", lambda pid, *, strict: children[pid])
 
     def status(path: str, **_: object) -> io.StringIO:
         pid = int(path.split("/")[2])
@@ -191,6 +192,38 @@ def test_process_tree_sums_only_anonymous_rss(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(telemetry_module, "open", status, raising=False)
     assert telemetry_module.process_tree_anon_kib(telemetry_module.process_tree_pids(1), 7200) == (7200, ("proc-3", 3, 3600))
+
+
+@pytest.mark.parametrize(("fault", "expected"), [("zombie", 256), ("reaped", 256), ("denied", "unreadable")])
+def test_starting_tree_omits_exited_descendants_but_rejects_unreadable_branches(
+    monkeypatch: pytest.MonkeyPatch, fault: str, expected: int | str,
+) -> None:
+    def tasks(path: str) -> list[str]:
+        pid = path.split("/")[2]
+        if pid == "2" and fault == "reaped":
+            raise FileNotFoundError(path)
+        return [pid]
+
+    def proc(path: str, mode: str = "r", **_options: str) -> io.StringIO | io.BytesIO:
+        if path == "/proc/1/task/1/children":
+            return io.StringIO("2")
+        if path == "/proc/2/task/2/children":
+            if fault == "denied":
+                raise PermissionError(path)
+            return io.StringIO("")
+        if path == "/proc/1/status":
+            return io.StringIO("Name:\troot\nRssAnon:\t256 kB\n")
+        if path == "/proc/2/status" and fault == "zombie":
+            return io.StringIO("Name:\tzombie\n")
+        if path == "/proc/2/stat" and fault == "zombie":
+            assert mode == "rb"
+            return io.BytesIO(b"2 (zombie) Z")
+        raise FileNotFoundError(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(telemetry_module.os, "listdir", tasks)
+        patch.setattr(telemetry_module, "open", proc, raising=False)
+        assert telemetry_module._starting_anon_kib(1) == expected
 
 
 # In vfork mode, the FIFO blocks the child before execve in its parent's memory.
@@ -310,6 +343,121 @@ def test_worker_ignores_a_stale_pending_start_file(tmp_path, monkeypatch) -> Non
         assert tracker.shortfall() == "starting_charges"
     finally:
         pending.close()
+
+
+@pytest.mark.parametrize(("available_gib", "refusal"), [(30, None), (12, "starting_charges")])
+def test_final_check_memory_decision_logs_recent_jobs_after_unlock(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    available_gib: int, refusal: str | None,
+) -> None:
+    class Refused(Exception):
+        pass
+
+    tracker = telemetry_module.CheckMemory(str(host.dir))
+    host.available(available_gib * GIB)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def hold(name: str, value: int, age: int) -> None:
+        path = host.dir / name
+        path.write_text(str(value))
+        os.utime(path, (now - age,) * 2)
+        file = host.held.enter_context(path.open())
+        fcntl.flock(file, fcntl.LOCK_EX)
+
+    root = os.getpid()
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as exited:
+        assert exited.wait() == 0
+    live_child = max(root, exited.pid) + 1
+    hold(f"lease-{root:X}-0", 3 * GIB, 1)
+    hold(f"lease-{exited.pid:X}-0", 3 * GIB, 2)
+    hold(f"lease-{root:X}-1", 3 * GIB, 30)
+    hold(f"lease-{root:X}-2", 3 * GIB, 8)
+    hold("lease-preparation-0", 3 * GIB, 3)
+    hold("lease-invalid-0", 3 * GIB, 4)
+    hold("pending-start-no-pid", 0, 5)
+    hold("pending-start-overlap", os.getsid(root), 6)
+    hold("pending-start-old", root + 100_000, 31)
+    hold("pending-start-unreadable", root + 200_000, 7)
+
+    def tree(pid: int, *, strict: bool) -> set[int]:
+        assert strict
+        with (host.dir / "lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return {root, live_child} if pid == root else {pid}
+
+    def sample(pid: int) -> tuple[str, int] | None:
+        if pid == root + 200_000:
+            raise PermissionError
+        if pid in (root, live_child, root + 100_000):
+            return "private-process-name", 256
+        return None
+
+    monkeypatch.setattr(telemetry_module, "process_tree_pids", tree)
+    monkeypatch.setattr(telemetry_module, "process_anon_kib", sample)
+
+    assert tracker.shortfall() == refusal
+    assert capsys.readouterr().err == ""
+    with pytest.raises(Refused) if refusal is not None else contextlib.nullcontext():
+        with tracker.reserve(attempt="attempt-id") as start:
+            assert start.refusal == refusal
+            assert capsys.readouterr().err == ""
+            if refusal is not None:
+                raise Refused
+            start.close()
+
+    (line,) = capsys.readouterr().err.splitlines()
+    prefix, data = line.split(" ", 1)
+    assert prefix == "holbuild-check-start-memory-v1"
+    record = json.loads(data)
+    jobs = {job["age_seconds"]: job for job in record.pop("jobs")}
+    shared_leases = [jobs.pop(1), jobs.pop(8)]
+    assert {job["anon_kib"] for job in shared_leases} == {512, "shared_tree"}
+    assert all(job["kind"] == "lease" and job["charge_bytes"] == 3 * GIB for job in shared_leases)
+    assert sorted(jobs.values(), key=lambda job: job["age_seconds"]) == [
+        {"kind": "lease", "age_seconds": 2, "charge_bytes": 3 * GIB, "anon_kib": "exited"},
+        {"kind": "pending", "age_seconds": 5, "charge_bytes": 3 * GIB, "anon_kib": "no_pid"},
+        {"kind": "pending", "age_seconds": 7, "charge_bytes": 3 * GIB, "anon_kib": "unreadable"},
+        {"kind": "pending", "age_seconds": 31, "charge_bytes": 3 * GIB, "anon_kib": 256},
+    ]
+    assert record == {
+        "attempt": "attempt-id",
+        "caller": "repeat_check",
+        "decision": refusal or "pass",
+        "available_bytes": available_gib * GIB,
+        "starting_bytes": 24 * GIB,
+    }
+
+
+def test_check_memory_yield_retries_do_not_log(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    tracker = telemetry_module.CheckMemory(str(host.dir))
+    host.available(5 * GIB)
+    retries: list[float] = []
+
+    def retry(seconds: float) -> None:
+        assert capsys.readouterr().err == ""
+        retries.append(seconds)
+        if len(retries) == 2:
+            host.available(6 * GIB)
+
+    monkeypatch.setattr(telemetry_module.SharedPreparationWait, "request_yield", lambda *_args, **_kw: True)
+    monkeypatch.setattr(time, "sleep", retry)
+    with tracker.reserve(attempt="retry-id", caller="call") as start:
+        assert start.refusal is None
+        start.close()
+
+    assert retries == [0.005, 0.005]
+    (line,) = capsys.readouterr().err.splitlines()
+    assert json.loads(line.split(" ", 1)[1]) == {
+        "attempt": "retry-id",
+        "caller": "call",
+        "decision": "pass",
+        "available_bytes": 6 * GIB,
+        "starting_bytes": 0,
+        "jobs": [],
+    }
 
 
 def test_releasing_a_pending_start_requires_an_available_admission_lock(host: Host) -> None:

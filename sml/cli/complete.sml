@@ -57,7 +57,7 @@ fun command name : command =
            ("--base-load-index", Nothing), ("--base-plan-deps", Nothing)],
          operands = Targets}
     | "run-theory" =>
-        {flags = ["--checkpoint-target", "--generated-inputs", "--force=theory", "--allow-cache-timeout-discrepancy", "--prepare"] @ theory_run_flags,
+        {flags = ["--checkpoint-target", "--failed-prefix-only", "--generated-inputs", "--force=theory", "--allow-cache-timeout-discrepancy", "--prepare"] @ theory_run_flags,
          valued = theory_run_valued @ [("--target", Theories), ("--input-key", Nothing), ("--plan", Nothing),
                    ("--event-fd", Nothing), ("--control-fd", Nothing), ("--late-parent", Theories),
                    ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),
