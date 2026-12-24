@@ -31,6 +31,7 @@ from helpers import (
     CLIENT_TOKEN,
     WORKER,
     WORKER_TOKEN,
+    FakeCache,
     Point,
     Settled,
     ac_key,
@@ -57,6 +58,7 @@ from remote_exec.app import create_app
 from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FrameKind, JsonValue
 from remote_exec.coordinator import Coordinator, call_notifications, call_queries, records
 from remote_exec.coordinator.call_notifications import ReadyCall
+from remote_exec.formats import WorkerKind
 from remote_exec.worker.call_pins import CallPins
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator as WorkerCoordinator
@@ -2386,6 +2388,46 @@ async def test_delayed_call_heartbeat_preserves_a_new_lease(http, point, coordin
         resume.set()
     assert heartbeat.result().status_code == 200
     assert (await http.post(f"/v1/work/{new.attempt_token}/heartbeat", headers=WORKER)).status_code == 200
+
+
+@pytest.mark.parametrize("healthy", [False, True])
+@pytest.mark.parametrize("latest_kind", ["ordinary", "check"])
+async def test_proof_call_uses_the_freshest_saver_memory_report(
+    http: httpx.AsyncClient,
+    cache: FakeCache,
+    coordinator: Coordinator,
+    latest_kind: WorkerKind,
+    healthy: bool,
+) -> None:
+    now = coordinator.clock() - timedelta(seconds=120)
+    coordinator.clock = lambda: now
+    point = await save_point(http, cache, "point")
+    now += timedelta(seconds=120)
+    previous: WorkerKind = "check" if latest_kind == "ordinary" else "ordinary"
+    coordinator.report_worker(
+        "saver",
+        previous,
+        ["standard"],
+        kind=previous,
+        host_report=make_host_report("saver", mem_available=(2 if healthy else 40) << 30),
+    )
+    now += timedelta(milliseconds=1)
+    coordinator.report_worker("saver", "check", ["standard"], kind="check", host_workers=32)
+    coordinator.report_worker(
+        "saver",
+        latest_kind,
+        ["standard"],
+        kind=latest_kind,
+        host_report=make_host_report("saver", mem_available=(40 if healthy else 2) << 30),
+    )
+
+    call_id = await start_call(http, point.request("fresh-memory"))
+    away = await call_claim(http, "elsewhere")
+    if healthy:
+        assert away.status_code == 204
+        await take_call(http, call_id, kind="check")
+    else:
+        assert away.status_code == 200 and away.json()["call_id"] == call_id and away.json()["off_host"]
 
 
 async def test_expired_call_holds_for_the_saver_again(http, point, coordinator: Coordinator) -> None:

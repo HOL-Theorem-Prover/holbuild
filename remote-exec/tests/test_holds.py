@@ -77,3 +77,23 @@ def test_first_check_placement_runs_only_while_the_hold_is_live() -> None:
     assert route.offers("away", "ordinary")
     assert route.until is None
     first_hosts.assert_not_called()
+
+
+def test_released_repeat_does_not_rehold_for_an_ordinary_saver() -> None:
+    state = holds.Holds()
+    tracker = HostTracker()
+    check = ReadyCheck(UUID(int=1), "standard", "input", "pkg:a", START)
+    tracker.seen("saver", "ordinary", ["standard"], lambda: START, kind="ordinary")
+
+    def no_hosts(_refusing_host: str | None) -> frozenset[str]:
+        return frozenset()
+
+    released = state.route_check(check, tracker, "saver", no_hosts, START, 0)
+    assert released.released == "no_check_worker"
+    assert state.track_check(check, released)
+    available = Mock(return_value=True)
+
+    route = state.route_check(check, tracker, "saver", no_hosts, START, 0, ordinary_saver=available)
+    assert route.offers("away", "ordinary")
+    assert route.dispatch("away") == "no_check_worker"
+    available.assert_not_called()

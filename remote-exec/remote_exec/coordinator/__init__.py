@@ -473,7 +473,10 @@ class _BuildChoice:
     only_held: bool
 
 
-_CheckHosts = Callable[[str, bool, str | None], frozenset[str]]
+@dataclass(frozen=True, slots=True)
+class _CheckHosts:
+    kept: Callable[[str], set[str]]
+    preferred: Callable[[str, bool, str | None], frozenset[str]]
 
 
 @dataclass
@@ -2208,19 +2211,32 @@ class Coordinator:
     ) -> CheckRouting:
         saver = self.locality_index.last_host.get(check.theory)
         loop = asyncio.get_running_loop()
+
+        def placement() -> _CheckHosts:
+            nonlocal check_hosts
+            if check_hosts is None:
+                check_hosts = self._check_hosts_by_tier(now)
+            return check_hosts
+
+        def ordinary_saver(host: str) -> bool:
+            return (
+                self.hosts.quarantine(host, self.clock) is None
+                and not self.hosts.memory_short(host, self.clock)
+                and self.hosts.has_memory_reading(host, now)
+                and self.hosts.has_idle_ordinary_worker(host, check.tier, now, include_pending=include_pending)
+                and host in placement().kept(check.tier)
+            )
+
         return self.holds.route_check(
             check,
             self.hosts,
             saver,
-            lambda refusing_host: (check_hosts or self._check_hosts_by_tier(now))(
-                check.tier,
-                include_pending,
-                refusing_host,
-            ),
+            lambda refusing_host: placement().preferred(check.tier, include_pending, refusing_host),
             now,
             loop.time(),
             deps=self.locality_index.deps_key(check.theory),
             include_pending=include_pending,
+            ordinary_saver=ordinary_saver,
         )
 
     def _check_hosts_by_tier(self, now: datetime) -> _CheckHosts:
@@ -2239,7 +2255,7 @@ class Coordinator:
                 hosts = tuple(host for host in hosts if host != refusing_host)
             return frozenset(hosts[: (len(hosts) + 1) // 2])
 
-        return preferred
+        return _CheckHosts(kept, preferred)
 
     def _first_check_hosts(
         self,

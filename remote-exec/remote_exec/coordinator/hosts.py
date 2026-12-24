@@ -616,6 +616,9 @@ class HostTracker:
     def has_memory_reading(self, host: str, now: datetime, *, report: HostReport | None = None) -> bool:
         if report is None:
             entry = self.reports.get(host)
+            check = self.check_reports.get(host)
+            if check is not None and (entry is None or check.at > entry.at):
+                entry = check
             if entry is None or (now - entry.at).total_seconds() >= HOST_REPORT_SECONDS:
                 return False
             report = entry.report
