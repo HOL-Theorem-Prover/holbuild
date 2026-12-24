@@ -480,6 +480,28 @@ streams repeat 0 --script "$runner/exit-0.sml"
 [[ $(line repeat HOL:boolTheory done) == "$(line exit-0 HOL:boolTheory done)" ]]
 cmp "$stream_dir/STDOUT" <(printf 'out\n')
 
+if [[ -w /proc/self/oom_score_adj ]]; then
+  for mode in tracked timed untimed; do
+    cat > "$runner/oom-score.sml" <<SML
+val input = TextIO.openIn "/proc/self/oom_score_adj";
+val score = TextIO.inputAll input before TextIO.closeIn input;
+val output = TextIO.openOut
+  (OS.Path.concat (valOf (OS.Process.getEnv "HOLBUILD_RUN_OUTPUT_DIR"), "$mode"));
+val _ = (TextIO.output (output, score); TextIO.closeOut output; print score);
+SML
+    options=(--output "$mode")
+    score_file=$stream_dir/$mode
+    case $mode in
+      tracked) options=(--streams); score_file=$stream_dir/STDOUT ;;
+      timed) options+=(--option timeout=60) ;;
+    esac
+    run_action "oom-score-$mode" 0 --remote-exec "$coordinator" --remote-only \
+      --script "$runner/oom-score.sml" "${options[@]}" hol:bool
+    line "oom-score-$mode" HOL:boolTheory done > /dev/null
+    require_grep '^200$' "$score_file"
+  done
+fi
+
 cat > "$runner/timeout.sml" <<'SML'
 val _ = (print "partial\n"; TextIO.flushOut TextIO.stdOut);
 val _ = OS.Process.sleep (Time.fromSeconds 60);

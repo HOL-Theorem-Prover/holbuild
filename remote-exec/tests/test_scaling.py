@@ -1382,17 +1382,18 @@ async def test_worker_count_must_fit_the_database_integer_over_http(
 
 
 @pytest.mark.parametrize(
-    ("n", "headroom"), [(None, (1, 3, 4, 6)), (2, (1, 2, 3, 4)), (3, (1, 3, 4, 6))],
+    ("per_32", "minimum", "headroom"),
+    [(3, 0, (1, 3, 4, 6)), (2, 0, (1, 2, 3, 4)), (3, 3, (3, 3, 4, 6))],
 )
 def test_room_counts_pending_checks_and_uses_independent_limits(
-    n: int | None, headroom: tuple[int, ...],
+    per_32: int, minimum: int, headroom: tuple[int, ...],
 ) -> None:
     from remote_exec.coordinator.hosts import HostLease, HostTracker
 
     for base, extra in zip((16, 32, 48, 65), headroom, strict=True):
         host = f"host-{base}"
         now = datetime.now(UTC)
-        tracker = HostTracker() if n is None else HostTracker(n)
+        tracker = HostTracker(per_32, minimum)
         tracker.seen(host, "check", ["high", "standard"], lambda: now, kind="check", host_workers=base)
         ordinary = HostLease(host, "ordinary", ["high", "standard"])
         special = HostLease(host, "check", ["high", "standard"], kind="check")
@@ -1469,9 +1470,30 @@ def test_tracking_more_leases_cannot_free_an_active_child(monkeypatch: pytest.Mo
     ).allowed
 
 
-def test_check_room_defaults_to_three_extra_per_32(coordinator: Coordinator) -> None:
-    settings = coordinator.settings.model_dump(exclude={"checks_above_base_per_32"})
-    assert Settings(**settings).checks_above_base_per_32 == 3
+def test_default_check_room(coordinator: Coordinator) -> None:
+    settings = coordinator.settings.model_dump(exclude={"checks_above_base_per_32", "checks_above_base_min"})
+    defaults = Settings(**settings)
+    assert defaults.checks_above_base_per_32 == 3
+    assert defaults.checks_above_base_min == 0
+
+
+def test_minimum_allows_three_rechecks_above_sixteen_ordinary_jobs(
+    coordinator: Coordinator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from remote_exec.coordinator.hosts import HostLease
+
+    monkeypatch.setenv("REMOTE_EXEC_CHECKS_ABOVE_BASE_MIN", "3")
+    settings = coordinator.settings.model_dump(exclude={"checks_above_base_min"})
+    tracker = Coordinator(coordinator.engine, coordinator.cache, Settings(**settings)).hosts
+    now = datetime.now(UTC)
+    tracker.seen("home", "check", ["standard"], lambda: now, kind="check", host_workers=16)
+    for index in range(16):
+        assert tracker.admit(uuid4(), HostLease("home", f"ordinary-{index}", ["standard"]), now).allowed
+    for index in range(3):
+        check = HostLease("home", f"check-{index}", ["standard"], kind="check")
+        assert tracker.admit(uuid4(), check, now).allowed
+    fourth = HostLease("home", "check-3", ["standard"], kind="check")
+    assert not tracker.admit(uuid4(), fourth, now).allowed
 
 
 @pytest.mark.parametrize("polls_again", [False, True])
@@ -2152,7 +2174,7 @@ async def test_released_check_placement(
     http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, path: str, state: str,
 ) -> None:
     coordinator.settings.warm_workers = 4 if state == "refused" else 2
-    prefer_burst = state in ("idle", "refused")
+    prefer_burst = state == "refused"
     warm = asdict(make_host_report("warm"))
     await save_repeat(http, cache, host_id="burst" if state == "refused" else "warm")
 
@@ -2268,6 +2290,79 @@ async def test_repeat_uses_its_burst_savers_idle_ordinary_worker_when_checks_are
     assert summary.dispatch == {"on_target": 1}
 
 
+@pytest.mark.parametrize(
+    ("state", "preferred", "path"),
+    [
+        ("warm", False, "push"), ("warm", True, "push"),
+        ("busy", False, "push"), ("busy", True, "push"),
+        ("warm", True, "pull"), ("busy", True, "pull"),
+        ("tail", True, "push"), ("short", True, "push"), ("refused", True, "push"),
+    ],
+)
+async def test_released_repeat_prefers_its_ordinary_saver(
+    http: httpx.AsyncClient, coordinator: Coordinator, cache: FakeCache, state: str, preferred: bool, path: str,
+) -> None:
+    coordinator.settings.warm_workers = 1 if state == "tail" else 4
+    burst = state in {"busy", "tail", "refused"}
+    home = make_host_report("home", rank=2 if burst else 0, memory_short=state == "short")
+    away = make_host_report("away", rank=1 if preferred else 0)
+    home_tiers = ["high", "standard"] if burst else ["standard"]
+    away_tiers = ["high", "standard"] if preferred else ["standard"]
+    await save_repeat(http, cache)
+    if state in {"busy", "tail"}:
+        await submit_as(http, "seed-busy", "busy")
+        seed = await claim(http, worker="home-ordinary", host=asdict(home))
+        assert seed is not None
+        await complete_built(http, cache, seed["attempt_token"], "seed-busy", checkpoint_target="true")
+        coordinator.report_worker(home.id, "home-check", ["standard"], kind="check", host_workers=16)
+        await submit_as(http, "edit-busy", "busy")
+        running = await claim(http, worker="home-check", host=asdict(home), kind="check", host_workers=16)
+        assert running is not None
+        if not preferred:
+            coordinator.report_worker(home.id, "home-check", ["standard"], kind="check", draining=True)
+    refused = None
+    if state == "refused":
+        coordinator.report_worker(home.id, "home-check", ["standard"], kind="check", host_workers=16)
+        batch = await submit_as(http, "edit", "repeat")
+        refused = await claim(http, worker="home-check", host=asdict(home), kind="check", host_workers=16)
+        assert refused is not None and refused["batch_id"] == str(batch)
+
+    now = coordinator.clock()
+    coordinator.clock = lambda: now
+
+    async def poll(report: HostReport, tiers: list[str], kind: WorkerKind = "ordinary") -> dict[str, Any] | None:
+        return await claim(
+            http, tiers[0], f"{report.id}-{kind}", host=asdict(report), also_claim=tiers[1:],
+            kind=kind, host_workers=16 if kind == "check" else None, wait_s=20,
+        )
+
+    tasks: dict[str, asyncio.Task[dict[str, Any] | None]] = {}
+    try:
+        for host, tiers, kind in (
+            (away, ["standard"], "check"), (away, away_tiers, "ordinary"), (home, home_tiers, "ordinary"),
+        ):
+            worker = f"{host.id}-{kind}"
+            if path == "pull" and kind == "ordinary":
+                coordinator.report_worker(host.id, worker, tiers, idle=True, host_report=host)
+                continue
+            tasks[worker] = asyncio.create_task(poll(host, tiers, kind))
+            await wait_until(lambda: any(w.worker == worker for w in coordinator.claim_waiters), 2)
+        if refused is None:
+            batch = await submit_as(http, "edit", "repeat")
+        else:
+            assert (await complete(http, refused["attempt_token"], result("edit", "failed", "memory_refused"))).is_success
+        winner = "home-ordinary" if state in {"warm", "busy"} else "away-ordinary"
+        if path == "pull":
+            picked = await claim(http, home_tiers[0], winner, host=asdict(home), also_claim=home_tiers[1:])
+        else:
+            picked = await asyncio.wait_for(asyncio.shield(tasks[winner]), 2)
+        assert picked is not None and picked["batch_id"] == str(batch)
+    finally:
+        for task in tasks.values():
+            task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+
 @pytest.mark.parametrize("full", [None, "ordinary", "finishing", "check"])
 @pytest.mark.parametrize("check_quarantined", [False, True])
 async def test_first_check_prefers_the_first_half_of_kept_hosts(
@@ -2311,6 +2406,9 @@ async def test_check_placement_scans_kept_hosts_once_per_tier_while_holds_are_li
 ) -> None:
     now = coordinator.clock()
     coordinator.clock = lambda: now
+    coordinator.settings.warm_workers = 2
+    coordinator.report_host(make_host_report("warm"))
+    coordinator.report_worker("warm", "warm-ordinary", ["standard"], idle=True)
     coordinator.report_host(make_host_report("burst"))
     coordinator.report_worker("burst", "ordinary", ["high", "standard"])
     coordinator.report_worker("burst", "check", ["high", "standard"], kind="check", host_workers=16)
@@ -2331,6 +2429,10 @@ async def test_check_placement_scans_kept_hosts_once_per_tier_while_holds_are_li
                 coordinator.holds.refusing_hosts[check.key] = "warm"
 
     assert coordinator._held_for(["high", "standard"], "burst") == {"high", "standard"}
+    assert scans == ["high", "standard"]
+    scans.clear()
+
+    assert coordinator._held_for(["high", "standard"], "warm") == {"standard"}
     assert scans == ["high", "standard"]
     scans.clear()
 

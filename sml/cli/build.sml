@@ -155,7 +155,8 @@ fun read_handoff ({project, tc, resolution, planner, ...} : execution) handoff_o
 
 fun finish_machine_plan ({project, planner, ...} : execution) finish_with
                         (result as {planned = {plan, ...}, ...} : Planner.result) =
-  if not (HolbuildSourceIndex.takes_generated_inputs ()) then finish_with NONE ignore result
+  if not (HolbuildSourceIndex.takes_generated_inputs ()) then
+    finish_with NONE (fn plan => GeneratedInputs.refuse_read {root = #root project, plan = plan}) result
   else
     let
       val found as {generators, ready, lacking} = GeneratedInputs.find plan

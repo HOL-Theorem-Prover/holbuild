@@ -473,7 +473,7 @@ class _BuildChoice:
     only_held: bool
 
 
-_CheckHosts = Callable[[str, bool, str | None], frozenset[str]]
+_CheckHosts = Callable[[str, bool, str | None, str | None], frozenset[str]]
 
 
 @dataclass
@@ -699,7 +699,7 @@ class Coordinator:
         # The copies other batches' workers built that releases are to mark done, by batch and key, with the
         # builder's log and whether the copy's batch loads ahead; see complete. Claims here pass over them meanwhile.
         self.peers_done: dict[UUID, dict[str, PeerResult]] = {}
-        self.hosts = HostTracker(settings.checks_above_base_per_32)
+        self.hosts = HostTracker(settings.checks_above_base_per_32, settings.checks_above_base_min)
         self.memory_log = MemoryLog(self.hosts)
         # The attempt tokens of the leases whose action published its outline (see outlined), oldest first.
         self.outlined_tokens: dict[UUID, None] = {}
@@ -2216,6 +2216,7 @@ class Coordinator:
                 check.tier,
                 include_pending,
                 refusing_host,
+                saver,
             ),
             now,
             loop.time(),
@@ -2239,7 +2240,28 @@ class Coordinator:
                 hosts = tuple(host for host in hosts if host != refusing_host)
             return frozenset(hosts[: (len(hosts) + 1) // 2])
 
-        return preferred
+        def with_saver(
+            tier: str,
+            include_pending: bool,
+            refusing_host: str | None,
+            saver: str | None,
+        ) -> frozenset[str]:
+            hosts = preferred(tier, include_pending, refusing_host)
+            if (
+                hosts
+                and saver is not None
+                and saver not in hosts
+                and saver != refusing_host
+                and self.hosts.quarantine(saver, self.clock) is None
+                and not self.hosts.memory_short(saver, self.clock)
+                and self.hosts.has_memory_reading(saver, now)
+                and self.hosts.has_idle_ordinary_worker(saver, tier, now, include_pending=include_pending)
+                and saver in kept(tier)
+            ):
+                return hosts | {saver}
+            return hosts
+
+        return with_saver
 
     def _first_check_hosts(
         self,

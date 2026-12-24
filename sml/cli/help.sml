@@ -331,11 +331,12 @@ fun command_text "build" =
     \Run a compiled solver function in a fresh HOL process started on the state saved\n\
     \at a proof point, and write each result it emits to the results file as it is\n\
     \found. The request names the point by the handle a `build --probes-may-follow`\n\
-    \build printed for it, the compiled modules and data files by content hash\n\
-    \(blobs of the cache), the entry `Structure.function`, an arguments blob, the\n\
-    \solver's cores and limits, an optional wall limit and an invocation id. Exits\n\
-    \zero only when the solver returned; the last frame of the results file says how\n\
-    \the call ended. A local call needs the project that printed the handle, or\n\
+    \build printed for it, files by content hash (blobs of the cache: module= for\n\
+    \compiled modules, read-only= for files that the solver only reads, data= for\n\
+    \others), the entry `Structure.function`, an arguments blob, the solver's cores\n\
+    \and limits, an optional wall limit and an invocation id. Exits zero only when\n\
+    \the solver returned; the last frame of the results file says how the call ended.\n\
+    \A local call needs the project that printed the handle, or\n\
     \--holdir PATH naming a ready toolchain in the cache (--trknl if it traces).\n\
     \Use --session-checkpoints DIR for states that run-theory saved there.\n\
     \Use --results-fd N to write the frames to an open descriptor and end with one\n\

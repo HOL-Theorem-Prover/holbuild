@@ -1,5 +1,31 @@
-structure HolbuildProofRuntime =
+(* A functor since a loaded Poly/ML module may hold no mutable state: see
+   exec/proof_runtime_module.sml. *)
+functor HolbuildProofRuntimeOf
+  (structure HolbuildRuntime : sig
+     val on_edit_exception : (exn -> unit) ref
+     val on_edit_script_failure : (unit -> unit) ref
+     val is_scan_export_rejection : (exn -> bool) ref
+     val on_scan_interrupt : (unit -> unit) ref
+     val restore_prover : unit -> unit
+   end
+   structure HolbuildCheckpointSaveRuntime : sig
+     val env_bool : string -> bool option
+     val remove_file : string -> unit
+     val file_exists : string -> bool
+     val rename_file : string -> string -> unit
+     val ok_path : string -> string
+     val write_text_atomically : string -> string -> unit
+     val checkpoint_io_failure : exn -> bool
+     val warn_checkpoint_failure : string -> string -> exn -> unit
+     val discard_checkpoint : string -> unit
+     val save_checkpoint : {label : string, default_share : bool, path : string, ok_text : string, depth : int} -> unit
+     val save_context_checkpoint : {label : string, default_share : bool, path : string, ok_text : string, depth : int} -> unit
+     val reset_context_checkpoint_gate : real -> unit
+   end) =
 struct
+
+structure HolbuildProbePoints =
+  HolbuildProbePointsOf (structure HolbuildCheckpointSaveRuntime = HolbuildCheckpointSaveRuntime)
 
 (* context_checkpoints: save a context after each theorem (the build's
    targets do; other theories save only failed prefixes).

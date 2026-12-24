@@ -521,6 +521,18 @@ def older_plan():
     p.refused(more)
 
 
+def unread_generator():
+    # Discovery skips a dot directory, unless a manifest lists it.
+    listed = {"holproject.toml": FILES["holproject.toml"].replace('members = ["src"', 'members = ["src", "src/.emit"'),
+              "src/.emit/note": ""}
+    for name, written, files, answer in (("found", "GenML.sml", {}, Project.refused), ("listed", ".emit/GenML.sml", listed, Project.refused),
+                                         ("skipped", ".emit/GenML.sml", {}, Project.same)):
+        p = Project(f"unread-{name}", {"src/GenScript.sml": script("Gen", body=extra("holbuild_extra_outputs", written)),
+                                       TOP: script("Top", ["Middle", "Gen"]), **files}).start()
+        p.same({SIDE: script("Side", body="(* content *)\n")})
+        answer(p, {SIDE: script("Side", ["Left"])})
+
+
 def usage():
     p = Project("usage").start()
     p.write(TOP, script("Top", ["Middle", "Left"]))
@@ -586,7 +598,7 @@ def random_edits(seed):
 CASES = [parents, libraries, unplanned, unmarked, unplanned_link, unplanned_unreadable, unplanned_artifacts,
          readable_edits, no_plan, dropped_input, dropped_alias, listed_files, generated_source, script_signature, source_dir,
          split_library, undecodable_path, selected_run, targets, git_dependency, overridden_dependency, aliased_source,
-         older_plan, generated_inputs, usage,
+         older_plan, generated_inputs, unread_generator, usage,
          *map(policy, POLICIES), *REFUSED, *UNPLANNED_REFUSED, *map(random_edits, range(4))]
 with ThreadPoolExecutor(int(os.environ.get("HOLBUILD_TEST_JOBS", "2"))) as pool:
     runs = [pool.submit(case) for case in reversed(CASES)]

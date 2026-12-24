@@ -39,14 +39,18 @@ structure HolbuildBuildPlan : sig
   val analysis_state: t -> HolbuildComponentProvider.analysis_state
   val build_key_index: node list -> (string * int) vector
   val cached_dependency_context_key: t -> node -> string -> string option
-  val cached_output_digest: t -> node -> string option
   val canonical_fields: string list -> string
   val canonical_list: string -> string list -> string list
   val changed_input: t -> string option
+  val declares_source: string -> bool
   val default_source_name: string -> string -> string
   val dependencies: t -> node -> HolbuildDependencies.t
   val dependency_cache_path: HolbuildSourceIndex.source -> string
   val dependency_reason_text: dependency_reason -> string
+  (* What a node's dependencies add to its deps_output_key, in
+     transitive_project_deps' order, and those without a digest.  The function
+     gives digests for dependencies with none remembered. *)
+  val dependency_output_lines: t -> (node -> string option) -> node -> {lines: string list, missing: node list}
   val describe: (node -> string list) -> string -> t -> unit
   val direct_external_libs: t -> node -> string list
   val direct_external_theories: t -> node -> string list
@@ -60,7 +64,6 @@ structure HolbuildBuildPlan : sig
   val extra_output_path: node -> string -> string
   val forget_output_digest: t -> node -> unit
   val forget_output_digests: t -> unit
-  val generated_extra_input_consumer: t -> node option
   val generated_source_owner_nodes: t -> node list
   val generated_source_owners: t -> string list
   val generated_sources: t -> node -> string list
@@ -361,7 +364,7 @@ type t =
    selected_adjacency : int list Vector.vector,
    dependency_closure_cache : node list option array,
    dependency_context_key_cache : (string * string) option array,
-   output_digest_cache : string option array,
+   output_line_cache : string option array,
    extra_inputs_key_cache : string option option array,
    input_expansions : (string, input_expansion) Binarymap.dict ref,
    input_hashes : (string, string) Binarymap.dict ref,
@@ -386,20 +389,18 @@ fun dependencies plan node = deps_of (analysis_state plan) node
 fun source_hash plan node = source_hash_of (analysis_state plan) node
 fun dependency_graph ({dependency_graph, ...} : t) = dependency_graph
 
-(* The extra outputs of NODE that discovery would find as SML sources (.sml
-   or .sig): not in a directory or file it skips, such as a dot-directory. *)
+(* Whether discovery would find an extra output as an SML source (.sml or
+   .sig): not in a directory or file it skips, such as a dot-directory. *)
+fun declares_source declaration =
+  case rev (path_components declaration) of
+      name :: dirs =>
+        (path_has_suffix ".sml" name orelse path_has_suffix ".sig" name) andalso
+        not (String.isPrefix "." name) andalso
+        not (List.exists HolbuildSourceIndex.skip_dir dirs)
+    | [] => false
+
 fun generated_sources plan node =
-  let
-    fun discoverable declaration =
-      case rev (path_components declaration) of
-          name :: dirs =>
-            (path_has_suffix ".sml" name orelse path_has_suffix ".sig" name) andalso
-            not (String.isPrefix "." name) andalso
-            not (List.exists HolbuildSourceIndex.skip_dir dirs)
-        | [] => false
-  in
-    map (extra_output_path node) (List.filter discoverable (#extra_outputs (dependencies plan node)))
-  end
+  map (extra_output_path node) (List.filter declares_source (#extra_outputs (dependencies plan node)))
 
 (* The selected theories that write SML sources discovery finds.  Until such
    a theory runs, its sources are missing or may be stale, so the plan cannot
@@ -678,19 +679,33 @@ fun remember_dependency_context_key
   Array.update(dependency_context_key_cache, plan_node_id plan node,
                SOME (context_id, value))
 
-(* A node's output digest, memoized while its outputs stay as they are; see
-   output_digest in build_exec.sml. *)
-fun cached_output_digest (plan as {output_digest_cache, ...} : t) node =
-  Array.sub(output_digest_cache, plan_node_id plan node)
+fun output_line node digest = key node ^ " " ^ digest ^ "\n"
 
-fun remember_output_digest (plan as {output_digest_cache, ...} : t) node digest =
-  Array.update(output_digest_cache, plan_node_id plan node, SOME digest)
+(* A node's output line, memoized while its outputs stay as they are; see
+   output_digest in build_exec_proof_setup.sml. *)
+fun remember_output_digest (plan as {output_line_cache, ...} : t) node digest =
+  Array.update(output_line_cache, plan_node_id plan node, SOME (output_line node digest))
 
-fun forget_output_digest (plan as {output_digest_cache, ...} : t) node =
-  Array.update(output_digest_cache, plan_node_id plan node, NONE)
+fun forget_output_digest (plan as {output_line_cache, ...} : t) node =
+  Array.update(output_line_cache, plan_node_id plan node, NONE)
 
-fun forget_output_digests ({output_digest_cache, ...} : t) =
-  Array.modify (fn _ => NONE) output_digest_cache
+fun forget_output_digests ({output_line_cache, ...} : t) =
+  Array.modify (fn _ => NONE) output_line_cache
+
+fun dependency_output_lines (plan as {output_line_cache, selected_node_index, ...} : t) digest_of node =
+  let
+    fun collect (id, (lines, missing)) =
+      case Array.sub(output_line_cache, id) of
+          SOME line => (line :: lines, missing)
+        | NONE =>
+            let val dep = Vector.sub(selected_node_index, id)
+            in
+              case digest_of dep of
+                  SOME digest => (output_line dep digest :: lines, missing)
+                | NONE => (lines, dep :: missing)
+            end
+    val (lines, missing) = project_dependency_fold plan collect node ([], [])
+  in {lines = rev lines, missing = rev missing} end
 
 (* The script's own directory in the root package; in a dependency, its
    directory under the package's extra-output root, so that no project writes
@@ -918,21 +933,37 @@ fun build_resolved_dependency_graph components analysis lookup selected =
      unresolved = unresolved, reverse = reverse}
   end
 
-fun reject_graph_unresolved (graph : resolved_dependency_graph) selected =
+fun reject_graph_unresolved analysis (graph : resolved_dependency_graph) selected =
   let
+    fun generator name =
+      let
+        fun output node =
+          Option.map (fn declaration => (node, declaration))
+            (List.find (fn declaration =>
+               not (Option.isSome (HolbuildSourceIndex.extra_output_decl_problem declaration)) andalso
+               Option.map #2 (HolbuildSourceIndex.source_module (Path.file declaration)) = SOME name)
+               (#extra_outputs (deps_of analysis node)))
+      in
+        case List.mapPartial output selected of
+            [] => ""
+          | (node, declaration) :: _ =>
+              "; " ^ logical_name node ^ " generates it as " ^ package node ^ ":" ^
+              normalize_path (Path.concat (Path.dir (relative_path node), declaration))
+      end
     fun check node =
       case graph_values (#unresolved graph) node of
           [] => ()
         | {name, reason = DeclaredActionDependency, ...} :: _ =>
             raise HolbuildProject.Error ("unresolved action dependency " ^ name ^ " in " ^
-                                        package node ^ ":" ^ relative_path node)
+                                        package node ^ ":" ^ relative_path node ^ generator name)
         | {name, reason = ExtractedHoldepMention, ...} :: _ =>
             raise HolbuildProject.Error ("unknown theory " ^ name ^ " in " ^
                                          package node ^ ":" ^ relative_path node ^
-                                         ": no source in the project, its packages or HOL provides it")
+                                         ": no source in the project, its packages or HOL provides it" ^
+                                         generator name)
         | {name, ...} :: _ =>
             raise HolbuildProject.Error ("unresolved load " ^ name ^ " in " ^
-                                         package node ^ ":" ^ relative_path node)
+                                         package node ^ ":" ^ relative_path node ^ generator name)
   in List.app check selected end
 
 fun write_test_dependency_graph (graph : resolved_dependency_graph) =
@@ -1013,7 +1044,7 @@ fun assemble {nodes, name_index, roots, selected, analysis, dependency_graph, ho
        build_selected_adjacency selected_key_index selected dependency_graph,
      dependency_closure_cache = Array.array(length selected, NONE),
      dependency_context_key_cache = Array.array(length selected, NONE),
-     output_digest_cache = Array.array(length selected, NONE),
+     output_line_cache = Array.array(length selected, NONE),
      extra_inputs_key_cache = Array.array(length selected, NONE),
      input_expansions = ref (Binarymap.mkDict String.compare),
      input_hashes = ref (Binarymap.mkDict String.compare),
@@ -1044,7 +1075,7 @@ fun plan_roots components analysis holdir sources roots_of =
       HolbuildToolchain.time_phase "dependency.toposort"
         (fn () => topo_sort_resolved reachable roots dependency_graph)
     val _ = write_test_dependency_graph dependency_graph
-    val _ = reject_graph_unresolved dependency_graph selected
+    val _ = reject_graph_unresolved analysis dependency_graph selected
     val _ = reject_source_uses analysis selected
     val _ = validate_extra_output_ownership analysis selected
   in
@@ -1388,23 +1419,6 @@ fun input_places plan node (label, base, decl) =
       in {root = root, names = names} end
     val overlay = if Path.isAbsolute decl then NONE else input_overlay plan node (input_dir node label)
   in place base :: map place (case overlay of SOME dir => [dir] | NONE => []) end
-
-(* A selected theory whose extra input names a selected theory's extra
-   output: directly, through a directory holding it or with a glob. *)
-fun generated_extra_input_consumer plan =
-  let
-    val selected = selected_nodes plan
-    fun outputs node =
-      if #kind (source_of node) = HolbuildSourceIndex.TheoryScript then
-        map (extra_output_path node) (#extra_outputs (dependencies plan node))
-      else []
-    val files = List.concat (map outputs selected)
-    fun generated node decl =
-      List.exists (fn {names, ...} => List.exists names files) (input_places plan node decl)
-  in
-    if null files then NONE
-    else List.find (fn node => List.exists (generated node) (extra_input_decls plan node)) selected
-  end
 
 (* Watch the declaring scripts and nearest existing overlay ancestor for outputs not on disk yet. *)
 fun expand_input plan node (label, base, decl) : input_expansion =

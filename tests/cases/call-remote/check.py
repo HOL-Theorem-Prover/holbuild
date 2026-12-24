@@ -59,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
         if state["mode"] in ("unavailable", "module-unavailable", "unavailable-detail", "unavailable-empty"):
             tail = {"type": "tail", "cursor": 0, "state": "failed", "outcome": "unavailable"}
             details = {
-                "module-unavailable": "call module left the cache: FleetTest.pmo",
+                "module-unavailable": "call file left the cache: FleetTest.pmo",
                 "unavailable-detail": "timed out waiting for edit probe points",
                 "unavailable-empty": "",
             }
@@ -202,7 +202,7 @@ with server(Handler) as coordinator, server(OtherOrigin) as other:
 
     for mode, expected in [
         ("unavailable", b"unavailable the saved state or a required input is unavailable"),
-        ("module-unavailable", b"unavailable call module left the cache: FleetTest.pmo"),
+        ("module-unavailable", b"unavailable call file left the cache: FleetTest.pmo"),
         ("unavailable-detail", b"unavailable timed out waiting for edit probe points"),
         ("unavailable-empty", b"unavailable the saved state or a required input is unavailable"),
         ("failed", 'failed HOL exited before the solver finished\r\n\x1b[31mwrapper: could not start "HOL" λ\x1b[0m'.encode()),

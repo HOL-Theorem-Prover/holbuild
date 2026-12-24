@@ -18,6 +18,7 @@ local
   structure LocalBuild = HolbuildBuildExecLocalBuild
   structure Schedule = HolbuildBuildExecScheduling
   structure Modules = HolbuildBuildExecWorkerModules
+  structure RuntimeModule = HolbuildProofRuntimeModule
   structure Failure = HolbuildBuildExecWorkerInputs
   structure Diagnostics = HolbuildBuildExecWorkerDiagnostics
   structure Keys = HolbuildActionAuxKeys
@@ -293,7 +294,8 @@ local
   fun timings_field timings =
     Wire.field "timings" (Wire.object (map (fn (name, value) => Wire.field name (LargeInt.toString value)) timings))
 
-  fun verdict_reporter tc {send, observation, metrics, attempt_log, first_changed, verdict, proof_failure, proof_source} =
+  fun verdict_reporter tc {send, need_modules, observation, metrics, attempt_log, first_changed, verdict, proof_failure,
+                           proof_source} =
     let
       fun observed_phases early path =
         let val {started, outcome, ...} = !(!observation)
@@ -330,6 +332,7 @@ local
                   Status.json_string_field "toolchain_exact" (Base.exact_toolchain_key tc)]
                else [])
         in
+          if isSome started then need_modules (fn _ => []) else ();
           record_verdict ();
           send "verdict"
             ([Status.json_bool_field "ok" (not (isSome failed)),
@@ -401,33 +404,46 @@ local
           (List.filter (fn name => HolbuildCache.is_regular_entry (Path.concat (dir, name))) (files ()))))]
     end
 
-  (* Module files only speed up loads, so a failure here loses no output.
-     A run that loads its parents again after a failed try reports once. *)
-  fun report_missing_modules send count log_dir root tc wanted =
+  (* FIND gives the missing theory modules and lists them in the file it is
+     given.  A run checks before it loads its parents and before its verdict,
+     until it has sent the event.  An earlier run's caller may still have to read
+     its list, so a run without missing theory modules leaves that file alone.
+     Module files only speed up loads, so a failure here loses no output. *)
+  fun modules_need send log_dir tc =
     let
-      val reported = ref false
-      fun report () =
+      val sent = ref false
+      fun list_file name = Path.concat (log_dir, name)
+      fun check find =
         let
-          val list = Path.concat (log_dir, "theory-modules.list")
           val _ = Base.ensure_dir log_dir
-          val missing = Modules.module_key_inventory list root tc wanted
+          val filled = list_file "theory-modules.list"
+          val missing = find filled
+          val list = if null missing then list_file "no-theory-modules.list" else filled
+          val runtime = RuntimeModule.missing tc
           fun row (name, key) =
             Wire.object [Status.json_string_field "key" key, Status.json_string_field "name" name]
         in
-          count "modstoremissn" (length missing);
-          if null missing then ()
-          else send "modules_need"
-                 [Status.json_string_field "store" (Path.file (Base.module_store tc)),
-                  Status.json_string_field "holdir" (#holdir tc),
-                  Status.json_string_field "list" list,
-                  Wire.field "modules" (Wire.array (map row missing))]
+          if null missing andalso not runtime then false
+          else
+            (if null missing then Base.write_text list "" else ();
+             send "modules_need"
+               ([Status.json_string_field "store" (Path.file (Base.module_store tc)),
+                 Status.json_string_field "holdir" (#holdir tc),
+                 Status.json_string_field "list" list,
+                 Wire.field "modules" (Wire.array (map row missing))]
+                @ (if runtime then [Status.json_bool_field "proof_runtime" true] else []));
+             true)
         end
         handle Thread.Interrupt => raise Thread.Interrupt
              | e as Wire.EventOutput _ => raise e
-             | e => Base.warn ("theory modules not checked: " ^ General.exnMessage e)
+             | e => (Base.warn ("theory modules not checked: " ^ General.exnMessage e); false)
     in
-      fn () => if !reported then () else (reported := true; report ())
+      fn find => if !sent then () else sent := check find
     end
+
+  fun missing_theory_modules count root tc wanted list =
+    let val missing = Modules.module_key_inventory list root tc wanted
+    in count "modstoremissn" (length missing); missing end
 
   fun publish_outputs key policy target source_file {sig_path, sml_path, data_path} parents extras metadata =
     case Cache.publish_theory_cache (Cache.cache_warning_subject target source_file) key
@@ -578,8 +594,10 @@ local
           (event emit "deps_loaded" [Status.json_string_field "heap_key" (#deps_key action)]; notified := true))
       val finish_tools = Option.map (fn dir => prepare_tool_cache send control (Descriptor.tool_key descriptor (Path.file dir)) dir)
                                     (#tool_cache request)
+      val need_modules = modules_need send (Storage.current_log_dir root package logical) tc
       val {observed_phases, send_verdict, recorded_verdict, ...} = verdict_reporter tc
-        {send = send, observation = observation, metrics = metrics, attempt_log = fn () => SOME (Cache.stage_build_output stage),
+        {send = send, need_modules = need_modules, observation = observation, metrics = metrics,
+         attempt_log = fn () => SOME (Cache.stage_build_output stage),
          first_changed = #first_changed request, verdict = verdict, proof_failure = proof_failure,
          proof_source = ref (if marked then SOME {file = source_hash, deps = #deps_key action} else NONE)}
       fun missing_state detail = raise IncrementalFallback (MissingState, detail)
@@ -636,9 +654,8 @@ local
       val _ = Base.read_only_module_store := true
       val _ = case view of
           RestoredCone {theories, ...} =>
-            Base.before_fresh_preload :=
-              report_missing_modules send count (Storage.current_log_dir root package logical) root tc
-                {project = theories, loads = #loads action}
+            Base.before_fresh_preload := (fn () =>
+              need_modules (missing_theory_modules count root tc {project = theories, loads = #loads action}))
         | SavedCone _ =>
         (Base.after_child_passed := (fn log =>
           if Diagnostics.log_names_missing_file (fn _ => true) log then
@@ -676,14 +693,18 @@ local
           fun execute resume parents =
             let
               fun run check =
-               LocalBuild.run_theory_action_checkpoints check (fn () => true)
-                 (fn () => if warm then missing_state "saved state could not be resumed" else ()) observe observer
-                 (SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
-                        report = SOME proved, scan_report = NONE, proof_failure = SOME (fn row => proof_failure := row),
-                        point_ready = NONE, scan_log = NONE, replay_until = NONE,
-                        validate = SOME (validate parents)}) NONE NONE false policy
-                 tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
-                 {original_source = source, script_source = source, completion_checkout = checkout} checkpoints
+                LocalBuild.run_theory_action_checkpoints
+                  {action = action, tc = tc, root = root, checkout = Descriptor.checkout descriptor,
+                   checkpoint_root = checkpoint_root, base_context = context, cache_allowed = false, speculative_log = NONE,
+                   sources = {original_source = source, script_source = source, completion_checkout = checkout},
+                   checkpoints = checkpoints}
+                  {check_cancelled = check, inputs_stand = fn () => true,
+                   retrying = fn () => if warm then missing_state "saved state could not be resumed" else (),
+                   observe_child = observe, observe_checked = observer,
+                   on_verdict = SOME {edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
+                     report = SOME proved, scan_report = NONE, proof_failure = SOME (fn row => proof_failure := row),
+                     point_ready = NONE, scan_log = NONE, replay_until = NONE, validate = SOME (validate parents)}}
+                  {resume = resume, policy = policy, early_failure = NONE}
             in
               if warm then (loaded (); run check)
               else with_marker marker loaded (fn marker_check => run (fn () => (marker_check (); check ())))
@@ -1210,7 +1231,7 @@ local
       val can_speculate = not (isSome edit_base)
       val pipelined =
         can_speculate andalso Control.present control andalso not forced andalso LocalBuild.pipeline_enabled options andalso
-        LocalBuild.pipelinable_machine_theory policy plan node andalso LocalBuild.has_context_tactics tc andalso
+        LocalBuild.pipelinable_machine_theory policy plan node andalso HolbuildToolchain.has_context_tactics tc andalso
         (null late orelse not (isSome (!HolbuildMachineMemory.settings)))
       fun visit (dep, seen) =
         if Binaryset.member (seen, Plan.key dep) then seen
@@ -1320,8 +1341,10 @@ local
                               Status.json_string_field "deps_output_key" deps_output_key] end) write_cone
       val proof_source = ref NONE
       fun name_source file deps = if marked then proof_source := SOME {file = file, deps = deps} else ()
+      val need_modules = modules_need send log_dir tc
       val {observed_phases, send_verdict, recorded_verdict} = verdict_reporter tc
-        {send = send, observation = observation, metrics = restore_metrics, attempt_log = fn () => !attempt_log,
+        {send = send, need_modules = need_modules, observation = observation, metrics = restore_metrics,
+         attempt_log = fn () => !attempt_log,
          first_changed = #first_changed request, verdict = verdict, proof_failure = proof_failure,
          proof_source = proof_source}
       fun outputs manifest export_ms =
@@ -1333,11 +1356,11 @@ local
       val _ = Cache.publish_builds_remotely := false
       val _ = Base.mark_deps_loaded := true
       val _ = Base.read_only_module_store := true
-      val _ = Base.before_fresh_preload :=
-        report_missing_modules send count log_dir root tc
+      val _ = Base.before_fresh_preload := (fn () =>
+        need_modules (missing_theory_modules count root tc
           {project = map (fn dep => (Actions.theory_name_from_logical (Base.logical_name dep), Base.load_stem dep))
                          (List.filter (not o is_late) theory_deps),
-           loads = List.concat (map (Base.preload_loads root plan) (late_nodes @ [node]))}
+           loads = List.concat (map (Base.preload_loads root plan) (late_nodes @ [node]))}))
       val _ = use_inputs request
       fun drop_cached text =
         ignore (Cache.drop_cache_manifest_if_unchanged cache HolbuildCacheBackend.Rejected key text)
@@ -1520,16 +1543,21 @@ local
           fun execute resume =
             let
               fun run directory selected = with_marker marker (fn () => loaded heap_key) (fn marker_check =>
-                LocalBuild.run_theory_action_checkpoints (fn () => (marker_check (); check ())) (fn () => true)
-                  require_restored observe observer
-                  (SOME {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
-                         report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
-                         time_steps = true, report = SOME proved, scan_report = SOME (send "proof_failure"),
-                         proof_failure = SOME (fn row => proof_failure := row),
-                         point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
-                         validate = Option.map validate cached}) NONE NONE false policy
-                  tc root (#root project) directory context resume action
-                  {original_source = source, script_source = source, completion_checkout = checkout} selected)
+                LocalBuild.run_theory_action_checkpoints
+                  {action = action, tc = tc, root = root, checkout = #root project, checkpoint_root = directory,
+                   base_context = context, cache_allowed = false, speculative_log = NONE,
+                   sources = {original_source = source, script_source = source, completion_checkout = checkout},
+                   checkpoints = selected}
+                  {check_cancelled = fn () => (marker_check (); check ()), inputs_stand = fn () => true, retrying = require_restored,
+                   observe_child = observe, observe_checked = observer,
+                   on_verdict = SOME
+                     {edit = (session andalso not marked) orelse (marked andalso not (isSome (Proof.scan_failures policy))),
+                      report_parents = isSome cached orelse (session andalso not marked) orelse isSome (#first_changed request),
+                      time_steps = true, report = SOME proved, scan_report = SOME (send "proof_failure"),
+                      proof_failure = SOME (fn row => proof_failure := row),
+                      point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
+                      validate = Option.map validate cached}}
+                  {resume = resume, policy = policy, early_failure = NONE})
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
                   {update_store = saves, rejected = count_rejected_module}

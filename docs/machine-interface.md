@@ -135,8 +135,13 @@ go through its rows:
 
 ### When theories write files that others read
 
-Planning runs no theories, so `plan --json` refuses a target if a theory in the plan
-writes SML sources, or a file that another one [reads](manifest.md#files-a-script-writes).
+Planning runs no theories, so `plan --json` refuses a target if something in the plan
+needs a file that a theory in the plan writes: a module that it loads or names, even if
+the file isn't there yet, or an input that it [declares](manifest.md#files-a-script-writes).
+It also refuses if a `[[generate]]` command has such an input, used or not. The message
+says what needs the file. Without targets the plan has every source of a project that
+sets no `roots`, so also a generated one that is there.
+
 With `--generated-inputs` it plans from the generated files that are there, for a
 program that runs those theories itself and then plans again. Give the option to
 `run-theory` and `run-script` too, so that they leave these files as they are.
@@ -190,7 +195,8 @@ A file that couldn't be read for the earlier plan counts as added, and one that 
 be read now as deleted.
 
 If the edit changes dependencies, the `reason` is `dependency_facts_changed`. If the
-earlier plan has `generators`, make a full plan. Otherwise run the command again from
+earlier plan has `generators`, make a full plan. The answer stays the same if a theory in
+it writes SML sources. Otherwise run the command again from
 the root of the snapshot. Give it the tables that the earlier plan
 wrote as `--base-load-index` and `--base-plan-deps`, and add `--plan-deps-delta-out`.
 An answer of type `need_sources` has the `paths` of files that the slice lacks: add
@@ -305,6 +311,12 @@ has the cache's module `store`, the `key` and `name` of each missing module, the
 `holdir` and a `list` file. It may leave out a theory that is reached only through a
 library.
 
+holbuild's own proof code is a module too. Without it, each run that starts from saved
+dependencies first compiles that code, which takes about a second. If it's missing, the
+event has `"proof_runtime": true`. `modules` is then empty if no theory module is
+missing. A run that hasn't sent the event looks for this module again just before its
+verdict, because a run from saved dependencies loads no parents.
+
 After the run, write them in the same directory:
 
 ```sh
@@ -316,6 +328,9 @@ limit. Keep the directory and HOL until it ends: if a file it needs is gone, it 
 write nothing, and the exit status is still 0. A key means the same module on every
 machine with exactly the same HOL at the same path, so you can copy the files between
 them.
+
+The command also stores the proof code's module if it's missing. `modules_written` doesn't
+name that file.
 
 ## Probe points
 
@@ -386,8 +401,8 @@ The first line is `holbuild-call-request-v1`. Each other line is `KEY=VALUE`:
 | `file`, `deps` | the same as in the handle, or as `checked-file` and `checked-deps` below |
 | `entry` | the function, as `Structure.function` |
 | `arguments` | SHA-256 of the text to pass to it |
-| `module`, `data` | `SHA256 NAME`, once for each file. They are put in `files/NAME`, and modules are loaded in this order |
-| `producer-module`, `producer-data` | `RUN_KEY OUTPUT NAME`: the same, for an output of `run-action` |
+| `module`, `read-only`, `data` | `SHA256 NAME`, once for each file. They are put in `files/NAME`, and modules are loaded in this order |
+| `producer-module`, `producer-read-only`, `producer-data` | `RUN_KEY OUTPUT NAME`: the same, for an output of `run-action` |
 | `cores` | how many cores it may use, 1 by default |
 | `limits` | a text of its own |
 | `wall` | seconds it may take, waiting included |
@@ -395,8 +410,13 @@ The first line is `holbuild-call-request-v1`. Each other line is `KEY=VALUE`:
 
 Files are named by content. Put them in the local cache as `blobs/SHA256`, or for a
 fleet in the remote cache. Names are single path components, all different.
-Keep fleet module files read-only. A worker may read them directly from its blob
-cache. Each call receives its own writable copies of `data` and `producer-data`.
+Each call gets its own writable copy of a `data` file. A module or `read-only` file
+can't be written: holbuild links it from the cache, so use `read-only` for a large file
+that the function only reads. holbuild never loads a `read-only` file itself, but a
+module may open it while it loads. Leave a file that you put in the cache yourself
+writable: the first call that names it checks it and makes it read-only. A symlink there
+is followed, and its file is copied and checked for each call. If a linked file is
+removed from the cache while the call needs it, the call ends as `unavailable`.
 
 A handle without a saved state makes holbuild run the script up to that point first.
 Instead of a handle, you can name places in a script that a marked build has run:

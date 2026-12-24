@@ -24,6 +24,10 @@ datatype preloaded_layout = rows | columns | read_parents | write_parents | mark
 infix holbuild_ctxt;
 val _ = List.app load ["probe_points_runtime.sml", "diagnostic_limits.sml", "proof_ir_types.sml",
                        "tactic_compat_runtime.sml", "proof_runtime.sml"];
+structure HolbuildProofRuntime = HolbuildProofRuntimeOf
+  (structure HolbuildRuntime = HolbuildRuntime
+   structure HolbuildCheckpointSaveRuntime = HolbuildCheckpointSaveRuntime);
+structure HolbuildProbePoints = HolbuildProofRuntime.HolbuildProbePoints;
 
 val _ = Theory.new_theory "declarationTiming";
 fun config limit : HolbuildProbePoints.config =

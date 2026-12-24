@@ -47,9 +47,10 @@ per line.
   `statement` is the SHA-256 of a HOL term in a cache blob, parsed at each
   boundary. `placeholders=true` skips earlier proofs and disables state saves.
 - `entry` names the qualified SML function. `arguments` is the SHA-256 of
-  its arguments blob. Each `module` and `data` line contains `SHA256 NAME`.
-  Use `producer-module=KEY OUTPUT NAME` or `producer-data=KEY OUTPUT NAME`
-  to supply the SHA-256 producer key, its output name, and the file name.
+  its arguments blob. Each `module`, `read-only` and `data` line contains
+  `SHA256 NAME`. Use `producer-module`, `producer-read-only` or
+  `producer-data` with `KEY OUTPUT NAME` to supply the SHA-256 producer key,
+  its output name, and the file name.
   The coordinator waits for an in-flight producer and reads its cached
   manifest before admitting the call. It sends the worker the output hash.
   For compiled modules, produce the output with `run-action --toolchain-exact`

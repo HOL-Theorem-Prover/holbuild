@@ -67,6 +67,7 @@ structure HolbuildTheoryCheckpoints : sig
   exception Error of string
   val file_pragma: string -> string
   val generated_code_pragma: string -> string
+  val if_structure_missing: string -> string -> string
   val instrument:
    {checkpoint_seconds: real,
      checkpoints: checkpoint list,
@@ -76,7 +77,9 @@ structure HolbuildTheoryCheckpoints : sig
      defer: checkpoint -> deferral,
      heavy_tactic_timeout: real option,
      probe_points: bool,
-     runtime_installed: bool,
+     (* What binds the proof runtime, or the probe points alone; NONE when
+        the script's heap holds the installed runtime. *)
+     runtime: {proof_runtime: string, probe_points: string} option,
      save_checkpoints: bool,
      scan_failures: scan option,
      share_failed_prefix: bool,
@@ -100,6 +103,9 @@ structure HolbuildTheoryCheckpoints : sig
   val source_line_pragma: string -> int -> string
   val starts_with: string -> int -> string -> bool
   val starts_with_bounded: string -> int -> int -> string -> bool
+  val use_checkpoint_save_runtime: unit -> string
+  val use_runtime: string -> string
+  val use_runtime_source: string -> string
 end =
 struct
 
@@ -234,11 +240,6 @@ fun option_real_sml NONE = "NONE : real option"
 fun option_string_sml NONE = "NONE : string option"
   | option_string_sml (SOME s) = "SOME " ^ HolbuildToolchain.sml_string s
 
-fun proof_ir_runtime_helper_path () =
-  case OS.Process.getEnv "HOLBUILD_PROOF_IR_RUNTIME" of
-      SOME path => path
-    | NONE => OS.Path.concat(HolbuildRuntimePaths.runtime_root (), "sml/proof_runtime.sml")
-
 fun use_runtime path = "HolbuildRuntime.use " ^ HolbuildToolchain.sml_string path
 
 fun use_runtime_source relative =
@@ -252,12 +253,9 @@ fun use_checkpoint_save_runtime () =
   if_structure_missing "HolbuildCheckpointSaveRuntime"
     (use_runtime_source "sml/checkpoint_save_runtime.sml")
 
-fun declaration_timing_prelude timeout_marker =
-  runtime_lines
-    ["val _ = " ^ if_structure_missing "HolbuildSha256" (use_runtime_source "sml/sha256.sml") ^ ";",
-     "val _ = " ^ use_checkpoint_save_runtime () ^ ";",
-     "val _ = " ^ if_structure_missing "HolbuildProbePoints" (use_runtime_source "sml/probe_points_runtime.sml") ^ ";",
-     "val _ = HolbuildProbePoints.load (Option.map OS.Path.dir (" ^ option_string_sml timeout_marker ^ "));",
+fun declaration_timing_prelude load timeout_marker =
+  load ^ runtime_lines
+    ["val _ = HolbuildProbePoints.load (Option.map OS.Path.dir (" ^ option_string_sml timeout_marker ^ "));",
      "val _ = OS.Process.atExit HolbuildProbePoints.finish_declarations;"]
 
 fun runtime_install_lines {checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all} =
@@ -308,32 +306,18 @@ fun checkpoint_save_runtime_prelude checkpoint_seconds =
      "val _ = HolbuildCheckpointSaveRuntime.reset_context_checkpoint_gate " ^
        Real.toString checkpoint_seconds ^ ";"]
 
-(* A heap saved after the proof runtime was installed (a theorem-context
-   checkpoint, say) already holds it: its key includes the runtime's identity,
-   so it is the same runtime, and the script only reinstalls it.  Otherwise
-   the script compiles it against the save runtime already in the heap when
-   available, so proof and declaration checkpoints share one context gate. *)
-fun runtime_prelude config =
-  let
-    val loads =
-      [use_runtime_source "sml/diagnostic_limits.sml",
-       if_structure_missing "HolbuildSha256" (use_runtime_source "sml/sha256.sml"),
-       use_runtime_source "sml/proof_ir_types.sml",
-       use_checkpoint_save_runtime (),
-       use_runtime_source "sml/probe_points_runtime.sml",
-       use_runtime_source "sml/tactic_compat_runtime.sml",
-       use_runtime (proof_ir_runtime_helper_path ())]
-    val load_line =
-      "val _ = " ^
-      if_structure_missing "HolbuildProofRuntime" ("(" ^ String.concatWith "; " loads ^ ")") ^ ";"
-  in
-    runtime_lines (load_line :: resume_theory_cpu_line :: runtime_install_lines config)
-  end
-
 (* For a script resumed from a failed-prefix checkpoint, whose heap holds the
    proof runtime. *)
 fun runtime_reinstall_prelude config =
   runtime_lines (resume_theory_cpu_line :: runtime_install_lines config)
+
+(* A heap saved after the proof runtime was installed (a theorem-context
+   checkpoint, say) already holds it: its key includes the runtime's identity,
+   so it is the same runtime, and the script only reinstalls it.  Otherwise
+   LOAD binds it over the save runtime already in the heap when available, so
+   proof and declaration checkpoints share one context gate. *)
+fun runtime_prelude load config =
+  load ^ runtime_reinstall_prelude config
 
 (* HOL's source parser reads top-level `#(FILE="...")` and `#(LINE=...)`
    declarations as location pragmas.  Staged scripts use them so that the
@@ -413,7 +397,7 @@ fun start_scan_proof scan checkpoint =
    after the script has run, where later bindings would shadow the
    theorem's; a theorem without them is not deferred, nor is a group with
    a block without them (build_exec's checkpoint_deferral). *)
-fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas}, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all, runtime_installed, defer} :
+fun instrument ({source, source_name, start_offset, checkpoints, declaration_checkpoints, terminations, declarations = {spans, line_pragmas}, probe_points, save_checkpoints, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, scan_failures, goal_differences, trace_all, runtime, defer} :
                 {source : string, source_name : string, start_offset : int, checkpoints : checkpoint list,
                  declaration_checkpoints : declaration_checkpoint list,
                  terminations : termination list, declarations : declaration_scan, probe_points : bool, save_checkpoints : bool,
@@ -424,7 +408,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  termination_repl : string option, scan_failures : scan option,
                  goal_differences : bool,
                  trace_all : bool,
-                 runtime_installed : bool,
+                 runtime : {proof_runtime : string, probe_points : string} option,
                  defer : checkpoint -> deferral}) =
   let
     val n = size source
@@ -482,14 +466,16 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
       probe_points orelse not (null active_checkpoints andalso null active_terminations) orelse
       (not (null spans) andalso not (null active_declaration_checkpoints))
     fun prelude () =
-      (if runtime_installed then ""
-       else if proof_runtime then runtime_prelude (runtime_config ())
+      (case runtime of
+         NONE => ""
+       | SOME {proof_runtime = load, probe_points = load_probe_points} =>
+       if proof_runtime then runtime_prelude load (runtime_config ())
        else
          (* Even with no checkpoints left to save, a resume starts its share
             of the theory's CPU time. *)
          (if start_offset > 0 orelse not (null active_declaration_checkpoints)
           then checkpoint_save_runtime_prelude checkpoint_seconds else "") ^
-         (if null spans then "" else declaration_timing_prelude timeout_marker)) ^
+         (if null spans then "" else declaration_timing_prelude load_probe_points timeout_marker)) ^
       termination_runtime_prelude active_terminations
     val position = ref start_position
     val timing_position = ref start_position
@@ -648,7 +634,7 @@ fun instrument ({source, source_name, start_offset, checkpoints, declaration_che
                  acc)
               end
     val prelude_text = prelude () ^
-      (if runtime_installed orelse null spans then ""
+      (if not (isSome runtime) orelse null spans then ""
        else "val _ = HolbuildAbortDeclaration := HolbuildProbePoints.abort_declaration;\n")
     val start_pragma = resume_at start_offset
   in
