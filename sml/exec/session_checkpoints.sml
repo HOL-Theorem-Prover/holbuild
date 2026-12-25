@@ -45,7 +45,7 @@ struct
           locked location (fn () =>
             let val modules = map module_line (Actions.saved_module_ids deps_loaded)
             in
-              if Shared.retain_checked_deps_heap (SOME location)
+              if Shared.retain_checked_deps_heap ignore (SOME location)
                    {deps_loaded = deps_loaded, source = deps_loaded, deps_key = deps_key, sha = sha, placed = NONE,
                     base_state = base_state, module_store = module_store}
               then HolbuildFileUtil.write_text_atomic (#stored location ^ ".modules") (KV.render modules)

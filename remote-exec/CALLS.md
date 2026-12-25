@@ -52,6 +52,10 @@ per line.
   Scripts with declared extra outputs replay from dependencies or source
   to recreate those files. They return no before-declaration handle, so
   follow-up calls use the location again.
+  A saved before-declaration handle retains the verified script source at
+  the paths its state captured. Reopening needs the same physical source
+  layout. The solver still runs in a private directory with its call inputs.
+  Saving or publishing the state can fail independently of the solver result.
 - `entry` names the qualified SML function. `arguments` is the SHA-256 of
   its arguments blob. Each `module` and `data` line contains `SHA256 NAME`.
   Use `producer-module=KEY OUTPUT NAME` or `producer-data=KEY OUTPUT NAME`

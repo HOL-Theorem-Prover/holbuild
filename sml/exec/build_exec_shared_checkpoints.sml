@@ -97,6 +97,10 @@ fun checked_preload_family_for portable heap_key =
   if portable then CheckpointStorage.probe_family_prefix ^ "portable-deps-" ^ heap_key
   else checked_preload_family heap_key
 
+fun source_preload_family heap_key source =
+  CheckpointStorage.probe_family_prefix ^ "source-deps-" ^
+  HolbuildHash.string_sha256 (HolbuildKVCodec.render [heap_key, source])
+
 fun shared_checkpoint_key heap_key kind checkpoint_key =
   HolbuildHash.string_sha256
     (KV.render ["holbuild-shared-checkpoint-v1", "heap=" ^ heap_key, "kind=" ^ kind,
@@ -450,7 +454,7 @@ sig
   type module_references
   datatype state_kind = Context of ProofSetup.proof_timeouts | FailedStep of ProofSetup.proof_timeouts |
                         FailedPoint of ProofSetup.proof_timeouts | Hole
-  datatype context_use = CheckedOnly | LocationOnly of string | Portable
+  datatype context_use = CheckedOnly | LocationOnly of string | Portable of HolbuildCallSource.t list
   type state = {start : int, boundary : int, prefix : string, reference : string, id : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : module_references, context_use : context_use}
@@ -469,6 +473,7 @@ sig
   val with_slot : string -> string option -> {package : string, relative_path : string} -> (slot -> 'a) -> 'a
   val inputs : {edit_goal_differences : bool option, edit_scan_failures : real option option} -> string -> WorkerInputs.action_spec -> HolbuildDependencies.t -> inputs
   val edit_dependencies : slot -> {input_key : string, source_hash : string} -> HolbuildDependencies.t option
+  val state_sources : state -> HolbuildCallSource.t list
   val state_modules : state -> TheoryActions.module_reference list
   val context_modules_available : string -> string -> state -> bool
   val assemble : inputs -> {source_hash : string, source_size : Position.int} ->
@@ -494,7 +499,7 @@ sig
   val generation : slot -> string option
   (* Adds a context to the record of ATTEMPT and, if given, GENERATION.
      Calls REPORT right before the rename from PENDING that adds it. *)
-  val retain_prepared : slot -> {attempt : string, generation : string option, portable_inputs : bool,
+  val retain_prepared : slot -> {attempt : string, generation : string option, sources : HolbuildCallSource.t list,
       action : Base.theory_action, source : string,
       base : string, restored : string list, deps_heap : string option, declaration : declaration,
       path : string, parents : (string * string) list, timeouts : ProofSetup.proof_timeouts,
@@ -523,7 +528,7 @@ struct
   datatype module_references = SavedModules of Substring.substring | NewModules of TheoryActions.module_reference list
   datatype state_kind = Context of ProofSetup.proof_timeouts | FailedStep of ProofSetup.proof_timeouts |
                         FailedPoint of ProofSetup.proof_timeouts | Hole
-  datatype context_use = CheckedOnly | LocationOnly of string | Portable
+  datatype context_use = CheckedOnly | LocationOnly of string | Portable of HolbuildCallSource.t list
   type state = {start : int, boundary : int, prefix : string, reference : string, id : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
                 files : (string * string) list, modules : module_references, context_use : context_use}
@@ -618,6 +623,9 @@ struct
 
   fun decode field = Protocol.unescape (Substring.string field)
 
+  fun state_sources ({context_use = Portable sources, ...} : state) = sources
+    | state_sources _ = []
+
   fun state_modules ({modules, ...} : state) =
     case modules of
         SavedModules text => unpack module_reference (decode text)
@@ -634,7 +642,7 @@ struct
     in
       if CheckpointStorage.file_exists path then Option.mapPartial read (read_text path) else NONE
     end handle IO.Io _ => NONE | OS.SysErr _ => NONE | Base.Error _ => NONE
-             | Option.Option => NONE | Empty => NONE | Overflow => NONE
+             | HolbuildCallSource.Unavailable => NONE | Option.Option => NONE | Empty => NONE | Overflow => NONE
 
   fun past_inputs text =
     String.isPrefix (CheckpointStorage.checked_index_header ^ "\n") text andalso
@@ -671,9 +679,18 @@ struct
               [reference, input_key] => Binarymap.insert (contexts, reference, LocationOnly input_key)
             | _ => raise Base.Error "invalid checked location context"
         val location_only = foldl location_context (Binarymap.mkDict String.compare) (index_rows lines "location-context")
+        fun source_context (row, contexts) =
+          case map decode (row_fields row) of
+              reference :: sources =>
+                Binarymap.insert (contexts, reference, Portable (map HolbuildCallSource.decode sources))
+            | _ => raise Base.Error "invalid checked source context"
+        val proven = foldl source_context (Binarymap.mkDict String.compare) (index_rows lines "source-context")
         fun context_use reference =
-          if Redblackset.member (portable, reference) then Portable
-          else getOpt (Binarymap.peek (location_only, reference), CheckedOnly)
+          case Binarymap.peek (proven, reference) of
+              SOME use => use
+            | NONE =>
+                if Redblackset.member (portable, reference) then LocationOnly (required lines "input_key")
+                else getOpt (Binarymap.peek (location_only, reference), CheckedOnly)
         fun module_list (row, lists) =
           case row_fields row of
               [key, encoded] =>
@@ -867,7 +884,7 @@ struct
         else [row "context-id" [#prefix state, #id state]]
       val replay =
         case #context_use state of
-            Portable => [row "portable-context" [#reference state]]
+            Portable sources => [row "source-context" (#reference state :: map HolbuildCallSource.encode sources)]
           | LocationOnly input_key => [row "location-context" [#reference state, input_key]]
           | CheckedOnly => []
     in
@@ -1043,7 +1060,7 @@ struct
                 FailedStep _ =>
                   if start > first_changed orelse start < #1 best orelse not (parents_match parents) then best
                   else
-                    (let val {continuation_ok, timeouts, source_name_key, states, modules, parents} =
+                    (let val {continuation_ok, timeouts, source_name_key, states, modules, parents, ...} =
                            TheoryActions.probe_generation store family reference
                          val chain = map path states
                     in
@@ -1068,17 +1085,31 @@ struct
           fun select () =
             if #source_hash prior <> base orelse #deps_key prior <> #deps_key action orelse
                #deps_output_key prior <> deps_output_key orelse #heap_key prior <> SOME heap_key orelse
-               #runtime prior <> ProofSetup.runtime_identity () then NONE
+               #runtime prior <> ProofSetup.runtime_identity () then run NONE
             else
               let
                 val context = context_resume ()
                 val boundary = getOpt (Option.map #boundary context, 0)
               in
                 case #2 (List.foldl failed_resume (boundary, NONE) (#points prior)) of
-                    NONE => Option.mapPartial resume_context context
-                  | point => point
+                    SOME saved => run (SOME saved)
+                  | NONE =>
+                      case context of
+                          NONE => run NONE
+                        | SOME state =>
+                            let
+                              fun fetch hash dst =
+                                WorkerInputs.fetch_spec_blob_from NONE {hash = hash, dst = dst}
+                                handle WorkerInputs.ActionFailed _ => raise HolbuildCallSource.Unavailable
+                              val running = ref false
+                            in
+                              HolbuildCallSource.with_files (fn () => ()) store fetch (state_sources state) (fn () =>
+                                (running := true; run (resume_context state)))
+                              handle HolbuildCallSource.Unavailable =>
+                                if !running then raise HolbuildCallSource.Unavailable else run NONE
+                            end
               end
-        in run (select ()) end
+        in select () end
     in
       case Option.mapPartial (fn prior => with_record_family slot (#family prior) (fn () => use prior)) (read slot) of
           SOME result => result
@@ -1107,18 +1138,8 @@ struct
         end
     end
 
-  fun portable_ancestry store previous {restored, deps_heap} =
-    case restored of
-        [] => true
-      | leaf :: _ => SOME leaf = deps_heap orelse
-          (case previous of
-               NONE => false
-             | SOME ({family, contexts, ...} : record) =>
-                 List.exists (fn state => #context_use state = Portable andalso
-                   leaf = TheoryActions.store_path store family (#reference state)) contexts)
-
   fun retain_prepared (slot as {store, path = index} : slot)
-        {attempt, generation = expected, portable_inputs, action, source, base, restored, deps_heap, declaration, path, parents, timeouts,
+        {attempt, generation = expected, sources, action, source, base, restored, deps_heap, declaration, path, parents, timeouts,
          staging, report} =
     let
       fun same_boundary (state : state) = #boundary state = #boundary declaration
@@ -1127,10 +1148,10 @@ struct
         Base.remove_trees (map (fn name => Path.concat (Path.dir index, name))
           (List.filter (String.isPrefix ".retain-") (HolbuildFileUtil.directory_names (Path.dir index))))
       val ancestry = {restored = restored, deps_heap = deps_heap}
-      fun portable record = portable_inputs andalso portable_ancestry store (SOME record) ancestry
       fun missing_from (record as {family, contexts, ...} : record) =
         if #attempt record <> attempt orelse (isSome expected andalso generation slot <> expected) orelse
-           List.exists (fn state => same_boundary state andalso (not (portable record) orelse #context_use state = Portable) andalso
+           List.exists (fn state => same_boundary state andalso
+             (null sources orelse (case #context_use state of Portable _ => true | _ => false)) andalso
              context_files_available store family state andalso
              context_modules_available store family state) contexts then NONE
         else SOME record
@@ -1141,7 +1162,7 @@ struct
             {start = start, boundary = boundary, prefix = prefix_key action prefix,
              reference = state, id = state, kind = Context timeouts, deps_key = #deps_key record,
              deps_output_key = #deps_output_key record, parents = parents, files = files,
-             modules = NewModules modules, context_use = if portable record then Portable else CheckedOnly}
+             modules = NewModules modules, context_use = if null sources then CheckedOnly else Portable sources}
           fun kept (d : declaration) =
             if #boundary d = boundary then
               {start = #start d, boundary = boundary, prefix = #prefix d,
@@ -1231,10 +1252,7 @@ struct
           val publish_chain = TheoryActions.checkpoint_publisher store family base_state
           val completed = List.filter (fn {start, ...} => isSome (Binarymap.peek (context_parents, start))) context_paths
           val ancestry = TheoryActions.resume_ancestry resumed
-          val use =
-            if context_use = Portable andalso not (portable_ancestry store previous ancestry) then CheckedOnly
-            else context_use
-          val fresh = map (context use) (TheoryActions.store_checked_contexts store family publish_chain source ancestry completed)
+          val fresh = map (context context_use) (TheoryActions.store_checked_contexts store family publish_chain source ancestry completed)
           val fresh_boundaries = Redblackset.addList (Redblackset.empty Int.compare, map #boundary fresh)
           fun carried (prior as {family = previous, ...} : record) =
             CheckpointStorage.with_store_family_lease store previous (fn () =>
@@ -1398,7 +1416,7 @@ fun with_verified_deps_heap {deps_loaded, base_state, module_store, sha} file in
     (verify () before Base.remove_file tmp) handle e => (Base.remove_file tmp; raise e)
   end
 
-fun retain_checked_deps_heap location {deps_loaded, source, deps_key, base_state, module_store, sha, placed} =
+fun retain_checked_deps_heap verified location {deps_loaded, source, deps_key, base_state, module_store, sha, placed} =
   let
     fun matches () = plain_heap source andalso HolbuildHash.file_sha256 source = sha
   in
@@ -1410,9 +1428,43 @@ fun retain_checked_deps_heap location {deps_loaded, source, deps_key, base_state
              else
                isSome (with_verified_deps_heap {deps_loaded = source, base_state = base_state,
                          module_store = module_store, sha = sha} stored
-                         (fn tmp => Base.rename_replace {old = tmp, new = stored})))
+                         (fn tmp => (verified tmp; Base.rename_replace {old = tmp, new = stored}))))
        | NONE => matches ())
   end
+
+(* Bind the source to the installed heap inode. Links made during restore
+   preserve this stamp, and replacing the store entry invalidates it. *)
+fun preload_stamp path =
+  Option.map (fn (dev, ino, modified) =>
+    HolbuildAnalysisProtocol.join
+      [SysWord.toString (Posix.FileSys.devToWord dev), SysWord.toString (Posix.FileSys.inoToWord ino),
+       LargeInt.toString (Time.toNanoseconds modified)])
+    (HolbuildBuildExecLocalBuild.file_stamp path)
+
+fun preload_source stored restored =
+  case HolbuildKVCodec.lines (HolbuildFileUtil.read_regular_text (stored ^ ".source")) of
+      [stamp, sha, source] =>
+        if preload_stamp restored = SOME stamp orelse
+           (preload_stamp stored = SOME stamp andalso HolbuildHash.file_sha256 restored = sha)
+        then SOME (HolbuildCallSource.decode source) else NONE
+    | _ => NONE
+  handle IO.Io _ => NONE | OS.SysErr _ => NONE | HolbuildCallSource.Unavailable => NONE
+
+fun retain_source_preload {store, heap, stored} source sha verified =
+  CheckpointStorage.with_store_family_lease store heap (fn () =>
+    let
+      val tmp = TheoryActions.store_temp stored
+      fun place () =
+        (Base.link_or_copy_file verified tmp;
+         let val stamp = valOf (preload_stamp tmp)
+         in
+          Base.rename_replace {old = tmp, new = stored};
+          HolbuildFileUtil.write_text_atomic (stored ^ ".source")
+            (HolbuildKVCodec.render [stamp, sha, HolbuildCallSource.encode source])
+         end)
+    in
+      (place () before Base.remove_file tmp) handle e => (Base.remove_file tmp; raise e)
+    end)
 
 (* The parent snapshots and checks the child's heap before trusting it.
    Lease the marker and verified bytes through publication and sibling restore, including across mounts. *)

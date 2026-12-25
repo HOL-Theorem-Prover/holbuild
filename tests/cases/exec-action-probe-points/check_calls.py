@@ -161,6 +161,14 @@ def handle_selector(handle: str) -> str:
     return f"handle={handle}\nfile={point.field('file')}\ndeps={point.field('deps')}\n"
 
 
+def location(saved: Point, *places: str) -> str:
+    return (
+        f"checked-file={saved.field('file')}\nchecked-deps={saved.field('deps')}\n"
+        f"action={saved.field('action')}\nattempt={saved.field('lease')}\n"
+        + "".join(f"location={place}\n" for place in places)
+    )
+
+
 def local_selector(record: Path, location: str) -> str:
     row, = json.loads(record.read_text())["local_actions"]
     action = row["action"]
@@ -489,6 +497,113 @@ def check_replayed_output(
             replay(pins, point, before, "done", "FleetTest.read_output")
             assert worker.candidate() == b"replayed output", worker.frames
             assert not worker.saved, worker.frames
+
+
+def check_optional_publication(root: Path, worker: CallCoordinator, call: Callable[[], None]) -> None:
+    status = root / "cache-control" / "cas-put-status"
+    requests = root / "server" / "requests.log"
+    previous = len(requests.read_text().splitlines())
+    status.write_text("503")
+    try:
+        with patch.dict(os.environ, HOLBUILD_TEST_CACHE_RETRY_DELAYS=""):
+            call()
+        assert any(line.startswith("PUT /cas/") for line in requests.read_text().splitlines()[previous:])
+        assert worker.outcome == "done" and worker.candidate() == b"0:T" and not worker.saved, worker.frames
+    finally:
+        status.unlink()
+
+
+def prepare_source_context(binary: str, url: str, root: Path, cache: Path) -> None:
+    offer = json.loads((root / "source-recall.result.prepare").read_text())
+    with TemporaryDirectory(dir=root, prefix="source-prepare-") as directory:
+        work = Path(directory)
+        (work / "request").write_text(offer["file"])
+        (work / "checkout").write_text("kept")
+        (work / "spec").write_bytes((cache / "blobs" / offer["spec"]).read_bytes())
+        (work / "memory").mkdir()
+        result = subprocess.run(
+            [binary, "--remote-cache", url, "--cooperate-dir", str(work / "memory"),
+             "--machine-max-mem", "128", "--child-charge", "64",
+             "exec-call", offer["spec"], offer["attempt"], "--prepare-edit", "64"],
+            env={**os.environ, "HOLBUILD_CACHE": str(cache)}, cwd=work,
+            capture_output=True, text=True, timeout=45,
+        )
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        evidence = (work / "preparation-results").read_text().splitlines()
+        assert evidence[-1] == "finished" and any(row.startswith("retained ") for row in evidence), evidence
+
+
+def check_source_handle(
+    worker: CallCoordinator, point: Point, cache: Path,
+    call: Callable[[Point, str | None, str, str], None],
+    boundary: str, mode: str, *, fresh_store: bool = False,
+) -> None:
+    call(point, boundary, "FleetTest.read_source", mode)
+    assert worker.outcome == "done" and worker.replayed, worker.frames
+    handle = worker.saved_point(point.spec)
+    result = worker.candidate()
+    paths = tuple(Path(path) for path in result.decode().splitlines())
+    assert len(set(paths)) == (2 if mode == "prepared" else 1), paths
+    store = cache / "checkpoint-store"
+    for path in set(paths):
+        assert path.parts[-3:] == ("src", "nested", "SourceRecallScript.sml"), path
+        if path.exists():
+            assert path.is_relative_to(store.resolve()), path
+            path.unlink()
+
+    if fresh_store:
+        store.rename(cache / "checkpoint-store-before-source-reopen")
+        (cache / "blobs" / point.field("file")).unlink(missing_ok=True)
+        assert not store.exists()
+    for _ in range(2):
+        call(handle, None, "FleetTest.read_source", mode)
+        assert worker.outcome == "done" and worker.candidate() == result, worker.frames
+        assert not worker.replayed and all(kind != "replay-us" for kind, _ in worker.frames), worker.frames
+        assert all(path.is_file() for path in paths), paths
+
+
+def check_reusable_source(
+    binary: str, url: str, root: Path, cache: Path, worker: CallCoordinator, timing: Path,
+    invoke: Callable[[CallPins, Point, str, str | None, str], None],
+) -> None:
+    source_cache = root / "worker-source-recall"
+    source_point = Point((root / "source-recall.spec").read_text().strip(),
+                         (root / "source-recall.handles").read_text().splitlines()[0])
+    source = (root / "project" / "src" / "nested" / "SourceRecallScript.sml").read_bytes()
+    source_first = f"before {source.index(b'Theorem early_source:')}"
+    source_last = f"before {source.index(b'Theorem late_source:')}"
+
+    def source_call(pins: CallPins, point: Point, place: str | None, entry: str, mode: str) -> None:
+        timing.unlink(missing_ok=True)
+        selector = None if place is None else location(point, place)
+        invoke(pins, point, mode, selector, entry)
+
+    with closing(CallPins(cache, worker)) as pins:
+        def fresh_call(point: Point, place: str | None, entry: str, mode: str) -> None:
+            source_call(pins, point, place, entry, mode)
+            if place is not None:
+                phases = timing.read_text()
+                assert "name=call-replay-context\t" not in phases and "name=call-replay-deps\t" not in phases, phases
+
+        source_call(pins, source_point, source_first, "FleetTest.optional_save", "find")
+        assert worker.outcome == "done" and worker.candidate() == b"0:T" and not worker.saved, worker.frames
+        check_optional_publication(root, worker, lambda: fresh_call(source_point, source_first, "FleetTest.describe", "find"))
+        check_source_handle(worker, source_point, cache, fresh_call, source_first, "deps")
+
+    with patch.dict(os.environ, HOLBUILD_CACHE=str(source_cache)), closing(CallPins(source_cache, worker)) as pins:
+        def source_from(phase: str) -> Callable[[Point, str | None, str, str], None]:
+            def run(point: Point, place: str | None, entry: str, mode: str) -> None:
+                source_call(pins, point, place, entry, mode)
+                if place is not None:
+                    phases = timing.read_text()
+                    assert f"name=call-replay-{phase}\tstatus=ok" in phases, phases
+
+            return run
+
+        check_source_handle(worker, source_point, source_cache, source_from("deps"), source_first, "deps")
+        prepare_source_context(binary, url, root, source_cache)
+        check_source_handle(worker, source_point, source_cache, source_from("context"), source_last, "prepared",
+                            fresh_store=True)
 
 
 def check_publication_at_wall_limit(root: Path, worker: CallCoordinator, run: Callable[[], None]) -> None:
@@ -839,13 +954,6 @@ def main(
     phases = timing.read_text()
     assert "name=call-pin\tstatus=fail" in phases and "name=call-admit\t" not in phases
     with closing(CallPins(cache, worker)) as pins:
-        def location(saved: Point, *places: str) -> str:
-            return (
-                f"checked-file={saved.field('file')}\nchecked-deps={saved.field('deps')}\n"
-                f"action={saved.field('action')}\nattempt={saved.field('lease')}\n"
-                + "".join(f"location={place}\n" for place in places)
-            )
-
         hole = "hole " + " ".join(unrelated.field(key) for key in ("decl_start", "path", "span", "visit"))
         call(pins, unrelated, "find", selector=location(unrelated, hole), entry="FleetTest.describe")
         assert worker.outcome == "done" and worker.replayed and worker.saved, worker.frames
@@ -1010,6 +1118,10 @@ def main(
                                    lambda place, outcome: replay_at(pins, retained_extra, place, outcome))
         assert not worker.saved, worker.frames
 
+    check_reusable_source(
+        binary, url, root, cache, worker, timing,
+        lambda pins, point, mode, selector, entry: call(pins, point, mode, selector=selector, entry=entry, checkout="kept"),
+    )
     check_replayed_output(root, worker, replay_at)
     worker.close()
     check_local_replay(binary, root, locations, (step, hole_result))

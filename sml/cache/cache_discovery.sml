@@ -87,19 +87,40 @@ fun resolves url =
 (* A member published before its name resolves here (a resolver can cache the
    empty name's NXDOMAIN for minutes) is left out until a later refresh finds it.
    The permanent endpoints are always kept. *)
-fun fetch url defaults =
+fun fetch url defaults known =
   let
     val identity = HolbuildRemoteCacheConfig.node_identity
-    fun permanent node = List.exists (fn default => identity default = identity node) defaults
-    val result = HolbuildProcessGroup.run_output {
-      program = "curl", stderr = HolbuildSpawn.Discard,
-      args = ["-q", "-fsSg", "--connect-timeout", "2", "--max-time", "5", "--max-filesize", "16384"] @
-        config_args () @ [url]}
+    fun includes urls node = List.exists (fn url => identity url = identity node) urls
+    val config = config_args ()
+    fun request limits =
+      let
+        val result = HolbuildProcessGroup.run_output {
+          program = "curl", stderr = HolbuildSpawn.Discard,
+          args = ["-q", "-fsSg", "--max-filesize", "16384"] @ limits @ [url]}
+        fun readable node =
+          includes defaults node orelse
+          (case HolbuildHttp.deadline () of
+              NONE => resolves node
+            | SOME _ => includes known node)
+      in
+        if HolbuildSpawn.succeeded result then
+          SOME (List.filter readable (parse defaults (allowed defaults) (#output result)))
+        else NONE
+      end
+    val limits = ["--connect-timeout", "2", "--max-time", "5"]
   in
-    if HolbuildSpawn.succeeded result then
-      SOME (List.filter (fn node => permanent node orelse resolves node)
-        (parse defaults (allowed defaults) (#output result)))
-    else NONE
+    case HolbuildHttp.deadline () of
+        NONE => request (limits @ config)
+      | SOME _ =>
+          if HolbuildHttp.deadline_elapsed () then NONE
+          else
+            let
+              val ms = (SOME (HolbuildHttp.transfer_timeout_ms ()) handle HolbuildHttp.Error _ => NONE)
+              fun seconds maximum m = Time.fmt 3 (Time.fromMilliseconds (Int.toLarge (Int.min (maximum, m))))
+            in
+              Option.mapPartial (fn m => request (config @ ["--retry", "0",
+                "--connect-timeout", seconds 2000 m, "--max-time", seconds 5000 m])) ms
+            end
   end
 
 (* Only the refresher waits for HTTP. Other cache threads keep using the most recent complete ring. *)
@@ -114,13 +135,14 @@ fun urls defaults =
           (scope := requested_scope; attempted := Time.zeroTime; succeeded := Time.zeroTime; members := [])
         else ()
       val same_scope = !scope = requested_scope
-      val update = same_scope andalso not (!refreshing) andalso
+      val update = same_scope andalso not (!refreshing) andalso not (HolbuildHttp.deadline_elapsed ()) andalso
         Time.>= (Time.- (now, !attempted), Time.fromSeconds refresh_seconds)
       val _ = if update then (refreshing := true; attempted := now) else ()
+      val known = !members
       val _ = Mutex.unlock mutex
       fun release () = (Mutex.lock mutex; refreshing := false; Mutex.unlock mutex)
       val fetched = (if update then
-          (case endpoint () of SOME url => fetch url defaults | NONE => NONE)
+          (case endpoint () of SOME url => fetch url defaults known | NONE => NONE)
           handle Error _ => NONE | OS.SysErr _ => NONE | IO.Io _ => NONE
         else NONE) handle e => (if update then release () else (); raise e)
       val published = Time.now ()

@@ -3,6 +3,7 @@
 import http.server
 import pathlib
 import sys
+import time
 
 
 def main() -> None:
@@ -14,6 +15,12 @@ def main() -> None:
                 log.write(self.headers.get('Authorization', '') + '\n')
             if self.headers.get('Authorization') != 'Bearer fixture-token':
                 self.send_error(401)
+                return
+            if (root / 'stall').is_file():
+                time.sleep(5)
+                return
+            if (root / 'unavailable').is_file():
+                self.send_error(503)
                 return
             body = (root / 'body').read_bytes()
             self.send_response(200)

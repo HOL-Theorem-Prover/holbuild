@@ -641,8 +641,24 @@ fun save_before start statement_hash =
     fun save (path, ok_text) = HolbuildCheckpointSaveRuntime.save_checkpoint
       {label = "probe_point", default_share = false, path = path, ok_text = ok_text,
        depth = HolbuildRuntime.save_hierarchy_depth ()}
+    val points = #points_dir config
+    fun save_point persist gen =
+      let
+        val base = OS.Path.concat (points, bound ^ "." ^ gen)
+        fun discard () =
+          (HolbuildCheckpointSaveRuntime.discard_checkpoint (base ^ ".save");
+           HolbuildCheckpointSaveRuntime.remove_file (base ^ ".point"))
+      in
+        (persist ();
+         append_file (OS.Path.concat (points, handles_file))
+           (handle_line config (#family config) point 1 bound gen "saved"))
+        handle Thread.Interrupt => raise Thread.Interrupt
+             | _ => discard ()
+      end
   in
-    persist_point config point bound 1 NONE {save = SOME save, continuation_ok = NONE, state = NONE}
+    let val (generation, persist) = prepare_generation config points bound NONE [] (SOME save)
+    in Option.app (save_point persist) generation end
+    handle Thread.Interrupt => raise Thread.Interrupt | _ => ()
   end
 
 fun visit_at decl path span kind =

@@ -16,7 +16,7 @@ structure HolbuildReplay : sig
   type staged =
     {root : string, stage : string, checkpoints : string, store : string, environment : string list,
      action : HolbuildBuildExecBase.theory_action, policy : HolbuildBuildExecProofSetup.checkpoint_policy,
-     source : string, source_hash : string, analysis : analysis}
+     source : string, source_hash : string, analysis : analysis, source_stage : HolbuildCallSource.t option}
   type identity = {probe_inputs : string, plumbing : string list, probe_attempt : string, lease : string}
   (* [accepted] gives the dependencies' output key to replay a record against,
      or NONE when the record is not for this source. [parents_match] compares
@@ -27,10 +27,11 @@ structure HolbuildReplay : sig
     {cache : string, checkout : string option, heap_key : string, module_store : string option,
      parents_match : (string * string) list -> bool,
      accepted : HolbuildBuildExecSharedCheckpoints.Checked.record -> string option,
-     with_dependencies : ({heap : string option, modules : string list} -> 'a) -> 'a}
+     with_sources : HolbuildCallSource.t list -> (unit -> 'a) -> 'a,
+     with_dependencies : ({heap : string option, modules : string list, sources : HolbuildCallSource.t list} -> 'a) -> 'a}
   type launch =
     {chain : string list, script : string, setup : string, points : string,
-     restored : string list, deps_heap : string option, modules : string list}
+     restored : string list, deps_heap : string option, modules : string list, sources : HolbuildCallSource.t list}
   (* [statement] names the file with the goal before a declaration.
      [save_points] keeps the states of the points on the way. *)
   val to_locations : (unit -> unit) -> HolbuildToolchain.t -> staged -> identity ->
@@ -48,7 +49,8 @@ structure HolbuildReplay : sig
      use_context : HolbuildBuildExecSharedCheckpoints.Checked.state -> bool,
      retain : HolbuildBuildExecSharedCheckpoints.Checked.slot ->
        {declaration : HolbuildBuildExecSharedCheckpoints.Checked.declaration, path : string,
-        restored : string list, deps_heap : string option, parents : (string * string) list} -> saved -> bool} ->
+        restored : string list, deps_heap : string option, parents : (string * string) list,
+        sources : HolbuildCallSource.t list} -> saved -> bool} ->
     preparation
 end =
 struct
@@ -77,15 +79,16 @@ type analysis =
 type staged =
   {root : string, stage : string, checkpoints : string, store : string, environment : string list,
    action : Base.theory_action, policy : Setup.checkpoint_policy,
-   source : string, source_hash : string, analysis : analysis}
+   source : string, source_hash : string, analysis : analysis, source_stage : HolbuildCallSource.t option}
 type identity = {probe_inputs : string, plumbing : string list, probe_attempt : string, lease : string}
 type 'a kept =
   {cache : string, checkout : string option, heap_key : string, module_store : string option,
    parents_match : (string * string) list -> bool, accepted : Checked.record -> string option,
-   with_dependencies : ({heap : string option, modules : string list} -> 'a) -> 'a}
+   with_sources : HolbuildCallSource.t list -> (unit -> 'a) -> 'a,
+   with_dependencies : ({heap : string option, modules : string list, sources : HolbuildCallSource.t list} -> 'a) -> 'a}
 type launch =
   {chain : string list, script : string, setup : string, points : string,
-   restored : string list, deps_heap : string option, modules : string list}
+   restored : string list, deps_heap : string option, modules : string list, sources : HolbuildCallSource.t list}
 type saved = {replay_us : LargeInt.int, save_us : LargeInt.int}
 datatype preparation = Finished | Unused | Stopped
 datatype preparation_step = End of preparation | Saved of saved
@@ -154,20 +157,24 @@ fun replay_contexts slot record ({action, source, policy, analysis, ...} : stage
      heap_key = heap_key, declaration_ends = map #2 (#spans (#declarations analysis)),
      requested_timeouts = Setup.proof_timeouts policy}
 
-fun from_contexts check ({module_store, ...} : 'a kept) store family contexts run =
+fun from_contexts check ({module_store, with_sources, ...} : 'a kept) store family contexts run =
   let
     fun try_context (state : Checked.state) =
       let
         val {restored, deps_heap} = Actions.checked_context_ancestry (Actions.store_path store family) (#files state)
         val references = SOME (Checked.state_modules state) handle Base.Error _ => NONE
         val launched = ref false
+        val sources = Checked.state_sources state
         fun unavailable error = if !launched then raise error else NONE
       in
         Option.map (fn refs =>
-          HolbuildSavedPoint.with_pinned_modules check module_store (rev restored) refs (fn modules =>
-            (launched := true;
-             run {boundary = #boundary state, restored = restored, deps_heap = deps_heap, modules = modules}))) references
+          with_sources sources (fn () =>
+            HolbuildSavedPoint.with_pinned_modules check module_store (rev restored) refs (fn modules =>
+              (launched := true;
+               run {boundary = #boundary state, restored = restored, deps_heap = deps_heap, modules = modules,
+                    sources = sources})))) references
         handle RestoreFailed => NONE
+             | e as HolbuildCallSource.Unavailable => unavailable e
              | e as HolbuildSavedPoint.Unavailable _ => unavailable e
              | e as HolbuildFileLock.Error _ => unavailable e
       end
@@ -177,20 +184,20 @@ fun from_contexts check ({module_store, ...} : 'a kept) store family contexts ru
   in first contexts end
 
 fun from_dependencies ({with_dependencies, ...} : 'a kept) run start =
-  with_dependencies (fn {heap, modules} =>
+  with_dependencies (fn {heap, modules, sources} =>
     case heap of
         NONE => start modules
       | SOME path =>
-          run {boundary = 0, restored = Actions.saved_chain [] path, deps_heap = SOME path, modules = modules}
+          run {boundary = 0, restored = Actions.saved_chain [] path, deps_heap = SOME path, modules = modules, sources = sources}
           handle RestoreFailed => start modules)
 
-fun from_script_start modules = {boundary = 0, restored = [], deps_heap = NONE, modules = modules}
+fun from_script_start modules = {boundary = 0, restored = [], deps_heap = NONE, modules = modules, sources = []}
 
-fun to_locations check tc (staged as {stage, store, action, policy, source, source_hash, analysis, ...} : staged) identity
+fun to_locations check tc (staged as {stage, store, action, policy, source, source_hash, analysis, source_stage, ...} : staged) identity
       {directory, locations, placeholders, statement, save_points, before = requested_save, from_start, kept} launch =
   let
     val reusable_source = Actions.checkpoint_source_reusable policy action
-    val save_before = if reusable_source then requested_save else NONE
+    val save_before = if reusable_source andalso isSome source_stage then requested_save else NONE
     val {theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val _ = List.app (fn place =>
       case place of Request.End => ()
@@ -222,7 +229,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
     val start = Path.concat (stage, Base.script_start_file)
     val timeout = Path.concat (stage, "holbuild-tactic-timeout.txt")
     val generated = Path.concat (stage, Base.generated_script_file)
-    fun run before_state {boundary, restored, deps_heap, modules} =
+    fun run before_state {boundary, restored, deps_heap, modules, sources} =
       let
         val _ = check ()
         val _ = write_setup before_state
@@ -239,7 +246,8 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
            "val _ = HolbuildRuntime.use " ^ TC.sml_string start ^ ";\n" ^
            "val _ = HolbuildProbePoints.replay_ended ();\n")
       in launch {chain = rev restored, script = script, setup = setup, points = points,
-                 restored = restored, deps_heap = deps_heap, modules = modules} end
+                 restored = restored, deps_heap = deps_heap, modules = modules,
+                 sources = if isSome before_state then HolbuildCallSource.add (valOf source_stage) sources else []} end
     fun start modules =
       if from_start then run save_before (from_script_start modules)
       else raise NoState "no saved state is usable before the requested place"
@@ -253,17 +261,19 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
               from_contexts check kept store (#family record) states
                 (fn from => TC.time_phase "call-replay-context" (fn () => run before_state from))
           in
-            case save_before of
+            case requested_save of
                 NONE => restore NONE contexts
               | SOME _ =>
-                  let val (portable, other) = List.partition (fn state => #context_use state = Checked.Portable) contexts
+                  let val (portable, other) = List.partition (not o null o Checked.state_sources) contexts
                   in
                     case restore save_before portable of
                         SOME result => SOME result
                       | NONE =>
                           (* An uncertified state is only for replay with the original action inputs. *)
                           restore NONE (List.filter (fn state =>
-                            #context_use state = Checked.LocationOnly (#input_key action)) other)
+                            case #context_use state of
+                                Checked.LocationOnly key => key = #input_key action
+                              | _ => false) other)
                   end
           end
         fun retained slot record = Option.mapPartial (replay slot record) (accepted record)
@@ -304,7 +314,7 @@ fun next_target contexts (rows : Checked.declaration list) =
                   end
   in choose 0 rows end
 
-fun save_contexts check tc (staged as {stage, checkpoints, store, environment, action, policy, source, analysis, ...} : staged)
+fun save_contexts check tc (staged as {stage, checkpoints, store, environment, action, policy, source, analysis, source_stage, ...} : staged)
       (identity : identity) (kept as {heap_key, accepted, parents_match, ...}) {from_start, oom_score, lease, use_context, retain} =
   let
     val {theorem_checkpoints, termination_diagnostics, declarations, ...} = analysis
@@ -319,7 +329,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
     val _ = Base.ensure_dir points
     val _ = Base.ensure_dir checkpoints
     val _ = write_config (Setup.without_probes policy) staged points identity
-    fun run_one slot (d : Checked.declaration) {boundary = before_byte, restored, deps_heap, modules = _} =
+    fun run_one slot (d : Checked.declaration) {boundary = before_byte, restored, deps_heap, modules = _, sources} =
       let
         val {start, boundary, ...} = d
         val save = Path.concat (checkpoints, "prepared-" ^ Int.toString boundary ^ ".save")
@@ -397,7 +407,8 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
           in
             if parents_match (!parents) andalso
                retain slot {declaration = d, path = save, restored = restored, deps_heap = deps_heap,
-                            parents = !parents} saved
+                            parents = !parents, sources = case source_stage of
+                              NONE => [] | SOME source => HolbuildCallSource.add source sources} saved
             then SOME saved else NONE
           end
       end

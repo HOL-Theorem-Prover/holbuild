@@ -170,7 +170,7 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
           let
             val reference = Actions.probe_generation_reference fields
             val generation = Actions.probe_generation_path store family reference
-            val {states, modules, ...} = phase "probe_state_generation_read" (fn () =>
+            val {states, modules, sources = script_sources, ...} = phase "probe_state_generation_read" (fn () =>
               Actions.probe_generation store family reference)
             val chain = map (Actions.store_path store family) states
             val module_store = Base.module_store tc
@@ -186,6 +186,9 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
               in map module_source (Actions.chain_module_ids chain) end)
             val _ = phase "probe_state_chain" (fn () => ListPair.appEq put (chain, states))
             val _ = publish_modules module_store sources
+            fun put_source source =
+              put (HolbuildCallSource.path store source, HolbuildCallSource.digest source)
+            val _ = List.app put_source script_sources
             val digest = phase "probe_state_generation_blob" (fn () =>
               let val digest = HolbuildHash.file_sha256 generation
               in put (generation, digest); digest end)
@@ -196,6 +199,7 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
             val entry = HolbuildBuildExecSharedCheckpoints.shared_manifest header NONE
               (("generation", digest, "") ::
                 map (fn sha => ("state", sha, "")) states @ heap_role @
+                map (fn source => ("source", HolbuildCallSource.digest source, "")) script_sources @
                 map (fn row => ("module", #digest row, #file row)) modules)
           in
             case phase "probe_state_manifest" (fn () =>

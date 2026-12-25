@@ -116,4 +116,26 @@ val _ = assert "scale-in withdraws burst members" (D.urls defaults = defaults);
 val _ = D.attempted := Time.zeroTime;
 val _ = RC.write_text (dir ^ "/body") (snapshot ^ "https://g.invalid\n");
 val _ = assert "a member whose name does not resolve is left out" (D.urls defaults = nodes);
+val _ = RC.write_text (dir ^ "/discovery.curl")
+  "header = \"Authorization: Bearer fixture-token\"\nretry = 1\nretry-delay = 3\n";
+fun bounded () =
+  let
+    val _ = D.attempted := Time.zeroTime
+    val start = Time.now ()
+    val urls = HolbuildHttp.with_deadline (SOME (Time.+ (start, Time.fromSeconds 1))) (fn () => D.urls defaults)
+  in
+    assert "membership refresh exceeded its deadline" (Time.< (Time.- (Time.now (), start), Time.fromMilliseconds 2400));
+    urls
+  end;
+fun unavailable control =
+  let val path = dir ^ "/" ^ control
+  in
+    RC.write_text path "";
+    assert "bounded failure retains the known ring" (bounded () = nodes);
+    OS.FileSys.remove path
+  end;
+val _ = unavailable "stall";
+val _ = unavailable "unavailable";
+val _ = RC.write_text (dir ^ "/body") (header ^ String.concatWith "\n" (List.take (identities, 2)));
+val _ = assert "a bounded refresh can replace the known ring" (bounded () = defaults);
 val _ = print "cache discovery passed\n";

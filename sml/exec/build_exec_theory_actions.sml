@@ -80,12 +80,12 @@ fun theory_action_from_planned_inputs root plan keys toolchain_key deps_key node
 
 end
 
+fun action_stage_at stage_root (action : Base.theory_action) =
+  if #script_dir action = "" then stage_root
+  else Base.normalize_path (Path.concat(stage_root, #script_dir action))
+
 fun action_stage root (action : Base.theory_action) =
-  let val stage_root = Storage.stage_root_at root (#input_key action)
-  in
-    if #script_dir action = "" then stage_root
-    else Base.normalize_path (Path.concat(stage_root, #script_dir action))
-  end
+  action_stage_at (Storage.stage_root_at root (#input_key action)) action
 
 fun action_checkpoint_base checkpoint_root (action : Base.theory_action) =
   Storage.checkpoint_base_in checkpoint_root (#package action) (#relative_path action)
@@ -225,11 +225,7 @@ fun module_id_hex id =
    generation is the file POINT.GENERATION.gen naming the states that chain from
    its first and the theory modules (id, digest, name) they load, from which a
    loader can restore a module the worker's store evicted; a point visited again in the same generation adds no state. *)
-fun probe_family_for_runtime runtime deps_key file_hash =
-  Storage.probe_family_prefix ^
-  HolbuildHash.string_sha256
-    (HolbuildKVCodec.render ["holbuild-probe-points-v1", "deps=" ^ deps_key, "file=" ^ file_hash,
-                             "runtime=" ^ runtime])
+val probe_family_for_runtime = HolbuildCallSource.family_for
 
 fun probe_family deps_key file_hash =
   probe_family_for_runtime (ProofSetup.runtime_identity ()) deps_key file_hash
@@ -581,7 +577,6 @@ fun publish_probe_generation generation before_install contents =
     let
       val path = generation ^ ".lock"
       val _ = Base.ensure_parent path
-      val lock = HolbuildFileLock.acquire_exclusive_path_wait {path = path}
       fun publish () =
         if FS.access (generation, []) then false
         else
@@ -597,8 +592,7 @@ fun publish_probe_generation generation before_install contents =
             handle e => (Base.remove_file (probe_deps_path generation); raise e)
           end
     in
-      (publish () handle e => (HolbuildFileLock.release lock; raise e))
-      before HolbuildFileLock.release lock
+      HolbuildFileLock.with_exclusive_path_wait_checked before_install {path = path} publish
     end
 
 fun publish_probe_point store family publish_chain before_install {restored, deps_heap} sidecar metadata =
@@ -629,7 +623,7 @@ fun publish_probe_point store family publish_chain before_install {restored, dep
     Base.remove_file sidecar
   end handle Storage.UnusableState msg => raise Base.Error msg
 
-fun publish_probe_reference store family publish_chain ancestry points_dir name {announce, before_install} =
+fun publish_probe_reference store family publish_chain ancestry points_dir name {announce, before_install, sources} =
   let val sidecar = Path.concat (points_dir, name ^ ".point")
   in
     case Base.read_probe_sidecar_if_present sidecar Base.probe_metadata_limit
@@ -642,25 +636,29 @@ fun publish_probe_reference store family publish_chain ancestry points_dir name 
                 KV.lines (Base.drop_suffix "complete\n" text)
               else raise Base.Error ("incomplete probe point metadata: " ^ Path.file sidecar)
             val _ = ignore (parse_probe_metadata sidecar (List.filter (not o scan_binding) metadata))
-            val lock = HolbuildFileLock.acquire_shared_path_wait
+            val lock = HolbuildFileLock.acquire_shared_path_wait_checked before_install
               {path = probe_pending_path (probe_generation_path store family name)}
             fun release () = HolbuildFileLock.release lock
           in
-            ((announce (); publish_probe_point store family publish_chain before_install ancestry sidecar metadata)
+            ((announce (); publish_probe_point store family publish_chain before_install ancestry sidecar
+               (metadata @ map (fn source => "call-source " ^ HolbuildCallSource.encode source) sources))
              handle e => (release (); raise e))
             before release ()
           end
   end
 
-fun publish_probe_handle store family publish_chain ancestry points_dir line =
+fun publish_probe_handle_with_sources store family publish_chain ancestry points_dir sources check line =
   let
     val fields = String.fields (fn c => c = #"\t") line
     fun announce () = HolbuildStatus.message_stdout (line ^ "\n")
   in
     if KV.find "state" fields <> SOME "saved" then announce ()
     else publish_probe_reference store family publish_chain ancestry points_dir (probe_generation_reference fields)
-      {announce = announce, before_install = fn () => ()}
+      {announce = announce, before_install = check, sources = sources}
   end
+
+fun publish_probe_handle store family publish_chain ancestry points_dir line =
+  publish_probe_handle_with_sources store family publish_chain ancestry points_dir [] (fn () => ()) line
 
 fun publish_continuations store family publish_chain ancestry points_dir =
   let
@@ -673,7 +671,7 @@ fun publish_continuations store family publish_chain ancestry points_dir =
                  (SOME offset, [point, gen]) =>
                    if offset >= 0 andalso HolbuildHash.valid_sha256 point andalso HolbuildHash.valid_sha256 gen
                    then (publish_probe_reference store family publish_chain ancestry points_dir name
-                     {announce = fn () => (), before_install = fn () => ()}; (offset, name))
+                     {announce = fn () => (), before_install = fn () => (), sources = []}; (offset, name))
                    else raise Base.Error "invalid checked continuation reference"
                | _ => raise Base.Error "invalid checked continuation reference")
         | _ => raise Base.Error "invalid checked continuation row"
@@ -683,7 +681,8 @@ fun call_generation store family reference =
   let
     val path = probe_generation_path store family reference
     val lines = KV.lines (HolbuildFileUtil.read_regular_text path)
-    fun stored_blob line = String.isPrefix "state " line orelse String.isPrefix "module " line
+    fun stored_blob line = String.isPrefix "state " line orelse String.isPrefix "module " line orelse
+                          String.isPrefix "call-source " line
     fun module_row line =
       case KV.strip_prefix "module " line of
           NONE => NONE
@@ -696,7 +695,8 @@ fun call_generation store family reference =
   in
     ({continuation_ok = continuation_ok, timeouts = timeouts, source_name_key = source_name_key,
       parents = parents, states = List.mapPartial (KV.strip_prefix "state ") lines,
-      modules = List.mapPartial module_row lines}, scan_record lines)
+      modules = List.mapPartial module_row lines,
+      sources = map HolbuildCallSource.decode (List.mapPartial (KV.strip_prefix "call-source ") lines)}, scan_record lines)
   end
 
 fun probe_generation store family reference =
@@ -1177,10 +1177,9 @@ fun theory_name_from_logical logical =
 (* Callers prepare the stage before choosing the final dependency context,
    so staged files here must not depend on parent outputs. *)
 fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_script_error speculative check_only
-                                      time_declarations tc root (action : Base.theory_action) =
+                                      time_declarations tc stage_root (action : Base.theory_action) =
   let
-    val stage_root = Storage.stage_root_at root (#input_key action)
-    val stage = action_stage root action
+    val stage = action_stage_at stage_root action
     fun stage_input {path, from} =
       let val dst = Base.normalize_path (Base.in_root stage_root path)
       in Base.ensure_parent dst; Base.copy_binary from dst end
@@ -1209,7 +1208,11 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_scr
        pipelined = speculative, check_only = check_only, verdict_ready = verdict_ready, edit_parents = edit_parents, scan = scan}
   end
 
-val prepare_theory_stage = prepare_theory_stage_with_verdict NONE NONE false false
+val prepare_theory_stage_at = prepare_theory_stage_with_verdict NONE NONE false false
+
+fun prepare_theory_stage speculative check_only time_declarations tc root (action : Base.theory_action) =
+  prepare_theory_stage_at speculative check_only time_declarations tc
+    (Storage.stage_root_at root (#input_key action)) action
 
 (* Set for the next run_theory_action on the same thread: the theory child
    exec-action or a local pipelined build started ahead of the action's
@@ -1486,7 +1489,7 @@ type verdict_observer =
 exception RetryCheckedHierarchy
 
 fun run_theory_action_once direct_resume check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure
-      (speculative_log : {log_dir : string, time_steps : bool} option) cache_allowed policy tc root checkout checkpoint_root base_context resume (action : Base.theory_action)
+      (speculative_log : {log_dir : string, time_steps : bool} option) cache_allowed policy tc root stage_root checkout checkpoint_root base_context resume (action : Base.theory_action)
       {original_source, script_source = source_text, completion_checkout} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
@@ -1498,8 +1501,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
     val input_key = #input_key action
     val logical = #logical action
     val source_file = #source_file action
-    val stage_root = Storage.stage_root_at root input_key
-    val stage = action_stage root action
+    val stage = action_stage_at stage_root action
     val verdict_ready = Option.map (fn _ => Path.concat (stage, "holbuild-verdict-ready")) (Option.mapPartial #report on_verdict)
     val editing = Option.map #edit on_verdict = SOME true
     val edit_parents =
@@ -1566,7 +1568,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         if record_script_error then Base.write_theory_script_start scan edit_parents recording true script_start source_file
         else ()
       else prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_script_error speculative
-             (ProofSetup.checks_only policy) recording tc root action
+             (ProofSetup.checks_only policy) recording tc stage_root action
     (* A script can read its own source even when the child runs only a suffix. *)
     val _ = Base.write_text staged_source original_source
     val _ = if ProofSetup.checkpoint_enabled policy andalso ProofSetup.checkpoint_saves_enabled policy then Base.ensure_parent deps_loaded else ()
@@ -1855,7 +1857,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
         {publishable = publishable, context_paths = written_contexts (),
          resumed = resume, handles = handles, continuations = continuations,
          resume_before = #resume_before run_spec, prefix_complete = #prefix_complete run_spec, source_hash = source_hash,
-         declaration_path = declaration_path,
+         declaration_path = declaration_path, fresh_preload = fresh_preload,
          saves_before_contexts = point_saves +
            (if fresh_preload andalso Storage.checkpoint_exists deps_loaded then 1 else 0) +
            length (List.filter (fn (path, previous) => wrote_checkpoint path previous) previous_prefixes)})
@@ -2093,7 +2095,7 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             fun install () =
               (budget ();
                publish_probe_reference probe_store store_family publish ancestry points_dir reference
-                 {announce = fn () => (), before_install = budget};
+                 {announce = fn () => (), before_install = budget, sources = []};
                Storage.file_exists (probe_generation_path probe_store store_family reference))
             val installed = install ()
               handle ScanLimit => false | IO.Io _ => false | OS.SysErr _ => false | Base.Error _ => false
@@ -2416,7 +2418,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
                  (TheoryCache.checkpoint_failure_output log_dir stage)
                before clear_termination_repl ())
               handle e => (clear_termination_repl (); raise e)
-            val _ = if HolbuildStatus.json_mode () then Base.remove_tree stage_root else ()
+            val _ = if HolbuildStatus.json_mode () andalso stage_root = Storage.stage_root_at root input_key
+                    then Base.remove_tree stage_root else ()
           in
             raise failure_error
           end
@@ -2462,12 +2465,12 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
   end
 
 fun run_theory_action check_cancelled retrying observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
-                      tc root checkout checkpoint_root base_context resume action
+                      tc root stage_root checkout checkpoint_root base_context resume action
                       sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     fun run_using direct point =
       run_theory_action_once direct check_cancelled observe_child observe_checked on_verdict early_failure speculative_log cache_allowed policy
-        tc root checkout checkpoint_root base_context point action
+        tc root stage_root checkout checkpoint_root base_context point action
         sources boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
     fun run point =
       run_using true point handle RetryCheckedHierarchy => run_using false point

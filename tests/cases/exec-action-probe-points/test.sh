@@ -327,6 +327,7 @@ require_grep 'restored shared deps-loaded heap' "$tmpdir/portable-shared.log"
 shared_index=$(printf '%s\n' "$tmpdir/worker-built-scratch/$checked_indexes"/checked-*/current)
 require_grep '^context-ref ' "$shared_index"
 require_no_grep '^portable-context ' "$shared_index"
+require_no_grep '^source-context ' "$shared_index"
 require_no_grep '^preload_family=' "$shared_index"
 printf '%s\n' "$spec_portable_shared" > "$tmpdir/portable-shared.spec"
 printf '%s\n' "$(block_of portable-shared)" > "$tmpdir/portable-shared.handles"
@@ -377,6 +378,65 @@ expect_exec_action output-recall 0 "status=built"
 printf '%s\n' "$spec_output_recall" > "$tmpdir/output-recall.spec"
 block_of output-recall > "$tmpdir/output-recall.handles"
 
+# The dependency heap and a later declaration context both capture source paths.
+cp "$project/holproject.toml" "$tmpdir/source-recall.toml"
+sed 's/^members = \["src"\]/members = ["src", "src\/nested"]/' \
+  "$tmpdir/source-recall.toml" > "$project/holproject.toml"
+mkdir "$project/src/nested"
+cat > "$project/src/nested/SourceRecallLib.sig" <<'SML'
+signature SourceRecallLib = sig val source : string end
+SML
+cat > "$project/src/nested/SourceRecallLib.sml" <<'SML'
+structure SourceRecallLib :> SourceRecallLib =
+struct
+  val source = OS.Path.concat (Posix.FileSys.getcwd (), "SourceRecallScript.sml")
+end
+SML
+cat > "$project/src/nested/SourceRecallScript.sml" <<'SML'
+Theory SourceRecall
+Ancestors A
+Libs SourceRecallLib
+
+val _ =
+  if OS.Process.getEnv "HOLBUILD_CALL_ENTRY" = SOME "FleetTest.optional_save" then
+    let val launch = valOf (OS.Process.getEnv "HOLBUILD_CALL_DIR")
+        val points = OS.Path.concat (OS.Path.dir launch, "points")
+    in OS.FileSys.rename {old = points, new = points ^ ".blocked"};
+       TextIO.closeOut (TextIO.openOut points)
+    end
+  else ()
+
+Theorem early_source:
+  T
+Proof
+  cheat
+QED
+
+val prepared_source = OS.FileSys.fullPath "SourceRecallScript.sml"
+
+Theorem slow_source:
+  T
+Proof
+  (fn goal => (OS.Process.sleep (Time.fromMilliseconds 160); ALL_TAC goal)) >>
+  cheat
+QED
+
+Theorem late_source:
+  T
+Proof
+  simp[]
+QED
+SML
+exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds 3600 SourceRecallTheory \
+  > "$tmpdir/source-recall.batch"
+spec_source_recall=$(action_field "$tmpdir/source-recall.batch" marked:SourceRecallTheory 4)
+HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=39319212-c523-40db-9f16-50654790d8ac \
+  worker source-recall "$spec_source_recall" --checkout kept
+expect_exec_action source-recall 0 "status=built"
+printf '%s\n' "$spec_source_recall" > "$tmpdir/source-recall.spec"
+block_of source-recall > "$tmpdir/source-recall.handles"
+mv "$tmpdir/source-recall.toml" "$project/holproject.toml"
+
 # A different revision of the same script must not reuse the old location.
 cp "$project/src/AScript.sml" "$tmpdir/A.original"
 printf '\n(* A changed revision. *)\n' >> "$project/src/AScript.sml"
@@ -403,6 +463,23 @@ struct
   fun read_output ({emit, ...} : HolbuildCall.input) =
     (evaluate "val _ = FleetTest.output := replayed_output ();";
      emit {checked = false, text = !output})
+  val source_paths = ref ([] : string list)
+  fun read_source ({arguments, emit, ...} : HolbuildCall.input) =
+    let
+      val _ = evaluate (if arguments = "prepared"
+        then "val _ = FleetTest.source_paths := [SourceRecallLib.source, prepared_source];"
+        else "val _ = FleetTest.source_paths := [SourceRecallLib.source];")
+      fun read path =
+        let val input = TextIO.openIn path
+        in TextIO.inputAll input before TextIO.closeIn input end
+      val _ = if List.all (String.isSubstring "Theory SourceRecall" o read) (!source_paths)
+              then () else raise Fail "wrong script source"
+      val input = "files/input.save"
+      val _ = if read input = "call input" then () else raise Fail "wrong private input"
+      val out = TextIO.openOut input
+      val _ = (TextIO.output (out, "changed"); TextIO.closeOut out)
+    in emit {checked = false, text = String.concatWith "\n" (!source_paths)} end
+  val optional_save = describe
   val observation = ref 0
   fun observe ({statement = (_, term), arguments, emit, ...} : HolbuildCall.input) =
     let

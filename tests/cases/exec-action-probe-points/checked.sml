@@ -253,7 +253,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
           LocalBuild.action_checkpoints tc policy checkpoint_root action text
         val _ = Actions.run_theory_action (fn () => ()) (fn () => ())
           (fn _ => children := !children + 1) observe NONE NONE NONE false policy
-          tc replay replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
+          tc replay (Storage.stage_root_at replay (#input_key action)) replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
           (SOME (Actions.CheckedFailedPoint point)) action {original_source = text, script_source = text, completion_checkout = NONE}
           boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
       in
@@ -335,7 +335,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
     val ends = declaration_ends source
     val {theorem_checkpoints, ...} = LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
     fun observe {publishable, context_paths, resumed, declaration_path, handles, continuations,
-                 resume_before, prefix_complete, source_hash, saves_before_contexts = _} =
+                 resume_before, prefix_complete, source_hash, saves_before_contexts = _, fresh_preload = _} =
       let val _ = assert "the completed continuation can update the index" publishable
           val points = Checked.read_points store (Actions.probe_family deps_key source_hash)
              {action = passing_action, deps_output_key = deps_output_key, handles = handles, continuations = continuations}

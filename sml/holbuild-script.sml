@@ -162,6 +162,7 @@ use "sml/cache/cache.sml";
 use "sml/plan/tactic_timeout_policy.sml";
 use "sml/exec/build_exec_base.sml";
 use "sml/exec/build_exec_checkpoint_storage.sml";
+use "sml/exec/call_source.sml";
 use "sml/exec/build_exec_theory_cache.sml";
 use "sml/exec/build_exec_proof_setup.sml";
 use "sml/exec/build_exec_theory_actions.sml";

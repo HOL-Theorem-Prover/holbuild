@@ -457,7 +457,7 @@ local
   fun record_checked send (request : request) {checkpoint_cache, checkout, identity, action, tc, start, carry_previous, source,
                       declaration_ends, theorem_checkpoints, heap_key, policy, parents_match, deps_output_key}
       {publishable, context_paths, resumed, declaration_path, handles, continuations, resume_before,
-       prefix_complete, source_hash, saves_before_contexts = _} =
+       prefix_complete, source_hash, saves_before_contexts = _, fresh_preload = _} =
     if not publishable orelse (#failed_prefix_only request andalso null continuations) then ()
     else
       let
@@ -682,7 +682,8 @@ local
                         report = SOME proved, scan_report = NONE, proof_failure = SOME (fn row => proof_failure := row),
                         point_ready = NONE, scan_log = NONE, replay_until = NONE,
                         validate = SOME (validate parents)}) NONE NONE false policy
-                 tc root (Descriptor.checkout descriptor) checkpoint_root context resume action
+                 tc root (Storage.stage_root_at root (#input_key action))
+                 (Descriptor.checkout descriptor) checkpoint_root context resume action
                  {original_source = source, script_source = source, completion_checkout = checkout} checkpoints
             in
               if warm then (loaded (); run check)
@@ -1039,18 +1040,19 @@ local
                deps = deps}
             end)
           val _ = Actions.prepare_theory_stage false true true tc root action
+          val store = Storage.share_store cache
           val staged : Replay.staged =
             {root = root, stage = Actions.action_stage root action, checkpoints = checkpoint_root,
-             store = Storage.share_store cache,
-             environment = environment, action = action, policy = policy, source = source, source_hash = source_hash, analysis = analysis}
+             store = store,
+             environment = environment, action = action, policy = policy, source = source, source_hash = source_hash, analysis = analysis, source_stage = NONE}
           val heap_key = session_heap_key policy tc action
           val heap = Session.preload tc (HolbuildCache.cache_root ()) checkpoint_root action heap_key
           fun with_dependencies run =
             case Session.with_restored_preload check heap (Cache.toolchain_base_context tc) checkpoint_root action
                    {update_store = false, rejected = fn () => ()}
-                   (fn {heap, modules} => run {heap = SOME heap, modules = modules}) of
+                   (fn {heap, modules} => run {heap = SOME heap, modules = modules, sources = []}) of
                 SOME result => result
-              | NONE => run {heap = NONE, modules = [module_store]}
+              | NONE => run {heap = NONE, modules = [module_store], sources = []}
           fun accepted (record : Checked.record) =
             if #source_hash record = source_hash andalso #deps_output_key record = deps_output_key andalso
                matches heap_key record
@@ -1058,7 +1060,8 @@ local
         in
           replay staged
             {cache = cache, checkout = checkout, heap_key = heap_key, module_store = SOME module_store,
-             parents_match = parents_match, with_dependencies = with_dependencies, accepted = accepted}
+             parents_match = parents_match, with_dependencies = with_dependencies, with_sources = HolbuildCallSource.with_files check store (fn _ => fn _ => raise HolbuildCallSource.Unavailable),
+             accepted = accepted}
         end
       val stage_root = Storage.stage_root_at root (#input_key action)
     in
@@ -1087,7 +1090,7 @@ local
             {directory = directory, locations = locations, placeholders = placeholders,
              statement = fn () => HolbuildCallReplay.statement_file NONE directory statement,
              save_points = false, before = NONE, from_start = not warm, kept = fn () => SOME kept}
-            (fn {chain, script, setup, points = _, restored = _, deps_heap = _, modules = _} =>
+            (fn {chain, script, setup, points = _, restored = _, deps_heap = _, modules = _, sources = _} =>
               launch {directory = #stage staged, state = Toolchain.base_state tc, chain = chain,
                       environment = #environment staged, script = script, setup = setup, publish = fn _ => ()})))
     end
@@ -1110,9 +1113,9 @@ local
            Status.json_string_field "pending" pending]
       fun replay (staged : Replay.staged) (kept : Replay.saved option Replay.kept) generation =
         let
-          fun retain slot {declaration, path, restored, deps_heap, parents} saved =
+          fun retain slot {declaration, path, restored, deps_heap, parents, sources} saved =
             isSome (Checked.retain_prepared slot
-              {attempt = "", generation = SOME generation, portable_inputs = false, action = action, source = source,
+              {attempt = "", generation = SOME generation, sources = sources, action = action, source = source,
                base = Toolchain.base_state tc, restored = restored, deps_heap = deps_heap, declaration = declaration,
                path = path, parents = parents, timeouts = Proof.proof_timeouts policy, staging = #stage staged,
                report = report saved})
@@ -1531,7 +1534,7 @@ local
                          proof_failure = SOME (fn row => proof_failure := row),
                          point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
                          validate = Option.map validate cached}) NONE NONE false policy
-                  tc root (#root project) directory context resume action
+                  tc root (Storage.stage_root_at root (#input_key action)) (#root project) directory context resume action
                   {original_source = source, script_source = source, completion_checkout = checkout} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
