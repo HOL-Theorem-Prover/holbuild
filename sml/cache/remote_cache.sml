@@ -167,7 +167,7 @@ fun cli_request timeout options url = observe_request url (fn () =>
     val (default_limit, scoped_limit) =
       case HolbuildHttp.deadline () of
           NONE => (["--max-time", Int.toString HolbuildHttp.max_transfer_seconds], [])
-        | SOME _ => ([], ["--max-time",
+        | SOME _ => ([], ["--retry", "0", "--max-time",
                      Time.fmt 3 (Time.fromMilliseconds (Int.toLarge (HolbuildHttp.transfer_timeout_ms ())))])
     fun transfer format =
       run "curl" (["-q", "-sS", "-L", "--connect-timeout", Int.toString HolbuildHttp.connect_timeout_seconds,

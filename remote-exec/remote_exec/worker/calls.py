@@ -469,11 +469,15 @@ def _driver_env(version: str, releases: Releases, attempt: _Attempt, timing: Pat
     env.pop("HOLBUILD_PROBE_LEASE", None)
     env.pop("HOLBUILD_REMOTE_EDIT_ORDER", None)
     env.pop("HOLBUILD_REMOTE_EDIT_PREPARATION", None)
+    env.pop("HOLBUILD_CALL_WALL_DEADLINE_US", None)
     env["HOLBUILD_REMOTE_PREPARATION_TRACE"] = str(claim.attempt_token)
     if claim.previous_source is None:
         env.setdefault("HOLBUILD_TIMING_LOG", str(timing))
         attempt.wall_marker = timing.with_name("call-wall-expired")
         env["HOLBUILD_CALL_WALL_EXPIRED"] = str(attempt.wall_marker)
+        if attempt.deadline is not None:
+            remaining_us = int((attempt.deadline - time.monotonic()) * 1_000_000)
+            env["HOLBUILD_CALL_WALL_DEADLINE_US"] = str(now_us() + remaining_us)
     else:
         root = timing.parent
         (root / "previous-source").write_text(claim.previous_source)

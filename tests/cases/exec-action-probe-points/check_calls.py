@@ -549,7 +549,9 @@ def check_each_publication(root: Path, worker: CallCoordinator, spec: str, run: 
     return first
 
 
-def check_stopped_publication_deadline(root: Path, worker: CallCoordinator, run: Callable[[], None]) -> None:
+def check_publication_deadline(
+    root: Path, worker: CallCoordinator, run: Callable[[], None], *, wall: int | None = None,
+) -> None:
     requests = (root / "server" / "requests.log").read_text().splitlines()
     next_put = sum(line.startswith("PUT /ac/") for line in requests) + 1
     gate = root / "cache-control" / f"action-put-{next_put}-before"
@@ -557,14 +559,21 @@ def check_stopped_publication_deadline(root: Path, worker: CallCoordinator, run:
     event = Path(f"{gate}-event")
     release = Path(f"{gate}-release")
     enable.touch()
-    with ThreadPoolExecutor(1) as executor:
+    with TemporaryDirectory(prefix="hb-wall-") as scratch, patch("tempfile.tempdir", scratch), ThreadPoolExecutor(1) as executor:
+        started = time.monotonic()
         running = executor.submit(run)
         try:
             until = time.monotonic() + 20
             while not running.done() and time.monotonic() < until and not event.exists():
                 time.sleep(0.01)
-            assert event.exists(), "the stopped replay did not try to publish its saved state"
-            running.result(timeout=5)
+            assert event.exists(), "the replay did not try to publish its saved state"
+            remaining = 5.0
+            if wall is not None:
+                assert next(Path(scratch).glob("holbuild-call-*/call-wall-expired"), None) is None, (
+                    "wall expired before starting publication"
+                )
+                remaining = started + wall + 5 - time.monotonic()
+            running.result(timeout=remaining)
             assert worker.outcome == "failed", worker.frames
             assert worker.detail == "the proof call reached its wall limit", worker.frames
             assert not worker.saved, worker.frames
@@ -579,7 +588,12 @@ def check_stopped_replay_saves(
     call(base, "until-limit", boundary, 10)
     assert worker.outcome == "failed" and worker.detail == "the proof call reached its wall limit", worker.frames
     assert worker.saved_point(base.spec).generation(Path(os.environ["HOLBUILD_CACHE"])).is_file()
-    check_stopped_publication_deadline(root, worker, lambda: call(base, "until-limit", boundary, 10))
+    check_publication_deadline(root, worker, lambda: call(base, "until-limit", boundary, 10))
+    curl_config = root / "retrying-curl.conf"
+    curl_config.write_text("retry = 1\nretry-delay = 10\n")
+    with patch.dict(os.environ, HOLBUILD_REMOTE_CACHE_CURL_CONFIG=str(curl_config)):
+        check_publication_deadline(root, worker, lambda: call(base, "until-limit", boundary, 10))
+    check_publication_deadline(root, worker, lambda: call(base, "find", boundary, 10), wall=10)
 
     call(base, "find", two_boundaries, None)
     assert worker.outcome == "failed" and ("refused", b"changes_state") in worker.frames, worker.frames
