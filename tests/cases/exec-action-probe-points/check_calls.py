@@ -477,6 +477,20 @@ def check_staged_input_context(
     assert "name=call-replay-deps\t" not in phases, phases
 
 
+def check_replayed_output(
+    root: Path, worker: CallCoordinator, replay: Callable[[CallPins, Point, str, str, str], str],
+) -> None:
+    cache = root / "worker-output-recall"
+    point = Point((root / "output-recall.spec").read_text().strip(),
+                  (root / "output-recall.handles").read_text().splitlines()[0])
+    before = f"before {point.field('decl_start')}"
+    with patch.dict(os.environ, HOLBUILD_CACHE=str(cache)), closing(CallPins(cache, worker)) as pins:
+        for _ in range(2):
+            replay(pins, point, before, "done", "FleetTest.read_output")
+            assert worker.candidate() == b"replayed output", worker.frames
+            assert not worker.saved, worker.frames
+
+
 def check_publication_at_wall_limit(root: Path, worker: CallCoordinator, run: Callable[[], None]) -> None:
     control = root / "cache-control"
     enable = control / "cas-put-enable"
@@ -535,6 +549,29 @@ def check_each_publication(root: Path, worker: CallCoordinator, spec: str, run: 
     return first
 
 
+def check_stopped_publication_deadline(root: Path, worker: CallCoordinator, run: Callable[[], None]) -> None:
+    requests = (root / "server" / "requests.log").read_text().splitlines()
+    next_put = sum(line.startswith("PUT /ac/") for line in requests) + 1
+    gate = root / "cache-control" / f"action-put-{next_put}-before"
+    enable = Path(f"{gate}-enable")
+    event = Path(f"{gate}-event")
+    release = Path(f"{gate}-release")
+    enable.touch()
+    with ThreadPoolExecutor(1) as executor:
+        running = executor.submit(run)
+        try:
+            until = time.monotonic() + 20
+            while not running.done() and time.monotonic() < until and not event.exists():
+                time.sleep(0.01)
+            assert event.exists(), "the stopped replay did not try to publish its saved state"
+            running.result(timeout=5)
+            assert worker.outcome == "failed", worker.frames
+            assert worker.detail == "the proof call reached its wall limit", worker.frames
+            assert not worker.saved, worker.frames
+        finally:
+            release.touch()
+
+
 def check_stopped_replay_saves(
     root: Path, worker: CallCoordinator, base: Point, boundary: str, two_boundaries: str,
     call: Callable[[Point, str, str | None, int | None], None],
@@ -542,6 +579,7 @@ def check_stopped_replay_saves(
     call(base, "until-limit", boundary, 10)
     assert worker.outcome == "failed" and worker.detail == "the proof call reached its wall limit", worker.frames
     assert worker.saved_point(base.spec).generation(Path(os.environ["HOLBUILD_CACHE"])).is_file()
+    check_stopped_publication_deadline(root, worker, lambda: call(base, "until-limit", boundary, 10))
 
     call(base, "find", two_boundaries, None)
     assert worker.outcome == "failed" and ("refused", b"changes_state") in worker.frames, worker.frames
@@ -942,6 +980,7 @@ def main(
                                    lambda place, outcome: replay_at(pins, retained_extra, place, outcome))
         assert not worker.saved, worker.frames
 
+    check_replayed_output(root, worker, replay_at)
     worker.close()
     check_local_replay(binary, root, locations, (step, hole_result))
 

@@ -116,6 +116,8 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
        else raise Base.Error "a saved proof point module is absent or changed")
     fun publish_modules module_store sources =
       let
+        val deadline = HolbuildHttp.deadline ()
+        fun bounded work item = HolbuildHttp.with_deadline deadline (fn () => work item)
         fun with_pin f =
           if List.exists (fn held => held = module_store) pinned_stores then f ()
           else LocalCache.with_module_store_pin module_store stop f
@@ -144,18 +146,18 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
                   if isSome (verified_size stop inspect source) then
                     (upload (path, digest); stop (); done := true)
                   else ()
-              in Scheduling.transfer_all send candidates end)
+              in Scheduling.transfer_all (bounded send) candidates end)
         fun publish () =
           let
             val _ = phase "probe_state_head" (fn () =>
-              ProofSetup.parallel_all Scheduling.remote_probe_width probe jobs)
+              ProofSetup.parallel_all Scheduling.remote_probe_width (bounded probe) jobs)
             val missing = List.filter (fn (_, _, done) => not (!done)) jobs
             val uploads = List.filter (isSome o #2) missing
             val _ = phase "probe_state_put" (fn () => transfer uploads)
             fun reuse (source, _, done) = (reuse_module source; done := true)
           in
             phase "probe_state_fetch" (fn () =>
-              Scheduling.transfer_all reuse (List.filter (fn (_, _, done) => not (!done)) missing))
+              Scheduling.transfer_all (bounded reuse) (List.filter (fn (_, _, done) => not (!done)) missing))
           end
         fun record () = List.app (fn ({digest, ...}, _, done) => if !done then remember digest else ()) jobs
       in

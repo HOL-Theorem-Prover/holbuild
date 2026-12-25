@@ -347,6 +347,28 @@ expect_exec_action retained-extra 0 "status=built"
 printf '%s\n' "$(block_of retained-extra)" > "$tmpdir/retained-extra.handles"
 log_of retained-extra | sed -n 's/^recall scratch: //p' > "$tmpdir/retained-extra.path"
 
+cat > "$project/src/OutputRecallScript.sml" <<'SML'
+Theory OutputRecall
+Ancestors A
+
+fun holbuild_extra_outputs (_ : string list) = ()
+val _ = holbuild_extra_outputs ["replayed.csv"]
+val _ = let val out = TextIO.openOut "replayed.csv"
+        in TextIO.output (out, "replayed output"); TextIO.closeOut out end
+
+Theorem output_boundary:
+  T
+Proof
+  cheat
+QED
+SML
+exec_action_client action-spec --upload --probes-may-follow OutputRecallTheory > "$tmpdir/output-recall.batch"
+spec_output_recall=$(action_field "$tmpdir/output-recall.batch" marked:OutputRecallTheory 4)
+HOLBUILD_PROBE_LEASE=d62e36e0-7391-4143-b150-99393e34167b worker output-recall "$spec_output_recall" --checkout kept
+expect_exec_action output-recall 0 "status=built"
+printf '%s\n' "$spec_output_recall" > "$tmpdir/output-recall.spec"
+block_of output-recall > "$tmpdir/output-recall.handles"
+
 # A different revision of the same script must not reuse the old location.
 cp "$project/src/AScript.sml" "$tmpdir/A.original"
 printf '\n(* A changed revision. *)\n' >> "$project/src/AScript.sml"
@@ -365,6 +387,10 @@ struct
   fun describe ({goals, statement = (_, term), emit, ...} : HolbuildCall.input) =
     emit {checked = false, text = Int.toString (length goals) ^ ":" ^ Parse.term_to_string term}
   val nearest = describe
+  fun read_output ({emit, ...} : HolbuildCall.input) =
+    let val input = TextIO.openIn "replayed.csv"
+        val contents = TextIO.inputAll input before TextIO.closeIn input
+    in emit {checked = false, text = contents} end
   val observation = ref 0
   fun observe ({statement = (_, term), arguments, emit, ...} : HolbuildCall.input) =
     let

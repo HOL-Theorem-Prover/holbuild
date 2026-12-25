@@ -49,6 +49,9 @@ per line.
   A location call can use a checked context kept for replay of the same
   action when no portable context is usable. This path returns no
   before-declaration handle. Use the location again for a follow-up.
+  Scripts with declared extra outputs replay from dependencies or source
+  to recreate those files. They return no before-declaration handle, so
+  follow-up calls use the location again.
 - `entry` names the qualified SML function. `arguments` is the SHA-256 of
   its arguments blob. Each `module` and `data` line contains `SHA256 NAME`.
   Use `producer-module=KEY OUTPUT NAME` or `producer-data=KEY OUTPUT NAME`

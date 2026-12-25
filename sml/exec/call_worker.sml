@@ -479,7 +479,8 @@ fun start tc request stop remote before_admit deliver report report_error prepar
                             | SOME Limit => ()
                             | SOME stopped => raise Ended stopped
                       in
-                        HolbuildToolchain.time_phase "call-publish-before" (fn () => (check (); publish_saved true check))
+                        HolbuildToolchain.time_phase "call-publish-before" (fn () =>
+                          HolbuildHttp.with_deadline (SOME deadline) (fn () => (check (); publish_saved true check)))
                         handle e => Base.warn ("could not keep a before-declaration state: " ^ General.exnMessage e)
                       end
                   in

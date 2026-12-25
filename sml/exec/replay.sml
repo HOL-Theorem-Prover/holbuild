@@ -187,8 +187,10 @@ fun from_dependencies ({with_dependencies, ...} : 'a kept) run start =
 fun from_script_start modules = {boundary = 0, restored = [], deps_heap = NONE, modules = modules}
 
 fun to_locations check tc (staged as {stage, store, action, policy, source, source_hash, analysis, ...} : staged) identity
-      {directory, locations, placeholders, statement, save_points, before = save_before, from_start, kept} launch =
+      {directory, locations, placeholders, statement, save_points, before = requested_save, from_start, kept} launch =
   let
+    val reusable_source = Actions.checkpoint_source_reusable policy action
+    val save_before = if reusable_source then requested_save else NONE
     val {theorem_checkpoints, declaration_checkpoints, termination_diagnostics, declarations, ...} = analysis
     val _ = List.app (fn place =>
       case place of Request.End => ()
@@ -268,7 +270,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
         fun from_deps () =
           from_dependencies kept (fn from => TC.time_phase "call-replay-deps" (fn () => run save_before from)) start
       in
-        if placeholders then from_deps ()
+        if placeholders orelse not reusable_source then from_deps ()
         else with_slot kept action (fn slot =>
           case Option.join (Checked.with_record slot (retained slot)) of
               SOME result => result
