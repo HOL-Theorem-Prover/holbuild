@@ -920,13 +920,20 @@ fun build_attempt status (identity as {key, label, source_path} : node_identity)
       val attempt_key = key ^ "\000attempt\000" ^ attempt
       val attempt_label = label ^ " attempt " ^ attempt
       fun update running =
-        let val rest = remove_active attempt_key (!active)
+        let
+          val rest = remove_active attempt_key (!active)
+          fun attempt_identity key = {key = key, label = attempt_label, source_path = source_path}
         in
           active :=
-            (if running then
-              {identity = {key = attempt_key, label = label ^ " (attempt)", source_path = source_path},
-               started_at = Time.fromMilliseconds timestamp_ms, thread = Thread.self (), waiting = false} :: rest
-             else rest)
+            (if not running then rest
+             else
+               case find_active key rest of
+                   SOME {started_at, thread, waiting, ...} =>
+                     {identity = attempt_identity key, started_at = started_at,
+                      thread = thread, waiting = waiting} :: remove_active key rest
+                 | NONE =>
+                     {identity = attempt_identity attempt_key, started_at = Time.fromMilliseconds timestamp_ms,
+                      thread = Thread.self (), waiting = false} :: rest)
         end
       fun ms_field name n = "\"" ^ name ^ "\":" ^ LargeInt.toString n
       fun duration n = " in " ^ Real.fmt (StringCvt.FIX (SOME 3)) (Real.fromLargeInt n / 1000.0) ^ "s"

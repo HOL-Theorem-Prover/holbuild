@@ -643,6 +643,9 @@ fun skip_descendants (s : 'result t) cause id =
      (case attempt s id of
           AttemptRunning {gen, consumed, ahead, cancel} =>
             (stop cancel; set_attempt s id (AttemptRunning {gen = gen, consumed = consumed, ahead = ahead, cancel = NONE}))
+        | AttemptDone {gen, result, ...} =>
+            (set_attempt s id NoAttempt;
+             #emit s (Discard {run = {id = id, gen = gen}, result = result, reason = "dependency failed: " ^ cause}))
         | _ => ());
      (case outline s id of
           OutlineRunning {gen, consumed, cancel} =>

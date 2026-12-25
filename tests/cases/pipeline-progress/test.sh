@@ -21,7 +21,8 @@ fun hold_parent () =
   in
     while not (OS.FileSys.access (dir ^ "/release-parent", [])) do
       OS.Process.sleep (Time.fromMilliseconds 20);
-    if OS.FileSys.access (dir ^ "/change-numbering", []) then
+    if OS.FileSys.access (dir ^ "/fail-parent", []) then raise Fail "parent proof failed"
+    else if OS.FileSys.access (dir ^ "/change-numbering", []) then
       ignore (save_hidden ("@temp", TRUTH))
     else ()
   end;
@@ -42,7 +43,8 @@ open HolKernel Parse boolLib bossLib ATheory;
 val _ = new_theory "B";
 val _ =
   let val dir = valOf (OS.Process.getEnv "HOLBUILD_TEST_PROGRESS_DIR")
-  in while not (OS.FileSys.access (dir ^ "/release-script", [])) do
+  in if OS.FileSys.access (dir ^ "/fail-script", []) then raise Fail "script broke"
+     else while not (OS.FileSys.access (dir ^ "/release-script", [])) do
        OS.Process.sleep (Time.fromMilliseconds 20)
   end;
 Theorem b_thm:
@@ -51,6 +53,8 @@ Proof
   ACCEPT_TAC ATheory.a_thm
 QED
 val _ = export_theory();
+structure IO = struct end;
+structure OS = struct end;
 SML
 cat > "$tmpdir/template/src/CScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib BTheory;
@@ -66,9 +70,10 @@ SML
 export HOLBUILD_PIPELINE=on
 build_project() {
   local dir=$1 mode=$2
+  shift 2
   cd "$dir"
   export HOLBUILD_TEST_PROGRESS_DIR=$dir
-  exec "$HOLBUILD_BIN" "$mode" -j4 build --no-cache --skip-checkpoints --skip-proof-steps CTheory
+  exec "$HOLBUILD_BIN" "$mode" -j4 build --no-cache --skip-checkpoints --skip-proof-steps CTheory "$@"
 }
 
 build_until_script() {
@@ -103,6 +108,62 @@ build_pid=
 require_grep '"event":"build_attempt".*"target":"BTheory".*"phase":"script_started"' "$log"
 require_no_grep '"event":"node_finished".*"target":"BTheory"' "$log"
 [[ ! -e "$project/.holbuild/obj/src/BTheory.dat" ]]
+
+expect_build_failure() {
+  if wait "$build_pid"; then
+    echo "build unexpectedly succeeded" >&2
+    exit 1
+  fi
+  build_pid=
+}
+
+project=$tmpdir/script-failure
+cp -r "$tmpdir/template" "$project"
+touch "$project/fail-script"
+log=$tmpdir/script-failure.jsonl
+(build_project "$project" --json) > "$log" &
+build_pid=$!
+wait_for_log_count '"event":"build_attempt".*"target":"BTheory".*"phase":"failed"' "$log" 1 60 "$build_pid"
+touch "$project/release-parent"
+expect_build_failure
+require_grep '"event":"build_attempt".*"target":"BTheory".*"phase":"script_started"' "$log"
+require_grep 'script broke' "$log"
+require_no_grep 'could not read local attempt phases' "$log"
+
+# Hold an independent target open so the discard must happen before the build ends.
+project=$tmpdir/parent-failure
+cp -r "$tmpdir/template" "$project"
+cat > "$project/src/HeldScript.sml" <<'SML'
+Theory Held
+Ancestors bool
+
+val _ =
+  let val dir = valOf (OS.Process.getEnv "HOLBUILD_TEST_PROGRESS_DIR")
+  in
+    while not (OS.FileSys.access (dir ^ "/release-held", [])) do
+      OS.Process.sleep (Time.fromMilliseconds 20)
+  end;
+SML
+touch "$project/fail-parent" "$project/release-script"
+log=$tmpdir/parent-failure.jsonl
+(HOLBUILD_CACHE_TRACE=1 build_project "$project" --json HeldTheory) > "$log" &
+build_pid=$!
+wait_for_log_count 'pipeline: attempt done: BTheory' "$log" 1 60 "$build_pid"
+wait_for_log_count '"event":"node_started".*"target":"HeldTheory"' "$log" 1 60 "$build_pid"
+touch "$project/release-parent"
+wait_for_log_count '"event":"node_skipped".*"target":"BTheory"' "$log" 1 60 "$build_pid"
+require_grep '"event":"build_attempt".*"target":"BTheory".*"phase":"discarded".*"detail":".*ATheory' "$log"
+require_no_grep '"event":"node_finished".*"target":"HeldTheory"' "$log"
+touch "$project/release-held"
+expect_build_failure
+
+project=$tmpdir/status
+cp -r "$tmpdir/template" "$project"
+touch "$project/release-parent" "$project/release-script"
+(HOLBUILD_STATUS=1 TERM=xterm COLUMNS=240 build_project "$project" --verbose) > "$tmpdir/status.log" 2>&1
+tr '\r' '\n' < "$tmpdir/status.log" > "$tmpdir/status-lines.log"
+require_grep 'ATheory attempt [0-9][0-9]*' "$tmpdir/status-lines.log"
+require_no_grep 'ATheory[^,]*,.*ATheory' "$tmpdir/status-lines.log"
 
 python3 - "$tmpdir" <<'PY'
 import json
@@ -149,9 +210,9 @@ log=$tmpdir/verbose.log
 build_pid=$!
 wait_for_log_count 'BTheory attempt .* script_started' "$log" 1 60 "$build_pid"
 # The other running child has already exported and is waiting in its proof.
-phase_log=$(rg -l '^holscriptstart=' "$project/.holbuild/stage" -g holbuild-local-phases --hidden |
+phase_log=$(grep -rl --include=holbuild-local-phases '^holscriptstart=' "$project/.holbuild/stage" |
   while IFS= read -r path; do
-    if ! rg -q '^holscriptend=' "$path"; then printf '%s\n' "$path"; fi
+    if ! grep -q '^holscriptend=' "$path"; then printf '%s\n' "$path"; fi
   done)
 require_file "$phase_log"
 rm -- "$phase_log"

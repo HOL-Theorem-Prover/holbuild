@@ -202,7 +202,7 @@ fun build_speculative_observed progress {check, observe_child, current_log_dir, 
           LocalBuild.run_theory_action_checkpoints
             {action = action, tc = tc, root = root, checkout = #root project, checkpoint_root = checkpoint_root,
              base_context = base_context, cache_allowed = false,
-             speculative_log = SOME {log_dir = log_dir, time_steps = isSome current_log_dir},
+             speculative_log = SOME {log_dir = log_dir, time_steps = isSome current_log_dir, caller_cleans_stage = true},
              sources = {original_source = source_text, script_source = deferred, completion_checkout = NONE},
              checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action deferred}
             {check_cancelled = check, inputs_stand = #inputs_stand TheoryActions.no_hooks,
