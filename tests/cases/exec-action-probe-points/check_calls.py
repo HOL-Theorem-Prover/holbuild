@@ -2,6 +2,7 @@ import argparse
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -792,6 +793,8 @@ def main(
         assert "name=call-replay-deps\tstatus=ok" in phases, phases
 
     worker.close()
+    if os.environ.get("HOLBUILD_KEEP_TEST_LOGS") != "all":
+        shutil.rmtree(cache / "checkpoint-store")
     check_local_replay(binary, root, locations, (step, hole_result))
 
 
