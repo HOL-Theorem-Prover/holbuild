@@ -31,6 +31,7 @@ from helpers import (
     CLIENT_TOKEN,
     WORKER,
     WORKER_TOKEN,
+    FakeCache,
     Point,
     Settled,
     ac_key,
@@ -57,6 +58,7 @@ from remote_exec.app import create_app
 from remote_exec.call_work import CALL_DETAIL_LIMIT, CallClaim, FrameKind, JsonValue
 from remote_exec.coordinator import Coordinator, call_notifications, call_queries, records
 from remote_exec.coordinator.call_notifications import ReadyCall
+from remote_exec.formats import WorkerKind
 from remote_exec.worker.call_pins import CallPins
 from remote_exec.worker.calls import run_call
 from remote_exec.worker.client import Coordinator as WorkerCoordinator
@@ -2398,6 +2400,86 @@ async def test_delayed_call_heartbeat_preserves_a_new_lease(http, point, coordin
     assert (await http.post(f"/v1/work/{new.attempt_token}/heartbeat", headers=WORKER)).status_code == 200
 
 
+@pytest.mark.parametrize("healthy", [False, True])
+@pytest.mark.parametrize("latest_kind", ["ordinary", "check"])
+async def test_proof_call_uses_the_freshest_saver_memory_report(
+    http: httpx.AsyncClient,
+    cache: FakeCache,
+    coordinator: Coordinator,
+    latest_kind: WorkerKind,
+    healthy: bool,
+) -> None:
+    now = coordinator.clock() - timedelta(seconds=120)
+    coordinator.clock = lambda: now
+    point = await save_point(http, cache, "point")
+    now += timedelta(seconds=120)
+    previous: WorkerKind = "check" if latest_kind == "ordinary" else "ordinary"
+    coordinator.report_worker(
+        "saver",
+        previous,
+        ["standard"],
+        kind=previous,
+        host_report=make_host_report("saver", mem_available=(2 if healthy else 40) << 30),
+    )
+    now += timedelta(milliseconds=1)
+    coordinator.report_worker("saver", "check", ["standard"], kind="check", host_workers=32)
+    coordinator.report_worker(
+        "saver",
+        latest_kind,
+        ["standard"],
+        kind=latest_kind,
+        host_report=make_host_report("saver", mem_available=(40 if healthy else 2) << 30),
+    )
+
+    call_id = await start_call(http, point.request("fresh-memory"))
+    away = await call_claim(http, "elsewhere")
+    if healthy:
+        assert away.status_code == 204
+        await take_call(http, call_id, kind="check")
+    else:
+        assert away.status_code == 200 and away.json()["call_id"] == call_id and away.json()["off_host"]
+
+
+async def test_parked_check_worker_releases_call_on_a_newer_short_report(
+    http: httpx.AsyncClient,
+    point: Point,
+    coordinator: Coordinator,
+) -> None:
+    now = coordinator.clock() - timedelta(minutes=1)
+    coordinator.clock = lambda: now
+    listener = asyncio.create_task(coordinator.calls.listen())
+    saver = None
+    try:
+        await notify_backend(coordinator)
+        saver = asyncio.create_task(
+            call_claim(
+                http,
+                kind="check",
+                worker="checking",
+                via_work=True,
+                wait_s=20,
+            )
+        )
+        await wait_until(lambda: any(w.worker == "checking" for w in coordinator.claim_waiters), timeout=3)
+        first = next(w for w in coordinator.claim_waiters if w.worker == "checking")
+        now += timedelta(seconds=4)
+        coordinator.report_host(make_host_report("saver", mem_available=2 << 30))
+        call_id = await start_call(http, point.request("parked-check-reading"))
+        await wait_until(
+            lambda: saver.done() or any(w.worker == "checking" and w != first for w in coordinator.claim_waiters),
+            timeout=3,
+        )
+        assert not saver.done()
+        away = await call_claim(http, "away")
+        assert away.status_code == 200 and away.json()["call_id"] == call_id and away.json()["off_host"]
+    finally:
+        listener.cancel()
+        if saver is not None:
+            saver.cancel()
+            await asyncio.gather(saver, return_exceptions=True)
+        await asyncio.gather(listener, return_exceptions=True)
+
+
 async def test_expired_call_holds_for_the_saver_again(http, point, coordinator: Coordinator) -> None:
     call_id = await start_call(http, point.request("fresh-saver-hold"))
     attempt = await take_call(http, call_id)
@@ -2817,6 +2899,8 @@ async def test_direct_grant_cancels_wake_on_receiving_replica(
         listener = tasks.create_task(receiver.calls.listen())
         try:
             await notify_backend(receiver)
+            saver = make_host_report("saver")
+            receiver.report_worker(saver.id, "target", ["standard"], kind="check", host_report=saver)
             with (
                 receiver.calls.waiting(
                     make_host_report("saver"), "sibling", "ordinary", accept_edits=False, accept_goal_differences=False
@@ -2831,9 +2915,7 @@ async def test_direct_grant_cancels_wake_on_receiving_replica(
                 ExitStack() as target_stack,
             ):
                 target = target_stack.enter_context(
-                    receiver.calls.waiting(
-                        make_host_report("saver"), "target", "check", accept_edits=False, accept_goal_differences=False
-                    )
+                    receiver.calls.waiting(saver, "target", "check", accept_edits=False, accept_goal_differences=False)
                 )
                 call_id = await start_call(http, point.request("late-notify-grant"))
                 await asyncio.wait_for(target.future, timeout=2)
