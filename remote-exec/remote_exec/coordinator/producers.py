@@ -22,6 +22,7 @@ _meta = r.action_display_timings["producer"]
 _joined = sa.cast(sa.func.jsonb_extract_path_text(_meta, "joined"), r.uuid)
 _running = (r.batch_state == "running") & r.action_state.in_(("waiting", "ready", "running"))
 _actions = r.batches.join(r.actions, r.batch_id == r.action_batch)
+# Generic prepared plans need the literal to prove the partial index predicate.
 _find = (
     sa.select(
         r.action_key,
@@ -30,7 +31,7 @@ _find = (
     )
     .select_from(_actions)
     .where(
-        r.action_class == "run",
+        r.action_class == sa.literal("run", literal_execute=True),
         r.action_key == sa.any_(_keys),
     )
 )

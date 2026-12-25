@@ -225,6 +225,30 @@ async def legacy_batch(engine: AsyncEngine, action_class: str = "build") -> UUID
     return batch_id
 
 
+async def test_run_producer_index_round_trip(remote_exec_engine: AsyncEngine, http: httpx.AsyncClient) -> None:
+    engine = remote_exec_engine
+    index = "actions_run_by_key"
+    await asyncio.to_thread(migrate, engine, "0024", downgrade=True)
+    try:
+        assert await index_valid(engine, index) is None
+        batch_id = str(await legacy_batch(engine, "run"))
+        before = (await batch(http, batch_id))["actions"]
+
+        await asyncio.to_thread(migrate, engine, "0025")
+        assert await version(engine) == "0025"
+        assert await index_valid(engine, index) is True
+        assert (await batch(http, batch_id))["actions"] == before
+
+        await asyncio.to_thread(migrate, engine, "0024", downgrade=True)
+        assert await version(engine) == "0024"
+        assert await index_valid(engine, index) is None
+        assert await index_valid(engine, "actions_unfinished_by_batch") is True
+        assert await index_valid(engine, "actions_active") is True
+        assert (await batch(http, batch_id))["actions"] == before
+    finally:
+        await asyncio.to_thread(migrate, engine, "head")
+
+
 async def test_action_column_baseline_preserves_existing_actions_and_downgrades(
     remote_exec_engine: AsyncEngine, http: httpx.AsyncClient, cache: FakeCache,
 ) -> None:
