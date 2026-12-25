@@ -2039,6 +2039,11 @@ enables
 .B 0
 leaves online behaviour unchanged.
 .TP
+.B HOLBUILD_NO_GENERATORS
+.B 1
+runs no manifest generator. Outputs that are up to date are used. Needing one that
+isn't is refused with status 4 before its command starts.
+.TP
 .B HOLBUILD_REMOTE_CACHE_URL
 Remote cache endpoints (overridden by
 .BR \-\-remote\-cache ).

@@ -124,8 +124,9 @@ holbuild plan --json MyTheory > plan.json
 
 A plan lists the theories a build would involve, with their sources, dependencies
 and keys. It builds nothing, and HOL must have been built already (`buildhol`). The
-manual page describes its parts. Projects with
-[generators in the manifest](manifest.md#generated-sources) can't be planned this way.
+manual page describes its parts. Planning runs the
+[generators in the manifest](manifest.md#generated-sources) whose outputs it needs and
+that aren't up to date.
 
 `api_version` is 3. To make a plan smaller, its tables refer to two arrays by
 position, counting from 0: `strings`, and `lists`, whose rows are positions in

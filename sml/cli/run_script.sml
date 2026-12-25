@@ -251,6 +251,7 @@ fun run interrupted holdir maxheap jobs cache_dir args =
           handle e as Wire.EventOutput _ => raise e
                | Error msg => diagnose msg 4
                | Base.Error msg => diagnose msg 4
+               | HolbuildGenerators.Forbidden msg => diagnose msg 4
                | HolbuildBuildPlan.UnknownTarget target =>
                    diagnose (HolbuildBuildPlan.unknown_target_message target) 4
                | e => diagnose (HolbuildBuildExecScheduling.build_error_message e) 3))
