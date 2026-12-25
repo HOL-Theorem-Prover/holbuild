@@ -826,10 +826,9 @@ if linux:
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=10)
-    assert any(
-        "SHUT_WR" in line and "(INJECTED)" in line
-        for line in shutdown_trace.read_text().splitlines()
-    )
+    # With -f, strace can print the call and its injected result on separate lines.
+    trace = shutdown_trace.read_text()
+    assert "SHUT_WR" in trace and "(INJECTED)" in trace
 
     with call(failed, "once", "wall=5", command_prefix=preload) as child:
         check(child, "limit", candidate)
