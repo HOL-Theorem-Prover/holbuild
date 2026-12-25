@@ -927,7 +927,8 @@ fun build_attempt status (identity as {key, label, source_path} : node_identity)
           active :=
             (if not running then rest
              else
-               case find_active key rest of
+               (* A discarded attempt's launch can be observed during a plain rebuild. *)
+               case if phase = "publishing" then find_active key rest else NONE of
                    SOME {started_at, thread, waiting, ...} =>
                      {identity = attempt_identity key, started_at = started_at,
                       thread = thread, waiting = waiting} :: remove_active key rest
