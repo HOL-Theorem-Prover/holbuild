@@ -1595,6 +1595,7 @@ local
           | Actions.ScriptFailure detail => (Failure.ScriptFailure, detail)
           | Options.Error msg => (Failure.SpecRejected, msg)
           | Control.Rejected msg => (Failure.SpecRejected, msg)
+          | HolbuildGenerators.Forbidden msg => (Failure.SpecRejected, msg)
           | _ =>
               let
                 val {started, outcome, ...} = Report.child report

@@ -230,7 +230,9 @@ fun main raw_args =
            else err (General.exnMessage e)
        | HolbuildProjectGraph.Error msg => plan_error msg
        | HolbuildGenerators.Error msg => err msg
-       | HolbuildGenerators.Forbidden msg => HolbuildCliRunTheory.reject msg
+       | HolbuildGenerators.Forbidden msg =>
+           if !planning then HolbuildCliRunTheory.reject msg
+           else exit_error 4 (HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts)
        | HolbuildGenerators.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
        | HolbuildPackagePrepare.Error msg => err msg
        | HolbuildPackagePrepare.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
