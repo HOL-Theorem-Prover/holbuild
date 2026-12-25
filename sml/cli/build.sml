@@ -552,7 +552,6 @@ fun current_watch_state resolution previous_paths =
 fun build_watch tc cli_jobs (parsed as ({probes_may_follow, ...}, _)) =
   let
     val resolution = Project.resolution_for_toolchain tc
-    val _ = HolbuildWatch.ensure_inotifywait ()
     (* Each build checks a check-only theory afresh. *)
     fun attempt prepared =
       (HolbuildBuildExecTheoryCache.forget_checked_verdicts ();
@@ -658,29 +657,35 @@ fun run identity_prefix toolchain cli_jobs args =
         raise Error "--wait-for-heaps confirms the heaps of the batch it submits: remove --detach or --attach"
       else ()
     val _ = validate kernel_variant flags
+    val _ = if watch then HolbuildWatch.ensure_inotifywait () else ()
+    val mode =
+      case if dry_run then NONE else url of
+          NONE => BuildTargets
+        | SOME url =>
+            let
+              val deadline =
+                case (detach, batch_deadline) of
+                    (true, _) => NONE
+                  | (false, SOME seconds) => SOME seconds
+                  | (false, NONE) => BuildOptions.default_batch_deadline ()
+              (* The project can name the remote cache. *)
+              val _ = Project.load ()
+              val _ = HolbuildRemoteBuild.require_remote_cache ()
+            in
+              RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
+                          priority = priority, batch_deadline = deadline, speculative_loading = speculative_loading,
+                          probe = probe, resubmit_args = resubmit_args, wait_for_heaps = !wait_for_heaps}
+            end
     val tc = toolchain ()
-    fun execute mode =
+  in
+    if watch then build_watch tc cli_jobs parsed
+    else
       ((run_once mode tc cli_jobs NONE parsed;
         HolbuildBuildExecScheduling.print_probe_logs ())
        handle Thread.Interrupt => raise Thread.Interrupt
             | e => ((HolbuildBuildExecScheduling.print_probe_logs () handle Thread.Interrupt => raise Thread.Interrupt | _ => ());
                     raise e);
        if gc_after andalso not detach then HolbuildCliGc.automatic (SOME o Project.load) else ())
-  in
-    case if dry_run then NONE else url of
-        SOME url =>
-          let
-            val deadline =
-              case (detach, batch_deadline) of
-                  (true, _) => NONE
-                | (false, SOME seconds) => SOME seconds
-                | (false, NONE) => BuildOptions.default_batch_deadline ()
-          in
-            execute (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
-                                 priority = priority, batch_deadline = deadline, speculative_loading = speculative_loading,
-                                 probe = probe, resubmit_args = resubmit_args, wait_for_heaps = !wait_for_heaps})
-          end
-      | NONE => if watch then build_watch tc cli_jobs parsed else execute BuildTargets
   end
 
 (* Input keys a plain `holbuild build` uses for PLAN's nodes; they name the

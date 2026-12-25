@@ -812,6 +812,22 @@ val heap_loads = heap_loads_using run_heap_load
 fun confirm_heap run k =
   not (heap_unchecked k) orelse (heap_loads_using run k andalso (forget_heap_unchecked k; true))
 
+fun confirm_heap_checking check_running =
+  confirm_heap (fn script =>
+    (note_hol_start (); #status (HolbuildProcessGroup.run_shell_output_checking check_running script)))
+
+fun buildhol_command options kernel_variant =
+  String.concatWith " "
+    ("holbuild buildhol" :: options @ HolbuildHolToolchainConfig.kernel_variant_args kernel_variant)
+
+fun unstartable kernel_variant k =
+  let val dir = entry_dir_for_key k
+  in
+    die ("the HOL restored at " ^ dir ^ " does not start on this machine\n" ^
+         "replace it with: " ^ buildhol_command ["--restore-only"] kernel_variant ^ "\n" ^
+         "or remove it with: rm -rf " ^ quote dir)
+  end
+
 fun complete_toolchain_contents {load_heap} k =
   let val holdir = holdir_for_key k
   in
@@ -1138,12 +1154,11 @@ fun require_call_runtime check_running req =
     val _ = reconcile_with_published k
     val _ = check_running ()
     val holdir = holdir_for_key k
-    fun run_checking script =
-      (note_hol_start (); #status (HolbuildProcessGroup.run_shell_output_checking check_running script))
   in
-    if path_exists (ok_for_key k) andalso built holdir andalso confirm_heap run_checking k then (touch_last_used k; holdir)
+    if path_exists (ok_for_key k) andalso built holdir andalso confirm_heap_checking check_running k
+    then (touch_last_used k; holdir)
     else die ("HOL runtime is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
-              "); seed this cache with holbuild buildhol")
+              "); seed this cache with " ^ buildhol_command [] (#kernel_variant req))
   end
 
 fun prepare_ready k =
@@ -1178,13 +1193,10 @@ fun require_ready_using lease req =
         val repair = if path_exists (ok_for_key k) andalso not (built holdir)
                      then "replace the incomplete entry at " ^ entry_dir_for_key k ^ " and "
                      else ""
-        val kernel = case #kernel_variant req of
-                         HolbuildHolToolchainConfig.TracingKernel => " --trknl"
-                       | _ => ""
       in
         local_build_needed := true;
         die ("HOL toolchain is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
-             "); " ^ repair ^ "seed this cache with holbuild buildhol" ^ kernel)
+             "); " ^ repair ^ "seed this cache with " ^ buildhol_command [] (#kernel_variant req))
       end
   in require_ready_key_using lease k unready end
 
@@ -1202,6 +1214,12 @@ fun require_ready_holdir check path =
     val ready = require_ready_key_using (hold_usage_lease_checking check) key unavailable
   in if FS.fullPath ready = holdir then {physical = holdir, discovery = ready} else unavailable () end
   handle OS.SysErr _ => die "HOL toolchain is not ready in this cache"
+
+fun require_call_holdir check_running kernel_variant path =
+  let
+    val {physical, ...} = require_ready_holdir check_running path
+    val k = Path.file (Path.dir physical)
+  in if confirm_heap_checking check_running k then physical else unstartable kernel_variant k end
 
 fun with_toolchain_lock k f =
   let val lock = acquire_lock k
@@ -1307,12 +1325,7 @@ fun ensure_built_with_kernel jobs req =
       if validate_entry req k andalso toolchain_metadata_built k andalso analyser_built k ak
       then holdir_for_key k
       else with_toolchain_lock k (fn () => finish_entry jobs req k)
-    val dir = entry_dir_for_key k
-    val _ =
-      if confirm_heap run_heap_load k then ()
-      else die ("the HOL restored at " ^ dir ^ " does not start on this machine\n" ^
-                "replace it with: holbuild buildhol --restore-only\n" ^
-                "or remove it with: rm -rf " ^ quote dir)
+    val _ = if confirm_heap run_heap_load k then () else unstartable (#kernel_variant req) k
   in
     touch_last_used k;
     holdir

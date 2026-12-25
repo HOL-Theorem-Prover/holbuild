@@ -108,7 +108,7 @@ expect_unready() {
   shift
   local coordinator=(--remote-exec "$remote_url" --remote-only)
   expect_remote_only "$state-buildhol" 75 "$@" buildhol --remote-only
-  expect_remote_only "$state-build" 75 "$@" build "${coordinator[@]}" TinyTheory
+  expect_remote_only "$state-build" "${build_status:-75}" "$@" build "${coordinator[@]}" TinyTheory
   expect_remote_only "$state-plan" 75 "$@" build --dry-run --remote-only TinyTheory
   expect_remote_only "$state-routed-plan" 75 "$@" build --dry-run "${coordinator[@]}" TinyTheory
   expect_toolchain_command "$state-detached-plan" 1 0 "$@" build --dry-run --detach "${coordinator[@]}" TinyTheory
@@ -150,7 +150,13 @@ tar -cf "$tmpdir/holdir-after.tar" -C "$published_holdir" .
 cmp "$tmpdir/holdir-before.tar" "$tmpdir/holdir-after.tar"
 mv "$entry" "$tmpdir/hidden-entry"
 expect_unready archive-only --remote-cache "$remote_url"
-expect_unready absent
+# Without a remote cache, --remote-exec is refused before the toolchain is looked at.
+build_status=1 expect_unready absent
+expect_toolchain_command absent-remote-cache 1 0 build --remote-exec "$remote_url" TinyTheory
+require_grep 'needs a remote cache' "$tmpdir/absent-remote-cache.err"
+HOLBUILD_BATCH_DEADLINE_SECONDS=soon expect_toolchain_command absent-deadline 1 0 \
+  --remote-cache "$remote_url" build --remote-exec "$remote_url" TinyTheory
+require_grep 'HOLBUILD_BATCH_DEADLINE_SECONDS must be' "$tmpdir/absent-deadline.err"
 require_no_file "$entry"
 mv "$tmpdir/hidden-entry" "$entry"
 [[ $(wc -l < "$request_log") == "$requests_before" ]]
@@ -1309,6 +1315,20 @@ rm -f "$build_event" "$build_gate"
 mv "$tmpdir/action-disabled" "${action_files[0]}"
 builds_after_interrupted_fallback=$(wc -l < "$build_count")
 restore_after_interruption local-fallback "$builds_after_interrupted_fallback"
+
+# The commands that recover an unchecked tracing toolchain name its kernel.
+(
+  export HOLBUILD_CACHE=$tmpdir/tracing-cache
+  remote_cache=(--remote-cache "$remote_url")
+  (cd "$project" && "$HOLBUILD_BIN" "${remote_cache[@]}" buildhol --trknl) > "$tmpdir/tracing-publish.log" 2>&1
+  rm -rf "$HOLBUILD_CACHE"
+  expect_toolchain_command tracing-restore 0 0 "${remote_cache[@]}" buildhol --trknl --restore-only --remote-only
+  expect_toolchain_command tracing-run 1 0 "${remote_cache[@]}" run --trknl --remote-exec "$remote_url" --remote-only
+  require_grep 'check it with holbuild buildhol --trknl$' "$tmpdir/tracing-run.err"
+  printf '#!/bin/sh\nexit 1\n' > "$(< "$tmpdir/tracing-restore.out")/bin/hol"
+  expect_toolchain_command tracing-unstartable 1 1 --offline buildhol --trknl
+  require_grep 'replace it with: holbuild buildhol --restore-only --trknl$' "$tmpdir/tracing-unstartable.err"
+)
 
 archive_temp_after=$tmpdir/archive-temp-after
 archive_temp_leaks=$tmpdir/archive-temp-leaks

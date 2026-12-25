@@ -137,10 +137,10 @@ fun poly_runtime_args ({maxheap, ...} : t) =
       NONE => []
     | SOME n => ["--maxheap", Int.toString n]
 
-fun require_startable ({holdir, ...} : t) =
+fun require_startable ({holdir, kernel_variant, ...} : t) =
   if HolbuildHolSharedCache.heap_unchecked_for_holdir holdir then
     raise Error ("the HOL at " ^ holdir ^ " was restored with --remote-only and has not been started here: " ^
-                 "check it with holbuild buildhol")
+                 "check it with " ^ HolbuildHolSharedCache.buildhol_command [] kernel_variant)
   else ()
 
 fun hol_subcommand_argv tc subcommand =

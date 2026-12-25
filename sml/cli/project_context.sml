@@ -100,7 +100,7 @@ fun call_toolchain kernel_variant holdir maxheap check_running : HolbuildToolcha
       end
     val root =
       case holdir of
-          SOME path => #physical (HolbuildHolSharedCache.require_ready_holdir check_running path)
+          SOME path => HolbuildHolSharedCache.require_call_holdir check_running kernel_variant path
         | NONE => project_root ()
   in
     {holdir = root, maxheap = maxheap, kernel_variant = kernel_variant}
