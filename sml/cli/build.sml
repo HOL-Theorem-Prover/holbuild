@@ -155,7 +155,8 @@ fun read_handoff ({project, tc, resolution, planner, ...} : execution) handoff_o
 
 fun finish_machine_plan ({project, planner, ...} : execution) finish_with
                         (result as {planned = {plan, ...}, ...} : Planner.result) =
-  if not (HolbuildSourceIndex.takes_generated_inputs ()) then finish_with NONE ignore result
+  if not (HolbuildSourceIndex.takes_generated_inputs ()) then
+    finish_with NONE (fn plan => GeneratedInputs.refuse_read {root = #root project, plan = plan}) result
   else
     let
       val found as {generators, ready, lacking} = GeneratedInputs.find plan
@@ -285,7 +286,7 @@ fun remote_build (execution as {tc, project, resolution, jobs, targets, prepared
   end
 
 fun run_once mode tc cli_jobs (prepared : Planner.prepared option)
-    (flags as {dry_run, watch, repl_on_failure, retain_debug_artifacts, probes_may_follow, ...}, targets) =
+    (flags as {dry_run, watch, repl_on_failure, retain_debug_artifacts, probes_may_follow, library_warnings, ...}, targets) =
   let
     val project =
       case prepared of
@@ -299,9 +300,6 @@ fun run_once mode tc cli_jobs (prepared : Planner.prepared option)
     val _ = HolbuildBuildExecBase.show_probe_handles := probes_may_follow
     val jobs = if repl_on_failure then 1 else Project.effective_jobs project cli_jobs
     val _ = HolbuildDependencies.set_analyser_jobs jobs
-    val _ = BuildOptions.validate
-      {json = HolbuildStatus.json_mode (), trknl = trknl,
-       tool_cache = isSome (!HolbuildBuildExecBase.tool_cache_dir)} flags
     val purpose =
       case mode of
           UsePlan {checkpoint_targets, check_only_targets, ...} =>
@@ -321,13 +319,23 @@ fun run_once mode tc cli_jobs (prepared : Planner.prepared option)
       | BuildTargets =>
           with_build_lock execution (if dry_run then "dry-run" else "build")
             (if dry_run then describe_dry_run execution else local_build execution)
-      | RemoteExec remote => with_build_lock execution "build" (fn () => remote_build execution remote)
+      | RemoteExec remote =>
+          (if library_warnings then HolbuildToolchain.require_startable tc else ();
+           with_build_lock execution "build" (fn () => remote_build execution remote))
   end
 
-fun prebuild mode tc cli_jobs parsed = run_once mode tc cli_jobs NONE parsed
+fun validate kernel_variant flags =
+  BuildOptions.validate
+    {json = HolbuildStatus.json_mode (), trknl = HolbuildToolchain.kernel_variant_tracing kernel_variant,
+     tool_cache = isSome (!HolbuildBuildExecBase.tool_cache_dir)} flags
+
+fun run_validated mode (tc : HolbuildToolchain.t) cli_jobs prepared (parsed as (flags, _)) =
+  (validate (#kernel_variant tc) flags; run_once mode tc cli_jobs prepared parsed)
+
+fun prebuild mode tc cli_jobs parsed = run_validated mode tc cli_jobs NONE parsed
 
 fun with_theory_plan transfer run {checkpoint_target, check_only} tc jobs parsed =
-  run_once (UsePlan {transfer = transfer, run = fn project => fn options => fn plan => fn key => fn keys => fn _ =>
+  run_validated (UsePlan {transfer = transfer, run = fn project => fn options => fn plan => fn key => fn keys => fn _ =>
                        run project options plan key keys, run_targets = NONE,
                      checkpoint_targets = fn targets => if checkpoint_target then targets else [],
                      check_only_targets = fn targets => if check_only then targets else []})
@@ -486,7 +494,7 @@ fun run_with_stages mode tc cli_jobs (request : RunClient.run_request) (flags, t
           val {index, components} = Project.prepare_source_index "run-action" (Project.resolution_for_toolchain tc) project
           val targets = BP.unique_strings (targets @ select index)
         in
-          run_once mode tc cli_jobs (SOME {project = project, index = index, components = components}) (flags, targets)
+          run_validated mode tc cli_jobs (SOME {project = project, index = index, components = components}) (flags, targets)
         end
 
 fun run_action_command tc cli_jobs args =
@@ -545,7 +553,6 @@ fun current_watch_state resolution previous_paths =
 fun build_watch tc cli_jobs (parsed as ({probes_may_follow, ...}, _)) =
   let
     val resolution = Project.resolution_for_toolchain tc
-    val _ = HolbuildWatch.ensure_inotifywait ()
     (* Each build checks a check-only theory afresh. *)
     fun attempt prepared =
       (HolbuildBuildExecTheoryCache.forget_checked_verdicts ();
@@ -585,6 +592,7 @@ fun build_watch tc cli_jobs (parsed as ({probes_may_follow, ...}, _)) =
 fun run identity_prefix toolchain cli_jobs args =
   let
     val _ = HolbuildDiagnosticLimits.validate ()
+    val kernel_variant = Project.command_kernel args
     val (batch_priority, args) = BuildOptions.split_build_priority args
     val priority = Option.getOpt (batch_priority, 0)
     val (batch_deadline, args) = BuildOptions.split_batch_deadline args
@@ -595,8 +603,8 @@ fun run identity_prefix toolchain cli_jobs args =
     val ({url, remote_only, detach, attach}, args) = BuildOptions.split_remote_exec_flags args
     val wait_for_heaps = ref false
     val args = Options.split_switches [("--wait-for-heaps", wait_for_heaps)] args
-    val parsed as ({dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves,
-                    probes_may_follow, library_warnings, ...}, _) =
+    val parsed as (flags as {dry_run, watch, repl_on_failure, trace_steps, check_only, no_checkpoint_saves,
+                             probes_may_follow, library_warnings, ...}, _) =
       BuildOptions.split_build_flags args
     val _ =
       if library_warnings andalso (dry_run orelse watch orelse detach orelse Option.isSome attach orelse check_only)
@@ -605,7 +613,6 @@ fun run identity_prefix toolchain cli_jobs args =
     val _ = if probes_may_follow then
               (HolbuildResubmit.track_executable (); HolbuildHolSharedCache.track_poly_selection ();
                HolbuildManifestUtil.track_checkout_reads ()) else ()
-    val tc = toolchain ()
     (* Automatic GC evicts and reindexes checkpoints, which a build under
        --no-checkpoint-saves leaves as they were. *)
     val gc_after = not dry_run andalso not no_checkpoint_saves
@@ -624,11 +631,13 @@ fun run identity_prefix toolchain cli_jobs args =
         raise Error "--batch-deadline cannot be used with --detach"
       else if Option.isSome speculative_loading andalso not (Option.isSome url) then
         raise Error "--speculative-loading needs --remote-exec URL"
-      else if not (Option.isSome url) andalso (remote_only orelse detach orelse Option.isSome attach) then
+      else if dry_run andalso (detach orelse Option.isSome attach orelse !wait_for_heaps) then
+        raise Error "--dry-run submits no batch: remove --detach, --attach or --wait-for-heaps"
+      else if not (Option.isSome url) andalso not dry_run andalso
+              (remote_only orelse detach orelse Option.isSome attach) then
         raise Error "--remote-only, --detach and --attach need --remote-exec URL"
-      else if Option.isSome url andalso
-              (watch orelse dry_run orelse repl_on_failure) then
-        raise Error "--remote-exec does not support --watch, --dry-run or --repl-on-failure"
+      else if Option.isSome url andalso (watch orelse repl_on_failure) then
+        raise Error "--remote-exec does not support --watch or --repl-on-failure"
       (* A check-only pass is recorded from the batch's report alone, which
          only a batch this build submits and follows is known to match. *)
       else if check_only andalso (detach orelse Option.isSome attach) then
@@ -648,28 +657,36 @@ fun run identity_prefix toolchain cli_jobs args =
       else if !wait_for_heaps andalso (detach orelse Option.isSome attach) then
         raise Error "--wait-for-heaps confirms the heaps of the batch it submits: remove --detach or --attach"
       else ()
-    fun execute mode =
-      ((prebuild mode tc cli_jobs parsed;
+    val _ = validate kernel_variant flags
+    val _ = if watch then HolbuildWatch.ensure_inotifywait () else ()
+    val mode =
+      case if dry_run then NONE else url of
+          NONE => BuildTargets
+        | SOME url =>
+            let
+              val deadline =
+                case (detach, batch_deadline) of
+                    (true, _) => NONE
+                  | (false, SOME seconds) => SOME seconds
+                  | (false, NONE) => BuildOptions.default_batch_deadline ()
+              (* The project can name the remote cache. *)
+              val _ = Project.load ()
+              val _ = HolbuildRemoteBuild.require_remote_cache ()
+            in
+              RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
+                          priority = priority, batch_deadline = deadline, speculative_loading = speculative_loading,
+                          probe = probe, resubmit_args = resubmit_args, wait_for_heaps = !wait_for_heaps}
+            end
+    val tc = toolchain ()
+  in
+    if watch then build_watch tc cli_jobs parsed
+    else
+      ((run_once mode tc cli_jobs NONE parsed;
         HolbuildBuildExecScheduling.print_probe_logs ())
        handle Thread.Interrupt => raise Thread.Interrupt
             | e => ((HolbuildBuildExecScheduling.print_probe_logs () handle Thread.Interrupt => raise Thread.Interrupt | _ => ());
                     raise e);
        if gc_after andalso not detach then HolbuildCliGc.automatic (SOME o Project.load) else ())
-  in
-    case url of
-        SOME url =>
-          let
-            val deadline =
-              case (detach, batch_deadline) of
-                  (true, _) => NONE
-                | (false, SOME seconds) => SOME seconds
-                | (false, NONE) => BuildOptions.default_batch_deadline ()
-          in
-            execute (RemoteExec {url = url, remote_only = remote_only, detach = detach, attach = attach,
-                                 priority = priority, batch_deadline = deadline, speculative_loading = speculative_loading,
-                                 probe = probe, resubmit_args = resubmit_args, wait_for_heaps = !wait_for_heaps})
-          end
-      | NONE => if watch then build_watch tc cli_jobs parsed else execute BuildTargets
   end
 
 (* Input keys a plain `holbuild build` uses for PLAN's nodes; they name the

@@ -8,6 +8,13 @@ structure HolbuildGeneratedInputs : sig
      the generators that don't depend on one. *)
   type t = {generators: generator list, ready: generator list, lacking: HolbuildBuildPlan.node list}
   val find: HolbuildBuildPlan.t -> t
+  (* Both raise HolbuildProject.Error if a selected node needs a file that a
+     selected theory writes.  REFUSE_NAMED goes by the modules and extra inputs
+     that the node names, there or not.  REFUSE_READ goes by the files that
+     planning read, so the plan's keys must be computed.  ROOT is the project's,
+     which the message leaves out. *)
+  val refuse_named: {root: string, plan: HolbuildBuildPlan.t} -> unit
+  val refuse_read: {root: string, plan: HolbuildBuildPlan.t} -> unit
   (* Raises HolbuildBuildPlan.Error if a plan of the whole selection or a part of
      it read a file that a selected theory writes under another name than one that
      is listed.  WHOLE is the plan that FIND was given, and ROOT the project's,
@@ -18,6 +25,7 @@ struct
 
 structure BP = HolbuildBuildPlan
 structure Index = HolbuildSourceIndex
+structure Project = HolbuildProject
 structure FileUtil = HolbuildFileUtil
 structure Path = OS.Path
 structure FS = OS.FileSys
@@ -66,6 +74,24 @@ fun written_sources plan =
         | outputs => List.filter (is_source (BP.generated_sources plan node)) (map #2 outputs)
   end
 
+fun by_module files =
+  group (List.mapPartial (fn file as (path, _) =>
+    Option.map (fn (_, name) => (name, file)) (Index.source_module (Path.file path))) files)
+
+fun mentions plan node =
+  List.mapPartial
+    (fn BP.SymbolicDependency {name, reason, ...} => if reason = BP.DeclaredExtraInput then NONE else SOME name)
+    (BP.symbolic_dependencies plan node)
+
+(* The written files that a node's extra inputs name. *)
+fun named_inputs plan =
+  let
+    val under = group (List.concat (map (fn file as (path, _) =>
+      map (fn dir => (dir, file)) (reached_from path)) (written_files plan)))
+    fun named node decl =
+      List.concat (map (fn {root, names} => List.filter (names o #1) (under root)) (BP.input_places plan node decl))
+  in fn node => List.concat (map (named node) (BP.extra_input_decls plan node)) end
+
 (* Whether an extra input a node names isn't there, once a [[generate]] command
    that makes it has run. *)
 fun lacks_extra_input plan node =
@@ -81,14 +107,10 @@ fun lacks_extra_input plan node =
 fun find plan =
   let
     val selected = BP.selected_nodes plan
-    val under = group (List.concat (map (fn file as (path, _) =>
-      map (fn dir => (dir, file)) (reached_from path)) (written_files plan)))
-    fun named node decl =
-      List.concat (map (fn {root, names} => List.filter (names o #1) (under root)) (BP.input_places plan node decl))
     fun per_node f =
       let val values = Vector.fromList (map f selected)
       in fn node => Vector.sub (values, BP.plan_node_id plan node) end
-    val extra_inputs = per_node (fn node => List.concat (map (named node) (BP.extra_input_decls plan node)))
+    val extra_inputs = per_node (named_inputs plan)
     val sources = per_node (written_sources plan)
     val read = string_set (List.concat (map (map #1 o extra_inputs) selected))
     val unwritten = Redblackset.filter (not o FileUtil.readable) read
@@ -96,13 +118,8 @@ fun find plan =
       List.exists (fn (path, _) => Redblackset.member (unwritten, path)) (extra_inputs node) orelse
       lacks_extra_input plan node) selected
     val lacking_keys = string_set (map BP.key lacking)
-    val modules = group (List.concat (map (fn node =>
-      List.mapPartial (fn path => Option.map (fn (_, name) => (name, node)) (Index.source_module (Path.file path)))
-        (sources node)) selected))
-    fun mentioned node =
-      List.concat (map
-        (fn BP.SymbolicDependency {name, reason, ...} => if reason = BP.DeclaredExtraInput then [] else modules name)
-        (BP.symbolic_dependencies plan node))
+    val modules = by_module (List.concat (map (fn node => map (fn path => (path, node)) (sources node)) selected))
+    fun mentioned node = map #2 (List.concat (map modules (mentions plan node)))
     fun generator node =
       let
         val own = sources node
@@ -125,45 +142,118 @@ fun find plan =
     {generators = map #1 generators, ready = map #1 (List.filter #2 generators), lacking = lacking}
   end
 
-(* Where a file is: the real directory with the file's own name, since writing
-   an output replaces a link there. *)
-fun place_in_real_dir () =
+(* The places a path is read through, one link at a time, whether or not
+   anything is there: each is the real directory with the file's own name, since
+   writing an output replaces a link there.  As in the kernel, 40 links end a cycle. *)
+fun resolver () =
   let
     val dirs = ref (Binarymap.mkDict String.compare)
-    fun real dir =
-      case Binarymap.peek (!dirs, dir) of
-          SOME path => path
-        | NONE => let val path = FS.fullPath dir in dirs := Binarymap.insert (!dirs, dir, path); path end
-  in fn path => Path.concat (real (Path.dir path), Path.file path) end
+    fun places links path =
+      let
+        val {dir, file} = Path.splitDirFile path
+        val dir = real links dir
+        val here = Path.concat (dir, file)
+      in
+        if file = "" orelse file = "." then [dir]
+        else if file = ".." then [Path.dir dir]
+        else if links = 0 orelse not (Index.is_link here) then [here]
+        else
+          let val target = FS.readLink here
+          in here :: places (links - 1) (if Path.isAbsolute target then target else Path.concat (dir, target)) end
+      end
+    and real _ "/" = "/"
+      | real _ "" = FS.getDir ()
+      | real links dir =
+          case Binarymap.peek (!dirs, dir) of
+              SOME path => path
+            | NONE =>
+                let val path = List.last (places links dir)
+                in dirs := Binarymap.insert (!dirs, dir, path); path end
+  in places 40 end
 
-(* The places a file that exists is read through, one link at a time. *)
-fun trail place path =
-  let val here = place path
-  in
-    here ::
-    (if Index.is_link here then
-       let val target = FS.readLink here
-       in trail place (if Path.isAbsolute target then target else Path.concat (Path.dir here, target)) end
-     else [])
-  end
+(* Which of FILES is read as PATH, through links too. *)
+fun written_as files =
+  let
+    val places = resolver ()
+    val written = group (map (fn file as (path, _) => (hd (places path), file)) files)
+  in fn path => List.concat (map written (places path)) end
+
+fun input_files plan node =
+  List.concat (map (map #2 o BP.snapshot_input_files plan node) (BP.extra_input_decls plan node))
+
+fun refuse root reader advice written =
+  case written of
+      [] => ()
+    | (file, generator) :: _ =>
+        raise Project.Error
+          ((if isSome (Index.source_module (Path.file file))
+            then "machine plan cannot include theories that generate SML sources: "
+            else "machine plan cannot key theory-generated extra inputs: ") ^
+           reader ^ " needs " ^ Index.relative_path root file ^ ", which " ^ BP.logical_name generator ^
+           " writes" ^ advice)
+
+fun refuse_nodes {root, plan} needs =
+  List.app (fn node => refuse root (BP.logical_name node) "" (needs node)) (BP.selected_nodes plan)
+
+fun packages plan = BP.analysis_packages (BP.analysis_state plan)
+
+(* A command is refused by its own inputs, whatever its outputs are for. *)
+fun refuse_commands {root, plan} =
+  let
+    val written = written_as (written_files plan)
+    fun check package command =
+      refuse root ("the [[generate]] command " ^ Project.generator_name command) "; build with plain holbuild build"
+        (List.concat (map (written o Project.abs_under (Project.package_root package)) (Project.generator_inputs command)))
+  in List.app (fn package => List.app (check package) (Project.package_generators package)) (packages plan) end
+
+fun refuse_named (project as {plan, ...}) =
+  case written_files plan of
+      [] => ()
+    | files =>
+        let
+          val places = resolver ()
+          fun is_reached (path, node) =
+            List.exists (fn package =>
+              Project.package_name package = #package (BP.source_of node) andalso
+              Index.reaches_file places package
+                {root = getOpt (Project.package_extra_output_root package, Project.package_root package),
+                 path = hd (places path)}) (packages plan)
+          val modules = by_module (List.filter is_reached files)
+          val inputs = named_inputs plan
+        in
+          refuse_nodes project (fn node => List.concat (map modules (mentions plan node)) @ inputs node);
+          (* One half of a module can be written, and the other one there. *)
+          refuse_nodes project (modules o BP.logical_name);
+          refuse_commands project
+        end
+
+fun refuse_read (project as {plan, ...}) =
+  case written_files plan of
+      [] => ()
+    | files =>
+        let val written = written_as (List.filter (FileUtil.readable o #1) files)
+        in
+          refuse_nodes project (fn node =>
+            List.concat (map written (#source_path (BP.source_of node) :: input_files plan node)));
+          (* A command that ran since can have made a link that another one read. *)
+          refuse_commands project
+        end
 
 fun check {root, whole, plan} (generated : t) =
   case List.filter (FileUtil.readable o #1) (written_files whole) of
       [] => ()
     | present =>
         let
-          val place = place_in_real_dir ()
           val listed = string_set (List.concat (map (map #2 o #outputs) (#generators generated)))
-          val written = group (map (fn file as (path, _) => (place path, file)) present)
+          val written = written_as present
           val shown = Index.relative_path root
           fun check_name read (path, node) =
             if read = path andalso Redblackset.member (listed, path) then ()
             else raise BP.Error (shown read ^ " is read by planning, and " ^ BP.logical_name node ^ " writes it as " ^
                                  shown path ^ ": read it by the declared name")
-          fun check_read read = List.app (List.app (check_name read) o written) (trail place read)
-          fun input_files node = List.concat (map (map #2 o BP.snapshot_input_files plan node) (BP.extra_input_decls plan node))
+          fun check_read read = List.app (check_name read) (written read)
           val sources = map (#source_path o BP.source_of) (BP.universe_nodes plan)
-          val inputs = List.concat (map input_files (BP.selected_nodes plan))
+          val inputs = List.concat (map (input_files plan) (BP.selected_nodes plan))
         in Redblackset.app check_read (string_set (map canonical (sources @ inputs))) end
 
 end

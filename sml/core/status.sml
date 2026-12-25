@@ -29,6 +29,11 @@ structure HolbuildStatus : sig
   val find_substring: string -> string -> int option
   val finish: t -> unit
   val finish_node: t -> node_identity -> outcome -> bool -> unit
+  val finish_published_node: t -> node_identity -> unit
+  val show_build_attempts: t -> bool
+  val build_attempt: t -> node_identity ->
+    {generation: int, phase: string, timestamp_ms: LargeInt.int, duration_ms: LargeInt.int option,
+     detail: string option, active: bool option} -> unit
   val first_some: ('a -> 'b option) -> 'a list -> 'b option
   val forget_carried_outcomes: unit -> unit
   val inferred_failure: string -> debug_artifacts -> failure
@@ -902,7 +907,57 @@ fun start_node status (identity as {key, label, ...} : node_identity) =
              else ())
         end)
 
-fun finish_node status (identity as {key, label, ...} : node_identity) outcome built_remotely =
+fun show_build_attempts ({enabled, ...} : t) =
+  not (finished_only () orelse !suppress_failures_ref orelse quiet_mode ()) andalso
+  (json_mode () orelse enabled orelse verbose_mode ())
+
+fun build_attempt status (identity as {key, label, source_path} : node_identity)
+      {generation, phase, timestamp_ms, duration_ms, detail, active = activity} =
+  with_lock status (fn () =>
+    let
+      val {enabled, active, ended, ...} = status
+      val attempt = Int.toString generation
+      val attempt_key = key ^ "\000attempt\000" ^ attempt
+      val attempt_label = label ^ " attempt " ^ attempt
+      fun update running =
+        let
+          val rest = remove_active attempt_key (!active)
+          fun attempt_identity key = {key = key, label = attempt_label, source_path = source_path}
+        in
+          active :=
+            (if not running then rest
+             else
+               (* A discarded attempt's launch can be observed during a plain rebuild. *)
+               case if phase = "publishing" then find_active key rest else NONE of
+                   SOME {started_at, thread, waiting, ...} =>
+                     {identity = attempt_identity key, started_at = started_at,
+                      thread = thread, waiting = waiting} :: remove_active key rest
+                 | NONE =>
+                     {identity = attempt_identity attempt_key, started_at = Time.fromMilliseconds timestamp_ms,
+                      thread = Thread.self (), waiting = false} :: rest)
+        end
+      fun ms_field name n = "\"" ^ name ^ "\":" ^ LargeInt.toString n
+      fun duration n = " in " ^ Real.fmt (StringCvt.FIX (SOME 3)) (Real.fromLargeInt n / 1000.0) ^ "s"
+    in
+      if !ended orelse carried key orelse not (show_build_attempts status) then ()
+      else
+        (Option.app update activity;
+         if json_mode () then
+           emit_json "build_attempt"
+             (json_node_fields identity @
+              [json_int_field "generation" generation, json_string_field "phase" phase,
+               ms_field "timestamp_ms" timestamp_ms] @
+              json_optional_field ms_field "duration_ms" duration_ms @
+              json_optional_string_field "detail" detail)
+         else if enabled then (if isSome activity then redraw status else ())
+         else
+           (HolbuildBoundedOutput.text (TextIO.stdOut,
+              attempt_label ^ " " ^ phase ^ getOpt (Option.map duration duration_ms, "") ^
+              getOpt (Option.map (fn text => " (" ^ text ^ ")") detail, "") ^ "\n");
+            TextIO.flushOut TextIO.stdOut))
+    end)
+
+fun finish_node_as published status (identity as {key, label, ...} : node_identity) outcome built_remotely =
   with_lock status
     (fn () =>
         let
@@ -933,10 +988,14 @@ fun finish_node status (identity as {key, label, ...} : node_identity) outcome b
              else if outcome = UpToDate andalso not (verbose_mode ()) then ()
              else
                (HolbuildBoundedOutput.text (TextIO.stdOut,
-                  label ^ " " ^ outcome_text outcome ^
-                  (if verbose_mode () then elapsed else "") ^ "\n");
+                  label ^ " " ^
+                  (if verbose_mode () andalso published then "published" else outcome_text outcome) ^
+                  (if verbose_mode () andalso not published then elapsed else "") ^ "\n");
                 TextIO.flushOut TextIO.stdOut))
         end)
+
+val finish_node = finish_node_as false
+fun finish_published_node status identity = finish_node_as true status identity Built false
 
 fun finish status =
   (with_lock status

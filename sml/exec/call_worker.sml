@@ -71,7 +71,7 @@ fun phase name start finish =
 fun require_running stop =
   case stop () of NONE => () | SOME ending => raise Ended ending
 
-fun module_identity stat path =
+fun file_identity stat path =
   let val st = stat path
   in
     if FS.ST.isReg st then
@@ -80,6 +80,15 @@ fun module_identity stat path =
     else NONE
   end
   handle OS.SysErr _ => NONE
+
+val read_only_mode = FS.S.flags [FS.S.irusr, FS.S.irgrp, FS.S.iroth]
+val write_bits = FS.S.flags [FS.S.iwusr, FS.S.iwgrp, FS.S.iwoth]
+
+fun writable path = FS.S.anySet (write_bits, FS.ST.mode (FS.lstat path))
+
+(* A mode change through a symlink would reach a file outside the cache. *)
+fun protect path =
+  if writable path andalso FS.ST.isReg (FS.lstat path) then FS.chmod (path, read_only_mode) else ()
 
 fun materialize stop remote dir chain (request : Request.t) =
   let
@@ -116,34 +125,41 @@ fun materialize stop remote dir chain (request : Request.t) =
         Posix.IO.close fd;
         fetch (destination name) sha
       end
+    fun copy_read_only name sha =
+      (copy name sha;
+       protect (destination name);
+       (* The copy checked the blob, so the next call can link it. *)
+       if isSome remote then () else protect (HolbuildCache.blob_path cache sha) handle OS.SysErr _ => ())
     fun link name sha =
       let
         val blob = Path.mkAbsolute
           {path = HolbuildCache.blob_path cache sha, relativeTo = OS.FileSys.getDir ()}
         val path = destination name
-        val read_only = FS.S.flags [FS.S.irusr, FS.S.irgrp, FS.S.iroth]
         fun stage_link () =
           FS.link {old = blob, new = path}
           handle e as OS.SysErr (_, SOME err) =>
             if err = Posix.Error.xdev then FS.symlink {old = blob, new = path} else raise e
       in
-        Option.map (fn id =>
-          (FS.chmod (blob, read_only); HolbuildCache.touch blob;
-           stage_link (); id))
-          (module_identity FS.lstat blob)
+        (* Whoever calls without a remote may have put the blob there. Once checked, it is read-only. *)
+        if not (isSome remote) andalso writable blob then NONE
+        else
+          Option.map (fn id => (protect blob; HolbuildCache.touch blob; stage_link (); id))
+            (file_identity FS.lstat blob)
       end
       handle OS.SysErr _ => NONE
-    val modules = map (fn {name, ...} => (name, ref NONE)) (#modules request)
+    fun shared files = map (fn {input = _, name} => (name, ref NONE)) files
+    val modules = shared (#modules request)
+    val read_only = shared (#read_only request)
     fun stage {hash, dst} =
       let
         val _ = require_running stop
         val name = Path.file dst
       in
-        case List.find (fn (module, _) => module = name) modules of
+        case List.find (fn (file, _) => file = name) (modules @ read_only) of
             SOME (_, staged) =>
-              let val id = if isSome remote then link name hash else NONE
+              let val id = link name hash
               in
-                if isSome id then () else copy name hash;
+                if isSome id then () else copy_read_only name hash;
                 staged := Option.map (fn id => (hash, id)) id
               end
           | NONE => copy name hash
@@ -152,23 +168,24 @@ fun materialize stop remote dir chain (request : Request.t) =
       case !staged of
           NONE => name
         | SOME (sha, id) =>
-            if module_identity FS.stat (destination name) = SOME id then
+            if file_identity FS.stat (destination name) = SOME id then
               (HolbuildCacheRequestStats.local_hits HolbuildCacheRequestStats.Blob 1;
                name ^ "\t" ^ id)
             else
               (Base.remove_file (destination name);
-               (copy name sha
+               (copy_read_only name sha
                 handle Inputs.ActionFailed (Inputs.InputMissing _, _) =>
-                  raise Ended (Unavailable ("call module left the cache: " ^ name)));
+                  raise Ended (Unavailable ("call file left the cache: " ^ name)));
                name)
     fun input_path {input, name} = (input, destination name)
     val _ = OS.FileSys.mkDir files
     val _ = Inputs.stage_run_inputs (fn () => require_running stop) remote stage
-      (map input_path (#modules request @ #data request))
+      (map input_path (#modules request @ #read_only request @ #data request))
     val _ = fetch (Path.concat (dir, "arguments")) (#arguments request)
     val _ = Base.write_text (Path.concat (dir, "chain")) (String.concatWith "\n" (map String.toString chain))
+    fun list name files = Base.write_text (Path.concat (dir, name)) (String.concatWith "\n" (map ready files))
   in
-    fn () => Base.write_text (Path.concat (dir, "modules")) (String.concatWith "\n" (map ready modules))
+    fn () => (list "modules" modules; list "read-only" read_only)
   end
   handle Inputs.ActionFailed (Inputs.InputMissing _, msg) => raise Ended (Failed msg)
 
@@ -557,6 +574,7 @@ fun execute (request : Request.t) lost connect can_write operate =
       | classify HolbuildReplay.Stale = Stale
       | classify (OS.SysErr (msg, _)) = Failed msg
       | classify (Base.Error msg) = Failed msg
+      | classify (HolbuildToolchain.Error msg) = Failed msg
       | classify (HolbuildRunInputs.Error msg) = Failed msg
       | classify (Inputs.ActionFailed (_, msg)) = Failed msg
       | classify (HolbuildFileLock.Error msg) = Failed msg

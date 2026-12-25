@@ -219,8 +219,10 @@ These selectors cannot be combined with positional targets.
 The node array covers only the selected project dependencies and is empty
 when no project targets are needed.
 An explicit library target must be a dependency of a planned theory.
-The machine plan rejects selected theories that generate discoverable SML sources
-and actions whose extra inputs include outputs from selected theories, unless
+The machine plan rejects sources that need an SML source written by a selected theory,
+there or not, and any extra input or
+.B [[generate]]
+command input that a selected theory writes, unless
 .B \-\-generated\-inputs
 is given.
 The generated files present are then taken as current. The plan lists in
@@ -376,7 +378,8 @@ add the files that exist, name all the paths in the slice's
 and run it again.
 Edits that this can't plan completely still fall back.
 So does a dependency edit when the base plan has
-.BR generators .
+.B generators
+or a theory that writes SML sources.
 .PP
 On other fallbacks, plan again from the full snapshot. Changes to
 source inventory, toolchain, manifests, generator files, declared extra
@@ -676,6 +679,12 @@ A
 names the same module on every machine with this exact HOL.
 A theory reached only through a library may be left out of the event and the
 list; it loads from its ordinary files.
+If holbuild's own compiled proof code is missing from the cache, the event has
+.I proof_runtime
+set to true, and
+.I modules
+may be empty. A run that hasn't sent the event looks for that code again just
+before its verdict, because a run from saved dependencies loads no parents.
 The run itself writes no module.
 .TP
 .B write\-modules \-\-holdir \fIPATH\fR \-\-list \fIFILE\fR \-\-event\-fd \fIN\fR [\fB\-\-trknl\fR]
@@ -907,7 +916,7 @@ event with a boolean
 .TP
 .B buildhol \fR[\fB\-\-trknl\fR] [\fB\-\-remote\-only\fR] [\fB\-\-archive\-out \fIFILE\fR]
 .TQ
-.B buildhol \fR[\fB\-\-trknl\fR] \fB\-\-restore\-only\fR [\fB\-\-archive \fIFILE\fR]
+.B buildhol \fR[\fB\-\-trknl\fR] \fB\-\-restore\-only\fR [\fB\-\-remote\-only\fR | \fB\-\-archive \fIFILE\fR]
 .TQ
 .B buildhol \fR[\fB\-\-trknl\fR] \fB\-\-archive\-id
 Build or reuse the declared HOL tree and print its path.
@@ -933,6 +942,15 @@ before seeding.
 .B \-\-restore\-only
 reuses a ready toolchain or restores one from the configured remote cache.
 If no usable archive is available, it exits 75.
+It starts a restored HOL once to check it.
+With
+.B \-\-remote\-only
+too it starts no HOL.
+Commands that would start that HOL here then fail until
+.B holbuild buildhol
+has checked it, and
+.B \-\-restore\-only
+alone replaces one that does not start.
 .B \-\-archive\-out
 writes the toolchain to
 .IR FILE ,
@@ -1608,6 +1626,9 @@ and
 .TP
 .B \-\-dry\-run
 Show what would be built without building.
+With
+.BR \-\-remote\-only ,
+exit 75 instead of building HOL when no ready toolchain is here.
 .TP
 .BR \-\-force [=\fILEVEL\fR]
 Bypass cached outputs.

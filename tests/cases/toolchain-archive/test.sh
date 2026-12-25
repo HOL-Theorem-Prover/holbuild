@@ -108,7 +108,15 @@ expect_unready() {
   shift
   local coordinator=(--remote-exec "$remote_url" --remote-only)
   expect_remote_only "$state-buildhol" 75 "$@" buildhol --remote-only
-  expect_remote_only "$state-build" 75 "$@" build "${coordinator[@]}" TinyTheory
+  expect_remote_only "$state-build" "${build_status:-75}" "$@" build "${coordinator[@]}" TinyTheory
+  expect_remote_only "$state-plan" 75 "$@" build --dry-run --remote-only TinyTheory
+  expect_remote_only "$state-routed-plan" 75 "$@" build --dry-run "${coordinator[@]}" TinyTheory
+  expect_toolchain_command "$state-detached-plan" 1 0 "$@" build --dry-run --detach "${coordinator[@]}" TinyTheory
+  require_grep 'submits no batch' "$tmpdir/$state-detached-plan.err"
+  expect_toolchain_command "$state-json-plan" 1 0 "$@" --json build --dry-run --remote-only TinyTheory
+  require_grep 'does not support build --dry-run' "$tmpdir/$state-json-plan.out"
+  expect_toolchain_command "$state-unread-timeout" 1 0 "$@" build --skip-proof-steps --tactic-timeout 5 TinyTheory
+  require_grep 'requires proof steps' "$tmpdir/$state-unread-timeout.err"
   expect_remote_only "$state-check" 75 "$@" check "${coordinator[@]}" TinyTheory
   expect_remote_only "$state-run-action" 75 "$@" run-action "${coordinator[@]}" \
     --script TinyScript.sml --outputs-dir out --streams hol:bool
@@ -122,7 +130,8 @@ GIT_TRACE="$tmpdir/restore-ready.git" expect_toolchain_command restore-ready 0 0
   --remote-cache "$remote_url" buildhol --restore-only
 [[ $(< "$tmpdir/restore-ready.out") == "$published_holdir" ]]
 require_no_grep 'git status' "$tmpdir/restore-ready.git"
-expect_toolchain_command restore-conflicting-flags 1 0 buildhol --restore-only --remote-only
+expect_toolchain_command restore-conflicting-flags 1 0 \
+  buildhol --restore-only --remote-only --archive "$original_archive"
 entry=$(dirname "$published_holdir")
 heap=$published_holdir/bin/hol.state
 mv "$heap" "$tmpdir/hidden-heap"
@@ -141,11 +150,30 @@ tar -cf "$tmpdir/holdir-after.tar" -C "$published_holdir" .
 cmp "$tmpdir/holdir-before.tar" "$tmpdir/holdir-after.tar"
 mv "$entry" "$tmpdir/hidden-entry"
 expect_unready archive-only --remote-cache "$remote_url"
-expect_unready absent
+# Without a remote cache, --remote-exec is refused before the toolchain is looked at.
+build_status=1 expect_unready absent
+expect_toolchain_command absent-remote-cache 1 0 build --remote-exec "$remote_url" TinyTheory
+require_grep 'needs a remote cache' "$tmpdir/absent-remote-cache.err"
+HOLBUILD_BATCH_DEADLINE_SECONDS=soon expect_toolchain_command absent-deadline 1 0 \
+  --remote-cache "$remote_url" build --remote-exec "$remote_url" TinyTheory
+require_grep 'HOLBUILD_BATCH_DEADLINE_SECONDS must be' "$tmpdir/absent-deadline.err"
 require_no_file "$entry"
 mv "$tmpdir/hidden-entry" "$entry"
 [[ $(wc -l < "$request_log") == "$requests_before" ]]
 [[ $(wc -l < "$build_count") -eq 1 ]]
+
+cat > "$tmpdir/hold_lease.py" <<'PY'
+import fcntl, os, sys, time
+path, held, release = sys.argv[1:4]
+fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+fcntl.lockf(fd, fcntl.LOCK_SH)
+open(held, "w").close()
+deadline = time.time() + 300
+while not os.path.exists(release) and time.time() < deadline:
+    time.sleep(0.01)
+os.close(fd)
+os.remove(held)
+PY
 
 # Cold restore-only prepares the same entry using the published archive.
 (
@@ -172,6 +200,71 @@ mv "$tmpdir/hidden-entry" "$entry"
   rm "$entry/hol-source.manifest.toml"
   expect_toolchain_command restore-missing-manifest 0 1 --remote-cache "$remote_url" buildhol --restore-only
   expect_remote_only restore-now-ready 0 --remote-cache "$remote_url" buildhol --remote-only
+  # A restore for a remote-only client starts no HOL, and then no HOL starts
+  # here until a command that prepares it to run here has loaded the heap.
+  unchecked=$cache/hol-toolchains/.locks/hol-toolchain-$(basename "$entry").lock.heap-unchecked
+  restore_unchecked() {
+    mv "$entry" "$tmpdir/before-$1"
+    expect_toolchain_command "$1" 0 0 --remote-cache "$remote_url" buildhol --restore-only --remote-only
+    require_file "$unchecked"
+  }
+  remote_cache=(--remote-cache "$remote_url")
+  remote_only=(--remote-exec "$remote_url" --remote-only)
+  require_no_file "$unchecked"
+  restore_unchecked restore-unchecked
+  [[ $(< "$tmpdir/restore-unchecked.out") == "$published_holdir" ]]
+  requests=$(wc -l < "$request_log")
+  expect_toolchain_command unchecked-again 0 0 "${remote_cache[@]}" buildhol --restore-only --remote-only
+  expect_remote_only unchecked-ready 0 "${remote_cache[@]}" buildhol --remote-only
+  # The fake HOL stops this one after it has its toolchain.
+  expect_toolchain_command unchecked-plan 1 0 build --dry-run --remote-only TinyTheory
+  require_no_grep 'has not been started here' "$tmpdir/unchecked-plan.err"
+  expect_toolchain_command unchecked-run 1 0 "${remote_cache[@]}" run "${remote_only[@]}"
+  expect_toolchain_command unchecked-heap 1 0 "${remote_cache[@]}" heap "${remote_only[@]}" tiny
+  expect_toolchain_command unchecked-warnings 1 0 "${remote_cache[@]}" \
+    build "${remote_only[@]}" --library-warnings TinyTheory
+  for name in run heap warnings; do
+    require_grep 'has not been started here' "$tmpdir/unchecked-$name.err"
+  done
+  expect_toolchain_command unchecked-archive 0 0 buildhol --remote-only --archive-out "$tmpdir/unchecked.tar"
+  [[ $(wc -l < "$request_log") == "$requests" ]]
+  expect_toolchain_command unchecked-first-use 0 1 --offline buildhol
+  require_no_file "$unchecked"
+  expect_toolchain_command unchecked-second-use 0 0 --offline buildhol
+  mv "$entry" "$tmpdir/before-unchecked-archive"
+  expect_toolchain_command unchecked-archive-restore 0 1 --offline \
+    buildhol --restore-only --archive "$tmpdir/unchecked.tar"
+  require_no_file "$unchecked"
+
+  # A load that is stopped changes nothing.
+  restore_unchecked restore-slow
+  printf '#!/bin/sh\n: > "%s"\nexec sleep 300\n' "$tmpdir/loading" > "$published_holdir/bin/hol"
+  (cd "$project" && exec "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" --offline buildhol) > "$tmpdir/stopped.log" 2>&1 &
+  until [[ -e $tmpdir/loading ]]; do kill -0 $!; sleep 0.01; done
+  kill -TERM $!
+  if wait $!; then exit 1; fi
+  require_file "$unchecked"
+  require_file "$entry/build.ok"
+
+  # One that fails leaves the entry to remote-only clients, and a restore
+  # replaces it once no other process uses it.
+  printf '#!/bin/sh\nexit 1\n' > "$published_holdir/bin/hol"
+  expect_toolchain_command unstartable-buildhol 1 1 "${remote_cache[@]}" buildhol
+  require_grep 'does not start on this machine' "$tmpdir/unstartable-buildhol.err"
+  expect_toolchain_command unstartable-build 1 1 "${remote_cache[@]}" build TinyTheory
+  expect_toolchain_command unstartable-no-archive 1 2 --offline \
+    buildhol --restore-only --archive "$tmpdir/absent.tar"
+  expect_remote_only unstartable-ready 0 "${remote_cache[@]}" buildhol --remote-only
+  python3 "$tmpdir/hold_lease.py" "$cache/hol-toolchains/.locks/hol-toolchain-$(basename "$entry").lock.usage" \
+    "$tmpdir/unstartable-held" "$tmpdir/unstartable-release" &
+  until [[ -e $tmpdir/unstartable-held ]]; do kill -0 $!; sleep 0.01; done
+  expect_toolchain_command unstartable-in-use 75 2 "${remote_cache[@]}" buildhol --restore-only
+  require_grep 'the entry is in use' "$tmpdir/unstartable-in-use.err"
+  require_file "$unchecked"
+  touch "$tmpdir/unstartable-release"
+  wait $!
+  expect_toolchain_command unstartable-replaced 0 3 "${remote_cache[@]}" buildhol --restore-only
+  require_no_file "$unchecked"
   [[ $(wc -l < "$build_count") -eq 1 ]]
   [[ $(grep -c '^PUT ' "$request_log") -eq "$published_put_count" ]]
   mv "$entry" "$tmpdir/restored-entry"
@@ -606,18 +699,6 @@ rm -rf "$cache/hol-toolchains"
 reconcile_entry=$(dirname "$(tail -n 1 "$tmpdir/reconcile-setup.log")")
 original_blob=$(grep -o 'blob=[0-9a-f]*' "$original_action" | cut -d= -f2)
 [[ $(< "$reconcile_entry/archive-blob") = "$original_blob" ]]
-cat > "$tmpdir/hold_lease.py" <<'PY'
-import fcntl, os, sys, time
-path, held, release = sys.argv[1:4]
-fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
-fcntl.lockf(fd, fcntl.LOCK_SH)
-open(held, "w").close()
-deadline = time.time() + 300
-while not os.path.exists(release) and time.time() < deadline:
-    time.sleep(0.01)
-os.close(fd)
-os.remove(held)
-PY
 cat > "$tmpdir/lock_probe.py" <<'PY'
 import fcntl, os, sys
 path, mode = sys.argv[1:3]
@@ -890,6 +971,10 @@ invalid_restore archive-blob-link 'archive contains archive-blob'
 invalid_restore missing-executable 'failed final validation'
 invalid_restore missing-holmake 'failed final validation'
 invalid_restore corrupt-heap 'failed final validation'
+expect_toolchain_command archive-corrupt-heap 75 1 \
+  --offline buildhol --restore-only --archive "$tmpdir/mutated-corrupt-heap.tar"
+require_grep 'failed final validation' "$tmpdir/archive-corrupt-heap.err"
+require_no_file "$entry"
 
 python3 "$tmpdir/mutate_archive.py" \
   "$original_archive" "$tmpdir/mutated-index.tar" "${action_files[0]}" "$remote_root/cas" corrupt-index
@@ -1230,6 +1315,20 @@ rm -f "$build_event" "$build_gate"
 mv "$tmpdir/action-disabled" "${action_files[0]}"
 builds_after_interrupted_fallback=$(wc -l < "$build_count")
 restore_after_interruption local-fallback "$builds_after_interrupted_fallback"
+
+# The commands that recover an unchecked tracing toolchain name its kernel.
+(
+  export HOLBUILD_CACHE=$tmpdir/tracing-cache
+  remote_cache=(--remote-cache "$remote_url")
+  (cd "$project" && "$HOLBUILD_BIN" "${remote_cache[@]}" buildhol --trknl) > "$tmpdir/tracing-publish.log" 2>&1
+  rm -rf "$HOLBUILD_CACHE"
+  expect_toolchain_command tracing-restore 0 0 "${remote_cache[@]}" buildhol --trknl --restore-only --remote-only
+  expect_toolchain_command tracing-run 1 0 "${remote_cache[@]}" run --trknl --remote-exec "$remote_url" --remote-only
+  require_grep 'check it with holbuild buildhol --trknl$' "$tmpdir/tracing-run.err"
+  printf '#!/bin/sh\nexit 1\n' > "$(< "$tmpdir/tracing-restore.out")/bin/hol"
+  expect_toolchain_command tracing-unstartable 1 1 --offline buildhol --trknl
+  require_grep 'replace it with: holbuild buildhol --restore-only --trknl$' "$tmpdir/tracing-unstartable.err"
+)
 
 archive_temp_after=$tmpdir/archive-temp-after
 archive_temp_leaks=$tmpdir/archive-temp-leaks

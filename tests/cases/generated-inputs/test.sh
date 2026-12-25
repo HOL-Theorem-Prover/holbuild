@@ -262,6 +262,169 @@ printf '%s\n' 'open HolKernel Parse boolLib bossLib;' 'val _ = new_theory "Paren
   > "$child/src/ParentScript.sml"
 write_generator "$child" Child ChildML.sml '"structure ChildML = struct val n = 1 end\n"' 'open ParentTheory;'
 
+# Without --generated-inputs a generator can be planned if nothing in the plan
+# needs a source it writes.  The refusal names what does, whether or not the
+# source is there.
+# make_reader CASE WRITTEN [LINE...]: GenTheory writes WRITTEN, UseTheory has LINEs.
+make_reader() {
+  reader=$tmpdir/reader-$1
+  write_simple_project "$reader" generated_reader
+  write_generator "$reader" Gen "$2" '"structure GenML = struct val n = 1 end\n"'
+  {
+    printf '%s\n' 'open HolKernel Parse boolLib bossLib GenTheory;' "${@:3}"
+    printf '%s\n' 'val _ = new_theory "Use";' 'val _ = export_theory ();'
+  } > "$reader/src/UseScript.sml"
+}
+plain_plan() {
+  (cd "$reader" && "$HOLBUILD_BIN" plan --json "$@")
+}
+# refused_reader MESSAGE TARGET...
+refused_reader() {
+  local status=0
+  plain_plan "${@:2}" > "$tmpdir/reader.log" 2>&1 || status=$?
+  if [[ $status != 4 ]]; then
+    echo "a plan with a reader gave exit status $status, not 4: $1" >&2
+    exit 1
+  fi
+  require_grep "$1" "$tmpdir/reader.log"
+}
+needs() {
+  refused_reader "machine plan cannot include theories that generate SML sources: $1 needs src/$2, which GenTheory writes" "${@:3}"
+}
+
+# add_action KEY VALUE: for UseTheory.  add_command NAME FROM TO: a [[generate]] command that copies FROM.
+add_action() {
+  printf '\n[actions.UseTheory]\n%s = ["%s"]\n' "$@" >> "$reader/holproject.toml"
+}
+add_command() {
+  printf '\n[[generate]]\nname = "%s"\ncommand = ["cp", "%s", "%s"]\ninputs = ["%s"]\noutputs = ["%s"]\n' \
+    "$1" "$2" "$3" "$2" "$3" >> "$reader/holproject.toml"
+}
+set_build() {
+  sed -i "s|^members = .*|$1|" "$reader/holproject.toml"
+}
+copy='the \[\[generate]] command copy'
+
+make_reader unread GenML.sml
+plain_plan UseTheory > "$tmpdir/unread.json"
+echo 'structure GenML = struct val n = 2 end' > "$reader/src/GenML.sml"
+plain_plan UseTheory > "$tmpdir/unread-present.json"
+needs GenML GenML.sml
+
+make_reader named GenML.sml 'val _ = GenML.n;'
+needs UseTheory GenML.sml UseTheory
+echo 'structure GenML = struct val n = 2 end' > "$reader/src/GenML.sml"
+needs UseTheory GenML.sml UseTheory
+
+make_reader library GenML.sml 'open UseLib;'
+echo 'structure UseLib = struct val n = GenML.n end' > "$reader/src/UseLib.sml"
+needs UseLib GenML.sml UseTheory
+
+make_reader itself GenML.sml
+sed -i 's/^val _ = export_theory/val _ = GenML.n;\n&/' "$reader/src/GenScript.sml"
+needs GenTheory GenML.sml GenTheory
+
+for halves in 'sig sml' 'sml sig'; do
+  read -r written given <<< "$halves"
+  make_reader "$written" "GenML.$written" 'open GenML;'
+  : > "$reader/src/GenML.$given"
+  needs UseTheory "GenML.$written" UseTheory
+  needs GenML "GenML.$written" GenTheory GenML
+done
+
+make_reader link GenML.sml 'open Alias;'
+echo 'structure Alias = struct val n = 2 end' > "$reader/src/GenML.sml"
+ln -s GenML.sml "$reader/src/Alias.sml"
+set_build 'members = ["src", "src/Alias.sml"]'
+needs Alias GenML.sml UseTheory
+
+make_reader script MadeScript.sml 'open MadeTheory;'
+refused_reader 'unknown theory MadeTheory in .*UseScript.sml: .*; GenTheory generates it as generated_reader:src/MadeScript.sml' UseTheory
+
+make_reader input GenML.sml 'open DataTheory;'
+write_generator "$reader" Data data.txt '"data\n"'
+add_action extra_deps src/data.txt
+refused_reader 'machine plan cannot key theory-generated extra inputs: UseTheory needs src/data.txt, which DataTheory writes' UseTheory
+
+make_reader input-link GenML.sml
+echo 'val n = 2' > "$reader/src/GenML.sml"
+ln -s GenML.sml "$reader/src/input.txt"
+add_action extra_deps src/input.txt
+needs UseTheory GenML.sml UseTheory
+
+# A [[generate]] command that reads a written file is refused, used or not.
+make_reader command GenML.sml 'open Derived;'
+echo 'val n = 2' > "$reader/src/GenML.sml"
+add_command copy src/GenML.sml src/Derived.sml
+needs "$copy" GenML.sml UseTheory
+require_grep 'writes; build with plain holbuild build' "$tmpdir/reader.log"
+needs "$copy" GenML.sml GenTheory
+
+make_reader made-input GenML.sml
+add_command copy src/GenML.sml copy.txt
+touch "$reader/copy.txt"
+ln -s ../copy.txt "$reader/src/input.txt"
+add_action extra_deps src/input.txt
+needs "$copy" GenML.sml UseTheory
+rm "$reader/copy.txt"
+sed -i 's|src/input.txt|copy.txt|' "$reader/holproject.toml"
+needs "$copy" GenML.sml UseTheory
+(cd "$reader" && "$HOLBUILD_BIN" build UseTheory) > "$tmpdir/build.log" 2>&1 || { cat "$tmpdir/build.log" >&2; exit 1; }
+
+make_reader made-link GenML.sml
+echo 'val n = 2' > "$reader/src/GenML.sml"
+add_command copy alias copy.txt
+printf '%s\n' 'deps = ["link"]' '[[generate]]' 'name = "link"' 'outputs = ["alias"]' \
+  'command = ["ln", "-s", "src/GenML.sml", "alias"]' >> "$reader/holproject.toml"
+add_action extra_deps copy.txt
+needs "$copy" GenML.sml UseTheory
+
+for input in ./src/sub/GenML.sml alias view/sub/GenML.sml dangling/GenML.sml turn loop src/sub 'src/*/GenML.sml'; do
+  make_reader "path-${input//\//-}" sub/GenML.sml
+  while read -r link target; do ln -s "$target" "$reader/$link"; done \
+    <<< $'alias src/sub/GenML.sml\nview src\ndangling src/sub\ndeep src/sub/deep\nturn deep/../GenML.sml\nloop loop'
+  add_command copy "$input" copy.txt
+  for state in absent present; do
+    case $input in
+      loop | src/sub | *'*'*) plain_plan GenTheory > "$tmpdir/$state.json" ;;
+      *) needs "$copy" sub/GenML.sml GenTheory ;;
+    esac
+    mkdir -p "$reader/src/sub"
+    echo 'val n = 2' > "$reader/src/sub/GenML.sml"
+  done
+done
+
+# The first command never runs, so its input may be anything.
+make_reader never-run note.txt 'open Derived;'
+touch "$reader/src/note.txt" "$reader/src/Derived.sml" "$reader/data.txt"
+add_command fetch sdk/data.txt data.txt
+add_command derive data.txt src/Derived.sml
+plain_plan UseTheory > "$tmpdir/missing.json"
+ln -s sdk "$reader/sdk"
+plain_plan UseTheory > "$tmpdir/cycle.json"
+
+# A file written where discovery doesn't look isn't part of a module there is.
+for written in Foo.sig DemoScript.sml; do
+  for skipped in 'exclude = ["src/out"]' 'exclude_globs = ["*/out"]' manifest link scanned; do
+    make_reader "${skipped%% *}-$written" "out/in/$written" 'open Foo DemoTheory;'
+    write_generator "$reader" Demo demo.txt '"demo\n"'
+    mkdir "$reader/src/out" "$reader/out" "$reader/src/real"
+    touch "$reader/src/Foo.sml"
+    case $skipped in
+      manifest) touch "$reader/src/out/holproject.toml" ;;
+      link) ln -s ../../out "$reader/src/out/in" ;;
+      scanned) ln -s ../real "$reader/src/out/in" ;;
+      *) set_build "&\n$skipped" ;;
+    esac
+    [[ $skipped != scanned ]] || { needs UseTheory "out/in/$written" UseTheory; continue; }
+    plain_plan UseTheory > "$tmpdir/skipped.json"
+  done
+done
+
+make_reader absolute /none/MadeScript.sml
+add_action deps MadeTheory
+refused_reader 'unresolved action dependency MadeTheory in generated_reader:src/UseScript.sml' UseTheory
+
 # A dependency package's generator writes into this project's own state.
 maker=$tmpdir/maker
 write_simple_project "$maker" maker
@@ -319,6 +482,9 @@ assert keys(fresh)["SecondTheory"] != keys(built)["SecondTheory"] != keys(edited
 guards = {guard["path"]: guard["reason"] for guard in built["guards"]}
 assert guards["src/FirstML.sml"] == "generated_input_changed", guards
 assert guards["src/FirstScript.sml"] == "generator_changed", guards
+
+unread = load("unread")
+assert set(keys(unread)) == {"GenTheory", "UseTheory"} and keys(unread) == keys(load("unread-present"))
 
 for name, complete, theories in [
     ("data-fresh", False, {"DataTheory"}),

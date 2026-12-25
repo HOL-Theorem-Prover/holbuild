@@ -52,6 +52,7 @@ _FIRST_EDIT_DRIVER_RELEASE = (0, 15, 79)
 _FIRST_GOAL_DIFFERENCES_DRIVER_RELEASE = (0, 15, 90)
 _FIRST_SCAN_DRIVER_RELEASE = (0, 15, 90)
 _FIRST_EDIT_HANDOFF_DRIVER_RELEASE = (0, 15, 90)
+_FIRST_READ_ONLY_DRIVER_RELEASE = (0, 15, 99)
 _CALL_PHASE = re.compile(rb"^phase\tname=(call-[a-z-]{1,59})\tstatus=(?:ok|fail)\tms=([0-9]{1,12})(?:\t|$)")
 
 
@@ -145,18 +146,19 @@ class _Attempt:
             return None
         version = tuple(map(int, release.split(".")))
         edit = self.claim.previous_source is not None
-        if (
-            edit
-            and version < _FIRST_SCAN_DRIVER_RELEASE
-            and any(line.startswith("scan_failures=") for line in self.claim.request.splitlines())
-        ):
-            required = ".".join(map(str, _FIRST_SCAN_DRIVER_RELEASE))
-            self.detail = f"This failure scan requires holbuild {required} or later."
-            return "failed"
+        keys = {line.partition("=")[0] for line in self.claim.request.splitlines()}
+        if edit and version < _FIRST_SCAN_DRIVER_RELEASE and "scan_failures" in keys:
+            return self._requires("This failure scan", _FIRST_SCAN_DRIVER_RELEASE)
+        if version < _FIRST_READ_ONLY_DRIVER_RELEASE and keys & {"read-only", "producer-read-only"}:
+            return self._requires("A call with read-only files", _FIRST_READ_ONLY_DRIVER_RELEASE)
         minimum = _FIRST_EDIT_DRIVER_RELEASE if edit else _FIRST_CALL_DRIVER_RELEASE
         if self.claim.goal_differences:
             minimum = _FIRST_GOAL_DIFFERENCES_DRIVER_RELEASE
         return "unavailable" if version < minimum else None
+
+    def _requires(self, what: str, release: tuple[int, int, int]) -> FinishOutcome:
+        self.detail = f"{what} requires holbuild {'.'.join(map(str, release))} or later."
+        return "failed"
 
     def heartbeat(self, draining: bool) -> bool:
         response = self.coordinator.heartbeat_call(self.claim, draining=draining)

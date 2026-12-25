@@ -14,6 +14,12 @@ structure HolbuildTheoryDescriptor : sig
   val resolve_path : {root : string, holdir : string option} -> string -> string
   val load_index_text : load_index -> string
   val read_load_index : string -> string -> load_index
+  type load_table
+  val load_table : load_index -> load_table
+  val read_load_table : string -> string -> load_table
+  val write_load_table : string -> load_table -> unit
+  val module_load : load_table -> string -> (string * HolbuildBuildPlan.load_order) option
+  val owner_paths : load_table -> string -> {script : string, dir : string} option
   val dependency_context : t -> {toolchain_key : string, preloads : string list, plan_deps_key : string option}
   val module_stem : string -> string
   val rekey : {input_key : string, deps_key : string, source_sha256 : string, dependency_timeouts : string option} ->
@@ -168,10 +174,65 @@ struct
 
   fun load_index_text ({modules, owners, ...} : load_index) = index_text modules owners
 
+  (* The text of a load index, whose digest is its key. *)
+  type load_table = string
+  val load_table = load_index_text
+
+  fun read_load_table key path =
+    let val text = HolbuildFileUtil.read_regular_text path
+    in
+      if Hash.string_sha256 text <> key then bad "load index digest mismatch"
+      else if String.isPrefix (load_index_format ^ "\n") text then text
+      else bad "load index format"
+    end
+    handle IO.Io _ => bad "load index is unavailable"
+         | OS.SysErr _ => bad "load index is unavailable"
+
+  val write_load_table = HolbuildFileUtil.write_text_atomic
+
+  (* The fields of the row for NAME among the rows of TAG, by binary search.
+     Each row is a line that names it, starting with M or S, and a line of
+     fields. index_text puts them in the order of the first lines. *)
+  fun table_row text tag name =
+    let
+      val wanted = tag ^ "\001" ^ name
+      fun line_start i = if String.sub (text, i - 1) = #"\n" then i else line_start (i - 1)
+      fun line_end i = if String.sub (text, i) = #"\n" then i else line_end (i + 1)
+      fun row_start i =
+        let val start = line_start i
+        in if Char.contains "MS" (String.sub (text, start)) then start else line_start (start - 1) end
+      (* LOW and HIGH are starts of rows, or HIGH is the end of TEXT. *)
+      fun search low high =
+        if low >= high then NONE
+        else
+          let
+            val start = row_start ((low + high) div 2)
+            val name_end = line_end start
+            val row_end = line_end (name_end + 1)
+          in
+            case String.compare (wanted, String.substring (text, start, name_end - start)) of
+                EQUAL => SOME (Record.fields_on #"\001" (String.substring (text, name_end + 1, row_end - name_end - 1)))
+              | LESS => search low start
+              | GREATER => search (row_end + 1) high
+          end
+    in search (size load_index_format + 1) (size text) end
+
+  fun module_load text name =
+    case table_row text "M" name of
+        NONE => NONE
+      | SOME ["L", stem, tier, package, dir, file] =>
+          SOME (stem, {tier = Record.parse_int tier, package = package, dir = dir, file = file})
+      | SOME _ => bad "load index rows"
+
+  fun owner_paths text owner =
+    case table_row text "S" owner of
+        NONE => NONE
+      | SOME ["O", script, dir] => SOME {script = script, dir = dir}
+      | SOME _ => bad "extra-output owner is outside the run root"
+
   fun read_load_index key path : load_index =
     let
-      val text = HolbuildFileUtil.read_regular_text path
-      val _ = if Hash.string_sha256 text = key then () else bad "load index digest mismatch"
+      val text = read_load_table key path
       fun add name row (entries as (previous, _) :: _) =
             if String.compare (previous, name) = LESS then (name, row) :: entries
             else bad "load index names are not in order"
@@ -185,12 +246,8 @@ struct
             parse rest modules (add name "X\n" owners)
         | parse _ _ _ = bad "load index rows"
     in
-      case Record.lines_fields text of
-          [version] :: rows => if version = load_index_format then parse rows [] [] else bad "load index format"
-        | _ => bad "load index format"
+      parse (tl (Record.lines_fields text)) [] []
     end
-    handle IO.Io _ => bad "load index is unavailable"
-         | OS.SysErr _ => bad "load index is unavailable"
 
   (* The load stem in a module's row of the load index. *)
   fun module_stem row =

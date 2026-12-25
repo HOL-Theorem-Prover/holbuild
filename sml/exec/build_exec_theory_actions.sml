@@ -1223,8 +1223,9 @@ fun prepare_theory_stage_with_verdict verdict_ready edit_parents scan record_scr
     (* Extra inputs go in first, so holbuild's own files overwrite any
        input staged at the same path. *)
     List.app stage_input (#inputs action);
-    Base.write_child_policy_with {module_cache = not speculative orelse Base.reads_module_store ()} tc child_policy;
-    Base.write_theory_script_start scan edit_parents time_declarations record_script_error
+    Base.write_child_policy_with
+      {module_cache = not speculative orelse Base.reads_module_store (), pipelined = speculative} tc child_policy;
+    Base.write_theory_script_start speculative scan edit_parents time_declarations record_script_error
       script_start (#source_file action);
     Base.write_theory_exporter
       {sig_path = Storage.staged_theory_file stage (#logical action) ".sig",
@@ -1522,7 +1523,7 @@ type action_checkpoints =
 type theory_run =
   {action : Base.theory_action, tc : HolbuildToolchain.t, root : string, checkout : string,
    checkpoint_root : string, base_context : TheoryCache.hol_context, cache_allowed : bool,
-   speculative_log : {log_dir : string, time_steps : bool} option,
+   speculative_log : {log_dir : string, time_steps : bool, caller_cleans_stage : bool} option,
    sources : {original_source : string, script_source : string, completion_checkout : string option},
    checkpoints : action_checkpoints}
 
@@ -1886,7 +1887,7 @@ fun prepare direct_resume
     val _ =
       if isSome attached orelse isSome preloaded then
         (* An ahead child is still waiting for the parent to release it. *)
-        if record_script_error then Base.write_theory_script_start scan_enabled edit_parents recording true script_start source_file
+        if record_script_error then Base.write_theory_script_start speculative scan_enabled edit_parents recording true script_start source_file
         else ()
       else prepare_theory_stage_with_verdict verdict_ready edit_parents scan_enabled record_script_error speculative
              (ProofSetup.checks_only policy) recording tc root action
@@ -2306,7 +2307,7 @@ fun run_child (request as {tc, ...} : theory_run) ({check_cancelled, inputs_stan
   end
 
 fun settle_failure
-      (request as {tc, action, checkpoints = {theorem_checkpoints, ...}, ...} : theory_run)
+      (request as {tc, action, speculative_log, checkpoints = {theorem_checkpoints, ...}, ...} : theory_run)
       ({check_cancelled, ...} : run_hooks) (attempt as {policy, ...} : attempt)
       ({stage = run_stage as {stage_root, files = {stage, build_log, script_active, script_finished, timeout_marker, ...},
                              log_dir, ...},
@@ -2371,7 +2372,9 @@ fun settle_failure
                  (TheoryCache.checkpoint_failure_output log_dir stage)
                before clear_termination_repl ())
               handle e => (clear_termination_repl (); raise e)
-            val _ = if HolbuildStatus.json_mode () then Base.remove_tree stage_root else ()
+            val _ =
+              if HolbuildStatus.json_mode () andalso Option.map #caller_cleans_stage speculative_log <> SOME true
+              then Base.remove_tree stage_root else ()
           in
             raise error
           end

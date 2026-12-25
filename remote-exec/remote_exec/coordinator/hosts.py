@@ -154,7 +154,7 @@ class _HostEntries[K, V: _Hosted](MutableMapping[K, V]):
 
 
 class HostTracker:
-    def __init__(self, checks_above_base_per_32: int = 3) -> None:
+    def __init__(self, checks_above_base_per_32: int = 3, checks_above_base_min: int = 0) -> None:
         self.reports: dict[str, HostObservation] = {}
         self.check_reports: dict[str, HostObservation] = {}
         self.disk_reports: dict[str, HostObservation] = {}
@@ -162,6 +162,7 @@ class HostTracker:
         self.check_workers: dict[str, dict[str, WorkerSighting]] = {}
         self.host_bases: dict[str, int] = {}
         self.checks_above_base_per_32 = checks_above_base_per_32
+        self.checks_above_base_min = checks_above_base_min
         self.leases = _HostEntries[UUID, HostLease]()
         self.restored_leases = _HostEntries[UUID, RestoredLease]()
         self.finishing = _HostEntries[tuple[str, str], FinishingAction]()
@@ -469,7 +470,7 @@ class HostTracker:
         base = self.host_bases.get(host)
         if base is None or kind == "ordinary":
             return base
-        return base + base * self.checks_above_base_per_32 // 32
+        return base + max(self.checks_above_base_min, base * self.checks_above_base_per_32 // 32)
 
     def hosts_at_base(self, now: datetime, *, include_pending: bool = False) -> set[str]:
         if not self.host_bases:
@@ -512,7 +513,6 @@ class HostTracker:
 
     def saver_unavailable(
         self, host: str, tier: str, now: datetime, *, include_pending: bool = False, failure_probe: bool = False,
-        memory_report: HostReport | None = None,
     ) -> SaverUnavailable | None:
         if not self.observed_up(host, now, kind="check", include_pending=include_pending, failure_probe=failure_probe):
             return "target_down"
@@ -528,7 +528,7 @@ class HostTracker:
         }
         if not live:
             return "target_down"
-        if not self.has_memory_reading(host, now, report=memory_report):
+        if not self.has_memory_reading(host, now):
             return "target_short"
         limit = self._room_limit(host, "check")
         if limit is not None and active.total() >= limit:
@@ -616,6 +616,9 @@ class HostTracker:
     def has_memory_reading(self, host: str, now: datetime, *, report: HostReport | None = None) -> bool:
         if report is None:
             entry = self.reports.get(host)
+            check = self.check_reports.get(host)
+            if check is not None and (entry is None or check.at > entry.at):
+                entry = check
             if entry is None or (now - entry.at).total_seconds() >= HOST_REPORT_SECONDS:
                 return False
             report = entry.report

@@ -15,7 +15,7 @@ structure HolbuildCallRequest : sig
   type blob = {input : HolbuildRunInputs.t, name : string}
   type t =
     {target : target, entry : string, arguments : string, modules : blob list,
-     data : blob list, cores : int, limits : string, wall : Time.time option,
+     read_only : blob list, data : blob list, cores : int, limits : string, wall : Time.time option,
      invocation : string}
 
   val probe_point : string -> point
@@ -42,7 +42,7 @@ datatype target = Saved of point | Replay of replay
 type blob = {input : HolbuildRunInputs.t, name : string}
 type t =
   {target : target, entry : string, arguments : string, modules : blob list,
-   data : blob list, cores : int, limits : string, wall : Time.time option,
+   read_only : blob list, data : blob list, cores : int, limits : string, wall : Time.time option,
    invocation : string}
 
 fun parse_fields what repeatable lines =
@@ -227,7 +227,8 @@ fun parse text =
   case KV.lines text of
       "holbuild-call-request-v1" :: lines =>
         let
-          val file_fields = ["module", "data", "producer-module", "producer-data"]
+          val file_kinds = ["module", "read-only", "data"]
+          val file_fields = file_kinds @ map (fn kind => "producer-" ^ kind) file_kinds
           val fields = parse_fields "scalar call"
             (fn key => key = "location" orelse List.exists (fn x => x = key) file_fields) lines
           val field_names = ["handle", "file", "deps", "entry", "arguments",
@@ -242,8 +243,9 @@ fun parse text =
               if key = name then SOME (blob false value)
               else if "producer-" ^ key = name then SOME (blob true value) else NONE) fields
           val modules = entries "module"
+          val read_only = entries "read-only"
           val data = entries "data"
-          val names = map #name (modules @ data)
+          val names = map #name (modules @ read_only @ data)
           val _ =
             if length names = length (HolbuildBuildExecBase.unique_strings names)
             then () else raise Error "call files must have distinct names"
@@ -252,7 +254,7 @@ fun parse text =
         in
           {target = parse_target fields,
            entry = entry (field "entry"), arguments = hash (field "arguments"),
-           modules = modules, data = data,
+           modules = modules, read_only = read_only, data = data,
            cores = natural "cores" (Option.getOpt (optional fields "cores", "1")),
            limits = Option.getOpt (optional fields "limits", ""),
            wall = Option.map (Time.fromSeconds o LargeInt.fromInt o natural "wall") (optional fields "wall"),

@@ -342,6 +342,37 @@ SML
   fi
 }
 
+# A `Resume` block that uses an axiom the export drops, since the script then
+# redefines a constant it mentions.  The export drops the theorem too, so the
+# attempt fails and the plain build leaves it out.
+write_simple_project "$tmpdir/dropped_axiom" dropped_axiom
+cat > "$tmpdir/dropped_axiom/src/AScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib markerLib;
+val _ = new_theory "A";
+Definition flag_def:
+  flag = T
+End
+val flag_axiom = new_axiom ("flag_axiom", ``flag ==> F``);
+Theorem t:
+  T /\ F
+Proof
+  CONJ_TAC >- ACCEPT_TAC TRUTH >> suspend "a"
+QED
+Resume t[a]:
+  MP_TAC flag_axiom >> REWRITE_TAC [flag_def]
+QED
+Finalise t
+Definition flag_again_def:
+  flag = F
+End
+val _ = export_theory();
+SML
+check_fallback dropped_axiom 1
+require_no_grep "val t :" "$tmpdir/dropped_axiom/.holbuild/obj/src/ATheory.sig"
+if [[ $groups = 1 ]]; then
+  require_grep "deferred proof of t used an axiom that the theory no longer holds" "$tmpdir/dropped_axiom.log"
+fi
+
 # A label that no `Resume` block proves: the outline suspends only the
 # resumed one, and the group's proof leaves the other.
 write_simple_project "$tmpdir/unresolved" unresolved

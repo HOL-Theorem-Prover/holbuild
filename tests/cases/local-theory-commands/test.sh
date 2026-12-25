@@ -417,6 +417,11 @@ cache = temp / "cache"
 has_modules = Path(holdir, "tools-poly/poly/theory_modules.ML").is_file()
 base = [bin_path, "--cache-dir", str(cache)]
 flags = ["--skip-checkpoints"]
+# With the proof runtime module in the store, runs report only missing theory modules.
+no_modules = temp / "no-modules.list"
+no_modules.write_text("")
+subprocess.run([*base, "--holdir", holdir, "write-modules", "--list", str(no_modules), "--event-fd", "1"],
+               check=True, capture_output=True, timeout=90)
 plan = {n["id"]: n for n in load_plan((temp / "changed.json").read_text())["nodes"]}
 keys = {name: node["input_key"] for name, node in plan.items()}
 parent = keys["ParentTheory"]

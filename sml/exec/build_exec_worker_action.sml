@@ -2367,7 +2367,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
               LocalBuild.run_theory_action_checkpoints
                 {action = action, tc = tc, root = root, checkout = getOpt (checkout, root), checkpoint_root = checkpoint_root,
                  base_context = base_context, cache_allowed = true,
-                 speculative_log = if pipelined then SOME {log_dir = log_dir, time_steps = false} else NONE,
+                 speculative_log = if pipelined then SOME {log_dir = log_dir, time_steps = false, caller_cleans_stage = false} else NONE,
                  sources = {original_source = original_source, script_source = source_text, completion_checkout = checkout},
                  checkpoints = checkpoints}
                 {check_cancelled = check_cancelled, inputs_stand = #inputs_stand Actions.no_hooks,

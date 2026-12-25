@@ -271,23 +271,48 @@ for added in (cold_root / "src/library-dir/added", cold_root / "src/library-glob
     assert not any(event["type"] in ("cone_index", "verdict") for event in rejected), rejected
     added.unlink()
 
-cold = run_cold(original, "--plan-deps", str(deps_file), "--load-index", str(load_index),
-                "--write-cone-index", "--force=theory")
-if (Path(holdir) / "tools-poly/poly/theory_modules.ML").is_file():
-    need, = [event for event in cold if event["type"] == "modules_need"]
-    parent_module, = [row for row in need["modules"] if row["name"].startswith("Parent-")]
-    store = cache / "theory-modules" / need["store"]
-    assert not list(store.glob("*-Parent-*.pmo")), "a run-theory child wrote a module"
+
+def proof_runtime_files():
+    store = cache / "theory-modules"
+    return [*store.glob("*/proof-runtime-*.module"), *store.glob("*/.proof-runtime-unsupported")]
+
+
+def run_without_proof_runtime(*args):
+    for file in proof_runtime_files():
+        file.unlink()
+    shutil.rmtree(cold_root / ".holbuild/checkpoints", ignore_errors=True)
+    return run_cold(original, "--force=theory", *args)
+
+
+def proof_runtime_need(events):
+    need, = [event for event in events if event["type"] == "modules_need"]
+    assert need["proof_runtime"], events
+    assert events.index(need) < [event["type"] for event in events].index("verdict"), events
+    return need
+
+
+def write_modules(need):
     written = subprocess.run(
         [binary, "--cache-dir", str(cache), "--holdir", holdir, "write-modules", "--list", need["list"],
          "--event-fd", "1"], cwd=cold_root, capture_output=True, text=True, timeout=90)
-    assert written.returncode == 0, written
-    paths = {row["key"]: Path(row["path"]) for row in json.loads(written.stdout)["modules"]}
-    assert [paths[parent_module["key"]]] == list(store.glob("*-Parent-*.pmo")), written
+    assert written.returncode == 0 and proof_runtime_files(), written
+    return {row["key"]: Path(row["path"]) for row in json.loads(written.stdout)["modules"]}
+
+
+cold = run_without_proof_runtime("--plan-deps", str(deps_file), "--load-index", str(load_index), "--write-cone-index")
+need = proof_runtime_need(cold)
+store = cache / "theory-modules" / need["store"]
+assert not proof_runtime_files() and not list(store.glob("*-Parent-*.pmo")), "a run-theory child wrote a module"
+paths = write_modules(need)
+if (Path(holdir) / "tools-poly/poly/theory_modules.ML").is_file():
+    parent_module, = [row for row in need["modules"] if row["name"].startswith("Parent-")]
+    assert [paths[parent_module["key"]]] == list(store.glob("*-Parent-*.pmo")), paths
     shutil.rmtree(cold_root / ".holbuild/checkpoints", ignore_errors=True)
     warmed = run_cold(original, "--force=theory")
     verdict, = [event for event in warmed if event["type"] == "verdict"]
     assert verdict["timings"]["holmodhitn"] > 0 and "modules_need" not in [event["type"] for event in warmed], warmed
+need = proof_runtime_need(run_without_proof_runtime())
+assert need["modules"] == [] and write_modules(need) == {}, need
 cold_receipt = emitted_cone(cold)
 assert cold_receipt["deps_output_key"] == receipt["deps_output_key"], (cold, initial)
 assert cold[-1]["cutoff"] == output["cutoff"] and cold[-1]["manifest_sha256"] == output["manifest_sha256"]
@@ -355,10 +380,16 @@ assert captured[-1]["manifest_sha256"] == output["manifest_sha256"]
 assert "name=run-theory.descriptor.analysis\t" in hit_timing.read_text()
 assert list((fresh_cache / "checkpoint-store").glob("probe-deps-*/deps_loaded.save"))
 assert list(fresh_session.glob("checkpoint-store/checked-index.lease/*/current"))
+loaded_need = proof_runtime_need(captured)
+loaded_list = Path(loaded_need["list"]).read_text()
+assert bool(loaded_list) == bool(loaded_need["modules"]), (loaded_need, loaded_list)
 code, events, log = run_saved(original, "--session-checkpoints", str(fresh_session),
                               "--first-changed-byte", "0", cone_receipt=cold_receipt,
                               cache_dir=fresh_cache, cwd=cold_root)
 assert code == 0 and events[-1]["manifest_sha256"] == output["manifest_sha256"], (events, log)
+saved_need = proof_runtime_need(events)
+assert saved_need["modules"] == [] and Path(saved_need["list"]).read_text() == "", saved_need
+assert Path(loaded_need["list"]).read_text() == loaded_list, "a later run changed an earlier run's list"
 
 # An install can fail after writing Theory.sml and Theory.dat. A failed
 # fallback must not leave either those files or the previous load manifests.
@@ -408,8 +439,8 @@ delta = json.loads(subprocess.check_output([*base, "plan", "--json", "--base-sli
 assert delta["nodes"] == [edited], delta
 analysis_entry, = set((cache / "analysis").iterdir()) - analysis_before
 os.utime(analysis_entry, ns=(0, 0))
-load_dir = cone_root / "loads"
-load_dir.rename(work / "original-loads")
+load_dir = cone_root / "load-tables"
+load_dir.rename(work / "original-load-tables")
 code, events, log = run_saved(edited, "--load-index", str(handoff), cone_receipt=receipt)
 assert code == 3 and events[0]["reason"] == "invalid_cone" and not load_dir.exists(), (events, log)
 code, warm, log = run_saved(edited, "--edit-base-sha", digest(original_text), "--load-index", str(load_index),
@@ -447,7 +478,7 @@ assert {path.name for path in warm_artifacts} >= {
 assert target_artifacts(Path.cwd()) == warm_artifacts
 target_loads = [text for path, text in warm_artifacts.items() if path.name == "TargetTheory.uo"]
 assert all(any(line.endswith(b"/src/generated/OffGraph") for line in text.splitlines()) for text in target_loads)
-assert len(list((cone_root / "loads").glob("*/modules/OffGraph"))) == 1
+assert (load_dir / original_plan["load_index_key"]).read_bytes() == load_index.read_bytes()
 
 goal_differences = plan("--goal-differences")
 assert goal_differences["run_contract"] != edited["run_contract"]
@@ -763,8 +794,12 @@ with subprocess.Popen(command(original, *cold_flags, "--edit-base-sha", digest(o
 assert not list((cold_root / ".holbuild").rglob("*.save"))
 assert all(path.is_file() for path in shared_preloads)
 (cold_root / source).write_text(edited_text)
+# A failing saved run looks nothing up in the load index, so a cut-off one stays unnoticed.
+table = load_dir / original_plan["load_index_key"]
+table.write_bytes(load_index.read_bytes()[:-1])
 code, events, log = run_saved(failed_node, "--edit-base-sha", digest(edited_text))
 assert code == 1 and events[-1]["kind"] == "proof", (events, log)
+assert table.exists()
 
 # The ordinary machine run has neither a session nor a parent observer.
 log_path, = Path(".holbuild/logs/current").rglob("TargetTheory/build.log")
@@ -797,6 +832,11 @@ source.write_text(passing_text)
 (minimal / source).write_text(passing_text)
 passing = plan()
 code, events, log = run_saved(passing, "--edit-base-sha", digest(failed_text))
+assert code == 3 and events[-2]["type"] == "verdict" and events[-2]["ok"], (events, log)
+assert events[-1]["kind"] == "publish" and events[-1]["detail"].endswith("load index digest mismatch"), (events, log)
+assert not table.exists()
+code, events, log = run_saved(passing, "--edit-base-sha", digest(failed_text), "--load-index", str(load_index),
+                              cone_receipt=receipt)
 assert code == 0 and events[-1]["type"] == "outputs", (events, log)
 assert passing["self_key"] != failed_node["self_key"]
 

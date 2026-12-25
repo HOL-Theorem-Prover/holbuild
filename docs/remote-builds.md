@@ -81,7 +81,10 @@ status 75 instead, so that a script can tell this from a failed proof:
 | 75 | the build would have had to continue locally, if only to show why a proof failed |
 
 HOL itself isn't built on workers. With `--remote-only` it must already be on your
-machine. `holbuild buildhol --restore-only` gets it from the remote cache.
+machine. `holbuild buildhol --restore-only --remote-only` gets it from the remote
+cache without starting it. holbuild then starts no HOL on your machine, but the
+[generators](manifest.md#generated-sources) in your manifest are commands of your
+project and still run there.
 
 If you interrupt holbuild, it cancels the batch. Set
 `HOLBUILD_KEEP_BATCH_ON_INTERRUPT=1` to leave it running. holbuild then prints how to

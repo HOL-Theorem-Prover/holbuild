@@ -175,6 +175,12 @@ It happens only with `-j` above 1, and never to targets you name or to the
 manifest's roots. A pipelined theory saves no checkpoints, so the first build after an edit loads its
 dependencies again.
 
+The terminal status shows active speculative attempts. With `--verbose`, each
+attempt has a generation and separate times for loading, script execution,
+export, deferred proofs and publication. A completed child can wait for its
+parents to commit. If its result is discarded, the next execution has its own
+report. The ordinary build total counts installed theories.
+
 Three kinds of script can go wrong, because a proof runs later than the code after
 it. holbuild can't detect them:
 
