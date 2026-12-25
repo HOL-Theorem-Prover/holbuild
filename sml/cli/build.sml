@@ -285,7 +285,7 @@ fun remote_build (execution as {tc, project, resolution, jobs, targets, prepared
   end
 
 fun run_once mode tc cli_jobs (prepared : Planner.prepared option)
-    (flags as {dry_run, watch, repl_on_failure, retain_debug_artifacts, probes_may_follow, ...}, targets) =
+    (flags as {dry_run, watch, repl_on_failure, retain_debug_artifacts, probes_may_follow, library_warnings, ...}, targets) =
   let
     val project =
       case prepared of
@@ -318,7 +318,9 @@ fun run_once mode tc cli_jobs (prepared : Planner.prepared option)
       | BuildTargets =>
           with_build_lock execution (if dry_run then "dry-run" else "build")
             (if dry_run then describe_dry_run execution else local_build execution)
-      | RemoteExec remote => with_build_lock execution "build" (fn () => remote_build execution remote)
+      | RemoteExec remote =>
+          (if library_warnings then HolbuildToolchain.require_startable tc else ();
+           with_build_lock execution "build" (fn () => remote_build execution remote))
   end
 
 fun validate kernel_variant flags =
@@ -420,7 +422,7 @@ fun machine_plan_command json holdir maxheap jobs args =
              explicit_targets = not (null targets), options = edit_options options})
         | NONE =>
       let
-        val tc = HolbuildCliMachinePlan.toolchain {load_heap = false} NONE holdir NONE flags
+        val tc = HolbuildCliMachinePlan.toolchain NONE holdir NONE flags
         val theories = RunClient.toolchain_theories (#holdir tc)
         fun write project key planned =
           emit (HolbuildCliMachinePlan.render jobs {load_index = load_index, plan_deps = plan_deps} request tc theories project key planned)
@@ -655,7 +657,7 @@ fun run identity_prefix toolchain cli_jobs args =
       else if !wait_for_heaps andalso (detach orelse Option.isSome attach) then
         raise Error "--wait-for-heaps confirms the heaps of the batch it submits: remove --detach or --attach"
       else ()
-    val _ = validate (kernel_variant) flags
+    val _ = validate kernel_variant flags
     val tc = toolchain ()
     fun execute mode =
       ((run_once mode tc cli_jobs NONE parsed;

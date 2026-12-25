@@ -21,6 +21,7 @@ structure HolbuildToolchain : sig
   val hash_text: string -> string
   val hol : t -> string
   val hol_subcommand_argv: t -> string -> string list
+  val require_startable: t -> unit
   val invocation_sml_file: HolbuildProject.t -> string -> string
   val kernel_variant_name: kernel_variant -> string
   val kernel_variant_tracing: kernel_variant -> bool
@@ -136,8 +137,15 @@ fun poly_runtime_args ({maxheap, ...} : t) =
       NONE => []
     | SOME n => ["--maxheap", Int.toString n]
 
+fun require_startable ({holdir, ...} : t) =
+  if HolbuildHolSharedCache.heap_unchecked_for_holdir holdir then
+    raise Error ("the HOL at " ^ holdir ^ " was restored with --remote-only and has not been started here: " ^
+                 "check it with holbuild buildhol")
+  else ()
+
 fun hol_subcommand_argv tc subcommand =
-  hol tc :: "--gcthreads=1" :: poly_runtime_args tc @ [subcommand]
+  (require_startable tc;
+   hol tc :: "--gcthreads=1" :: poly_runtime_args tc @ [subcommand])
 
 fun theory_run_argv tc = hol_subcommand_argv tc "run"
 

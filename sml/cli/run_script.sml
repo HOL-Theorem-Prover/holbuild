@@ -235,7 +235,7 @@ fun run interrupted holdir maxheap jobs cache_dir args =
           let
             val _ = ignore (required "--cache-dir" cache_dir)
             val {request, held, fetch_only, probe} = parse args
-            val tc = HolbuildCliMachinePlan.toolchain {load_heap = not fetch_only} NONE holdir maxheap []
+            val tc = HolbuildCliMachinePlan.toolchain NONE holdir maxheap []
             val request = Client.run_request (#holdir tc) request
             val flags = HolbuildCliBuildOptions.split_flags
               ("--skip-proof-steps" :: Client.run_planning_targets (#selection request))

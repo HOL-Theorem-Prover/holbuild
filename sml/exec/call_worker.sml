@@ -557,6 +557,7 @@ fun execute (request : Request.t) lost connect can_write operate =
       | classify HolbuildReplay.Stale = Stale
       | classify (OS.SysErr (msg, _)) = Failed msg
       | classify (Base.Error msg) = Failed msg
+      | classify (HolbuildToolchain.Error msg) = Failed msg
       | classify (HolbuildRunInputs.Error msg) = Failed msg
       | classify (Inputs.ActionFailed (_, msg)) = Failed msg
       | classify (HolbuildFileLock.Error msg) = Failed msg

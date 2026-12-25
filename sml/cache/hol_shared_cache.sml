@@ -209,6 +209,15 @@ fun usage_lease_path k = lock_dir k ^ ".usage"
 fun last_used_for_key k = Path.concat(entry_dir_for_key k, "last-used")
 fun archive_blob_for_key k = Path.concat(entry_dir_for_key k, "archive-blob")
 fun published_check_path k = lock_dir k ^ ".published-check"
+
+(* A file here says that K's entry may have a heap this machine never loaded:
+   a restore for a remote-only client starts no HOL. It is written before the
+   entry changes and removed only after a load or a build, so an interruption
+   costs one more load. Outside the entry, no archive can carry it. *)
+fun heap_unchecked_path k = lock_dir k ^ ".heap-unchecked"
+fun heap_unchecked k = path_exists (heap_unchecked_path k)
+fun heap_unchecked_for_holdir holdir = heap_unchecked (Path.file (Path.dir holdir))
+fun forget_heap_unchecked k = HolbuildFileUtil.remove_file (heap_unchecked_path k)
 fun trash_dir () = Path.concat(toolchains_dir (), ".trash")
 
 fun run_mutation k script =
@@ -773,6 +782,7 @@ fun build_entry jobs req k =
         write_file (manifest_for_key k) (material ^ "\nkey=" ^ k ^ "\n");
         write_file (theory_toolchain_for_key k) (theory_toolchain_text (#kernel_variant req) hol_source);
         write_file (ok_for_key k) "ok\n";
+        forget_heap_unchecked k;
         hol
       end
   in
@@ -784,7 +794,7 @@ fun wait_test_gate variable =
       NONE => ()
     | SOME path => ignore (HolbuildFileUtil.read_text path)
 
-fun heap_loads k =
+fun heap_loads_using run k =
   let
     val holdir = holdir_for_key k
     val hol = Path.concat(holdir, "bin/hol")
@@ -793,21 +803,14 @@ fun heap_loads k =
       quote hol ^ " --noconfig --holstate " ^ quote state ^
       " </dev/null >/dev/null 2>&1"
   in
-    OS.Process.isSuccess
-      (confine (HolbuildProcessGroup.run_shell_inheriting_checked NONE NONE note_hol_start) command)
+    OS.Process.isSuccess (confine run command)
   end
 
-(* build.ok says "ok" once this machine has loaded the heap. A restore that
-   started no HOL writes something else. *)
-fun heap_loaded k = HolbuildFileUtil.read_text (ok_for_key k) = "ok\n"
+val run_heap_load = HolbuildProcessGroup.run_shell_inheriting_checked NONE NONE note_hol_start
+val heap_loads = heap_loads_using run_heap_load
 
-fun record_heap {loaded} k =
-  HolbuildFileUtil.write_text_atomic (ok_for_key k) (if loaded then "ok\n" else "heap not loaded\n")
-
-(* Loads a restored heap once. A cache this process can't write is loaded again next time. *)
-fun load_restored_heap k =
-  heap_loaded k orelse
-  (heap_loads k andalso (record_heap {loaded = true} k handle IO.Io _ => (); true))
+fun confirm_heap run k =
+  not (heap_unchecked k) orelse (heap_loads_using run k andalso (forget_heap_unchecked k; true))
 
 fun complete_toolchain_contents {load_heap} k =
   let val holdir = holdir_for_key k
@@ -881,6 +884,7 @@ fun restore_entry k =
             (check_installed {load_heap = true} k;
              record_archive_blob k hash;
              write_file (ok_for_key k) "ok\n";
+             forget_heap_unchecked k;
              Restored)
         | NONE => NotRestored
   in
@@ -934,13 +938,14 @@ fun adopt_published_entry k =
 datatype publication = NoPublication | Publish of {replace : bool}
 
 fun restore_or_build_entry jobs req k =
+  (HolbuildOffline.require_online ("prepare HOL toolchain " ^ #rev req ^ " at " ^ holdir_for_key k);
   case restore_entry k of
       Restored => NoPublication
     | outcome =>
         (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_LOCAL_FALLBACK";
          wait_test_gate "HOLBUILD_TEST_TOOLCHAIN_LOCAL_FALLBACK_GATE";
          ignore (build_entry jobs req k);
-         Publish {replace = outcome = Rejected})
+         Publish {replace = outcome = Rejected}))
 
 fun restore_replaced k {final, aside} =
   (if path_exists final then remove_tree (run_mutation k) final else ();
@@ -957,39 +962,14 @@ fun recover_replaced k =
     else ()
   end
 
-(* F () with this process's usage lease on K made exclusive, which needs no
-   other process to hold one; NONE, without waiting, when another does.  The
-   lease is shared again afterwards, never released in between (fcntl drops
-   a process's lock when it closes any descriptor of the file). *)
-fun with_exclusive_lease k f =
-  case List.find (fn (held, _) => held = k) (!held_usage_leases) of
-      NONE => NONE
-    | SOME (_, lease) =>
-        if HolbuildFileLock.try_exclusive lease then
-          (SOME (f ()) before HolbuildFileLock.make_shared lease)
-          handle e => (HolbuildFileLock.make_shared lease; raise e)
-        else NONE
-
-(* Drops an entry whose heap doesn't load, unless another process uses it. *)
-fun discard_entry k =
-  if Option.isSome (with_exclusive_lease k (fn () =>
-       (HolbuildFileUtil.remove_file (ok_for_key k); cleanup_restore_state k)))
-  then ()
-  else die ("the HOL toolchain at " ^ entry_dir_for_key k ^
-            " does not start, and another process is using it; try again when that process has finished")
-
 fun finish_entry jobs req k =
   let
     val _ = recover_replaced k
-    val complete = validate_entry req k andalso theory_toolchain_built k
     val publication =
-      if complete andalso load_restored_heap k then
+      if validate_entry req k andalso theory_toolchain_built k then
         (signal_test_lock_event "HOLBUILD_TEST_TOOLCHAIN_REVALIDATED";
          NoPublication)
-      else
-        (HolbuildOffline.require_online ("prepare HOL toolchain " ^ #rev req ^ " at " ^ holdir_for_key k);
-         if complete then discard_entry k else ();
-         restore_or_build_entry jobs req k)
+      else restore_or_build_entry jobs req k
     val _ = if hol_source_manifest_built k then () else generate_hol_source_manifest k
     (* The analyser is not archived, so its build cannot stop publication. *)
     val _ =
@@ -1002,6 +982,19 @@ fun finish_entry jobs req k =
   in
     holdir_for_key k
   end
+
+(* F () with this process's usage lease on K made exclusive, which needs no
+   other process to hold one; NONE, without waiting, when another does.  The
+   lease is shared again afterwards, never released in between (fcntl drops
+   a process's lock when it closes any descriptor of the file). *)
+fun with_exclusive_lease k f =
+  case List.find (fn (held, _) => held = k) (!held_usage_leases) of
+      NONE => NONE
+    | SOME (_, lease) =>
+        if HolbuildFileLock.try_exclusive lease then
+          (SOME (f ()) before HolbuildFileLock.make_shared lease)
+          handle e => (HolbuildFileLock.make_shared lease; raise e)
+        else NONE
 
 fun with_toolchain_lock_now k f =
   case try_acquire_lock_path (lock_dir k) of
@@ -1028,6 +1021,7 @@ fun install_archive_entry (check as {load_heap}) k {hash, staging_dir} =
       else if not replacing then remove_tree (run_mutation k) final
       else ()
   in
+    if load_heap then () else write_file (heap_unchecked_path k) "";
     (if replacing then FS.rename {old = final, new = aside} else ();
      HolbuildToolchainArchive.install_staged {staging_dir = staging_dir, final_dir = final};
      check_installed check k;
@@ -1042,7 +1036,8 @@ fun install_archive_entry (check as {load_heap}) k {hash, staging_dir} =
         FS.rename {old = aside, new = trash})
      else ())
     handle e => (put_back (); raise e);
-    record_heap {loaded = load_heap} k;
+    write_file (ok_for_key k) "ok\n";
+    if load_heap then forget_heap_unchecked k else ();
     if replacing then remove_tree (run_mutation k) trash else ()
   end
 
@@ -1143,15 +1138,15 @@ fun require_call_runtime check_running req =
     val _ = reconcile_with_published k
     val _ = check_running ()
     val holdir = holdir_for_key k
+    fun run_checking script =
+      (note_hol_start (); #status (HolbuildProcessGroup.run_shell_output_checking check_running script))
   in
-    if path_exists (ok_for_key k) andalso built holdir andalso load_restored_heap k then
-      (touch_last_used k; holdir)
+    if path_exists (ok_for_key k) andalso built holdir andalso confirm_heap run_checking k then (touch_last_used k; holdir)
     else die ("HOL runtime is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
               "); seed this cache with holbuild buildhol")
   end
 
-(* LOAD_HEAP is for a caller that starts HOL here. *)
-fun prepare_ready {load_heap} k =
+fun prepare_ready k =
   let
     val holdir = holdir_for_key k
     fun ready () =
@@ -1160,22 +1155,21 @@ fun prepare_ready {load_heap} k =
       handle Error _ => false | IO.Io _ => false | OS.SysErr _ => false
   in
     ready () andalso
-    (not load_heap orelse load_restored_heap k) andalso
     (analyser_built k (analyser_key ()) orelse
      (checkout_status HolbuildProcessGroup.run_shell_output holdir = "" andalso
       (ignore (build_analyser k); true)))
   end
 
-fun require_ready_key_using check lease k unready =
+fun require_ready_key_using lease k unready =
   let
     val _ = lease k
-    val _ = if prepare_ready check k then () else unready ()
+    val _ = if prepare_ready k then () else unready ()
   in
     touch_last_used k;
     holdir_for_key k
   end
 
-fun require_ready_using check lease req =
+fun require_ready_using lease req =
   let
     val k = key req
     val holdir = holdir_for_key k
@@ -1192,12 +1186,11 @@ fun require_ready_using check lease req =
         die ("HOL toolchain is not ready (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
              "); " ^ repair ^ "seed this cache with holbuild buildhol" ^ kernel)
       end
-  in require_ready_key_using check lease k unready end
+  in require_ready_key_using lease k unready end
 
-fun require_ready_with_kernel check req = require_ready_using check hold_usage_lease req
+fun require_ready_with_kernel req = require_ready_using hold_usage_lease req
 
-fun require_ready_checking check check_running =
-  require_ready_using check (hold_usage_lease_checking check_running)
+fun require_ready_checking check = require_ready_using (hold_usage_lease_checking check)
 
 fun require_ready_holdir check path =
   let
@@ -1206,7 +1199,7 @@ fun require_ready_holdir check path =
     fun unavailable () = die "HOL toolchain is not ready in this cache"
     val _ = if size key = 64 andalso CharVector.all Char.isHexDigit key andalso
                FS.fullPath (holdir_for_key key) = holdir then () else unavailable ()
-    val ready = require_ready_key_using {load_heap = true} (hold_usage_lease_checking check) key unavailable
+    val ready = require_ready_key_using (hold_usage_lease_checking check) key unavailable
   in if FS.fullPath ready = holdir then {physical = holdir, discovery = ready} else unavailable () end
   handle OS.SysErr _ => die "HOL toolchain is not ready in this cache"
 
@@ -1218,7 +1211,7 @@ fun with_toolchain_lock k f =
   end
 
 (* Restores from the archive file when there is one, else from the remote cache. *)
-fun restore_only_with_kernel archive req =
+fun restore_only_with_kernel (check as {load_heap}) archive req =
   let
     val k = key req
     val _ = hold_usage_lease k
@@ -1227,9 +1220,9 @@ fun restore_only_with_kernel archive req =
       die ("could not restore HOL toolchain (HOL rev " ^ #rev req ^ ", toolchain key " ^ k ^
            "): " ^ reason)
     fun unavailable reason = (local_build_needed := true; failed reason)
-    val in_use = "the incomplete entry is in use"
+    val in_use = "the entry is in use"
     (* False when another process uses the entry the archive would replace. *)
-    fun install check staged =
+    fun install staged =
       if not (path_exists final) then (install_archive_entry check k staged; true)
       else
         Option.isSome (with_exclusive_lease k (fn () => install_archive_entry check k staged)) orelse
@@ -1237,10 +1230,9 @@ fun restore_only_with_kernel archive req =
     fun restore_file path =
       (if readable path then () else failed ("cannot read the archive " ^ path);
        HolbuildTar.require_gnu () handle HolbuildTar.Error reason => failed reason;
-       if install {load_heap = true}
-            {hash = NONE,
-             staging_dir = HolbuildToolchainArchive.stage_archive
-                             {archive_path = path, identity = archive_identity k, final_dir = final}}
+       if install {hash = NONE,
+                   staging_dir = HolbuildToolchainArchive.stage_archive
+                                   {archive_path = path, identity = archive_identity k, final_dir = final}}
        then () else failed in_use)
       handle HolbuildToolchainArchive.Rejected reason => unavailable reason
            | HolbuildToolchainArchive.Error reason => failed reason
@@ -1251,9 +1243,7 @@ fun restore_only_with_kernel archive req =
                final_dir = final} of
            NONE => unavailable "no archive in the remote cache"
          | SOME {hash, staging_dir} =>
-             (* The publisher loaded this heap before it stored the archive. A
-                command that may start HOL here loads it first. *)
-             if install {load_heap = false} {hash = SOME hash, staging_dir = staging_dir} then () else unavailable in_use)
+             if install {hash = SOME hash, staging_dir = staging_dir} then () else unavailable in_use)
       handle HolbuildToolchainArchive.Rejected reason => unavailable reason
            | HolbuildToolchainArchive.Error reason => unavailable reason
            | Unchecked reason => unavailable reason
@@ -1268,14 +1258,15 @@ fun restore_only_with_kernel archive req =
               | SOME url =>
                   if HolbuildOffline.enabled () then unavailable "this command is offline"
                   else (fn () => restore_remote url)
+    fun ready () = prepare_ready k andalso (not load_heap orelse confirm_heap run_heap_load k)
     val _ =
-      if prepare_ready {load_heap = false} k then ()
+      if ready () then ()
       else
         let val restore_entry = restore ()
         in
           with_toolchain_lock k (fn () =>
             (recover_replaced k;
-             if prepare_ready {load_heap = false} k then ()
+             if ready () then ()
              else (HolbuildToolchainArchive.cleanup_staging final; restore_entry ())))
         end
   in
@@ -1313,9 +1304,15 @@ fun ensure_built_with_kernel jobs req =
     val _ = hold_usage_lease k
     val _ = reconcile_with_published k
     val holdir =
-      if validate_entry req k andalso toolchain_metadata_built k andalso heap_loaded k andalso analyser_built k ak
+      if validate_entry req k andalso toolchain_metadata_built k andalso analyser_built k ak
       then holdir_for_key k
       else with_toolchain_lock k (fn () => finish_entry jobs req k)
+    val dir = entry_dir_for_key k
+    val _ =
+      if confirm_heap run_heap_load k then ()
+      else die ("the HOL restored at " ^ dir ^ " does not start on this machine\n" ^
+                "replace it with: holbuild buildhol --restore-only\n" ^
+                "or remove it with: rm -rf " ^ quote dir)
   in
     touch_last_used k;
     holdir

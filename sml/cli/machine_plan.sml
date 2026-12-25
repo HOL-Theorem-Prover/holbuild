@@ -1,6 +1,6 @@
 structure HolbuildCliMachinePlan : sig
   val build_flags : string list -> string list * string list
-  val toolchain : {load_heap : bool} -> (unit -> unit) option -> string option -> int option -> string list -> HolbuildToolchain.t
+  val toolchain : (unit -> unit) option -> string option -> int option -> string list -> HolbuildToolchain.t
   type table_outputs = {load_index : string option, plan_deps : string option}
   type delta_output = {base : string option, output : string} option
   val incremental :
@@ -66,7 +66,7 @@ fun build_flags args =
   in (rev flags, rest) end
 
 (* The toolchain the cache selects for the pin, kernel and Poly/ML must be ready. *)
-fun acquire load check holdir req =
+fun acquire check holdir req =
   let
     fun real path =
       OS.FileSys.fullPath path
@@ -77,12 +77,12 @@ fun acquire load check holdir req =
       holdir
   in
     case check of
-        NONE => HolbuildHolSharedCache.require_ready_with_kernel load req
-      | SOME check => HolbuildHolSharedCache.require_ready_checking load check req
+        NONE => HolbuildHolSharedCache.require_ready_with_kernel req
+      | SOME check => HolbuildHolSharedCache.require_ready_checking check req
   end
 
-fun toolchain load check holdir maxheap flags =
-  HolbuildCliProjectContext.toolchain_using (acquire load check holdir)
+fun toolchain check holdir maxheap flags =
+  HolbuildCliProjectContext.toolchain_using (acquire check holdir)
     (HolbuildCliProjectContext.command_kernel flags) maxheap
 
 fun result kind fields =
@@ -636,7 +636,7 @@ fun incremental {holdir, flags, request, jobs, slice = path, tables, delta, expl
     val paths = modified_paths guards changes
     val kernel_variant = HolbuildCliProjectContext.command_kernel flags
     val chosen = Base.detail_time_phase "plan.slice.acquire" (fn () =>
-      acquire {load_heap = false} NONE holdir {git = #git base_tc, rev = #rev base_tc, kernel_variant = kernel_variant})
+      acquire NONE holdir {git = #git base_tc, rev = #rev base_tc, kernel_variant = kernel_variant})
     val tc : TC.t = {holdir = chosen, kernel_variant = kernel_variant, maxheap = NONE}
     val exact = Base.detail_time_phase "plan.slice.exact-key" (fn () => Base.exact_toolchain_key tc)
     val theory_key = HolbuildRemoteBuild.action_toolchain_key tc exact

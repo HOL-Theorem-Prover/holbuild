@@ -61,7 +61,7 @@ fun project_hol_holdir acquire kernel_variant project =
   end
 
 fun acquire_toolchain remote_only jobs =
-  if remote_only then HolbuildHolSharedCache.require_ready_with_kernel {load_heap = false}
+  if remote_only then HolbuildHolSharedCache.require_ready_with_kernel
   else HolbuildHolSharedCache.ensure_built_with_kernel jobs
 
 fun toolchain_using acquire kernel_variant maxheap : HolbuildToolchain.t =
@@ -152,12 +152,15 @@ fun buildhol holdir jobs args =
     val acquire =
       case (!archive_id, !restore_only, !remote_only, !archive, !archive_out) of
           (true, false, false, NONE, NONE) => HolbuildHolSharedCache.archive_id
-        | (false, true, false, archive, NONE) => HolbuildHolSharedCache.restore_only_with_kernel archive
+        | (false, true, false, archive, NONE) =>
+            HolbuildHolSharedCache.restore_only_with_kernel {load_heap = true} archive
+        | (false, true, true, NONE, NONE) =>
+            HolbuildHolSharedCache.restore_only_with_kernel {load_heap = false} NONE
         | (false, false, remote_only, NONE, NONE) => acquire_toolchain remote_only jobs
         | (false, false, remote_only, NONE, SOME path) =>
             HolbuildHolSharedCache.write_archive path (acquire_toolchain remote_only jobs)
         | _ => raise Error ("use buildhol with [--remote-only] [--archive-out FILE], " ^
-                            "--restore-only [--archive FILE] or --archive-id")
+                            "--restore-only [--remote-only | --archive FILE] or --archive-id")
   in
     print (project_hol_holdir acquire kernel (load_without_holdir holdir) ^ "\n")
   end

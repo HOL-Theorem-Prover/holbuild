@@ -96,8 +96,11 @@ itself, use Holmake.
 
 `buildhol --restore-only` takes the toolchain from the cache or the
 [remote cache](caches.md#the-remote-cache), and fails with status 75 rather than
-build it. It starts no HOL. The first command that needs HOL on this machine checks
-that it starts.
+build it. It starts the restored HOL once to check it. With `--remote-only` too it
+starts no HOL, for a machine whose builds all run on
+[remote workers](remote-builds.md). `holbuild buildhol` then checks that HOL before
+its first use on this machine, and `buildhol --restore-only` replaces one that
+doesn't start.
 
 Without a remote cache, a file can carry the toolchain to another machine:
 
