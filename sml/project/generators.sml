@@ -5,6 +5,7 @@ structure HolbuildGenerators : sig
   exception Forbidden of string
 
   val initialize: unit -> unit
+  val may_run: unit -> bool
   val run_selected: HolbuildProject.package -> string list -> int
   val settled_files:
      {marked: bool} ->
@@ -29,6 +30,7 @@ val forbidden = ref false
 
 (* Read at startup, not when exporting the holbuild executable. *)
 fun initialize () = forbidden := OS.Process.getEnv "HOLBUILD_NO_GENERATORS" = SOME "1"
+fun may_run () = not (!forbidden)
 
 fun die msg = raise Error msg
 fun die_with_debug_artifacts msg artifacts =

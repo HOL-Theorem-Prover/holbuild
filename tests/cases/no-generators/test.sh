@@ -61,24 +61,26 @@ every_command_refused() {
   refused "$reason" run-script --cache-dir "$HOLBUILD_CACHE" --context GTheory --script run.sml --streams --event-fd 1
 }
 
-# refused_late REASON CHANGE FILE REPLY COMMAND...: as refused, but CHANGE comes when the run
-# has written FILE and waits for REPLY, whose KEY is the one the run asked about.
-refused_late() {
-  local reason=$1 change=$2 file=$3 reply=$4 job
-  rm -f "$file" "$tmp/out"
+# passes_late CHANGE FIRST PATTERN FILE REPLY COMMAND...: COMMAND, sent FIRST, passes though
+# CHANGE comes when FILE has PATTERN and it waits for REPLY, whose KEY is the one it asked about.
+passes_late() {
+  local change=$1 first=$2 pattern=$3 file=$4 reply=$5 job
+  rm -f "$tmp/out" .holbuild/obj/src/EarlyTheory.dat
   cp data/g.txt "$tmp/g.txt"
   mkfifo "$tmp/control"
-  (refused "$reason" "${@:5}" --event-fd 1 --control-fd 0 < "$tmp/control") &
+  HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" "${@:6}" --event-fd 1 --control-fd 0 \
+    < "$tmp/control" > "$tmp/out" 2> "$tmp/err" &
   job=$!
   exec 3> "$tmp/control"
-  until [[ -s $file ]]; do
-    kill -0 "$job" || exit 1
+  printf '%s' "$first" >&3
+  until grep -qs "$pattern" "$file"; do
+    kill -0 "$job" 2>/dev/null || { echo "$6 ended early" >&2; cat "$tmp/out" "$tmp/err" >&2; exit 1; }
     sleep 0.05
   done
   eval "$change"
   printf '%s\n' "${reply/KEY/$(sed -n 's/.*"key":"\([^"]*\)".*/\1/p' "$tmp/out")}" >&3
   exec 3>&-
-  wait "$job"
+  wait "$job" || { echo "$6 failed after '$change'" >&2; cat "$tmp/out" "$tmp/err" >&2; exit 1; }
   rm "$tmp/control"
   cp "$tmp/g.txt" data/g.txt
 }
@@ -97,20 +99,27 @@ HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" check --json GTheory > "$tmp/check.json
 [[ $(runs) == 1 ]]
 key=$(plan_input_key "$tmp/plan" GTheory)
 
-# A run checks a generator again after planning.
+# A run settles each generator once: a later change of its input doesn't stop it.
 "$HOLBUILD_BIN" build --dry-run ChildTheory > "$tmp/plan"
 child=$(plan_input_key "$tmp/plan" ChildTheory)
-late() {
-  refused_late "$1" "$2" "$tmp/out" '{"type":"run_ready","key":"KEY","found":false}' \
+rm "$HOLBUILD_CACHE/actions/$key/manifest"
+"$HOLBUILD_BIN" run-theory --cache-dir "$HOLBUILD_CACHE" --target GTheory --input-key "$key" \
+  --skip-checkpoints --event-fd 1 --control-fd 0 < /dev/null > "$tmp/out"
+outline=$(sed -n 's/.*"outline_key":"\([^"]*\)".*/\1/p' "$tmp/out")
+final="{\"type\":\"parent_final\",\"input_key\":\"$key\"}"
+for change in "echo >> data/g.txt" "rm data/g.txt"; do
+  passes_late "$change" "" '"key"' "$tmp/out" '{"type":"run_ready","key":"KEY","found":false}' \
     run-script --cache-dir "$HOLBUILD_CACHE" --context GTheory --script run.sml --streams
-  require_grep '"status":"failed"' "$tmp/out"
-  refused_late "$1" "$2" .holbuild/obj/src/EarlyTheory.dat "{\"type\":\"parent_final\",\"input_key\":\"$key\"}" \
+  passes_late "$change" "" early_thm .holbuild/obj/src/EarlyTheory.dat "$final" \
     run-theory --cache-dir "$HOLBUILD_CACHE" --target ChildTheory --input-key "$child" \
     --force=theory --late-parent GTheory
-  require_grep '"kind":"rejected"' "$tmp/out"
-}
-late "$stale" "echo >> data/g.txt"
-late "input not found" "rm data/g.txt"
+  rm "$HOLBUILD_CACHE/actions/$child/manifest"
+  passes_late "$change" "{\"type\":\"parent_outline\",\"input_key\":\"$key\",\"outline_key\":\"$outline\"}"$'\n' \
+    deps_loaded "$tmp/out" "$final" \
+    run-theory --cache-dir "$HOLBUILD_CACHE" --target ChildTheory --input-key "$child" \
+    --skip-checkpoints --late-parent GTheory
+done
+[[ $(runs) == 1 ]]
 
 printf '\n' >> data/g.txt
 every_command_refused "$stale" "$key"
@@ -120,3 +129,20 @@ mv data/away data/g.txt
 
 HOLBUILD_NO_GENERATORS=0 "$HOLBUILD_BIN" build GTheory > "$tmp/again"
 [[ $(runs) == 2 ]]
+
+# The same for a build whose first theory edits the input of the others.
+cat >> holproject.toml <<'TOML'
+
+[[generate]]
+name = "make-h"
+command = ["sh", "-c", "cp data/h.txt src/HScript.sml; sed 1s/H/I/ data/h.txt > src/IScript.sml"]
+inputs = ["data/h.txt"]
+outputs = ["src/HScript.sml", "src/IScript.sml"]
+TOML
+write_action_theorem "$PWD" H Edits h_thm 'ACCEPT_TAC TRUTH'
+mv src/HScript.sml data/h.txt
+write_action_theorem "$PWD" Edits bool edits_thm 'ACCEPT_TAC TRUTH'
+printf 'val _ = OS.Process.system "echo >> %s/data/h.txt";\n' "$PWD" >> src/EditsScript.sml
+"$HOLBUILD_BIN" build --dry-run HTheory ITheory > "$tmp/plan"
+HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" --json build HTheory ITheory > "$tmp/edited"
+! cmp -s data/h.txt src/HScript.sml

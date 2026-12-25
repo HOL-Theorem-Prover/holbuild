@@ -210,7 +210,6 @@ fun run_files check emit token input fetch_only held probe tc project planned re
       with_control input run_key (fn found => (check (); run_after found))
       handle e as Wire.EventOutput _ => raise e
            | Error msg => failure (msg, 4)
-           | HolbuildGenerators.Forbidden msg => failure (msg, 4)
            | Cancelled => failure ("run cancelled", 3)
            | Thread.Interrupt => failure ("run cancelled", 3)
            | Inputs.ActionFailed (kind, msg) => failed (SOME kind) (msg, Inputs.failure_exit_code kind)
