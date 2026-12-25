@@ -7,7 +7,8 @@ structure HolbuildTheoryCone : sig
      extra_output_dir : HolbuildBuildExecBase.extra_output_owner -> string}
   val write_snapshot : string -> {deps_key : string, timeout_key : string, snapshot : snapshot} ->
     {path : string, deps_output_key : string}
-  val resolver_at : string -> string -> string -> resolver
+  (* The resolver of the load index with this KEY, kept in DIRECTORY or given in SEED. *)
+  val resolver_at : string -> string -> {key : string, seed : string option} -> resolver
   val snapshot_parents_match : HolbuildToolchain.t -> snapshot -> (string * string) list -> bool
   exception Invalid of string
   val write : string ->
@@ -18,7 +19,7 @@ structure HolbuildTheoryCone : sig
     {path : string, deps_output_key : string}
   val read : string -> string -> t
   val read_at : string -> {deps_key : string, deps_output_key : string} -> t
-  val write_load_index : string -> HolbuildTheoryDescriptor.load_index -> unit
+  val seed_load_index : string -> {key : string, seed : string} -> unit
   val check_timeouts : t -> string -> unit
   val deps_output_key : t -> string
   val parents_match : HolbuildToolchain.t -> t -> (string * string) list -> bool
@@ -105,34 +106,47 @@ struct
             | NONE => Storage.installed_parent_matches (#holdir tc) (name, hash)
     in List.all matches end
 
-  fun resolver_at directory holdir index_key =
+  fun load_table_path directory key = member directory "load-tables" key
+
+  fun with_load_table_lock path f =
+    (Base.ensure_parent path; HolbuildFileLock.with_exclusive_path_wait {path = path ^ ".lock"} f)
+
+  (* Removes a damaged file, so that the next run is given the index again. *)
+  fun stored_load_table directory key =
     let
-      val index = member directory "loads" index_key
-      val modules = Path.concat (index, "modules")
-      val owners = Path.concat (index, "owners")
-      val _ = if List.all (fn dir => Storage.file_exists dir andalso FS.isDir dir) [modules, owners]
-              then () else raise Invalid "theory load index is unavailable"
+      val path = load_table_path directory key
+      fun read () = Descriptor.read_load_table key path
+    in
+      read ()
+      handle Descriptor.Invalid _ => with_load_table_lock path (fn () =>
+        read () handle Descriptor.Invalid detail => (Base.remove_file path; raise Invalid detail))
+    end
+
+  fun store_load_table directory key table =
+    let val path = load_table_path directory key
+    in
+      with_load_table_lock path (fn () =>
+        ignore (Descriptor.read_load_table key path)
+        handle Descriptor.Invalid _ => Descriptor.write_load_table path table)
+    end
+
+  fun seeded_load_table directory {key, seed} =
+    let val table = Descriptor.read_load_table key seed handle Descriptor.Invalid detail => raise Invalid detail
+    in store_load_table directory key table; table end
+
+  fun seed_load_index directory index = ignore (seeded_load_table directory index)
+
+  fun table_resolver holdir table : resolver =
+    let
       val root = FS.getDir ()
       fun load_stem key =
-        if invalid_name key then NONE
-        else case optional_read (Path.concat (modules, key)) of
-            NONE => NONE
-          | SOME text =>
-              (case Record.lines_fields text of
-                   [["L", stem, tier, package, dir, file], [""]] =>
-                     SOME (Base.in_root root stem, {tier = Record.parse_int tier, package = package, dir = dir, file = file})
-                 | _ => raise Invalid "invalid dependency cone load")
+        Option.map (fn (stem, order) => (Base.in_root root stem, order)) (Descriptor.module_load (table ()) key)
+        handle Descriptor.Invalid detail => raise Invalid detail
       val resolve = Descriptor.resolve_path {root = root, holdir = SOME holdir}
       fun owner_paths owner =
-        case optional_read (Path.concat (owners, Base.extra_output_owner_key owner)) of
-            NONE => NONE
-          | SOME row =>
-              (case Record.lines_fields row of
-                   [["O", script, dir], [""]] => SOME (resolve script, resolve dir)
-                 | _ => raise Invalid "extra-output owner is outside the run root")
+        Option.map (fn {script, dir} => (resolve script, resolve dir))
+          (Descriptor.owner_paths (table ()) (Base.extra_output_owner_key owner))
         handle Descriptor.Invalid detail => raise Invalid detail
-             | IO.Io _ => raise Invalid "extra-output owner record cannot be read"
-             | OS.SysErr _ => raise Invalid "extra-output owner record cannot be read"
       fun owner_declares owner output =
         case owner_paths owner of
             NONE => false
@@ -149,30 +163,32 @@ struct
           | NONE => raise Invalid "extra-output directory is missing from the theory load index"
     in {load_stem = load_stem, owner_declares = owner_declares, extra_output_dir = extra_output_dir} end
 
-  fun resolver ({path, ...} : t) = resolver_at (Path.dir path)
+  fun resolver_at directory holdir {key, seed} =
+    let
+      val table =
+        case seed of
+            SOME seed => seeded_load_table directory {key = key, seed = seed}
+          | NONE => stored_load_table directory key
+    in table_resolver holdir (fn () => table) end
+
+  (* Most saved runs never look anything up, so the index is read when one does. *)
+  fun resolver ({path, ...} : t) holdir key =
+    let
+      val directory = Path.dir path
+      val _ = if Storage.file_exists (load_table_path directory key) then ()
+              else raise Invalid "theory load index is unavailable"
+      val table = ref NONE
+      fun read () =
+        case !table of
+            SOME table => table
+          | NONE => let val text = stored_load_table directory key in table := SOME text; text end
+    in table_resolver holdir read end
 
   fun publish_directory path populate =
     let
       val tmp = Base.temp_near path
       val _ = FS.mkDir tmp
     in (populate tmp; FS.rename {old = tmp, new = path}) handle e => (Base.remove_tree tmp; raise e) end
-
-  fun write_load_index directory ({key, modules, owners} : Descriptor.load_index) =
-    let
-      val path = member directory "loads" key
-      val _ = Base.ensure_parent path
-      fun table parent kind entries =
-        let val dir = Path.concat (parent, kind)
-        in
-          FS.mkDir dir;
-          List.app (fn (key, row) => Base.write_text (Path.concat (dir, name key)) row) entries
-        end
-    in
-      HolbuildFileLock.with_exclusive_path_wait {path = path ^ ".lock"} (fn () =>
-        if not (Storage.file_exists path) then
-          publish_directory path (fn tmp => (table tmp "modules" modules; table tmp "owners" owners))
-        else ())
-    end
 
   fun write_snapshot directory {deps_key, timeout_key, snapshot = {deps_output_key, parents, exact_timeouts} : snapshot} =
     let
@@ -261,7 +277,7 @@ struct
           val _ = confirm_snapshot ()
         in certify_timeouts tmp end
     in
-      write_load_index directory load_index;
+      store_load_table directory (#key load_index) (Descriptor.load_table load_index);
       HolbuildFileLock.with_exclusive_path_wait {path = path ^ ".lock"} (fn () =>
         if Storage.file_exists (meta path) then (verify (); confirm_snapshot (); certify_timeouts path)
         else publish_directory path populate);

@@ -568,12 +568,15 @@ fun read_base_theories tc =
   let val file = base_theories_path tc
   in if Checkpoints.file_exists file then SOME (String.tokens Char.isSpace (Base.read_text file)) else NONE end
 
-fun module_names root theories =
+val module_hash_width = 4
+
+fun module_names width root theories =
   ListPair.mapEq (fn ((name, b), sha1) => (name ^ "-" ^ sha1 ^ ".pmo", b ^ ".dat"))
-    (theories, HolbuildHash.files_sha1 Checkpoints.hol_file_sha1 (map (fn (_, b) => Base.in_root root (b ^ ".dat")) theories))
+    (theories, ProofSetup.parallel_batches width (HolbuildHash.files_sha1 Checkpoints.hol_file_sha1)
+                 (map (fn (_, b) => Base.in_root root (b ^ ".dat")) theories))
 
 (* PROJECT pairs each project dependency's theory name with its base path. *)
-fun theory_modules installed_parents root tc {project, loads} : module_expectations =
+fun theory_modules width installed_parents root tc {project, loads} : module_expectations =
   let
     val by_name = List.foldl (fn ((name, stem), d) => Actions.insert_first_string_dict (d, name, stem))
                              (Binarymap.mkDict String.compare) project
@@ -614,11 +617,11 @@ fun theory_modules installed_parents root tc {project, loads} : module_expectati
     val seen0 = Binaryset.addList (Binaryset.empty String.compare, getOpt (base_theories, []))
     val theories = rev (#2 (List.foldl visit (seen0, []) roots))
   in
-    {expected = module_names root theories, theories = theories, base_theories = base_theories}
+    {expected = module_names width root theories, theories = theories, base_theories = base_theories}
   end
 
 fun expected_modules installed_parents root tc {deps, loads} =
-  theory_modules installed_parents root tc
+  theory_modules 1 installed_parents root tc
     {loads = loads,
      project = map (fn {target, stem, ...} =>
                  (Actions.theory_name_from_logical (#2 (Inputs.target_name target)), stem)) deps}
@@ -1159,7 +1162,7 @@ fun prepare_module_writer remote root tc cone =
 fun module_key_inventory list root tc wanted =
   if Shared.module_writer_supported tc then
     let
-      val {expected, theories, ...} = theory_modules (fn _ => NONE) root tc wanted
+      val {expected, theories, ...} = theory_modules module_hash_width (fn _ => NONE) root tc wanted
       val missing = missing_modules (map OS.Path.file (HolbuildCache.children (Base.module_store tc))) expected
       fun line (name, stem) = name ^ " " ^ Base.in_root root stem ^ "\n"
       val _ = if null missing then () else Base.write_text list (String.concat (map line theories))
@@ -1191,7 +1194,7 @@ fun write_listed_modules list root tc =
         in (Substring.string name, Substring.string (Substring.triml 1 stem)) end
       val theories = map theory (String.tokens (fn c => c = #"\n") (Base.read_text list))
       val cone = refresh_base_theories tc
-        {theories = theories, expected = module_names root theories, base_theories = NONE}
+        {theories = theories, expected = module_names 1 root theories, base_theories = NONE}
       val stored = map OS.Path.file (HolbuildCache.children (Base.module_store tc))
       val keys = module_remote_keys root tc (missing_modules stored (#expected cone))
       val _ = write_missing_modules NONE root tc cone (Time.+ (Time.now (), module_writer_budget))

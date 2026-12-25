@@ -15,6 +15,16 @@ struct
   structure PlanDeps = HolbuildPlanDeps
   structure Path = OS.Path
 
+  type installed = {name : string, dat : string, digest : string, exact_timeout : bool}
+
+  (* INSTALL puts a theory's files in place beside others and leaves its parents unchecked.
+     FINISH checks them, in plan order. CLEAN removes what INSTALL placed. *)
+  datatype step =
+      Ahead of {install : unit -> unit, finish : unit -> string, clean : unit -> unit}
+    | InOrder of unit -> string
+
+  val install_width = 4
+
   fun restore {root, tc, discovery_holdir, dependencies, resolver = {load_stem, owner_declares, extra_output_dir},
                allow_timeout_discrepancy, check} =
     let
@@ -61,8 +71,8 @@ struct
               in [ui, hash] end
           val roles = map (fn hash => ("object", hash)) hashes
         in digest ["self " ^ #self_input_key (keys : PlanDeps.change)] (doubled roles) end
-      fun theory_digest ({key, input_key, ...} : PlanDeps.change) source_file timeout
-                        ({stem, script_loads, extra_outputs, require_trace} : PlanDeps.theory) =
+      fun theory_step ({key, input_key, ...} : PlanDeps.change) source_file timeout
+                      ({stem, script_loads, extra_outputs, require_trace} : PlanDeps.theory) =
         let
           val (package, relative_path, logical) =
             case String.fields (fn c => c = #"\000") key of
@@ -79,14 +89,6 @@ struct
           val script_uo = Path.concat (Path.dir stem, Path.base (Path.file source) ^ ".uo")
           val requested_timeout = case Cache.parse_timeout_text timeout of
               SOME value => value | NONE => raise PlanDeps.Invalid "invalid dependency timeout"
-          val entry = Cache.checked_cache_entry allow_timeout_discrepancy
-            {root = cache, input_key = input_key, subject = logical,
-             expected_extra_outputs = SOME (map #1 extra_outputs), requested_timeout = requested_timeout,
-             require_trace = require_trace}
-          val {sig_hash, sml_hash, trace_hash, extra_hashes, ...} = #blobs entry
-          val _ = Base.claim_extra_outputs_at root owner owner_declares destinations
-          val _ = Base.remove_file metadata
-          val _ = if isSome trace_hash then () else List.app Base.remove_file [trace, Base.hfs_remapped_path trace]
           fun extra name =
             case List.find (fn (decl, _) => decl = name) extra_outputs of
                 SOME (_, dst) => path dst
@@ -94,53 +96,105 @@ struct
           fun scope () =
             if String.isPrefix (Path.concat (root, ".holbuild/obj") ^ "/") stem
             then SOME root else SOME (extra_output_dir owner)
-          val manifest_hashes = ref []
-          fun write generated =
-            let
-              val ui = manifest (stem ^ ".ui") [sig_path] (SOME {path = sig_path, package_relative = NONE, loads = fn () => []})
-              val uo = manifest (stem ^ ".uo") (Cache.generated_theory_loads load_stem generated @ [sml_path])
-                       (SOME {path = sml_path, package_relative = NONE, loads = fn () => []})
-              val _ = Base.write_object_manifest script_uo (map load script_loads @ [source])
-            in manifest_hashes := [("ui", ui), ("uo", uo)] end
-          fun verify () =
-            if List.all (fn {thy, hash} => matches (thy, hash)) (Actions.read_dat_parents data_path)
-            then () else missing input_key ("parent outputs changed for " ^ logical)
-          fun install () =
-            Cache.install_local_cache_entry cache input_key logical entry
-              {outputs = outputs, extra_output_path = extra,
-               materialize_extras = Base.materialize_extra_outputs_at root owner scope destinations,
-               verify = verify, write_manifests = write}
           fun clean () =
             let val files = [stem ^ ".ui", stem ^ ".uo", script_uo, sig_path, sml_path, data_path, trace]
             in List.app Base.remove_file (files @ map Base.hfs_remapped_path files) end
-          fun restore () =
+          fun check_parents parents =
+            if List.all (fn {thy, hash} => matches (thy, hash)) parents
+            then () else missing input_key ("parent outputs changed for " ^ logical)
+          fun place entry with_parents : installed =
             let
-              val {sml_text, ...} = install ()
+              val {sig_hash, sml_hash, trace_hash, extra_hashes, ...} = #blobs entry
+              val manifest_hashes = ref []
+              fun write generated =
+                let
+                  val ui = manifest (stem ^ ".ui") [sig_path] (SOME {path = sig_path, package_relative = NONE, loads = fn () => []})
+                  val uo = manifest (stem ^ ".uo") (Cache.generated_theory_loads load_stem generated @ [sml_path])
+                           (SOME {path = sml_path, package_relative = NONE, loads = fn () => []})
+                  val _ = Base.write_object_manifest script_uo (map load script_loads @ [source])
+                in manifest_hashes := [("ui", ui), ("uo", uo)] end
+              val {sml_text, ...} =
+                Cache.install_local_cache_entry cache input_key logical entry
+                  {outputs = outputs, extra_output_path = extra,
+                   materialize_extras = Base.materialize_extra_outputs_at root owner scope destinations,
+                   verify = fn () => with_parents (Actions.read_dat_parents data_path), write_manifests = write}
               val dat = Storage.written_dat_hash data_path sml_text
-              val name = Actions.theory_name_from_logical logical
-              val _ = if size dat = 40 andalso CharVector.all Char.isHexDigit dat andalso
-                           getOpt (Binarymap.peek (!parents, name), dat) = dat then ()
-                      else missing input_key ("invalid or conflicting parent digest for " ^ logical)
-              val _ = parents := Binarymap.insert (!parents, name, dat)
-              val _ = exact_timeouts := (!exact_timeouts andalso Cache.cache_timeout_satisfies false requested_timeout (#proof_timeout entry))
               val roles = [("dat", dat), ("sig", sig_hash), ("sml", sml_hash)] @ !manifest_hashes @
                           (case trace_hash of NONE => [] | SOME hash => [("trace", hash)])
               (* The file in place can differ from the cache's. *)
               fun installed (name, hash) =
                 ("extra " ^ name,
                  if HolbuildSourceIndex.takes_generated_inputs () then HolbuildHash.file_sha256 (extra name) else hash)
-            in digest [] (doubled roles @ map installed extra_hashes) end
-        in restore () handle e => (clean (); raise e) end
-      fun restore_entry ({keys, source_file, timeout, library, theory, ...} : PlanDeps.entry) =
-        (check ();
-         (case (library, theory, timeout) of
-              (SOME library, NONE, NONE) => library_digest keys library
-            | (NONE, SOME theory, SOME timeout) => theory_digest keys source_file timeout theory
-            | _ => raise PlanDeps.Invalid "invalid dependency recipe")
-         handle Base.Error detail => missing (#input_key keys) detail
-              | Cache.NonportableTheorySml detail => missing (#input_key keys) detail
-              | Actions.DatParentHeaderError detail => missing (#input_key keys) detail)
-      val digests = map (fn (entry : PlanDeps.entry) => (#key (#keys entry), restore_entry entry)) dependencies
+            in
+              {name = Actions.theory_name_from_logical logical, dat = dat,
+               digest = digest [] (doubled roles @ map installed extra_hashes),
+               exact_timeout = Cache.cache_timeout_satisfies false requested_timeout (#proof_timeout entry)}
+            end
+          fun install with_parents =
+            let
+              val entry = Cache.checked_cache_entry allow_timeout_discrepancy
+                {root = cache, input_key = input_key, subject = logical,
+                 expected_extra_outputs = SOME (map #1 extra_outputs), requested_timeout = requested_timeout,
+                 require_trace = require_trace}
+              val _ = Base.claim_extra_outputs_at root owner owner_declares destinations
+              val _ = Base.remove_file metadata
+              val _ = if isSome (#trace_hash (#blobs entry)) then ()
+                      else List.app Base.remove_file [trace, Base.hfs_remapped_path trace]
+            in place entry with_parents handle e => (clean (); raise e) end
+          fun record ({name, dat, digest, exact_timeout} : installed) =
+            (if size dat = 40 andalso CharVector.all Char.isHexDigit dat andalso
+                getOpt (Binarymap.peek (!parents, name), dat) = dat then ()
+             else missing input_key ("invalid or conflicting parent digest for " ^ logical);
+             parents := Binarymap.insert (!parents, name, dat);
+             exact_timeouts := (!exact_timeouts andalso exact_timeout);
+             digest)
+          val has_extra_outputs = not (null destinations) orelse
+            (not (null (Base.recorded_extra_outputs_at root owner)) handle Base.Error _ => true)
+        in
+          if has_extra_outputs then
+            InOrder (fn () =>
+              let val installed = install check_parents
+              in record installed handle e => (clean (); raise e) end)
+          else
+            let
+              val placed = ref NONE
+              fun install_ahead () =
+                let
+                  val unchecked = ref []
+                  val installed = install (fn found => unchecked := found)
+                in placed := SOME (!unchecked, installed) end
+              fun finish () =
+                let val (unchecked, installed) = valOf (!placed)
+                in check_parents unchecked; record installed end
+            in
+              Ahead {install = install_ahead, finish = finish, clean = fn () => if isSome (!placed) then clean () else ()}
+            end
+        end
+      fun entry_step ({keys, source_file, timeout, library, theory, ...} : PlanDeps.entry) =
+        let
+          fun checked run () =
+            (check (); run ())
+            handle Base.Error detail => missing (#input_key keys) detail
+                 | Cache.NonportableTheorySml detail => missing (#input_key keys) detail
+                 | Actions.DatParentHeaderError detail => missing (#input_key keys) detail
+        in
+          case (library, theory, timeout) of
+              (SOME library, NONE, NONE) => InOrder (checked (fn () => library_digest keys library))
+            | (NONE, SOME theory, SOME timeout) =>
+                (case theory_step keys source_file timeout theory of
+                     Ahead {install, finish, clean} =>
+                       Ahead {install = checked install, finish = checked finish, clean = clean}
+                   | InOrder run => InOrder (checked run))
+            | _ => raise PlanDeps.Invalid "invalid dependency recipe"
+        end
+      val steps = map entry_step dependencies
+      val ahead = List.mapPartial (fn Ahead step => SOME step | InOrder _ => NONE) steps
+      fun finish (Ahead {finish, ...}) = finish ()
+        | finish (InOrder run) = run ()
+      val digests =
+        (Proof.parallel_all install_width (fn {install, ...} => install ()) ahead;
+         ListPair.map (fn (entry : PlanDeps.entry, step) => (#key (#keys entry), finish step)) (dependencies, steps))
+        handle e => (List.app (fn {clean, ...} => clean ()) ahead; raise e)
       val deps_output_key = valOf (Proof.deps_output_key_for #1 digests (SOME o #2))
     in
       {deps_output_key = deps_output_key, parents = Binarymap.listItems (!parents), exact_timeouts = !exact_timeouts}
