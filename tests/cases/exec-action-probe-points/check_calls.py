@@ -581,6 +581,25 @@ def check_publication_deadline(
             release.touch()
 
 
+def check_curl_publication_deadline(root: Path, worker: CallCoordinator, run: Callable[[], None]) -> None:
+    config = root / "retrying-curl.conf"
+    config.write_text("retry = 1\nretry-delay = 10\n")
+    requests = root / "server" / "requests.log"
+    previous = len(requests.read_text().splitlines())
+    status = root / "cache-control" / "cas-put-status"
+    status.write_text("503")
+    try:
+        with patch.dict(os.environ, HOLBUILD_REMOTE_CACHE_CURL_CONFIG=str(config)):
+            started = time.monotonic()
+            run()
+        assert any(line.startswith("PUT /cas/") for line in requests.read_text().splitlines()[previous:])
+        assert worker.outcome == "failed" and worker.detail == "the proof call reached its wall limit", worker.frames
+        assert time.monotonic() - started < 15, "publication retries outlasted the wall limit"
+        assert not worker.saved, worker.frames
+    finally:
+        status.unlink()
+
+
 def check_stopped_replay_saves(
     root: Path, worker: CallCoordinator, base: Point, boundary: str, two_boundaries: str,
     call: Callable[[Point, str, str | None, int | None], None],
@@ -589,10 +608,7 @@ def check_stopped_replay_saves(
     assert worker.outcome == "failed" and worker.detail == "the proof call reached its wall limit", worker.frames
     assert worker.saved_point(base.spec).generation(Path(os.environ["HOLBUILD_CACHE"])).is_file()
     check_publication_deadline(root, worker, lambda: call(base, "until-limit", boundary, 10))
-    curl_config = root / "retrying-curl.conf"
-    curl_config.write_text("retry = 1\nretry-delay = 10\n")
-    with patch.dict(os.environ, HOLBUILD_REMOTE_CACHE_CURL_CONFIG=str(curl_config)):
-        check_publication_deadline(root, worker, lambda: call(base, "until-limit", boundary, 10))
+    check_curl_publication_deadline(root, worker, lambda: call(base, "until-limit", boundary, 10))
     check_publication_deadline(root, worker, lambda: call(base, "find", boundary, 10), wall=10)
 
     call(base, "find", two_boundaries, None)
