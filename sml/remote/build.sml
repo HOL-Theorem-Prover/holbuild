@@ -273,6 +273,10 @@ fun confirm_heaps plan keys =
     List.app confirm (target_theories plan)
   end
 
+fun require_remote_cache () =
+  if HolbuildRemoteCacheConfig.enabled () then ()
+  else raise Error "--remote-exec needs a remote cache: pass --remote-cache URL"
+
 fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_checkpoints, prepared_or_watch,
            planning_ahead, plan_dropped, pending_plan_write, last_plan_record, last_checkout, write_pending_plan,
            plan_build_with, plan_after_source_owners, build_theory_locally, execute_build, after_success}
@@ -280,9 +284,7 @@ fun build {tc, project, resolution, jobs, targets, fail_fast, check_only, skip_c
             resubmit_args, wait_for_heaps} : request) =
   let
     val _ = Scheduling.clear_pending_remote_logs ()
-    val _ =
-      if Option.isSome (HolbuildRemoteCacheConfig.url ()) then ()
-      else raise Error "--remote-exec needs a remote cache: pass --remote-cache URL"
+    val _ = require_remote_cache ()
     (* Submit a recorded one-theory action before planning so the batch
        can run while the plan confirms its inputs. *)
     val _ =

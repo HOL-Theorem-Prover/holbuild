@@ -235,6 +235,7 @@ fun build_failure e =
   case e of
       Base.BuildFailure failure => failure
     | Base.Error msg => HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts
+    | HolbuildToolchain.Error msg => HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts
     | _ => HolbuildStatus.inferred_failure (General.exnMessage e) HolbuildStatus.no_debug_artifacts
 
 fun build_error_message e = #message (build_failure e)

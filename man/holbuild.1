@@ -916,7 +916,7 @@ event with a boolean
 .TP
 .B buildhol \fR[\fB\-\-trknl\fR] [\fB\-\-remote\-only\fR] [\fB\-\-archive\-out \fIFILE\fR]
 .TQ
-.B buildhol \fR[\fB\-\-trknl\fR] \fB\-\-restore\-only\fR [\fB\-\-archive \fIFILE\fR]
+.B buildhol \fR[\fB\-\-trknl\fR] \fB\-\-restore\-only\fR [\fB\-\-remote\-only\fR | \fB\-\-archive \fIFILE\fR]
 .TQ
 .B buildhol \fR[\fB\-\-trknl\fR] \fB\-\-archive\-id
 Build or reuse the declared HOL tree and print its path.
@@ -942,6 +942,15 @@ before seeding.
 .B \-\-restore\-only
 reuses a ready toolchain or restores one from the configured remote cache.
 If no usable archive is available, it exits 75.
+It starts a restored HOL once to check it.
+With
+.B \-\-remote\-only
+too it starts no HOL.
+Commands that would start that HOL here then fail until
+.B holbuild buildhol
+has checked it, and
+.B \-\-restore\-only
+alone replaces one that does not start.
 .B \-\-archive\-out
 writes the toolchain to
 .IR FILE ,
@@ -1617,6 +1626,9 @@ and
 .TP
 .B \-\-dry\-run
 Show what would be built without building.
+With
+.BR \-\-remote\-only ,
+exit 75 instead of building HOL when no ready toolchain is here.
 .TP
 .BR \-\-force [=\fILEVEL\fR]
 Bypass cached outputs.

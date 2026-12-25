@@ -232,6 +232,7 @@ fun run_status runner tc cli_jobs build_mode from subcommand user_args =
 
 fun run_hol_with runner tc cli_jobs subcommand args =
   let
+    val _ = HolbuildToolchain.require_startable tc
     val ({from, url, remote_only}, user_args) = split_run_options args
     val build_mode =
       case url of

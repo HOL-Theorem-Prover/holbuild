@@ -55,6 +55,7 @@ fun heap_named (project : HolbuildProject.t) command target =
 
 fun build_image tc cli_jobs command args =
   let
+    val _ = HolbuildToolchain.require_startable tc
     val ({url, remote_only}, args) = BuildOptions.split_remote_prebuild_flags command args
     val target =
       case args of
