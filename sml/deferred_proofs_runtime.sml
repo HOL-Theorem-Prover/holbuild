@@ -411,13 +411,15 @@ struct
      drops a theorem proved from an axiom that is out of date by then, since
      the script redefined a constant it mentions, but it saw only the stub,
      which carries no axiom.  So this asks again, in the context the export
-     left: in the goal's the axiom is still up to date. *)
+     left: in the goal's the axiom is still up to date.  It asks of a theorem
+     that has TH's tag but not its statement, which the export did see. *)
   fun result ({k, name, ...} : item) th =
     let
       val tag = Thm.tag th
       val (oracles, axioms) = Tag.dest_tag tag
     in
-      if null axioms orelse Theory.uptodate_thm th then (k, (Dep.transfer_thydepl (Tag.dep_of tag), oracles))
+      if null axioms orelse Theory.uptodate_thm (Thm.add_tag (tag, Thm.REFL boolSyntax.T)) then
+        (k, (Dep.transfer_thydepl (Tag.dep_of tag), oracles))
       else raise Fail ("the deferred proof of " ^ name ^ " used an axiom that the theory no longer holds")
     end
 

@@ -387,7 +387,8 @@ require_grep "outline-skip" "$tmpdir/unremembered.log"
 # theorem proved from it, since the script redefined a constant it mentions.
 # A's outline can't show that a_false used one: A's deferred build fails, and
 # A builds again without a_false.  B's axiom is still there at the export, so
-# B stays pipelined, and check lists the axiom.
+# B stays pipelined, and check lists the axiom.  The export drops b_gone_thm
+# for its own statement, which its stub shows.
 new_project axiom
 cat > "$tmpdir/axiom/src/AScript.sml" <<'SML'
 open HolKernel Parse boolLib bossLib;
@@ -416,6 +417,17 @@ Theorem b_thm:
 Proof
   CONJ_TAC >- ACCEPT_TAC b_axiom >> ACCEPT_TAC TRUTH
 QED
+Definition b_gone_def:
+  b_gone = T
+End
+Theorem b_gone_thm:
+  b_gone /\ b_flag
+Proof
+  REWRITE_TAC [b_gone_def, b_axiom]
+QED
+Definition b_gone_again_def:
+  b_gone = F
+End
 val _ = export_theory();
 SML
 cat > "$tmpdir/axiom/src/CScript.sml" <<'SML'
@@ -429,7 +441,8 @@ require_dropped_axiom_theorem() {
   require_no_grep "a_false" "$tmpdir/$1/.holbuild/obj/src/ATheory.sig"
   require_grep "pipeline: attempt failed: ATheory" "$log"
   require_grep "deferred proof of a_false used an axiom that the theory no longer holds" "$log"
-  require_grep "pipeline: gate passed: BTheory" "$log"
+  require_no_grep "b_gone_thm" "$tmpdir/$1/.holbuild/obj/src/BTheory.sig"
+  require_grep "pipeline: committed: BTheory" "$log"
   require_same_as_unpipelined "$1" CTheory A B C
 }
 build_pipelined axiom CTheory || { tail -n 60 "$tmpdir/axiom.log" >&2; exit 1; }
