@@ -353,8 +353,16 @@ Ancestors A
 
 fun holbuild_extra_outputs (_ : string list) = ()
 val _ = holbuild_extra_outputs ["replayed.csv"]
-val _ = let val out = TextIO.openOut "replayed.csv"
-        in TextIO.output (out, "replayed output"); TextIO.closeOut out end
+val replayed_output =
+  let
+    val path = OS.Path.concat (OS.FileSys.getDir (), "replayed.csv")
+    val out = TextIO.openOut path
+    val _ = TextIO.output (out, "replayed output")
+    val _ = TextIO.closeOut out
+  in fn () =>
+    let val input = TextIO.openIn path
+    in TextIO.inputAll input before TextIO.closeIn input end
+  end
 
 Theorem output_boundary:
   T
@@ -387,10 +395,14 @@ struct
   fun describe ({goals, statement = (_, term), emit, ...} : HolbuildCall.input) =
     emit {checked = false, text = Int.toString (length goals) ^ ":" ^ Parse.term_to_string term}
   val nearest = describe
+  fun evaluate source =
+    let val text = ref (explode source)
+        fun read () = case !text of [] => NONE | c :: rest => (text := rest; SOME c)
+    in PolyML.compiler (read, []) () end
+  val output = ref ""
   fun read_output ({emit, ...} : HolbuildCall.input) =
-    let val input = TextIO.openIn "replayed.csv"
-        val contents = TextIO.inputAll input before TextIO.closeIn input
-    in emit {checked = false, text = contents} end
+    (evaluate "val _ = FleetTest.output := replayed_output ();";
+     emit {checked = false, text = !output})
   val observation = ref 0
   fun observe ({statement = (_, term), arguments, emit, ...} : HolbuildCall.input) =
     let
@@ -406,9 +418,7 @@ struct
                 val output = TextIO.openOut "files/input.save"
               in TextIO.output (output, "changed"); TextIO.closeOut output end
           | _ => ()
-      val text = ref (explode "val _ = (FleetTest.observation := !probe_replay_state; probe_replay_state := 100);")
-      fun read () = case !text of [] => NONE | c :: rest => (text := rest; SOME c)
-      val _ = PolyML.compiler (read, []) ()
+      val _ = evaluate "val _ = (FleetTest.observation := !probe_replay_state; probe_replay_state := 100);"
       val _ =
         if arguments = "fail" then
           (ignore (Tactical.TAC_PROOF (([], term), Tactical.NO_TAC))
