@@ -14,12 +14,13 @@ structure HolbuildBuildSchedule :> sig
   type run = {id: int, gen: int}
   datatype 'result work =
       Build of int
-    | Commit of int * 'result
+    | Commit of run * 'result
     | Outline of run * view
     | Attempt of run * view * late_parent list
   datatype 'result step = Work of 'result work | Wait | Finished
   datatype 'result effect =
-      Discard of 'result
+      Discard of {run: run, result: 'result, reason: string}
+    | CommitReady of run * 'result
     | Skip of {id: int, cause: string}
     | NeverPipeline of int
     | Trace of string
@@ -50,7 +51,8 @@ structure HolbuildBuildSchedule :> sig
   val known_cold: 'result t -> int -> bool option
   val note_cold: 'result t -> int -> bool -> unit
   val outline_finished: 'result t -> run -> {base: string, error: string option} -> unit
-  val attempt_finished: 'result t -> run -> 'result outcome -> unit
+  (* False if the attempt was already superseded or stopped. *)
+  val attempt_finished: 'result t -> run -> 'result outcome -> bool
   (* What a running attempt loaded, while its outline is still wanted. *)
   val attempt_view: 'result t -> run -> view option
   val outline_published: 'result t -> run -> {base: string, unchanged: bool} -> unit
@@ -69,12 +71,13 @@ type late_parent = {parent: int, producer: int option}
 type run = {id: int, gen: int}
 datatype 'result work =
     Build of int
-  | Commit of int * 'result
+  | Commit of run * 'result
   | Outline of run * view
   | Attempt of run * view * late_parent list
 datatype 'result step = Work of 'result work | Wait | Finished
 datatype 'result effect =
-    Discard of 'result
+    Discard of {run: run, result: 'result, reason: string}
+  | CommitReady of run * 'result
   | Skip of {id: int, cause: string}
   | NeverPipeline of int
   | Trace of string
@@ -275,7 +278,7 @@ type 'result t =
    name: int -> string, is_theory: int -> bool, may_pipeline: int -> bool, cuts_off: {final: bool} -> int -> bool,
    emit: 'result effect -> unit,
    running: int ref, settled: int ref, stopped: bool ref, last_gen: int ref,
-   outline_queue: run list ref, attempt_queue: run list ref, commit_queue: (int * 'result) list ref,
+   outline_queue: run list ref, attempt_queue: run list ref, commit_queue: (run * 'result) list ref,
    ahead_candidates: int list ref,
    (* The number of late parents each such attempt still waits for. A dropped
       attempt stays until its worker is free. *)
@@ -410,7 +413,8 @@ fun start_build (s : 'result t) id = (set_state s id Building; dispatched s id)
 fun pop_commit (s : 'result t) =
   case !(#commit_queue s) of
       [] => NONE
-    | (id, result) :: rest => (#commit_queue s := rest; start_build s id; SOME (Commit (id, result)))
+    | (run as {id, ...}, result) :: rest =>
+        (#commit_queue s := rest; start_build s id; SOME (Commit (run, result)))
 
 fun pop_outline (s : 'result t) cancel =
   case !(#outline_queue s) of
@@ -533,8 +537,13 @@ fun make_ready (s : 'result t) id =
 (* Every parent has its committed outputs. *)
 fun release s id =
   case attempt s id of
-      AttemptDone {result, ...} =>
-        (set_state s id CommitQueued; #commit_queue s := !(#commit_queue s) @ [(id, result)])
+      AttemptDone {gen, result, ...} =>
+        let val run = {id = id, gen = gen}
+        in
+          set_state s id CommitQueued;
+          #commit_queue s := !(#commit_queue s) @ [(run, result)];
+          #emit s (CommitReady (run, result))
+        end
     | AttemptRunning _ => ()
     | AttemptQueued {gen, ...} =>
         (* Children can still start on its outline, so it stays an attempt. *)
@@ -588,8 +597,10 @@ fun drop_consumers (s : 'result t) outlined =
           case attempt s id of
               AttemptQueued {consumed, ...} => (uses consumed, false)
             | AttemptRunning {consumed, cancel, ahead, ...} => (uses consumed andalso (stop cancel; true), ahead)
-            | AttemptDone {consumed, result, ahead, ...} =>
-                (uses consumed andalso (#emit s (Discard result); true), ahead)
+            | AttemptDone {gen, consumed, result, ahead} =>
+                (uses consumed andalso
+                 (#emit s (Discard {run = {id = id, gen = gen}, result = result,
+                                    reason = "outline changed for " ^ #name s outlined}); true), ahead)
             | _ => (false, false)
       in
         if dropped then set_attempt s id NoAttempt else ();
@@ -632,6 +643,9 @@ fun skip_descendants (s : 'result t) cause id =
      (case attempt s id of
           AttemptRunning {gen, consumed, ahead, cancel} =>
             (stop cancel; set_attempt s id (AttemptRunning {gen = gen, consumed = consumed, ahead = ahead, cancel = NONE}))
+        | AttemptDone {gen, result, ...} =>
+            (set_attempt s id NoAttempt;
+             #emit s (Discard {run = {id = id, gen = gen}, result = result, reason = "dependency failed: " ^ cause}))
         | _ => ());
      (case outline s id of
           OutlineRunning {gen, consumed, cancel} =>
@@ -688,7 +702,7 @@ fun outline_not_published s (run as {id, ...}) error =
   (if Option.isSome (publishing s run) then set_outline s id OutlineOff else ();
    outline_failed s id error)
 
-fun attempt_finished (s : 'result t) {id, gen} outcome =
+fun attempt_finished (s : 'result t) (run as {id, gen}) outcome =
   let
     fun settle consumed ahead =
       case outcome of
@@ -717,14 +731,19 @@ fun attempt_finished (s : 'result t) {id, gen} outcome =
             if current <> gen then ()
             else set_outline s id (case outcome of Abandoned _ => NoOutline | _ => OutlineOff)
         | _ => ()
-    fun discard () = case outcome of Succeeded {result, ...} => #emit s (Discard result) | _ => ()
+    fun discard () =
+      ((case outcome of
+            Succeeded {result, ...} =>
+              #emit s (Discard {run = run, result = result, reason = "attempt no longer needed"})
+          | _ => ());
+       false)
   in
     adjust (#running s) ~1;
     #waiting_ahead s := List.filter (fn (waiting, _) => waiting <> gen) (!(#waiting_ahead s));
     case attempt s id of
         AttemptRunning {gen = current, consumed, ahead, ...} =>
           if current <> gen orelse not (wanted s id) then discard ()
-          else (give_up_outline (); settle consumed ahead; consider s id)
+          else (give_up_outline (); settle consumed ahead; consider s id; true)
       | _ => discard ()
   end
 
@@ -784,7 +803,9 @@ fun close (s : 'result t) =
     val {outlines, outline_failures, gate_failures, attempt_failures, withheld} = #counts s
     fun count (label, n) = label ^ "=" ^ Int.toString (!n)
   in
-    Vector.app (fn {attempt = ref (AttemptDone {result, ...}), ...} => #emit s (Discard result) | _ => ()) (#nodes s);
+    Vector.appi (fn (id, {attempt = ref (AttemptDone {gen, result, ...}), ...}) =>
+                    #emit s (Discard {run = {id = id, gen = gen}, result = result, reason = "build ended"})
+                  | _ => ()) (#nodes s);
     "summary: " ^
     String.concatWith " "
       (map count [("outlines", outlines), ("outline_failures", outline_failures), ("gate_failures", gate_failures),

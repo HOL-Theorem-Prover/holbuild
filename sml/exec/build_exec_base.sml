@@ -1140,7 +1140,18 @@ fun artifact_layout_line tc stage =
 val read_only_module_store = ref false
 fun reads_module_store () = !read_only_module_store orelse HolbuildActionSandbox.active ()
 
-fun write_child_policy_with {module_cache = use_module_cache} tc path =
+val local_phase_log = ".hol/holbuild-local-phases"
+
+(* The exporter runs in the theory script's namespace. Bind the sidecar
+   writer before project code can shadow the Basis structures. *)
+val local_phase_writer =
+  "fun HolbuildAppendLocalPhase row = " ^
+  "(if OS.FileSys.access (" ^ HolbuildToolchain.sml_string local_phase_log ^ ", []) then " ^
+  "let val out = TextIO.openAppend " ^ HolbuildToolchain.sml_string local_phase_log ^
+  " in (TextIO.output (out, row ^ \"\\n\") handle e => (TextIO.closeOut out; raise e)); " ^
+  "TextIO.closeOut out end else ()) handle IO.Io _ => () | OS.SysErr _ => ();\n"
+
+fun write_child_policy_with {module_cache = use_module_cache, pipelined} tc path =
   let
     val store = module_store tc
     val module_cache =
@@ -1158,6 +1169,7 @@ fun write_child_policy_with {module_cache = use_module_cache} tc path =
        String.concat
          (map (fn trace => trace_line ("set_trace " ^ HolbuildToolchain.sml_string trace ^ " 0") ^ "\n")
               child_policy_traces) ^ (if use_module_cache then module_cache else "") ^ "\n" ^
+       (if pipelined then local_phase_writer else "") ^
        statement_error_line ^ missing_load_policy () ^
        (if timing_source_loads () then start_source_load_report_line else ""))
   end
@@ -1218,12 +1230,17 @@ fun withheld_outline stage =
 (* The build sets this from HOLBUILD_PROOF_THREADS or uses up to four of its jobs. *)
 val pipeline_proof_threads = ref 1
 
-fun phase_mark_expression name =
-  "(TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases " ^ name ^ "=\" ^ " ^
-  "LargeInt.toString (Time.toMilliseconds (Time.now ())) ^ \"\\n\"); TextIO.flushOut TextIO.stdErr)"
+val script_start_mark = "holscriptstart"
+val script_end_mark = "holscriptend"
+val export_end_mark = "holexportend"
 
-(* Bind no names and start a fresh log line even after unterminated script output. *)
-fun phase_mark_line name = "val _ = " ^ phase_mark_expression name ^ ";"
+fun phase_mark_expression copy_local name =
+  "(let val row = \"" ^ name ^ "=\" ^ LargeInt.toString (Time.toMilliseconds (Time.now ())); " ^
+  (if copy_local then "val _ = HolbuildAppendLocalPhase row; " else "") ^
+  "in TextIO.output (TextIO.stdErr, \"\\nholbuild hol-phases \" ^ row ^ \"\\n\"); " ^
+  "TextIO.flushOut TextIO.stdErr end)"
+
+fun phase_mark_line copy_local name = "val _ = " ^ phase_mark_expression copy_local name ^ ";"
 
 (* This stage file runs after the preload, including on checkpoint resume. *)
 val script_start_file = "holbuild-script-start.sml"
@@ -1311,12 +1328,12 @@ fun write_script_error_recorder stage_dir =
      "end;"]
   end
 
-fun write_theory_script_start scan edit_parents time_declarations record_script_error path source_file =
+fun write_theory_script_start pipelined scan edit_parents time_declarations record_script_error path source_file =
   (* QUse checks for parse errors after evaluating the translated declaration.
      A recovered proof can run indefinitely before that check. *)
   let
     val abort = if time_declarations then "(!HolbuildAbortDeclaration) (); " else ""
-    val failure_report = Option.map (fn path => edit_failure_parent_event path ^ "; " ^ phase_mark_expression "holscriptend") edit_parents
+    val failure_report = Option.map (fn path => edit_failure_parent_event path ^ "; " ^ phase_mark_expression pipelined script_end_mark) edit_parents
     val failure_event = if isSome edit_parents then edit_failure_event ^ "; " else ""
     val pending_failure = if isSome edit_parents then "(!HolbuildRuntime.on_edit_exception) e; " else ""
     val scan_interrupt =
@@ -1335,7 +1352,7 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
     val recorder = if record_script_error then write_script_error_recorder (Path.dir path) else []
   in
   write_text path (String.concatWith "\n" (
-    [phase_mark_line "holscriptstart",
+    [phase_mark_line pipelined script_start_mark,
      "val _ = HolbuildRuntime.on_edit_script_failure := (fn () => (" ^ getOpt (failure_report, "()") ^ "));",
      "val HolbuildQUseFailOnError = ref false;"] @
     ["val _ = Listener.remove_listener Theory.delta_hook \"holbuild verdict\";"] @
@@ -1378,7 +1395,7 @@ fun write_theory_script_start scan edit_parents time_declarations record_script_
 fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipelined, check_only,
                            verdict_ready, edit_parents, scan} =
   let
-    val script_end = phase_mark_line "holscriptend"
+    val script_end = phase_mark_line pipelined script_end_mark
     val finish_declarations = if_structure_has "HolbuildProbePoints" ["finish_declarations"]
       "val _ = HolbuildProbePoints.finish_declarations ();"
     fun finish_edit path =
@@ -1386,7 +1403,7 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
          "val _ = HolbuildProofRuntime.discard_edit_failure ();",
        with_structure_values "HolbuildProbePoints" ["finish_edit_declarations"]
          ("val _ = HolbuildProbePoints.finish_edit_declarations (" ^
-          edit_parent_writer path ^ ") (fn () => " ^ phase_mark_expression "holscriptend" ^ ");")
+          edit_parent_writer path ^ ") (fn () => " ^ phase_mark_expression pipelined script_end_mark ^ ");")
          ("let val _ = " ^ edit_parent_event path ^ ";\n" ^ script_end ^ "\n" ^
           finish_declarations ^ "\nin () end")]
     val barrier =
@@ -1406,12 +1423,12 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
                        "val _ = HolbuildProofRuntime.finish_scan ();"] else []) @
       barrier @
       (if check_only then [peak_rss] else
-      (if isSome edit_parents then [phase_mark_line "holexportstart"] else []) @
+      (if isSome edit_parents then [phase_mark_line false "holexportstart"] else []) @
       generated_metadata_report_lines {parents_report = parents_report,
                                        mldeps_report = mldeps_report} @
       ["val _ = " ^ export ^ ";"] @
       (if pipelined then
-         [phase_mark_line "holexportend",
+         [phase_mark_line true export_end_mark,
           "val _ = HolbuildDeferred.publish_outline {sig_path = " ^ HolbuildToolchain.sml_string sig_path ^
           ", outline_dir = " ^ HolbuildToolchain.sml_string (stage_outline_dir (Path.dir path)) ^ "};",
           "val _ = HolbuildDeferred.prove_all " ^ Int.toString (!pipeline_proof_threads) ^ ";",
@@ -1420,7 +1437,7 @@ fun write_theory_exporter {sig_path, path, parents_report, mldeps_report, pipeli
             HolbuildToolchain.sml_string (stage_finalized_marker (Path.dir path)) ^ " \"\";"]
        else
          ["val _ = HolbuildRuntime.normalize_theory_export " ^ HolbuildToolchain.sml_string sig_path ^ ";",
-          phase_mark_line "holexportend"]) @
+          phase_mark_line false export_end_mark]) @
       [peak_rss])
   in
     write_text path (String.concatWith "\n" lines ^ "\n")

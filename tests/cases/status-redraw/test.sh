@@ -43,6 +43,14 @@ cli_log=$tmpdir/cli.log
 tr '\r' '\n' < "$cli_log" > "$tmpdir/cli-lines.log"
 require_grep "holbuild done=0/1 running=1/1" "$tmpdir/cli-lines.log"
 
+late_attempt_log=$tmpdir/late-attempt.log
+(cd "$HOLBUILD_ROOT" && HOLBUILD_STATUS=1 TERM=xterm COLUMNS=120 \
+  "${HOLBUILD_POLY:-poly}" -q --error-exit --script "$SCRIPT_DIR/late-attempt.sml") > "$late_attempt_log"
+tr '\r' '\n' < "$late_attempt_log" | sed $'s/\033\[0K$//' > "$tmpdir/late-attempt-lines.log"
+require_grep 'running=2/2.* :: BTheory attempt 7, BTheory$' "$tmpdir/late-attempt-lines.log"
+tail -n 1 "$tmpdir/late-attempt-lines.log" > "$tmpdir/after-attempt.log"
+require_grep 'running=1/2.* :: BTheory$' "$tmpdir/after-attempt.log"
+
 long_project=$tmpdir/long-project
 long_name=LongStatusTargetNameThatShouldNotBeCutOffAtTheOldEightyColumnFallbackTheory
 long_script=${long_name%Theory}Script.sml

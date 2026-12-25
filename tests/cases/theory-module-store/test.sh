@@ -81,10 +81,10 @@ val store = Base.module_store (tc "h1");
 val _ = OS.FileSys.mkDir (Base.module_stores ());
 val _ = OS.FileSys.mkDir store;
 val _ = OS.FileSys.setTime (store, SOME Time.zeroTime);
-val _ = Base.write_child_policy_with {module_cache = false} (tc "h1") policy_file;
+val _ = Base.write_child_policy_with {module_cache = false, pipelined = false} (tc "h1") policy_file;
 val _ = check "a child without the module cache marked the store used"
           (OS.FileSys.modTime store = Time.zeroTime);
-val _ = Base.write_child_policy_with {module_cache = true} (tc "h1") policy_file;
+val _ = Base.write_child_policy_with {module_cache = true, pipelined = false} (tc "h1") policy_file;
 val _ = check "a child using the store left it looking unused"
           (Time.> (OS.FileSys.modTime store, Time.zeroTime));
 

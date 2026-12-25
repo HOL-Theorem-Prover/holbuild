@@ -8,6 +8,7 @@ local
   structure TheoryActions = HolbuildBuildExecTheoryActions
   structure LocalBuild = HolbuildBuildExecLocalBuild
   structure Schedule = HolbuildBuildSchedule
+  structure Progress = HolbuildBuildAttemptProgress
 in
 fun prepare_ahead_child tc root loads {stage, dir, share} =
   let
@@ -83,7 +84,7 @@ fun finish_ahead_child marker outcome parents {replace, released, joined, abando
      | _ => ())
 
 (* The local scheduler cancels the caller thread's children. *)
-fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in, arrived, check, observe_child}
+fun load_ahead_with_parent_wait parent_wait {tc, root, plan, base_context, view, dir, late, stand_in, arrived, check, observe_child}
                        (action : Base.theory_action) stage log_dir run =
   let
     val _ = (TheoryActions.prepare_theory_stage true false false tc root action; Base.remove_tree dir; Base.ensure_dir dir)
@@ -119,14 +120,17 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
       handle e as LocalBuild.AheadAbandoned _ => raise e
            | e => raise LocalBuild.AheadAbandoned ("cannot predict the load manifest of " ^ Base.logical_name parent ^ ": " ^
                                         General.exnMessage e)
-    fun arrive (parent, from) = deliver_ahead_parent marker from (OS.Path.file (stand_in parent))
+    fun arrive (parent, from) =
+      (deliver_ahead_parent marker from (OS.Path.file (stand_in parent));
+       parent_wait (Base.logical_name parent) false)
     val seen_waiting = ref ([] : string list)
     fun note_waiting parent =
       let val name = OS.Path.file (stand_in parent)
       in
         if List.exists (fn n => n = name) (!seen_waiting) orelse not (Checkpoints.file_exists (marker ("waiting-" ^ name))) then ()
         else (seen_waiting := name :: !seen_waiting;
-              LocalBuild.pipeline_trace ("ahead waiting: " ^ #logical action ^ " for " ^ Base.logical_name parent))
+              LocalBuild.pipeline_trace ("ahead waiting: " ^ #logical action ^ " for " ^ Base.logical_name parent);
+              parent_wait (Base.logical_name parent) true)
       end
     fun poll [] = check ()
       | poll pending =
@@ -171,7 +175,10 @@ fun load_ahead_locally {tc, root, plan, base_context, view, dir, late, stand_in,
     await_result ()
   end
 
-fun build_speculative {check, observe_child, current_log_dir, make_action} options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node =
+fun load_ahead_locally setup action stage log_dir run =
+  load_ahead_with_parent_wait (fn _ => fn _ => ()) setup action stage log_dir run
+
+fun build_speculative_observed progress {check, observe_child, current_log_dir, make_action} options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node =
   let
     val root = Base.project_artifact_root project
     val policy = LocalBuild.speculative_policy (TheoryActions.checkpoint_policy_for_node options project node)
@@ -186,34 +193,43 @@ fun build_speculative {check, observe_child, current_log_dir, make_action} optio
       if ProofSetup.proof_steps_enabled policy then source_text
       else LocalBuild.deferred_source (ProofSetup.has_suspension_pruning tc) source_text
              (ProofSetup.discover_theorem_boundaries_strict source source_text)
+    fun observe observation =
+      (observe_child observation; Option.app (fn progress => Progress.observe_child progress stage observation) progress)
+    fun publish_outline () = on_outline stage
     fun run () =
       let
+        fun run_child () =
+          LocalBuild.run_theory_action_checkpoints
+            {action = action, tc = tc, root = root, checkout = #root project, checkpoint_root = checkpoint_root,
+             base_context = base_context, cache_allowed = false,
+             speculative_log = SOME {log_dir = log_dir, time_steps = isSome current_log_dir, caller_cleans_stage = true},
+             sources = {original_source = source_text, script_source = deferred, completion_checkout = NONE},
+             checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action deferred}
+            {check_cancelled = check, inputs_stand = #inputs_stand TheoryActions.no_hooks,
+             retrying = #retrying TheoryActions.no_hooks, observe_child = observe,
+             observe_checked = NONE, on_verdict = NONE}
+            {resume = NONE, policy = policy, early_failure = NONE}
         val generated_metadata =
-          LocalBuild.with_outline_watch stage (fn () => on_outline stage)
-            (fn () =>
-                LocalBuild.run_theory_action_checkpoints
-                  {action = action, tc = tc, root = root, checkout = #root project, checkpoint_root = checkpoint_root,
-                   base_context = base_context, cache_allowed = false,
-                   speculative_log = SOME {log_dir = log_dir, time_steps = isSome current_log_dir},
-                   sources = {original_source = source_text, script_source = deferred, completion_checkout = NONE},
-                   checkpoints = LocalBuild.action_checkpoints tc policy checkpoint_root action deferred}
-                  {check_cancelled = check, inputs_stand = #inputs_stand TheoryActions.no_hooks,
-                   retrying = #retrying TheoryActions.no_hooks, observe_child = observe_child,
-                   observe_checked = NONE, on_verdict = NONE}
-                  {resume = NONE, policy = policy, early_failure = NONE})
+          case progress of
+              NONE => LocalBuild.with_outline_watch stage publish_outline run_child
+            | SOME _ => run_child ()
         val _ =
           if Checkpoints.path_exists (Base.stage_finalized_marker stage) then ()
           else raise Base.Error (Base.logical_name node ^ ": the pipelined build ended before its deferred proofs were finalized")
       in
         {stage_root = Checkpoints.stage_root_at root key, stage = stage, log_dir = log_dir,
-         generated_metadata = generated_metadata}
+         progress = progress, generated_metadata = generated_metadata}
       end
+    fun execute () = case ahead of NONE => run () | SOME start => start action stage log_dir run
   in
-    (case ahead of
-         NONE => run ()
-       | SOME start => start action stage log_dir run)
+    (case progress of
+         NONE => execute ()
+       | SOME _ => LocalBuild.with_outline_watch_poll progress stage publish_outline execute)
     handle e => (Base.remove_tree (Checkpoints.stage_root_at root key); raise e)
   end
+
+fun build_speculative setup options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node =
+  build_speculative_observed NONE setup options tc project base_context plan keys toolchain_key run_dir view name on_outline ahead node
 
 fun build_failure e =
   case e of
@@ -359,7 +375,10 @@ fun create_schedule is_settled dat_hash_cache status (options : ProofSetup.build
       handle _ => false
     fun emit effect =
       case effect of
-          Schedule.Discard ({stage_root, ...} : LocalBuild.speculative_result) => Base.remove_tree stage_root
+          Schedule.Discard {result = {stage_root, progress, ...} : LocalBuild.speculative_result, reason, ...} =>
+            (Option.app (fn p => Progress.finish p (Progress.Discarded reason)) progress;
+             Base.remove_tree stage_root)
+        | Schedule.CommitReady (_, {progress, ...}) => Option.app Progress.commit_ready progress
         | Schedule.Skip {id, cause} => HolbuildStatus.skip status (Base.status_identity (node id)) cause
         | Schedule.NeverPipeline id =>
             (outline_skips := Binaryset.add (!outline_skips, input_key id);
@@ -468,7 +487,7 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
           | Schedule.Gone reason => raise LocalBuild.AheadAbandoned reason
       end
 
-    fun load_ahead (run as {gen, ...}) outlines late =
+    fun load_ahead (run as {gen, ...}) progress outlines late =
       let
         val dir = OS.Path.concat (run_dir, "ahead-" ^ Int.toString gen)
         val parents = map (fn late as {parent, ...} : Schedule.late_parent => (node parent, late)) late
@@ -476,21 +495,27 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
         fun stand_in parent = LocalBuild.outline_path root dir (Base.load_stem parent)
         fun view stem = case late_node stem of SOME (parent, _) => SOME (stand_in parent) | NONE => outlines stem
         fun arrived_node parent = arrived run (#2 (valOf (late_node (Base.load_stem parent))))
-        val load =
-          load_ahead_locally
+        fun note_wait parent waiting = Option.app (fn p => Progress.parent_wait p parent waiting) progress
+        fun load action stage =
+          load_ahead_with_parent_wait note_wait
             {tc = tc, root = root, plan = plan, base_context = base_context, view = view, dir = dir,
-             late = map #1 parents, stand_in = stand_in, check = fn () => (), observe_child = fn _ => (),
-             arrived = arrived_node}
+             late = map #1 parents, stand_in = stand_in, check = fn () => (),
+             observe_child = fn observation => Option.app (fn p => Progress.observe_child p stage observation) progress,
+             arrived = arrived_node} action stage
       in {view = view, load = SOME load, clean = fn () => Base.remove_tree dir} end
 
     fun run_attempt (run as {id, gen}) view late =
       let
+        val progress =
+          if HolbuildStatus.show_build_attempts status then SOME (Progress.create status (Base.status_identity (node id)) gen)
+          else NONE
         val outlines = load_view view
         val {view, load, clean} =
-          if null late then {view = outlines, load = NONE, clean = fn () => ()} else load_ahead run outlines late
+          if null late then {view = outlines, load = NONE, clean = fn () => ()}
+          else load_ahead run progress outlines late
         fun build () =
           (if #use_cache options then LocalBuild.write_proof_runtime_module tc else ();
-          build_speculative {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE,
+          build_speculative_observed progress {check = fn () => (), observe_child = fn _ => (), current_log_dir = NONE,
                              make_action = TheoryActions.theory_action} options tc project
             base_context plan keys toolchain_key run_dir view (Int.toString gen) (publish_theory_outline run) load (node id))
         val outcome =
@@ -500,9 +525,19 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
              in Schedule.Succeeded {result = result, withheld_outline = Base.withheld_outline (#stage result)} end)
           handle LocalBuild.AheadAbandoned reason => Schedule.Abandoned reason
                | e => Schedule.Failed (build_error_message e)
+        fun report p accepted =
+          case (accepted, outcome) of
+              (_, Schedule.Succeeded _) => ()
+            | (_, Schedule.NotCold) => ()
+            | (false, _) => Progress.finish p (Progress.Discarded "attempt no longer needed")
+            | (true, Schedule.Failed error) => Progress.finish p (Progress.Failed (HolbuildStatus.failure_error error))
+            | (true, Schedule.Abandoned reason) => Progress.finish p (Progress.Abandoned reason)
       in
+        Option.app Progress.execution_finished progress;
         clean ();
-        update (fn () => Schedule.attempt_finished schedule run outcome)
+        update (fn () =>
+          let val accepted = Schedule.attempt_finished schedule run outcome
+          in Option.app (fn p => report p accepted) progress end)
       end
 
     fun check_gate id =
@@ -571,11 +606,21 @@ fun build_parallel build_one is_settled is_failed dat_hash_cache status (options
       case work of
           Schedule.Outline (run, view) => run_outline run view
         | Schedule.Attempt (run, view, late) => run_attempt run view late
-        | Schedule.Commit (id, result) =>
-            (* A pipelined commit saves no checkpoints. *)
-            build_node id
-              (fn () => (ignore (build_one (SOME result) (node id)); Base.remove_tree (#stage_root result);
-                         false))
+        | Schedule.Commit ({id, ...}, result) =>
+            let
+              val progress = #progress result
+              fun discard reason = Option.app (fn p => Progress.finish p (Progress.Discarded reason)) progress
+              fun commit () =
+                (Option.app Progress.commit_started progress;
+                 ignore (build_one (SOME result) (node id));
+                 discard "staged result was bypassed";
+                 Base.remove_tree (#stage_root result);
+                 false)
+                handle e => (discard "publication failed"; raise e)
+            in
+              (* A pipelined commit saves no checkpoints. *)
+              build_node id commit
+            end
         | Schedule.Build id =>
             build_node id
               (fn () =>

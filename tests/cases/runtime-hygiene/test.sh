@@ -25,6 +25,8 @@ val use = fn _ => raise Fail "shadowed use";
 val print = fn _ => raise Fail "shadowed print";
 val length = fn _ => 0;
 val size = 0;
+structure IO = struct end;
+structure OS = struct end;
 SML
 
 (cd "$project" && "$HOLBUILD_BIN" build HygieneTheory) > "$tmpdir/build.log" 2>&1

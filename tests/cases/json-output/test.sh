@@ -67,6 +67,8 @@ for event in started + finished:
         raise SystemExit(f'node event reported the wrong source path: {event!r}')
 if not any(e.get('event') == 'build_finished' and isinstance(e.get('elapsed_ms'), int) for e in events):
     raise SystemExit('missing build_finished elapsed event')
+if any(e["event"] == "build_attempt" for e in events):
+    raise SystemExit('a plain theory build reported a speculative attempt')
 if any('\\u0000' in line or '\x1b' in line or '\r' in line for line in lines):
     raise SystemExit('internal keys or status redraw escaped into json output')
 PY
