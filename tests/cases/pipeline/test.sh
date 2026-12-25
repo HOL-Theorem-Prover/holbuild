@@ -383,6 +383,65 @@ if [[ $status == 0 || $status == 124 ]]; then
 fi
 require_grep "outline-skip" "$tmpdir/unremembered.log"
 
+# A proof can use an axiom that HOL then drops at the export, with every
+# theorem proved from it, since the script redefined a constant it mentions.
+# A's outline can't show that a_false used one: A's deferred build fails, and
+# A builds again without a_false.  B's axiom is still there at the export, so
+# B stays pipelined, and check lists the axiom.
+new_project axiom
+cat > "$tmpdir/axiom/src/AScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib;
+val _ = new_theory "A";
+Definition a_flag_def:
+  a_flag = T
+End
+val a_axiom = new_axiom ("a_axiom", ``a_flag ==> F``);
+Theorem a_false:
+  F
+Proof
+  MP_TAC a_axiom >> REWRITE_TAC [a_flag_def]
+QED
+Definition a_flag_again_def:
+  a_flag = F
+End
+val _ = export_theory();
+SML
+cat > "$tmpdir/axiom/src/BScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib ATheory;
+val _ = new_theory "B";
+val _ = new_constant ("b_flag", ``:bool``);
+val b_axiom = new_axiom ("b_axiom", ``b_flag:bool``);
+Theorem b_thm:
+  b_flag /\ T
+Proof
+  CONJ_TAC >- ACCEPT_TAC b_axiom >> ACCEPT_TAC TRUTH
+QED
+val _ = export_theory();
+SML
+cat > "$tmpdir/axiom/src/CScript.sml" <<'SML'
+open HolKernel Parse boolLib bossLib BTheory;
+val _ = new_theory "C";
+val _ = export_theory();
+SML
+copy_project axiom axiom-steps
+require_dropped_axiom_theorem() {
+  local log=$tmpdir/$1.log
+  require_no_grep "a_false" "$tmpdir/$1/.holbuild/obj/src/ATheory.sig"
+  require_grep "pipeline: attempt failed: ATheory" "$log"
+  require_grep "deferred proof of a_false used an axiom that the theory no longer holds" "$log"
+  require_grep "pipeline: gate passed: BTheory" "$log"
+  require_same_as_unpipelined "$1" CTheory A B C
+}
+build_pipelined axiom CTheory || { tail -n 60 "$tmpdir/axiom.log" >&2; exit 1; }
+require_dropped_axiom_theorem axiom
+build_pipelined_steps axiom-steps CTheory
+UNPIPELINED_FLAGS="" require_dropped_axiom_theorem axiom-steps
+if (cd "$tmpdir/axiom" && "$HOLBUILD_BIN" check BTheory) > "$tmpdir/axiom-check.log" 2>&1; then
+  echo "expected check to report BTheory's axiom" >&2
+  exit 1
+fi
+require_grep "BTheory.b_axiom: axiom" "$tmpdir/axiom-check.log"
+
 # A deferred proof that never ends, though it ended in place: its tactic
 # waits while a reference the script sets after the theorem holds.  It is
 # stopped at the deferred-proof bound (lowered here), and A builds again

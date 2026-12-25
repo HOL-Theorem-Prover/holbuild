@@ -125,8 +125,27 @@ Proof
   ACCEPT_TAC TRUTH
 QED
 SML
+# X's proof uses an axiom that the export drops, with x_false, since the
+# script then redefines a constant it mentions.
+cat > "$project/src/XScript.sml" <<'SML'
+Theory X
+Ancestors bool
+
+Definition x_flag_def:
+  x_flag = T
+End
+val x_axiom = new_axiom ("x_axiom", ``x_flag ==> F``);
+Theorem x_false:
+  F
+Proof
+  MP_TAC x_axiom >> REWRITE_TAC [x_flag_def]
+QED
+Definition x_flag_again_def:
+  x_flag = F
+End
+SML
 # The build's target, which isn't pipelined: a target saves checkpoints.
-write_action_theorem "$project" Z 'B E F P Q R S' z_thm 'ACCEPT_TAC b_thm'
+write_action_theorem "$project" Z 'B E F P Q R S X' z_thm 'ACCEPT_TAC b_thm'
 
 declare -A worker_pid
 worker_start() {
@@ -159,11 +178,11 @@ outline_ac_of() { exec_action_cache_key "$(printf 'holbuild-outline-v1\n%s\n' "$
 
 start_remote_cache_server "$tmpdir/remote" "$tmpdir/server" "$tmpdir/control"
 exec_action_client action-spec --upload ZTheory > "$tmpdir/batch.txt"
-for theory in A B E F O P Q R S U Z; do
+for theory in A B E F O P Q R S U X Z; do
   declare "spec_$theory=$(action_field "$tmpdir/batch.txt" "pipe:${theory}Theory" 4)"
   declare "key_$theory=$(action_field "$tmpdir/batch.txt" "pipe:${theory}Theory" 2)"
 done
-for spec in "$spec_A" "$spec_B" "$spec_F" "$spec_O" "$spec_P" "$spec_Q" "$spec_R" "$spec_S"; do
+for spec in "$spec_A" "$spec_B" "$spec_F" "$spec_O" "$spec_P" "$spec_Q" "$spec_R" "$spec_S" "$spec_X"; do
   require_grep '^option pipeline=true$' "$tmpdir/remote/cas/$spec"
 done
 for spec in "$spec_E" "$spec_Z"; do
@@ -293,6 +312,9 @@ require_grep '^detail=pipelined attempt failed, built plain: .*deferred proofs d
 r_log=$(result_log_hash "$tmpdir/r.result")
 require_grep '^holbuild: pipeline: building plain: ' "$tmpdir/remote/cas/$r_log"
 require_grep 'deferred proofs depend on each other' "$tmpdir/remote/cas/$r_log"
+run_exec_action_in_worker_dir x "$spec_X" --pipeline
+expect x 0 "status=built"
+require_grep '^detail=pipelined attempt failed, built plain: .*used an axiom that the theory no longer holds' "$tmpdir/x.result"
 # S loads ahead, but U arrives as a final export, so S may retry in the
 # same action when its deferred proof times out.
 u_action="$tmpdir/remote/ac/$(exec_action_cache_key "$key_U")"

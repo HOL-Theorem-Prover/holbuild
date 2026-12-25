@@ -407,9 +407,19 @@ struct
         | SOME _ => prove_group prove_block item
     end
 
-  fun result k th =
-    let val tag = Thm.tag th
-    in (k, (Dep.transfer_thydepl (Tag.dep_of tag), #1 (Tag.dest_tag tag))) end
+  (* What the exported data records of TH, the proof of an item.  The export
+     drops a theorem proved from an axiom that is out of date by then, since
+     the script redefined a constant it mentions, but it saw only the stub,
+     which carries no axiom.  So this asks again, in the context the export
+     left: in the goal's the axiom is still up to date. *)
+  fun result ({k, name, ...} : item) th =
+    let
+      val tag = Thm.tag th
+      val (oracles, axioms) = Tag.dest_tag tag
+    in
+      if null axioms orelse Theory.uptodate_thm th then (k, (Dep.transfer_thydepl (Tag.dep_of tag), oracles))
+      else raise Fail ("the deferred proof of " ^ name ^ " used an axiom that the theory no longer holds")
+    end
 
   (* With proof steps on, the proof runtime runs each step on a thread of
      its own, which a pin would not reach, and keeps its state in globals.
@@ -431,27 +441,23 @@ struct
               NONE => th
             | SOME ty => raise Fail ("the proof wrote theory data of type " ^ ty)
         end
-      fun prove (item as {k, name, ctxt, goal, make, setup, group} : item) =
-        let
-          val th = (case group of
-                        NONE =>
-                          let
-                            val _ = Context.restore ctxt
-                            val initial = thydata_of types
-                          in
-                            Option.app (fn f => f ()) setup;
-                            checked goal initial (Tactical.prove_goal_in ctxt (goal, make ()))
-                          end
-                      | SOME _ => prove_group prove_block item)
-                   handle e => raise Fail ("deferred proof of " ^ name ^ " failed: " ^
-                                           (Feedback.exn_to_string e handle Interrupt => "interrupted"))
-        in
-          result k th
-        end
-      val results = map prove items
+      fun prove (item as {name, ctxt, goal, make, setup, group, ...} : item) =
+        (case group of
+             NONE =>
+               let
+                 val _ = Context.restore ctxt
+                 val initial = thydata_of types
+               in
+                 Option.app (fn f => f ()) setup;
+                 checked goal initial (Tactical.prove_goal_in ctxt (goal, make ()))
+               end
+           | SOME _ => prove_group prove_block item)
+        handle e => raise Fail ("deferred proof of " ^ name ^ " failed: " ^
+                                (Feedback.exn_to_string e handle Interrupt => "interrupted"))
+      val ths = map prove items
     in
       Context.restore after_export;
-      results
+      ListPair.map (fn (item, th) => result item th) (items, ths)
     end
 
   fun describe_delta delta =
@@ -518,9 +524,9 @@ struct
         locked (fn () => case !items of
                              item :: rest => (items := rest; SOME item)
                            | [] => NONE)
-      fun prove (item as {k, ...} : item) =
+      fun prove item =
         timed item (fn () =>
-          let val r = result k (prove_one types item)
+          let val r = result item (prove_one types item)
           in locked (fn () => results := r :: !results) end)
       fun failure name msg = Fail ("deferred proof of " ^ name ^ " failed: " ^ msg)
       fun run item =
