@@ -1630,16 +1630,18 @@ fun upload_entry_blobs remote already_served manifest =
          | e => raise action_failed PublishFailure ("could not publish the entry: " ^ General.exnMessage e)
   end
 
-fun publish_action_entry remote root (spec : action_spec) =
+fun publish_action_entry {rebuilt} remote root (spec : action_spec) =
   let
     val key = #input_key spec
     val manifest = local_entry_manifest key
     val resident = HolbuildRemoteCache.get_action remote key
     fun matches text = Cache.cache_manifest_outputs_equal key text manifest handle _ => false
-    val same_outputs = Option.getOpt (Option.map matches resident, false)
+    (* Publish rebuilt blobs even if the cache still serves the same outputs
+       from disk: the shared backing store may have lost them. *)
+    val reuse_outputs = not rebuilt andalso Option.getOpt (Option.map matches resident, false)
     val uploaded =
       upload_entry_blobs remote
-        (fn hash => same_outputs andalso HolbuildRemoteCache.has_blob remote hash andalso
+        (fn hash => reuse_outputs andalso HolbuildRemoteCache.has_blob remote hash andalso
                     HolbuildRemoteCache.blob_confirmed_by_get remote hash) manifest
     (* Another worker may publish while the CAS transfers are in flight. *)
     val resident =
@@ -1696,10 +1698,10 @@ fun publish_action_entry remote root (spec : action_spec) =
 (* Step 6: publish the entry, then check that the remote holds an entry for
    the action with this build's outputs and a timeout contract at least as
    strict as the spec's. *)
-fun check_remote_publication remote root (spec : action_spec) =
+fun check_remote_publication mode remote root (spec : action_spec) =
   let
     val key = #input_key spec
-    val (mine, remote_manifest) = publish_action_entry remote root spec
+    val (mine, remote_manifest) = publish_action_entry mode remote root spec
     fun fail msg = raise ActionFailed (PublishFailure, msg)
     fun verify revalidate observed =
       case observed of

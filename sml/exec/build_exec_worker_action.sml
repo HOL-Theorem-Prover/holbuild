@@ -1560,7 +1560,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
            install_light spec tc cutoff;
            if #check_only spec then cached_result ()
            else if restored_again () then
-             (phase "check" (fn () => phase "publish" (fn () => Inputs.check_remote_publication remote root spec));
+             (phase "check" (fn () => phase "publish" (fn () =>
+                Inputs.check_remote_publication {rebuilt = false} remote root spec));
               cached_result ())
            else build spec tc forced cutoff NONE false)
         else if pipelined then
@@ -2511,7 +2512,8 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                   raise Inputs.ActionFailed (log_failure_kind (), "could not upload the required build log"))
                else ());
               check_cancelled ();
-              phase "publish" (fn () => (!publish_edit_spec (); Inputs.check_remote_publication remote root spec));
+              phase "publish" (fn () =>
+                (!publish_edit_spec (); Inputs.check_remote_publication {rebuilt = true} remote root spec));
               if #probe_points spec then outputs := SOME (Run.output_identities root spec) else ();
               Option.app (fn {pair_key, ...} => Run.publish_early_cutoff remote pair_key (#input_key spec)) cutoff));
            set_write_modules ());

@@ -353,11 +353,36 @@ expect again 0 "status=cached"
 entry_blobs=$(sed -n 's/^blob [^ ]* \([0-9a-f]\{64\}\)$/\1/p' "$remote_root/ac/$ac_a")
 [[ -n "$entry_blobs" ]]
 for hash in $entry_blobs; do
-  if grep -Fqx "PUT /cas/$hash" "$request_log"; then
-    echo "a cached action re-uploaded its output $hash" >&2
+  if grep -Fqx -e "HEAD /cas/$hash" -e "PUT /cas/$hash" "$request_log"; then
+    echo "a cached action probed or re-uploaded its output $hash" >&2
     exit 1
   fi
 done
+
+# The host still serves a blob that expired at the origin. A rebuild of
+# the same outputs has to put it back before reporting success.
+exec_action_client action-spec --upload --all-checkpoints --force=theory ATheory > "$tmpdir/batch-force-a.txt"
+spec_forced_a=$(action_field "$tmpdir/batch-force-a.txt" worker:ATheory 4)
+[[ "$(action_field "$tmpdir/batch-force-a.txt" worker:ATheory 2)" == "$key_a" ]]
+sig_a=$(awk '$1 == "blob" && $2 == "sig" { print $3 }' "$remote_root/ac/$ac_a")
+cp "$remote_root/ac/$ac_a" "$tmpdir/before-force-a"
+mv "$remote_root/cas/$sig_a" "$control/cas-cached-$sig_a"
+curl -fsS "$remote_url/cas/$sig_a" > "$tmpdir/host-sig-a"
+# During an origin error the host can still answer HEAD and GET from disk.
+echo 200 > "$control/cas-head-status-$sig_a"
+echo 503 > "$control/cas-put-status-$sig_a"
+HOLBUILD_TEST_CACHE_RETRY_DELAYS= worker forced-a-failed "$spec_forced_a"
+expect forced-a-failed 3 "status=failed" "failure=unavailable"
+[[ ! -e "$remote_root/cas/$sig_a" ]]
+rm "$control/cas-head-status-$sig_a" "$control/cas-put-status-$sig_a"
+: > "$request_log"
+worker forced-a "$spec_forced_a"
+expect forced-a 0 "status=built"
+cmp "$built_worker/actions/$key_a/manifest" "$tmpdir/worker-forced-a/actions/$key_a/manifest"
+cmp "$tmpdir/before-force-a" "$remote_root/ac/$ac_a"
+require_grep "^PUT /cas/$sig_a$" "$request_log"
+cmp "$tmpdir/host-sig-a" "$remote_root/cas/$sig_a"
+rm "$control/cas-cached-$sig_a"
 
 # A truncated remote header is an input miss for its children. The owner
 # rebuilds and replaces the bad entry so a second worker gets a cache hit.
