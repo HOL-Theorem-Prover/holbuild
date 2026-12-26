@@ -1068,6 +1068,12 @@ def continuation(index_text):
     return [family / line.split()[1] for line in rows if line.startswith("state ")], [
         line.split()[-1] for line in rows if line.startswith("module ")]
 
+def replace_continuation_state(index: Path, generation: Path, old_sha: str, new_sha: str) -> None:
+    generation.write_text(generation.read_text().replace(f"state {old_sha}\n", f"state {new_sha}\n"))
+    rows = index.read_text().splitlines(keepends=True)
+    index.write_text("".join(row.replace(old_sha, new_sha) if row.startswith("failed-step ") else row
+                             for row in rows))
+
 previous_sha = None
 for steps, failing in (('FAIL_TAC "seed"', True),
                        ('TRY (FAIL_TAC "one") >> FAIL_TAC "first edit"', True),
@@ -1156,7 +1162,7 @@ for steps, failing in (('FAIL_TAC "seed"', True),
         legacy_sha = hashlib.sha256(legacy.read_bytes()).hexdigest()
         legacy_leaf = generation.parent / legacy_sha
         legacy.rename(legacy_leaf)
-        generation.write_text(generation.read_text().replace(f"state {child.name}\n", f"state {legacy_sha}\n"))
+        replace_continuation_state(index, generation, child.name, legacy_sha)
         heap_binding.unlink()
 
         failed_index = index.read_bytes()
@@ -1203,10 +1209,11 @@ for steps, failing in (('FAIL_TAC "seed"', True),
         legacy_generation = generation.read_text()
         try:
             damaged_root.write_bytes(b"truncated installed checkpoint")
-            generation.write_text(legacy_generation.replace(f"state {chain[-1].name}\n", f"state {damaged_root.name}\n"))
+            replace_continuation_state(index, generation, chain[-1].name, damaged_root.name)
             check_repair("simp[] (* repair with a damaged installed ancestor *)")
         finally:
             generation.write_text(legacy_generation)
+            index.write_bytes(failed_index)
             damaged_root.unlink()
 
     if "second edit" in steps or not failing:
