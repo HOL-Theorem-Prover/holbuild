@@ -209,6 +209,21 @@ def parents():
     p.same({TOP: script("Top"), SIDE: script("Side")})
 
 
+def pipelined_targets():
+    """Which theories may be pipelined goes by what the command or the manifest names."""
+    for name, files, targets, named, flags in (
+            ("unnamed", {"holproject.toml": manifest}, (), set(), ()),
+            ("scan", {"holproject.toml": manifest}, (), set(), ("--scan-failures", "5")),
+            ("roots", {}, (), {"TopTheory", "SideTheory"}, ()),
+            ("target", {"holproject.toml": manifest}, ("TopTheory",), {"TopTheory"}, ())):
+        p = Project("pipelined-" + name, files, targets, flags=flags).start()
+        p.same({TOP: script("Top", ["Middle", "Left"])})
+        rows = {row["id"]: row for row in p.plan["nodes"]}
+        for theory in ("LeftTheory", "MiddleTheory", "TopTheory"):
+            assert rows[theory]["pipeline"] == (theory not in named and not flags), (name, theory)
+            assert rows[theory]["target"] == (not named or theory in named), (name, theory)
+
+
 def libraries():
     p = Project("libraries").start()
     p.same({TOP: script("Top", ["Middle"], ["Tool"])})
@@ -595,7 +610,7 @@ def random_edits(seed):
     return check
 
 
-CASES = [parents, libraries, unplanned, unmarked, unplanned_link, unplanned_unreadable, unplanned_artifacts,
+CASES = [parents, pipelined_targets, libraries, unplanned, unmarked, unplanned_link, unplanned_unreadable, unplanned_artifacts,
          readable_edits, no_plan, dropped_input, dropped_alias, listed_files, generated_source, script_signature, source_dir,
          split_library, undecodable_path, selected_run, targets, git_dependency, overridden_dependency, aliased_source,
          older_plan, generated_inputs, unread_generator, usage,

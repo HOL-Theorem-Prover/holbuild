@@ -255,6 +255,12 @@ struct
       fn ({key, input_key, self_input_key, ...} : Records.source, {lines, timeouts, libraries, edges} : closure) => fn node =>
         let
           val policy = policy_of node
+          (* A build that names nothing starts its own targets early too, though they save checkpoints when run plainly.
+             A run can't do that with a failure scan. *)
+          val early_policy =
+            if LocalBuild.pipelinable options project plan node andalso not (isSome (Proof.scan_failures policy))
+            then Proof.without_checkpoint_target policy
+            else policy
           val preloads = Proof.preload_order_lines plan node
           val deps_key = digest lines preloads
         in
@@ -264,7 +270,7 @@ struct
            preloads = preloads, libraries = map #1 libraries, run_contract = Descriptor.run_contract policy,
            target = Binaryset.member (targets, key), edges = edges,
            pipeline = pipeline andalso not (isSome (Base.cache_only_restriction node)) andalso
-             LocalBuild.pipelinable_machine_theory policy plan node,
+             LocalBuild.pipelinable_machine_theory early_policy plan node,
            proof_timeout = Proof.tactic_timeout policy, require_trace = Proof.trknl_enabled policy,
            extra_outputs = map relative (Base.source_extra_output_declarations plan node)}
         end

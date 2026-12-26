@@ -121,8 +121,6 @@ local
         else ()
       val _ =
         if not (!failed_prefix_only) then ()
-        else if not (isSome (!session_checkpoints)) then
-          raise Options.Error "--failed-prefix-only requires --session-checkpoints"
         else if !checkpoint_target orelse List.exists (fn flag =>
           flag = "--probes-may-follow" orelse flag = "--skip-checkpoints" orelse flag = "--no-checkpoint-saves" orelse
           flag = "--scan-failures") flags
