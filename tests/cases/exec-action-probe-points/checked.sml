@@ -204,7 +204,7 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
              deps_output_key = deps_output_key, heap_key = heap_key,
              declaration_ends = declaration_ends source, requested_timeouts = saved_timeouts,
              theorem_checkpoints = theorem_checkpoints, parents_match = fn parents => parents = [parent]}
-            {resume = SOME o #resume, replay = fn () => NONE}
+            {resume = SOME o SOME o #resume, replay = fn () => NONE}
         fun check_unreadable_header legacy_slot =
           let
             val state = Actions.store_path store family sha
