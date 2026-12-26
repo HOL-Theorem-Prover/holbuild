@@ -300,6 +300,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.object_path()
         if path is None:
             return
+        if control is not None and self.path.startswith("/cas/") and not path.is_file():
+            # A nonempty marker carries the host's copy. Empty markers affect only HEAD.
+            cached = control / f"cas-cached-{path.name}"
+            if cached.is_file() and cached.stat().st_size > 0:
+                path = cached
         if not path.is_file():
             self.send_response(404)
             self.end_headers()
