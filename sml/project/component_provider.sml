@@ -178,12 +178,16 @@ fun ensure_extra_input ({preparation, ...} : analysis_state)
     HolbuildPackagePrepare.ensure_outputs preparation (#package source) matches
   end
 
-fun source_hash (state as {hashes, ...} : analysis_state) source =
+fun source_hash (state as {hashes, preparation, ...} : analysis_state) source =
   let
-    val _ = ensure_output state source (#relative_path source)
     val key = analysis_key source
+    val known = lookup key (!hashes)
+    val _ =
+      if Option.isSome known andalso not (HolbuildGenerators.may_run ()) then
+        HolbuildPackagePrepare.recheck_output preparation (#package source) (#relative_path source)
+      else ensure_output state source (#relative_path source)
   in
-    case lookup key (!hashes) of
+    case known of
         SOME value => value
       | NONE =>
           let

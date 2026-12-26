@@ -7,6 +7,7 @@ structure HolbuildGenerators : sig
   val initialize: unit -> unit
   val may_run: unit -> bool
   val run_selected: HolbuildProject.package -> string list -> int
+  val require_recorded_outputs: HolbuildProject.package -> string list -> unit
   val settled_files:
      {marked: bool} ->
        (string -> HolbuildStatCache.ident -> string option) ->
@@ -138,15 +139,18 @@ fun metadata_text package generator key =
 
 fun line_present line lines = List.exists (fn existing => existing = line) lines
 
-fun metadata_lines_up_to_date hash_of package generator key lines =
+fun mismatched_output hash_of package generator lines =
   let
     val root = HolbuildProject.package_root package
     fun output_matches rel = line_present (output_line_with hash_of root rel) lines handle Error _ => false
   in
-    line_present "holbuild-generate-result-v1" lines andalso
-    line_present ("input_key=" ^ key) lines andalso
-    List.all output_matches (HolbuildProject.generator_outputs generator)
+    List.find (not o output_matches) (HolbuildProject.generator_outputs generator)
   end
+
+fun metadata_lines_up_to_date hash_of package generator key lines =
+  line_present "holbuild-generate-result-v1" lines andalso
+  line_present ("input_key=" ^ key) lines andalso
+  not (Option.isSome (mismatched_output hash_of package generator lines))
 
 fun metadata_up_to_date package generator key =
   let val path = metadata_path package generator
@@ -376,6 +380,24 @@ fun run_selected package requested =
       in
         #2 (List.foldl run ([], 0) ordered)
       end
+  end
+
+(* Fails if an output of these generators, or of ones they depend on, isn't the one in
+   their records. Their inputs may have changed. *)
+fun require_recorded_outputs package requested =
+  let
+    val generators = HolbuildProject.package_generators package
+    val selected = selected_generator_names generators requested
+    fun check generator =
+      case mismatched_output file_hash package generator
+             (read_lines (metadata_path package generator) handle _ => []) of
+          NONE => ()
+        | SOME output =>
+            die ("generated output " ^ output ^ " of package " ^
+                 HolbuildProject.package_name package ^ " changed while holbuild was running")
+  in
+    List.app check
+      (List.filter (fn generator => member (HolbuildProject.generator_name generator) selected) generators)
   end
 
 fun settled_files {marked} cached_hash package =

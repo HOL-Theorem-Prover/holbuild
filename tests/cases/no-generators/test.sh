@@ -20,13 +20,29 @@ cat >> holproject.toml <<'TOML'
 [[generate]]
 name = "make-g"
 command = ["sh", "-c", "echo ran >> data/runs; cp data/g.txt src/GScript.sml"]
+deps = ["make-child"]
 inputs = ["data/g.txt"]
 outputs = ["src/GScript.sml"]
+
+[[generate]]
+name = "make-child"
+command = ["cp", "data/child.txt", "src/ChildScript.sml"]
+inputs = ["data/child.txt"]
+outputs = ["src/ChildScript.sml"]
+
+[[generate]]
+name = "make-lib"
+command = ["cp", "data/lib.txt", "src/GLib.sml"]
+inputs = ["data/lib.txt"]
+outputs = ["src/GLib.sml"]
 TOML
 write_action_theorem "$PWD" G bool g_thm 'ACCEPT_TAC TRUTH'
 mv src/GScript.sml data/g.txt
 write_action_theorem "$PWD" Early bool early_thm 'ACCEPT_TAC TRUTH'
 write_action_theorem "$PWD" Child "Early G" child_thm 'ACCEPT_TAC TRUTH'
+sed 's/^Ancestors.*/&\nLibs GLib/' src/ChildScript.sml > data/child.txt
+rm src/ChildScript.sml
+echo 'structure GLib = struct val g = 1 end' > data/lib.txt
 printf 'val _ = print "ran";\n' > run.sml
 
 runs() { if [[ -e data/runs ]]; then wc -l < data/runs | tr -d ' '; else echo 0; fi; }
@@ -39,7 +55,7 @@ refused() {
   HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" "$@" > "$tmp/out" 2> "$tmp/err" || rc=$?
   cat "$tmp/out" "$tmp/err" > "$tmp/refused"
   [[ $rc == 4 ]] || { echo "$* exited $rc, not 4" >&2; cat "$tmp/refused" >&2; exit 1; }
-  require_grep "generator make-g of package no-generators can't run here" "$tmp/refused"
+  require_grep "generator make-[a-z]* of package no-generators can't run here" "$tmp/refused"
   require_grep "$reason" "$tmp/refused"
   [[ $(runs) == "$before" ]] || { echo "$* ran the generator" >&2; exit 1; }
 }
@@ -61,15 +77,16 @@ every_command_refused() {
   refused "$reason" run-script --cache-dir "$HOLBUILD_CACHE" --context GTheory --script run.sml --streams --event-fd 1
 }
 
-# passes_late CHANGE FIRST PATTERN FILE REPLY COMMAND...: COMMAND, sent FIRST, passes though
-# CHANGE comes when FILE has PATTERN and it waits for REPLY, whose KEY is the one it asked about.
-passes_late() {
-  local change=$1 first=$2 pattern=$3 file=$4 reply=$5 job
-  rm -f "$tmp/out" .holbuild/obj/src/EarlyTheory.dat
-  cp data/g.txt "$tmp/g.txt"
+# late CHANGE FIRST PATTERN FILE REPLY COMMAND...: the exit status of COMMAND, sent FIRST, when
+# CHANGE comes once FILE has PATTERN and it waits for REPLY, whose KEY is the one it asked about.
+late() {
+  local change=$1 first=$2 pattern=$3 file=$4 reply=$5 job rc=0
+  rm -rf "$tmp/out" "$tmp/timing" "$tmp/kept" .holbuild/obj/src/EarlyTheory.dat
+  mkdir "$tmp/kept"
+  cp -r data src "$tmp/kept"
   mkfifo "$tmp/control"
-  HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" "${@:6}" --event-fd 1 --control-fd 0 \
-    < "$tmp/control" > "$tmp/out" 2> "$tmp/err" &
+  HOLBUILD_TIMING_LOG=$tmp/timing HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" "${@:6}" \
+    --event-fd 1 --control-fd 0 < "$tmp/control" > "$tmp/out" 2> "$tmp/err" &
   job=$!
   exec 3> "$tmp/control"
   printf '%s' "$first" >&3
@@ -80,9 +97,28 @@ passes_late() {
   eval "$change"
   printf '%s\n' "${reply/KEY/$(sed -n 's/.*"key":"\([^"]*\)".*/\1/p' "$tmp/out")}" >&3
   exec 3>&-
-  wait "$job" || { echo "$6 failed after '$change'" >&2; cat "$tmp/out" "$tmp/err" >&2; exit 1; }
+  wait "$job" || rc=$?
   rm "$tmp/control"
-  cp "$tmp/g.txt" data/g.txt
+  cp -r "$tmp/kept/." .
+  return "$rc"
+}
+
+late_script() {
+  late "$1" "" '"key"' "$tmp/out" '{"type":"run_ready","key":"KEY","found":false}' \
+    run-script --cache-dir "$HOLBUILD_CACHE" --context GTheory --script run.sml --streams
+}
+
+late_parent() {
+  late "$1" "" early_thm .holbuild/obj/src/EarlyTheory.dat "$final" \
+    run-theory --cache-dir "$HOLBUILD_CACHE" --target ChildTheory --input-key "$child" \
+    --force=theory --late-parent GTheory
+}
+
+late_parent_with_outline() {
+  late "$1" "{\"type\":\"parent_outline\",\"input_key\":\"$key\",\"outline_key\":\"$outline\"}"$'\n' \
+    deps_loaded "$tmp/out" "$final" \
+    run-theory --cache-dir "$HOLBUILD_CACHE" --target ChildTheory --input-key "$child" \
+    --skip-checkpoints --late-parent GTheory
 }
 
 stale="missing or out of date"
@@ -99,7 +135,8 @@ HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" check --json GTheory > "$tmp/check.json
 [[ $(runs) == 1 ]]
 key=$(plan_input_key "$tmp/plan" GTheory)
 
-# A run settles each generator once: a later change of its input doesn't stop it.
+# Once a run has planned, a changed input doesn't stop it. A changed output does, and nothing
+# is published. Both also hold for a plan from the plan record.
 "$HOLBUILD_BIN" build --dry-run ChildTheory > "$tmp/plan"
 child=$(plan_input_key "$tmp/plan" ChildTheory)
 rm "$HOLBUILD_CACHE/actions/$key/manifest"
@@ -107,18 +144,32 @@ rm "$HOLBUILD_CACHE/actions/$key/manifest"
   --skip-checkpoints --event-fd 1 --control-fd 0 < /dev/null > "$tmp/out"
 outline=$(sed -n 's/.*"outline_key":"\([^"]*\)".*/\1/p' "$tmp/out")
 final="{\"type\":\"parent_final\",\"input_key\":\"$key\"}"
-for change in "echo >> data/g.txt" "rm data/g.txt"; do
-  passes_late "$change" "" '"key"' "$tmp/out" '{"type":"run_ready","key":"KEY","found":false}' \
-    run-script --cache-dir "$HOLBUILD_CACHE" --context GTheory --script run.sml --streams
-  passes_late "$change" "" early_thm .holbuild/obj/src/EarlyTheory.dat "$final" \
-    run-theory --cache-dir "$HOLBUILD_CACHE" --target ChildTheory --input-key "$child" \
-    --force=theory --late-parent GTheory
-  rm "$HOLBUILD_CACHE/actions/$child/manifest"
-  passes_late "$change" "{\"type\":\"parent_outline\",\"input_key\":\"$key\",\"outline_key\":\"$outline\"}"$'\n' \
-    deps_loaded "$tmp/out" "$final" \
-    run-theory --cache-dir "$HOLBUILD_CACHE" --target ChildTheory --input-key "$child" \
-    --skip-checkpoints --late-parent GTheory
+manifest=$HOLBUILD_CACHE/actions/$child/manifest
+for HOLBUILD_PLAN_RECORD in off on; do
+  export HOLBUILD_PLAN_RECORD
+  HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" build --dry-run GTheory > "$tmp/plan"
+  HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" build --dry-run ChildTheory > "$tmp/plan"
+  for run in late_script late_parent late_parent_with_outline; do
+    for change in "echo >> data/g.txt" "rm data/g.txt"; do
+      rm -f "$manifest"
+      "$run" "$change" ||
+        { echo "$run failed after '$change'" >&2; cat "$tmp/out" "$tmp/err" >&2; exit 1; }
+    done
+    if [[ $HOLBUILD_PLAN_RECORD == on ]]; then
+      require_no_grep 'name=build.plan' "$tmp/timing"
+    else
+      require_grep 'name=build.plan' "$tmp/timing"
+    fi
+  done
+  for change in "sed -i.old s/child_thm/other_thm/ src/ChildScript.sml" "rm src/ChildScript.sml" \
+                "echo >> src/GLib.sml"; do
+    rm -f "$manifest"
+    ! late_parent "$change" || { echo "passed after '$change'" >&2; exit 1; }
+    require_grep "changed while holbuild was running" "$tmp/out"
+    require_no_file "$manifest"
+  done
 done
+unset HOLBUILD_PLAN_RECORD
 [[ $(runs) == 1 ]]
 
 printf '\n' >> data/g.txt

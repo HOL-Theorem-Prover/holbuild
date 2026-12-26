@@ -841,6 +841,12 @@ fun files_sha256_in_parallel root files =
       end
   in parallel_batches 8 hash_chunk files end
 
+(* With no generator allowed to run, a generated source that changed ends the build. *)
+fun without_digest none e =
+  case e of
+      HolbuildPackagePrepare.Error _ => if HolbuildGenerators.may_run () then none else raise e
+    | _ => none
+
 fun output_digests project toolchain_key plan nodes =
   let
     val parts =
@@ -852,7 +858,7 @@ fun output_digests project toolchain_key plan nodes =
               then SOME (node, lines, files)
               else NONE
             end
-            handle _ => NONE)
+            handle e => without_digest NONE e)
         nodes
     (* Use the .dat digest HOL records in its children. *)
     fun is_dat (role, _, _) = role = "dat" orelse role = "remapped dat"
@@ -880,7 +886,7 @@ fun output_digests project toolchain_key plan nodes =
   in
     digest parts hashes
   end
-  handle _ => []
+  handle e => without_digest [] e
 
 fun remember_output_digests project toolchain_key plan nodes =
   let val digests = output_digests project toolchain_key plan nodes

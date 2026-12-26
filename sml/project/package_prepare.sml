@@ -10,6 +10,7 @@ structure HolbuildPackagePrepare : sig
   val graph: t -> HolbuildProjectGraph.t
   val generator_runs: t -> int
   val prepare: (int -> unit) -> HolbuildProjectGraph.t -> t
+  val recheck_output: t -> string -> string -> unit
   val requires_live_preparation: t -> bool
 end =
 struct
@@ -21,7 +22,6 @@ type t =
   {graph : HolbuildProjectGraph.t,
    record_generator_runs : int -> unit,
    generator_runs : int ref,
-   settled : (string * string) list ref,
    prepared_packages : string list,
    generator_packages : string list,
    expected_outputs : (string * string) list,
@@ -56,7 +56,6 @@ fun prepare record_generator_runs graph : t =
     {graph = graph,
      record_generator_runs = record_generator_runs,
      generator_runs = ref 0,
-     settled = ref [],
      prepared_packages = rev prepared,
      generator_packages = rev generator_packages,
      expected_outputs = rev outputs,
@@ -75,33 +74,36 @@ fun package_named graph name =
   List.find (fn package => HolbuildProject.package_name package = name)
     (HolbuildProjectGraph.packages graph)
 
-(* Run generators owning any output selected by the caller. When none may run, one
-   that was current stays so: this build can't refresh it if an input changes. *)
-fun ensure_outputs ({graph, record_generator_runs, generator_runs, settled, ...} : t) package_name matches =
+fun owners package matches =
+  map HolbuildProject.generator_name
+    (List.filter (fn generator => List.exists matches (HolbuildProject.generator_outputs generator))
+      (HolbuildProject.package_generators package))
+
+(* Run generators owning any output selected by the caller. *)
+fun ensure_outputs ({graph, record_generator_runs, generator_runs, ...} : t) package_name matches =
   case package_named graph package_name of
       NONE => ()
     | SOME package =>
         let
-          fun due generator =
-            List.exists matches (HolbuildProject.generator_outputs generator) andalso
-            not (List.exists
-              (fn known => known = (package_name, HolbuildProject.generator_name generator)) (!settled))
-          val selected =
-            map HolbuildProject.generator_name
-              (List.filter due (HolbuildProject.package_generators package))
           val runs =
-            HolbuildGenerators.run_selected package selected
+            HolbuildGenerators.run_selected package (owners package matches)
             handle HolbuildGenerators.Error msg => raise Error msg
                  | HolbuildGenerators.ErrorWithDebugArtifacts (msg, artifacts) =>
                      raise ErrorWithDebugArtifacts (msg, artifacts)
-          val _ =
-            if null selected orelse HolbuildGenerators.may_run () then ()
-            else settled := map (fn name => (package_name, name)) selected @ !settled
         in
           if runs > 0 then (generator_runs := !generator_runs + runs; record_generator_runs runs) else ()
         end
 
 fun ensure_output preparation package_name relative_path =
   ensure_outputs preparation package_name (fn output => output = relative_path)
+
+(* For a source that planning has read, when no generator may run. *)
+fun recheck_output ({graph, ...} : t) package_name relative_path =
+  case package_named graph package_name of
+      NONE => ()
+    | SOME package =>
+        HolbuildGenerators.require_recorded_outputs package
+          (owners package (fn output => output = relative_path))
+        handle HolbuildGenerators.Error msg => raise Error msg
 
 end
