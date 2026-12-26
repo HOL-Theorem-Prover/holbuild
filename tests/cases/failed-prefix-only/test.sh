@@ -243,6 +243,14 @@ for mode in (full, full_with_descriptor):
         assert ("outline_ready" in [json.loads(line)["type"] for line in out.splitlines()]) == bool(only), out
 
 
+# Without a directory, a failed proof's state stays in the project.
+for _ in range(2):
+    source.write_text(script(FAILS))
+    out = holbuild("run-theory", "--holdir", holdir, "--event-fd", "1", "--failed-prefix-only",
+                   *full(*planned("TargetTheory")), expected=1)
+resumed({event["type"]: event for event in map(json.loads, out.splitlines())}, "failed_prefix")
+
+
 # A run asked to save something else, or nothing, is refused.
 target = full(*planned("TargetTheory"))
 directory = ["--session-checkpoints", str(session)]
