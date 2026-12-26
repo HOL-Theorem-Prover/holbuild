@@ -254,6 +254,24 @@ for text, flags in ((edited, session.edit_flags()), (session.checked, ["--prepar
     assert not ran.exists() and stored(session) == before, event
     changing_input.write_text("")
 
+# An input where holbuild writes its own settings is refused, not overwritten once the plan is confirmed.
+config = Path("holproject.toml")
+declared = config.read_text()
+settings = Path("src/.holbuild/probe-points")
+settings.parent.mkdir()
+settings.write_text("declared")
+config.write_text(declared.replace('"src/holbuild-gate.release"', f'"src/holbuild-gate.release", "{settings}"'))
+script.write_text(original)
+session.run("run-theory", "--event-fd", "1", "--holdir", project.holdir, "--target", "StepsTheory", "--input-key",
+            session.plan()[0]["input_key"], "--session-checkpoints", str(session.states))
+before = stored(session)
+run = EarlyRun(session, edited)
+run.ready(session.plan()[0]["descriptor"])
+event, = run.finish(3)
+assert (event["type"], event["reason"]) == ("incremental_fallback", "invalid_descriptor"), event
+assert not ran.exists() and stored(session) == before, event
+config.write_text(declared)
+
 # Killing only holbuild ends the waiting HOL too, which holds the other end of these pipes.
 script.write_text(original)
 run = EarlyRun(session, edited)

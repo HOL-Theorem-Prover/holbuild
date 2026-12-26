@@ -1973,17 +1973,18 @@ fun prepare direct_resume
             boundaries = boundaries, termination_diagnostics = termination_diagnostics,
             probe_attempt = probe_attempt, lease = getOpt (OS.Process.getEnv probe_lease_env, "")}
       else ()
-    val gate =
-      case Option.mapPartial #confirm on_verdict of
-          NONE => (configure input_key; NONE)
-        | SOME confirm =>
-            let
-              val {file, loaded, release} = write_gate (Base.temp_near (Path.concat (stage, "holbuild-gate")))
-              fun pass observation =
-                (configure (confirm ());
-                 exclude_wait observation (Storage.modified_time loaded);
-                 Base.write_text release "")
-            in SOME {file = file, pass = pass} end
+    (* Before HOL starts even if the key changes later, so that an input staged
+       at this path no longer has its declared digest. *)
+    val _ = configure input_key
+    fun confirmed_gate confirm =
+      let
+        val {file, loaded, release} = write_gate (Base.temp_near (Path.concat (stage, "holbuild-gate")))
+        fun pass observation =
+          (configure (confirm ());
+           exclude_wait observation (Storage.modified_time loaded);
+           Base.write_text release "")
+      in {file = file, pass = pass} end
+    val gate = Option.map confirmed_gate (Option.mapPartial #confirm on_verdict)
     val termination_repl = ProofSetup.termination_repl_output policy (SOME timeout_marker)
     val _ = Option.app Base.remove_checkpoint termination_repl
     val _ = List.app (Base.ensure_parent o #2) staged_extra_outputs
