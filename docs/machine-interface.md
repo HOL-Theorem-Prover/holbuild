@@ -147,10 +147,12 @@ the records you asked for, in order. `split_libraries` names the libraries whose
 and `.sig` are in different directories, and the modules that a built theory generated.
 
 A node with `pipeline` may be [pipelined](proofs.md#pipelined-builds) by whoever runs the
-plan. `target` marks the theories you named, or if you named none, the manifest's roots
-or else every theory of the project. In that last case a target can have both, unless the
-plan scans for failures. Run it as usual to save its checkpoints, or with
-`--failed-prefix-only` to pipeline it.
+plan. `target` marks the theories you named, or if you named none, the roots in the
+manifests of the project and its dependencies, or else every theory of the project. In
+that last case a target can have both, unless the plan scans for failures. To save its
+checkpoints, run it with its descriptor, `--session-checkpoints` or `--checkpoint-target`.
+To pipeline it, add `--failed-prefix-only`, which a plan made with `--no-checkpoint-saves`
+or `--skip-checkpoints` doesn't need.
 
 A node's `descriptor` is what `run-theory --descriptor` takes. To write it to a file,
 go through its rows:
@@ -307,8 +309,9 @@ A `verdict` has:
   state was saved, `failed_prefix_saved` comes before `failed`, and its `source_sha256`
   is the `--edit-base-sha` for the next run. Otherwise keep the one you have. A theory that
   takes no checkpoints, like those of a dependency package by default, never saves one.
-  Without a directory it saves nothing for the next run. Either way a target with
-  `pipeline` in the plan can then be [pipelined](proofs.md#pipelined-builds).
+  Without a directory, a failed proof's state stays in the project, as in a local build.
+  Either way a target with `pipeline` in the plan can then be
+  [pipelined](proofs.md#pipelined-builds).
 - `--probes-may-follow` keeps the states of failed steps and puts their handles in the
   verdict.
 - `--edit-base-sha SHA256` names the script you ran last, to resume from its states.
