@@ -1316,7 +1316,7 @@ printf '\nval cache_cycle_b = ();\n' >> "$source_file"
 spec_cache_cycle_b=$(edit_spec cache-cycle-b --check-only --checkpoint-seconds 0)
 rewind_cache=$tmpdir/worker-cache-cycle-a
 rewind_cwd=$tmpdir/cwd-cache-cycle-a
-run_exec_action_worker cache-cycle-b "$rewind_cache" "$spec_cache_cycle_b" "$rewind_cwd" --checkout rewind
+run_unscoped_action cache-cycle-b "$rewind_cache" "$spec_cache_cycle_b" "$rewind_cwd" src/AScript.sml --checkout rewind
 expect_exec_action cache-cycle-b 0 "status=built"
 rewind_index=$(printf '%s\n' "$rewind_cache/$checked_indexes"/checked-*/current)
 require_grep "^source=$(sha256sum "$source_file" | cut -d' ' -f1)$" "$rewind_index"
