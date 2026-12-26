@@ -73,22 +73,38 @@ fun place_shared_blob remote store heap {sha, dst, save} =
     if from_store () then () else (fetch (); place ())
   end
 
-fun shared_heap_key_parts tc root (action : Base.theory_action) =
+local
+fun heap_key_parts tc root action_root (action : Base.theory_action) =
   {preload = HolbuildHash.string_sha256 (KV.render (map (Base.theory_load_line root) (#loads action))),
    rest = ["toolchain-exact=" ^ Base.exact_toolchain_key tc,
            "holdir=" ^ FS.fullPath (#holdir tc),
-           "action-root=" ^ FS.fullPath root,
+           "action-root=" ^ action_root,
            "platform=" ^
              (let val {os, arch, libc} = HolbuildHolSharedCache.platform_identity ()
               in String.concatWith " " [os, arch, libc] end),
            "runtime=" ^ ProofSetup.heap_runtime_identity ()]}
 
-fun shared_heap_key tc root (action : Base.theory_action) =
-  let val {preload, rest} = shared_heap_key_parts tc root action
+fun render_heap_key (action : Base.theory_action) {preload, rest} =
+  HolbuildHash.string_sha256
+    (KV.render (["holbuild-shared-heap-v1", "deps-key=" ^ #deps_key action, "preload=" ^ preload] @ rest))
+in
+fun shared_heap_key_parts tc root action = heap_key_parts tc root (FS.fullPath root) action
+
+fun shared_heap_key tc root action = render_heap_key action (shared_heap_key_parts tc root action)
+
+fun replay_heap_key tc cache action =
+  let
+    val root = Path.concat (cache, "action")
+    (* Non-theory actions remove this directory. Its path still identifies
+       the worker's saved heaps, with the same toolchain and preload keys. *)
+    val physical =
+      (if FS.isDir root then SOME (FS.fullPath root) else NONE)
+      handle OS.SysErr (_, code) =>
+        if code = SOME Posix.Error.noent then SOME (Path.concat (FS.fullPath cache, "action")) else NONE
   in
-    HolbuildHash.string_sha256
-      (KV.render (["holbuild-shared-heap-v1", "deps-key=" ^ #deps_key action, "preload=" ^ preload] @ rest))
+    Option.map (fn path => render_heap_key action (heap_key_parts tc root path action)) physical
   end
+end
 
 fun checked_preload_family heap_key = CheckpointStorage.probe_family_prefix ^ "deps-" ^ heap_key
 

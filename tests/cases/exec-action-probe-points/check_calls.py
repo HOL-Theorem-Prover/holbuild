@@ -513,7 +513,7 @@ def check_replay_module_eviction(
 
 def main(
     binary: str, url: str, root: Path, point: Point, unrelated: Point, replay_spec: str, changed_spec: str,
-    retained_spec: str, passing_spec: str,
+    retained_spec: str, passing_spec: str, install_first_spec: str,
 ) -> None:
     cache = Path(os.environ["HOLBUILD_CACHE"])
     remote = root / "remote"
@@ -763,6 +763,37 @@ def main(
 
         phases = replay_retained("end", "done")
         assert "name=call-replay-context\tstatus=ok" in phases, phases
+        assert phases.count("name=call-hydrate\t") == 1, phases
+        assert worker.candidate() == b"0:T", worker.frames
+
+        # The requested dependency key is checked on the worker before a child starts.
+        timing.unlink()
+        correct_deps = retained.field("deps")
+        wrong_deps = "0" * len(correct_deps)
+        assert wrong_deps != correct_deps
+        stale = Point(retained_spec, retained.handle.replace(f"\tdeps={correct_deps}", f"\tdeps={wrong_deps}"))
+        call(pins, stale, "find", selector=location(stale, "end"), checkout="kept")
+        assert worker.outcome == "stale_handle" and not worker.frames, worker.frames
+        phases = timing.read_text()
+        assert "name=call-hydrate\t" in phases and "name=call-start-hol\t" not in phases, phases
+
+        retained_text = (remote / "cas" / retained_spec).read_text()
+        [(dependency, parent_key)] = (
+            (fields[3], fields[4]) for line in retained_text.splitlines()
+            if (fields := line.split())[:2] == ["dep", "theory"] and fields[2].endswith(":ATheory")
+        )
+        def check_dependency_retry(position: str, outcome: FinishOutcome, tries: int) -> None:
+            timing.unlink()
+            call(pins, retained, f"{position}\n../action/{dependency}.sig",
+                 selector=location(retained, "end"), entry="FleetTest.needs_dependency", checkout="kept")
+            assert worker.outcome == outcome, worker.frames
+            assert worker.candidate() == b"dependency fixture", worker.frames
+            phases = timing.read_text()
+            assert phases.count("name=call-start-hol\t") == tries, phases
+            assert phases.count("name=call-hydrate\t") == tries, phases
+
+        check_dependency_retry("before", "done", 2)
+        check_dependency_retry("after", "failed", 1)
         recall = (root / "project" / "src" / "RecallScript.sml").read_bytes()
         miss = span_visit(recall, "recall", b"cheat", count=2)
         phases = replay_retained(miss, "unavailable")
@@ -792,13 +823,67 @@ def main(
         assert "name=call-replay-context\tstatus=fail" in phases, phases
         assert "name=call-replay-deps\tstatus=ok" in phases, phases
 
+        # A loadable deps heap with stale parents saves a hole before the
+        # end-of-script call rejects it. Only the retry may publish handles.
+        current_candidate = worker.candidate()
+        saved_points = sum(kind == "saved" for kind, _ in worker.frames)
+        assert saved_points > 0, worker.frames
+        original_heap = store / preload_family / "deps_loaded.save"
+        replacement_heap, = (root / "worker-replaced-parent" / "checkpoint-store").glob("probe-deps-*/deps_loaded.save")
+        backup = original_heap.with_suffix(".original")
+        original_heap.rename(backup)
+        try:
+            index.write_text("\n".join([*damaged, "modules truncated abc", ""]))
+            original_heap.hardlink_to(replacement_heap)
+            timing.unlink()
+            install_first = Point(install_first_spec, retained.handle)
+            call(pins, install_first, "find", selector=location(install_first, "end"),
+                 entry="FleetTest.describe", checkout="kept")
+            assert worker.outcome == "done", worker.frames
+            assert worker.candidate() == current_candidate, worker.frames
+            assert sum(kind == "replay-us" for kind, _ in worker.frames) == 1, worker.frames
+            assert sum(kind == "saved" for kind, _ in worker.frames) == saved_points, worker.frames
+            phases = timing.read_text()
+            assert phases.count("name=call-hydrate\t") == 1, phases
+            assert phases.count("name=call-start-hol\t") == 2, phases
+            assert "name=call-replay-deps\tstatus=fail" in phases, phases
+        finally:
+            backup.replace(original_heap)
+            index.write_text(index_text)
+
+        # Publish a different output under the direct parent's input key.
+        wire_key = sha256(f"holbuild-remote-ac-v1\n{parent_key}\n".encode()).hexdigest()
+        entry = remote / "ac" / wire_key
+        original = entry.read_bytes()
+        marker = b"manifest-text-v1\n"
+        header, manifest = original.split(marker, 1)
+        old, = (line.split()[2] for line in manifest.splitlines() if line.startswith(b"blob sig "))
+        contents = (remote / "cas" / old.decode()).read_bytes()
+        new = put_blob(remote / "cas", contents + b"\n").encode()
+        replaced = manifest.replace(b"blob sig " + old, b"blob sig " + new)
+        # The action envelope checks the digest, and the metadata gives the blob size.
+        header = header.replace(old + b" " + str(len(contents)).encode(),
+                                new + b" " + str(len(contents) + 1).encode())
+        header = header.replace(sha256(manifest).hexdigest().encode(), sha256(replaced).hexdigest().encode())
+        try:
+            entry.write_bytes(header + marker + replaced)
+            timing.unlink()
+            call(pins, retained, "find", selector=location(retained, "end"), checkout="kept")
+            assert worker.outcome == "stale_handle" and not worker.frames, worker.frames
+            phases = timing.read_text()
+            assert phases.count("name=call-hydrate\t") == 2 and "name=call-start-hol\t" not in phases, phases
+        finally:
+            entry.write_bytes(original)
+
     worker.close()
+    assert not (kept / "action").exists()
     if os.environ.get("HOLBUILD_KEEP_TEST_LOGS") != "all":
         shutil.rmtree(cache / "checkpoint-store")
     check_local_replay(binary, root, locations, (step, hole_result))
 
 
 if __name__ == "__main__":
-    binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec, retained_spec, passing_spec = sys.argv[1:]
+    (binary, url, root, spec, handle, other_spec, other_handle, replay_spec, changed_spec,
+     retained_spec, passing_spec, install_first_spec) = sys.argv[1:]
     main(binary, url, Path(root), Point(spec, handle), Point(other_spec, other_handle),
-         replay_spec, changed_spec, retained_spec, passing_spec)
+         replay_spec, changed_spec, retained_spec, passing_spec, install_first_spec)
