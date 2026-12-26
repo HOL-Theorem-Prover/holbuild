@@ -255,12 +255,11 @@ struct
       fn ({key, input_key, self_input_key, ...} : Records.source, {lines, timeouts, libraries, edges} : closure) => fn node =>
         let
           val policy = policy_of node
-          (* A build that names nothing starts its own targets early too, though they save checkpoints when run plainly.
+          (* Whoever runs the plan decides which targets start early, though they save checkpoints when run plainly.
              A run can't do that with a failure scan. *)
           val early_policy =
-            if LocalBuild.pipelinable options project plan node andalso not (isSome (Proof.scan_failures policy))
-            then Proof.without_checkpoint_target policy
-            else policy
+            if isSome (Proof.scan_failures policy) then policy
+            else Proof.without_checkpoint_target policy
           val preloads = Proof.preload_order_lines plan node
           val deps_key = digest lines preloads
         in

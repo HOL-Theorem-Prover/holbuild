@@ -210,18 +210,21 @@ def parents():
 
 
 def pipelined_targets():
-    """Which theories may be pipelined goes by what the command or the manifest names."""
+    """A target may be pipelined whatever names it, unless its run scans for failures."""
+    chain = ("LeftTheory", "MiddleTheory", "TopTheory")
     for name, files, targets, named, flags in (
-            ("unnamed", {"holproject.toml": manifest}, (), set(), ()),
-            ("scan", {"holproject.toml": manifest}, (), set(), ("--scan-failures", "5")),
-            ("roots", {}, (), {"TopTheory", "SideTheory"}, ()),
-            ("target", {"holproject.toml": manifest}, ("TopTheory",), {"TopTheory"}, ())):
+            ("unnamed", {"holproject.toml": manifest}, (), chain, ()),
+            ("roots", {}, (), {"TopTheory"}, ()),
+            ("target", {"holproject.toml": manifest}, ("TopTheory",), {"TopTheory"}, ()),
+            ("targets", {"holproject.toml": manifest}, chain, chain, ()),
+            ("scan", {"holproject.toml": manifest}, (), chain, ("--scan-failures", "5")),
+            ("target-scan", {"holproject.toml": manifest}, chain, chain, ("--scan-failures", "5"))):
         p = Project("pipelined-" + name, files, targets, flags=flags).start()
         p.same({TOP: script("Top", ["Middle", "Left"])})
         rows = {row["id"]: row for row in p.plan["nodes"]}
-        for theory in ("LeftTheory", "MiddleTheory", "TopTheory"):
-            assert rows[theory]["pipeline"] == (theory not in named and not flags), (name, theory)
-            assert rows[theory]["target"] == (not named or theory in named), (name, theory)
+        for theory in chain:
+            assert rows[theory]["pipeline"] == (not flags), (name, theory)
+            assert rows[theory]["target"] == (theory in named), (name, theory)
 
 
 def libraries():

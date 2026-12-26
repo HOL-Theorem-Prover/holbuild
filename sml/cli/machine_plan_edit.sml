@@ -6,8 +6,7 @@ structure HolbuildMachinePlanEdit : sig
   exception NeedSources of string list
   type tables = {load_index : string, plan_deps : string, delta : string option}
   type edited = {sha256 : string, literals : string list option, dependencies : string list list}
-  type options = HolbuildProject.t -> HolbuildBuildPlan.t -> {targets : string list, named : bool} ->
-    HolbuildBuildExecProofSetup.build_options
+  type options = HolbuildProject.t -> HolbuildBuildPlan.t -> string list -> HolbuildBuildExecProofSetup.build_options
   val plan :
     {tc : HolbuildToolchain.t, theory_key : string, jobs : int, slice : HolbuildMachinePlanRecords.slice,
      tables : tables, options : options, explicit_targets : bool, path : string} ->
@@ -33,7 +32,7 @@ struct
   exception NeedSources of string list
   type tables = {load_index : string, plan_deps : string, delta : string option}
   type edited = {sha256 : string, literals : string list option, dependencies : string list list}
-  type options = Project.t -> Plan.t -> {targets : string list, named : bool} -> Proof.build_options
+  type options = Project.t -> Plan.t -> string list -> Proof.build_options
   (* FACTS is NONE for a leaf, whose own dependencies stay as the base has them. *)
   type member = {source : Index.source, facts : {sha256 : string, analysis : Deps.analysis} option}
 
@@ -252,8 +251,7 @@ struct
       fun reached key = position (find ids key) >= 0
 
       val root_names = Plan.unique_strings (map (#logical_name o split_key) root_keys)
-      val named = explicit_targets orelse List.exists Index.package_has_default_targets packages
-      val options = options project plan {targets = root_names, named = named}
+      val options = options project plan root_names
       val _ = require (null (#check_only_targets options) orelse length root_names = 1)
       fun source_facts node =
         let val {sha256, analysis} = valOf (facts_of (Plan.key node))
