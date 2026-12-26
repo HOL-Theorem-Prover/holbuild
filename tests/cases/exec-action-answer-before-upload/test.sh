@@ -1216,6 +1216,10 @@ val _ = temp_add_user_printer ("proof-step-clock", ``(1:num)``,
 SML
 }
 write_marked_t 2 "marked seed"
+# Early publication uses a shared heap. Seed it through an ordinary build.
+export_t ordinary-seed
+worker ordinary-seed a1
+expect_exec_action ordinary-seed 1 "status=failed" "failure=proof"
 export_t marked-seed --probes-may-follow
 worker marked-seed a1
 expect_exec_action marked-seed 1 "status=failed" "failure=proof"
