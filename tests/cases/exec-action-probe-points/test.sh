@@ -314,6 +314,8 @@ struct
     in emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term} end
   fun needs_dependency ({arguments, emit, ...} : HolbuildCall.input) =
     let
+      val _ = List.app (fn name => OS.FileSys.mkDir
+        (OS.Path.concat (valOf (OS.Process.getEnv name), "dependency-fixture"))) ["HOME", "TMPDIR"]
       val (position, path) = Substring.splitl (fn c => c <> #"\n") (Substring.full arguments)
       fun open_signature () = Meta.qquse (Substring.string (Substring.triml 1 path))
       fun found () = emit {checked = false, text = "dependency fixture"}

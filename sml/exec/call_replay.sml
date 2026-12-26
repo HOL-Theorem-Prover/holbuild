@@ -196,11 +196,13 @@ fun statement_file remote dir =
 fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement} dir launch =
   let
     val root = Path.concat (dir, "action")
+    val scratch = Path.concat (dir, "scratch")
+    val tools = Path.concat (dir, "tools")
     val {ready, install, ...} =
       stage_source check remote tc {spec = text, file = file, deps = SOME deps, parents = parents}
         dir root (HolbuildActionResident.empty ())
-        {scratch_path = fn sha => Path.concat (dir, "scratch/" ^ sha), scratch_ready = ignore,
-         tool_path = fn _ => Path.concat (dir, "tools"),
+        {scratch_path = fn sha => Path.concat (scratch, sha), scratch_ready = ignore,
+         tool_path = fn _ => tools,
          load_base = Worker.base_loaded_modules, prefer_light = true}
     val generation = Base.probe_attempt_id ()
     val identity =
@@ -263,7 +265,10 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
           in
             case result of
                 Answer answer => answer
-              | InstallFull retry => replay dir true (retry = WithKept) (full ())
+              | InstallFull retry =>
+                  (List.app HolbuildRemoveTree.remove_untrusted_strict
+                     [HolbuildActionSandbox.child_home root, scratch, tools];
+                   replay dir true (retry = WithKept) (full ()))
           end
   end
 

@@ -823,30 +823,33 @@ def main(
         assert "name=call-replay-context\tstatus=fail" in phases, phases
         assert "name=call-replay-deps\tstatus=ok" in phases, phases
 
-        # With dependency installation required up front, a usable heap can
-        # still contain older parent outputs. Full must retry from script start.
-        before_recall = f"before {retained.field('decl_start')}"
-        replay_retained(before_recall, "done")
-        before_candidate = worker.candidate()
+        # A loadable deps heap with stale parents saves a hole before the
+        # end-of-script call rejects it. Only the retry may publish handles.
+        current_candidate = worker.candidate()
+        saved_points = sum(kind == "saved" for kind, _ in worker.frames)
+        assert saved_points > 0, worker.frames
         original_heap = store / preload_family / "deps_loaded.save"
         replacement_heap, = (root / "worker-replaced-parent" / "checkpoint-store").glob("probe-deps-*/deps_loaded.save")
         backup = original_heap.with_suffix(".original")
         original_heap.rename(backup)
         try:
+            index.write_text("\n".join([*damaged, "modules truncated abc", ""]))
             original_heap.hardlink_to(replacement_heap)
             timing.unlink()
             install_first = Point(install_first_spec, retained.handle)
-            selector = "placeholders=true\n" + location(install_first, before_recall)
-            call(pins, install_first, "find", selector=selector, entry="FleetTest.describe", checkout="kept")
+            call(pins, install_first, "find", selector=location(install_first, "end"),
+                 entry="FleetTest.describe", checkout="kept")
             assert worker.outcome == "done", worker.frames
-            assert worker.candidate() == before_candidate, worker.frames
+            assert worker.candidate() == current_candidate, worker.frames
             assert sum(kind == "replay-us" for kind, _ in worker.frames) == 1, worker.frames
+            assert sum(kind == "saved" for kind, _ in worker.frames) == saved_points, worker.frames
             phases = timing.read_text()
             assert phases.count("name=call-hydrate\t") == 1, phases
             assert phases.count("name=call-start-hol\t") == 2, phases
             assert "name=call-replay-deps\tstatus=fail" in phases, phases
         finally:
             backup.replace(original_heap)
+            index.write_text(index_text)
 
         # Publish a different output under the direct parent's input key.
         wire_key = sha256(f"holbuild-remote-ac-v1\n{parent_key}\n".encode()).hexdigest()
