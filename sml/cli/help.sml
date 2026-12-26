@@ -283,6 +283,8 @@ fun command_text "build" =
     \--scan-failures cannot be combined with --tool-cache-dir.\n\
     \Use --descriptor FILE --cone-index-dir DIR --deps-output-key KEY --holdir PATH\n\
     \for a saved run. --cone-index PATH selects the cone directly.\n\
+    \Use --confirm-descriptor FILE on a saved run to load HOL before the edited\n\
+    \script's plan is ready. The script waits for descriptor_ready.\n\
     \Use --descriptor FILE --cone-index-dir DIR --plan-deps-key KEY --holdir PATH\n\
     \for a cold run. --plan-deps-delta FILE applies a planner overlay.\n\
     \Use --write-cone-index (without an operand) to publish the verified cold cone.\n\

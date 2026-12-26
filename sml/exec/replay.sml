@@ -127,7 +127,7 @@ fun opened_point statement =
 fun write_config policy ({stage, store, action, source_hash, analysis, ...} : staged) points
       ({probe_inputs, plumbing, probe_attempt, lease} : identity) =
   Actions.write_probe_config policy false action
-    {probe_config = Path.concat (stage, Base.probe_config_file), probe_store = store,
+    {input_key = #input_key action, probe_config = Path.concat (stage, Base.probe_config_file), probe_store = store,
      probe_points_dir = points, family = Actions.probe_family (#deps_key action) source_hash,
      scan_family = "", scan_started = "", source_hash = source_hash,
      probe_inputs = probe_inputs, plumbing = plumbing, depth = "", replay_until = NONE,

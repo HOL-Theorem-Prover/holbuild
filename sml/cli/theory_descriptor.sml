@@ -42,11 +42,14 @@ structure HolbuildTheoryDescriptor : sig
   val checkout : t -> string
   val policy : t -> HolbuildBuildExecProofSetup.checkpoint_policy
   val requires_files : t -> bool
+  val validate_inputs : t -> HolbuildToolchain.t -> unit
+  val validate_staged_inputs : t -> string -> unit
   val validate : t -> HolbuildToolchain.t -> string -> unit
+  val confirmed_key : t -> {path : string, sha256 : string, source_sha256 : string} -> string
   val heap_key : t -> string -> string
   val tool_key : t -> string -> string
   val remove_failed_outputs : t -> unit
-  val install_extra_outputs : t -> string -> unit
+  val install_extra_outputs : t -> {input_key : string, stage : string} -> unit
   val install_manifests : t -> (string -> (string * HolbuildBuildPlan.load_order) option) ->
     {parents : string list, mldeps : string list} -> unit
 end =
@@ -77,10 +80,10 @@ struct
      script_uo : string, script_loads : Base.theory_load list}
 
   type t =
-    {action : Base.theory_action, checkout : string, toolchain_key : string, exact_toolchain : string, heap_runtime : string,
+    {text : string, action : Base.theory_action, checkout : string, toolchain_key : string, exact_toolchain : string, heap_runtime : string,
      source_sha256 : string, requires_files : bool, preloads : string list, dependency_timeouts : string, load_index_key : string,
      policy : Proof.checkpoint_policy, plan_deps_key : string option,
-     input_digests : (string * string) list, destinations : (string * string) list,
+     input_digests : ({path : string, from : string} * string) list, destinations : (string * string) list,
      theory_ui : string, theory_uo : string, script_uo : string, script_loads : Base.theory_load list}
 
   type unresolved = {logical : string, input_key : string, policy : Proof.checkpoint_policy,
@@ -400,11 +403,14 @@ struct
           | _ => bad "run contract"
     in if run_contract_lines policy = lines then policy else bad "run contract" end
 
+  fun read_descriptor path =
+    Base.read_text path
+      handle IO.Io _ => raise Invalid "theory descriptor is unavailable"
+           | OS.SysErr _ => raise Invalid "theory descriptor is unavailable"
+
   fun read_unresolved path : unresolved =
     let
-      val text = Base.read_text path
-        handle IO.Io _ => raise Invalid "theory descriptor is unavailable"
-             | OS.SysErr _ => raise Invalid "theory descriptor is unavailable"
+      val text = read_descriptor path
       val root = OS.FileSys.getDir ()
       fun load line =
         let val (kind, suffix) = Substring.position " " (Substring.full line)
@@ -455,7 +461,7 @@ struct
                   val inputs = map (input absolute) (split inputs)
                   val destinations = map (output absolute) (split extras)
                 in
-                  {action = {input_key = input_key, deps_key = digest deps_key,
+                  {text = text, action = {input_key = input_key, deps_key = digest deps_key,
                              inputs_key = if inputs_key = "" then NONE else SOME (digest inputs_key),
                              package = basename package, logical = logical, relative_path = relative relative_path,
                              source_file = absolute source_file, source_name = source_name, script_dir = script_dir,
@@ -467,7 +473,7 @@ struct
                    requires_files = (case install of "true" => true | "false" => false | _ => bad "dependency policy"),
                    preloads = split preloads, dependency_timeouts = digest dependency_timeouts, load_index_key = digest load_index_key,
                    policy = policy, plan_deps_key = plan_deps_key,
-                   input_digests = map (fn ({from, ...}, hash) => (from, hash)) inputs,
+                   input_digests = inputs,
                    destinations = destinations, theory_ui = absolute theory_ui, theory_uo = absolute theory_uo,
                    script_uo = absolute script_uo, script_loads = map load (split script_loads)}
                 end
@@ -488,18 +494,42 @@ struct
   fun load_index_key (descriptor : t) = #load_index_key descriptor
   fun extra_output_paths (descriptor : t) = map #2 (#destinations descriptor)
 
-  fun validate (descriptor : t) tc source_sha256 =
+  fun verify_inputs place (descriptor : t) =
     let
-      fun verify (path, expected) =
-        let val actual = Hash.file_sha256 path
+      fun verify (input, expected) =
+        let val actual = Hash.file_sha256 (place input)
               handle IO.Io _ => raise Invalid "declared extra input is unavailable"
                    | OS.SysErr _ => raise Invalid "declared extra input is unavailable"
         in if actual = expected then () else raise Invalid "declared extra input changed" end
+    in List.app verify (#input_digests descriptor) end
+
+  fun validate_inputs (descriptor : t) tc =
+    if Base.exact_toolchain_key tc <> #exact_toolchain descriptor orelse
+       Proof.heap_runtime_identity () <> #heap_runtime descriptor then raise Invalid "theory descriptor toolchain changed"
+    else verify_inputs #from descriptor
+
+  fun validate_staged_inputs descriptor stage_root =
+    verify_inputs (fn {path, ...} => Base.normalize_path (Base.in_root stage_root path)) descriptor
+
+  fun validate (descriptor : t) tc source_sha256 =
+    if source_sha256 <> #source_sha256 descriptor then raise Invalid "theory descriptor source changed"
+    else validate_inputs descriptor tc
+
+  (* The input key of the descriptor at PATH, which must be this one with only
+     another script. *)
+  fun confirmed_key ({text = old, action = {deps_key, ...}, ...} : t) {path, sha256, source_sha256} =
+    let
+      val text = read_descriptor path
+      val input_key =
+        case Record.lines_fields text of
+            _ :: _ :: ("K" :: input_key :: _) :: _ => digest input_key
+          | _ => bad "keys"
+      val expected = rekey {input_key = input_key, deps_key = deps_key, source_sha256 = source_sha256,
+                            dependency_timeouts = NONE} old
     in
-      if Base.exact_toolchain_key tc <> #exact_toolchain descriptor orelse
-         Proof.heap_runtime_identity () <> #heap_runtime descriptor then raise Invalid "theory descriptor toolchain changed"
-      else if source_sha256 <> #source_sha256 descriptor then raise Invalid "theory descriptor source changed"
-      else List.app verify (#input_digests descriptor)
+      if Hash.string_sha256 text <> sha256 then raise Invalid "theory descriptor digest mismatch"
+      else if text <> expected then raise Invalid "the new plan changes more than the script that this run read"
+      else input_key
     end
 
   fun heap_key (descriptor : t) output_key =
@@ -517,9 +547,9 @@ struct
          script_uo = #script_uo descriptor, theory_ui = #theory_ui descriptor, theory_uo = #theory_uo descriptor}
     end
 
-  fun install_extra_outputs (descriptor : t) stage =
+  fun install_extra_outputs (descriptor : t) {input_key, stage} =
     List.app (fn (name, dst) =>
-        Base.install_staged_extra_output (#input_key (#action descriptor)) (Base.staged_extra_output_path stage name) dst)
+        Base.install_staged_extra_output input_key (Base.staged_extra_output_path stage name) dst)
       (#destinations descriptor)
 
   fun install_manifests (descriptor : t) resolve metadata =
