@@ -9,7 +9,10 @@ use "sml/spawn.sml";
 use "sml/temp_path.sml";
 use "sml/hash.sml";
 use "sml/core/process_group.sml";
+use "sml/core/remove_tree.sml";
 use "sml/core/file_util.sml";
+use "sml/core/kv_codec.sml";
+use "sml/core/file_lock.sml";
 use "sml/core/status.sml";
 use "sml/core/machine_memory.sml";
 
