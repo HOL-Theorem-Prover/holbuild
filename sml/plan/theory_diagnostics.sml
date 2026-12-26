@@ -723,7 +723,8 @@ fun branch_close_note source_text limit label branch_close start_offset end_offs
                Int.toString end_line, ":", Int.toString end_col,
                " with unsolved goal(s); the '", opn,
                " ...' tactics after it are outside this branch and did not run. ",
-               "Wrap a multi-step branch proof in parentheses: P by (tac1 >> tac2) or >- (tac1 >> tac2).\n"]
+               "If they were meant to solve this branch, put them inside it in parentheses: ",
+               "P by (tac1 >> tac2) or >- (tac1 >> tac2).\n"]
           end
       | NONE =>
           String.concat
