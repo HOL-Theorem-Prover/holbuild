@@ -985,7 +985,7 @@ if expected_note not in text[note:plan].splitlines():
 PY
 }
 
-run_branch_close_case by "note: this 'by'/'suffices_by'/'>-' branch body ended at 6:17 with unsolved goal(s); the '>> ...' tactics after it are outside this branch and did not run. Wrap a multi-step branch proof in parentheses: P by (tac1 >> tac2) or >- (tac1 >> tac2)." <<'SML'
+run_branch_close_case by "note: this 'by'/'suffices_by'/'>-' branch body ended at 6:17 with unsolved goal(s); the '>> ...' tactics after it are outside this branch and did not run. If they were meant to solve this branch, put them inside it in parentheses: P by (tac1 >> tac2) or >- (tac1 >> tac2)." <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
 Theorem by_branch_close:
@@ -997,7 +997,7 @@ QED
 val _ = export_theory();
 SML
 
-run_branch_close_case then-operator "note: this 'by'/'suffices_by'/'>-' branch body ended at 6:17 with unsolved goal(s); the 'THEN ...' tactics after it are outside this branch and did not run. Wrap a multi-step branch proof in parentheses: P by (tac1 >> tac2) or >- (tac1 >> tac2)." <<'SML'
+run_branch_close_case then-operator "note: this 'by'/'suffices_by'/'>-' branch body ended at 6:17 with unsolved goal(s); the 'THEN ...' tactics after it are outside this branch and did not run. If they were meant to solve this branch, put them inside it in parentheses: P by (tac1 >> tac2) or >- (tac1 >> tac2)." <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
 Theorem then_operator_branch_close:
@@ -1008,7 +1008,7 @@ QED
 val _ = export_theory();
 SML
 
-run_branch_close_case then "note: this 'by'/'suffices_by'/'>-' branch body ended at 6:22 with unsolved goal(s); the '>> ...' tactics after it are outside this branch and did not run. Wrap a multi-step branch proof in parentheses: P by (tac1 >> tac2) or >- (tac1 >> tac2)." <<'SML'
+run_branch_close_case then "note: this 'by'/'suffices_by'/'>-' branch body ended at 6:22 with unsolved goal(s); the '>> ...' tactics after it are outside this branch and did not run. If they were meant to solve this branch, put them inside it in parentheses: P by (tac1 >> tac2) or >- (tac1 >> tac2)." <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
 Theorem then_branch_close:
@@ -1019,7 +1019,7 @@ QED
 val _ = export_theory();
 SML
 
-run_branch_close_case comment "note: this 'by'/'suffices_by'/'>-' branch body ended at 6:17 with unsolved goal(s); the '>> ...' tactics after it are outside this branch and did not run. Wrap a multi-step branch proof in parentheses: P by (tac1 >> tac2) or >- (tac1 >> tac2)." <<'SML'
+run_branch_close_case comment "note: this 'by'/'suffices_by'/'>-' branch body ended at 6:17 with unsolved goal(s); the '>> ...' tactics after it are outside this branch and did not run. If they were meant to solve this branch, put them inside it in parentheses: P by (tac1 >> tac2) or >- (tac1 >> tac2)." <<'SML'
 open HolKernel Parse boolLib bossLib;
 val _ = new_theory "A";
 Theorem comment_branch_close:
@@ -1096,8 +1096,8 @@ plan = text.index("plan position: ", note)
 if not source < note < plan:
     raise SystemExit("termination branch-close note was not between source and plan position")
 expected = ("note: this 'by'/'suffices_by'/'>-' branch body ended at 6:21 with unsolved goal(s); the '>> ...' tactics after it "
-            "are outside this branch and did not run. Wrap a multi-step branch proof in parentheses: P by (tac1 >> tac2) or >- "
-            "(tac1 >> tac2).")
+            "are outside this branch and did not run. If they were meant to solve this branch, put them inside it in "
+            "parentheses: P by (tac1 >> tac2) or >- (tac1 >> tac2).")
 if expected not in text[note:plan].splitlines():
     raise SystemExit("termination branch-close note did not match its complete expected text")
 PY
