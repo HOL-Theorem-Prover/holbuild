@@ -149,6 +149,8 @@ fun require_trusted_repository {git, rev = revision} =
     if any_https_trusted git then () else require_trusted_branches {git = git, rev = revision}
   end
 
+fun child_home root = OS.Path.concat (root, ".holbuild/sandbox-home")
+
 (* Action children must not inherit the worker's remote configuration. *)
 fun child_argv argv =
   case !private_roots of
@@ -156,7 +158,7 @@ fun child_argv argv =
     | SOME (root, _) =>
         let
           val root = OS.FileSys.fullPath root
-          val home = OS.Path.concat (root, ".holbuild/sandbox-home")
+          val home = child_home root
           val tmp = OS.Path.concat (home, "tmp")
           fun mkdir path =
             if HolbuildFileUtil.is_dir path then ()

@@ -57,6 +57,11 @@ fun cgroup_oom_kills () =
   end
   handle _ => []
 
+fun oom_killed_since before_run =
+  case (before_run, cgroup_oom_kills ()) of
+      ([earlier], [later]) => if later > earlier then SOME (earlier, later) else NONE
+    | _ => NONE
+
 (* Linux's getrusage(RUSAGE_CHILDREN) ru_maxrss, in KiB: the largest
    resident set of any child this process waited for, or of their children
    they waited for, as the shell around each HOL child does.  Only
@@ -162,12 +167,7 @@ fun classify_run_failure_with_logs (child_failed, signal) stage logs oom_before 
        nested HOL, a prover) can be killed while the child catches the error
        and exits 1.  A worker runs one action at a time in its container, so
        a rise in the container's count during a failed run is this action's. *)
-    val oom_kills =
-      if not child_failed then NONE
-      else
-        case (oom_before, cgroup_oom_kills ()) of
-            ([earlier], [later]) => if later > earlier then SOME (earlier, later) else NONE
-          | _ => NONE
+    val oom_kills = if child_failed then oom_killed_since oom_before else NONE
     val kill_notes =
       (case oom_kills of
            SOME (earlier, later) =>
@@ -242,6 +242,10 @@ fun names_missing_file_in starts_line wanted text =
   end
 
 fun names_missing_file wanted text = names_missing_file_in true wanted text
+
+fun dependency_file (spec : Inputs.action_spec) name =
+  let val base = OS.Path.base (OS.Path.file name)
+  in List.exists (fn {stem, ...} => OS.Path.file stem = base) (#deps spec) end
 
 (* Whether the log at PATH names a missing file WANTED holds of, read a
    chunk at a time: a passing child's log may be large.  A missing log

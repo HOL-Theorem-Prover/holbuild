@@ -632,13 +632,10 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
           upload_log_from false (!scan_log_bounds) path
         end
       else NONE
-    fun dependency_file (spec : Inputs.action_spec) name =
-      let val base = OS.Path.base (OS.Path.file name)
-      in List.exists (fn {stem, ...} => OS.Path.file stem = base) (#deps spec) end
     fun needs_light_rerun spec msg log =
       Option.isSome (!light_records) andalso
-      (Diagnostics.names_missing_file (dependency_file spec) msg orelse
-       (Diagnostics.log_names_missing_file (dependency_file spec) log handle _ => false))
+      (Diagnostics.names_missing_file (Diagnostics.dependency_file spec) msg orelse
+       (Diagnostics.log_names_missing_file (Diagnostics.dependency_file spec) log handle _ => false))
     val pending_checked = ref (fn (_ : bool) => ())
     val checked_saves = ref 0
     fun finish_checked accepted =
@@ -1600,7 +1597,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
            stem's name, wherever the script looked for it.  A file no
            dependency has stays missing on a full install. *)
         fun after_pass log =
-          if light () andalso Diagnostics.log_names_missing_file (dependency_file spec) log then
+          if light () andalso Diagnostics.log_names_missing_file (Diagnostics.dependency_file spec) log then
             if isSome (!edit_passed_at) then
               raise Inputs.ActionFailed (Inputs.PublishFailure, "a dependency file was missing after the edit passed")
             else raise Actions.RetryMissingLoad

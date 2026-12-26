@@ -193,7 +193,6 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
       | _ => if List.exists (fn (start, _) => start = location_limit source place) (#spans declarations)
              then () else raise Stale) locations
     val points = Path.concat (directory, "points")
-    val _ = Base.ensure_dir points
     val _ = write_config policy staged points identity
     val setup = Path.concat (directory, "location.sml")
     val _ = Base.write_text setup
@@ -209,6 +208,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
     fun run {boundary, restored, deps_heap, modules} =
       let
         val _ = check ()
+        val _ = Base.ensure_dir points
         val preload = write_inputs staged
         val _ = Base.write_text generated
           (Setup.instrumented_source tc NONE policy NONE true (SOME timeout) (#source_name action)
@@ -221,8 +221,11 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
           ("val _ = use " ^ TC.sml_string child_policy ^ ";\n" ^ restore ^
            "val _ = HolbuildRuntime.use " ^ TC.sml_string start ^ ";\n" ^
            "val _ = HolbuildProbePoints.replay_ended ();\n")
-      in launch {chain = rev restored, script = script, setup = setup, points = points,
-                 restored = restored, deps_heap = deps_heap, modules = modules} end
+      in
+        launch {chain = rev restored, script = script, setup = setup, points = points,
+                restored = restored, deps_heap = deps_heap, modules = modules}
+        handle RestoreFailed => (HolbuildRemoveTree.remove_untrusted_strict points; raise RestoreFailed)
+      end
     fun start modules =
       if from_start then run (from_script_start modules)
       else raise NoState "no saved state is usable before the requested place"
