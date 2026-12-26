@@ -62,7 +62,7 @@ fun command name : command =
                    ("--event-fd", Nothing), ("--control-fd", Nothing), ("--late-parent", Theories),
                    ("--tool-cache-dir", Nothing), ("--scratch-input", Nothing),
                    ("--edit-base-sha", Nothing), ("--session-checkpoints", Nothing), ("--first-changed-byte", Nothing),
-                   ("--descriptor", Nothing), ("--cone-index", Nothing), ("--write-cone-index", Nothing),
+                   ("--descriptor", Nothing), ("--confirm-descriptor", Nothing), ("--cone-index", Nothing), ("--write-cone-index", Nothing),
                    ("--cone-index-dir", Nothing), ("--deps-output-key", Nothing),
                    ("--load-index", Nothing), ("--plan-deps", Nothing),
                    ("--plan-deps-key", Nothing), ("--plan-deps-delta", Nothing),

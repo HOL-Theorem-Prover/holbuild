@@ -1313,13 +1313,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                       val stage = Actions.action_stage root action
                       val _ = Actions.prepare_theory_stage false (#check_only spec) (ProofSetup.preparation_recheck ()) tc root action
                       val state = Base.temp_near (OS.Path.concat (checkpoint_root, "holbuild-preload"))
-                      val path = state ^ ".sml"
-                      val gate = state ^ ".release"
-                      val loaded = state ^ ".loaded"
-                      val _ = Base.write_text path
-                        ("val _ = let fun wait () = if OS.FileSys.access (" ^ HolbuildToolchain.sml_string gate ^
-                         ", []) then () else (OS.Process.sleep (Time.fromMilliseconds 1); wait ()) in " ^
-                         "TextIO.closeOut (TextIO.openOut " ^ HolbuildToolchain.sml_string loaded ^ "); wait () end;\n")
+                      val {file = path, loaded, release = gate} = Actions.write_gate state
                       val files = path :: map (fn name => OS.Path.concat (stage, name))
                                          ["holbuild-child-policy.sml", Base.script_start_file, "holbuild-export-theory.sml"]
                       val choice = ref NONE
@@ -2356,7 +2350,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                 let
                   val emit = report_build_scan (#sha256 (#source spec)) (#deps_key action)
                 in
-                  SOME {edit = false, report_parents = false, time_steps = false, report = NONE, validate = NONE,
+                  SOME {confirm = NONE, edit = false, report_parents = false, time_steps = false, report = NONE, validate = NONE,
                     replay_until = NONE, scan_report = SOME (emit "edit-failure"), proof_failure = NONE,
                     scan_log = SOME {row_limit = SOME (Base.fleet_scan_row_limit (#probe_points spec)),
                                      ready = fn bounds => scan_log_bounds := bounds},
@@ -2374,7 +2368,7 @@ fun exec_action {spec_sha256, spec_file, blob_files, result_file, inline_log, sc
                  retrying = retrying, observe_child = observe_child,
                  observe_checked = if #probe_points spec then SOME observe_checked else NONE,
                  on_verdict = case edit of NONE => scan_observer | SOME {emit, ...} =>
-                   SOME {edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
+                   SOME {confirm = NONE, edit = true, report_parents = true, time_steps = false, report = SOME report_edit, validate = NONE,
                      replay_until = SOME (!first_changed),
                      scan_report = SOME (emit "edit-failure" o Json.json_fields), proof_failure = NONE,
                      scan_log = SOME {row_limit = NONE, ready = fn bounds => scan_log_bounds := bounds},

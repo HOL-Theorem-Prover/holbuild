@@ -310,6 +310,17 @@ A `verdict` has:
 - `--descriptor FILE --cone-index PATH --holdir PATH` runs a script in a directory that
   has only the script and its declared inputs. The index comes from an earlier full
   run with `--write-cone-index`.
+- `--confirm-descriptor FILE` on a run with `--deps-output-key` and `--control-fd` loads
+  HOL while you still plan the edit. Pass the descriptor of an earlier plan with
+  `--descriptor` and put the edited script in place. HOL loads its saved state and waits
+  before the script. Write the new descriptor to `FILE` and send
+  `{"type":"descriptor_ready","key":"SHA256"}` with the file's digest. The run goes on if
+  only the script changed since the earlier plan, and if it's the script that this run
+  read. Otherwise it ends with `incremental_fallback` and the reason `plan_not_confirmed`.
+  Then it has stored nothing and given no verdict, and you start the run again with the
+  new descriptor. To drop it yourself, send `{"type":"cancel"}`. It can't be combined with
+  `--late-parent`, `--force=theory`, `--tool-cache-dir`, `--prepare`,
+  `--failed-prefix-only` or `--scan-failures`.
 - `--call FILE --results-fd N` runs a [solver](#calls-without-a-saved-state) at places
   in the script instead of checking it.
 - `--prepare` on a run with `--deps-output-key` and `--session-checkpoints` replays the

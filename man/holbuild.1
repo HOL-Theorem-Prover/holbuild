@@ -530,6 +530,38 @@ Without a control descriptor, the event is informational.
 The run lists the tool directory's files with
 .BR tool_cache_written .
 .TP
+.BI \-\-confirm\-descriptor " FILE"
+Start a saved run before the plan of an edited script is ready.
+.B \-\-descriptor
+names the descriptor of an earlier plan of the theory, and the script is
+already the edited one. HOL loads its saved state and waits before the script.
+Once the new descriptor is in
+.IR FILE ,
+send
+.B descriptor_ready
+with its SHA-256 digest as
+.BR key .
+If it is the earlier descriptor with only this script's digest and a new input
+key, the run goes on under the new key. Otherwise it stops HOL, stores nothing,
+emits
+.B incremental_fallback
+with the reason
+.B plan_not_confirmed
+and gives exit status 3. No other event comes before the new plan is confirmed,
+except an
+.B incremental_fallback
+for a missing or changed input.
+Requires
+.B \-\-deps\-output\-key
+and a control descriptor, and can't be combined with
+.BR \-\-late\-parent ,
+.BR \-\-force=theory ,
+.BR \-\-tool\-cache\-dir ,
+.BR \-\-prepare ,
+.B \-\-failed\-prefix\-only
+or
+.BR \-\-scan\-failures .
+.TP
 .BI \-\-late\-parent " THEORY"
 Repeat for each dependency whose final is still pending. Requires a
 control descriptor. Send

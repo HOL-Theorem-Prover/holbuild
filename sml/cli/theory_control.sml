@@ -3,6 +3,7 @@ structure HolbuildTheoryControl : sig
       ParentOutline of {input_key : string, outline_key : string}
     | ParentFinal of string
     | ToolCacheReady of {key : string, found : bool}
+    | DescriptorReady of string
   exception Rejected of string
   exception Cancelled
   exception Closed
@@ -19,6 +20,7 @@ datatype message =
     ParentOutline of {input_key : string, outline_key : string}
   | ParentFinal of string
   | ToolCacheReady of {key : string, found : bool}
+  | DescriptorReady of string
 
 exception Rejected of string
 exception Cancelled
@@ -61,6 +63,7 @@ fun decode line =
         JSON.STRING "parent_outline" => SOME (ParentOutline {input_key = key "input_key", outline_key = key "outline_key"})
       | JSON.STRING "parent_final" => SOME (ParentFinal (key "input_key"))
       | JSON.STRING "tool_cache_ready" => SOME (ToolCacheReady (answer ()))
+      | JSON.STRING "descriptor_ready" => SOME (DescriptorReady (key "key"))
       | JSON.STRING "cancel" => NONE
       | _ => raise Rejected "unknown control message type"
   end
