@@ -781,7 +781,7 @@ def main(
             (fields[3], fields[4]) for line in retained_text.splitlines()
             if (fields := line.split())[:2] == ["dep", "theory"] and fields[2].endswith(":ATheory")
         )
-        for position, outcome, tries in (("before", "done", 2), ("after", "failed", 1)):
+        def check_dependency_retry(position: str, outcome: FinishOutcome, tries: int) -> None:
             timing.unlink()
             call(pins, retained, f"{position}\n../action/{dependency}.sig",
                  selector=location(retained, "end"), entry="FleetTest.needs_dependency", checkout="kept")
@@ -791,6 +791,8 @@ def main(
             assert phases.count("name=call-start-hol\t") == tries, phases
             assert phases.count("name=call-hydrate\t") == tries, phases
 
+        check_dependency_retry("before", "done", 2)
+        check_dependency_retry("after", "failed", 1)
         recall = (root / "project" / "src" / "RecallScript.sml").read_bytes()
         miss = span_visit(recall, "recall", b"cheat", count=2)
         phases = replay_retained(miss, "unavailable")
