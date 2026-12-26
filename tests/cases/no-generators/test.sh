@@ -19,20 +19,20 @@ cat >> holproject.toml <<'TOML'
 
 [[generate]]
 name = "make-g"
-command = ["sh", "-c", "echo ran >> data/runs; cp data/g.txt src/GScript.sml"]
+command = ["sh", "-c", "echo ran >> ../runs; cp data/g.txt src/GScript.sml"]
 deps = ["make-child"]
 inputs = ["data/g.txt"]
 outputs = ["src/GScript.sml"]
 
 [[generate]]
 name = "make-child"
-command = ["cp", "data/child.txt", "src/ChildScript.sml"]
+command = ["sh", "-c", "echo ran >> ../runs; cp data/child.txt src/ChildScript.sml"]
 inputs = ["data/child.txt"]
 outputs = ["src/ChildScript.sml"]
 
 [[generate]]
 name = "make-lib"
-command = ["cp", "data/lib.txt", "src/GLib.sml"]
+command = ["sh", "-c", "echo ran >> ../runs; cp data/lib.txt src/GLib.sml"]
 inputs = ["data/lib.txt"]
 outputs = ["src/GLib.sml"]
 TOML
@@ -46,19 +46,24 @@ echo 'structure GLib = struct val g = 1 end' > data/lib.txt
 printf 'val _ = print "ran";\n' > run.sml
 printf 'open GTheory;\n' > open.sml
 
-runs() { if [[ -e data/runs ]]; then wc -l < data/runs | tr -d ' '; else echo 0; fi; }
+touch "$tmp/runs"
+runs() { wc -l < "$tmp/runs" | tr -d ' '; }
 
-# refused REASON COMMAND...: exits 4 with REASON and runs no generator.
+# refused REASON COMMAND...: exits 4 with REASON and starts no generator and no HOL.
 refused() {
   local reason=$1 before rc=0
   shift
   before=$(runs)
-  HOLBUILD_NO_GENERATORS=1 timeout 60 "$HOLBUILD_BIN" "$@" > "$tmp/out" 2> "$tmp/err" || rc=$?
+  rm -f "$tmp/record"
+  HOLBUILD_NO_GENERATORS=1 HOLBUILD_COMMAND_RECORD=$tmp/record timeout 60 \
+    sh -c 'export HOLBUILD_COMMAND_RECORD_PID=$$; exec "$@"' sh "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$@" \
+    > "$tmp/out" 2> "$tmp/err" || rc=$?
   cat "$tmp/out" "$tmp/err" > "$tmp/refused"
   [[ $rc == 4 ]] || { echo "$* exited $rc, not 4" >&2; cat "$tmp/refused" >&2; exit 1; }
   require_grep "generator make-[a-z]* of package no-generators can't run here" "$tmp/refused"
   require_grep "$reason" "$tmp/refused"
-  [[ $(runs) == "$before" ]] || { echo "$* ran the generator" >&2; exit 1; }
+  [[ $(runs) == "$before" ]] || { echo "$* ran a generator" >&2; exit 1; }
+  require_grep '"local_hol_starts":0' "$tmp/record"
 }
 
 every_command_refused() {
@@ -67,6 +72,7 @@ every_command_refused() {
   refused "$reason" build GTheory
   refused "$reason" build --watch GTheory
   refused "$reason" run open.sml
+  refused "$reason" repl open.sml < /dev/null
   refused "$reason" plan --json GTheory
   local json
   for json in "--json build" "check --json"; do
@@ -144,12 +150,12 @@ HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" build EarlyTheory > "$tmp/early"
 
 # The hint's command makes the outputs, and the switch then lets them pass.
 "$HOLBUILD_BIN" build --dry-run --remote-only GTheory > "$tmp/hint"
-[[ $(runs) == 1 ]]
+[[ $(runs) == 2 ]]
 HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" build GTheory > "$tmp/built"
 HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" plan --json GTheory > "$tmp/plan.json"
 HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" build --dry-run GTheory > "$tmp/plan"
 HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" check --json GTheory > "$tmp/check.json"
-[[ $(runs) == 1 ]]
+[[ $(runs) == 2 ]]
 key=$(plan_input_key "$tmp/plan" GTheory)
 
 # A file that changes once a run has planned fails it, and nothing is published. It is the
@@ -174,7 +180,7 @@ for HOLBUILD_PLAN_RECORD in off on; do
   fails_late late_parent "echo >> src/GLib.sml"
 done
 unset HOLBUILD_PLAN_RECORD
-[[ $(runs) == 1 ]]
+[[ $(runs) == 3 ]]
 
 printf '\n' >> data/g.txt
 every_command_refused "$stale" "$key"
@@ -183,7 +189,7 @@ every_command_refused "input not found" "$key"
 mv data/away data/g.txt
 
 HOLBUILD_NO_GENERATORS=0 "$HOLBUILD_BIN" build GTheory > "$tmp/again"
-[[ $(runs) == 2 ]]
+[[ $(runs) == 4 ]]
 
 # The same for a build whose first theory edits the input of the others.
 cat >> holproject.toml <<'TOML'

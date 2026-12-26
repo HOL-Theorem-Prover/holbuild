@@ -36,7 +36,7 @@ These commands differ:
 | `run-action` | 0 [even if scripts failed](remote-builds.md#results), 75 if the coordinator couldn't finish |
 | `exec-action` | [its own](worker-formats.md#exit-statuses) |
 | `call` | 0 only if the solver returned |
-| `run`, `repl` | 1 for any failure, whatever HOL's own status was |
+| `run`, `repl` | 1 for any failure, whatever HOL's own status was, but 4 for a refused generator as above |
 
 ## JSON events of a build
 
