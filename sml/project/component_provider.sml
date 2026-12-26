@@ -113,10 +113,8 @@ fun new_analysis_state components : analysis_state =
 
 fun lookup key entries = Binarymap.peek(entries, key)
 
-fun file_key package relative_path = package ^ "\000" ^ relative_path
-
 fun analysis_key (source : HolbuildSourceIndex.source) =
-  file_key (#package source) (#relative_path source)
+  #package source ^ "\000" ^ #relative_path source
 
 (* The analysis an earlier planning run made, as the plan record kept it:
    each analysed source with its content hash and dependency facts. *)
@@ -180,17 +178,12 @@ fun ensure_extra_input ({preparation, ...} : analysis_state)
     HolbuildPackagePrepare.ensure_outputs preparation (#package source) matches
   end
 
-fun source_hash (state as {hashes, preparation, ...} : analysis_state) source =
+fun source_hash (state as {hashes, ...} : analysis_state) source =
   let
+    val _ = ensure_output state source (#relative_path source)
     val key = analysis_key source
-    val known = lookup key (!hashes)
-    val _ =
-      if Option.isSome known andalso not (HolbuildGenerators.may_run ()) then
-        HolbuildPackagePrepare.recheck_output preparation (#package source)
-          (fn output => lookup (file_key (#package source) output) (!hashes)) (#relative_path source)
-      else ensure_output state source (#relative_path source)
   in
-    case known of
+    case lookup key (!hashes) of
         SOME value => value
       | NONE =>
           let

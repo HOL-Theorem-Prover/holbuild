@@ -10,7 +10,6 @@ structure HolbuildPackagePrepare : sig
   val graph: t -> HolbuildProjectGraph.t
   val generator_runs: t -> int
   val prepare: (int -> unit) -> HolbuildProjectGraph.t -> t
-  val recheck_output: t -> string -> (string -> string option) -> string -> unit
   val requires_live_preparation: t -> bool
 end =
 struct
@@ -74,19 +73,20 @@ fun package_named graph name =
   List.find (fn package => HolbuildProject.package_name package = name)
     (HolbuildProjectGraph.packages graph)
 
-fun owners package matches =
-  map HolbuildProject.generator_name
-    (List.filter (fn generator => List.exists matches (HolbuildProject.generator_outputs generator))
-      (HolbuildProject.package_generators package))
-
 (* Run generators owning any output selected by the caller. *)
 fun ensure_outputs ({graph, record_generator_runs, generator_runs, ...} : t) package_name matches =
   case package_named graph package_name of
       NONE => ()
     | SOME package =>
         let
+          val selected =
+            List.filter
+              (fn generator => List.exists matches
+                (HolbuildProject.generator_outputs generator))
+              (HolbuildProject.package_generators package)
           val runs =
-            HolbuildGenerators.run_selected package (owners package matches)
+            HolbuildGenerators.run_selected package
+              (map HolbuildProject.generator_name selected)
             handle HolbuildGenerators.Error msg => raise Error msg
                  | HolbuildGenerators.ErrorWithDebugArtifacts (msg, artifacts) =>
                      raise ErrorWithDebugArtifacts (msg, artifacts)
@@ -96,14 +96,5 @@ fun ensure_outputs ({graph, record_generator_runs, generator_runs, ...} : t) pac
 
 fun ensure_output preparation package_name relative_path =
   ensure_outputs preparation package_name (fn output => output = relative_path)
-
-(* For a source that planning has read, when no generator may run. *)
-fun recheck_output ({graph, ...} : t) package_name planned relative_path =
-  case package_named graph package_name of
-      NONE => ()
-    | SOME package =>
-        HolbuildGenerators.require_planned_outputs package planned
-          (owners package (fn output => output = relative_path))
-        handle HolbuildGenerators.Error msg => raise Error msg
 
 end

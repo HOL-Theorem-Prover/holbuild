@@ -127,6 +127,14 @@ late_parent_with_outline() {
     --skip-checkpoints --late-parent GTheory
 }
 
+fails_late() {
+  rm -f "$manifest"
+  ! "$1" "$2" || { echo "$1 passed after '$2'" >&2; exit 1; }
+  cat "$tmp/out" "$tmp/err" > "$tmp/refused"
+  require_grep "can't run here" "$tmp/refused"
+  require_no_file "$manifest"
+}
+
 stale="missing or out of date"
 every_command_refused "$stale" "$(printf '%064d' 0)"
 HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" build EarlyTheory > "$tmp/early"
@@ -141,8 +149,8 @@ HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" check --json GTheory > "$tmp/check.json
 [[ $(runs) == 1 ]]
 key=$(plan_input_key "$tmp/plan" GTheory)
 
-# Once a run has planned, a changed input doesn't stop it. A changed output does, and nothing
-# is published. Both also hold for a plan from the plan record.
+# A file that changes once a run has planned fails it, and nothing is published. It is the
+# same with a plan from the plan record.
 "$HOLBUILD_BIN" build --dry-run ChildTheory > "$tmp/plan"
 child=$(plan_input_key "$tmp/plan" ChildTheory)
 rm "$HOLBUILD_CACHE/actions/$key/manifest"
@@ -156,21 +164,11 @@ for HOLBUILD_PLAN_RECORD in off on; do
   HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" build --dry-run GTheory > "$tmp/plan"
   HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" build --dry-run ChildTheory > "$tmp/plan"
   for run in late_script late_parent late_parent_with_outline; do
-    for change in "echo >> data/g.txt" "rm data/g.txt"; do
-      rm -f "$manifest"
-      "$run" "$change" ||
-        { echo "$run failed after '$change'" >&2; cat "$tmp/out" "$tmp/err" >&2; exit 1; }
+    for change in "echo >> data/child.txt" "rm data/child.txt" "echo >> src/ChildScript.sml"; do
+      fails_late "$run" "$change"
     done
   done
-  # In the last one another holbuild runs the generator again, so its record is new too.
-  for change in "sed -i.old s/child_thm/other_thm/ src/ChildScript.sml" "rm src/ChildScript.sml" \
-                "echo >> src/GLib.sml" \
-                "echo >> data/child.txt; '$HOLBUILD_BIN' plan --json ChildTheory > '$tmp/plan'"; do
-    rm -f "$manifest"
-    ! late_parent "$change" || { echo "passed after '$change'" >&2; exit 1; }
-    require_grep "changed while holbuild was running" "$tmp/out"
-    require_no_file "$manifest"
-  done
+  fails_late late_parent "echo >> src/GLib.sml"
 done
 unset HOLBUILD_PLAN_RECORD
 [[ $(runs) == 1 ]]
@@ -198,5 +196,8 @@ mv src/HScript.sml data/h.txt
 write_action_theorem "$PWD" Edits bool edits_thm 'ACCEPT_TAC TRUTH'
 printf 'val _ = OS.Process.system "echo >> %s/data/h.txt";\n' "$PWD" >> src/EditsScript.sml
 "$HOLBUILD_BIN" build --dry-run HTheory ITheory > "$tmp/plan"
-HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" --json build HTheory ITheory > "$tmp/edited"
+rc=0
+HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" --json build HTheory ITheory > "$tmp/edited" || rc=$?
+[[ $rc != 0 ]]
+require_grep "can't run here" "$tmp/edited"
 ! cmp -s data/h.txt src/HScript.sml

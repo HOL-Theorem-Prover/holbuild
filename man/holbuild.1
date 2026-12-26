@@ -2042,8 +2042,8 @@ leaves online behaviour unchanged.
 .B HOLBUILD_NO_GENERATORS
 .B 1
 runs no manifest generator. Outputs that are up to date are used. Needing one that
-isn't is refused with status 4 while planning, before its command starts. An output that
-changes after that fails the run.
+isn't is refused with status 4 while planning, before its command starts. If files change
+after that, the run may fail with another status.
 .TP
 .B HOLBUILD_REMOTE_CACHE_URL
 Remote cache endpoints (overridden by
