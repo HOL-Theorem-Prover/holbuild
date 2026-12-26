@@ -22,6 +22,7 @@ structure Cache = HolbuildRemoteCache
 structure Backend = HolbuildCacheBackend
 structure LocalCache = HolbuildCache
 structure Storage = HolbuildBuildExecCheckpointStorage
+structure Inputs = HolbuildBuildExecWorkerInputs
 structure KV = HolbuildKVCodec
 
 val header = "holbuild-shared-probe-generation-v1"
@@ -190,16 +191,7 @@ fun publish_using traced on_error remote tc pinned_stores {store, family, handle
               let val digest = HolbuildCallSource.digest source
               in
                 if seen digest then ()
-                else
-                  let
-                    val path = HolbuildCallSource.path store source
-                    val copy = Cache.temp_path "probe-source"
-                    fun upload_source () =
-                      if HolbuildFileUtil.checked_regular_sha256 stop {source = path, copy_to = SOME copy} = digest
-                      then put (copy, digest)
-                      else raise Base.Error "the saved proof point's script revision changed"
-                    fun cleanup () = HolbuildFileUtil.remove_file copy
-                  in (upload_source () before cleanup ()) handle e => (cleanup (); raise e) end
+                else Inputs.with_call_source_blob (SOME remote) digest (fn copy => put (copy, digest))
               end
             val _ = List.app put_source script_sources
             val digest = phase "probe_state_generation_blob" (fn () =>

@@ -617,14 +617,13 @@ fun publish_probe_point store family publish_chain before_install {restored, dep
                map (fn {id, digest, file} => String.concatWith " " ["module", id, digest, file])
                    (referenced_modules module_sha256 chain)))
       in (map (fn sha => "state " ^ sha) shas @ modules @ metadata, role) end
+    (* An installed generation fixes the state and source ancestry of
+       every handle that names it. *)
+    val installed = publish_probe_generation generation before_install contents
   in
-    (* A generation, once recorded, names its states for good: a handle already
-       printed for it must keep resolving to them.  Of two builds that record
-       it at once, one holds its lock and stores the states, and the other
-       finds it recorded. *)
-    ignore (publish_probe_generation generation before_install contents);
     Base.remove_checkpoint (base ^ ".save");
-    Base.remove_file sidecar
+    Base.remove_file sidecar;
+    installed
   end handle Storage.UnusableState msg => raise Base.Error msg
 
 fun publish_probe_reference store family publish_chain ancestry points_dir name {announce, before_install, sources} =
@@ -632,7 +631,7 @@ fun publish_probe_reference store family publish_chain ancestry points_dir name 
   in
     case Base.read_probe_sidecar_if_present sidecar Base.probe_metadata_limit
            "probe point metadata exceeds 16 MiB" of
-        NONE => announce ()
+        NONE => (announce (); [])
       | SOME text =>
           let
             val metadata =
@@ -644,8 +643,10 @@ fun publish_probe_reference store family publish_chain ancestry points_dir name 
               {path = probe_pending_path (probe_generation_path store family name)}
             fun release () = HolbuildFileLock.release lock
           in
-            ((announce (); publish_probe_point store family publish_chain before_install ancestry sidecar
-               (metadata @ map (fn source => "call-source " ^ HolbuildCallSource.encode source) sources))
+            ((announce ();
+              if publish_probe_point store family publish_chain before_install ancestry sidecar
+                   (metadata @ map (fn source => "call-source " ^ HolbuildCallSource.encode source) sources)
+              then sources else [])
              handle e => (release (); raise e))
             before release ()
           end
@@ -656,12 +657,12 @@ fun publish_probe_handle_with_sources store family publish_chain ancestry points
     val fields = String.fields (fn c => c = #"\t") line
     fun announce () = HolbuildStatus.message_stdout (line ^ "\n")
   in
-    if KV.find "state" fields <> SOME "saved" then announce ()
+    if KV.find "state" fields <> SOME "saved" then (announce (); [])
     else publish_probe_reference store family publish_chain ancestry points_dir (probe_generation_reference fields)
       {announce = announce, before_install = check, sources = sources}
   end
 
-fun publish_continuations store family publish_chain ancestry points_dir sources =
+fun publish_continuations store family publish_chain ancestry points_dir sources commit_sources =
   let
     val rows = Base.read_probe_sidecar (Path.concat (points_dir, "continuations"))
                  Base.probe_metadata_limit "checked continuation evidence exceeds 16 MiB"
@@ -671,8 +672,8 @@ fun publish_continuations store family publish_chain ancestry points_dir sources
             (case (Int.fromString start, String.fields (fn c => c = #".") name) of
                  (SOME offset, [point, gen]) =>
                    if offset >= 0 andalso HolbuildHash.valid_sha256 point andalso HolbuildHash.valid_sha256 gen
-                   then (publish_probe_reference store family publish_chain ancestry points_dir name
-                     {announce = fn () => (), before_install = fn () => (), sources = sources}; (offset, name))
+                   then (commit_sources (publish_probe_reference store family publish_chain ancestry points_dir name
+                     {announce = fn () => (), before_install = fn () => (), sources = sources}); (offset, name))
                    else raise Base.Error "invalid checked continuation reference"
                | _ => raise Base.Error "invalid checked continuation reference")
         | _ => raise Base.Error "invalid checked continuation row"
@@ -1491,7 +1492,8 @@ exception RetryCheckedHierarchy
 
 fun run_theory_action_once direct_resume check_cancelled observe_child observe_checked (on_verdict : verdict_observer option) early_failure
       (speculative_log : {log_dir : string, time_steps : bool} option) cache_allowed policy tc root stage_root checkout checkpoint_root base_context resume (action : Base.theory_action)
-      {original_source, script_source = source_text, completion_checkout, call_sources} boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
+      {original_source, script_source = source_text, completion_checkout, call_sources, commit_sources}
+      boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations =
   let
     val _ = check_cancelled ()
     val retained_scan = Option.mapPartial #scan_log on_verdict
@@ -1924,8 +1926,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
               val execution_block = Base.proof_execution_block probe_attempt executions
               val handles =
                 (let val handles = read_probe_handles execution_block NONE
-                 in List.app (publish_probe_handle_with_sources probe_store family publish_chain ancestry probe_points_dir
-                                call_sources check_cancelled) handles;
+                 in List.app (commit_sources o publish_probe_handle_with_sources probe_store family publish_chain ancestry
+                                probe_points_dir call_sources check_cancelled) handles;
                     handles end
                  handle e => raise Base.Error ("could not store probe points: " ^ General.exnMessage e))
             in (handles, executions, execution_block ^ Base.probe_block handles) end
@@ -1961,7 +1963,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
          if isSome observe_checked andalso checked then
            let
              val saves = point_saves ()
-             val continuations = publish_continuations probe_store family publish_chain ancestry probe_points_dir call_sources
+             val continuations = publish_continuations probe_store family publish_chain ancestry probe_points_dir
+               call_sources commit_sources
            in observe checked [] continuations saves end
            handle IO.Io _ => () | OS.SysErr _ => () | Base.Error msg => Base.warn msg
                 | HolbuildFileLock.Error msg => Base.warn msg
@@ -2099,8 +2102,8 @@ fun run_theory_action_once direct_resume check_cancelled observe_child observe_c
             fun budget () = if index > 0 andalso scan_expired () then raise ScanLimit else ()
             fun install () =
               (budget ();
-               publish_probe_reference probe_store store_family publish ancestry points_dir reference
-                 {announce = fn () => (), before_install = budget, sources = call_sources};
+               commit_sources (publish_probe_reference probe_store store_family publish ancestry points_dir reference
+                 {announce = fn () => (), before_install = budget, sources = call_sources});
                Storage.file_exists (probe_generation_path probe_store store_family reference))
             val installed = install ()
               handle ScanLimit => false | IO.Io _ => false | OS.SysErr _ => false | Base.Error _ => false

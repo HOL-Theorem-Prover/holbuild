@@ -8,6 +8,7 @@ structure HolbuildCallSource : sig
   val stage_io : (unit -> 'a) -> 'a
   val family : t -> string
   val digest : t -> string
+  val matches_identity : script -> t -> bool
   val matches_script : script -> t -> bool
   val encode : t -> string
   val decode : string -> t
@@ -16,8 +17,9 @@ structure HolbuildCallSource : sig
   val directory : string -> t -> string
   val path : string -> t -> string
   val verify : (unit -> unit) -> string -> t -> unit
-  val retain : string -> t -> unit
   val discard : string -> t -> unit
+  val finish_stage : string -> t list -> t -> unit
+  val unfinished : string -> bool
   val reclaim_abandoned : string -> unit
   val add : t -> t list -> t list
   val with_stage : string -> string -> t -> (unit -> 'a) -> 'a
@@ -52,8 +54,11 @@ fun finished dir = Path.concat (dir, "source-ready")
 
 fun digest (source : t) = #digest source
 
-fun matches_script {digest, directory, name} (source : t) =
-  #digest source = digest andalso #script_dir source = directory andalso #name source = name
+fun matches_identity ({directory, name, ...} : script) (source : t) =
+  #script_dir source = directory andalso #name source = name
+
+fun matches_script (script : script) source =
+  digest source = #digest script andalso matches_identity script source
 
 fun at_digest digest ({id, script_dir, name, location, ...} : t) =
   {digest = digest, id = id, script_dir = script_dir, name = name, location = location}
@@ -139,14 +144,24 @@ fun retain store (source : t) =
 fun discard store source =
   HolbuildRemoveTree.remove_untrusted (Path.concat (store, family source))
 
+fun finish_stage store references source =
+  if List.exists (fn reference => family reference = family source) references
+  then retain store source
+  else discard store source
+
+fun unfinished dir =
+  let
+    val name = Path.file dir
+  in
+    String.isPrefix family_prefix name andalso
+    HolbuildHash.valid_sha256 (String.extract (name, size family_prefix, NONE)) andalso
+    not (Storage.file_exists (finished dir))
+  end
+
 fun reclaim_abandoned store =
   let
-    fun unfinished dir =
-      let val name = Path.file dir
-          val id = String.extract (name, size family_prefix, NONE)
-      in HolbuildHash.valid_sha256 id andalso not (Storage.file_exists (finished dir)) end
     fun reclaim dir =
-      if String.isPrefix family_prefix (Path.file dir) andalso unfinished dir then
+      if unfinished dir then
         ignore (Storage.try_evict_store_family_if (fn () => unfinished dir) dir)
       else ()
   in List.app reclaim (Storage.children store) end
@@ -247,7 +262,7 @@ fun with_files check store fetch sources run =
           run ()
       | pin ((family, source) :: rest) =
           (check ();
-           if Storage.try_lease_store_family store family then
+           if available (fn () => Storage.try_lease_store_family store family) then
              let fun release () = Storage.release_store_family store family
                  fun locked () = with_view store source (acquire source) (fn () => pin rest)
              in (locked () before release ()) handle e => (release (); raise e) end

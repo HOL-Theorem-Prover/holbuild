@@ -54,33 +54,6 @@ spec_b=$(action_field "$tmpdir/batch.txt" marked:BTheory 4)
 
 worker() { run_exec_action_in_worker_dir "$@"; }
 
-# These cases exercise contexts and dependency heaps shared across revisions.
-# Force the ordinary stage before the child starts so its saved state is unscoped.
-run_unscoped_action() {
-  local name=$1 cache=$2 spec=$3 cwd=$4 script=$5
-  shift 5
-  local pause=$tmpdir/$name-source-pause
-  local stage
-  local -a stages=()
-  mkdir "$pause"
-  (cd "$cwd" && HOLBUILD_TEST_CALL_SOURCE_STAGE_PAUSE=$pause exec_action_worker "$name" "$cache" "$spec" "$@") &
-  publish_pid=$!
-  if ! wait_for_exec_action_marker "$pause/reached" "$publish_pid"; then
-    cat "$tmpdir/$name.log" >&2
-    exit 1
-  fi
-  for stage in "$cache/checkpoint-store"/probe-source-*/.holbuild/stage/action; do
-    if [[ -d $stage && ! -f $stage/../../../source-ready ]]; then stages+=("$stage"); fi
-  done
-  [[ ${#stages[@]} == 1 ]]
-  mkdir "${stages[0]}/$script"
-  touch "$pause/release"
-  worker_status=0
-  wait "$publish_pid" || worker_status=$?
-  publish_pid=""
-  require_grep 'could not stage a reusable call source:' "$tmpdir/$name.log"
-}
-
 log_of() { cat "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/$1.result")"; }
 block_of() { log_of "$1" | awk '/^holbuild probe-points:$/ {b = 1; buf = ""; next} /^holbuild probe-points-end$/ {if (b) last = buf; b = 0; next} b {buf = buf $0 "\n"} END {printf "%s", last}'; }
 point_generation() {
@@ -466,12 +439,18 @@ Theorem late_source:
 Proof
   simp[]
 QED
+
+Theorem late_hole:
+  T
+Proof
+  cheat
+QED
 SML
 exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds 3600 SourceRecallTheory \
   > "$tmpdir/source-recall.batch"
 spec_source_recall=$(action_field "$tmpdir/source-recall.batch" marked:SourceRecallTheory 4)
 HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 HOLBUILD_PROBE_LEASE=39319212-c523-40db-9f16-50654790d8ac \
-  worker source-recall "$spec_source_recall" --checkout kept --share-deps-heap
+  worker source-recall "$spec_source_recall" --checkout kept --share-deps-heap --cone-records
 expect_exec_action source-recall 0 "status=built"
 printf '%s\n' "$spec_source_recall" > "$tmpdir/source-recall.spec"
 block_of source-recall > "$tmpdir/source-recall.handles"
@@ -494,10 +473,16 @@ cached_index=$(find "$tmpdir/worker-source-recall/$checked_indexes" -name curren
 [[ $(exec_action_phase_ms source-recall-cached keptfilebytes) == "$(source_kept_bytes)" ]]
 rm "$cached_index"
 cp "$project/src/nested/SourceRecallScript.sml" "$tmpdir/source-recall.original"
+# Both workers publish the same revised action. Its SML output must be independent of the stage path.
+sed -i '/^val _ = Theory.add_ML_dependency /d' "$project/src/nested/SourceRecallScript.sml"
 printf '\n(* revised script suffix *)\n' >> "$project/src/nested/SourceRecallScript.sml"
+cp "$project/src/nested/SourceRecallScript.sml" "$tmpdir/source-revision.sml"
 exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds 3600 SourceRecallTheory \
   > "$tmpdir/source-revision.batch"
 action_field "$tmpdir/source-revision.batch" marked:SourceRecallTheory 4 > "$tmpdir/source-revision.spec"
+exec_action_client action-spec --upload --force=theory --probes-may-follow --checkpoint-seconds 3600 SourceRecallTheory \
+  > "$tmpdir/source-revision-peer.batch"
+action_field "$tmpdir/source-revision-peer.batch" marked:SourceRecallTheory 4 > "$tmpdir/source-revision-peer.spec"
 mv "$tmpdir/source-recall.original" "$project/src/nested/SourceRecallScript.sml"
 
 cat > "$project/src/peer/SourcePeerScript.sml" <<'SML'
@@ -660,7 +645,7 @@ link_hol_toolchain_cache "$use_call_cache"
 mv "$call_store" "$tmpdir/producer-checkpoint-store"
 mkdir "$call_store"
 ln -s "$call_store" "$use_call_cache/checkpoint-store"
-time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
+time PYTHONPATH="$HOLBUILD_ROOT/python:$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" \
     "$spec_retained" "$spec_retained_scratch" "$spec_retained_extra" "$spec_passing" "$spec_built_scratch"
@@ -782,7 +767,11 @@ spec_stopped=$(edit_spec stopped)
 run_exec_action_worker stopped "$cache" "$spec_stopped" "$cwd" --checkout kept
 expect_exec_action stopped 3 "status=failed" "failure=internal"
 cmp "$tmpdir/built.index" "$index"
-[[ $(exec_action_phase_ms stopped keptfilebytes) == "$(exec_action_phase_ms built keptfilebytes)" ]]
+# The checked index still owns the same files. Its source view now holds
+# the revised bytes because the stopped build restored the scoped preload.
+[[ $(exec_action_phase_ms stopped resdepsn) == 1 ]]
+source_delta=$(( $(stat -c %s "$source_file") - $(stat -c %s "$tmpdir/first.sml") ))
+[[ $(exec_action_phase_ms stopped keptfilebytes) == "$(( $(exec_action_phase_ms built keptfilebytes) + source_delta ))" ]]
 [[ $(exec_action_phase_ms stopped kepthostbytes) -ge $(exec_action_phase_ms built kepthostbytes) ]]
 [[ $(exec_action_phase_ms stopped checkpointsaves) -ge 2 ]]
 cp "$tmpdir/first.sml" "$source_file"
@@ -798,9 +787,10 @@ Proof
 QED
 SML
 spec_failure=$(edit_spec edit-fail)
-run_unscoped_action edit-fail "$cache" "$spec_failure" "$cwd" src/AScript.sml --checkout kept
+run_exec_action_worker edit-fail "$cache" "$spec_failure" "$cwd" --checkout kept
 expect_exec_action edit-fail 1 "status=failed" "failure=proof"
-[[ $(exec_action_phase_ms edit-fail checkpointsaves) == 5 ]]
+[[ $(exec_action_phase_ms edit-fail resdepsn) == 1 ]]
+[[ $(exec_action_phase_ms edit-fail checkpointsaves) == 4 ]]
 cp "$source_file" "$tmpdir/failed.sml"
 failed_point=$(point_generation edit-fail failed)
 require_file "$cache/checkpoint-store/$failed_point"
@@ -813,17 +803,26 @@ spec_heavy_resume=$(edit_spec heavy-resume --heavy-tactic-timeout 1)
 check_record() {
   local deps_key
   deps_key=$(block_of "$2" | awk -F '\t' 'NR == 1 {for (i = 1; i <= NF; i++) if ($i ~ /^deps=/) print substr($i, 6)}')
-  HOLBUILD_CACHE=${3:-$cache} CHECKED_TEST_DIR=$tmpdir CHECKED_SPEC_FAILURE=$spec_failure CHECKED_SPEC_PASS=$spec_pass \
+  HOLBUILD_CACHE=$cache CHECKED_TEST_DIR=$tmpdir CHECKED_SPEC_FAILURE=$spec_failure CHECKED_SPEC_PASS=$spec_pass \
     CHECKED_DEPS_KEY=$deps_key CHECKED_SPEC_STRICT=$spec_strict_resume CHECKED_SPEC_HEAVY=$spec_heavy_resume \
     CHECKED_PARENT=$(sha1sum "$HOLDIR/src/boss/.hol/objs/holTheory.dat" | cut -d' ' -f1) \
     CHECKED_HOLDIR=$HOLDIR CHECKED_VERDICT=$1 poly --script "$SCRIPT_DIR/checked.sml"
 }
-continuation_cache=$tmpdir/continuation-cache
-link_hol_toolchain_cache "$continuation_cache"
-cp -al "$cache/checkpoint-store" "$continuation_cache/"
-check_record failed edit-fail "$continuation_cache"
+# Check the continuation on a copy while preserving the captured absolute paths.
+(
+  store=$cache/checkpoint-store
+  original=$tmpdir/continuation-original
+  restore_store() {
+    if [[ -e "$store" ]]; then mv "$store" "$tmpdir/continuation-store"; fi
+    mv "$original" "$store"
+  }
+  mv "$store" "$original"
+  trap restore_store EXIT
+  cp -al "$original" "$store"
+  check_record failed edit-fail
+)
 require_grep "^source=$(sha256sum "$tmpdir/failed.sml" | cut -d' ' -f1)$" "$index"
-run_unscoped_action edit-pass "$cache" "$spec_pass" "$cwd" src/AScript.sml --checkout kept
+run_exec_action_worker edit-pass "$cache" "$spec_pass" "$cwd" --checkout kept
 expect_exec_action edit-pass 0 "status=built"
 cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$failed_point"
 require_grep "^source=$(sha256sum "$source_file" | cut -d' ' -f1)$" "$index"
@@ -837,7 +836,8 @@ require_grep '^failed-step ' "$index"
 file_bytes=$(exec_action_phase_ms edit-pass keptfilebytes)
 host_bytes=$(exec_action_phase_ms edit-pass kepthostbytes)
 saves=$(exec_action_phase_ms edit-pass checkpointsaves)
-(( file_bytes > 0 && host_bytes > file_bytes && saves == 4 ))
+[[ $(exec_action_phase_ms edit-pass resdepsn) == 1 ]]
+(( file_bytes > 0 && host_bytes > file_bytes && saves == 3 ))
 
 index=$(printf '%s\n' "$cache/$checked_indexes"/checked-*/current)
 before_family=$(sed -n 's/^family=//p' "$index")
@@ -846,8 +846,9 @@ printf '\nval edit_after_saved_contexts = ();\n' >> "$source_file"
 spec_pass=$(edit_spec carried --checkpoint-seconds=3600)
 HOLBUILD_CHECKPOINT_EVERY_CONTEXT=0 run_exec_action_worker carried "$cache" "$spec_pass" "$cwd" --checkout kept
 expect_exec_action carried 0 "status=built"
-# The preload and probe point are new. No theorem context was saved.
-[[ $(exec_action_phase_ms carried checkpointsaves) == 2 ]]
+# Reuse the preload and save one probe point without a new theorem context.
+[[ $(exec_action_phase_ms carried resdepsn) == 1 ]]
+[[ $(exec_action_phase_ms carried checkpointsaves) == 1 ]]
 after_family=$(sed -n 's/^family=//p' "$index")
 [[ $before_family != "$after_family" && -n "$context_prefix" ]]
 context_blob=$(awk -v prefix="$context_prefix" '$1 == "context-ref" && $5 == prefix {print $6; exit}' "$index")
@@ -877,6 +878,7 @@ require_no_grep '^context-ref ' "$index"
 
 # A child can pass before the worker rejects the result's required log.
 cp "$index" "$tmpdir/accepted.index"
+accepted_source_bytes=$(stat -c %s "$source_file")
 printf '\nval rejected_edit = ();\n' >> "$source_file"
 spec_rejected=$(edit_spec rejected)
 printf 'holbuild probe-points:' > "$control/cas-put-reject-text"
@@ -913,7 +915,9 @@ block_of unwritable > "$tmpdir/unwritable.points"
 [[ $(grep -c $'^holbuild probe-point\t.*\tstate=saved\t' "$tmpdir/unwritable.points") == 2 ]]
 cmp "$tmpdir/accepted.index" "$index"
 evicted_bytes=$(exec_action_phase_ms evicted keptfilebytes)
-[[ "$evicted_bytes" -gt 0 && $(exec_action_phase_ms unwritable keptfilebytes) == "$evicted_bytes" ]]
+[[ $(exec_action_phase_ms unwritable resdepsn) == 1 ]]
+source_delta=$(( $(stat -c %s "$source_file") - accepted_source_bytes ))
+[[ "$evicted_bytes" -gt 0 && $(exec_action_phase_ms unwritable keptfilebytes) == "$((evicted_bytes + source_delta))" ]]
 
 # A marked dependent records the accepted remote parent's normalized HOL hash.
 write_action_theorem "$project" P bool p_thm 'ACCEPT_TAC TRUTH'
@@ -930,7 +934,7 @@ dependent_spec() {
 spec_d=$(dependent_spec)
 run_exec_action_worker parent "$cache" "$spec_p" "$cwd"
 expect_exec_action parent 0 "status=built"
-run_unscoped_action dependent-preload "$cache" "$spec_d" "$cwd" src/DScript.sml --checkout parent-check
+run_exec_action_worker dependent-preload "$cache" "$spec_d" "$cwd" --checkout parent-check
 expect_exec_action dependent-preload 0 "status=built"
 run_exec_action_worker dependent "$cache" "$spec_d" "$cwd" --checkout parent-check
 expect_exec_action dependent 0 "status=built"
@@ -955,6 +959,7 @@ cmp "$tmpdir/dependent.index" "$dependent_index"
 
 # Replace P after D has loaded the old theory and reached its first failing
 # declaration. This failure leaves no saved probe point.
+dependent_source_bytes=$(stat -c %s "$project/src/DScript.sml")
 cat > "$project/src/DScript.sml" <<'SML'
 Theory D
 Ancestors P
@@ -997,7 +1002,9 @@ expect_exec_action stale-declaration 1 "status=failed" "failure=proof"
 require_grep "^$p_cache_key$" "$control/no-cache-gets"
 cmp "$tmpdir/dependent.index" "$dependent_index"
 dependent_bytes=$(exec_action_phase_ms dependent keptfilebytes)
-[[ "$dependent_bytes" -gt 0 && $(exec_action_phase_ms stale-declaration keptfilebytes) == "$dependent_bytes" ]]
+[[ $(exec_action_phase_ms stale-declaration resdepsn) == 1 ]]
+source_delta=$(( $(stat -c %s "$project/src/DScript.sml") - dependent_source_bytes ))
+[[ "$dependent_bytes" -gt 0 && $(exec_action_phase_ms stale-declaration keptfilebytes) == "$((dependent_bytes + source_delta))" ]]
 
 # A probe-only failure can still save a point. It cannot satisfy a later
 # request for a continuation of that same point.
@@ -1094,17 +1101,29 @@ require_grep '^ok$' "$tmpdir/marked-check-only-failure.result.published"
 require_grep "^source=$(sha256sum "$project/src/DScript.sml" | cut -d' ' -f1)$" "$dependent_index"
 require_grep '^context-ref ' "$dependent_index"
 file_family=$cache/checkpoint-store/$(sed -n 's/^family=//p' "$dependent_index")
-heap_key=$(sed -n 's/^holbuild shared-heap publish .* heap=\([0-9a-f]*\) result=pending-standalone .*/\1/p' "$tmpdir/marked-check-only-failure.log")
-require_grep "^heap_key=$heap_key$" "$dependent_index"
-preload=$cache/checkpoint-store/$(sed -n 's/^preload_family=//p' "$dependent_index")/deps_loaded.save
+scoped_heap_key=$(sed -n 's/^holbuild shared-heap publish .* heap=\([0-9a-f]*\) result=pending-standalone .*/\1/p' "$tmpdir/marked-check-only-failure.log")
+checked_heap_key=$(sed -n 's/^heap_key=//p' "$tmpdir/dependent.index")
+[[ -n "$scoped_heap_key" && "$scoped_heap_key" != "$checked_heap_key" ]]
+require_grep "^heap_key=$checked_heap_key$" "$dependent_index"
+require_grep "^preload_family=probe-source-deps-$scoped_heap_key$" "$dependent_index"
+preload=$cache/checkpoint-store/probe-source-deps-$scoped_heap_key/deps_loaded.save
 require_file "$preload"
-# The host-only toolchain identity sidecars are counted in kepthostbytes.
-file_bytes=$(find "$file_family" "$preload" -type f ! -name '*.toolchain' -printf '%D %i %s\n' |
-  sort -u | awk '{bytes += $3} END {printf "%.0f\n", bytes}')
-[[ $(exec_action_phase_ms marked-check-only-failure keptfilebytes) == "$file_bytes" ]]
+require_file "$preload.source"
 standalone=$(grep -rl '^holbuild-shared-failed-prefix-v1$' "$tmpdir/remote/ac")
-diff -u <(printf '%s\n' leaf 'sidecar .meta' 'sidecar .ok' 'sidecar .prefix') \
-  <(awk '/^blob=/ {if ($2 == "leaf") print $2; else print $2, $3}' "$standalone" | sort)
+diff -u <(printf '%s\n' 'call-source DScript.sml' 'call-source DScript.sml' leaf 'sidecar .meta' 'sidecar .ok' 'sidecar .prefix') \
+  <(awk '/^blob=/ {
+    if ($2 == "leaf") print $2; else if ($2 == "call-source") print $2, $6; else print $2, $3
+  }' "$standalone" | sort)
+mapfile -t captured_sources < <(awk -v store="$cache/checkpoint-store" '/^blob=/ && $2 == "call-source" {
+  print store "/probe-source-" $4 "/.holbuild/stage/action/" $5 "/" $6
+}' "$standalone")
+for captured_source in "${captured_sources[@]}"; do
+  cmp "$project/src/DScript.sml" "$captured_source"
+done
+# The host-only toolchain identity sidecars are counted in kepthostbytes.
+file_bytes=$(find "$file_family" "$preload" "$preload.source" "${captured_sources[@]}" \
+  -type f ! -name '*.toolchain' -printf '%D %i %s\n' | sort -u | awk '{bytes += $3} END {printf "%.0f\n", bytes}')
+[[ $(exec_action_phase_ms marked-check-only-failure keptfilebytes) == "$file_bytes" ]]
 [[ -z $(grep -rEl '^holbuild-shared-(heap|checkpoint)-v1$' "$tmpdir/remote/ac") ]]
 
 # The host store only retains dependency heaps that match the preload capture.
@@ -1256,21 +1275,28 @@ done
 # the checkpoint store is on a separate filesystem.
 printf '(* Fresh deps with sharing off. *)\n' >> "$project/src/DScript.sml"
 fresh_spec=$(dependent_spec)
-run_unscoped_action shared-fresh "$seed_cache" "$fresh_spec" "$seed_cwd" src/DScript.sml --checkout shared-preload
+run_exec_action_worker shared-fresh "$seed_cache" "$fresh_spec" "$seed_cwd" --checkout shared-preload
 expect_exec_action shared-fresh 0 "status=built"
 [[ $(exec_action_phase_ms shared-fresh checkpointsaves) == 1 ]]
 shared_preload=$kept_store/$(sed -n 's/^preload_family=//p' "$shared_index")/deps_loaded.save
 require_file "$shared_preload"
-shared_bytes=$(stat -c %s "$shared_preload")
+shared_source=$(printf '%s\n' "$kept_store"/probe-source-*/.holbuild/stage/action/src/DScript.sml)
+cmp "$project/src/DScript.sml" "$shared_source"
+fresh_source_bytes=$(stat -c %s "$shared_source")
+shared_bytes=$(( $(stat -c %s "$shared_preload") + $(stat -c %s "$shared_preload.source") + fresh_source_bytes ))
 [[ "$shared_bytes" -gt 0 && $(exec_action_phase_ms shared-fresh keptfilebytes) == "$shared_bytes" ]]
 
 printf '(* Reuse with sharing off. *)\n' >> "$project/src/DScript.sml"
 reused_spec=$(dependent_spec)
+# Wait for the fresh child's inherited view lease before testing reuse.
+flock -x -w 15 "${shared_source%/.holbuild/*}/source-view" true
 run_exec_action_worker shared-reused "$seed_cache" "$reused_spec" "$seed_cwd" --checkout shared-preload
 expect_exec_action shared-reused 0 "status=built"
 [[ $(exec_action_phase_ms shared-reused resdepsn) == 1 ]]
 [[ $(exec_action_phase_ms shared-reused checkpointsaves) == 0 ]]
-[[ $(exec_action_phase_ms shared-reused keptfilebytes) == "$shared_bytes" ]]
+cmp "$project/src/DScript.sml" "$shared_source"
+source_delta=$(( $(stat -c %s "$shared_source") - fresh_source_bytes ))
+[[ $(exec_action_phase_ms shared-reused keptfilebytes) == "$((shared_bytes + source_delta))" ]]
 
 # A standalone prefix written while using a shared heap is still discoverable.
 mv "$seed_cache" "$tmpdir/shared-prefix-seed-worker"
@@ -1345,7 +1371,7 @@ printf '\nval cache_cycle_b = ();\n' >> "$source_file"
 spec_cache_cycle_b=$(edit_spec cache-cycle-b --check-only --checkpoint-seconds 0)
 rewind_cache=$tmpdir/worker-cache-cycle-a
 rewind_cwd=$tmpdir/cwd-cache-cycle-a
-run_unscoped_action cache-cycle-b "$rewind_cache" "$spec_cache_cycle_b" "$rewind_cwd" src/AScript.sml --checkout rewind
+run_exec_action_worker cache-cycle-b "$rewind_cache" "$spec_cache_cycle_b" "$rewind_cwd" --checkout rewind
 expect_exec_action cache-cycle-b 0 "status=built"
 rewind_index=$(printf '%s\n' "$rewind_cache/$checked_indexes"/checked-*/current)
 require_grep "^source=$(sha256sum "$source_file" | cut -d' ' -f1)$" "$rewind_index"

@@ -254,7 +254,8 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
            "val _ = HolbuildProbePoints.replay_ended ();\n")
       in launch {chain = rev restored, script = script, setup = setup, points = points,
                  restored = restored, deps_heap = deps_heap, modules = modules,
-                 sources = if isSome before_state then HolbuildCallSource.add (valOf source_stage) sources else []} end
+                 sources = case source_stage of
+                     NONE => sources | SOME source => HolbuildCallSource.add source sources} end
     fun start modules =
       if from_start then run save_before (from_script_start modules)
       else raise NoState "no saved state is usable before the requested place"
@@ -262,7 +263,11 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
       let
         fun replay slot (record : Checked.record) deps_output_key =
           let
-            val contexts = List.filter (parents_match o #parents)
+            fun same_action (state : Checked.state) =
+              case #context_use state of
+                  Checked.LocationOnly {input_key, ...} => input_key = #input_key action
+                | _ => true
+            val contexts = List.filter (fn state => same_action state andalso parents_match (#parents state))
               (replay_contexts slot record staged heap_key (location_limit source (hd locations)) deps_output_key)
             fun restore before_state states =
               from_contexts check kept store (#family record) states
@@ -280,7 +285,7 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
                           (* An uncertified state is only for replay with the original action inputs. *)
                           restore NONE (List.filter (fn state =>
                             case #context_use state of
-                                Checked.LocationOnly key => key = #input_key action
+                                Checked.LocationOnly _ => true
                               | _ => false) other)
                   end
           end
@@ -339,6 +344,8 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
     val _ = Base.ensure_dir checkpoints
     fun run_one slot (d : Checked.declaration) {boundary = before_byte, restored, deps_heap, modules = _, sources} =
       let
+        val captured = case source_stage of
+            NONE => sources | SOME source => HolbuildCallSource.add source sources
         val {start, boundary, ...} = d
         val save = Path.concat (checkpoints, "prepared-" ^ Int.toString boundary ^ ".save")
         val log = Path.concat (stage, "preparation-hol.log")
@@ -415,8 +422,7 @@ fun save_contexts check tc (staged as {stage, checkpoints, store, environment, a
           in
             if parents_match (!parents) andalso
                retain slot {declaration = d, path = save, restored = restored, deps_heap = deps_heap,
-                            parents = !parents, sources = case source_stage of
-                              NONE => [] | SOME source => HolbuildCallSource.add source sources} saved
+                            parents = !parents, sources = captured} saved
             then SOME saved else NONE
           end
       end

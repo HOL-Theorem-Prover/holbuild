@@ -84,16 +84,29 @@ SML
 # heap key names the action root's path.  A slot held before an upload is
 # moved out until it is released, so others run there meanwhile.
 root=$tmpdir/slot
+portable_store=false
+declare -A stores
 slot() {
   mkdir -p "$tmpdir/slots/$1" "$tmpdir/$2-store"
-  ln -sfn "$tmpdir/$2-store" "$tmpdir/slots/$1/checkpoint-store"
+  stores[$1]=$tmpdir/$2-store
+  ln -sfn "${stores[$1]}" "$tmpdir/slots/$1/checkpoint-store"
   link_hol_toolchain_cache "$tmpdir/slots/$1"
 }
 mount_slot() {
   [[ ! -e "$root" ]] || { echo "a slot is still mounted" >&2; exit 1; }
   mv "$tmpdir/slots/$1" "$root"
+  if $portable_store; then
+    rm "$root/checkpoint-store"
+    mv "${stores[$1]}" "$root/checkpoint-store"
+  fi
 }
-unmount_slot() { mv "$root" "$tmpdir/slots/$1"; }
+unmount_slot() {
+  if $portable_store; then
+    mv "$root/checkpoint-store" "${stores[$1]}"
+    ln -s "${stores[$1]}" "$root/checkpoint-store"
+  fi
+  mv "$root" "$tmpdir/slots/$1"
+}
 slot a1 host-a
 slot a2 host-a
 slot b1 host-b
@@ -1101,8 +1114,9 @@ cold_pass() {
   claim=$(comm -13 <(echo "$before") <(claims))
   [[ -n "$claim" && $(wc -l <<< "$claim") == 1 ]] || { echo "$1 answered with new claims '$claim'" >&2; exit 1; }
   if grep -qx 'time=0' "$claim"; then echo "$1 answered with its claim released" >&2; exit 1; fi
-  heap_key=$(sed -n 's/^holbuild shared-heap lookup .* heap=\([^ ]*\) result=miss$/\1/p' "$tmpdir/$1.log")
-  [[ -n "$heap_key" ]] || { echo "$1 looked up no heap" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
+  heap_key=$(sed -n 's/^heap-key=//p' "$tmpdir/$1.result")
+  [[ -n "$heap_key" ]] || { echo "$1 announced no heap" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
+  require_grep "shared-heap lookup .* heap=$heap_key result=miss$" "$tmpdir/$1.log"
   heap_entry=$tmpdir/remote/ac/$(exec_action_cache_key "$heap_key")
   sed 's/^Theory T$/Theory U/' "$project/src/TScript.sml" > "$project/src/UScript.sml"
   theory=U export_t "$1-sibling"
@@ -1200,9 +1214,29 @@ ancestor=D
 
 # The marked worker's early result carries timings and handles while the
 # saved checkpoints are still waiting to upload.
+# Each host sees its own store at the same absolute path in the fleet.
+portable_store=true
+cat > "$project/src/ScopedPrefixLib.sig" <<'SML'
+signature ScopedPrefixLib = sig val script : string end
+SML
+cat > "$project/src/ScopedPrefixLib.sml" <<'SML'
+structure ScopedPrefixLib :> ScopedPrefixLib =
+struct
+  val script = OS.Path.concat (OS.FileSys.getDir (), "TScript.sml")
+end
+SML
 write_marked_t() {
   write_t "$@"
+  sed -i '/^Ancestors /a Libs ScopedPrefixLib' "$project/src/TScript.sml"
   sed -i '/^Theorem t1:/e cat' "$project/src/TScript.sml" <<'SML'
+fun expect_revision expected goal =
+  let
+    val input = TextIO.openIn ScopedPrefixLib.script
+    val text = TextIO.inputAll input before TextIO.closeIn input
+  in
+    if String.isSubstring expected text then ALL_TAC goal
+    else raise Fail "restored prefix read another script revision"
+  end
 val goal_clock_armed = ref false
 fun arm_goal_clock g = (goal_clock_armed := true; ALL_TAC g)
 val _ = temp_add_user_printer ("proof-step-clock", ``(1:num)``,
@@ -1216,13 +1250,24 @@ val _ = temp_add_user_printer ("proof-step-clock", ``(1:num)``,
 SML
 }
 write_marked_t 2 "marked seed"
-# Early publication uses a shared heap. Seed it through an ordinary build.
-export_t ordinary-seed
-worker ordinary-seed a1
-expect_exec_action ordinary-seed 1 "status=failed" "failure=proof"
+seed_digest=$(sha256sum "$project/src/TScript.sml" | cut -d' ' -f1)
 export_t marked-seed --probes-may-follow
-worker marked-seed a1
+start marked-seed a1
+pending marked-seed
+
+sed -i 's/FAIL_TAC "marked seed failure"/expect_revision "changed revision" >> simp[]/' "$project/src/TScript.sml"
+printf '\n(* changed revision *)\n' >> "$project/src/TScript.sml"
+cp "$project/src/TScript.sml" "$tmpdir/scoped-native-retry.sml"
+export_t scoped-native-retry
+worker scoped-native-retry a2 --last-host
+expect_exec_action scoped-native-retry 0 "status=built"
+[[ $(exec_action_phase_ms scoped-native-retry resfpn) == 1 ]]
+
+finish marked-seed
 expect_exec_action marked-seed 1 "status=failed" "failure=proof"
+published marked-seed ok
+marked_heap=$(sed -n 's/^heap-key=//p' "$tmpdir/marked-seed.result")
+require_grep "^source-ref=$seed_digest" "$tmpdir/remote/ac/$(exec_action_cache_key "$marked_heap")"
 seed_log="$tmpdir/remote/cas/$(result_log_hash "$tmpdir/marked-seed.result")"
 
 extra_step='arm_goal_clock >> (fn g => (ignore (cheat g); ALL_TAC g)) >> ' write_marked_t 3 "marked early"
@@ -1279,3 +1324,92 @@ PY
 
 finish marked-early
 expect_exec_action marked-early 1 "status=failed" "failure=proof"
+[[ $(exec_action_phase_ms marked-early resdepsn) == 1 ]]
+
+# A load-ahead child must restart and pin the scoped heap's source view.
+sed 's/changed revision/ahead revision/g' "$tmpdir/scoped-native-retry.sml" > "$project/src/TScript.sml"
+export_t scoped-native-ahead
+parent_key=$(action_field "$tmpdir/batch-cold-upload-fails.txt" abu:DTheory 2)
+parent_spec=$(action_field "$tmpdir/batch-cold-upload-fails.txt" abu:DTheory 4)
+parent_entry=$tmpdir/remote/ac/$(exec_action_cache_key "$parent_key")
+mv "$parent_entry" "$tmpdir/parent-entry"
+mount_slot c1
+HOLBUILD_CACHE=$root "$real_bin" --remote-cache "$url" exec-action "$spec" --share-heaps --cache-limit-gb 1000 \
+  --ahead-parent "$parent_key:$parent_spec" --result "$tmpdir/scoped-native-ahead.result" \
+  > "$tmpdir/scoped-native-ahead.log" 2>&1 &
+ahead_pid=$!
+action_pids+=("$ahead_pid")
+if ! wait_for_exec_action_marker "$root/action/.holbuild/ahead/waiting-DTheory" "$ahead_pid"; then
+  cat "$tmpdir/scoped-native-ahead.log" >&2
+  exit 1
+fi
+mv "$tmpdir/parent-entry" "$parent_entry"
+worker_status=0
+wait "$ahead_pid" || worker_status=$?
+reaped "$ahead_pid"
+unmount_slot c1
+expect_exec_action scoped-native-ahead 0 "status=built"
+require_grep "shared-heap lookup .* heap=$marked_heap result=hit$" "$tmpdir/scoped-native-ahead.log"
+require_grep 'loading ahead found a build to reuse' "$tmpdir/scoped-native-ahead.log"
+[[ $(exec_action_phase_ms scoped-native-ahead resfpn) == 1 ]]
+
+cat > "$project/src/UScript.sml" <<SML
+Theory U
+Ancestors $ancestor
+Libs ScopedPrefixLib
+SML
+theory=U export_t competing-ordinary-heap
+worker competing-ordinary-heap b1
+expect_exec_action competing-ordinary-heap 0 "status=built"
+sed 's/changed revision/peer revision/g' "$tmpdir/scoped-native-retry.sml" > "$project/src/TScript.sml"
+export_t scoped-native-peer
+worker scoped-native-peer b1
+expect_exec_action scoped-native-peer 0 "status=built"
+[[ $(exec_action_phase_ms scoped-native-peer resfpn) == 1 ]]
+
+# A fresh marked check-only failure publishes its standalone prefix and
+# verifies the captured source for both local and remote native retries.
+ancestor=J
+sed "s/^Theory A$/Theory $ancestor/" "$project/src/AScript.sml" > "$project/src/${ancestor}Script.sml"
+write_marked_t 2 "standalone seed"
+export_t scoped-standalone --check-only --probes-may-follow --checkpoint-seconds 0
+start scoped-standalone a1
+pending scoped-standalone
+require_no_grep '^publication-scope=' "$tmpdir/scoped-standalone.result"
+finish scoped-standalone
+expect_exec_action scoped-standalone 1 "status=failed" "failure=proof"
+published scoped-standalone ok
+
+sed 's/FAIL_TAC "standalone seed failure"/expect_revision "standalone peer revision" >> simp[]/' \
+  "$project/src/TScript.sml" > "$tmpdir/standalone-peer.sml"
+(
+  cp "$project/src/TScript.sml" "$tmpdir/standalone-seed.sml"
+  cp "$tmpdir/standalone-peer.sml" "$project/src/TScript.sml"
+  printf '\n(* standalone peer revision *)\n' >> "$project/src/TScript.sml"
+  export_t scoped-standalone-peer
+  worker scoped-standalone-peer d1
+  expect_exec_action scoped-standalone-peer 0 "status=built"
+  [[ $(exec_action_phase_ms scoped-standalone-peer resfpn) == 1 ]]
+  cp "$tmpdir/standalone-seed.sml" "$project/src/TScript.sml"
+)
+
+sed -i 's/FAIL_TAC "standalone seed failure"/expect_revision "unmarked revision" >> ALL_TAC >> FAIL_TAC "unmarked scoped failure"/' \
+  "$project/src/TScript.sml"
+printf '\n(* unmarked revision *)\n' >> "$project/src/TScript.sml"
+export_t scoped-standalone-local --checkpoint-seconds 0
+worker scoped-standalone-local a2 --last-host
+expect_exec_action scoped-standalone-local 1 "status=failed" "failure=proof"
+failed scoped-standalone-local "unmarked scoped"
+[[ $(exec_action_phase_ms scoped-standalone-local resfpn) == 1 ]]
+
+sed -i 's/FAIL_TAC "unmarked scoped failure"/expect_revision "unmarked retry" >> simp[]/' "$project/src/TScript.sml"
+printf '\n(* unmarked retry *)\n' >> "$project/src/TScript.sml"
+for slot in a1 b2; do
+  printf '(* %s *)\n' "$slot" >> "$project/src/TScript.sml"
+  name=scoped-unmarked-retry-$slot
+  export_t "$name"
+  worker "$name" "$slot"
+  expect_exec_action "$name" 0 "status=built"
+  [[ $(exec_action_phase_ms "$name" resfpn) == 1 ]]
+  require_grep 'restoring proof-ir prefix with 5 successful leaf steps' "$tmpdir/$name.log"
+done

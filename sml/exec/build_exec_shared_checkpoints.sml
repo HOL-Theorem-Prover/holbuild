@@ -97,12 +97,12 @@ fun checked_preload_family_for portable heap_key =
   if portable then CheckpointStorage.probe_family_prefix ^ "portable-deps-" ^ heap_key
   else checked_preload_family heap_key
 
-fun source_heap_key heap_key source (action : Base.theory_action) =
+fun source_heap_key heap_key (action : Base.theory_action) =
   HolbuildHash.string_sha256
-    (KV.render ["holbuild-source-deps-v1", heap_key, #package action, #relative_path action, source])
+    (KV.render ["holbuild-source-deps-v2", heap_key, #package action, #relative_path action])
 
-fun source_preload_family heap_key source action =
-  CheckpointStorage.probe_family_prefix ^ "source-deps-" ^ source_heap_key heap_key source action
+fun source_preload_family heap_key action =
+  CheckpointStorage.probe_family_prefix ^ "source-deps-" ^ source_heap_key heap_key action
 
 fun source_script digest (action : Base.theory_action) =
   {digest = digest, directory = #script_dir action, name = Path.file (#source_file action)}
@@ -134,7 +134,7 @@ fun stamp_source_preload stored source sha verified =
 fun with_verified_source_preload {store, heap, stored} script use =
   if not (CheckpointStorage.file_exists stored) then NONE
   else CheckpointStorage.with_store_family_lease store heap (fn () =>
-    Option.mapPartial (fn source => if HolbuildCallSource.matches_script script source then use source else NONE)
+    Option.mapPartial (fn source => if HolbuildCallSource.matches_identity script source then use source else NONE)
       (preload_source stored stored))
 
 fun with_source_preload pin (location as {stored, ...}) script installed place use =
@@ -207,6 +207,11 @@ fun shared_heap_claim_live (SOME text) =
 
 fun shared_heap_claimed remote heap_key =
   shared_heap_claim_live (read_shared_heap_claim remote (shared_heap_claim_key heap_key))
+
+fun lookup_heap remote heap_key =
+  if isSome (read_heap_entry remote heap_key) then "hit"
+  else if shared_heap_claimed remote heap_key then "claimed"
+  else "miss"
 
 fun await_shared_heap counted remote heap_key deadline =
   let
@@ -511,7 +516,8 @@ sig
   type module_references
   datatype state_kind = Context of ProofSetup.proof_timeouts | FailedStep of ProofSetup.proof_timeouts |
                         FailedPoint of ProofSetup.proof_timeouts | Hole
-  datatype context_use = CheckedOnly | LocationOnly of string | Portable of HolbuildCallSource.t list |
+  datatype context_use = CheckedOnly | LocationOnly of {input_key : string, sources : HolbuildCallSource.t list} |
+    Portable of HolbuildCallSource.t list |
                          EditOnly of HolbuildCallSource.t list
   type state = {start : int, boundary : int, prefix : string, reference : string, id : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
@@ -567,14 +573,15 @@ sig
       -> state option
   val accept_cached : slot -> {generation : string, deps_output_key : string, heap_key : string} ->
                       string -> WorkerInputs.action_spec -> bool
-  (* False if a later run has written the slot. *)
+  (* Returns the installed index when the slot accepts the write. *)
   val write : slot -> {generation : string, carry_previous : bool, edit_base : string option,
                        attempt : string, inputs : inputs option, context_use : context_use,
                        action : Base.theory_action, base_state : string, source : string, source_hash : string,
                        context_paths : {start : int, boundary : int, path : string} list,
                        resumed : TheoryActions.edit_resume option, resume_before : int, prefix_complete : bool, declaration_ends : int list,
                        theorem_checkpoints : HolbuildTheoryCheckpoints.checkpoint list, evidence : evidence, points : state list,
-                       deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option} -> bool
+                       deps_output_key : string, heap_key : string, timeouts : ProofSetup.proof_timeouts, preload_family : string option}
+      -> record option
 end =
 struct
   structure Protocol = HolbuildAnalysisProtocol
@@ -588,7 +595,8 @@ struct
   datatype module_references = SavedModules of Substring.substring | NewModules of TheoryActions.module_reference list
   datatype state_kind = Context of ProofSetup.proof_timeouts | FailedStep of ProofSetup.proof_timeouts |
                         FailedPoint of ProofSetup.proof_timeouts | Hole
-  datatype context_use = CheckedOnly | LocationOnly of string | Portable of HolbuildCallSource.t list |
+  datatype context_use = CheckedOnly | LocationOnly of {input_key : string, sources : HolbuildCallSource.t list} |
+    Portable of HolbuildCallSource.t list |
                          EditOnly of HolbuildCallSource.t list
   type state = {start : int, boundary : int, prefix : string, reference : string, id : string,
                 kind : state_kind, deps_key : string, deps_output_key : string, parents : (string * string) list,
@@ -686,6 +694,7 @@ struct
 
   fun state_sources ({context_use = Portable sources, ...} : state) = sources
     | state_sources ({context_use = EditOnly sources, ...}) = sources
+    | state_sources ({context_use = LocationOnly {sources, ...}, ...}) = sources
     | state_sources _ = []
 
   fun state_modules ({modules, ...} : state) =
@@ -734,11 +743,11 @@ struct
               [prefix, id] => Binarymap.insert (ids, prefix, id)
             | _ => raise Base.Error "invalid checked context ID"
         val context_ids = foldl context_id (Binarymap.mkDict String.compare) (index_rows lines "context-id")
-        val portable = Redblackset.addList (Redblackset.empty String.compare,
-          map decode (index_rows lines "portable-context"))
         fun location_context (row, contexts) =
           case map decode (row_fields row) of
-              [reference, input_key] => Binarymap.insert (contexts, reference, LocationOnly input_key)
+              reference :: input_key :: sources =>
+                Binarymap.insert (contexts, reference, LocationOnly
+                  {input_key = input_key, sources = map HolbuildCallSource.decode sources})
             | _ => raise Base.Error "invalid checked location context"
         val location_only = foldl location_context (Binarymap.mkDict String.compare) (index_rows lines "location-context")
         fun source_context scope (row, contexts) =
@@ -752,9 +761,7 @@ struct
         fun context_use reference =
           case Binarymap.peek (proven, reference) of
               SOME use => use
-            | NONE =>
-                if Redblackset.member (portable, reference) then LocationOnly (required lines "input_key")
-                else getOpt (Binarymap.peek (location_only, reference), CheckedOnly)
+            | NONE => getOpt (Binarymap.peek (location_only, reference), CheckedOnly)
         fun module_list (row, lists) =
           case row_fields row of
               [key, encoded] =>
@@ -969,7 +976,8 @@ struct
         case #context_use state of
             Portable sources => [row "source-context" (#reference state :: map HolbuildCallSource.encode sources)]
           | EditOnly sources => [row "edit-source" (#reference state :: map HolbuildCallSource.encode sources)]
-          | LocationOnly input_key => [row "location-context" [#reference state, input_key]]
+          | LocationOnly {input_key, sources} =>
+              [row "location-context" (#reference state :: input_key :: map HolbuildCallSource.encode sources)]
           | CheckedOnly => []
     in
       (row kind (timeout @
@@ -1348,7 +1356,8 @@ struct
               let
                 val remaining_ends = List.filter (fn boundary =>
                   not (Redblackset.member (fresh_boundaries, boundary))) declaration_ends
-                val allow_edited = origin = source_hash orelse edit_base = SOME origin
+                val allow_edited = origin = source_hash orelse
+                  (case edit_base of SOME base => origin = base | NONE => carry_previous)
                 val valid = matching_contexts allow_edited store prior {action = action, source = source,
                       first_changed = size source, deps_output_key = deps_output_key, heap_key = heap_key,
                       declaration_ends = remaining_ends, requested_timeouts = timeouts}
@@ -1438,7 +1447,7 @@ struct
           (fn () => publish (if carry_previous then read slot else NONE)))
     in
       Option.app (trace_declarations generation) record;
-      isSome record
+      record
     end handle CheckpointStorage.UnusableState msg => raise Base.Error msg
 end
 
@@ -1463,8 +1472,7 @@ fun shared_context scope heap_only checkout cache checkpoint_root tc root policy
     val base = TheoryActions.action_checkpoint_base checkpoint_root action
     val ordinary_key = shared_heap_key tc root action
     val heap_key = case scope of OrdinaryHeap => ordinary_key
-      | SourceHeap {script, ...} => source_heap_key ordinary_key (#digest script) action
-    val heap_only = heap_only orelse (case scope of SourceHeap _ => true | OrdinaryHeap => false)
+      | SourceHeap _ => source_heap_key ordinary_key action
     val index_key = shared_index_key heap_key action
   in
     {store = CheckpointStorage.share_store cache, checkpoint_root = checkpoint_root,
@@ -1486,11 +1494,24 @@ fun heap_source store script text =
     val source = HolbuildCallSource.decode encoded
     val (digest, _) = shared_manifest_file "source" (shared_manifest_entries text)
   in
-    if HolbuildCallSource.matches_script script source andalso digest = HolbuildCallSource.digest source
+    if HolbuildCallSource.matches_identity script source andalso digest = HolbuildCallSource.digest source
     then (ignore (HolbuildCallSource.path store source); SOME source)
     else NONE
   end
   handle Option => NONE | Base.Error _ => NONE | HolbuildCallSource.Unavailable => NONE | OS.SysErr _ => NONE
+
+fun checkpoint_sources scope entries =
+  let
+    val sources = shared_manifest_files "call-source" (fn (digest, encoded) =>
+      let val source = HolbuildCallSource.decode encoded
+      in if HolbuildCallSource.digest source = digest then source else raise HolbuildCallSource.Unavailable end) entries
+  in
+    case scope of
+        OrdinaryHeap => if null sources then [] else raise HolbuildCallSource.Unavailable
+      | SourceHeap {script, ...} =>
+          if not (null sources) andalso List.all (HolbuildCallSource.matches_identity script) sources
+          then sources else raise HolbuildCallSource.Unavailable
+  end
 
 fun heap_parent_ok base_state heap =
   case TheoryActions.saved_parent heap of
@@ -1505,6 +1526,33 @@ fun standalone_failed_prefix direct_only ({heap_only, base_state, candidates, ..
                            #accepts c () andalso (not direct_only orelse heap_parent_ok base_state (#path c))) candidates
 
 fun staged_heap_dir store heap_key = TheoryActions.store_path store heap_key "pending"
+
+fun has_source_prefix remote (ctx : shared_context) =
+  let
+    val {candidates, store, heap_key, index_key, standalone_key, record_key, ...} = ctx
+    fun candidate c = List.exists (fn key => key = shared_candidate_key heap_key c)
+    fun standalone () =
+      case HolbuildRemoteCache.get_action remote standalone_key of
+          NONE => false
+        | SOME text => List.exists (fn (c : shared_candidate) =>
+            #kind c = "failed_prefix" andalso SOME (#key c) = KV.find "key" (KV.lines text)) candidates
+    fun staged marker =
+      case String.tokens Char.isSpace (Base.read_text marker) of
+          [heap, _] =>
+            if not (WorkerInputs.sha256_text heap) then false
+            else
+              let val key = KV.find "key" (KV.lines (Base.read_text (local_record_path store heap record_key)))
+              in List.exists (fn (c : shared_candidate) => SOME (#key c) = key) candidates end
+        | _ => false
+      handle IO.Io _ => false | OS.SysErr _ => false
+  in
+    not (null candidates) andalso
+    (case read_shared_index (fn read => read ()) remote index_key of
+         SOME keys => List.exists (fn c => candidate c keys) candidates
+       | NONE => false)
+    orelse standalone () orelse
+    List.exists staged (CheckpointStorage.children (staged_heap_dir store heap_key))
+  end
 
 fun local_heap_modules_present store heap =
   List.all (fn (id, path) => TheoryActions.store_module_file store path andalso TheoryActions.module_file_id path = SOME id)
@@ -1636,10 +1684,12 @@ fun prefix_preload acquire_record store checkout checkpoint_root tc (action : Ba
 type shared_restore =
   {heap : string option, files : (string * string) list, stale : string list, missing : string list,
    poisoned : string option, entry : string option,
-   prefix : {key : string, entries : shared_manifest_entry list} option, staged : bool}
+   prefix : {key : string, entries : shared_manifest_entry list} option,
+   sources : HolbuildCallSource.t list, staged : bool}
 
 val nothing_restored : shared_restore =
-  {heap = NONE, files = [], stale = [], missing = [], poisoned = NONE, entry = NONE, prefix = NONE, staged = false}
+  {heap = NONE, files = [], stale = [], missing = [], poisoned = NONE, entry = NONE, prefix = NONE,
+   sources = [], staged = false}
 
 datatype heap_module_state = ModuleMatches | ModuleWrong | ModulePoisoned
 
@@ -1656,6 +1706,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
     val heap_rechecked = ref false
     val poisoned = ref (NONE : string option)
     val restored_prefix = ref (NONE : {key : string, entries : shared_manifest_entry list} option)
+    val restored_sources = ref ([] : HolbuildCallSource.t list)
     val refused = ref ([] : string list)
     fun was_refused key = List.exists (fn k => k = key) (!refused)
     (* Stale, so a fresh failure of this proof replaces the entry. *)
@@ -1805,6 +1856,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
     val candidate_key = shared_candidate_key heap_key
     fun restore_chain key heap (c : shared_candidate) entries =
       let
+        val sources = checkpoint_sources scope entries
         val (leaf, leaf_rel) = shared_manifest_file "leaf" entries
         val _ = if tree_path checkpoint_root leaf_rel = #path c then ()
                 else raise Base.Error "shared checkpoint manifest names another checkpoint"
@@ -1848,6 +1900,7 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                  " checkpoint " ^ leaf_rel ^ "\n");
               HolbuildStatus.message_stdout
                 ("holbuild resume: selected shared " ^ #kind c ^ " checkpoint " ^ key ^ "\n");
+              restored_sources := sources;
               if Option.isSome heap andalso #kind c = "failed_prefix" then
                 restored_prefix := SOME {key = #key c, entries = entries}
               else ();
@@ -1975,8 +2028,10 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
            | e => (lookup := (case e of HolbuildRemoteCache.Unavailable _ => "unavailable" | _ => "stale");
                    Base.warn ("could not restore the shared heap: " ^ General.exnMessage e);
                    wipe (); no_files)
+    fun resumable_standalone () =
+      if resumes andalso not (#heap_only ctx) then try_standalone () else NONE
     fun or_standalone (restored as {files = [], ...}) =
-          (case (if resumes andalso not (#heap_only ctx) then try_standalone () else NONE) of
+          (case resumable_standalone () of
                SOME standalone => standalone
              | NONE => restored)
       | or_standalone restored = restored
@@ -2059,7 +2114,8 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
     fun valid_scope text =
       case scope of
           OrdinaryHeap => not (isSome (KV.find "source-ref" (KV.lines text)))
-        | SourceHeap {script, ...} => isSome (heap_source store script text)
+        | SourceHeap {script, ...} =>
+            (Base.ensure_dir store; isSome (heap_source store script text))
     fun restore_heap text =
       if not (valid_scope text) then (lookup := "stale"; no_files)
       else
@@ -2080,10 +2136,18 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
              let
                fun given_up () = (lookup := "stale"; no_files)
                fun declined () = declines {key = heap_key, heap = heap, entry = text}
+               fun deps_only () =
+                 case scope of
+                     OrdinaryHeap => try_heap heap
+                   | SourceHeap _ =>
+                       (* A marked check can publish its standalone prefix and dependency heap together. *)
+                       (case resumable_standalone () of
+                            SOME standalone => standalone
+                          | NONE => try_heap heap)
                fun rest resumable =
                  case first_window heap resumable of
                      SOME restored => restored
-                   | NONE => if modules_given_up () then given_up () else try_heap heap
+                   | NONE => if modules_given_up () then given_up () else deps_only ()
                fun leading_prefixes (c :: cs) =
                      if #kind c = "failed_prefix"
                      then let val (prefixes, others) = leading_prefixes cs in (c :: prefixes, others) end
@@ -2130,9 +2194,10 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
             else
               let
                 val _ = modules_ok := SOME true
-                val restored = case try_local_record heap of
-                                   SOME restored => restored
-                                 | NONE => try_heap heap
+                val restored = case (try_local_record heap, scope) of
+                                   (SOME restored, _) => restored
+                                 | (NONE, OrdinaryHeap) => try_heap heap
+                                 | (NONE, SourceHeap _) => no_files
               in
                 if Option.isSome (#heap restored) then
                   (lookup := "staged"; add_restore_step "rststagedn" 1; SOME restored)
@@ -2159,9 +2224,8 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
       handle e as WorkerInputs.ActionFailed _ => raise e
            | _ => (modules_ok := NONE; wipe (); NONE)
     val initial =
-      case (restore_step "rstprobe" (fn () => remote_read (fn () => read_heap_entry remote heap_key)), scope) of
-          (NONE, SourceHeap _) => no_files
-        | (NONE, OrdinaryHeap) =>
+      case restore_step "rstprobe" (fn () => remote_read (fn () => read_heap_entry remote heap_key)) of
+          NONE =>
             (case restore_step "rststage" try_staged_heap of
                  SOME restored => restored
                | NONE =>
@@ -2172,12 +2236,21 @@ fun restore_shared_checkpoints_with_preload keep stop preload_start acquire_reco
                  in
                    case heap of NONE => no_files | SOME entry => restore_heap entry
                  end)
-        | (SOME entry, _) => (lookup := "hit"; restore_heap entry)
+        | SOME entry => (lookup := "hit"; restore_heap entry)
     val {heap, files} = or_standalone initial
+    val entry = if isSome heap then !heap_entry else NONE
+    val sources =
+      case (scope, Option.isSome heap, null files) of
+          (_, _, true) => []
+        | (SourceHeap {script, ...}, true, false) =>
+            (case Option.mapPartial (heap_source store script) entry of
+                 SOME source => HolbuildCallSource.add source (!restored_sources)
+               | NONE => !restored_sources)
+        | _ => !restored_sources
   in
     shared_heap_line "lookup" theory heap_key (!lookup);
     {heap = heap, files = files, stale = !stale, missing = !missing, poisoned = !poisoned,
-     entry = if Option.isSome heap then !heap_entry else NONE,
+     entry = entry, sources = sources,
      prefix = if Option.isSome heap then !restored_prefix else NONE,
      staged = Option.isSome heap andalso !lookup = "staged"}
   end
@@ -2197,10 +2270,9 @@ fun restore_source_preload check acquire remote fetch_modules
           acquire remote ctx false false true fetch_modules (fn _ => false)
         val _ = check ()
         fun keep sha source =
-          HolbuildCallSource.with_files check store (WorkerInputs.restore_call_source (SOME remote)) [source] (fn () =>
-            retain_checked_deps_heap (stamp_source_preload stored source sha) (SOME location)
-              {deps_loaded = deps_loaded, source = deps_loaded, deps_key = deps_key, base_state = base_state,
-               module_store = module_store, sha = sha, placed = NONE})
+          retain_checked_deps_heap (stamp_source_preload stored source sha) (SOME location)
+            {deps_loaded = deps_loaded, source = FS.fullPath deps_loaded, deps_key = deps_key, base_state = base_state,
+             module_store = module_store, sha = sha, placed = NONE}
       in
         case (#heap restored, Option.mapPartial (heap_source store script) (#entry restored)) of
             (SOME sha, SOME source) => keep sha source
@@ -2273,6 +2345,7 @@ datatype publish_mode = PublishNow | PublishEarly | PublishStandalone
 fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, checkpoint_root, heap_key, index_key, standalone_key, base_state,
                                               deps_key, deps_loaded, candidates, module_store, scope, ...} : shared_context)
                                ({heap = restored_heap, files = restored, stale, missing, poisoned, prefix, entry, ...} : shared_restore)
+                               {sources : HolbuildCallSource.t list, commit_sources : HolbuildCallSource.t list -> unit}
                                (captured : {missing : int, cone : int, infer : string -> int option} option) failed mode =
   let
     val heap_verdict = ref "none"
@@ -2374,6 +2447,18 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
             (Base.warn ("not publishing the shared deps-loaded heap: it loads " ^ path ^
                    ", outside the theory module store");
              false)
+    fun upload_sources sources =
+      let
+        fun upload source =
+          let val digest = HolbuildCallSource.digest source
+          in
+            if needs_upload digest then
+              WorkerInputs.with_call_source_blob (SOME remote) digest (fn copy => upload_all [(copy, digest)])
+            else ()
+          end
+      in List.app upload sources; List.all (not o needs_upload o HolbuildCallSource.digest) sources end
+    val source_entries =
+      map (fn source => ("call-source", HolbuildCallSource.digest source, HolbuildCallSource.encode source)) sources
     (* Claims are advisory. Verify ownership again after the upload, before replacing the manifest. *)
     fun publish_heap_file heap_file sha =
       if not (heap_parent_ok base_state heap_file) orelse not (modules_ok heap_file) then (verdict "refused"; NONE)
@@ -2403,18 +2488,14 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
                     OrdinaryHeap => NONE
                   | SourceHeap {captured = SOME source, script} =>
                       if HolbuildCallSource.matches_script script source
-                      then (HolbuildCallSource.verify (fn () =>
-                              if cancelled () then raise Thread.Interrupt else ()) store source;
-                            SOME source)
+                      then SOME source
                       else raise Base.Error "the shared heap's source has a different script identity"
                   | SourceHeap _ => raise Base.Error "the shared heap's source was not captured"
-              val source_blob = Option.map (fn file =>
-                (HolbuildCallSource.path store file, HolbuildCallSource.digest file)) source
-              val blobs = (heap_file, sha) :: modules @ (case source_blob of NONE => [] | SOME entry => [entry])
+              val blobs = (heap_file, sha) :: modules
               val manifest =
                 shared_manifest "holbuild-shared-heap-v1" NONE
                   (("heap", sha, "") :: map (fn (path, module) => ("module", module, Path.file path)) modules @
-                   (case source_blob of NONE => [] | SOME (_, digest) => [("source", digest, "")])) ^
+                   (case source of NONE => [] | SOME file => [("source", HolbuildCallSource.digest file, "")])) ^
                 (case source of NONE => "" | SOME file => "source-ref=" ^ HolbuildCallSource.encode file ^ "\n") ^
                 (case captured of SOME {missing, ...} => "missing=" ^ Int.toString missing ^ "\n" | NONE => "")
               (* A store-confirmed missing module refuses worker publication.
@@ -2442,7 +2523,11 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
                            Path.file path);
                      NONE)
                 | _ =>
-              let val _ = upload_all blobs
+              let
+                val refs = List.mapPartial (fn file => file) [source]
+                val _ = if upload_sources refs then ()
+                        else raise Base.Error "could not upload the shared heap's source"
+                val _ = upload_all blobs
               in
               if not (owns_claim claim_text) then (verdict "claim-lost"; NONE)
               else
@@ -2455,7 +2540,8 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
                 in
                   if HolbuildRemoteCache.required (fn () => remote_read (fn () => read_heap_entry remote heap_key))
                      = SOME manifest then
-                    (verdict "published"; TheoryActions.store_add store sha {sha = sha, src = heap_file, save = true}; SOME sha)
+                    (commit_sources refs;
+                     verdict "published"; TheoryActions.store_add store sha {sha = sha, src = heap_file, save = true}; SOME sha)
                   else (verdict "failed"; NONE)
                 end
               end
@@ -2641,7 +2727,7 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
                   (fn ((role, path, _), (_, sha, _)) =>
                     (path, sha, role = "spine" orelse role = "leaf")) (files, entries)
               in
-                SOME (c, key, entries, blobs)
+                SOME (c, key, entries @ source_entries, blobs)
               end
       handle e => (warning c e; NONE)
     fun prehash paths =
@@ -2663,6 +2749,7 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
     fun latest_checkpoint () = List.find (fn c => CheckpointStorage.checkpoint_exists (#path c) andalso #accepts c ()) candidates
     fun write_record heap (c : shared_candidate) entries attempt why =
       let
+        val refs = checkpoint_sources scope entries
         val path = local_record_path store heap (#record_key ctx)
         val tmp = TheoryActions.store_temp path
       in
@@ -2674,8 +2761,9 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
                                             run = TheoryActions.run_stamp (!TheoryActions.run_started),
                                             proof_span = #proof_span c} entries);
          FS.rename {old = tmp, new = path};
+         commit_sources refs;
          TheoryActions.published_record := why;
-         let
+         case scope of SourceHeap _ => () | OrdinaryHeap => let
            val hint = #prefix_hint ctx
            val tmp = TheoryActions.store_temp hint
          in
@@ -2768,8 +2856,9 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
         val prepared = List.mapPartial (prepare false) probes
         val _ = upload_all (List.concat (map (fn (_, _, _, blobs) =>
                                   map (fn (path, sha, _) => (path, sha)) blobs) prepared))
-        val complete = List.filter
-          (fn (_, _, _, blobs) => List.all (fn (_, sha, _) => not (needs_upload sha)) blobs) prepared
+        val complete =
+          if null prepared orelse not (upload_sources sources) then []
+          else List.filter (fn (_, _, _, blobs) => List.all (fn (_, sha, _) => not (needs_upload sha)) blobs) prepared
         fun publish ((c : shared_candidate, key, entries, _), sent) =
           (* Refresh every node when an older entry can still be cached there. *)
           sent := accepted
@@ -2785,6 +2874,8 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
         val _ =
           if publishing then
             (Scheduling.transfer_all publish sending;
+             List.app (fn ((_, _, entries, _), sent) =>
+               if !sent then commit_sources (checkpoint_sources scope entries) else ()) sending;
              TheoryActions.published_checkpoints := !TheoryActions.published_checkpoints + length (List.filter (! o #2) sending))
           else HolbuildStatus.message_stdout "the shared deps-loaded heap was replaced: not publishing its checkpoints\n"
         val add = add_to_store heap (ref (Redblackset.empty String.compare))
@@ -2824,7 +2915,7 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
                   let
                     val _ = upload_all (map (fn (path, sha, _) => (path, sha)) blobs)
                   in
-                    if List.exists (fn (_, sha, _) => needs_upload sha) blobs then ()
+                    if List.exists (fn (_, sha, _) => needs_upload sha) blobs orelse not (upload_sources sources) then ()
                     else
                       let
                         (* A standalone checkpoint's store family is its lowest blob. *)
@@ -2834,7 +2925,8 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
                                        {key = standalone_key,
                                         text = shared_manifest shared_standalone_header (SOME (#kind c)) entries ^
                                                "key=" ^ #key c ^ "\n"})
-                        then (TheoryActions.published_checkpoints := !TheoryActions.published_checkpoints + 1;
+                        then (commit_sources (checkpoint_sources scope entries);
+                              TheoryActions.published_checkpoints := !TheoryActions.published_checkpoints + 1;
                               TheoryActions.pending_checkpoint_published := true)
                         else ();
                         List.app (fn (path, sha, save) => TheoryActions.store_add store family {sha = sha, src = path, save = save})
@@ -2890,7 +2982,9 @@ fun publish_shared_checkpoints cancelled acquire_record remote (ctx as {store, c
     (case mode of
          PublishNow => publish_now ()
        | PublishEarly => publish_now ()
-       | PublishStandalone => publish_standalone true
+       | PublishStandalone =>
+           (publish_standalone true;
+            case scope of SourceHeap {captured = SOME _, ...} => ignore (publish_deps_heap ()) | _ => ())
        | StageOnly (attempt, fresh) =>
            let
              val heap =

@@ -4434,6 +4434,19 @@ run heaps-lost 1 build --remote-exec "$coordinator" --remote-only --wait-for-hea
 require_grep "holbuild: BTheory: dependency heap not in the remote cache: blob $heap_blob is missing" \
   "$tmpdir/heaps-lost.log"
 mv "$tmpdir/heap-blob" "$remote_root/cas/$heap_blob"
+
+write_action_theorem "$project" C bool c_thm 'simp[]'
+write_action_theorem "$project" B C b_thm 'ACCEPT_TAC c_thm'
+run heaps-marked-built 0 build --remote-exec "$coordinator" --remote-only \
+  --probes-may-follow --wait-for-heaps BTheory
+require_grep '^status=built$' "$(b_result)"
+marked_heap=$(sed -n 's/^heap-key=//p' "$(b_result)")
+require_grep '^source-ref=' "$remote_root/ac/$(exec_action_cache_key "$marked_heap")"
+run heaps-marked-cached 0 build --remote-exec "$coordinator" --remote-only \
+  --probes-may-follow --wait-for-heaps BTheory
+require_grep '^status=cached$' "$(b_result)"
+require_grep "^heap-key=$marked_heap$" "$(b_result)"
+
 # A failed theory's worker restored its dependencies from the shared heap.
 write_heap_theories 'NO_TAC (* broken *)'
 run heaps-failed 1 build --remote-exec "$coordinator" --remote-only BTheory

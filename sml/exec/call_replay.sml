@@ -38,11 +38,11 @@ structure Source = HolbuildCallSource
 fun with_sources check remote store sources run =
   Source.with_files check store (Inputs.restore_call_source remote) sources run
 
-fun with_dependencies check remote tc
-      ({checkpoints, store, action, source_hash, source_stage, ...} : Replay.staged) portable_inputs heap_key run =
+fun with_dependencies check tc
+      ({checkpoints, store, action, source, source_hash, source_stage, ...} : Replay.staged) portable_inputs heap_key run =
   let
     val path = Storage.deps_loaded_path (Actions.action_checkpoint_base checkpoints action) (#deps_key action)
-    val scoped = Local.host_heap_location store (Shared.source_preload_family heap_key source_hash action)
+    val scoped = Local.host_heap_location store (Shared.source_preload_family heap_key action)
     val legacy = Local.host_heap_location store (Shared.checked_preload_family_for portable_inputs heap_key)
     val base = Cache.toolchain_base_context tc
     val module_store = Base.module_store tc
@@ -56,11 +56,11 @@ fun with_dependencies check remote tc
     fun without_source () =
       if isSome source_stage then start () else from_legacy ()
     fun proven () =
-      case Shared.with_source_preload (fn source => fn restore =>
-             with_sources check remote store [source] (fn () => restore source))
+      case Shared.with_source_preload (fn captured => fn restore =>
+             Source.with_edited_files check store {digest = source_hash, text = source} [captured] restore)
              scoped (Shared.source_script source_hash action) path
              (fn () => place scoped)
-             (fn source => fn _ => run {heap = SOME path, modules = modules, sources = [source]}) of
+             (fn sources => fn _ => run {heap = SOME path, modules = modules, sources = sources}) of
           SOME result => result
         | NONE => without_source ()
 
@@ -106,7 +106,7 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir root res
     val analysis = Local.action_checkpoints tc policy checkpoints action source
     val store = Storage.share_store (HolbuildCache.cache_root ())
     fun prepare stage_root = Actions.prepare_theory_stage_at false true true tc stage_root action
-    fun staged source_stage stage_root keep_source =
+    fun staged source_stage stage_root commit_sources =
       let
         val stage = Actions.action_stage_at stage_root action
         fun scratch_file sha =
@@ -143,19 +143,19 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir root res
           {root = root, stage = stage, checkpoints = checkpoints, store = store, environment = environment,
            action = action, policy = policy, source = source, source_hash = file, analysis = analysis,
            source_stage = source_stage}
-      in use {staged = staged, spec = spec, cutoff = cutoff, keep_source = keep_source} end
+      in use {staged = staged, spec = spec, cutoff = cutoff, commit_sources = commit_sources} end
     fun transient () =
       let val stage_root = Storage.stage_root_at root (#input_key action)
-      in prepare stage_root; staged NONE stage_root (fn () => ()) end
+      in prepare stage_root; staged NONE stage_root ignore end
     fun stable () =
       let
         val file = Source.stage_io (fn () => Source.create store file
                      (#script_dir action) (Path.file (#source_file action)))
         val family = Source.family file
-        val keep = ref false
+        val committed = ref ([] : Source.t list)
         val _ = Source.stage_io (fn () => Storage.lease_store_family store family)
         fun release () =
-          ((Source.stage_io (fn () => if !keep then Source.retain store file else Source.discard store file)
+          ((Source.stage_io (fn () => Source.finish_stage store (!committed) file)
             handle Source.StageUnavailable _ => ());
            Storage.release_store_family store family)
         fun run () =
@@ -163,7 +163,7 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir root res
             val stage_root = Source.stage_io (fn () =>
               let val stage_root = Source.stage_root store file
               in prepare stage_root; Actions.test_pause "HOLBUILD_TEST_CALL_SOURCE_STAGE_PAUSE"; stage_root end)
-          in staged (SOME file) stage_root (fn () => keep := true) end
+          in staged (SOME file) stage_root (fn sources => committed := sources @ !committed) end
       in (Source.with_stage store root file run before release ()) handle e => (release (); raise e) end
   in
     if stage_for_save andalso Inputs.replay_portable_inputs spec andalso Actions.checkpoint_source_reusable policy action
@@ -179,7 +179,7 @@ fun statement_file remote dir =
 fun with_source check remote tc {spec = text, attempt, checkout, file, deps, parents, locations, placeholders, statement} dir launch =
   let
     val root = Path.concat (dir, "action")
-    fun call {staged as {stage, store, environment, action, ...} : Replay.staged, spec, cutoff, keep_source} =
+    fun call {staged as {stage, store, environment, action, ...} : Replay.staged, spec, cutoff, commit_sources} =
       let
         val portable_inputs = Inputs.replay_portable_inputs spec
         val generation = Base.probe_attempt_id ()
@@ -197,7 +197,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                 {cache = cache, checkout = checkout, heap_key = heap_key, module_store = NONE, parents_match = fn _ => true,
                  accepted = fn (record : Checked.record) =>
                    if #source_hash record = file then SOME (#deps_output_key cone) else NONE,
-                 with_dependencies = with_dependencies check remote tc staged portable_inputs heap_key,
+                 with_dependencies = with_dependencies check tc staged portable_inputs heap_key,
                  with_sources = with_sources check remote store}
               end
           in if present andalso portable_inputs then Option.map from_cone cutoff else NONE end
@@ -223,11 +223,11 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                     let
                       val fields = String.fields (fn c => c = #"\t") line
                       val before_state = HolbuildKVCodec.find "kind" fields = SOME "before"
-                      val retained_sources = if before_state then sources else []
                       val _ = check ()
                       val stored =
-                        (List.app (Source.verify check store) retained_sources;
-                         Actions.publish_probe_handle_with_sources store family publish_chain ancestry points retained_sources check line;
+                        (List.app (Source.verify check store) sources;
+                         commit_sources (Actions.publish_probe_handle_with_sources store family publish_chain ancestry
+                           points sources check line);
                          upload ();
                          true)
                         handle Thread.Interrupt => raise Thread.Interrupt
@@ -238,8 +238,7 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
                                        false)
                     in
                       if stored then
-                        (if before_state then keep_source () else ();
-                         emit line; sent := Redblackset.add (!sent, line))
+                        (emit line; sent := Redblackset.add (!sent, line))
                       else ()
                     end
                 in
@@ -287,7 +286,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
         val _ = HolbuildRemoveTree.remove_untrusted_strict root
         val _ = Base.ensure_dir root
         fun prepare_staged {staged as {store, action, policy, source, source_stage, ...} : Replay.staged,
-                            spec, cutoff, keep_source} =
+                            spec, cutoff, commit_sources} =
           let
             val _ = Base.write_text (Path.concat (root, ".holbuild/resident")) ""
             val heap_key = Shared.shared_heap_key tc root action
@@ -305,7 +304,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
                  timeouts = Setup.proof_timeouts policy, staging = dir,
                  report = fn {state, boundary, bytes, ...} => report (String.concatWith " "
                    ["retained", state, Position.toString bytes, Int.toString boundary])} of
-                  SOME _ => (if null sources then () else keep_source (); true)
+                  SOME state => (commit_sources (Checked.state_sources state); true)
                 | NONE => false)
           in
             if portable_inputs andalso not (isSome source_stage) then "unused"
@@ -313,7 +312,7 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
                    {probe_inputs = attempt, plumbing = [], probe_attempt = attempt, lease = ""}
                    {cache = cache, checkout = checkout, heap_key = heap_key, module_store = NONE, accepted = accepted,
                     parents_match = Inputs.remote_parent_hashes_match remote (Inputs.theory_spec_deps spec),
-                    with_dependencies = with_dependencies (fn () => ()) (SOME remote) tc staged portable_inputs heap_key,
+                    with_dependencies = with_dependencies (fn () => ()) tc staged portable_inputs heap_key,
                     with_sources = with_sources (fn () => ()) (SOME remote) store}
                    {from_start = true, oom_score = SOME Cache.theory_child_oom_score, lease = lease, retain = retain,
                     use_context = fn context =>

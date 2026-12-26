@@ -20,6 +20,7 @@ from uuid import uuid4
 from holbuild_checkout import (
     CheckoutRecord, EditCheckResult, ProofRun, checkout_identity, deducted_proof_time_us, edit_check_request,
 )
+from remote_exec.formats import parse_result
 
 BINARY, TMP, REMOTE = sys.argv[1:]
 BINARY = os.environ.get("REAL_HOLBUILD_BIN", BINARY)
@@ -123,14 +124,10 @@ def build(seed, cache="worker", expected=0, options=()):
             "--cache-limit-gb", "100", *options, expected=expected)
 
 
-def seed_unscoped_deps(cache: str) -> None:
-    previous = SCRIPT.read_bytes()
-    try:
-        SCRIPT.write_bytes(PASSED + b"\n(* Produce an ordinary shared dependency heap. *)\n")
-        seed = action_specs("--force=theory", "BTheory")["editcheck:BTheory"]
-        build(seed, cache)
-    finally:
-        SCRIPT.write_bytes(previous)
+def wait_for_source_views(cache: str) -> None:
+    store = ROOT / cache / "checkpoint-store"
+    for view in store.glob("probe-source-*/source-view"):
+        subprocess.run(["flock", "-x", "-w", "15", view, "true"], check=True)
 
 
 def failure_ready_markers(cache: str) -> Iterator[Path]:
@@ -558,36 +555,47 @@ def check_failed_resume_source() -> None:
         SCRIPT.write_bytes(ORIGINAL)
 
 
-def check_first_edit_source_heap() -> None:
-    cache = "source-deps"
-    signature = SCRIPT.with_name("EditSourceLib.sig")
-    library = SCRIPT.with_name("EditSourceLib.sml")
-    signature.write_text("signature EditSourceLib = sig val source : string end\n")
-    library.write_text("""structure EditSourceLib :> EditSourceLib =
+def check_first_edit_source_heap(*, fails_before_point: bool) -> None:
+    cache = "source-deps-failed" if fails_before_point else "source-deps"
+    lib = "FailedSourceLib" if fails_before_point else "EditSourceLib"
+    signature = SCRIPT.with_name(f"{lib}.sig")
+    library = SCRIPT.with_name(f"{lib}.sml")
+    signature.write_text(f"signature {lib} = sig val source : string end\n")
+    library.write_text(f"""structure {lib} :> {lib} =
 struct
   val source = OS.Path.concat (OS.FileSys.getDir (), "BScript.sml")
 end
 """)
-    reader = script_reader().replace(b'OS.FileSys.fullPath "BScript.sml"', b"EditSourceLib.source")
-    checked = PASSED.replace(b"Ancestors A\n", b"Ancestors A\nLibs EditSourceLib\n")
+    reader = script_reader().replace(b'OS.FileSys.fullPath "BScript.sml"', f"{lib}.source".encode())
+    header = f"Ancestors A\nLibs {lib}\n".encode()
+    checked = PASSED.replace(b"Ancestors A\n", header)
     checked = checked.replace(b"Theorem first:", reader + b"Theorem first:")
     checked = checked.replace(b"ALL_TAC >> simp[]", b'ALL_TAC >> expect_source "seed revision"')
-    SCRIPT.write_bytes(checked)
+    error = b'val _ = raise Fail "before any point";\n'
+    seed_source = checked.replace(header, header + b"\n" + error) if fails_before_point else checked
+    SCRIPT.write_bytes(seed_source)
     try:
         seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
-        build_log = build(seed, cache)
+        build_log = build(seed, cache, expected=int(fails_before_point))
         store = ROOT / cache / "checkpoint-store"
-        heap, = store.glob("probe-source-deps-*/deps_loaded.save")
-        family = f"preload_family={heap.parent.name}"
         edited = checked.replace(b"val captured_script", b"val _ = ();\nval captured_script")
         edited = edited.replace(b"seed revision", b"edited revision")
-        for from_peer in (False, True):
+        for from_peer in (True,) if fails_before_point else (False, True):
             if from_peer:
                 shutil.rmtree(store)
-            result = edit(edited, seed, cache, previous=checked, prepare=False)
+            result = edit(edited, seed, cache, previous=seed_source, prepare=False, from_shared_heap=from_peer)
             assert result["verdict"] == "passed" and "used_state" not in result, result
             index, = (store / "checked-index.lease").glob("*/current")
-            assert family in index.read_text().splitlines() and heap.is_file(), (from_peer, build_log, result)
+            heap, = store.glob("probe-source-deps-*/deps_loaded.save")
+            assert f"preload_family={heap.parent.name}" in index.read_text().splitlines(), (from_peer, build_log, result)
+        if fails_before_point:
+            shutil.rmtree(store)
+            SCRIPT.write_bytes(edited.replace(b"edited revision", b"next marked revision"))
+            next_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+            receipt = ROOT / "source-deps-next-marked.result"
+            next_log = build(next_seed, cache, options=("--result", str(receipt)))
+            next_result = parse_result(receipt.read_text())
+            assert next_result.timings is not None and next_result.timings.get("resdepsn") == 1, (next_result, next_log)
     finally:
         SCRIPT.write_bytes(ORIGINAL)
         signature.unlink()
@@ -595,7 +603,8 @@ end
 
 
 check_failed_resume_source()
-check_first_edit_source_heap()
+check_first_edit_source_heap(fails_before_point=False)
+check_first_edit_source_heap(fails_before_point=True)
 
 
 statement = ORIGINAL.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ (1:num)")
@@ -624,6 +633,8 @@ assert unlisted_parent["verdict"] == "declined" and unlisted_parent["reason"] ==
 assert unlisted_parent["statistics"]["executions"] > 0, unlisted_parent
 
 build(b, expected=1)
+# The producer's watcher can still hold a view after the build returns.
+wait_for_source_views("worker")
 READS.unlink(missing_ok=True)
 
 # The verdict carries the ordinary handle while its state is still behind the ACK.
@@ -901,7 +912,6 @@ passing_entry = ROOT / "remote" / "ac" / cache_key(passing_spec.action)
 assert passing_entry.is_file()
 assert local_entry.read_bytes() != previous_manifest
 passing_entry.unlink()
-seed_unscoped_deps("ordinary")
 ordinary_result = ROOT / "passing-ordinary.result"
 build(passing_spec, "ordinary", options=("--result", str(ordinary_result)))
 ordinary = dict(line.split("=", 1) for line in ordinary_result.read_text().splitlines()[1:])
@@ -930,7 +940,12 @@ def fail_late_hydrate(result):
 
 
 new_theorem = b"\nTheorem after_storage:\n  T\nProof\n  simp[]\nQED\n"
-# Change the first declaration so this case starts from the shared heap.
+# A change before the first context and an evicted preload require a remote heap restore.
+store = worker_cache / "checkpoint-store"
+index, = store.glob("checked-index.lease/*/current")
+preload = next(row.removeprefix("preload_family=") for row in index.read_text().splitlines()
+               if row.startswith("preload_family="))
+(store / preload / "deps_loaded.save").unlink()
 unstored_source = PASSED.replace(b"Theorem first:", b"val _ = ();\n\nTheorem first:") + new_theorem
 try:
     unstored = edit(unstored_source, passing_spec, "ordinary", previous=PASSED,
@@ -940,8 +955,6 @@ finally:
 assert unstored["verdict"] == "passed" and unstored["publication"]["status"] == "not_stored", unstored
 assert unstored["publication"]["error"], unstored
 assert not (ROOT / "remote" / "ac" / cache_key(unstored["action"])).exists()
-store = worker_cache / "checkpoint-store"
-index, = store.glob("checked-index.lease/*/current")
 rows = index.read_text().splitlines()
 assert f"source={sha256(unstored_source).hexdigest()}" in rows, rows
 family = next(row.removeprefix("family=") for row in rows if row.startswith("family="))
@@ -1011,7 +1024,6 @@ failing_source = caught_source.replace(
 )
 SCRIPT.write_bytes(failing_source)
 failing_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
-seed_unscoped_deps("caught-load-failure")
 build(failing_seed, "caught-load-failure")
 failing_edit = failing_source.replace(b"if false then\n  let", b"if true then\n  let")
 failed_retry = edit(failing_edit, failing_seed, "caught-load-failure", previous=failing_source, check_hydrate_retry=True)
@@ -1020,7 +1032,6 @@ assert (ROOT / "caught-load-failure/action/.holbuild/obj/src/CTheory.first-run-e
 
 SCRIPT.write_bytes(caught_source)
 caught_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
-seed_unscoped_deps("caught-load")
 build(caught_seed, "caught-load")
 caught_load = caught_source.replace(b"if false then\n  let", b"if true then\n  let")
 SCRIPT.write_bytes(caught_load)
@@ -1043,7 +1054,6 @@ assert rerun_entry.read_bytes() == (ROOT / "remote" / "ac" / cache_key(rerun_spe
 # must consult the store before answering even while HOL has already run.
 assert edit(PASSED, b, "fresh")["reason"] == "cone_missing"
 # Another host may know the dependency cone without holding this checkout's states.
-seed_unscoped_deps("peer")
 build(b, "peer", expected=1, options=("--checkout", "f" * 64))
 for directory in ("checkpoints", "checkpoint-store"):
     path = ROOT / "peer" / directory
@@ -1143,6 +1153,7 @@ finally:
     refused_get.unlink()
 
 build(b, "stale-miss", expected=1)
+wait_for_source_views("stale-miss")
 parent.unlink()
 with hold_edit_at_parent_get(below, b, "stale-miss") as pending:
     new_text = first_parent.split(b"manifest-text-v1\n", 1)[1]

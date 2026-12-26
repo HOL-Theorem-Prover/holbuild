@@ -469,7 +469,7 @@ local
         val parents = Checked.recorded_parents evidence points
       in
         if parents_match parents andalso
-          Checked.with_slot checkpoint_cache checkout identity (fn slot =>
+          isSome (Checked.with_slot checkpoint_cache checkout identity (fn slot =>
             Checked.write slot
               {generation = Actions.run_stamp start, carry_previous = carry_previous, edit_base = #edit_base request,
                attempt = "", inputs = NONE, context_use = Checked.CheckedOnly, action = action, base_state = Toolchain.base_state tc,
@@ -478,7 +478,7 @@ local
                declaration_ends = declaration_ends,
                theorem_checkpoints = theorem_checkpoints, evidence = evidence, points = points,
                deps_output_key = deps_output_key, heap_key = heap_key, timeouts = Proof.proof_timeouts policy,
-               preload_family = NONE})
+               preload_family = NONE}))
            andalso #failed_prefix_only request
         then send "failed_prefix_saved" [Status.json_string_field "source_sha256" source_hash]
         else ()
@@ -684,7 +684,8 @@ local
                         validate = SOME (validate parents)}) NONE NONE false policy
                  tc root (Storage.stage_root_at root (#input_key action))
                  (Descriptor.checkout descriptor) checkpoint_root context resume action
-                 {original_source = source, script_source = source, completion_checkout = checkout, call_sources = []} checkpoints
+                 {original_source = source, script_source = source, completion_checkout = checkout,
+                  call_sources = [], commit_sources = ignore} checkpoints
             in
               if warm then (loaded (); run check)
               else with_marker marker loaded (fn marker_check => run (fn () => (marker_check (); check ())))
@@ -1537,7 +1538,8 @@ local
                          point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root (Storage.stage_root_at root (#input_key action)) (#root project) directory context resume action
-                  {original_source = source, script_source = source, completion_checkout = checkout, call_sources = []} selected)
+                  {original_source = source, script_source = source, completion_checkout = checkout,
+                   call_sources = [], commit_sources = ignore} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
                   {update_store = saves, rejected = count_rejected_module}

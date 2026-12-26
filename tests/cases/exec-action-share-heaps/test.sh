@@ -128,12 +128,11 @@ same_outputs() {
 # Only the remote cache holds what an earlier run shared.
 forget_local() { rm -rf "$shared/checkpoints" "$shared/checkpoint-store"; }
 
-# heap_line VERSION WHAT: the deps heap's key and result in the worker's
-# lookup or publish line, which the worker prints once.
+# heap_line VERSION WHAT [KEY]: the unique matching heap lookup or publish.
 heap_line() {
   local found
   found=$(sed -n "s/^holbuild shared-heap $2 theory=share:[^ ]* heap=\([0-9a-f]\{64\}\) result=\([a-z-]*\)\( checkpoints=[0-9]*\)\?\$/\1 \2/p" \
-            "$tmpdir/$1.log")
+            "$tmpdir/$1.log" | awk -v key="${3:-}" 'key == "" || $1 == key')
   [[ $(printf '%s\n' "$found" | grep -c .) == 1 ]] || {
     echo "version $1: not one shared-heap $2 line:" >&2; cat "$tmpdir/$1.log" >&2; exit 1; }
   echo "$found"
@@ -225,11 +224,9 @@ done
 [[ -d "$shared/checkpoint-store" ]] || { echo "v1 added nothing to the store" >&2; exit 1; }
 # The worker's log names the heap it looked up and published, under the key
 # the cache holds it at, so a later miss joins to the publish.
-read -r heap_v1 lookup_v1 < <(heap_line v1 lookup)
-read -r published_key published_v1 < <(heap_line v1 publish)
-[[ "$lookup_v1 $published_v1 $published_key" == "miss published $heap_v1" ]] || {
-  echo "v1 logged lookup $lookup_v1 and publish $published_v1 of $published_key, not a miss and a publish of $heap_v1" >&2
-  exit 1; }
+read -r heap_v1 published_v1 < <(heap_line v1 publish)
+[[ "$published_v1" == published && "$(heap_line v1 lookup "$heap_v1")" == "$heap_v1 miss" ]]
+[[ $(grep -c '^holbuild shared-heap lookup .* result=miss$' "$tmpdir/v1.log") == 2 ]]
 require_grep '^holbuild-shared-heap-v1$' \
   "$tmpdir/remote/ac/$(exec_action_cache_key "$heap_v1")"
 # A dependency that passed, not a target, publishes nothing, and says so.
@@ -874,8 +871,6 @@ export_interrupted "$cold_url"
 interrupted_cold=$tmpdir/worker-interrupted-cold
 interrupt_worker interrupted-cold "$cold_url" "$interrupted_cold"
 require_grep '^failure=unavailable$' "$tmpdir/interrupted-cold.result"
-cold_heap=$(sed -n 's/.*shared-heap lookup .* heap=\([[:xdigit:]]*\) result=miss$/\1/p' "$tmpdir/interrupted-cold.log")
-[[ -n "$cold_heap" ]] || { echo "interrupted worker did not miss the shared heap" >&2; exit 1; }
 if grep -l '^holbuild-shared-heap-claim-v1$' "$tmpdir"/remote-cold/ac/*; then
   echo "interrupted cold worker wrote a heap upload claim" >&2
   exit 1
@@ -886,7 +881,8 @@ export_interrupted "$cold_url"
 cleanup_temp_dir "$interrupted_cold" 0
 worker interrupted-cold-retry "$cold_url" "$interrupted_cold" "$spec_interrupt" --share-heaps
 expect_exec_action interrupted-cold-retry 0 "status=built"
-require_grep "shared-heap publish .* heap=$cold_heap result=published" "$tmpdir/interrupted-cold-retry.log"
+read -r cold_heap cold_published < <(heap_line interrupted-cold-retry publish)
+[[ "$cold_published" == published && "$(heap_line interrupted-cold lookup "$cold_heap")" == "$cold_heap miss" ]]
 
 export_interrupted "$shared_url"
 # A replacement worker uses the same canonical paths but has no local store.

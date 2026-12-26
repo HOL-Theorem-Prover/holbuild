@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
+from holbuild_checkout import CheckoutRecord, edit_check_request
 from remote_exec.call_work import CallClaim, FinishOutcome, FrameKind, PreparationUpdate
 from remote_exec.formats import parse_result
 from remote_exec.worker.call_pins import CallPins
@@ -141,12 +142,12 @@ def check_default_timing(worker: CallCoordinator, call: Callable[[], None], tact
     } <= worker.phase_ms.keys()
 
 
-def span_visit(source: bytes, theorem: str, tactic: bytes, *, count: int = 1) -> str:
+def span_visit(source: bytes, theorem: str, tactic: bytes, *, count: int = 1, kind: str = "step") -> str:
     declaration = source.index(f"Theorem {theorem}:".encode())
     proof = source.index(b"Proof", declaration) + len(b"Proof")
     body = source[proof:source.index(b"QED", proof)].lstrip()
     span_start = body.index(tactic)
-    return f"step {declaration} - {span_start}-{span_start + len(tactic)} {count}"
+    return f"{kind} {declaration} - {span_start}-{span_start + len(tactic)} {count}"
 
 
 def read_frames(path: Path) -> list[tuple[bytes, bytes]]:
@@ -583,16 +584,19 @@ def while_source_is_staged(root: Path, cache: Path, run: Callable[[], None], tou
                 running.result(timeout=45)
 
 
-def run_source_action(binary: str, url: str, root: Path, cache: Path, name: str) -> Point:
+def run_source_action(
+    binary: str, url: str, root: Path, cache: Path, name: str, *, share: bool = True, save_contexts: bool = False,
+) -> Point:
     spec = (root / f"{name}.spec").read_text().strip()
     result_file = root / f"{name}.result"
     result = subprocess.run(
         [binary, "--remote-cache", url, "exec-action", spec, "--checkout", "kept",
-         "--share-deps-heap", "--cache-limit-gb", "1000", "--result", str(result_file)],
+         "--cache-limit-gb", "1000", "--result", str(result_file), *(["--share-deps-heap"] if share else [])],
         env={**os.environ, "HOLBUILD_CACHE": str(cache),
-             "HOLBUILD_PROBE_LEASE": str(uuid4()), "HOLBUILD_CHECKPOINT_EVERY_CONTEXT": "0"},
+             "HOLBUILD_PROBE_LEASE": str(uuid4()), "HOLBUILD_CHECKPOINT_EVERY_CONTEXT": str(int(save_contexts))},
         cwd=root / "cwd-source-recall", capture_output=True, text=True, timeout=45,
     )
+    (root / f"{name}.worker.log").write_text(result.stdout + result.stderr)
     assert result.returncode == 0, (result.stdout, result.stderr)
     receipt = parse_result(result_file.read_text())
     assert receipt.status == "built" and receipt.log_sha256 is not None, receipt
@@ -677,27 +681,86 @@ def check_source_fetch_unavailable(
     source = point.field("file")
     status = root / "cache-control" / f"cas-get-status-{source}"
 
-    def remove_sources(_: Path) -> None:
+    def remove_sources() -> None:
         for path in paths:
-            path.unlink()
+            path.unlink(missing_ok=True)
         (cache / "blobs" / source).unlink(missing_ok=True)
         status.write_text("503")
 
     try:
         with patch.dict(os.environ, HOLBUILD_TEST_CACHE_RETRY_DELAYS=""):
             while_source_is_staged(root, cache, lambda: call(point, boundary, "FleetTest.read_source", "prepared"),
-                                   remove_sources)
+                                   lambda _: remove_sources())
             assert worker.outcome == "done" and worker.replayed, worker.frames
-            assert paths.isdisjoint(Path(path) for path in worker.candidate().decode().splitlines())
+            fallback = {Path(path) for path in worker.candidate().decode().splitlines()}
+            skipped = paths - fallback
+            assert skipped and all(not path.exists() for path in skipped)
+            remove_sources()
             call(handle, None, "FleetTest.read_source", "prepared")
             assert worker.outcome == "unavailable" and not worker.frames and not worker.replayed, worker.frames
     finally:
         status.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class SourceReplay:
+    point: Point
+    mode: str
+    candidate: bytes
+
+    @property
+    def paths(self) -> set[Path]:
+        return {Path(path) for path in self.candidate.decode().splitlines()}
+
+
+def replay_source_handle(
+    worker: CallCoordinator, point: Point, source: bytes, theorem: str, tactic: bytes, mode: str,
+    call: Callable[[Point, str | None, str, str], None], *, kind: str = "step",
+) -> SourceReplay:
+    place = span_visit(source, theorem, tactic, kind=kind)
+    call(point, place, "FleetTest.read_source", mode)
+    assert worker.outcome == "done" and worker.replayed, (worker.frames, worker.detail)
+    handle = worker.saved_point(point.spec)
+    assert handle.field("kind") == kind, handle
+    return SourceReplay(handle, mode, worker.candidate())
+
+
+def check_reopened_sources(
+    worker: CallCoordinator, replays: tuple[SourceReplay, ...], source: bytes, cache: Path,
+    call: Callable[[Point, str | None, str, str], None],
+) -> None:
+    store = (cache / "checkpoint-store").resolve()
+
+    def reopen(replay: SourceReplay) -> None:
+        call(replay.point, None, "FleetTest.read_source", replay.mode)
+        assert worker.outcome == "done" and not worker.replayed, (replay.point, worker.frames, worker.detail)
+        assert worker.candidate() == replay.candidate
+        for path in replay.paths:
+            family = next(parent for parent in path.parents if parent.parent == store)
+            with (family / "source-view").open("rb") as view:
+                fcntl.flock(view, fcntl.LOCK_EX)
+                assert path.read_bytes() == source
+
+    for replay in replays:
+        reopen(replay)
+        for path in replay.paths:
+            path.unlink()
+        reopen(replay)
+
+
+def check_reused_source_generation(cache: Path, first: Point, run: Callable[[], Point]) -> None:
+    store = cache / "checkpoint-store"
+    families = {path for path in store.glob("probe-source-*") if path.is_dir()}
+    for _ in range(2):
+        reused = run()
+        assert reused.generation(cache) == first.generation(cache)
+        assert {path for path in store.glob("probe-source-*") if path.is_dir()} == families
+
+
 def check_reusable_source(
     binary: str, url: str, root: Path, cache: Path, worker: CallCoordinator, timing: Path,
     invoke: Callable[[CallPins, Point, str, str | None, str], None],
+    edit: Callable[[CallPins, Point, Path, bytes], None],
 ) -> None:
     source_cache = root / "worker-source-recall"
     source_point = Point((root / "source-recall.spec").read_text().strip(),
@@ -705,6 +768,8 @@ def check_reusable_source(
     source = (root / "project" / "src" / "nested" / "SourceRecallScript.sml").read_bytes()
     source_first = f"before {source.index(b'Theorem early_source:')}"
     source_last = f"before {source.index(b'Theorem late_source:')}"
+    revised = (root / "source-revision.sml").read_bytes()
+    revised_last = f"before {revised.index(b'Theorem late_source:')}"
 
     def source_call(pins: CallPins, point: Point, place: str | None, entry: str, mode: str) -> None:
         timing.unlink(missing_ok=True)
@@ -742,9 +807,19 @@ def check_reusable_source(
             return run
 
         check_scoped_source_heap(source_cache, source_point)
+        deps_step = replay_source_handle(worker, source_point, source, "early_source", b"cheat", "deps", source_from("deps"))
+        deps_hole = replay_source_handle(
+            worker, source_point, source, "early_source", b"cheat", "deps", source_from("deps"), kind="hole",
+        )
         check_source_handle(worker, source_point, source_cache, source_from("deps"), source_first, "deps")
         prepare_source_context(binary, url, root, source_cache, abandon=True)
         prepare_source_context(binary, url, root, source_cache)
+        context_step = replay_source_handle(
+            worker, source_point, source, "late_source", b"simp[]", "prepared", source_from("context"),
+        )
+        context_hole = replay_source_handle(
+            worker, source_point, source, "late_hole", b"cheat", "prepared", source_from("context"), kind="hole",
+        )
         check_source_handle(worker, source_point, source_cache, source_from("context"), source_last, "prepared")
 
         def cache_call(point: Point, place: str | None, entry: str, mode: str) -> None:
@@ -756,7 +831,12 @@ def check_reusable_source(
         peer = run_source_action(binary, url, root, source_cache, "source-peer")
         recall_receipt = parse_result((root / "source-recall.result").read_text())
         peer_receipt = parse_result((root / "source-peer.result").read_text())
-        assert peer_receipt.heap_key is not None and peer_receipt.heap_key == recall_receipt.heap_key
+        assert peer_receipt.heap_key is not None and peer_receipt.heap_key != recall_receipt.heap_key
+        check_reused_source_generation(
+            source_cache, peer, lambda: run_source_action(binary, url, root, source_cache, "source-peer"),
+        )
+        source_call(pins, peer, None, "FleetTest.read_source", "peer")
+        assert worker.outcome == "done" and not worker.replayed, (worker.frames, worker.detail)
         peer_preload = source_preload_family(checked_source_rows(source_cache, peer))
         (source_cache / "checkpoint-store" / peer_preload / "deps_loaded.save").unlink()
         boundary = f"before {peer.field('decl_start')}"
@@ -770,7 +850,7 @@ def check_reusable_source(
         fallback = root / "worker-source-stage-fallback"
 
         def build_without_stage() -> None:
-            run_source_action(binary, url, root, fallback, "source-peer")
+            run_source_action(binary, url, root, fallback, "source-peer", share=False)
 
         while_source_is_staged(root, fallback, build_without_stage,
                                lambda stage: (stage / "src/peer/SourcePeerScript.sml").mkdir())
@@ -779,7 +859,15 @@ def check_reusable_source(
         original_contexts = [row for row in checked_source_rows(source_cache, source_point)
                              if row.startswith("source-context ")]
         assert original_contexts
+        replays = (deps_step, deps_hole, context_step, context_hole)
+        rebound = source + b"\n(* source rebound by a checked edit *)\n"
+        edit(pins, source_point, root / "project/src/nested/SourceRecallScript.sml", rebound)
+        assert all(path.read_bytes() == rebound for path in deps_step.paths)
+        check_reopened_sources(worker, replays, source, source_cache, cache_call)
         revision = run_source_action(binary, url, root, source_cache, "source-revision")
+        revised_receipt = parse_result((root / "source-revision.result").read_text())
+        assert revised_receipt.heap_key == recall_receipt.heap_key, revised_receipt
+        assert revised_receipt.timings is not None and revised_receipt.timings.get("resdepsn") == 1, revised_receipt
         assert not any(row.startswith("source-context ") for row in checked_source_rows(source_cache, revision))
 
         def revised_call(point: Point, place: str | None, entry: str, mode: str) -> None:
@@ -789,7 +877,36 @@ def check_reusable_source(
                 assert "name=call-replay-context\t" not in phases, phases
                 assert "name=call-replay-deps\tstatus=ok" in phases, phases
 
-        check_source_handle(worker, revision, source_cache, revised_call, source_last, "revised", fresh_store=True)
+        check_source_handle(worker, revision, source_cache, revised_call, revised_last, "revised", fresh_store=True)
+
+    check_peer_source_revision(binary, url, root, source_cache, worker, timing, source_call, revised_last)
+
+
+def check_peer_source_revision(
+    binary: str, url: str, root: Path, source_cache: Path, worker: CallCoordinator, timing: Path,
+    source_call: Callable[[CallPins, Point, str | None, str, str], None], boundary: str,
+) -> None:
+    first_worker = root / "source-recall-first-worker"
+    source_cache.rename(first_worker)
+    try:
+        source_cache.mkdir()
+        (source_cache / "hol-toolchains").symlink_to((first_worker / "hol-toolchains").resolve())
+        peer = run_source_action(binary, url, root, source_cache, "source-revision-peer", save_contexts=True)
+        source_receipt = parse_result((root / "source-recall.result").read_text())
+        peer_receipt = parse_result((root / "source-revision-peer.result").read_text())
+        assert peer_receipt.heap_key == source_receipt.heap_key, peer_receipt
+        assert peer_receipt.timings is not None and peer_receipt.timings.get("resdepsn") == 1, peer_receipt
+
+        with patch.dict(os.environ, HOLBUILD_CACHE=str(source_cache)), closing(CallPins(source_cache, worker)) as pins:
+            def peer_call(point: Point, place: str | None, entry: str, mode: str) -> None:
+                source_call(pins, point, place, entry, mode)
+                if place is not None:
+                    assert "name=call-replay-context\tstatus=ok" in timing.read_text()
+
+            check_source_handle(worker, peer, source_cache, peer_call, boundary, "revised")
+    finally:
+        source_cache.rename(root / "source-recall-peer-worker")
+        first_worker.rename(source_cache)
 
 
 def check_publication_at_wall_limit(root: Path, worker: CallCoordinator, run: Callable[[], None]) -> None:
@@ -1041,6 +1158,14 @@ def main(
     releases = Releases(str(root / "releases"), "", url, None, baked_root=str(baked), drain=worker.drain)
     worker_args = argparse.Namespace(max_heap=1000, cooperate_dir=None, cache_limit_gb=4, cache_min_free_gb=0)
 
+    def invoke_claim(pins: CallPins, claim: CallClaim) -> None:
+        worker.frames.clear()
+        worker.outcome = None
+        assert not run_call(
+            worker, worker_args, releases,
+            Protection(None, None), claim, pins, Phases(), time.monotonic(),
+        )
+
     def call(
         pins: CallPins, saved: Point, arguments: str, *, wall_s: int | None = None, lease_s: int = 60,
         input_sha: str = data, selector: str | None = None, entry: str = "FleetTest.run",
@@ -1058,12 +1183,22 @@ def main(
             uuid4(), uuid4(), UUID(saved.field("lease")), saved.spec, request, lease_s, True,
             wall_s=wall_s, checkout=checkout,
         )
-        worker.frames.clear()
-        worker.outcome = None
-        assert not run_call(
-            worker, worker_args, releases,
-            Protection(None, None), claim, pins, Phases(), time.monotonic(),
+        invoke_claim(pins, claim)
+
+    def edit_source(pins: CallPins, seed: Point, script: Path, source: bytes) -> None:
+        attempt = UUID(seed.field("lease"))
+        invocation = uuid4()
+        record = CheckoutRecord(Path(), "unused", "marked:SourceRecallTheory", script, seed.field("deps"),
+                                sha256(b"source replay edit").hexdigest())
+        request = edit_check_request(record, checkout_root=root / "project", action=seed.field("action"),
+                                     attempt=attempt, invocation=str(invocation), source=source, prepare=False)
+        claim = CallClaim(
+            invocation, uuid4(), attempt, seed.spec, request.decode(), 60, False,
+            checkout="kept", previous_source=seed.field("file"),
         )
+        invoke_claim(pins, claim)
+        result, = (json.loads(body) for kind, body in worker.frames if kind == "edit-result")
+        assert worker.outcome == "done" and result["verdict"] == "passed", (worker.detail, result)
 
     generation = point.generation(cache)
     assert generation.parent != unrelated.generation(cache).parent
@@ -1307,6 +1442,7 @@ def main(
     check_reusable_source(
         binary, url, root, cache, worker, timing,
         lambda pins, point, mode, selector, entry: call(pins, point, mode, selector=selector, entry=entry, checkout="kept"),
+        edit_source,
     )
     check_replayed_output(root, worker, replay_at)
     worker.close()

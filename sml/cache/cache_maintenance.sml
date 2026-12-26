@@ -229,7 +229,8 @@ fun checked_store_bytes cache =
   let val store = Checkpoints.share_store cache
   in
     retained_bytes (Checkpoints.checked_index_store store ::
-                    List.filter Checkpoints.is_probe_family (HolbuildCache.children store))
+                    List.filter (fn dir => Checkpoints.is_probe_family dir andalso not (HolbuildCallSource.unfinished dir))
+                      (HolbuildCache.children store))
   end
 
 fun store_cache_families strict include_completions cache =

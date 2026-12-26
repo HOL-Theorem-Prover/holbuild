@@ -585,6 +585,12 @@ fun restore_call_source remote hash dst =
   handle ActionFailed _ => raise HolbuildCallSource.Unavailable
        | HolbuildRemoteCache.Unavailable _ => raise HolbuildCallSource.Unavailable
 
+fun with_call_source_blob remote hash use =
+  let
+    val copy = HolbuildTempPath.near (HolbuildCache.blob_path (Cache.cache_root ()) hash) ".source"
+    fun run () = (restore_call_source remote hash copy; use copy)
+  in (run () before Base.remove_file copy) handle e => (Base.remove_file copy; raise e) end
+
 fun copy_call_blob remote request =
   stage_spec_blob HolbuildCache.fetch_blob keep_verified_call_blob (SOME remote) request
 
