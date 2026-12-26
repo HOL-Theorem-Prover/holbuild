@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from itertools import product
 from pathlib import Path
 
 from open_files import has_open
@@ -233,10 +234,12 @@ with lease.open() as held:
         assert reason in (event.get("reason"), event.get("why")), event
         assert not ran.exists() and stored(session) == before, event
 
-# An input replaced while a run waits for the theory's lock isn't used under its old digest.
+# An input replaced or deleted while a run waits for the theory's lock isn't used under its old digest.
 changing_input = Path("src/holbuild-gate.release")
 run_lock, = (lock.resolve() for lock in Path(".holbuild").rglob("StepsScript.sml*.run.lock"))
-for text, flags in ((edited, session.edit_flags()), (session.checked, ["--prepare"])):
+check, prepare = (edited, session.edit_flags()), (session.checked, ["--prepare"])
+for (text, flags), change in product((check, prepare), (lambda: changing_input.write_text("replaced"),
+                                                        changing_input.unlink)):
     script.write_text(text)
     command = [*session.saved_command(session.plan()[0]["descriptor"]), *flags]
     before = stored(session)
@@ -246,7 +249,7 @@ for text, flags in ((edited, session.edit_flags()), (session.checked, ["--prepar
         process = session.start(*command)
         while not has_open(process.pid, run_lock):
             assert process.poll() is None, process.communicate()
-        changing_input.write_text("replaced")
+        change()
         fcntl.lockf(held, fcntl.LOCK_UN)
         *loading, event = session.finish(process, 3)
     assert {step["type"] for step in loading} <= {"deps_loaded"}, loading

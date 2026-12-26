@@ -453,10 +453,16 @@ local
     | view_parents tc (RestoredCone {snapshot, ...}) =
         {deps_output_key = #deps_output_key snapshot, parents_match = Cone.snapshot_parents_match tc snapshot}
 
-  (* An input can be replaced after its validation, while the run waits for the theory's lock. *)
-  fun validate_staged descriptor stage_root =
-    Descriptor.validate_staged_inputs descriptor stage_root
+  (* An input can be replaced after its validation, while the run waits for the
+     theory's lock, or be gone by the time it's staged. *)
+  local
+    fun refuse_invalid validate descriptor place =
+      validate descriptor place
       handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
+  in
+    val validate_staged = refuse_invalid Descriptor.validate_staged_inputs
+    val revalidate = refuse_invalid Descriptor.validate_inputs
+  end
 
   fun run_lock_path root ({package, relative_path, ...} : Base.theory_action) =
     Base.build_metadata_path_at root {package = package, source = relative_path} ^ ".run.lock"
@@ -774,11 +780,12 @@ local
                        Report.PassingVerdict => if missing_output then Failure.ScriptFailure else Failure.PublishFailure
                      | Report.FailingVerdict cause => cause
                      | Report.AwaitingVerdict =>
-                         if warm andalso not (!validated) then missing_state detail
-                         else case e of
-                             Actions.ScriptFailure _ => Failure.ScriptFailure
-                           | _ => #1 (Diagnostics.classify_run_failure
-                               (Option.map #status (#outcome (Report.child report))) root log [] detail)
+                         (revalidate descriptor tc;
+                          if warm andalso not (!validated) then missing_state detail
+                          else case e of
+                              Actions.ScriptFailure _ => Failure.ScriptFailure
+                            | _ => #1 (Diagnostics.classify_run_failure
+                                (Option.map #status (#outcome (Report.child report))) root log [] detail))
                in Report.failed report (record_locked_verdict locked_started) failure detail [] NONE end)
     in
       HolbuildFileLock.with_exclusive_path_wait_checked check {path = run_lock_path root action} (fn () =>
@@ -966,6 +973,7 @@ local
                deps = deps}
             end)
           val _ = Actions.prepare_theory_stage false true true tc root action
+            handle e as Base.Error _ => (revalidate descriptor tc; raise e)
           val _ = validate_staged descriptor stage_root
           val staged : Replay.staged =
             {root = root, stage = Actions.action_stage root action, checkpoints = checkpoint_root,
