@@ -258,10 +258,31 @@ printf '%s\n' "$(block_of retained)" > "$tmpdir/retained.handles"
 
 # A different revision of the same script must not reuse the old location.
 cp "$project/src/AScript.sml" "$tmpdir/A.original"
-printf '\n(* A changed revision. *)\n' >> "$project/src/AScript.sml"
+cat >> "$project/src/AScript.sml" <<'SML'
+
+Theorem a_changed:
+  T
+Proof
+  simp[]
+QED
+SML
 exec_action_client action-spec --upload --probes-may-follow ATheory > "$tmpdir/changed.batch"
 spec_changed=$(action_field "$tmpdir/changed.batch" marked:ATheory 4)
+worker changed "$spec_changed"
+expect_exec_action changed 0 "status=built"
+
+# A heap for the same script with different dependency outputs still loads.
+cp "$project/holproject.toml" "$tmpdir/holproject.original"
+printf '%s\n' 'install_dependencies_first = true' >> "$project/holproject.toml"
+exec_action_client action-spec --upload --check-only --probes-may-follow RecallTheory > "$tmpdir/replaced-parent.batch"
+spec_replaced_parent=$(action_field "$tmpdir/replaced-parent.batch" marked:RecallTheory 4)
+HOLBUILD_PROBE_LEASE=7a4378ad-660e-4e9d-a01d-a11eb6c850ca worker replaced-parent "$spec_replaced_parent" --checkout kept
+expect_exec_action replaced-parent 0 "status=built"
 mv "$tmpdir/A.original" "$project/src/AScript.sml"
+exec_action_client action-spec --upload --check-only --probes-may-follow RecallTheory > "$tmpdir/install-first.batch"
+spec_install_first=$(action_field "$tmpdir/install-first.batch" marked:RecallTheory 4)
+mv "$tmpdir/holproject.original" "$project/holproject.toml"
+require_grep '^option install-dependencies-first=true$' "$tmpdir/remote/cas/$spec_install_first"
 
 cp "$HOLBUILD_ROOT/sml/call_runtime.sml" "$tmpdir/call_runtime.sml"
 cat > "$tmpdir/compile-call.sml" <<'SML'
@@ -291,6 +312,13 @@ struct
       fun read () = case !text of [] => NONE | c :: rest => (text := rest; SOME c)
       val _ = PolyML.compiler (read, []) ()
     in emit {checked = false, text = Int.toString (!observation) ^ ":" ^ Parse.term_to_string term} end
+  fun needs_dependency ({arguments, emit, ...} : HolbuildCall.input) =
+    let
+      val (position, path) = Substring.splitl (fn c => c <> #"\n") (Substring.full arguments)
+      fun open_signature () = Meta.qquse (Substring.string (Substring.triml 1 path))
+      fun found () = emit {checked = false, text = "dependency fixture"}
+    in if Substring.string position = "before" then (open_signature (); found ())
+       else (found (); open_signature ()) end
   fun run ({goals, arguments, emit, ...} : HolbuildCall.input) =
     let
       val path = "files/input.save"
@@ -341,8 +369,9 @@ use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
-    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing"
-discard_workers replay passing retained
+    "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" "$spec_retained" "$spec_passing" \
+    "$spec_install_first"
+discard_workers replay passing retained changed replaced-parent
 cleanup_temp_dir "$use_call_cache" 0
 cleanup_temp_dir "$tmpdir/local-replay" 0
 

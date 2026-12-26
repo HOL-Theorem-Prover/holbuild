@@ -188,6 +188,18 @@ fun run () =
     fun emit {checked, text} =
       if accepted (if checked then "checked" else "candidate") text then () else raise Thread.Interrupt
     fun finish tag text = serial (fn () => send_frame tag text)
+    val report_missing = OS.Process.getEnv "HOLBUILD_CALL_REPORT_MISSING_LOADS" = SOME "1"
+    fun failure e =
+      let
+        val () =
+          case e of
+              Fail msg =>
+                if report_missing andalso
+                   List.exists (fn prefix => String.isPrefix prefix msg) ["Cannot find file ", "Use: non-existent file "]
+                then (TextIO.output (TextIO.stdErr, "\n" ^ msg ^ "\n"); TextIO.flushOut TextIO.stdErr)
+                else ()
+            | _ => ()
+      in finish "error" (General.exnMessage e) end
     val owner = Thread.self ()
     val _ = Signal.signal (Posix.Signal.int, Signal.SIG_HANDLE (fn _ => Thread.interrupt owner))
     fun end_process tag text =
@@ -238,18 +250,29 @@ fun run () =
             in solvers := !solvers + 1; private_inputs linked dir path; path end
           else dir
         fun abandon () = (Socket.shutdown (sock, Socket.NO_SENDS); OS.Process.exit OS.Process.failure)
-        (* The log says what the replay lacks, so a solver's own output stays out of it. *)
-        fun discard_output () =
-          let val null = Posix.FileSys.openf ("/dev/null", Posix.FileSys.O_WRONLY, Posix.FileSys.O.flags [])
-          in app (fn new => Posix.IO.dup2 {old = null, new = new}) [Posix.FileSys.stdout, Posix.FileSys.stderr] end
+        fun redirect old new = if old = new then () else Posix.IO.dup2 {old = old, new = new}
+        fun quiet_output () =
+          let
+            val null = FS.openf ("/dev/null", FS.O_WRONLY, FS.O.flags [])
+            val err =
+              if report_missing then
+                FS.createf (OS.Path.concat (dir, "solver.log"), FS.O_WRONLY,
+                  FS.O.flags [FS.O.append], FS.S.flags [FS.S.irusr, FS.S.iwusr])
+              else null
+            val () = redirect null FS.stdout
+            val () = redirect err FS.stderr
+            fun close fd = if fd = FS.stdout orelse fd = FS.stderr then () else Posix.IO.close fd
+          in close null; if err = null then () else close err end
         fun fork_solver prepare =
-          let val cwd = working_dir ()
+          let
+            val cwd = working_dir ()
+            val () = if report_missing then (TextIO.flushOut TextIO.stdOut; TextIO.flushOut TextIO.stdErr) else ()
           in case Posix.Process.fork () of
               NONE =>
-                ((discard_output (); prepare (); in_dir cwd (fn () => invoke cwd); Posix.Process.exit 0w0)
+                ((quiet_output (); prepare (); in_dir cwd (fn () => invoke cwd); Posix.Process.exit 0w0)
                  handle Thread.Interrupt => Posix.Process.exit 0w2
                       | FileUnavailable msg => (finish "unavailable" msg; Posix.Process.exit 0w1)
-                      | e => (finish "error" (General.exnMessage e); Posix.Process.exit 0w1))
+                      | e => (failure e; Posix.Process.exit 0w1))
             | SOME pid =>
                 (case Posix.Process.waitpid (Posix.Process.W_CHILD pid, []) of
                      (_, Posix.Process.W_EXITED) => send_frame "replay-start" ""
@@ -279,7 +302,7 @@ fun run () =
           | FileUnavailable msg => finish "unavailable" msg
           | StateUnavailable msg =>
               send_frame "unavailable" ("could not restore saved call state: " ^ msg)
-          | e => finish "error" (General.exnMessage e));
+          | e => failure e);
     Socket.shutdown (sock, Socket.NO_SENDS);
     OS.Process.exit OS.Process.success
   end
