@@ -2284,17 +2284,18 @@ fun run_child (request as {tc, ...} : theory_run) ({check_cancelled, inputs_stan
     fun launch observation =
       let
         val _ = observe_child observation
-        (* Without a token, stopping this thread would not end its wait for machine memory. *)
         fun run ready =
-          HolbuildProcessGroup.with_cancellation_token (fn _ =>
-            TheoryCache.run_hol_files_to_log_with_failure ready (Option.map FailureScan.expired scan) observation tc
-              (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
-                (if List.exists (fn file => file = preload) (#files script) then "cold"
-                 else if TheoryCache.hol_context_path (#context script) = deps_loaded then "deps"
-                 else "prefix"))
-              TheoryCache.theory_child_oom_score stage stage run_context
-              (restore_files @ (case gate of SOME {file, ...} => [file] | NONE => []) @ [child_policy] @ #files script @ [theory_exporter])
-              Base.script_build_log_file (SOME (Storage.current_build_log log_dir)) failure_message)
+          TheoryCache.run_hol_files_to_log_with_failure ready (Option.map FailureScan.expired scan) observation tc
+            (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
+              (if List.exists (fn file => file = preload) (#files script) then "cold"
+               else if TheoryCache.hol_context_path (#context script) = deps_loaded then "deps"
+               else "prefix"))
+            TheoryCache.theory_child_oom_score stage stage run_context
+            (restore_files @ (case gate of SOME {file, ...} => [file] | NONE => []) @ [child_policy] @ #files script @ [theory_exporter])
+            Base.script_build_log_file (SOME (Storage.current_build_log log_dir)) failure_message
+        (* Without a token of its own, a stopped thread would go on waiting for machine memory. *)
+        fun start_run ready =
+          start_in_background (fn () => HolbuildProcessGroup.with_cancellation_token (fn _ => run ready))
       in
         case (verdict_ready, Option.mapPartial #report observer) of
             (SOME ready, SOME report) =>
@@ -2304,7 +2305,7 @@ fun run_child (request as {tc, ...} : theory_run) ({check_cancelled, inputs_stan
                   then SOME (Path.concat (stage, "holbuild-edit-failure-ready")) else NONE
                 val _ = if ProofSetup.probe_points_enabled policy
                         then Option.app (fn path => Base.remove_file (path ^ ".handles")) failure_ready else ()
-                val child = start_in_background (fn () => run (Option.map TheoryCache.EditFailure failure_ready))
+                val child = start_run (Option.map TheoryCache.EditFailure failure_ready)
               in
                 Option.app (fn {pass, ...} => watch_child (fn () => pass observation) child) gate;
                 await_verdict request attempt checkpoint run_stage reports
@@ -2316,11 +2317,11 @@ fun run_child (request as {tc, ...} : theory_run) ({check_cancelled, inputs_stan
                     let
                       val ready = Base.temp_near (Path.concat (stage, "holbuild-failure-ready"))
                       val admission = observed_admission ()
-                      val child = start_in_background (fn () => run (SOME (TheoryCache.PrefixFailure ready)))
+                      val child = start_run (SOME (TheoryCache.PrefixFailure ready))
                     in await_early_failure request attempt checkpoint run_stage ready (SOME report) admission child end
                 | NONE =>
                     case scan of
-                        SOME _ => await_scan scan check_cancelled (start_in_background (fn () => run NONE))
+                        SOME _ => await_scan scan check_cancelled (start_run NONE)
                       | NONE => run NONE
       end
     fun run () =
