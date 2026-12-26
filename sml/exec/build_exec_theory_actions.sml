@@ -1978,7 +1978,7 @@ fun prepare direct_resume
           NONE => (configure input_key; NONE)
         | SOME confirm =>
             let
-              val {file, loaded, release} = write_gate (Path.concat (stage, "holbuild-gate"))
+              val {file, loaded, release} = write_gate (Base.temp_near (Path.concat (stage, "holbuild-gate")))
               fun pass observation =
                 (configure (confirm ());
                  exclude_wait observation (Storage.modified_time loaded);
@@ -2284,15 +2284,17 @@ fun run_child (request as {tc, ...} : theory_run) ({check_cancelled, inputs_stan
     fun launch observation =
       let
         val _ = observe_child observation
+        (* Without a token, stopping this thread would not end its wait for machine memory. *)
         fun run ready =
-          TheoryCache.run_hol_files_to_log_with_failure ready (Option.map FailureScan.expired scan) observation tc
-            (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
-              (if List.exists (fn file => file = preload) (#files script) then "cold"
-               else if TheoryCache.hol_context_path (#context script) = deps_loaded then "deps"
-               else "prefix"))
-            TheoryCache.theory_child_oom_score stage stage run_context
-            (restore_files @ (case gate of SOME {file, ...} => [file] | NONE => []) @ [child_policy] @ #files script @ [theory_exporter])
-            Base.script_build_log_file (SOME (Storage.current_build_log log_dir)) failure_message
+          HolbuildProcessGroup.with_cancellation_token (fn _ =>
+            TheoryCache.run_hol_files_to_log_with_failure ready (Option.map FailureScan.expired scan) observation tc
+              (TheoryCache.source_load_context (ProofSetup.checkpoint_target_enabled policy)
+                (if List.exists (fn file => file = preload) (#files script) then "cold"
+                 else if TheoryCache.hol_context_path (#context script) = deps_loaded then "deps"
+                 else "prefix"))
+              TheoryCache.theory_child_oom_score stage stage run_context
+              (restore_files @ (case gate of SOME {file, ...} => [file] | NONE => []) @ [child_policy] @ #files script @ [theory_exporter])
+              Base.script_build_log_file (SOME (Storage.current_build_log log_dir)) failure_message)
       in
         case (verdict_ready, Option.mapPartial #report observer) of
             (SOME ready, SOME report) =>

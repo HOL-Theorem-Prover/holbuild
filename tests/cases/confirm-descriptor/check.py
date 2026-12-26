@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import os
@@ -51,7 +52,7 @@ class EarlyRun:
         os.close(control)
 
     def await_hol(self):
-        while not list(Path(".holbuild").rglob("holbuild-gate.loaded")):
+        while not list(Path(".holbuild").rglob("*holbuild-gate*.loaded")):
             assert self.process.poll() is None, self.process.communicate()
         assert not ran.exists()
 
@@ -190,7 +191,11 @@ for before_plan, plan_flags, change, key in (
 parent.write_text(BASE)
 
 # So does one that is cancelled, or whose caller goes away, while HOL waits.
-for stop, why in ((lambda run: run.send(type="cancel"), "cancelled"), (EarlyRun.hang_up, "control fd closed")):
+def cancel(run):
+    run.send(type="cancel")
+
+
+for stop, why in ((cancel, "cancelled"), (EarlyRun.hang_up, "control fd closed")):
     script.write_text(original)
     before = stored(session)
     run = EarlyRun(session, edited)
@@ -199,6 +204,33 @@ for stop, why in ((lambda run: run.send(type="cancel"), "cancelled"), (EarlyRun.
     event, = run.finish(3)
     assert event == {"type": "abandoned", "why": why}, event
     assert not ran.exists() and stored(session) == before, event
+
+
+# None of them waits for memory that HOL is still queued for.
+def refuse(run):
+    run.ready(session.plan()[0]["descriptor"], "0" * 64)
+
+
+memory = work / "memory"
+memory.mkdir()
+lease = memory / "lease-held"
+lease.write_text(str(1024 ** 3))
+with lease.open() as held:
+    fcntl.flock(held, fcntl.LOCK_EX)
+    for stop, reason in ((refuse, "plan_not_confirmed"), (cancel, "cancelled"),
+                         (EarlyRun.hang_up, "control fd closed")):
+        script.write_text(original)
+        before = stored(session)
+        budget = memory / "budget"
+        budget.unlink(missing_ok=True)
+        run = EarlyRun(session, edited, "--cooperate-dir", str(memory), "--machine-max-mem", "1024",
+                       "--child-charge", "1024")
+        while not budget.exists():
+            assert run.process.poll() is None, run.process.communicate()
+        stop(run)
+        event, = run.finish(3)
+        assert reason in (event.get("reason"), event.get("why")), event
+        assert not ran.exists() and stored(session) == before, event
 
 # Killing only holbuild ends the waiting HOL too, which holds the other end of these pipes.
 script.write_text(original)

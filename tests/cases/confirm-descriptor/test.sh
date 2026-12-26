@@ -11,6 +11,9 @@ export PYTHONPATH="$SCRIPT_DIR/../../lib${PYTHONPATH:+:$PYTHONPATH}"
 tmp=$(make_temp_dir)
 trap 'cleanup_temp_dir "$tmp" "$?"' EXIT
 write_simple_project "$tmp/project" confirm-descriptor
+# An input of the theory with the name that a fixed gate file would have.
+printf '\n[actions.StepsTheory]\nextra_deps = ["src/holbuild-gate.release"]\n' >> "$tmp/project/holproject.toml"
+: > "$tmp/project/src/holbuild-gate.release"
 link_hol_toolchain_cache "$tmp/cache"
 cd "$tmp/project"
 holdir=$("$HOLBUILD_BIN" --cache-dir "$tmp/cache" buildhol)
