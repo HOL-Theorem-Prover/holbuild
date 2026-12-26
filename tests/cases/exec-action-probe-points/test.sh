@@ -359,12 +359,13 @@ producer=(--toolchain-exact "$toolchain_exact" --script "$tmpdir/compile-call.sm
 exec_action_client run-action --export-only "${producer[@]}" > "$tmpdir/compile-call.export"
 read -r context module_key module_spec < "$tmpdir/compile-call.export"
 [[ $context == HOL:boolTheory ]]
-worker compile-call "$module_spec"
+[[ -d $tmpdir/worker-retained/action ]]
+run_exec_action_worker compile-call "$tmpdir/worker-retained" "$module_spec" "$tmpdir/cwd-retained"
 expect_exec_action compile-call 0 "status=built"
+[[ ! -e $tmpdir/worker-retained/action ]]
 exec_action_client run-action --fetch-only --outputs-dir "$tmpdir/compiled" "${producer[@]}" > "$tmpdir/compile-call.fetch"
 require_grep "^HOL:boolTheory $module_key cached$" "$tmpdir/compile-call.fetch"
 cp "$tmpdir/compiled/HOL/boolTheory/FleetTest.pmo" "$tmpdir/FleetTest.pmo"
-discard_workers compile-call
 use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \

@@ -764,6 +764,7 @@ def main(
         phases = replay_retained("end", "done")
         assert "name=call-replay-context\tstatus=ok" in phases, phases
         assert phases.count("name=call-hydrate\t") == 1, phases
+        assert worker.candidate() == b"0:T", worker.frames
 
         # The requested dependency key is checked on the worker before a child starts.
         timing.unlink()
@@ -872,6 +873,7 @@ def main(
             entry.write_bytes(original)
 
     worker.close()
+    assert not (kept / "action").exists()
     if os.environ.get("HOLBUILD_KEEP_TEST_LOGS") != "all":
         shutil.rmtree(cache / "checkpoint-store")
     check_local_replay(binary, root, locations, (step, hole_result))

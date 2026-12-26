@@ -211,17 +211,14 @@ fun with_source check remote tc {spec = text, attempt, checkout, file, deps, par
         fun kept () =
           let
             val cache = HolbuildCache.cache_root ()
-            val resident_root = Path.concat (cache, "action")
-            val present = OS.FileSys.isDir resident_root handle OS.SysErr _ => false
             fun from_cone cone =
-              let val heap_key = Shared.shared_heap_key tc resident_root action
-              in
+              Option.map (fn heap_key =>
                 {cache = cache, checkout = checkout, heap_key = heap_key, module_store = NONE, parents_match = Option.getOpt (Option.map #parents_match validation, fn _ => true),
                  accepted = fn (record : Checked.record) =>
                    if #source_hash record = file then SOME (#deps_output_key cone) else NONE,
-                 with_dependencies = with_dependencies check tc staged heap_key}
-              end
-          in if allow_kept andalso present then Option.map from_cone cutoff else NONE end
+                 with_dependencies = with_dependencies check tc staged heap_key})
+                (Shared.replay_heap_key tc cache action)
+          in if allow_kept then Option.mapPartial from_cone cutoff else NONE end
         fun run {chain, script, setup, points, restored, deps_heap, modules} =
           let
             fun publish () =
