@@ -225,6 +225,25 @@ fun direct_checkpoint_leaf base [] = NONE
    holders. *)
 fun store_lease_path dir = dir ^ ".lease"
 
+fun source_view_path dir = Path.concat (dir, "source-view")
+
+fun with_source_view_descriptor create dir run =
+  let
+    val path = source_view_path dir
+    fun open_file () =
+      if create then HolbuildFileLock.open_lock_file path
+      else Posix.FileSys.openf (path, Posix.FileSys.O_RDONLY, Posix.FileSys.O.nonblock)
+    val descriptor = SOME (HolbuildFileLock.open_cloexec open_file)
+      handle e as OS.SysErr _ =>
+        if not create andalso File.missing_entry e then NONE else raise e
+  in
+    case descriptor of
+        NONE => run NONE
+      | SOME fd =>
+          let fun close () = HolbuildFileLock.close_fd fd
+          in (run (SOME (path, fd)) before close ()) handle e => (close (); raise e) end
+  end
+
 val store_leases = ref ([] : (string * HolbuildFileLock.t * int ref) list)
 val store_leases_mutex = Mutex.mutex ()
 
@@ -363,7 +382,12 @@ fun evict_store_family_if strict eligible dir =
                        Option.map (fn (bytes, previous_fence) => bytes + previous_fence - fence_bytes ()) removed)
                   end
               in
-                (evict () before HolbuildFileLock.release lock)
+                (with_source_view_descriptor false dir (fn view =>
+                   case view of
+                       NONE => evict ()
+                     | SOME (path, fd) =>
+                         if HolbuildFileLock.try_flock_exclusive path fd then evict () else NONE)
+                 before HolbuildFileLock.release lock)
                 handle e => (HolbuildFileLock.release lock; raise e)
               end)
   end

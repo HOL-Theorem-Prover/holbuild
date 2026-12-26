@@ -193,20 +193,19 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
         val original_text = Base.read_text original
         val legacy_text = HolbuildKVCodec.render (map replace (HolbuildKVCodec.lines original_text))
         val _ = Base.write_text legacy legacy_text
-        val role_path = original ^ ".deps-heap"
-        val role = Base.read_text role_path
         val _ = Base.ensure_parent (#source_file passing_action)
         val _ = Base.write_text (#source_file passing_action) source
         val {theorem_checkpoints, ...} = LocalBuild.action_checkpoints tc policy checkpoint_root passing_action source
-        fun restore () = (Base.write_text original original_text; Base.write_text role_path role)
-        fun select () =
-          Checked.with_edit_resume slot (HolbuildHash.string_sha256 failed_source)
+        val digest = HolbuildHash.string_sha256 failed_source
+        val deps_output_key = #deps_output_key state
+        fun select legacy_slot =
+          Checked.with_edit_resume legacy_slot digest
             {action = passing_action, source = source, first_changed = #start state,
-             deps_output_key = #deps_output_key state, heap_key = heap_key,
+             deps_output_key = deps_output_key, heap_key = heap_key,
              declaration_ends = declaration_ends source, requested_timeouts = saved_timeouts,
              theorem_checkpoints = theorem_checkpoints, parents_match = fn parents => parents = [parent]}
-            (Option.map #resume)
-        fun check_unreadable_header () =
+            {resume = SOME o #resume, replay = fn () => NONE}
+        fun check_unreadable_header legacy_slot =
           let
             val state = Actions.store_path store family sha
             val intact = state ^ ".intact"
@@ -215,19 +214,28 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
           in
             ((Base.write_text state "truncated checkpoint";
               assert "a legacy point with an unreadable state header cannot be selected"
-                (case select () of SOME (Actions.CheckedFailedPoint _) => false | _ => true))
+                (case select legacy_slot of SOME (Actions.CheckedFailedPoint _) => false | _ => true))
              before restore_state ()) handle e => (restore_state (); raise e)
           end
-        fun check_legacy () =
-          case select () of
+        fun check_legacy legacy_slot =
+          case select legacy_slot of
               SOME (Actions.CheckedFailedPoint {deps_heap, ...}) =>
                 (assert "selecting a legacy failure preserves the heap before the proof can replace its header"
                    (Option.map OS.FileSys.fullPath deps_heap = SOME (OS.FileSys.fullPath heap));
-                 check_unreadable_header ())
+                 check_unreadable_header legacy_slot)
             | _ => raise Fail "the legacy failed point was not selected"
-        val _ = Base.write_text original legacy_text
-        val _ = OS.FileSys.remove role_path
-        val _ = (check_legacy () before restore ()) handle e => (restore (); raise e)
+        val _ = Checked.with_slot cache (SOME "legacy-failure") identity (fn legacy_slot =>
+          let
+            val points = Checked.read_points store family {action = passing_action, deps_output_key = deps_output_key,
+              handles = [], continuations = [(#start state, reference)]}
+            val _ = assert "the legacy generation is indexed" (Checked.write legacy_slot
+              {generation = Actions.run_stamp (Time.now ()), carry_previous = false, edit_base = NONE,
+               attempt = "legacy-failure", inputs = SOME inputs, action = passing_action, base_state = base_state,
+               context_use = Checked.CheckedOnly, source = failed_source, source_hash = digest, context_paths = [],
+               resumed = NONE, resume_before = 0, prefix_complete = false, declaration_ends = declaration_ends failed_source,
+               theorem_checkpoints = theorem_checkpoints, evidence = empty_evidence, points = points,
+               deps_output_key = deps_output_key, heap_key = heap_key, timeouts = saved_timeouts, preload_family = NONE})
+          in check_legacy legacy_slot end)
         val carried = family ^ "-legacy-copy"
         val publish = Actions.checkpoint_publisher store carried base_state
       in
@@ -254,7 +262,8 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
         val _ = Actions.run_theory_action (fn () => ()) (fn () => ())
           (fn _ => children := !children + 1) observe NONE NONE NONE false policy
           tc replay (Storage.stage_root_at replay (#input_key action)) replay checkpoint_root (HolbuildBuildExecTheoryCache.toolchain_base_context tc)
-          (SOME (Actions.CheckedFailedPoint point)) action {original_source = text, script_source = text, completion_checkout = NONE}
+          (SOME (Actions.CheckedFailedPoint point)) action
+          {original_source = text, script_source = text, completion_checkout = NONE, call_sources = []}
           boundaries theorem_checkpoints declaration_checkpoints termination_diagnostics declarations
       in
         #boundary (valOf (List.find (fn c => #theorem_start c = #start point) theorem_checkpoints))
@@ -340,7 +349,8 @@ fun resume_point slot inputs (state : Checked.state) saved_timeouts (hole : Chec
           val points = Checked.read_points store (Actions.probe_family deps_key source_hash)
              {action = passing_action, deps_output_key = deps_output_key, handles = handles, continuations = continuations}
       in ignore (Checked.write slot
-        {generation = Actions.run_stamp (Time.now ()), carry_previous = true, attempt = "resumed", inputs = SOME inputs, action = passing_action,
+        {generation = Actions.run_stamp (Time.now ()), carry_previous = true, edit_base = NONE,
+         attempt = "resumed", inputs = SOME inputs, action = passing_action,
          base_state = base_state, context_use = Checked.CheckedOnly,
          source = source, source_hash = source_hash, context_paths = context_paths, resumed = resumed, evidence = Checked.read_evidence declaration_path,
          points = points, deps_output_key = deps_output_key, heap_key = heap_key, resume_before = resume_before,
@@ -513,7 +523,8 @@ val _ = Checked.with_slot cache (SOME "kept") identity (fn slot =>
                (Option.map #reference (Checked.select_context slot record selection) <> SOME reference)
              before restore ()) handle e => (restore (); raise e)
           fun write generation heap new_timeouts text ends = ignore (Checked.write slot
-            {generation = StringCvt.padLeft #"0" 24 generation, carry_previous = true, attempt = attempt, inputs = SOME inputs, action = action,
+            {generation = StringCvt.padLeft #"0" 24 generation, carry_previous = true, edit_base = NONE,
+             attempt = attempt, inputs = SOME inputs, action = action,
              base_state = base_state, context_use = Checked.CheckedOnly,
              source = text, source_hash = HolbuildHash.string_sha256 text, context_paths = [], resumed = NONE, resume_before = edit,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = ends, theorem_checkpoints = [],
@@ -612,7 +623,8 @@ val _ =
           val inputs = valOf (!recorded_inputs)
         in
           Checked.write slot
-            {generation = "899999999999999999999999", carry_previous = true, attempt = "old", inputs = SOME inputs, action = action,
+            {generation = "899999999999999999999999", carry_previous = true, edit_base = NONE,
+             attempt = "old", inputs = SOME inputs, action = action,
              base_state = base_state, context_use = Checked.CheckedOnly,
              source = source, source_hash = HolbuildHash.string_sha256 source, context_paths = [], resumed = NONE, resume_before = 0,
              prefix_complete = true, evidence = empty_evidence, declaration_ends = [], theorem_checkpoints = [],

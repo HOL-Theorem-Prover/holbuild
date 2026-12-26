@@ -34,7 +34,7 @@ val _ = Base.write_text (deps ^ ".ok") (HolbuildBuildExecProofSetup.deps_checkpo
 val ctx : SharedCheckpoints.shared_context =
   {store = dir ^ "/store", checkpoint_root = tree, heap_key = env "HEAP_KEY", index_key = "index", record_key = "index", standalone_key = "standalone",
    prefix_hint = "", base_state = base,
-   deps_key = "deps", deps_loaded = deps, requested_timeout = NONE, candidates = [], module_store = "", heap_only = false, modules = false, theory = "pkg:T"};
+   deps_key = "deps", deps_loaded = deps, requested_timeout = NONE, candidates = [], module_store = "", heap_only = false, modules = false, theory = "pkg:T", scope = SharedCheckpoints.OrdinaryHeap};
 val _ = HolbuildRemoteCacheConfig.set_url url;
 val _ = RC.fail_closed := true;
 (* A failed transfer is sufficient to exercise claim cleanup. *)

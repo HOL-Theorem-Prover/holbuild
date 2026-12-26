@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -130,6 +131,13 @@ def seed_unscoped_deps(cache: str) -> None:
         build(seed, cache)
     finally:
         SCRIPT.write_bytes(previous)
+
+
+def failure_ready_markers(cache: str) -> Iterator[Path]:
+    worker = ROOT / cache
+    marker = ".holbuild/stage/*/*/holbuild-edit-failure-ready"
+    yield from (worker / "action").glob(marker)
+    yield from (worker / "checkpoint-store").glob(f"probe-source-*/{marker}")
 
 
 def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
@@ -394,6 +402,21 @@ def replay_preparation(offer, cache, work_root=ROOT):
         return evidence
 
 
+def script_reader() -> bytes:
+    return b'''val captured_script = OS.FileSys.fullPath "BScript.sml";
+fun expect_source marker goal =
+  let
+    val input = TextIO.openIn captured_script
+    val source = TextIO.inputAll input
+    val _ = TextIO.closeIn input
+  in
+    if String.isSubstring marker source then ACCEPT_TAC TRUTH goal
+    else raise Fail "stale captured script"
+  end;
+
+'''
+
+
 def exercise_preparation():
     slow = b'''val length = String.size;
 val (prepared_tools, prepared_scratch, preparation_data) = let
@@ -421,16 +444,31 @@ val _ =
     offers = []
     before = os.environ.pop("HOLBUILD_CHECKPOINT_EVERY_CONTEXT", None)
     try:
-        ordinary = PASSED.replace(
-            b"Theorem first:", b"val _ = OS.Process.sleep (Time.fromMilliseconds 160);\n\nTheorem first:",
-        )
+        ordinary = PASSED.replace(b"Theorem first:", script_reader() +
+                                  b"val _ = OS.Process.sleep (Time.fromMilliseconds 160);\n\nTheorem first:")
         SCRIPT.write_bytes(ordinary)
         result = ROOT / "prepare-build.result"
         build_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
         build(build_seed, "prepare-build", options=("--result", str(result)))
         build_offer = json.loads(result.with_suffix(".result.prepare").read_text())
         assert build_offer["spec"] == build_seed.spec
-        assert replay_preparation(build_offer, "prepare-build")[:-1]
+        prepared = replay_preparation(build_offer, "prepare-build")
+        retained_states = {row.split()[1] for row in prepared[:-1]}
+        assert retained_states, prepared
+        first_edit = ordinary.replace(b"ALL_TAC >> simp[]", b'ALL_TAC >> expect_source "revision one"')
+        edit_offers = []
+        first = edit(first_edit, build_seed, "prepare-build", previous=ordinary, on_prepare=edit_offers.append)
+        assert first["verdict"] == "passed" and first.get("used_state") in retained_states, (first, prepared)
+        index, = (ROOT / "prepare-build" / "checkpoint-store" / "checked-index.lease").glob("*/current")
+        assert any(line.startswith("edit-source ") for line in index.read_text().splitlines())
+        edit_offer, = edit_offers
+        newer = replay_preparation(edit_offer, "prepare-build")
+        second_edit = first_edit.replace(b"revision one", b"revision two")
+        second = edit(second_edit, Seed(first["action"], build_seed.spec), "prepare-build",
+                      previous=first_edit, prepare=False)
+        assert second["verdict"] == "passed" and second.get("used_state") in {
+            row.split()[1] for row in newer[:-1]
+        }, (second, newer)
 
         SCRIPT.write_bytes(previous)
         scratch = ROOT / "prepare-scratch-input"
@@ -505,6 +543,61 @@ val _ =
 exercise_preparation()
 
 
+def check_failed_resume_source() -> None:
+    cache = "source-failed-step"
+    checked = ORIGINAL.replace(b"Theorem first:", script_reader() + b"Theorem first:")
+    SCRIPT.write_bytes(checked)
+    try:
+        seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+        build(seed, cache, expected=1)
+        edited = checked.replace(b'FAIL_TAC "original failure"', b'expect_source "new suffix"')
+        result = edit(edited, seed, cache, previous=checked, prepare=False)
+        assert result["verdict"] == "passed" and "." in result["used_state"], result
+        assert result["publication"]["status"] == "ready", result
+    finally:
+        SCRIPT.write_bytes(ORIGINAL)
+
+
+def check_first_edit_source_heap() -> None:
+    cache = "source-deps"
+    signature = SCRIPT.with_name("EditSourceLib.sig")
+    library = SCRIPT.with_name("EditSourceLib.sml")
+    signature.write_text("signature EditSourceLib = sig val source : string end\n")
+    library.write_text("""structure EditSourceLib :> EditSourceLib =
+struct
+  val source = OS.Path.concat (OS.FileSys.getDir (), "BScript.sml")
+end
+""")
+    reader = script_reader().replace(b'OS.FileSys.fullPath "BScript.sml"', b"EditSourceLib.source")
+    checked = PASSED.replace(b"Ancestors A\n", b"Ancestors A\nLibs EditSourceLib\n")
+    checked = checked.replace(b"Theorem first:", reader + b"Theorem first:")
+    checked = checked.replace(b"ALL_TAC >> simp[]", b'ALL_TAC >> expect_source "seed revision"')
+    SCRIPT.write_bytes(checked)
+    try:
+        seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+        build_log = build(seed, cache)
+        store = ROOT / cache / "checkpoint-store"
+        heap, = store.glob("probe-source-deps-*/deps_loaded.save")
+        family = f"preload_family={heap.parent.name}"
+        edited = checked.replace(b"val captured_script", b"val _ = ();\nval captured_script")
+        edited = edited.replace(b"seed revision", b"edited revision")
+        for from_peer in (False, True):
+            if from_peer:
+                shutil.rmtree(store)
+            result = edit(edited, seed, cache, previous=checked, prepare=False)
+            assert result["verdict"] == "passed" and "used_state" not in result, result
+            index, = (store / "checked-index.lease").glob("*/current")
+            assert family in index.read_text().splitlines() and heap.is_file(), (from_peer, build_log, result)
+    finally:
+        SCRIPT.write_bytes(ORIGINAL)
+        signature.unlink()
+        library.unlink()
+
+
+check_failed_resume_source()
+check_first_edit_source_heap()
+
+
 statement = ORIGINAL.replace(b"Theorem edited:\n  T", b"Theorem edited:\n  T /\\ (1:num)")
 ill_typed = edit(statement, b)
 assert ill_typed["verdict"] == "failed" and "Type error in function application" in ill_typed["detail"], ill_typed
@@ -544,7 +637,7 @@ def at_verdict(result):
     handle, = result["handles"]
     assert handle.startswith("holbuild probe-point\t") and "\tstate=saved\t" in handle
     assert set(probes.glob("probe-*/*.gen")) == prior_generations
-    marker, = (ROOT / "worker" / "action").glob(".holbuild/stage/*/*/holbuild-edit-failure-ready")
+    marker, = failure_ready_markers("worker")
     sleep(5.2)
     assert marker.is_file(), "HOL gave up waiting for the verdict acknowledgement"
     assert set(probes.glob("probe-*/*.gen")) == prior_generations
@@ -565,7 +658,6 @@ def check_source_upload_overlaps_hol(cache: str, *, reject: bool) -> None:
     observed = CONTROL / "cas-put-count"
     released = CONTROL / "cas-put-release"
     refusal = CONTROL / f"cas-put-status-{digest}"
-    markers = ROOT / cache / "action"
     key.write_text(digest)
     held.touch()
     if reject:
@@ -589,7 +681,7 @@ def check_source_upload_overlaps_hol(cache: str, *, reject: bool) -> None:
             try:
                 deadline = monotonic() + 12
                 while not pending.done() and monotonic() < deadline:
-                    if observed.exists() and any(markers.glob(".holbuild/stage/*/*/holbuild-edit-failure-ready")):
+                    if observed.exists() and any(failure_ready_markers(cache)):
                         break
                     sleep(0.01)
                 else:
@@ -697,7 +789,7 @@ diff_source = multi.replace(
 
 def diff_at_verdict(result):
     assert result["verdict"] == "failed" and "two goals" in result["detail"], result
-    marker, = (ROOT / "wide-goals" / "action").glob(".holbuild/stage/*/*/holbuild-edit-failure-ready")
+    marker, = failure_ready_markers("wide-goals")
     log, = (text for path in marker.parent.glob("*.log") if header in (text := path.read_bytes()))
     count = log.index(b"holbuild failed tactic input goal count: ", log.index(header))
     goals = log.index(b"holbuild failed tactic top input goal:\n", count)
@@ -838,7 +930,8 @@ def fail_late_hydrate(result):
 
 
 new_theorem = b"\nTheorem after_storage:\n  T\nProof\n  simp[]\nQED\n"
-unstored_source = PASSED + new_theorem
+# Change the first declaration so this case starts from the shared heap.
+unstored_source = PASSED.replace(b"Theorem first:", b"val _ = ();\n\nTheorem first:") + new_theorem
 try:
     unstored = edit(unstored_source, passing_spec, "ordinary", previous=PASSED,
                     on_verdict=fail_late_hydrate, from_shared_heap=True)

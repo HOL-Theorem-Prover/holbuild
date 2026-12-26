@@ -2,12 +2,13 @@
    source in place while a replay or solver can still read it. *)
 structure HolbuildCallSource : sig
   type t
+  type script = {digest : string, directory : string, name : string}
   exception Unavailable
   exception StageUnavailable of string
   val stage_io : (unit -> 'a) -> 'a
   val family : t -> string
   val digest : t -> string
-  val matches_script : {digest : string, directory : string, name : string} -> t -> bool
+  val matches_script : script -> t -> bool
   val encode : t -> string
   val decode : string -> t
   val create : string -> string -> string -> string -> t
@@ -19,7 +20,10 @@ structure HolbuildCallSource : sig
   val discard : string -> t -> unit
   val reclaim_abandoned : string -> unit
   val add : t -> t list -> t list
+  val with_stage : string -> string -> t -> (unit -> 'a) -> 'a
   val with_files : (unit -> unit) -> string -> (string -> string -> unit) -> t list -> (unit -> 'a) -> 'a
+  val with_edited_files : (unit -> unit) -> string -> {digest : string, text : string} ->
+    t list -> (t list -> 'a) -> 'a
 end =
 struct
 
@@ -31,6 +35,7 @@ structure File = HolbuildFileUtil
 structure Protocol = HolbuildAnalysisProtocol
 
 type t = {digest : string, id : string, script_dir : string, name : string, location : string}
+type script = {digest : string, directory : string, name : string}
 exception Unavailable
 exception StageUnavailable of string
 
@@ -49,6 +54,9 @@ fun digest (source : t) = #digest source
 
 fun matches_script {digest, directory, name} (source : t) =
   #digest source = digest andalso #script_dir source = directory andalso #name source = name
+
+fun at_digest digest ({id, script_dir, name, location, ...} : t) =
+  {digest = digest, id = id, script_dir = script_dir, name = name, location = location}
 
 fun encode ({digest, id, script_dir, name, location} : t) =
   Protocol.join [digest, id, script_dir, name, location]
@@ -123,7 +131,8 @@ fun retain store (source : t) =
       | trim_to_source dir (next :: rest) = keep dir next (fn sub => trim_to_source sub rest)
   in
     ignore (directory store source);
-    trim_to_source (stage_root store source) (arcs (#script_dir source));
+    trim_to_source (Path.dir (Path.dir (stage_root store source)))
+      ("stage" :: "action" :: arcs (#script_dir source));
     File.write_text_atomic (finished (Path.concat (store, family source))) ""
   end
 
@@ -158,40 +167,95 @@ fun verify check store source =
     val _ = check_folders false store source
   in if matches check source file then () else raise Unavailable end
 
-fun materialize check store fetch (source : t) =
+fun materialize check store fetch source =
   let
     val dst = path store source
     val _ = check_folders true store source
-    fun install () =
-      let
-        val tmp = HolbuildTempPath.near dst ".source"
-        fun copy () =
-          (fetch (digest source) tmp;
-           if matches check source tmp then
-             (File.rename_replace {old = tmp, new = dst};
-              File.write_text_atomic (finished (Path.concat (store, family source))) "")
-           else raise Unavailable)
-      in (copy () before Base.remove_file tmp) handle e => (Base.remove_file tmp; raise e) end
+    val tmp = HolbuildTempPath.near dst ".source"
+    fun copy () =
+      (fetch (digest source) tmp;
+       if matches check source tmp then
+         (File.rename_replace {old = tmp, new = dst};
+          File.write_text_atomic (finished (Path.concat (store, family source))) "")
+       else raise Unavailable)
   in
-    if (matches check source dst handle IO.Io {cause, ...} =>
-          if File.missing_entry cause then false else raise Unavailable)
-    then () else install ()
+    (copy () before Base.remove_file tmp) handle e => (Base.remove_file tmp; raise e)
+  end
+
+fun available run =
+  run () handle IO.Io _ => raise Unavailable | OS.SysErr _ => raise Unavailable
+              | HolbuildFileLock.Error _ => raise Unavailable
+
+fun with_view store source acquire run =
+  let
+    val dir = Path.concat (store, family source)
+    val _ = available (fn () => checked_directory true dir)
+    val running = ref false
+    fun hold (SOME (path, fd)) =
+          (acquire path fd; running := true; HolbuildProcessGroup.with_child_leases [fd] run)
+      | hold NONE = raise Unavailable
+    fun use () = Storage.with_source_view_descriptor true dir hold
+  in
+    use () handle e => if !running then raise e else available (fn () => raise e)
+  end
+
+(* A fresh stage has a unique path. Pin it without excluding readers of the
+   captured view while the child and its process-group watcher exit. *)
+fun with_stage store root source run =
+  let
+    fun acquire path fd =
+      stage_io (fn () => if HolbuildFileLock.try_flock_shared path fd then () else raise Unavailable)
+    fun objects () =
+      let val holbuild = Path.dir (Path.dir (stage_root store source))
+      in
+        checked_directory true holbuild;
+        FS.symlink {old = Path.concat (OS.FileSys.fullPath root, ".holbuild/obj"),
+                    new = Path.concat (holbuild, "obj")}
+      end
+    val running = ref false
+  in
+    with_view store source acquire (fn () => (stage_io objects; running := true; run ()))
+    handle Unavailable => if !running then raise Unavailable else
+      raise StageUnavailable "the source stage is unavailable"
   end
 
 fun with_files check store fetch sources run =
   let
-    val families = Redblackset.listItems
-      (Redblackset.addList (Redblackset.empty String.compare, map family sources))
+    fun add_view source views =
+      let val key = family source
+      in
+        case Binarymap.peek (views, key) of
+            NONE => Binarymap.insert (views, key, source)
+          | SOME other => if encode source = encode other then views else raise Unavailable
+      end
+    val views = Binarymap.listItems (foldl (fn (source, views) => add_view source views)
+      (Binarymap.mkDict String.compare) sources)
+    fun acquire source lock fd =
+      let
+        fun current () = (verify check store source; true)
+          handle Unavailable => false | IO.Io _ => false | OS.SysErr _ => false
+      in
+        if not (HolbuildFileLock.try_flock_shared lock fd) then raise Unavailable
+        else if current () then ()
+        else if HolbuildFileLock.try_flock_exclusive lock fd then
+          (if current () then () else materialize check store fetch source;
+           (* flock may release the write lock before granting the read lock. *)
+           if HolbuildFileLock.try_flock_shared lock fd andalso current () then () else raise Unavailable)
+        else raise Unavailable
+      end
     fun pin [] =
-          ((List.app (materialize check store fetch) sources
-            handle IO.Io _ => raise Unavailable | OS.SysErr _ => raise Unavailable);
-           run ())
-      | pin (family :: rest) =
+          run ()
+      | pin ((family, source) :: rest) =
           (check ();
            if Storage.try_lease_store_family store family then
              let fun release () = Storage.release_store_family store family
-             in (pin rest before release ()) handle e => (release (); raise e) end
-           else (OS.Process.sleep (Time.fromMilliseconds 20); pin (family :: rest)))
-  in pin families end
+                 fun locked () = with_view store source (acquire source) (fn () => pin rest)
+             in (locked () before release ()) handle e => (release (); raise e) end
+           else raise Unavailable)
+  in pin views end
+
+fun with_edited_files check store {digest, text} sources run =
+  let val edited = map (at_digest digest) sources
+  in with_files check store (fn _ => fn dst => File.write_text_atomic dst text) edited (fn () => run edited) end
 
 end

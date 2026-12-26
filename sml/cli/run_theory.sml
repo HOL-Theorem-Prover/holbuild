@@ -471,7 +471,7 @@ local
         if parents_match parents andalso
           Checked.with_slot checkpoint_cache checkout identity (fn slot =>
             Checked.write slot
-              {generation = Actions.run_stamp start, carry_previous = carry_previous,
+              {generation = Actions.run_stamp start, carry_previous = carry_previous, edit_base = #edit_base request,
                attempt = "", inputs = NONE, context_use = Checked.CheckedOnly, action = action, base_state = Toolchain.base_state tc,
                source = source, source_hash = source_hash, context_paths = context_paths,
                resumed = resumed, resume_before = resume_before, prefix_complete = prefix_complete,
@@ -684,7 +684,7 @@ local
                         validate = SOME (validate parents)}) NONE NONE false policy
                  tc root (Storage.stage_root_at root (#input_key action))
                  (Descriptor.checkout descriptor) checkpoint_root context resume action
-                 {original_source = source, script_source = source, completion_checkout = checkout} checkpoints
+                 {original_source = source, script_source = source, completion_checkout = checkout, call_sources = []} checkpoints
             in
               if warm then (loaded (); run check)
               else with_marker marker loaded (fn marker_check => run (fn () => (marker_check (); check ())))
@@ -701,15 +701,17 @@ local
                  else NONE of
                 SOME metadata => metadata
               | NONE => if warm then missing_state "no usable saved dependency or script state" else execute resume []
-          fun resume NONE = from_deps (SOME Actions.ReplayEdit)
-            | resume (SOME ({resume, modules = saved_modules, parents, ...} : Checked.edit_state)) =
-                SavedPoint.with_modules check modules (Actions.resume_chain resume) saved_modules
-                  (fn () =>
-                    (Option.app (fn heap => metrics := ("rstdepskb", Shared.file_kb heap) :: !metrics) (Actions.resume_deps_heap resume);
-                     execute (SOME resume) parents))
-                handle SavedPoint.Unavailable detail =>
-                  (count_if_module_rejected resume;
-                   if warm then missing_state detail else from_deps (SOME Actions.ReplayEdit))
+          fun replay () = from_deps (SOME Actions.ReplayEdit)
+          fun resume ({resume, modules = saved_modules, parents, sources, ...} : Checked.edit_state) =
+            if not (null sources) then NONE
+            else
+              SOME (SavedPoint.with_modules check modules (Actions.resume_chain resume) saved_modules
+                (fn () =>
+                  (Option.app (fn heap => metrics := ("rstdepskb", Shared.file_kb heap) :: !metrics) (Actions.resume_deps_heap resume);
+                   execute (SOME resume) parents)))
+              handle SavedPoint.Unavailable detail =>
+                (count_if_module_rejected resume;
+                 if warm then missing_state detail else NONE)
           val base = getOpt (edit_base, source_hash)
           fun build () =
             if Proof.checkpoint_enabled policy andalso (warm orelse isSome edit_base) then
@@ -719,7 +721,7 @@ local
                    deps_output_key = deps_output_key, heap_key = checked_key, declaration_ends = declaration_ends,
                    requested_timeouts = Proof.proof_timeouts policy, theorem_checkpoints = theorem_checkpoints,
                    parents_match = parents_match}
-                  resume)
+                  {resume = resume, replay = replay})
             else if warm then missing_state "checkpoint loading is disabled"
             else from_deps (Option.map Actions.ResumeAtOrBefore (#first_changed request))
           fun finish_capture () =
@@ -1535,7 +1537,7 @@ local
                          point_ready = SOME (send "point_ready"), scan_log = NONE, replay_until = NONE,
                          validate = Option.map validate cached}) NONE NONE false policy
                   tc root (Storage.stage_root_at root (#input_key action)) (#root project) directory context resume action
-                  {original_source = source, script_source = source, completion_checkout = checkout} selected)
+                  {original_source = source, script_source = source, completion_checkout = checkout, call_sources = []} selected)
               fun restore key directory selected =
                 Session.with_restored_preload check (preload_at directory key) context directory action
                   {update_store = saves, rejected = count_rejected_module}
@@ -1557,18 +1559,19 @@ local
                 | SOME (Actions.CheckedFailedPoint _) => run checkpoint_root checkpoints
                 | _ => with_preload ()
             end
-          fun resume_edit NONE = execute (SOME Actions.ReplayEdit)
-            | resume_edit (SOME ({resume, modules, parents, ...} : Checked.edit_state)) =
-                let
-                  val _ = selected_parents := SOME parents
-                  fun run () =
-                    (Option.app restored_heap (Actions.resume_deps_heap resume);
-                     execute (SOME resume))
-                in
-                  SavedPoint.with_modules check session_modules (Actions.resume_chain resume) modules run
-                  handle SavedPoint.Unavailable _ =>
-                    (count_if_module_rejected resume; execute (SOME Actions.ReplayEdit))
-                end
+          fun replay_edit () = (selected_parents := NONE; execute (SOME Actions.ReplayEdit))
+          fun resume_edit ({resume, modules, parents, sources, ...} : Checked.edit_state) =
+            if not (null sources) then NONE
+            else
+              let
+                fun run () =
+                  (selected_parents := SOME parents;
+                   Option.app restored_heap (Actions.resume_deps_heap resume);
+                   execute (SOME resume))
+              in
+                SOME (SavedPoint.with_modules check session_modules (Actions.resume_chain resume) modules run)
+                handle SavedPoint.Unavailable _ => (count_if_module_rejected resume; NONE)
+              end
           val _ = Actions.capture_deps_heap :=
             (if isSome preload_key andalso Proof.saves_progress policy then Actions.CaptureHeap else Actions.NoCapture)
           fun reset_load_policy () =
@@ -1591,7 +1594,7 @@ local
                           parents_match = fn parents =>
                             if parents_match cached parents then true
                             else (require_restored (); false)}
-                         resume_edit)
+                         {resume = resume_edit, replay = replay_edit})
                    else execute (SOME Actions.ReplayEdit)
                | (SOME _, NONE) => execute (SOME Actions.ReplayEdit)
                | (NONE, _) => execute (Option.map Actions.ResumeAtOrBefore (#first_changed request)))

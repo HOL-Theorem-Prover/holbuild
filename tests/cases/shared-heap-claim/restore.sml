@@ -43,7 +43,7 @@ val _ =
              prefix_hint = "",
              base_state = OS.FileSys.fullPath (env "BASE_STATE"), deps_key = "deps",
              deps_loaded = tree ^ "/deps.save", requested_timeout = NONE, candidates = [], module_store = "", heap_only = false, modules = false,
-             theory = "pkg:T"}
+             theory = "pkg:T", scope = SharedCheckpoints.OrdinaryHeap}
           val _ = SharedCheckpoints.restore_steps := []
           val {heap, ...} = SharedCheckpoints.restore_shared_checkpoints acquire_record remote ctx false false false (fn _ => {other_ids = [], lost = [], blocked = []}) (fn _ => false)
           val waited = List.exists (fn (name, _) => name = "rstwait") (!SharedCheckpoints.restore_steps)

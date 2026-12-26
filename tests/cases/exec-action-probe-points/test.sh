@@ -153,6 +153,16 @@ for spec in "$spec_a" "$spec_cached_check"; do
   assert_cached_spec "$tmpdir/worker-built" kept "$spec"
 done
 
+# The producer and the cold call worker have the same absolute checkpoint
+# store path on the fleet. Rotate the stores to keep their contents separate.
+call_store=$tmpdir/worker-built/checkpoint-store
+mv "$call_store" "$tmpdir/built-checkpoint-store"
+mkdir "$call_store"
+for name in failed replay passing; do
+  mkdir "$tmpdir/worker-$name"
+  ln -s "$call_store" "$tmpdir/worker-$name/checkpoint-store"
+done
+
 HOLBUILD_PROBE_LEASE=2a5918a1-5be9-48f2-aa0b-9716363e789e worker failed "$spec_b" --inline-log
 expect_exec_action failed 1 "status=failed" "failure=proof"
 [[ $(log_of failed | tail -n 1) == "holbuild probe-points-end" ]]
@@ -469,12 +479,20 @@ source_store=$tmpdir/worker-source-recall/checkpoint-store
 source_index=$(printf '%s\n' "$tmpdir/worker-source-recall/$checked_indexes"/checked-*/current)
 source_family=$(sed -n 's/^family=//p' "$source_index")
 source_preload=$(sed -n 's/^preload_family=//p' "$source_index")
-source_kept_bytes=$(
-  find "$source_store/$source_family" "$source_store/$source_preload" "$source_store"/probe-source-*/.holbuild \
+source_kept_bytes() {
+  find "$@" "$source_store/$source_preload" "$source_store"/probe-source-*/.holbuild \
     -type f ! -name '*.toolchain' -printf '%D %i %s\n' |
     awk '!seen[$1,$2]++ { bytes += $3 } END { print bytes }'
-)
-[[ $(exec_action_phase_ms source-recall keptfilebytes) == "$source_kept_bytes" ]]
+}
+[[ $(exec_action_phase_ms source-recall keptfilebytes) == "$(source_kept_bytes "$source_store/$source_family")" ]]
+cached_checkout=$(printf 'a%.0s' {1..64})
+run_exec_action_worker source-recall-cached "$tmpdir/worker-source-recall" "$spec_source_recall" "$tmpdir/cwd-source-recall" \
+  --checkout "$cached_checkout" --share-deps-heap --cone-records
+expect_exec_action source-recall-cached 0 "status=cached"
+cached_index=$(find "$tmpdir/worker-source-recall/$checked_indexes" -name current ! -path "$source_index")
+[[ $(sed -n 's/^preload_family=//p' "$cached_index") == "$source_preload" ]]
+[[ $(exec_action_phase_ms source-recall-cached keptfilebytes) == "$(source_kept_bytes)" ]]
+rm "$cached_index"
 cp "$project/src/nested/SourceRecallScript.sml" "$tmpdir/source-recall.original"
 printf '\n(* revised script suffix *)\n' >> "$project/src/nested/SourceRecallScript.sml"
 exec_action_client action-spec --upload --probes-may-follow --checkpoint-seconds 3600 SourceRecallTheory \
@@ -639,10 +657,15 @@ require_grep "^HOL:boolTheory $module_key cached$" "$tmpdir/compile-call.fetch"
 cp "$tmpdir/compiled/HOL/boolTheory/FleetTest.pmo" "$tmpdir/FleetTest.pmo"
 use_call_cache=$tmpdir/call-worker
 link_hol_toolchain_cache "$use_call_cache"
+mv "$call_store" "$tmpdir/producer-checkpoint-store"
+mkdir "$call_store"
+ln -s "$call_store" "$use_call_cache/checkpoint-store"
 time PYTHONPATH="$HOLBUILD_ROOT/remote-exec" HOLBUILD_CACHE="$use_call_cache" \
   timeout 300 python3 "$SCRIPT_DIR/check_calls.py" "${REAL_HOLBUILD_BIN:-$HOLBUILD_BIN}" "$remote_url" "$tmpdir" \
     "$spec_b" "$(block_of failed)" "$spec_a" "$(block_of built)" "$spec_replay" "$spec_changed" \
     "$spec_retained" "$spec_retained_scratch" "$spec_retained_extra" "$spec_passing" "$spec_built_scratch"
+mv "$call_store" "$tmpdir/call-replay-checkpoint-store"
+mv "$tmpdir/producer-checkpoint-store" "$call_store"
 
 # Later cases check which shared records they publish into an empty store.
 recall_heap=$(sed -n 's/^heap-key=//p' "$tmpdir/built-scratch.result")
@@ -663,6 +686,8 @@ moved_point=$(point_generation moved failed)
 [[ ${first_point%%.*} == "${moved_point%%.*}" && $first_point != "$moved_point" ]]
 mv "$project/moved/BScript.sml" "$project/src/"
 mv "$tmpdir/original-project.toml" "$project/holproject.toml"
+mv "$call_store" "$tmpdir/other-producer-checkpoint-store"
+mv "$tmpdir/built-checkpoint-store" "$call_store"
 
 # A non-proof batch verdict prints the retained worker log through the bounded
 # diagnostic tail. Attaching is done by a client that did not mark the build.

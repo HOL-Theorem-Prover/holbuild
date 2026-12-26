@@ -56,7 +56,9 @@ fun with_dependencies check remote tc
     fun without_source () =
       if isSome source_stage then start () else from_legacy ()
     fun proven () =
-      case Shared.with_source_preload check remote scoped (Shared.source_script source_hash action) path
+      case Shared.with_source_preload (fn source => fn restore =>
+             with_sources check remote store [source] (fn () => restore source))
+             scoped (Shared.source_script source_hash action) path
              (fn () => place scoped)
              (fn source => fn _ => run {heap = SOME path, modules = modules, sources = [source]}) of
           SOME result => result
@@ -162,7 +164,7 @@ fun stage_source check remote tc {spec = text, file, deps, parents} dir root res
               let val stage_root = Source.stage_root store file
               in prepare stage_root; Actions.test_pause "HOLBUILD_TEST_CALL_SOURCE_STAGE_PAUSE"; stage_root end)
           in staged (SOME file) stage_root (fn () => keep := true) end
-      in (run () before release ()) handle e => (release (); raise e) end
+      in (Source.with_stage store root file run before release ()) handle e => (release (); raise e) end
   in
     if stage_for_save andalso Inputs.replay_portable_inputs spec andalso Actions.checkpoint_source_reusable policy action
     then (stable () handle Source.StageUnavailable _ => transient ())
@@ -314,7 +316,8 @@ fun prepare remote toolchain {spec = text, attempt, checkout, file, next_charge_
                     with_dependencies = with_dependencies (fn () => ()) (SOME remote) tc staged portable_inputs heap_key,
                     with_sources = with_sources (fn () => ()) (SOME remote) store}
                    {from_start = true, oom_score = SOME Cache.theory_child_oom_score, lease = lease, retain = retain,
-                    use_context = fn context => not portable_inputs orelse not (null (Checked.state_sources context))} of
+                    use_context = fn context =>
+                      not portable_inputs orelse (case #context_use context of Checked.Portable _ => true | _ => false)} of
                 Replay.Finished => "finished"
               | Replay.Unused => "unused"
               | Replay.Stopped => "stale"

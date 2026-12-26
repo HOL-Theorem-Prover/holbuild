@@ -55,8 +55,8 @@ per line.
   A saved before-declaration handle retains the verified script source at
   the paths its state captured. Reopening needs the same physical source
   layout. The solver still runs in a private directory with its call inputs.
-  Contexts and dependency heaps that capture these paths are reusable only
-  for the same script revision. When a required source cannot be restored,
+  Proof calls reuse these contexts and dependency heaps only for the same
+  script revision. When a required source cannot be restored,
   a location call can replay from an earlier state or from source. A call
   by handle reports the saved state unavailable.
   Saving or publishing the state can fail independently of the solver result.
@@ -169,6 +169,13 @@ window as an unknown host because the other replica may have an eligible
 worker. An unclaimed edit expires after that window. A worker's
 memory refusal also ends the edit with `unavailable`. Clients can use the
 ordinary build path in these cases.
+
+An edit check can resume a verified unchanged prefix from the seed revision.
+The worker makes the edited script available at the paths the saved state
+captured. An overlapping proof call keeps its own revision for the life of its
+solver. A checked state carried across an edit stays available for later
+edits. Idle preparation can replace it with a state evaluated under the
+current script revision for use by proof calls.
 
 A fresh ordinary host report carries the charge of a held preparation
 lease separately from measured `mem_available`. An edit may claim below the

@@ -271,7 +271,8 @@ fun to_locations check tc (staged as {stage, store, action, policy, source, sour
             case requested_save of
                 NONE => restore NONE contexts
               | SOME _ =>
-                  let val (portable, other) = List.partition (not o null o Checked.state_sources) contexts
+                  let val (portable, other) = List.partition (fn state =>
+                    case #context_use state of Checked.Portable _ => true | _ => false) contexts
                   in
                     case restore save_before portable of
                         SOME result => SOME result

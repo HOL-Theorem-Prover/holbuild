@@ -57,41 +57,10 @@ val default_charge_mb = 3072
    lease age (so a starting child can be counted twice once it allocates). *)
 val startup_seconds = 30
 
-local
-  open Foreign
-  val libc = loadExecutable ()
-  val flock_call = buildCall2 (getSymbol libc "flock", (cInt, cInt), cInt)
-  (* These flock operation values are shared by Linux and the BSDs. *)
-  val lock_sh = 1
-  val lock_ex = 2
-  val lock_nb = 4
-  (* Foreign caches flock's address on the first call without synchronising,
-     so concurrent first calls can jump to a half-written address
-     (HolbuildHttp has the details).  One call at a time; errno is read
-     before unlocking. *)
-  val flock_mutex = Mutex.mutex ()
-  fun flock mode fd =
-    (Mutex.lock flock_mutex;
-     (if flock_call (SysWord.toInt (Posix.FileSys.fdToWord fd), mode + lock_nb) = 0 then NONE
-      else SOME (Error.getLastError ()))
-     before Mutex.unlock flock_mutex)
-  (* False when another descriptor holds the lock (EWOULDBLOCK, which is EAGAIN
-     on Linux and the BSDs).  Any other failure, such as a filesystem without
-     flock, raises: waiting would never end. *)
-  fun try_flock mode path fd =
-    case flock mode fd of
-        NONE => true
-      | SOME errno =>
-          let val err = Error.fromWord errno
-          in
-            if err = Posix.Error.again orelse err = Posix.Error.intr
-            then false
-            else raise Error (path ^ ": flock: " ^ OS.errorMsg err)
-          end
-in
-  val try_lock = try_flock lock_ex
-  val try_shared_lock = try_flock lock_sh
-end
+fun lock_attempt try path fd =
+  try path fd handle HolbuildFileLock.Error message => raise Error message
+val try_lock = lock_attempt HolbuildFileLock.try_flock_exclusive
+val try_shared_lock = lock_attempt HolbuildFileLock.try_flock_shared
 
 val file_mode =
   Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr,
@@ -104,12 +73,7 @@ fun sys_error path msg = Error (path ^ ": " ^ msg)
 
 fun close fd = Posix.IO.close fd handle OS.SysErr _ => ()
 
-(* Another thread may launch a child between open and setfd; holding the
-   launch lock keeps descriptors from leaking into it.  A leaked DIR/lock
-   descriptor would block every admission while that child runs. *)
-fun open_cloexec opener =
-  HolbuildSpawn.with_launch_lock
-    (fn () => let val fd = opener () in Posix.IO.setfd (fd, Posix.IO.FD.cloexec); fd end)
+val open_cloexec = HolbuildFileLock.open_cloexec
 
 (* Existing files are opened without O_CREAT: with fs.protected_regular, an
    O_CREAT open of another user's file in a sticky directory fails. *)

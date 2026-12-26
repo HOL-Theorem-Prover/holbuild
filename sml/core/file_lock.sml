@@ -48,6 +48,51 @@ fun owner_summary owner =
 fun lock_mode () = Posix.FileSys.S.flags [Posix.FileSys.S.irusr, Posix.FileSys.S.iwusr, Posix.FileSys.S.irgrp, Posix.FileSys.S.iwgrp, Posix.FileSys.S.iroth, Posix.FileSys.S.iwoth]
 fun open_lock_file path = Posix.FileSys.createf(path, Posix.FileSys.O_RDWR, Posix.FileSys.O.flags [], lock_mode ())
 fun close_fd fd = Posix.IO.close fd handle OS.SysErr _ => ()
+(* Hold the launch lock so another child cannot inherit this descriptor
+   between open and setting close-on-exec. *)
+fun open_cloexec opener =
+  HolbuildSpawn.with_launch_lock
+    (fn () => let val fd = opener ()
+              in (Posix.IO.setfd (fd, Posix.IO.FD.cloexec); fd)
+                 handle e => (close_fd fd; raise e)
+              end)
+
+local
+  open Foreign
+  val libc = loadExecutable ()
+  val flock_call = buildCall2 (getSymbol libc "flock", (cInt, cInt), cInt)
+  (* These flock operation values are shared by Linux and the BSDs. *)
+  val lock_sh = 1
+  val lock_ex = 2
+  val lock_nb = 4
+  (* Foreign caches flock's address on the first call without synchronising,
+     so concurrent first calls can jump to a half-written address
+     (HolbuildHttp has the details).  One call at a time; errno is read
+     before unlocking. *)
+  val flock_mutex = Mutex.mutex ()
+  fun flock mode fd =
+    (Mutex.lock flock_mutex;
+     (if flock_call (SysWord.toInt (Posix.FileSys.fdToWord fd), mode + lock_nb) = 0 then NONE
+      else SOME (Error.getLastError ()))
+     before Mutex.unlock flock_mutex)
+  (* False when another descriptor holds the lock (EWOULDBLOCK, which is EAGAIN
+     on Linux and the BSDs).  Any other failure, such as a filesystem without
+     flock, raises: waiting would never end. *)
+  fun try_flock mode path fd =
+    case flock mode fd of
+        NONE => true
+      | SOME errno =>
+          let val err = Error.fromWord errno
+          in
+            if err = Posix.Error.again orelse err = Posix.Error.intr
+            then false
+            else raise Error (path ^ ": flock: " ^ OS.errorMsg err)
+          end
+in
+  val try_flock_exclusive = try_flock lock_ex
+  val try_flock_shared = try_flock lock_sh
+end
+
 fun set_close_on_exec fd = (Posix.IO.setfd(fd, Posix.IO.FD.flags [Posix.IO.getfd fd, Posix.IO.FD.cloexec]) handle OS.SysErr _ => ())
 fun whole_file_lock ltype = Posix.IO.FLock.flock {ltype = ltype, whence = Posix.IO.SEEK_SET, start = 0, len = 0, pid = NONE}
 fun try_lock_type ltype fd =

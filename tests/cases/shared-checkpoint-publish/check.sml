@@ -39,7 +39,7 @@ val ctx : SharedCheckpoints.shared_context =
   {store = store, checkpoint_root = tree, heap_key = "heap", index_key = "index", record_key = "index", standalone_key = "standalone",
    prefix_hint = "", base_state = base,
    deps_key = "deps", deps_loaded = deps, requested_timeout = NONE,
-   candidates = candidates @ [candidate 1], module_store = "", heap_only = false, modules = false, theory = "pkg:T"};
+   candidates = candidates @ [candidate 1], module_store = "", heap_only = false, modules = false, theory = "pkg:T", scope = SharedCheckpoints.OrdinaryHeap};
 val heap = HolbuildHash.file_sha256 deps;
 val bad = HolbuildHash.file_sha256 (path 12 ^ ".ok");
 val cache = RC.remote url;

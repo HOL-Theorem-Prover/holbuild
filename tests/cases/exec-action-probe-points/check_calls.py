@@ -132,7 +132,9 @@ def check_default_timing(worker: CallCoordinator, call: Callable[[], None], tact
     with patch.dict(os.environ):
         os.environ.pop("HOLBUILD_TIMING_LOG", None)
         call()
-    assert worker.outcome == "done" and worker.frames == [("candidate", tactic)]
+    assert worker.outcome == "done" and worker.frames == [("candidate", tactic)], (
+        worker.outcome, worker.detail, worker.frames
+    )
     assert worker.phase_ms is not None
     assert {
         "call-inputs", "call-start-hol", "call-load-state", "call-first-result", "call-deliver-result"
@@ -644,6 +646,16 @@ def check_source_handle(
             assert path.is_relative_to(store.resolve()), path
             path.unlink()
 
+    if mode == "prepared" and not fresh_store:
+        path = paths[0]
+        path.write_text("(* bytes from another revision *)\n")
+        family = next(parent for parent in path.parents if parent.parent == store.resolve())
+        with (family / "source-view").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            call(handle, None, "FleetTest.read_source", mode)
+            assert worker.outcome == "unavailable" and not worker.replayed, worker.frames
+            assert "another revision" in path.read_text()
+
     if fresh_store:
         store.rename(cache / "checkpoint-store-before-source-reopen")
         (cache / "blobs" / point.field("file")).unlink(missing_ok=True)
@@ -653,6 +665,7 @@ def check_source_handle(
         assert worker.outcome == "done" and worker.candidate() == result, worker.frames
         assert not worker.replayed and all(kind != "replay-us" for kind, _ in worker.frames), worker.frames
         assert all(path.is_file() for path in paths), paths
+        assert all("another revision" not in path.read_text() for path in paths), paths
 
 
 def check_source_fetch_unavailable(
@@ -1092,7 +1105,7 @@ def main(
         assert worker.outcome == "done" and worker.frames == [("checked", tactic)]
         assert worker.detail is None
         call(pins, point, "exit")
-        assert worker.outcome == "failed" and not worker.frames
+        assert worker.outcome == "failed" and not worker.frames, (worker.outcome, worker.detail, worker.frames)
         assert worker.detail is not None and "fixture child failed" in worker.detail, worker.detail
         call(pins, point, "wait", wall_s=5)
         assert worker.frames == [("candidate", tactic)]
