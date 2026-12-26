@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from open_files import has_open
 from theory_session import Project, Session, answer
 
 work = Path(sys.argv[2])
@@ -231,6 +232,27 @@ with lease.open() as held:
         event, = run.finish(3)
         assert reason in (event.get("reason"), event.get("why")), event
         assert not ran.exists() and stored(session) == before, event
+
+# An input replaced while a run waits for the theory's lock isn't used under its old digest.
+changing_input = Path("src/holbuild-gate.release")
+run_lock, = (lock.resolve() for lock in Path(".holbuild").rglob("StepsScript.sml*.run.lock"))
+for text, flags in ((edited, session.edit_flags()), (session.checked, ["--prepare"])):
+    script.write_text(text)
+    command = [*session.saved_command(session.plan()[0]["descriptor"]), *flags]
+    before = stored(session)
+    ran.unlink(missing_ok=True)
+    with run_lock.open("a+") as held:
+        fcntl.lockf(held, fcntl.LOCK_EX)
+        process = session.start(*command)
+        while not has_open(process.pid, run_lock):
+            assert process.poll() is None, process.communicate()
+        changing_input.write_text("replaced")
+        fcntl.lockf(held, fcntl.LOCK_UN)
+        *loading, event = session.finish(process, 3)
+    assert {step["type"] for step in loading} <= {"deps_loaded"}, loading
+    assert (event["type"], event["reason"]) == ("incremental_fallback", "invalid_descriptor"), event
+    assert not ran.exists() and stored(session) == before, event
+    changing_input.write_text("")
 
 # Killing only holbuild ends the waiting HOL too, which holds the other end of these pipes.
 script.write_text(original)

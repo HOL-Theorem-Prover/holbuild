@@ -453,6 +453,11 @@ local
     | view_parents tc (RestoredCone {snapshot, ...}) =
         {deps_output_key = #deps_output_key snapshot, parents_match = Cone.snapshot_parents_match tc snapshot}
 
+  (* An input can be replaced after its validation, while the run waits for the theory's lock. *)
+  fun validate_staged descriptor stage_root =
+    Descriptor.validate_staged_inputs descriptor stage_root
+      handle Descriptor.Invalid detail => raise IncrementalFallback (InvalidDescriptor, detail)
+
   fun run_lock_path root ({package, relative_path, ...} : Base.theory_action) =
     Base.build_metadata_path_at root {package = package, source = relative_path} ^ ".run.lock"
 
@@ -548,6 +553,7 @@ local
                 else raise IncrementalFallback (InvalidCone, "saved or current HOL parents changed")
             | NONE => if warm then missing_state "HOL did not report its parents" else ()
         end
+      fun observe_child observation = (validate_staged descriptor stage_root; Report.observe report observation)
       fun proved record_verdict (event as {log, failure, ...} : Actions.verdict_event) =
           let
             val _ = check ()
@@ -627,7 +633,7 @@ local
                    checkpoints = checkpoints}
                   {check_cancelled = check, inputs_stand = fn () => true,
                    retrying = fn () => if warm then missing_state "saved state could not be resumed" else (),
-                   observe_child = Report.observe report, observe_checked = observer,
+                   observe_child = observe_child, observe_checked = observer,
                    on_verdict = SOME {confirm = Option.map confirmation confirm, edit = warm orelse session orelse marked, report_parents = true, time_steps = true,
                      report = SOME proved, scan_report = NONE, proof_failure = SOME (Report.note_proof_failure report),
                      point_ready = NONE, scan_log = NONE, replay_until = NONE, validate = SOME (validate parents)}}
@@ -935,6 +941,7 @@ local
       val cache = Base.checkpoint_cache_root ()
       val policy = Proof.without_checkpoints (Descriptor.policy descriptor)
       val module_store = Base.module_store tc
+      val stage_root = Storage.stage_root_at root (#input_key action)
       val _ = set_load_policy {mark_deps_loaded = false, read_only_module_store = true,
         loads = SOME (warm, if warm then Base.RequireWrappers else Base.DefaultWrappers)}
       val environment =
@@ -959,6 +966,7 @@ local
                deps = deps}
             end)
           val _ = Actions.prepare_theory_stage false true true tc root action
+          val _ = validate_staged descriptor stage_root
           val staged : Replay.staged =
             {root = root, stage = Actions.action_stage root action, checkpoints = checkpoint_root,
              store = Storage.share_store cache,
@@ -980,7 +988,6 @@ local
             {cache = cache, checkout = checkout, heap_key = heap_key, module_store = SOME module_store,
              parents_match = parents_match, with_dependencies = with_dependencies, accepted = accepted}
         end
-      val stage_root = Storage.stage_root_at root (#input_key action)
     in
       HolbuildFileLock.with_exclusive_path_wait_checked check {path = run_lock_path root action} (fn () =>
         (with_temporary_checkpoints root run handle e => (Base.remove_tree stage_root; raise e))

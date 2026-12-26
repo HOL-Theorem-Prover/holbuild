@@ -2293,9 +2293,11 @@ fun run_child (request as {tc, ...} : theory_run) ({check_cancelled, inputs_stan
             TheoryCache.theory_child_oom_score stage stage run_context
             (restore_files @ (case gate of SOME {file, ...} => [file] | NONE => []) @ [child_policy] @ #files script @ [theory_exporter])
             Base.script_build_log_file (SOME (Storage.current_build_log log_dir)) failure_message
-        (* Without a token of its own, a stopped thread would go on waiting for machine memory. *)
+        (* Without a token of its own, a stopped thread would go on waiting for machine memory.
+           A cancel from before the token is only seen by asking. *)
         fun start_run ready =
-          start_in_background (fn () => HolbuildProcessGroup.with_cancellation_token (fn _ => run ready))
+          start_in_background (fn () =>
+            HolbuildProcessGroup.with_cancellation_token (fn _ => (check_cancelled (); run ready)))
       in
         case (verdict_ready, Option.mapPartial #report observer) of
             (SOME ready, SOME report) =>

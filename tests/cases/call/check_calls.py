@@ -18,6 +18,7 @@ from typing import BinaryIO
 
 from call_frames import point_fields, read_frames
 from machine_plan import load_plan
+from open_files import has_open
 
 binary = os.environ.get("REAL_HOLBUILD_BIN", sys.argv[1])
 root = Path(sys.argv[2])
@@ -576,14 +577,8 @@ def queued_verdict_expires_scan(*, force: bool, session: bool = False) -> None:
     with run_lock.open("a+") as gate, verdict_lock.open("a+") as lock, event_log.open("w") as output:
         fcntl.lockf(gate, fcntl.LOCK_EX)
         with subprocess.Popen(command, cwd=project, stdout=output) as run:
-            def waiting_for(path: Path) -> bool:
-                try:
-                    return any(fd.resolve() == path for fd in Path(f"/proc/{run.pid}/fd").iterdir())
-                except FileNotFoundError:  # it closed one of them meanwhile
-                    return False
-
             try:
-                wait_until(lambda: waiting_for(run_lock), run, event_log)
+                wait_until(lambda: has_open(run.pid, run_lock), run, event_log)
                 scan_source.write_text(scan_script.lstrip())
                 before_streamed = second_point(finished_scan(output_dir=other_output))
                 fcntl.lockf(lock, fcntl.LOCK_EX)
@@ -592,7 +587,7 @@ def queued_verdict_expires_scan(*, force: bool, session: bool = False) -> None:
                 fcntl.lockf(gate, fcntl.LOCK_UN)
             try:
                 if not session:
-                    wait_until(lambda: waiting_for(verdict_lock), run, event_log)
+                    wait_until(lambda: has_open(run.pid, verdict_lock), run, event_log)
                     assert '"type":"verdict"' not in event_log.read_text(), event_log.read_text()
             finally:
                 fcntl.lockf(lock, fcntl.LOCK_UN)

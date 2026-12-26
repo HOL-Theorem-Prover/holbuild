@@ -43,6 +43,7 @@ structure HolbuildTheoryDescriptor : sig
   val policy : t -> HolbuildBuildExecProofSetup.checkpoint_policy
   val requires_files : t -> bool
   val validate_inputs : t -> HolbuildToolchain.t -> unit
+  val validate_staged_inputs : t -> string -> unit
   val validate : t -> HolbuildToolchain.t -> string -> unit
   val confirmed_key : t -> {path : string, sha256 : string, source_sha256 : string} -> string
   val heap_key : t -> string -> string
@@ -82,7 +83,7 @@ struct
     {text : string, action : Base.theory_action, checkout : string, toolchain_key : string, exact_toolchain : string, heap_runtime : string,
      source_sha256 : string, requires_files : bool, preloads : string list, dependency_timeouts : string, load_index_key : string,
      policy : Proof.checkpoint_policy, plan_deps_key : string option,
-     input_digests : (string * string) list, destinations : (string * string) list,
+     input_digests : ({path : string, from : string} * string) list, destinations : (string * string) list,
      theory_ui : string, theory_uo : string, script_uo : string, script_loads : Base.theory_load list}
 
   type unresolved = {logical : string, input_key : string, policy : Proof.checkpoint_policy,
@@ -472,7 +473,7 @@ struct
                    requires_files = (case install of "true" => true | "false" => false | _ => bad "dependency policy"),
                    preloads = split preloads, dependency_timeouts = digest dependency_timeouts, load_index_key = digest load_index_key,
                    policy = policy, plan_deps_key = plan_deps_key,
-                   input_digests = map (fn ({from, ...}, hash) => (from, hash)) inputs,
+                   input_digests = inputs,
                    destinations = destinations, theory_ui = absolute theory_ui, theory_uo = absolute theory_uo,
                    script_uo = absolute script_uo, script_loads = map load (split script_loads)}
                 end
@@ -493,18 +494,22 @@ struct
   fun load_index_key (descriptor : t) = #load_index_key descriptor
   fun extra_output_paths (descriptor : t) = map #2 (#destinations descriptor)
 
-  fun validate_inputs (descriptor : t) tc =
+  fun verify_inputs place (descriptor : t) =
     let
-      fun verify (path, expected) =
-        let val actual = Hash.file_sha256 path
+      fun verify (input, expected) =
+        let val actual = Hash.file_sha256 (place input)
               handle IO.Io _ => raise Invalid "declared extra input is unavailable"
                    | OS.SysErr _ => raise Invalid "declared extra input is unavailable"
         in if actual = expected then () else raise Invalid "declared extra input changed" end
-    in
-      if Base.exact_toolchain_key tc <> #exact_toolchain descriptor orelse
-         Proof.heap_runtime_identity () <> #heap_runtime descriptor then raise Invalid "theory descriptor toolchain changed"
-      else List.app verify (#input_digests descriptor)
-    end
+    in List.app verify (#input_digests descriptor) end
+
+  fun validate_inputs (descriptor : t) tc =
+    if Base.exact_toolchain_key tc <> #exact_toolchain descriptor orelse
+       Proof.heap_runtime_identity () <> #heap_runtime descriptor then raise Invalid "theory descriptor toolchain changed"
+    else verify_inputs #from descriptor
+
+  fun validate_staged_inputs descriptor stage_root =
+    verify_inputs (fn {path, ...} => Base.normalize_path (Base.in_root stage_root path)) descriptor
 
   fun validate (descriptor : t) tc source_sha256 =
     if source_sha256 <> #source_sha256 descriptor then raise Invalid "theory descriptor source changed"
