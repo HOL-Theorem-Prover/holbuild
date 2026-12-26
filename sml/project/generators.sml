@@ -7,7 +7,8 @@ structure HolbuildGenerators : sig
   val initialize: unit -> unit
   val may_run: unit -> bool
   val run_selected: HolbuildProject.package -> string list -> int
-  val require_recorded_outputs: HolbuildProject.package -> string list -> unit
+  val require_planned_outputs:
+     HolbuildProject.package -> (string -> string option) -> string list -> unit
   val settled_files:
      {marked: bool} ->
        (string -> HolbuildStatCache.ident -> string option) ->
@@ -139,18 +140,14 @@ fun metadata_text package generator key =
 
 fun line_present line lines = List.exists (fn existing => existing = line) lines
 
-fun mismatched_output hash_of package generator lines =
-  let
-    val root = HolbuildProject.package_root package
-    fun output_matches rel = line_present (output_line_with hash_of root rel) lines handle Error _ => false
-  in
-    List.find (not o output_matches) (HolbuildProject.generator_outputs generator)
-  end
+fun output_recorded hash_of package lines rel =
+  line_present (output_line_with hash_of (HolbuildProject.package_root package) rel) lines
+  handle Error _ => false
 
 fun metadata_lines_up_to_date hash_of package generator key lines =
   line_present "holbuild-generate-result-v1" lines andalso
   line_present ("input_key=" ^ key) lines andalso
-  not (Option.isSome (mismatched_output hash_of package generator lines))
+  List.all (output_recorded hash_of package lines) (HolbuildProject.generator_outputs generator)
 
 fun metadata_up_to_date package generator key =
   let val path = metadata_path package generator
@@ -382,19 +379,29 @@ fun run_selected package requested =
       end
   end
 
-(* Fails if an output of these generators, or of ones they depend on, isn't the one in
-   their records. Their inputs may have changed. *)
-fun require_recorded_outputs package requested =
+(* Fails if an output of these generators, or of ones they depend on, isn't the one this
+   run planned with. PLANNED has the hashes of those that it read as sources; the others
+   are compared with their record. Another process may have run the generator since. *)
+fun require_planned_outputs package planned requested =
   let
     val generators = HolbuildProject.package_generators package
     val selected = selected_generator_names generators requested
     fun check generator =
-      case mismatched_output file_hash package generator
-             (read_lines (metadata_path package generator) handle _ => []) of
-          NONE => ()
-        | SOME output =>
-            die ("generated output " ^ output ^ " of package " ^
-                 HolbuildProject.package_name package ^ " changed while holbuild was running")
+      let
+        val lines = read_lines (metadata_path package generator) handle _ => []
+        fun stands rel =
+          case planned rel of
+              NONE => output_recorded file_hash package lines rel
+            | SOME hash =>
+                (file_hash "generator output" (abs_under (HolbuildProject.package_root package) rel) = hash
+                 handle Error _ => false)
+      in
+        case List.find (not o stands) (HolbuildProject.generator_outputs generator) of
+            NONE => ()
+          | SOME output =>
+              die ("generated output " ^ output ^ " of package " ^
+                   HolbuildProject.package_name package ^ " changed while holbuild was running")
+      end
   in
     List.app check
       (List.filter (fn generator => member (HolbuildProject.generator_name generator) selected) generators)

@@ -82,8 +82,9 @@ every_command_refused() {
 late() {
   local change=$1 first=$2 pattern=$3 file=$4 reply=$5 job rc=0
   rm -rf "$tmp/out" "$tmp/timing" "$tmp/kept" .holbuild/obj/src/EarlyTheory.dat
-  mkdir "$tmp/kept"
+  mkdir -p "$tmp/kept/.holbuild"
   cp -r data src "$tmp/kept"
+  cp -r .holbuild/generate "$tmp/kept/.holbuild"
   mkfifo "$tmp/control"
   HOLBUILD_TIMING_LOG=$tmp/timing HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" "${@:6}" \
     --event-fd 1 --control-fd 0 < "$tmp/control" > "$tmp/out" 2> "$tmp/err" &
@@ -100,6 +101,11 @@ late() {
   wait "$job" || rc=$?
   rm "$tmp/control"
   cp -r "$tmp/kept/." .
+  if [[ $HOLBUILD_PLAN_RECORD == on ]]; then
+    require_no_grep 'name=build.plan' "$tmp/timing"
+  else
+    require_grep 'name=build.plan' "$tmp/timing"
+  fi
   return "$rc"
 }
 
@@ -155,14 +161,11 @@ for HOLBUILD_PLAN_RECORD in off on; do
       "$run" "$change" ||
         { echo "$run failed after '$change'" >&2; cat "$tmp/out" "$tmp/err" >&2; exit 1; }
     done
-    if [[ $HOLBUILD_PLAN_RECORD == on ]]; then
-      require_no_grep 'name=build.plan' "$tmp/timing"
-    else
-      require_grep 'name=build.plan' "$tmp/timing"
-    fi
   done
+  # In the last one another holbuild runs the generator again, so its record is new too.
   for change in "sed -i.old s/child_thm/other_thm/ src/ChildScript.sml" "rm src/ChildScript.sml" \
-                "echo >> src/GLib.sml"; do
+                "echo >> src/GLib.sml" \
+                "echo >> data/child.txt; '$HOLBUILD_BIN' plan --json ChildTheory > '$tmp/plan'"; do
     rm -f "$manifest"
     ! late_parent "$change" || { echo "passed after '$change'" >&2; exit 1; }
     require_grep "changed while holbuild was running" "$tmp/out"

@@ -10,7 +10,7 @@ structure HolbuildPackagePrepare : sig
   val graph: t -> HolbuildProjectGraph.t
   val generator_runs: t -> int
   val prepare: (int -> unit) -> HolbuildProjectGraph.t -> t
-  val recheck_output: t -> string -> string -> unit
+  val recheck_output: t -> string -> (string -> string option) -> string -> unit
   val requires_live_preparation: t -> bool
 end =
 struct
@@ -98,11 +98,11 @@ fun ensure_output preparation package_name relative_path =
   ensure_outputs preparation package_name (fn output => output = relative_path)
 
 (* For a source that planning has read, when no generator may run. *)
-fun recheck_output ({graph, ...} : t) package_name relative_path =
+fun recheck_output ({graph, ...} : t) package_name planned relative_path =
   case package_named graph package_name of
       NONE => ()
     | SOME package =>
-        HolbuildGenerators.require_recorded_outputs package
+        HolbuildGenerators.require_planned_outputs package planned
           (owners package (fn output => output = relative_path))
         handle HolbuildGenerators.Error msg => raise Error msg
 
