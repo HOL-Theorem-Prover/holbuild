@@ -2161,6 +2161,9 @@ Built HOL toolchains and analysers.
 .
 .SH EXIT STATUS
 0 on success, 1 on failure, including interruption.
+4 when planning needs a generator that
+.B HOLBUILD_NO_GENERATORS
+forbids.
 75 when the local toolchain is unready under
 .BR \-\-remote\-only ,
 or when a remote-only build or

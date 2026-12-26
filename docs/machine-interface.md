@@ -22,6 +22,7 @@ fields you don't know.
 |---|---|
 | 0 | success |
 | 1 | a failure: a proof, the command line, the project, or an interrupt |
+| 4 | with [`HOLBUILD_NO_GENERATORS=1`](manifest.md#generated-sources): planning needs a generator that would have to run |
 | 75 | with `--remote-only` or `buildhol --restore-only`: something would have to be built here. With `buildhol --restore-only --archive`, only a refused archive: it is damaged, or made for another toolchain or machine |
 
 These commands differ:

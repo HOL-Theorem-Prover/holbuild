@@ -44,6 +44,7 @@ sed 's/^Ancestors.*/&\nLibs GLib/' src/ChildScript.sml > data/child.txt
 rm src/ChildScript.sml
 echo 'structure GLib = struct val g = 1 end' > data/lib.txt
 printf 'val _ = print "ran";\n' > run.sml
+printf 'open GTheory;\n' > open.sml
 
 runs() { if [[ -e data/runs ]]; then wc -l < data/runs | tr -d ' '; else echo 0; fi; }
 
@@ -52,7 +53,7 @@ refused() {
   local reason=$1 before rc=0
   shift
   before=$(runs)
-  HOLBUILD_NO_GENERATORS=1 "$HOLBUILD_BIN" "$@" > "$tmp/out" 2> "$tmp/err" || rc=$?
+  HOLBUILD_NO_GENERATORS=1 timeout 60 "$HOLBUILD_BIN" "$@" > "$tmp/out" 2> "$tmp/err" || rc=$?
   cat "$tmp/out" "$tmp/err" > "$tmp/refused"
   [[ $rc == 4 ]] || { echo "$* exited $rc, not 4" >&2; cat "$tmp/refused" >&2; exit 1; }
   require_grep "generator make-[a-z]* of package no-generators can't run here" "$tmp/refused"
@@ -64,6 +65,8 @@ every_command_refused() {
   local reason=$1 key=$2
   refused "$reason" build --dry-run GTheory
   refused "$reason" build GTheory
+  refused "$reason" build --watch GTheory
+  refused "$reason" run open.sml
   refused "$reason" plan --json GTheory
   local json
   for json in "--json build" "check --json"; do

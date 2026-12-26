@@ -516,7 +516,6 @@ fun build_iteration_error_message exn =
     | HolbuildProject.Error msg => SOME msg
     | HolbuildGenerators.Error msg => SOME msg
     | HolbuildGenerators.ErrorWithDebugArtifacts (msg, _) => SOME msg
-    | HolbuildGenerators.Forbidden msg => SOME msg
     | HolbuildPackagePrepare.Error msg => SOME msg
     | HolbuildPackagePrepare.ErrorWithDebugArtifacts (msg, _) => SOME msg
     | HolbuildPackageComponent.Error msg => SOME msg
