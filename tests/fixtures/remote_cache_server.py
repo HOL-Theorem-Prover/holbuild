@@ -40,6 +40,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
         return root / relative
 
+    def get_object_path(self) -> pathlib.Path | None:
+        path = self.object_path()
+        if path is None or control is None or not self.path.startswith("/cas/") or path.is_file():
+            return path
+        # A nonempty marker carries the host's copy. Empty markers affect only HEAD.
+        cached = control / f"cas-cached-{path.name}"
+        return cached if cached.is_file() and cached.stat().st_size > 0 else path
+
     def record_request(self):
         path = urllib.parse.urlparse(self.path).path
         with request_log.open("a", encoding="utf-8") as log:
@@ -297,14 +305,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
         if self.intercept_cas_get():
             return
-        path = self.object_path()
+        path = self.get_object_path()
         if path is None:
             return
-        if control is not None and self.path.startswith("/cas/") and not path.is_file():
-            # A nonempty marker carries the host's copy. Empty markers affect only HEAD.
-            cached = control / f"cas-cached-{path.name}"
-            if cached.is_file() and cached.stat().st_size > 0:
-                path = cached
         if not path.is_file():
             self.send_response(404)
             self.end_headers()
