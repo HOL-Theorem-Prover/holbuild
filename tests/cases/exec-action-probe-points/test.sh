@@ -671,6 +671,10 @@ mv "$tmpdir/producer-checkpoint-store" "$call_store"
 recall_heap=$(sed -n 's/^heap-key=//p' "$tmpdir/built-scratch.result")
 [[ -n $recall_heap ]]
 rm "$tmpdir/remote/ac/$(exec_action_cache_key "$recall_heap")"
+while IFS= read -r scoped_heap; do
+  require_grep '^holbuild-shared-heap-v1$' "$scoped_heap"
+  rm "$scoped_heap"
+done < <(grep -rl '^source-ref=' "$tmpdir/remote/ac")
 
 # The same bytes at a different source path need a new point generation.
 mkdir "$project/moved"
