@@ -154,6 +154,7 @@ fun main raw_args =
      val defer_record = Option.isSome override andalso may_select_call raw_args
      val _ = if defer_record then destination := NONE else ()
      val _ = HolbuildOffline.initialize ()
+     val _ = HolbuildGenerators.initialize ()
      val _ = OS.Process.atExit HolbuildBuildExecRemoteClient.discard_staged_run_outputs
      val _ = install_signal_handlers ()
      (* exec-action leaves through Posix.Process.exit, which skips this, so
@@ -229,6 +230,9 @@ fun main raw_args =
            else err (General.exnMessage e)
        | HolbuildProjectGraph.Error msg => plan_error msg
        | HolbuildGenerators.Error msg => err msg
+       | HolbuildGenerators.Forbidden msg =>
+           if !planning then HolbuildCliRunTheory.reject msg
+           else exit_error 4 (HolbuildStatus.inferred_failure msg HolbuildStatus.no_debug_artifacts)
        | HolbuildGenerators.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts
        | HolbuildPackagePrepare.Error msg => err msg
        | HolbuildPackagePrepare.ErrorWithDebugArtifacts (msg, artifacts) => err_with_debug_artifacts msg artifacts

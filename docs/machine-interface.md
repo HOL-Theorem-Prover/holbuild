@@ -22,6 +22,7 @@ fields you don't know.
 |---|---|
 | 0 | success |
 | 1 | a failure: a proof, the command line, the project, or an interrupt |
+| 4 | with [`HOLBUILD_NO_GENERATORS=1`](manifest.md#generated-sources): planning needs a generator that would have to run |
 | 75 | with `--remote-only` or `buildhol --restore-only`: something would have to be built here. With `buildhol --restore-only --archive`, only a refused archive: it is damaged, or made for another toolchain or machine |
 
 These commands differ:
@@ -35,7 +36,7 @@ These commands differ:
 | `run-action` | 0 [even if scripts failed](remote-builds.md#results), 75 if the coordinator couldn't finish |
 | `exec-action` | [its own](worker-formats.md#exit-statuses) |
 | `call` | 0 only if the solver returned |
-| `run`, `repl` | 1 for any failure, whatever HOL's own status was |
+| `run`, `repl` | 1 for any failure, whatever HOL's own status was, but 4 for a refused generator as above |
 
 ## JSON events of a build
 
@@ -124,8 +125,9 @@ holbuild plan --json MyTheory > plan.json
 
 A plan lists the theories a build would involve, with their sources, dependencies
 and keys. It builds nothing, and HOL must have been built already (`buildhol`). The
-manual page describes its parts. Projects with
-[generators in the manifest](manifest.md#generated-sources) can't be planned this way.
+manual page describes its parts. Planning runs the
+[generators in the manifest](manifest.md#generated-sources) whose outputs it needs and
+that aren't up to date.
 
 `api_version` is 3. To make a plan smaller, its tables refer to two arrays by
 position, counting from 0: `strings`, and `lists`, whose rows are positions in

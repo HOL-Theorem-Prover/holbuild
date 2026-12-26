@@ -1810,6 +1810,7 @@ fun run_events interrupted holdir maxheap jobs args =
             | Control.Rejected msg => report emit "rejected" msg 4
             | Options.Error msg => report emit "rejected" msg 4
             | Descriptor.Invalid msg => report emit "rejected" msg 4
+            | HolbuildGenerators.Forbidden msg => report emit "rejected" msg 4
             | Cone.Invalid msg => report emit "infra" msg 3
             | Plan.UnknownTarget unknown => report emit "rejected" (Plan.unknown_target_message unknown) 4
             | HolbuildHolSharedCache.Error msg => report emit "infra" msg 3

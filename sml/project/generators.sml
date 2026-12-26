@@ -2,7 +2,9 @@ structure HolbuildGenerators : sig
   exception Error of string
   exception ErrorWithDebugArtifacts of
      string * HolbuildStatus.debug_artifacts
+  exception Forbidden of string
 
+  val initialize: unit -> unit
   val run_selected: HolbuildProject.package -> string list -> int
   val settled_files:
      {marked: bool} ->
@@ -21,6 +23,12 @@ structure File = HolbuildFileUtil
 
 exception Error of string
 exception ErrorWithDebugArtifacts of string * HolbuildStatus.debug_artifacts
+exception Forbidden of string
+
+val forbidden = ref false
+
+(* Read at startup, not when exporting the holbuild executable. *)
+fun initialize () = forbidden := OS.Process.getEnv "HOLBUILD_NO_GENERATORS" = SOME "1"
 
 fun die msg = raise Error msg
 fun die_with_debug_artifacts msg artifacts =
@@ -183,12 +191,21 @@ fun verify_outputs package generator =
     List.app verify (HolbuildProject.generator_outputs generator)
   end
 
+fun refuse package generator reason =
+  raise Forbidden
+    ("generator " ^ HolbuildProject.generator_name generator ^ " of package " ^
+     HolbuildProject.package_name package ^ " can't run here (HOLBUILD_NO_GENERATORS=1): " ^ reason ^
+     ". Run `holbuild build --dry-run --remote-only` for the same targets where its tools are")
+
 fun run_one package dep_results generator =
   let
     val key = input_key package dep_results generator
+              handle Error msg => if !forbidden then refuse package generator msg else die msg
     val ran = not (metadata_up_to_date package generator key)
     val _ =
-      if ran then
+      if ran andalso !forbidden then
+        refuse package generator "its outputs are missing or out of date"
+      else if ran then
         (run_command package generator;
          verify_outputs package generator;
          write_text (metadata_path package generator) (metadata_text package generator key))

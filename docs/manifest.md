@@ -261,6 +261,12 @@ time. The command runs in the project directory, without a shell, and must write
 all its outputs. List the program itself in `inputs`, or changes to it go
 unnoticed. `deps` names other generators to run first.
 
+With `HOLBUILD_NO_GENERATORS=1` holbuild runs no generator. It uses outputs that are up
+to date, and stops with exit status 4 when planning needs one that isn't, before the
+command starts. If files change after planning, the run may fail with another status, as
+for any failure. This is for machines without the generators' tools, which get the
+outputs together with holbuild's records in `.holbuild`.
+
 If several generators are alike, share their settings in a template:
 
 ```toml

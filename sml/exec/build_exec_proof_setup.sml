@@ -852,7 +852,7 @@ fun output_digests project toolchain_key plan nodes =
               then SOME (node, lines, files)
               else NONE
             end
-            handle _ => NONE)
+            handle e as HolbuildGenerators.Forbidden _ => raise e | _ => NONE)
         nodes
     (* Use the .dat digest HOL records in its children. *)
     fun is_dat (role, _, _) = role = "dat" orelse role = "remapped dat"
@@ -880,7 +880,7 @@ fun output_digests project toolchain_key plan nodes =
   in
     digest parts hashes
   end
-  handle _ => []
+  handle e as HolbuildGenerators.Forbidden _ => raise e | _ => []
 
 fun remember_output_digests project toolchain_key plan nodes =
   let val digests = output_digests project toolchain_key plan nodes

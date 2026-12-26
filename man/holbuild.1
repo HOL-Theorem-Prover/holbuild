@@ -2039,6 +2039,12 @@ enables
 .B 0
 leaves online behaviour unchanged.
 .TP
+.B HOLBUILD_NO_GENERATORS
+.B 1
+runs no manifest generator. Outputs that are up to date are used. Needing one that
+isn't is refused with status 4 while planning, before its command starts. If files change
+after that, the run may fail with another status.
+.TP
 .B HOLBUILD_REMOTE_CACHE_URL
 Remote cache endpoints (overridden by
 .BR \-\-remote\-cache ).
@@ -2155,6 +2161,9 @@ Built HOL toolchains and analysers.
 .
 .SH EXIT STATUS
 0 on success, 1 on failure, including interruption.
+4 when planning needs a generator that
+.B HOLBUILD_NO_GENERATORS
+forbids.
 75 when the local toolchain is unready under
 .BR \-\-remote\-only ,
 or when a remote-only build or
