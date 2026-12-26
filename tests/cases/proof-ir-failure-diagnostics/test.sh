@@ -68,8 +68,7 @@ require_grep "holbuild failed tactic input goal count: 1" "$selector_instrumente
 require_grep "holbuild failed tactic top input goal:" "$selector_instrumented_log"
 require_grep "selected goals were not solved" "$selector_instrumented_log"
 
-# Reproduce an inconsistent focus during resumed execution. The checkpoint
-# contains two open goals while inside `each`, with one outside the active focus.
+# Inject an inconsistent focus at a resumed leaf with two open goals.
 each_project=$tmpdir/each-project
 write_simple_project "$each_project" "failed-prefix-each-diagnostics"
 cat > "$each_project/src/AScript.sml" <<'SML'
@@ -101,7 +100,7 @@ import sys
 path = Path(sys.argv[1])
 path.write_text(path.read_text().replace(
     'FAIL_TAC "seed each-focus failure"',
-    '(fn g => (HolbuildProofRuntime.branch_tail_count_ref := [99]; ALL_TAC g)) >> ALL_TAC'))
+    '(fn g => (HolbuildProofRuntime.Attempt.push_focus 99; ALL_TAC g)) >> ALL_TAC'))
 PYTHON
 
 each_resume_log=$tmpdir/each-resume.log

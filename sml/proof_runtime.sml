@@ -294,63 +294,291 @@ fun scan_print_budget () =
 fun save_declaration_context save =
   if scanning () then () else save ()
 
-val checkpoint_enabled_ref = ref false
-val context_checkpoints_ref = ref false
-val share_failed_prefix_ref = ref false
-val tactic_timeout_ref = ref (NONE : real option)
-val heavy_tactic_timeout_ref = ref (NONE : real option)
-val tactic_timeout_marker_ref = ref (NONE : string option)
-val termination_repl_ref = ref (NONE : string option)
-val plan_theorem_ref = ref (NONE : string option)
-val goal_differences_ref = ref false
-val trace_all_ref = ref false
-val plan_only_marker_ref = ref (NONE : string option)
-val plan_active_ref = ref false
-val trace_active_ref = ref false
-val trace_current_theorem_ref = ref ""
-val theory_epoch_ref = ref 0
-val theorem_epoch_ref = ref 0
-val theorem_info_ref = ref NONE : (string * string * string * string * string * string * string * (string * string list) list * int * int) option ref
-val context_info_ref = ref NONE : (string * string * int) option ref
-val termination_completion_ref =
-  ref (NONE : {ready : unit -> bool, observe : unit -> unit,
-               finish : {interactive : bool} -> Thm.thm -> Thm.thm} option)
-val termination_repl_bind_ref = ref (NONE : (Thm.thm -> unit) option)
 
-val failed_prefix_resume_active_ref = ref false
-(* While a failed-prefix resume runs, the step count of the prefix it restored,
-   once known. *)
-val failed_prefix_resumed_step_count_ref = ref (NONE : int option)
-val proving_with_proof_ir_ref = ref false
-(* The context handed to the installed prover for the proof being run: every
-   step, selector probe and nested proof runs in it.  A failed-prefix
-   checkpoint saves it with the rest of the heap, so a resumed prefix runs in
-   the context the original proof was given. *)
-val proof_context_ref = ref (NONE : HolbuildTacticCompat.proof_context option)
-val proof_factories_ref = ref (NONE : HolbuildTacticCompat.proof_factories option)
-val plan_runner_ref = ref (NONE : HolbuildTacticCompat.proof_runner option)
-val proof_ir_tactic = HolbuildTacticCompat.intercept_proof plan_runner_ref
-val active_tactic_text_ref = ref ""
-val active_plan_ref = ref (NONE : HolbuildProofIr.step list option)
-val successful_step_count_ref = ref 0
-val successful_prefix_end_ref = ref 0
+datatype 'a traced_result = TraceOk of 'a | TraceError of exn
+
+structure Settings : sig
+  val install : config -> unit
+  val checkpoint_enabled : unit -> bool
+  val context_checkpoints : unit -> bool
+  val tactic_timeout : unit -> real option
+  val heavy_tactic_timeout : unit -> real option
+  val timeout_marker : unit -> string option
+  val plan_theorem : unit -> string option
+  val goal_differences : unit -> bool
+  val trace_all : unit -> bool
+  val plan_only_marker : unit -> string option
+  val take_prefix_share : unit -> bool
+  val termination_repl : unit -> string option
+  val clear_termination_repl : unit -> unit
+end =
+struct
+  val settings = ref ({checkpoint_enabled = false, context_checkpoints = false,
+    share_failed_prefix = false, checkpoint_seconds = 0.0, tactic_timeout = NONE,
+    heavy_tactic_timeout = NONE, timeout_marker = NONE, termination_repl = NONE,
+    plan_theorem = NONE, goal_differences = false, trace_all = false, plan_only_marker = NONE} : config)
+  val prefix_share = ref false
+  val repl = ref (NONE : string option)
+
+  fun install (config : config) =
+    (settings := config;
+     prefix_share := (#share_failed_prefix config orelse
+                      isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()));
+     repl := #termination_repl config)
+
+  fun checkpoint_enabled () = #checkpoint_enabled (!settings)
+  fun context_checkpoints () = #context_checkpoints (!settings)
+  fun tactic_timeout () = #tactic_timeout (!settings)
+  fun heavy_tactic_timeout () = #heavy_tactic_timeout (!settings)
+  fun timeout_marker () = #timeout_marker (!settings)
+  fun plan_theorem () = #plan_theorem (!settings)
+  fun goal_differences () = #goal_differences (!settings)
+  fun trace_all () = #trace_all (!settings)
+  fun plan_only_marker () = #plan_only_marker (!settings)
+
+  fun take_prefix_share () = !prefix_share before prefix_share := false
+  fun termination_repl () = !repl
+  fun clear_termination_repl () = repl := NONE
+end
+
+type declaration =
+  {kind : string, name : string, start : int, tactic_text : string,
+   context_path : string, context_ok : string, failed_prefix_path : string,
+   failed_prefix_ok : string, attrs : (string * string list) list, depth : int}
+type context_checkpoint = {path : string, ok : string, depth : int}
+type termination_completion =
+  {ready : unit -> bool, observe : unit -> unit,
+   finish : {interactive : bool} -> Thm.thm -> Thm.thm}
+
+structure Declaration : sig
+  val current : unit -> declaration option
+  val set : declaration -> unit
+  val begin : int -> declaration -> unit
+  val proved : unit -> unit
+  val finish : unit -> context_checkpoint option
+  val forget : unit -> unit
+  val epoch : unit -> int
+  val set_epoch : int -> unit
+  val plan : unit -> HolbuildProofIr.step list option
+  val set_plan : HolbuildProofIr.step list option -> unit
+  val tactic_text : unit -> string
+  val set_tactic_text : string -> unit
+  val completion : unit -> termination_completion option
+  val set_completion : termination_completion option -> unit
+  val repl_binding : unit -> (Thm.thm -> unit) option
+  val set_repl_binding : (Thm.thm -> unit) option -> unit
+end =
+struct
+  val info = ref (NONE : declaration option)
+  val context = ref (NONE : context_checkpoint option)
+  val proof_epoch = ref 0
+  val proof_plan = ref (NONE : HolbuildProofIr.step list option)
+  val tactic = ref ""
+  val termination = ref (NONE : termination_completion option)
+  val bind_termination = ref (NONE : (Thm.thm -> unit) option)
+
+  fun current () = !info
+  fun set supplied = info := SOME supplied
+  fun proved () = info := NONE
+  fun finish () = !context before context := NONE
+  fun forget () = (proved (); ignore (finish ()))
+
+  fun begin epoch (declaration as {context_path, context_ok, depth, ...} : declaration) =
+    (proof_epoch := epoch;
+     set declaration;
+     context := (if context_path = "" then NONE
+                 else SOME {path = context_path, ok = context_ok, depth = depth}))
+
+  fun epoch () = !proof_epoch
+  fun set_epoch value = proof_epoch := value
+  fun plan () = !proof_plan
+  fun set_plan value = proof_plan := value
+  fun tactic_text () = !tactic
+  fun set_tactic_text value = tactic := value
+  fun completion () = !termination
+  fun set_completion value = termination := value
+  fun repl_binding () = !bind_termination
+  fun set_repl_binding value = bind_termination := value
+end
+
+structure Failure : sig
+  val reset : unit -> unit
+  val span : unit -> (int * int) option
+  val position : unit -> (int * string * string) option
+  val printed : unit -> bool
+  val mark_printed : unit -> unit
+  val emitted : unit -> bool
+  val mark_emitted : unit -> unit
+  val with_span : int * int -> (unit -> 'a) -> 'a
+  val with_position : int * string * string -> int * int -> (unit -> 'a) -> 'a
+end =
+struct
+  type state = {span : (int * int) option, position : (int * string * string) option,
+                printed : bool, emitted : bool}
+  val empty : state = {span = NONE, position = NONE, printed = false, emitted = false}
+  val state = ref empty
+
+  fun reset () = state := empty
+  fun span () = #span (!state)
+  fun position () = #position (!state)
+  fun printed () = #printed (!state)
+  fun emitted () = #emitted (!state)
+
+  fun mark_printed () =
+    let val {span, position, emitted, ...} = !state
+    in state := {span = span, position = position, emitted = emitted, printed = true} end
+
+  fun mark_emitted () =
+    let val {span, position, printed, ...} = !state
+    in state := {span = span, position = position, emitted = true, printed = printed} end
+
+  fun set_location span position =
+    let val {emitted, printed, ...} = !state
+    in state := {span = span, position = position, emitted = emitted, printed = printed} end
+
+  fun with_span temporary f =
+    let
+      val old_span = span ()
+      fun restore () = set_location old_span (position ())
+      val _ = set_location (SOME temporary) (position ())
+    in
+      (f () before restore ()) handle e => (restore (); raise e)
+    end
+
+  fun with_position temporary span' f =
+    let
+      val {span, position, ...} = !state
+      val _ = set_location (SOME span') (SOME temporary)
+    in
+      (* A raised step leaves its location installed for the failure report. *)
+      f () before set_location span position
+    end
+end
+
+structure Prover : sig
+  val reset : unit -> unit
+  val leave : unit -> unit
+  val proving : unit -> bool
+  val context : unit -> HolbuildTacticCompat.proof_context
+  val factories : unit -> HolbuildTacticCompat.proof_factories option
+  val with_execution : HolbuildTacticCompat.proof_context -> (unit -> 'a) -> 'a
+  val with_factories : HolbuildTacticCompat.proof_factories option -> (unit -> 'a) -> 'a
+  val with_runner : HolbuildTacticCompat.proof_runner -> (unit -> 'a) -> 'a
+  val tactic : (unit -> Tactical.tactic) -> HolbuildTacticCompat.proof_factories option -> Tactical.tactic
+end =
+struct
+  val active = ref false
+  (* The saved context is needed by a resumed prefix after install. *)
+  val proof_context = ref (NONE : HolbuildTacticCompat.proof_context option)
+  val proof_factories = ref (NONE : HolbuildTacticCompat.proof_factories option)
+  val runner = ref (NONE : HolbuildTacticCompat.proof_runner option)
+  val tactic = HolbuildTacticCompat.intercept_proof runner
+
+  fun leave () = active := false
+  fun reset () = (runner := NONE; proof_factories := NONE; leave ())
+  fun proving () = !active
+  fun context () =
+    case !proof_context of
+        SOME ctxt => ctxt
+      | NONE => raise Fail "internal error: no proof context is installed"
+  fun factories () = !proof_factories
+
+  fun with_execution ctxt f =
+    let
+      val old_active = !active
+      val old_context = !proof_context
+      val _ = active := true
+      val _ = proof_context := SOME ctxt
+      val result = TraceOk (f ()) handle e => TraceError e
+      val _ = active := old_active
+      val _ = proof_context := old_context
+    in
+      case result of TraceOk value => value | TraceError e => raise e
+    end
+
+  fun with_factories factories f =
+    let
+      val old = !proof_factories
+      val _ = proof_factories := factories
+      val result = TraceOk (f ()) handle e => TraceError e
+      val _ = proof_factories := old
+    in
+      case result of TraceOk value => value | TraceError e => raise e
+    end
+
+  fun with_runner run f =
+    (runner := SOME run;
+     (f () before runner := NONE) handle e => (runner := NONE; raise e))
+end
+
+val proof_ir_tactic = Prover.tactic
+
+structure Resumed : sig
+  val reset : unit -> unit
+  val active : unit -> bool
+  val step_count : unit -> int option
+  val set_step_count : int -> unit
+  val during : (unit -> 'a) -> 'a
+end =
+struct
+  val prefix = ref (NONE : int option option)
+
+  fun reset () = prefix := NONE
+  fun active () = isSome (!prefix)
+  fun step_count () = Option.join (!prefix)
+  fun set_step_count count = prefix := SOME (SOME count)
+
+  fun during f =
+    let
+      val old = !prefix
+      val _ = prefix := SOME (Option.join old)
+    in
+      (f () before prefix := old) handle e => (prefix := old; raise e)
+    end
+end
+
+structure Trace : sig
+  val reset : unit -> unit
+  val plan_active : unit -> bool
+  val active : unit -> bool
+  val theorem_name : unit -> string
+  val during : string -> (unit -> 'a) -> 'a
+end =
+struct
+  val flags = ref {plan = false, trace = false}
+  val name = ref ""
+
+  fun reset () = flags := {plan = false, trace = false}
+  fun plan_active () = #plan (!flags)
+  fun active () = #trace (!flags)
+  fun theorem_name () = !name
+
+  fun during theorem f =
+    let
+      val old_flags = !flags
+      val old_name = !name
+      val trace = Settings.trace_all ()
+      val _ = flags := {plan = Settings.plan_theorem () = SOME theorem orelse trace, trace = trace}
+      val _ = name := theorem
+      val result = TraceOk (f ()) handle e => TraceError e
+      val _ = flags := old_flags
+      val _ = name := old_name
+    in
+      case result of TraceOk value => value | TraceError e => raise e
+    end
+end
+
+val theory_epoch_ref = ref 0
 (* Each frame records the branch it is in, the branches left, and the number of
    subgoals each earlier branch left; a resume needs those to restore goal order. *)
 datatype structural_frame = EachFrame of HolbuildProofIr.proof_path * int * int * int list
                           | CaseFrame of HolbuildProofIr.proof_path * int * int * int list
 
-val current_path_ref = ref ([] : HolbuildProofIr.proof_path)
-val successful_path_ref = ref ([] : HolbuildProofIr.proof_path)
-val current_frames_ref = ref ([] : structural_frame list)
-val successful_frames_ref = ref ([] : structural_frame list)
-val resume_frames_ref = ref ([] : structural_frame list)
-val successful_branch_tail_counts_ref = ref ([] : int list)
 type leaf_snapshot = {count : int, prefix_end : int, path : HolbuildProofIr.proof_path,
                       focus : int list, frames : structural_frame list,
                       events : HolbuildProofIr.dynamic_event list,
                       sig_text : string * string, prefix_signature : string option,
                       history_count : int}
-val successful_leaf_snapshots_ref = ref ([] : (unit -> leaf_snapshot) list)
 type failed_prefix_metadata =
   {step_count : int, prefix_end : int, path : HolbuildProofIr.proof_path,
    focus : int list, leaf_signature : (string * string) option,
@@ -364,15 +592,187 @@ val failed_point_metadata = ref (NONE : string option)
 fun clear_saved_prefix () =
   (saved_prefix_ref := NONE; failed_point_metadata := NONE)
 
-(* Frames and saved events share the runtime's stack order. Replay consumes events
-   oldest first. *)
-val dynamic_events_ref = ref ([] : HolbuildProofIr.dynamic_event list)
-val resume_events_ref = ref ([] : HolbuildProofIr.dynamic_event list)
-val failed_step_end_ref = ref NONE : int option ref
-val failed_step_span_ref = ref NONE : (int * int) option ref
-val failed_plan_position_ref = ref NONE : (int * string * string) option ref
-val failed_goal_state_printed_ref = ref false
-val failed_point_emitted_ref = ref false
+type attempt_position = {frames : structural_frame list, focus : int list}
+type completed_leaf =
+  {count : int, prefix_end : int, path : HolbuildProofIr.proof_path,
+   position : attempt_position, leaves : (unit -> leaf_snapshot) list}
+
+structure Attempt : sig
+  type snapshot
+  val snapshot : unit -> snapshot
+  val restore : snapshot -> unit
+  val start : unit -> unit
+  val finish : unit -> unit
+  val resume : failed_prefix_metadata -> (unit -> leaf_snapshot) list -> unit
+  val path : unit -> HolbuildProofIr.proof_path
+  val set_path : HolbuildProofIr.proof_path -> unit
+  val at_path : HolbuildProofIr.proof_path -> (unit -> 'a) -> 'a
+  val completed : unit -> completed_leaf
+  val record_leaf : int -> HolbuildProofIr.proof_path -> (unit -> leaf_snapshot) option -> unit
+  val materialize_leaves : unit -> leaf_snapshot list
+  val current : unit -> attempt_position
+  val push_focus : int -> unit
+  val pop_focus : string -> unit
+  val push_frame : structural_frame -> unit
+  val pop_frame : structural_frame -> string -> unit
+  val replay_frames : unit -> structural_frame list
+  val replay_events : unit -> HolbuildProofIr.dynamic_event list
+  val set_replay_events : HolbuildProofIr.dynamic_event list -> unit
+  val emit_event : HolbuildProofIr.dynamic_event -> unit
+  val events : unit -> HolbuildProofIr.dynamic_event list
+  val history : unit -> goalStack.gstk History.history
+  val history_count : unit -> int
+  val init_history : goalStack.gstk History.history -> unit
+  val clear_history : unit -> unit
+  val set_history_limit : int -> unit
+  val retain_prefix_history : unit -> unit
+  val append_history : goalStack.gstk History.history -> unit
+  val undo_history : unit -> unit
+end =
+struct
+  type path = HolbuildProofIr.proof_path
+  type event = HolbuildProofIr.dynamic_event
+  type history = goalStack.gstk History.history
+  type proof_events = {events : event list, history : history option, history_count : int}
+  type replay = {frames : structural_frame list, events : event list}
+  type state =
+    {completed : completed_leaf, current : attempt_position, replay : replay, events : proof_events}
+  type snapshot = {state : state, path : path, execution_count : int}
+  val fresh_position : attempt_position = {frames = [], focus = []}
+  val fresh_replay : replay = {frames = [], events = []}
+  val fresh_leaf : completed_leaf = {count = 0, prefix_end = 0, path = [], position = fresh_position, leaves = []}
+
+  fun fresh history : state =
+    {completed = fresh_leaf, current = fresh_position, replay = fresh_replay,
+     events = {events = [], history = history, history_count = 0}}
+  val state = ref (fresh NONE)
+  (* A timed leaf constructor writes the path on the worker thread. A late
+     write by an interrupted worker must reach only this cell. *)
+  val current_path = ref ([] : path)
+  fun path () = !current_path
+  fun set_path path = current_path := path
+  fun at_path path f =
+    let val old = !current_path
+        val _ = set_path path
+    in (f () before set_path old) handle e => (set_path old; raise e) end
+
+  fun history () =
+    case #history (#events (!state)) of
+        SOME history => history
+      | NONE => raise Fail "proof IR goal history is not initialized"
+
+  fun snapshot () =
+    (ignore (history ());
+     {state = !state, path = !current_path, execution_count = !HolbuildProbePoints.execution_count})
+  fun restore ({state = saved, path, execution_count} : snapshot) =
+    (HolbuildProbePoints.discard_executions_since execution_count;
+     state := saved;
+     set_path path)
+
+  fun start () = (state := fresh (#history (#events (!state))); set_path [])
+  fun finish () =
+    let
+      val {completed = {count, prefix_end, path, position = {focus, ...}, ...},
+           current, events = {history, history_count, ...}, ...} = !state
+    in
+      state := {completed = {count = count, prefix_end = prefix_end, path = path,
+                             position = {focus = focus, frames = []}, leaves = []},
+                current = current, replay = fresh_replay,
+                events = {events = [], history = history, history_count = history_count}}
+    end
+
+  fun resume ({step_count, prefix_end, path, frames, focus, events, ...} : failed_prefix_metadata) leaves =
+    let
+      val {history, history_count, ...} = #events (!state)
+      val position = {frames = frames, focus = focus}
+    in
+      state := {completed = {count = step_count, prefix_end = prefix_end, path = path,
+                             position = position, leaves = leaves},
+                current = position, replay = {frames = frames, events = rev events},
+                events = {events = events, history = history, history_count = history_count}}
+    end
+
+  fun completed () = #completed (!state)
+  fun current () = #current (!state)
+  fun replay_frames () = #frames (#replay (!state))
+  fun replay_events () = #events (#replay (!state))
+  fun events () = #events (#events (!state))
+  fun history_count () = #history_count (#events (!state))
+
+  fun record_leaf prefix_end path snapshot =
+    let
+      val {completed = {count, leaves, ...}, current, replay, events} = !state
+      val leaves = case snapshot of SOME snapshot => snapshot :: leaves | NONE => leaves
+    in
+      state := {completed = {count = count + 1, prefix_end = prefix_end, path = path,
+                             position = current, leaves = leaves},
+                current = current, replay = replay, events = events}
+    end
+
+  fun materialize_leaves () =
+    let
+      val leaves = map (fn snapshot => snapshot ()) (#leaves (completed ()))
+      val {completed = {count, prefix_end, path, position, ...}, current, replay, events} = !state
+    in
+      state := {completed = {count = count, prefix_end = prefix_end, path = path,
+                             position = position, leaves = map (fn leaf => fn () => leaf) leaves},
+                current = current, replay = replay, events = events};
+      leaves
+    end
+
+  fun set_current current =
+    let val {completed, replay, events, ...} = !state
+    in state := {completed = completed, current = current, replay = replay, events = events} end
+  fun push_focus count =
+    let val {frames, focus} = current ()
+    in set_current {frames = frames, focus = count :: focus} end
+  fun pop_focus label =
+    let val {frames, focus} = current ()
+    in
+      case focus of
+          [] => raise Fail ("focus close without active focus: " ^ label)
+        | _ :: rest => set_current {frames = frames, focus = rest}
+    end
+
+  fun push_frame frame =
+    let val {frames, focus} = current ()
+    in set_current {frames = frame :: frames, focus = focus} end
+  fun pop_frame expected label =
+    let val {frames, focus} = current ()
+    in
+      case frames of
+          frame :: rest =>
+            if frame = expected then set_current {frames = rest, focus = focus}
+            else raise Fail ("proof-ir structural frame mismatch while closing " ^ label)
+        | [] => raise Fail ("proof-ir structural frame underflow while closing " ^ label)
+    end
+
+  fun set_replay_events pending =
+    let val {completed, current, replay = {frames, ...}, events} = !state
+    in state := {completed = completed, current = current, replay = {frames = frames, events = pending},
+                 events = events} end
+
+  fun emit_event event =
+    let val {completed, current, replay, events = {events, history, history_count}} = !state
+    in state := {completed = completed, current = current, replay = replay,
+                 events = {events = event :: events, history = history, history_count = history_count}}
+    end
+
+  fun update_history history count =
+    let val {completed, current, replay, events = {events, ...}} = !state
+    in state := {completed = completed, current = current, replay = replay,
+                 events = {events = events, history = history, history_count = count}}
+    end
+  fun init_history history = update_history (SOME history) 0
+  fun clear_history () = update_history NONE (history_count ())
+  fun set_history_limit limit =
+    update_history (SOME (History.set_limit (history ()) (Int.max (15, limit)))) (history_count ())
+  fun retain_prefix_history () =
+    if isSome (#history (#events (!state))) then set_history_limit (history_count () + 1) else ()
+  fun append_history history = update_history (SOME history) (history_count () + 1)
+  fun undo_history () = update_history (SOME (History.undo (history ()))) (history_count () - 1)
+end
+
 val suppress_expected_failure_diagnostics_ref = ref false
 type probe_state = {path : HolbuildProofIr.proof_path, goals : Abbrev.goal list, focus : int, application : string}
 val suppressed_failure_diagnostic_ref = ref (NONE : (probe_state option -> unit) option)
@@ -382,12 +782,7 @@ val suppressed_failure_diagnostic_ref = ref (NONE : (probe_state option -> unit)
 val step_failure_reported_ref = ref false
 val compiled_tactic_ref = ref (fn () => Tactical.ALL_TAC)
 val compiled_list_tactic_ref = ref (fn () => Tactical.ALL_LT)
-val proof_history_ref = ref (NONE : goalStack.gstk History.history option)
-val history_step_count_ref = ref 0
-val branch_tail_count_ref = ref ([] : int list)
-val reverse_group_lengths_ref = ref (NONE : int list option)
 val default_repeat_iteration_limit = 10000
-val repeat_iteration_limit_ref = ref default_repeat_iteration_limit
 
 fun env_bool name =
   case OS.Process.getEnv name of
@@ -415,7 +810,7 @@ fun env_positive_int name =
            | NONE => raise Fail (name ^ " must be a positive integer"))
 
 fun repeat_iteration_limit () =
-  Option.getOpt(env_positive_int "HOLBUILD_PROOF_IR_REPEAT_LIMIT", !repeat_iteration_limit_ref)
+  Option.getOpt(env_positive_int "HOLBUILD_PROOF_IR_REPEAT_LIMIT", default_repeat_iteration_limit)
 
 fun repeat_iteration_guard_message limit =
   String.concat ["proof-ir repeat exceeded ", Int.toString limit,
@@ -437,83 +832,109 @@ fun fmt_ms t = Real.fmt (StringCvt.FIX (SOME 3)) (1000.0 * t)
    it (end_gap); the line also gives, as marks, when the last top-level
    part ended (holpartend) and when the exit began (holexitmark), from which
    exec-action times the rest (hol_log_phases). *)
-val hol_phases_ref = ref ([] : (string * LargeInt.int) list)
-val hol_phase_nested_ms_ref = ref (0 : LargeInt.int)
-val hol_active_phases_ref = ref ([] : (string * Time.time * LargeInt.int) list)
-val hol_failure_ready_ref = ref false
-(* When the latest top-level part ended, or else the install, in ms since
-   the epoch, and how many parts are running now. *)
-val hol_part_end_ref = ref (0 : LargeInt.int)
-val hol_part_depth_ref = ref 0
+structure Phases : sig
+  val start : unit -> unit
+  val failure_ready : unit -> bool
+  val mark_failure_ready : unit -> unit
+  val add_hol_phase : string -> LargeInt.int -> unit
+  val end_gap : string -> unit
+  val timed_hol_phase : string -> (unit -> 'a) -> 'a
+  val print_hol_phases : bool -> unit
+end =
+struct
+  val hol_phases_ref = ref ([] : (string * LargeInt.int) list)
+  val hol_phase_nested_ms_ref = ref (0 : LargeInt.int)
+  val hol_active_phases_ref = ref ([] : (string * Time.time * LargeInt.int) list)
+  val hol_failure_ready_ref = ref false
+  (* When the latest top-level part ended, or else the install, in ms since
+     the epoch, and how many parts are running now. *)
+  val hol_part_end_ref = ref (0 : LargeInt.int)
+  val hol_part_depth_ref = ref 0
 
-fun add_phase name n phases =
-  case List.find (fn (m, _) => m = name) phases of
-      SOME (_, earlier) => (name, earlier + n) :: List.filter (fn (m, _) => m <> name) phases
-    | NONE => (name, n) :: phases
+  fun start () =
+    (hol_phases_ref := [("holloadend", Time.toMilliseconds (Time.now ()))];
+     hol_phase_nested_ms_ref := 0;
+     hol_part_end_ref := Time.toMilliseconds (Time.now ());
+     hol_part_depth_ref := 0;
+     hol_active_phases_ref := [];
+     hol_failure_ready_ref := false)
 
-fun add_hol_phase name n = hol_phases_ref := add_phase name n (!hol_phases_ref)
+  fun failure_ready () = !hol_failure_ready_ref
+  fun mark_failure_ready () = hol_failure_ready_ref := true
 
-(* Counts the time since the last top-level part, or the install, as part
-   NAME, outside any part; inside one it is that part's. *)
-fun gap_until name now =
-  if !hol_part_depth_ref > 0 then ()
-  else
-    (add_hol_phase name (LargeInt.max (0, Time.toMilliseconds now - !hol_part_end_ref));
-     hol_part_end_ref := Time.toMilliseconds now)
+  fun add_phase name n phases =
+    case List.find (fn (m, _) => m = name) phases of
+        SOME (_, earlier) => (name, earlier + n) :: List.filter (fn (m, _) => m <> name) phases
+      | NONE => (name, n) :: phases
 
-fun end_gap name = gap_until name (Time.now ())
+  fun add_hol_phase name n = hol_phases_ref := add_phase name n (!hol_phases_ref)
 
-fun timed_hol_phase name f =
-  let
-    val outer_nested = !hol_phase_nested_ms_ref
-    val _ = hol_phase_nested_ms_ref := 0
-    val t0 = Time.now ()
-    val _ = gap_until "holgap" t0
-    val _ = hol_active_phases_ref := (name, t0, outer_nested) :: !hol_active_phases_ref
-    val _ = hol_part_depth_ref := !hol_part_depth_ref + 1
-    fun record () =
-      (* The wall clock can step back: a part never takes less than 0 ms. *)
-      let
-        val now = Time.now ()
-        (* From the same truncated stamps as the gaps, so parts and gaps
-           tile the time. *)
-        val elapsed = LargeInt.max (0, Time.toMilliseconds now - Time.toMilliseconds t0)
-      in
-        add_hol_phase name (LargeInt.max (0, elapsed - !hol_phase_nested_ms_ref));
-        hol_phase_nested_ms_ref := outer_nested + elapsed;
-        hol_active_phases_ref := tl (!hol_active_phases_ref);
-        hol_part_depth_ref := !hol_part_depth_ref - 1;
-        if !hol_part_depth_ref = 0 then hol_part_end_ref := Time.toMilliseconds now else ()
-      end
-  in
-    ((if name = "holsave" then HolbuildProbePoints.record_save f else f ()) before record ())
-    handle e => (record (); raise e)
-  end
+  (* Counts the time since the last top-level part, or the install, as part
+     NAME, outside any part; inside one it is that part's. *)
+  fun gap_until name now =
+    if !hol_part_depth_ref > 0 then ()
+    else
+      (add_hol_phase name (LargeInt.max (0, Time.toMilliseconds now - !hol_part_end_ref));
+       hol_part_end_ref := Time.toMilliseconds now)
 
-fun print_hol_phases early =
-  let
-    val now = Time.toMilliseconds (Time.now ())
-    (* An early report can run inside holtactics or holresume. Include the
-       elapsed part of each active timer without changing its final tally. *)
-    fun include_active nested [] phases = phases
-      | include_active nested ((name, began, parent_nested) :: rest) phases =
-          let val took = LargeInt.max (0, now - Time.toMilliseconds began)
-          in include_active (parent_nested + took) rest
-               (add_phase name (LargeInt.max (0, took - nested)) phases)
-          end
-    val phases = include_active (!hol_phase_nested_ms_ref) (!hol_active_phases_ref) (!hol_phases_ref)
-    val part_end = if null (!hol_active_phases_ref) then !hol_part_end_ref else now
-    val marks = [("holpartend", part_end), ("holexitmark", now)]
-  in
-    HolbuildBoundedOutput.text (TextIO.stdErr,
-      String.concat ("holbuild hol-phases" ::
-                     map (fn (name, n) => " " ^ name ^ "=" ^ LargeInt.toString n) (rev phases @ marks)) ^
-      (if early then " failure-ready=1\n" else "\n"))
-  end
+  fun end_gap name = gap_until name (Time.now ())
+
+  fun timed_hol_phase name f =
+    let
+      val outer_nested = !hol_phase_nested_ms_ref
+      val _ = hol_phase_nested_ms_ref := 0
+      val t0 = Time.now ()
+      val _ = gap_until "holgap" t0
+      val _ = hol_active_phases_ref := (name, t0, outer_nested) :: !hol_active_phases_ref
+      val _ = hol_part_depth_ref := !hol_part_depth_ref + 1
+      fun record () =
+        (* The wall clock can step back: a part never takes less than 0 ms. *)
+        let
+          val now = Time.now ()
+          (* From the same truncated stamps as the gaps, so parts and gaps
+             tile the time. *)
+          val elapsed = LargeInt.max (0, Time.toMilliseconds now - Time.toMilliseconds t0)
+        in
+          add_hol_phase name (LargeInt.max (0, elapsed - !hol_phase_nested_ms_ref));
+          hol_phase_nested_ms_ref := outer_nested + elapsed;
+          hol_active_phases_ref := tl (!hol_active_phases_ref);
+          hol_part_depth_ref := !hol_part_depth_ref - 1;
+          if !hol_part_depth_ref = 0 then hol_part_end_ref := Time.toMilliseconds now else ()
+        end
+    in
+      ((if name = "holsave" then HolbuildProbePoints.record_save f else f ()) before record ())
+      handle e => (record (); raise e)
+    end
+
+  fun print_hol_phases early =
+    let
+      val now = Time.toMilliseconds (Time.now ())
+      (* An early report can run inside holtactics or holresume. Include the
+         elapsed part of each active timer without changing its final tally. *)
+      fun include_active nested [] phases = phases
+        | include_active nested ((name, began, parent_nested) :: rest) phases =
+            let val took = LargeInt.max (0, now - Time.toMilliseconds began)
+            in include_active (parent_nested + took) rest
+                 (add_phase name (LargeInt.max (0, took - nested)) phases)
+            end
+      val phases = include_active (!hol_phase_nested_ms_ref) (!hol_active_phases_ref) (!hol_phases_ref)
+      val part_end = if null (!hol_active_phases_ref) then !hol_part_end_ref else now
+      val marks = [("holpartend", part_end), ("holexitmark", now)]
+    in
+      HolbuildBoundedOutput.text (TextIO.stdErr,
+        String.concat ("holbuild hol-phases" ::
+                       map (fn (name, n) => " " ^ name ^ "=" ^ LargeInt.toString n) (rev phases @ marks)) ^
+        (if early then " failure-ready=1\n" else "\n"))
+    end
+end
+
+val end_gap = Phases.end_gap
+val timed_hol_phase = Phases.timed_hol_phase
+val print_hol_phases = Phases.print_hol_phases
 
 fun write_timeout_marker label seconds =
   if scanning () then ()
-  else case !tactic_timeout_marker_ref of
+  else case Settings.timeout_marker () of
       NONE => ()
     | SOME path =>
         let val out = TextIO.openOut path
@@ -671,8 +1092,8 @@ fun display_label label =
   String.translate (fn #"\n" => "\\n" | #"\t" => "\\t" | c => String.str c) label
 
 fun active_theorem_name () =
-  case !theorem_info_ref of
-      SOME (_, name, _, _, _, _, _, _, _, _) => SOME name
+  case Declaration.current () of
+      SOME {name, ...} => SOME name
     | NONE => NONE
 
 fun tactic_interrupted label =
@@ -733,7 +1154,7 @@ fun step_budget program =
     fun ident_char c = Char.isAlphaNum c orelse c = #"_" orelse c = #"'" orelse c = #"."
     fun ident_end i = if i < n andalso ident_char (String.sub (text, i)) then ident_end (i + 1) else i
     fun scan i long =
-      if i >= n then if long then !heavy_tactic_timeout_ref else !tactic_timeout_ref
+      if i >= n then if long then Settings.heavy_tactic_timeout () else Settings.tactic_timeout ()
       else if at i "(*" then scan (comment (i + 2) 1) long
       else if at i "\"" then scan (string_end (i + 1)) long
       else if ident_char (String.sub (text, i)) then
@@ -782,7 +1203,7 @@ fun measure_execution measurement retrying f x =
         end
 
 fun tactic_timeout span label program f x =
-  case (case (!tactic_timeout_ref, !heavy_tactic_timeout_ref) of
+  case (case (Settings.tactic_timeout (), Settings.heavy_tactic_timeout ()) of
             (NONE, NONE) => NONE
           | _ => step_budget program) of
       NONE =>
@@ -794,8 +1215,8 @@ fun tactic_timeout span label program f x =
         let
           val first_attempt = Timer.startCPUTimer ()
           val wall = Timer.startRealTimer ()
-          val name = Option.getOpt (active_theorem_name (), !trace_current_theorem_ref)
-          val position = !failed_plan_position_ref
+          val name = Option.getOpt (active_theorem_name (), Trace.theorem_name ())
+          val position = Failure.position ()
           val epoch = !theory_epoch_ref
           fun can_retry () = not (scanning ()) andalso epoch = !theory_epoch_ref
           fun attempt seconds retrying = measure_execution span retrying (fn clock => timeout clock seconds f)
@@ -838,12 +1259,12 @@ fun with_step_timeout kind relative label program f x =
     val span =
       if HolbuildProbePoints.measuring_executions () then
         (HolbuildProbePoints.failed_execution := NONE;
-         case (!theorem_info_ref, kind) of
+         case (Declaration.current (), kind) of
              (_, InternalFocus) => NONE
-           | (SOME (_, _, _, _, _, _, _, _, _, start), _) =>
+           | (SOME {start, ...}, _) =>
                Option.map (fn span => {span = span, finished = kind = TacticExecution})
                  (HolbuildProbePoints.execution_span start
-                   (case relative of NONE => !failed_step_span_ref | SOME _ => relative))
+                   (case relative of NONE => Failure.span () | SOME _ => relative))
            | _ => NONE)
       else NONE
   in
@@ -851,7 +1272,7 @@ fun with_step_timeout kind relative label program f x =
   end
 
 fun save_checkpoint label default_share path ok_text depth =
-  if not (!checkpoint_enabled_ref) then ()
+  if not (Settings.checkpoint_enabled ()) then ()
   else
     HolbuildCheckpointSaveRuntime.save_checkpoint
       {label = label, default_share = default_share, path = path,
@@ -989,19 +1410,17 @@ fun node_at_path plan target =
    before saving the heap. *)
 fun failed_prefix_texts () =
   let
-    val prefix_end = !successful_prefix_end_ref
-    val step_count = !successful_step_count_ref
-    val leaves = map (fn snapshot => snapshot ()) (!successful_leaf_snapshots_ref)
-    val _ = successful_leaf_snapshots_ref := map (fn leaf => fn () => leaf) leaves
+    val {prefix_end, count = step_count, path, position = {focus, frames}, ...} = Attempt.completed ()
+    val leaves = Attempt.materialize_leaves ()
     val leaf_signature =
       case leaves of [] => NONE | leaf :: _ => SOME (#sig_text leaf)
     val prefix_signature =
       case leaves of [] => NONE | leaf :: _ => #prefix_signature leaf
     val metadata : failed_prefix_metadata =
-      {step_count = step_count, prefix_end = prefix_end, path = !successful_path_ref,
-       focus = !successful_branch_tail_counts_ref, leaf_signature = leaf_signature,
-       prefix_signature = prefix_signature, history_count = !history_step_count_ref,
-       events = !dynamic_events_ref, frames = !successful_frames_ref, leaves = rev leaves}
+      {step_count = step_count, prefix_end = prefix_end, path = path, focus = focus,
+       leaf_signature = leaf_signature, prefix_signature = prefix_signature,
+       history_count = Attempt.history_count (), events = Attempt.events (), frames = frames,
+       leaves = rev leaves}
     val max_prefix_end = List.foldl (fn (leaf, n) => Int.max (#prefix_end leaf, n)) 0 leaves
     val meta_text =
       String.concat (["proof_ir_failed_prefix_version=6\n",
@@ -1018,13 +1437,9 @@ fun failed_prefix_texts () =
                           SOME signature' => ["prefix_signature=" ^ signature' ^ "\n"]
                         | NONE => []))
     val _ = saved_prefix_ref := SOME (meta_text, metadata)
-    val _ =
-      (case !proof_history_ref of
-           NONE => ()
-         | SOME history =>
-             proof_history_ref := SOME (History.set_limit history (Int.max(15, !history_step_count_ref + 1))))
+    val _ = Attempt.retain_prefix_history ()
   in
-    (meta_text, String.substring(!active_tactic_text_ref, 0, prefix_end))
+    (meta_text, String.substring(Declaration.tactic_text (), 0, prefix_end))
   end
 
 (* A failed prefix lists, after its version line, the proof inputs (tactic
@@ -1038,7 +1453,7 @@ fun repeat_timeout_marker e tactic_text ok_text =
   case e of
       TacticTimeout _ =>
         let
-          val heavy = case !heavy_tactic_timeout_ref of NONE => "none" | SOME seconds => Real.toString seconds
+          val heavy = case Settings.heavy_tactic_timeout () of NONE => "none" | SOME seconds => Real.toString seconds
         in
           SOME (timeout_marker_key ^ HolbuildSha256.string_hex (String.concatWith "\n" [tactic_text, ok_text, heavy]))
         end
@@ -1179,24 +1594,24 @@ fun discard_failed_prefix path =
    can't write its files leaves none, as advance_failed_prefix_checkpoint
    does. *)
 fun failed_prefix_save_eligible kind path attrs =
-  !checkpoint_enabled_ref andalso path <> "" andalso null attrs andalso
+  Settings.checkpoint_enabled () andalso path <> "" andalso null attrs andalso
   (case kind of
        "termination" =>
-         (case !termination_completion_ref of SOME {ready, ...} => ready () | NONE => false)
+         (case Declaration.completion () of SOME {ready, ...} => ready () | NONE => false)
      | "theorem" => true
      | "resume" => true
      | _ => false)
 
 fun save_failed_prefix_checkpoint e =
-  case !theorem_info_ref of
+  case Declaration.current () of
       NONE => ()
-    | SOME (kind, _, tactic_text, _, _, failed_prefix_path, failed_prefix_ok, proof_attrs, depth, start) =>
-        if not (failed_prefix_save_eligible kind failed_prefix_path proof_attrs) then ()
+    | SOME {kind, tactic_text, failed_prefix_path, failed_prefix_ok, attrs, depth, start, ...} =>
+        if not (failed_prefix_save_eligible kind failed_prefix_path attrs) then ()
         else
           let
             val marker = repeat_timeout_marker e tactic_text failed_prefix_ok
             fun keep_or_discard () =
-              if !failed_prefix_resume_active_ref then Option.app (mark_failed_prefix_timeout failed_prefix_path) marker
+              if Resumed.active () then Option.app (mark_failed_prefix_timeout failed_prefix_path) marker
               else discard_failed_prefix failed_prefix_path
             val standalone_depth = HolbuildProbePoints.standalone_failed_prefix_depth ()
             fun prefix_depth depth = getOpt (standalone_depth, depth)
@@ -1214,17 +1629,17 @@ fun save_failed_prefix_checkpoint e =
             fun save_repl depth =
               if kind = "termination" then
                 Option.app (fn path => save_checkpoint "termination_repl" false path (Int.toString start) depth)
-                  (!termination_repl_ref)
+                  (Settings.termination_repl ())
               else ()
           in
             (* Rewinding proof history cannot undo theory deltas. *)
-            if !theorem_epoch_ref <> !theory_epoch_ref then keep_or_discard ()
+            if Declaration.epoch () <> !theory_epoch_ref then keep_or_discard ()
             (* No checkpoint after a parse error: see HolbuildCheckpointSaveRuntime. *)
             else if QUse.hadError () then keep_or_discard ()
-            else if !failed_prefix_resume_active_ref then
-              (case !failed_prefix_resumed_step_count_ref of
+            else if Resumed.active () then
+              (case Resumed.step_count () of
                    SOME resumed =>
-                     (if !successful_step_count_ref > resumed then
+                     (if #count (Attempt.completed ()) > resumed then
                         advance ()
                       else keep_or_discard ();
                       save_repl (depth - 1))
@@ -1233,8 +1648,7 @@ fun save_failed_prefix_checkpoint e =
               let
                 val (meta_text, prefix_text) = failed_prefix_texts ()
                 (* Once compacted, the heap stays so for a later save here. *)
-                val share = !share_failed_prefix_ref
-                val _ = share_failed_prefix_ref := false
+                val share = Settings.take_prefix_share ()
                 val _ = save_checkpoint "failed_prefix" share failed_prefix_path failed_prefix_ok (prefix_depth depth)
                 val _ = remove_unused_failed_prefix_spine failed_prefix_path
               in
@@ -1250,38 +1664,32 @@ fun save_failed_prefix_checkpoint e =
           end
 
 fun restore_failed_prefix_checkpoint_info (kind, name, start, tactic_text, failed_prefix_path, failed_prefix_ok) =
-  let val depth = length (PolyML.SaveState.showHierarchy())
-  in
-    theorem_info_ref := SOME (kind, name, tactic_text, "", "",
-                              failed_prefix_path, failed_prefix_ok, [], depth, start)
-  end
+  Declaration.set {kind = kind, name = name, start = start, tactic_text = tactic_text,
+    context_path = "", context_ok = "", failed_prefix_path = failed_prefix_path,
+    failed_prefix_ok = failed_prefix_ok, attrs = [], depth = length (PolyML.SaveState.showHierarchy ())}
 
-fun set_theorem_plan plan = active_plan_ref := plan
+val set_theorem_plan = Declaration.set_plan
 
 fun begin_theorem (kind, name, start, tactic_text, context_path, context_ok,
                    failed_prefix_path, failed_prefix_ok, proof_attrs) =
-  let val depth = length (PolyML.SaveState.showHierarchy())
-  in
-    theorem_epoch_ref := !theory_epoch_ref;
-    theorem_info_ref := SOME (kind, name, tactic_text, context_path, context_ok,
-                              failed_prefix_path, failed_prefix_ok, proof_attrs, depth, start);
-    context_info_ref := (if context_path = "" then NONE else SOME (context_path, context_ok, depth))
-  end
+  Declaration.begin (!theory_epoch_ref)
+    {kind = kind, name = name, start = start, tactic_text = tactic_text,
+     context_path = context_path, context_ok = context_ok, failed_prefix_path = failed_prefix_path,
+     failed_prefix_ok = failed_prefix_ok, attrs = proof_attrs, depth = length (PolyML.SaveState.showHierarchy ())}
 
 fun finish_theorem_declaration () =
   (clear_saved_prefix ();
-   theorem_info_ref := NONE;
-   active_plan_ref := NONE;
-   case !context_info_ref of
+   Declaration.proved ();
+   Declaration.set_plan NONE;
+   case Declaration.finish () of
        NONE => ()
-     | SOME (context_path, context_ok, depth) =>
-         (context_info_ref := NONE;
-          if scanning () orelse not (!checkpoint_enabled_ref andalso !context_checkpoints_ref) then ()
-          else
-            timed_hol_phase "holsave" (fn () =>
-              HolbuildCheckpointSaveRuntime.save_context_checkpoint
-                {label = "theorem_context", default_share = false, path = context_path,
-                 ok_text = context_ok, depth = depth})))
+     | SOME {path, ok, depth} =>
+         if scanning () orelse not (Settings.checkpoint_enabled () andalso Settings.context_checkpoints ()) then ()
+         else
+           timed_hol_phase "holsave" (fn () =>
+             HolbuildCheckpointSaveRuntime.save_context_checkpoint
+               {label = "theorem_context", default_share = false, path = path,
+                ok_text = ok, depth = depth}))
 
 (* Parse.pp_term rebuilds the printer's token splitter from the whole grammar
    for every term (about 17 ms each with vyper-hol's grammar), so a goal with
@@ -1448,7 +1856,7 @@ fun render_failed_goals total goals =
     val top_limit = 1024 * 1024
     val configured_limit = HolbuildDiagnosticLimits.failed_goals ()
     val all_ceiling = 4 * top_limit
-    val differences = !goal_differences_ref
+    val differences = Settings.goal_differences ()
     val all_limit =
       if differences then 4096
       else if configured_limit = 0 then all_ceiling else Int.min (configured_limit, all_ceiling)
@@ -1533,86 +1941,59 @@ fun render_failed_goals total goals =
   end
 
 fun failed_declaration_lines () =
-  case !theorem_info_ref of
+  case Declaration.current () of
       NONE => ""
-    | SOME (_, name, _, _, _, _, _, _, _, start) =>
+    | SOME {name, start, ...} =>
         "\nholbuild failed theorem: " ^ name ^
         "\nholbuild failed declaration start: " ^ Int.toString start
 
 fun failed_step_end_line () =
-  case !failed_step_end_ref of
+  case Option.map #2 (Failure.span ()) of
       NONE => ""
     | SOME end_pos => "\nholbuild failed fragment end: " ^ Int.toString end_pos
 
 fun failed_step_span_line () =
-  case !failed_step_span_ref of
+  case Failure.span () of
       NONE => ""
     | SOME (start_pos, end_pos) =>
         String.concat ["\nholbuild failed fragment span: ", Int.toString start_pos,
                        " ", Int.toString end_pos]
 
 fun failed_plan_position_line () =
-  case !failed_plan_position_ref of
+  case Failure.position () of
       NONE => ""
     | SOME (index, kind, label) =>
         String.concat ["\nholbuild plan position: ", HolbuildProofIr.format_index index,
                        " ", kind, " ", display_label label]
 
-fun current_history () =
-  case !proof_history_ref of
-      SOME history => history
-    | NONE => raise Fail "proof IR goal history is not initialized"
-
 fun install_repl_proof_state bind_termination =
-  (termination_repl_bind_ref := bind_termination;
-   theorem_info_ref := NONE;
-   active_plan_ref := NONE;
-   proving_with_proof_ir_ref := false;
-   termination_repl_ref := NONE;
-   proof_factories_ref := NONE;
-   plan_runner_ref := NONE;
+  (Declaration.set_repl_binding bind_termination;
+   Declaration.proved ();
+   Declaration.set_plan NONE;
+   Settings.clear_termination_repl ();
+   Prover.reset ();
    HolbuildRuntime.restore_prover ();
    proofManagerLib.add
-     (Manager.PF (Manager.GOALSTACK (current_history()), Manager.id_tacm));
+     (Manager.PF (Manager.GOALSTACK (Attempt.history ()), Manager.id_tacm));
    ())
 
-fun set_history history = proof_history_ref := SOME history
-fun clear_history () = proof_history_ref := NONE
-
-fun project_history f = History.project f (current_history())
+fun project_history f = History.project f (Attempt.history ())
 
 fun init_history final g limit =
-  (set_history (History.new_history {obj = goalStack.new_goal g final,
-                                     limit = Int.max(15, limit)});
-   history_step_count_ref := 0)
+  Attempt.init_history (History.new_history {obj = goalStack.new_goal g final, limit = Int.max (15, limit)})
 
 fun apply_history f =
-  HolbuildHolFlags.quiet_goalstack (fn () => History.apply f (current_history()))
+  HolbuildHolFlags.quiet_goalstack (fn () => History.apply f (Attempt.history ()))
 
-fun ensure_history_limit limit =
-  set_history (History.set_limit (current_history()) (Int.max(15, limit)))
-
-fun prepare_history_append () =
-  ensure_history_limit (!history_step_count_ref + 2)
-
-fun current_proof_context () =
-  case !proof_context_ref of
-      SOME ctxt => ctxt
-    | NONE => raise Fail "internal error: no proof context is installed"
+fun prepare_history_append () = Attempt.set_history_limit (Attempt.history_count () + 2)
 
 fun append_history f =
   (prepare_history_append ();
-   set_history (apply_history f);
-   history_step_count_ref := !history_step_count_ref + 1)
+   Attempt.append_history (apply_history f))
 
 fun append_history_with_timeout kind relative label program f =
-  let
-    val _ = prepare_history_append ()
-    val new_history = with_step_timeout kind relative label program apply_history f
-  in
-    set_history new_history;
-    history_step_count_ref := !history_step_count_ref + 1
-  end
+  (prepare_history_append ();
+   Attempt.append_history (with_step_timeout kind relative label program apply_history f))
 
 fun history_top_goals () = project_history goalStack.top_goals
 
@@ -1659,14 +2040,14 @@ fun print_goal_state label goals = timed_hol_phase "holprint" (fn () =>
                      failed_plan_position_line (),
                      "\nholbuild failed tactic input goal count: ", Int.toString total, "\n"]
   in
-    failed_goal_state_printed_ref := true;
+    Failure.mark_printed ();
     if not (scanning ()) then
       (HolbuildBoundedOutput.text (TextIO.stdErr, header); TextIO.flushOut TextIO.stdErr)
     else ();
     if not (scanning ()) orelse isSome (!scan_reporting) then
       let
         val report = Option.map (fn capture => capture
-          {tactic = diagnostic_fragment_label label, span = !failed_step_span_ref}) (!scan_reporting)
+          {tactic = diagnostic_fragment_label label, span = Failure.span ()}) (!scan_reporting)
         val rendered = render_failed_goals total goals
         val _ = if scanning () then () else HolbuildBoundedOutput.text (TextIO.stdErr, #text rendered)
       in
@@ -1680,23 +2061,15 @@ fun print_current_goal_state label =
 
 fun print_finish_goal_state name =
   let
-    val old_failed_step_end = !failed_step_end_ref
-    val old_failed_step_span = !failed_step_span_ref
-    val tactic_end = size (!active_tactic_text_ref)
-    val has_specific_span = Option.isSome old_failed_step_span
-    val _ = if has_specific_span then () else failed_step_end_ref := SOME tactic_end
-    val _ = if has_specific_span then () else failed_step_span_ref := SOME (tactic_end, tactic_end)
-    val label =
-      if has_specific_span then
-        (case !failed_plan_position_ref of
-             SOME (_, _, plan_label) => plan_label
-           | NONE => name ^ " finish")
-      else name ^ " finish"
-    val result = (print_current_goal_state label; true) handle e => (failed_step_end_ref := old_failed_step_end; failed_step_span_ref := old_failed_step_span; raise e)
-    val _ = failed_step_end_ref := old_failed_step_end
-    val _ = failed_step_span_ref := old_failed_step_span
+    fun print label = (print_current_goal_state label; true)
   in
-    result
+    case Failure.span () of
+        SOME span =>
+          Failure.with_span span (fn () =>
+            print (case Failure.position () of SOME (_, _, label) => label | NONE => name ^ " finish"))
+      | NONE =>
+          let val tactic_end = size (Declaration.tactic_text ())
+          in Failure.with_span (tactic_end, tactic_end) (fn () => print (name ^ " finish")) end
   end
 
 fun print_step_failure_goal_state label goals =
@@ -1713,13 +2086,13 @@ fun reportable_failure e =
 
 fun early_failure_path e =
   if not (reportable_failure e) then NONE else
-    case !theorem_info_ref of
-        SOME (kind, _, _, _, _, failed_prefix_path, _, attrs, _, _) =>
-          if !failed_prefix_resume_active_ref andalso
+    case Declaration.current () of
+        SOME {kind, failed_prefix_path, attrs, ...} =>
+          if Resumed.active () andalso
              failed_prefix_save_eligible kind failed_prefix_path attrs andalso
-             !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ()) andalso
-             (case !failed_prefix_resumed_step_count_ref of
-                  SOME resumed => !successful_step_count_ref > resumed
+             Declaration.epoch () = !theory_epoch_ref andalso not (QUse.hadError ()) andalso
+             (case Resumed.step_count () of
+                  SOME resumed => #count (Attempt.completed ()) > resumed
                 | NONE => false)
           then OS.Process.getEnv "HOLBUILD_EARLY_FAILURE"
           else NONE
@@ -1741,7 +2114,7 @@ fun wait_failure_ready timeout path =
     val _ = TextIO.flushOut TextIO.stdOut
     val _ = TextIO.flushOut TextIO.stdErr
     val _ = HolbuildCheckpointSaveRuntime.write_text_atomically path ""
-    val _ = hol_failure_ready_ref := true
+    val _ = Phases.mark_failure_ready ()
   in await () end
 
 fun pause_failure_save_for variable =
@@ -1790,7 +2163,7 @@ fun finish_edit_failure wait uncaught =
             (Option.app print_failure_exception uncaught;
              HolbuildCheckpointSaveRuntime.write_text_atomically (path ^ ".parents")
                (String.concat (map (fn thy => thy ^ "\n") (HolbuildProbePoints.failure_parents ())));
-             add_hol_phase "holscriptend" (Time.toMilliseconds (Time.now ()));
+             Phases.add_hol_phase "holscriptend" (Time.toMilliseconds (Time.now ()));
              prepared ();
              if wait then wait_failure_ready NONE path else true)
           val accepted = acknowledge () handle e => (finish false; raise e)
@@ -1877,7 +2250,7 @@ fun save_edit_failure e {save, report_location} =
         else
           let
             val capture =
-              if !theorem_epoch_ref = !theory_epoch_ref andalso not (QUse.hadError ())
+              if Declaration.epoch () = !theory_epoch_ref andalso not (QUse.hadError ())
               then save else report_location
             val (prepared, finish) =
               case capture of
@@ -1903,7 +2276,7 @@ fun history_is_proved () =
   ((project_history goalStack.extract_thm; true) handle _ => false)
 
 fun active_focus_snapshot label =
-  case !branch_tail_count_ref of
+  case #focus (Attempt.current ()) of
       [] =>
         (let val goals = history_top_goals()
          in {goals = goals, total_count = length goals, generated_count = length goals, tail_count = 0} end
@@ -1941,9 +2314,9 @@ fun scan_probe_preview dir render =
    the statement and what the state itself stands at, which is the point's own
    unless a timeout's outer combinator saves it. *)
 fun probe_point_at live_failure kind path span note saved count goals =
-  case !theorem_info_ref of
+  case Declaration.current () of
       NONE => ()
-    | SOME (proof_kind, name, _, _, _, prefix_path, prefix_ok, attrs, depth, start) =>
+    | SOME {kind = proof_kind, name, failed_prefix_path = prefix_path, failed_prefix_ok = prefix_ok, attrs, depth, start, ...} =>
         let
           val buffer = bounded_goal_output 65536
           val interrupted =
@@ -1967,9 +2340,9 @@ fun probe_point_at live_failure kind path span note saved count goals =
                   | e => HolbuildProbePoints.end_run e)
           val continuation_ok =
             if failure_preview andalso not (scanning ()) andalso
-               Option.isSome (!active_plan_ref) andalso
+               Option.isSome (Declaration.plan ()) andalso
                failed_prefix_save_eligible proof_kind prefix_path attrs andalso
-               !theorem_epoch_ref = !theory_epoch_ref
+               Declaration.epoch () = !theory_epoch_ref
             then SOME prefix_ok else NONE
           fun saved_state ({path, goals, focus, application} : probe_state) : HolbuildProbePoints.saved =
             {statement = project_history goalStack.initial_goal, goals = goals, focus = focus,
@@ -1983,7 +2356,7 @@ fun probe_point_at live_failure kind path span note saved count goals =
                  Option.map (fn _ => #1 (failed_prefix_texts ())) continuation_ok;
                HolbuildCheckpointSaveRuntime.save_checkpoint
                 {label = "probe_point", default_share = false, path = save_path, ok_text = ok_text,
-                 depth = if !failed_prefix_resume_active_ref then depth - 1 else depth}))
+                 depth = if Resumed.active () then depth - 1 else depth}))
         in
           let
             val point = {kind = if scanning () then "scan-failed" else kind,
@@ -2024,7 +2397,7 @@ fun failure_points_enabled () =
 
 (* The tactic text a step's span covers. *)
 fun step_source (start_pos, end_pos) =
-  let val text = !active_tactic_text_ref
+  let val text = Declaration.tactic_text ()
   in
     if start_pos < 0 orelse end_pos > size text orelse start_pos > end_pos then ""
     else String.substring (text, start_pos, end_pos - start_pos)
@@ -2046,8 +2419,8 @@ fun failed_step_at path span goals application reported : failed_step =
    scan_state = if scanning () then SOME (probe_state_here path application (length goals)) else NONE}
 
 fun replay_wants kind path span =
-  case !theorem_info_ref of
-      SOME (_, _, _, _, _, _, _, _, _, start) => HolbuildProbePoints.wants_point start (path_text path) span kind
+  case Declaration.current () of
+      SOME {start, ...} => HolbuildProbePoints.wants_point start (path_text path) span kind
     | NONE => false
 
 fun replay_failure note ({path, span, goals, application, ...} : failed_step) =
@@ -2057,8 +2430,8 @@ fun replay_failure note ({path, span, goals, application, ...} : failed_step) =
   else ()
 
 fun failed_step_now goals : failed_step =
-  let val span = Option.getOpt (!failed_step_span_ref, (0, size (!active_tactic_text_ref)))
-  in failed_step_at (!current_path_ref) span goals (step_source span) (!HolbuildProbePoints.failed_execution) end
+  let val span = Option.getOpt (Failure.span (), (0, size (Declaration.tactic_text ())))
+  in failed_step_at (Attempt.path ()) span goals (step_source span) (!HolbuildProbePoints.failed_execution) end
 
 (* The failed step a timeout left behind: the combinator that handles the
    timeout puts the runtime back before it reports. *)
@@ -2083,7 +2456,7 @@ fun probe_failed_step e note outer ({path, span, goals, application, reported, s
   let
     val _ = note_first_scan_failure ()
     val _ = if scanning () then () else Option.app HolbuildProbePoints.report_failed_execution reported
-    val _ = failed_point_emitted_ref := true
+    val _ = Failure.mark_emitted ()
     fun save () =
       case outer of
           NONE => probe_point "failed" path span note
@@ -2149,8 +2522,8 @@ fun probe_construction_failure reported path proof_step e =
    local scope; marked text would compile at top level, outside it, so the
    holes of such a leaf stay unmarked. *)
 fun in_local_with_factory program =
-  case (!theorem_info_ref, !proof_factories_ref) of
-      (SOME (_, _, _, "", _, _, _, _, _, _), SOME {tactics, list_tactics}) =>
+  case (Declaration.current (), Prover.factories ()) of
+      (SOME {context_path = "", ...}, SOME {tactics, list_tactics}) =>
         List.exists (fn (text, _) => text = program) tactics orelse
         List.exists (fn (text, _) => text = program) list_tactics
     | _ => false
@@ -2166,9 +2539,9 @@ fun probe_hole_step proof_step =
             val focused = take_goals generated_count goals
           in
             if generated_count = 0 then ()
-            else probe_point "hole" (!current_path_ref)
-                   (SOME (HolbuildProbePoints.hole_span (!active_tactic_text_ref) start_pos end_pos program))
-                   "" (SOME (probe_state_here (!current_path_ref) program generated_count)) generated_count focused
+            else probe_point "hole" (Attempt.path ())
+                   (SOME (HolbuildProbePoints.hole_span (Declaration.tactic_text ()) start_pos end_pos program))
+                   "" (SOME (probe_state_here (Attempt.path ()) program generated_count)) generated_count focused
           end
         else ()
     | _ => ()
@@ -2176,7 +2549,7 @@ fun probe_hole_step proof_step =
 fun probe_nested_hole (span, goal) =
   outside_execution (fn () =>
     let
-      val path = !current_path_ref
+      val path = Attempt.path ()
       val saved =
         if replay_wants "hole" path (SOME span) then
           SOME {path = path, goals = [goal], focus = 1, application = "cheat"}
@@ -2217,9 +2590,9 @@ fun replay_step selected path proof_step =
   end
 
 fun checked_prefix_save () =
-  case !theorem_info_ref of
-      SOME (kind, _, _, _, _, path, prefix_ok, attrs, depth, start) =>
-        if failed_prefix_save_eligible kind path attrs andalso isSome (!active_plan_ref) then
+  case Declaration.current () of
+      SOME {kind, failed_prefix_path = path, failed_prefix_ok = prefix_ok, attrs, depth, start, ...} =>
+        if failed_prefix_save_eligible kind path attrs andalso isSome (Declaration.plan ()) then
           SOME (fn () =>
             let
               val metadata = #1 (failed_prefix_texts ())
@@ -2228,7 +2601,7 @@ fun checked_prefix_save () =
                  HolbuildProbePoints.saved_ref := NONE;
                  HolbuildCheckpointSaveRuntime.save_checkpoint
                    {label = "failed_prefix", default_share = false, path = file, ok_text = ok,
-                    depth = if !failed_prefix_resume_active_ref then depth - 1 else depth})
+                    depth = if Resumed.active () then depth - 1 else depth})
             in HolbuildProbePoints.record_continuation start prefix_ok metadata save end)
         else NONE
     | NONE => NONE
@@ -2243,7 +2616,7 @@ fun reportable_proof_failure e =
 
 fun scan_candidate e =
   isSome (!scan_config) andalso
-  (case !theorem_info_ref of SOME (kind, _, _, _, _, _, _, _, _, _) => kind <> "termination" | NONE => false) andalso
+  (case Declaration.current () of SOME {kind, ...} => kind <> "termination" | NONE => false) andalso
   (case e of Feedback.HOL_ERR _ => true | Fail _ => true | _ => false) andalso
   reportable_proof_failure e
 
@@ -2254,8 +2627,8 @@ fun scan_terminal_reason e =
     | Interrupt => "interrupted"
     | _ =>
         if QUse.hadError () then "ml_error"
-        else case !theorem_info_ref of
-                 SOME ("termination", _, _, _, _, _, _, _, _, _) => "termination_failure"
+        else case Declaration.current () of
+                 SOME {kind = "termination", ...} => "termination_failure"
                | _ => "ml_error"
 
 fun failure_row name start e ({at, tactic, span, goals} : scan_failure) =
@@ -2309,8 +2682,8 @@ fun capture_failure_diagnostic at pending diagnostic =
   end
 
 fun ordinary_failure_diagnostic e diagnostic =
-  case (!theorem_info_ref, !tactic_timeout_marker_ref) of
-      (SOME (_, name, _, _, _, _, _, _, _, start), SOME timeout_marker) =>
+  case (Declaration.current (), Settings.timeout_marker ()) of
+      (SOME {name, start, ...}, SOME timeout_marker) =>
         let val path = timeout_marker ^ ".proof-failure"
         in
           if reportable_proof_failure e andalso not (failure_marker_exists path) then
@@ -2333,7 +2706,7 @@ fun print_first_scan_failure kind name e =
     val raised =
       case e of
           Feedback.HOL_ERR err =>
-            if kind = "theorem" andalso not (!failed_prefix_resume_active_ref) then
+            if kind = "theorem" andalso not (Resumed.active ()) then
               Feedback.wrap_exn "boolLib" "store_thm_at"
                 (Feedback.HOL_ERR (Feedback.set_message
                   ("Failed to prove theorem " ^ Lib.quote name ^ ":\n" ^ Feedback.message_of err) err))
@@ -2347,8 +2720,8 @@ fun print_first_scan_failure kind name e =
   end
 
 fun scan_diagnostic e diagnostic =
-  case (!theorem_info_ref, !scan_config) of
-      (SOME (kind, name, _, _, _, _, _, _, _, start), SOME {dir, ...}) =>
+  case (Declaration.current (), !scan_config) of
+      (SOME {kind, name, start, ...}, SOME {dir, ...}) =>
         let
           val at = case !scan_failure_at of SOME at => at | NONE => Time.now ()
           val _ =
@@ -2390,8 +2763,8 @@ fun save_with_failure_diagnostic e probe diagnostic =
     let
       val follows = scan_candidate e
       val streams =
-        case (!scan_config, !theorem_info_ref) of
-            (SOME _, SOME (kind, _, _, _, _, _, _, _, _, _)) =>
+        case (!scan_config, Declaration.current ()) of
+            (SOME _, SOME {kind, ...}) =>
               reportable_proof_failure e orelse kind = "termination" orelse
               (case e of TacticTimeout _ => true | TacticInterrupted _ => true | Interrupt => true | _ => false)
           | _ => false
@@ -2401,8 +2774,8 @@ fun save_with_failure_diagnostic e probe diagnostic =
         ((if streams then scan_diagnostic e diagnostic else ordinary_failure_diagnostic e diagnostic); finish_scan_point true)
         handle e => (finish_scan_point false; raise e)
       fun report_before_prefix () =
-        case !theorem_info_ref of
-            SOME (kind, _, _, _, _, path, _, attrs, _, _) =>
+        case Declaration.current () of
+            SOME {kind, failed_prefix_path = path, attrs, ...} =>
               if failed_prefix_save_eligible kind path attrs then
                 let
                   val (_, {finish, ...}) = fork_failure_save false NONE false (fn () => save_failed_prefix_checkpoint e)
@@ -2468,9 +2841,9 @@ fun report_finish_failure name plan e =
            String.concat ["holbuild failed to print goal state: ", General.exnMessage print_e, "\n"]))
     val last = length plan - 1
     fun probe () =
-      if failure_points_enabled () andalso last >= 0 andalso not (!failed_point_emitted_ref)
+      if failure_points_enabled () andalso last >= 0 andalso not (Failure.emitted ())
       then probe_failed_step e "after-failure" NONE
-             (failed_step_at [HolbuildProofIr.PathStep last] (0, size (!active_tactic_text_ref))
+             (failed_step_at [HolbuildProofIr.PathStep last] (0, size (Declaration.tactic_text ()))
                (history_top_goals () handle _ => []) ("finish " ^ name) NONE)
       else ()
   in
@@ -2484,19 +2857,19 @@ fun report_step_failure label e =
 fun top_input_goals () = take_goals 1 (history_top_goals())
 
 fun compile_tactic label program =
-  case Option.mapPartial (fn {tactics, ...} => List.find (fn (text, _) => text = program) tactics) (!proof_factories_ref) of
+  case Option.mapPartial (fn {tactics, ...} => List.find (fn (text, _) => text = program) tactics) (Prover.factories ()) of
       SOME (_, make) => make
     | NONE =>
-        if (add_hol_phase "holcompiledn" 1;
+        if (Phases.add_hol_phase "holcompiledn" 1;
             quse_string ("HolbuildProofRuntime.compiled_tactic_ref := (fn () => (" ^ program ^ "));")) then
           !compiled_tactic_ref
         else raise Fail ("tactic fragment did not compile: " ^ label)
 
 fun compile_list_tactic label program =
-  case Option.mapPartial (fn {list_tactics, ...} => List.find (fn (text, _) => text = program) list_tactics) (!proof_factories_ref) of
+  case Option.mapPartial (fn {list_tactics, ...} => List.find (fn (text, _) => text = program) list_tactics) (Prover.factories ()) of
       SOME (_, make) => make
     | NONE =>
-        if (add_hol_phase "holcompiledn" 1;
+        if (Phases.add_hol_phase "holcompiledn" 1;
             quse_string ("HolbuildProofRuntime.compiled_list_tactic_ref := (fn () => (" ^ program ^ "));")) then
           !compiled_list_tactic_ref
         else raise Fail ("list tactic fragment did not compile: " ^ label)
@@ -2512,10 +2885,6 @@ fun compile_list_tactic label program =
    leaf as a fresh run would at its resume point (leaf_rewind_count). *)
 datatype built_leaf = BuiltTactic of Tactical.tactic | BuiltListTactic of Tactical.list_tactic
 
-fun no_built_leaves () = Binarymap.mkDict String.compare : (string, built_leaf) Binarymap.dict
-
-val built_leaves_ref = ref (no_built_leaves ())
-
 (* Compiled leaf programs of the current theorem, keyed by kind and program
    but not span: an edit that shifts the spans of unchanged leaves rebuilds
    them from these without compiling them again.  Every leaf of one proof
@@ -2524,88 +2893,138 @@ val built_leaves_ref = ref (no_built_leaves ())
 datatype compiled_leaf = CompiledTactic of unit -> Tactical.tactic
                        | CompiledListTactic of unit -> Tactical.list_tactic
 
-fun no_compiled_leaves () = Binarymap.mkDict String.compare : (string, compiled_leaf) Binarymap.dict
+structure Leaves : sig
+  val reset : unit -> unit
+  val restart : bool -> unit
+  val record_leaf_boundary : int -> unit
+  val leaf_key : int -> int -> string -> string
+  val built_leaf : int -> int -> string -> built_leaf
+  val leaf_rewind_count : int -> int
+  val drop_leaves_from : int -> unit
+  val contains : string -> bool
+  val compile : string -> (unit -> compiled_leaf) -> compiled_leaf
+  val build : string -> (unit -> built_leaf) -> unit
+  val keep : (string, unit) Binarymap.dict -> (string, unit) Binarymap.dict -> unit
+end =
+struct
+  fun no_built_leaves () = Binarymap.mkDict String.compare : (string, built_leaf) Binarymap.dict
 
-val compiled_leaves_ref = ref (no_compiled_leaves ())
+  val built_leaves_ref = ref (no_built_leaves ())
 
-(* Leaf applications are numbered in order; a TRY, ORELSE or REPEAT that
-   rolls the proof back doesn't reuse the numbers, since it doesn't undo what
-   the applications did to their leaves.  leaf_uses_ref holds, for each
-   applied leaf, the numbers of its first and its last application;
-   leaf_boundaries_ref, for each successful-leaf count, how many applications
-   came before the success that reached it (the latest one: earlier ones were
-   rolled back). *)
-fun no_leaf_uses () = Binarymap.mkDict String.compare : (string, int * int) Binarymap.dict
-fun no_leaf_boundaries () = Binarymap.mkDict Int.compare : (int, int) Binarymap.dict
+  fun no_compiled_leaves () = Binarymap.mkDict String.compare : (string, compiled_leaf) Binarymap.dict
 
-val leaf_applications_ref = ref 0
-val leaf_uses_ref = ref (no_leaf_uses ())
-val leaf_boundaries_ref = ref (no_leaf_boundaries ())
+  val compiled_leaves_ref = ref (no_compiled_leaves ())
 
-fun reset_built_leaves () =
-  (built_leaves_ref := no_built_leaves ();
-   compiled_leaves_ref := no_compiled_leaves ();
-   leaf_applications_ref := 0;
-   leaf_uses_ref := no_leaf_uses ();
-   leaf_boundaries_ref := no_leaf_boundaries ())
+  (* Leaf applications are numbered in order; a TRY, ORELSE or REPEAT that
+     rolls the proof back doesn't reuse the numbers, since it doesn't undo what
+     the applications did to their leaves.  leaf_uses_ref holds, for each
+     applied leaf, the numbers of its first and its last application;
+     leaf_boundaries_ref, for each successful-leaf count, how many applications
+     came before the success that reached it (the latest one: earlier ones were
+     rolled back). *)
+  fun no_leaf_uses () = Binarymap.mkDict String.compare : (string, int * int) Binarymap.dict
+  fun no_leaf_boundaries () = Binarymap.mkDict Int.compare : (int, int) Binarymap.dict
 
-fun record_leaf_boundary count =
-  leaf_boundaries_ref := Binarymap.insert (!leaf_boundaries_ref, count, !leaf_applications_ref)
+  val leaf_applications_ref = ref 0
+  val leaf_uses_ref = ref (no_leaf_uses ())
+  val leaf_boundaries_ref = ref (no_leaf_boundaries ())
 
-fun leaf_key start_pos end_pos program =
-  String.concat [if HolbuildProbePoints.enabled () then "m:" else "u:",
-                 Int.toString start_pos, ":", Int.toString end_pos, ":", program]
+  fun reset () =
+    (built_leaves_ref := no_built_leaves ();
+     compiled_leaves_ref := no_compiled_leaves ();
+     leaf_applications_ref := 0;
+     leaf_uses_ref := no_leaf_uses ();
+     leaf_boundaries_ref := no_leaf_boundaries ())
 
-fun built_leaf start_pos end_pos program =
-  let
-    val key = leaf_key start_pos end_pos program
-    val n = !leaf_applications_ref
-  in
-    case Binarymap.peek (!built_leaves_ref, key) of
-        SOME leaf =>
-          (leaf_applications_ref := n + 1;
-           leaf_uses_ref :=
-             Binarymap.insert (!leaf_uses_ref, key,
-                               case Binarymap.peek (!leaf_uses_ref, key) of
-                                   SOME (first, _) => (first, n)
-                                 | NONE => (n, n));
-           leaf)
-      | NONE => raise Fail ("internal error: proof-ir leaf was not constructed: " ^ program)
-  end
+  fun record_leaf_boundary count =
+    leaf_boundaries_ref := Binarymap.insert (!leaf_boundaries_ref, count, !leaf_applications_ref)
 
-fun leaf_boundary 0 = 0
-  | leaf_boundary count =
-      case Binarymap.peek (!leaf_boundaries_ref, count) of
-          SOME applications => applications
-        | NONE => raise Fail ("internal error: no leaf boundary for successful leaf " ^ Int.toString count)
+  fun leaf_key start_pos end_pos program =
+    String.concat [if HolbuildProbePoints.enabled () then "m:" else "u:",
+                   Int.toString start_pos, ":", Int.toString end_pos, ":", program]
 
-(* A failed-prefix resume restores the heap the failed run saved, after the
-   failed step ran, so a leaf there has the state of every application up to
-   the failure.  The resume point, after the count-th successful leaf, can
-   only keep leaves applied wholly before it.  This is the latest count no
-   leaf was applied on both sides of; the failed step and steps an edit
-   rewound count as after. *)
-fun leaf_rewind_count count =
-  let val boundary = leaf_boundary count
-  in
-    case List.find (fn (_, (first, last)) => first < boundary andalso last >= boundary)
-                   (Binarymap.listItems (!leaf_uses_ref)) of
-        NONE => count
-      | SOME (_, (first, _)) =>
-          let fun back k = if leaf_boundary k <= first then k else back (k - 1)
-          in leaf_rewind_count (back (count - 1)) end
-  end
+  fun built_leaf start_pos end_pos program =
+    let
+      val key = leaf_key start_pos end_pos program
+      val n = !leaf_applications_ref
+    in
+      case Binarymap.peek (!built_leaves_ref, key) of
+          SOME leaf =>
+            (leaf_applications_ref := n + 1;
+             leaf_uses_ref :=
+               Binarymap.insert (!leaf_uses_ref, key,
+                                 case Binarymap.peek (!leaf_uses_ref, key) of
+                                     SOME (first, _) => (first, n)
+                                   | NONE => (n, n));
+             leaf)
+        | NONE => raise Fail ("internal error: proof-ir leaf was not constructed: " ^ program)
+    end
 
-(* Leaves first applied at or after the resume point are constructed again. *)
-fun drop_leaves_from count =
-  let val boundary = leaf_boundary count
-  in
-    List.app (fn (key, (first, _)) =>
-                if first < boundary then ()
-                else (built_leaves_ref := #1 (Binarymap.remove (!built_leaves_ref, key));
-                      leaf_uses_ref := #1 (Binarymap.remove (!leaf_uses_ref, key))))
-             (Binarymap.listItems (!leaf_uses_ref))
-  end
+  fun leaf_boundary 0 = 0
+    | leaf_boundary count =
+        case Binarymap.peek (!leaf_boundaries_ref, count) of
+            SOME applications => applications
+          | NONE => raise Fail ("internal error: no leaf boundary for successful leaf " ^ Int.toString count)
+
+  (* A failed-prefix resume restores the heap the failed run saved, after the
+     failed step ran, so a leaf there has the state of every application up to
+     the failure.  The resume point, after the count-th successful leaf, can
+     only keep leaves applied wholly before it.  This is the latest count no
+     leaf was applied on both sides of; the failed step and steps an edit
+     rewound count as after. *)
+  fun leaf_rewind_count count =
+    let val boundary = leaf_boundary count
+    in
+      case List.find (fn (_, (first, last)) => first < boundary andalso last >= boundary)
+                     (Binarymap.listItems (!leaf_uses_ref)) of
+          NONE => count
+        | SOME (_, (first, _)) =>
+            let fun back k = if leaf_boundary k <= first then k else back (k - 1)
+            in leaf_rewind_count (back (count - 1)) end
+    end
+
+  (* Leaves first applied at or after the resume point are constructed again. *)
+  fun drop_leaves_from count =
+    let val boundary = leaf_boundary count
+    in
+      List.app (fn (key, (first, _)) =>
+                  if first < boundary then ()
+                  else (built_leaves_ref := #1 (Binarymap.remove (!built_leaves_ref, key));
+                        leaf_uses_ref := #1 (Binarymap.remove (!leaf_uses_ref, key))))
+               (Binarymap.listItems (!leaf_uses_ref))
+    end
+
+  fun restart keep_programs =
+    let val compiled = !compiled_leaves_ref
+    in reset (); if keep_programs then compiled_leaves_ref := compiled else () end
+
+  fun contains key = isSome (Binarymap.peek (!built_leaves_ref, key))
+
+  fun compile key compile =
+    case Binarymap.peek (!compiled_leaves_ref, key) of
+        SOME compiled => compiled
+      | NONE =>
+          let val compiled = compile ()
+          in compiled_leaves_ref := Binarymap.insert (!compiled_leaves_ref, key, compiled);
+             compiled
+          end
+
+  fun build key construct =
+    built_leaves_ref := Binarymap.insert (!built_leaves_ref, key, construct ())
+
+  fun keep leaf_keys compile_keys =
+    let
+      fun keep_only keys dict =
+        Binarymap.foldl (fn (key, _, kept) =>
+                           if isSome (Binarymap.peek (keys, key)) then kept
+                           else #1 (Binarymap.remove (kept, key)))
+                        dict dict
+    in
+      built_leaves_ref := keep_only leaf_keys (!built_leaves_ref);
+      leaf_uses_ref := keep_only leaf_keys (!leaf_uses_ref);
+      compiled_leaves_ref := keep_only compile_keys (!compiled_leaves_ref)
+    end
+end
 
 fun apply_focus_list_tactic kind relative label program make_list_tactic =
   let
@@ -2615,22 +3034,22 @@ fun apply_focus_list_tactic kind relative label program make_list_tactic =
       let
         val list_tactic = make_list_tactic ()
         val scoped_list_tactic =
-          case !branch_tail_count_ref of
+          case #focus (Attempt.current ()) of
               [] => list_tactic
             | _ => Tactical.SPLIT_LT generated_count (list_tactic, Tactical.ALL_LT)
       in
-        HolbuildTacticCompat.expand_listf (current_proof_context ()) scoped_list_tactic history
+        HolbuildTacticCompat.expand_listf (Prover.context ()) scoped_list_tactic history
       end
   in
     (if generated_count = 0 then
        (* Plain HOL applies a list tactic to an empty goal list too: ALLGOALS
           does nothing there, NTH_GOAL raises. *)
        (with_step_timeout kind relative label program (fn () =>
-          case HolbuildTacticCompat.run_list_tactic (current_proof_context ()) (make_list_tactic ()) [] of
+          case HolbuildTacticCompat.run_list_tactic (Prover.context ()) (make_list_tactic ()) [] of
               ([], validation) => ignore (validation [])
             | _ => raise Fail ("list tactic produced goals from no goals: " ^ label)) ();
         if total_count = 0 then ()
-        else append_history (HolbuildTacticCompat.expand_listf (current_proof_context ()) Tactical.ALL_LT))
+        else append_history (HolbuildTacticCompat.expand_listf (Prover.context ()) Tactical.ALL_LT))
      else
        append_history_with_timeout kind relative label program expand)
     handle e => report_step_failure_with_goals label input_goals e
@@ -2663,42 +3082,14 @@ fun split_by_lengths lengths xs =
     loop lengths xs
   end
 
-fun reverse_recorded_groups goals =
-  case !reverse_group_lengths_ref of
-      NONE => raise Fail "reverse_recorded_groups without recorded ALLGOALS groups"
-    | SOME lengths =>
-        let
-          val (goal_groups, remaining_goals) = split_by_lengths lengths goals
-          val _ = if null remaining_goals then () else raise Fail "reverse_recorded_groups saw unexpected extra goals"
-          val _ = reverse_group_lengths_ref := NONE
-          fun validate thms =
-            let
-              val (thm_groups, remaining_thms) = split_by_lengths lengths thms
-              val _ = if null remaining_thms then () else raise Fail "reverse_recorded_groups validation saw unexpected extra theorems"
-            in
-              List.concat (map rev thm_groups)
-            end
-        in
-          (List.concat (map rev goal_groups), validate)
-        end
-
 fun current_goal_total () = length (history_top_goals()) handle _ => 0
-
-fun push_branch_tail_count tail_count =
-  branch_tail_count_ref := tail_count :: !branch_tail_count_ref
-
-fun pop_branch_tail_count label =
-  case !branch_tail_count_ref of
-      [] => raise Fail ("focus close without active focus: " ^ label)
-    | _ :: rest => branch_tail_count_ref := rest
-
 
 (* The selector's tactic, built by construct_plan_leaves; NONE for SelectFirst. *)
 fun built_selector start_pos end_pos selector =
   case HolbuildProofIr.selector_program selector of
       NONE => NONE
     | SOME program =>
-        (case built_leaf start_pos end_pos program of
+        (case Leaves.built_leaf start_pos end_pos program of
              BuiltTactic tac => SOME (program, tac)
            | BuiltListTactic _ => raise Fail ("internal error: selector built as a list tactic: " ^ program))
 
@@ -2710,7 +3101,7 @@ fun matching_selector_count relative label selector goals =
     | SOME (matching, (program, tac)) =>
         with_step_timeout FailureOnly relative label program (fn () =>
         let
-          val probe = HolbuildTacticCompat.run_tactic (current_proof_context ()) tac
+          val probe = HolbuildTacticCompat.run_tactic (Prover.context ()) tac
           fun matches g = Option.isSome (Lib.total probe g)
         in
           case matching of
@@ -2735,17 +3126,17 @@ fun push_select_focus label start_pos end_pos selector =
         | (SOME (_, (_, tac)), SOME program) =>
             apply_focus_list_tactic TacticExecution relative label program (fn () => Tactical.SELECT_LT tac)
         | _ => ()
-  in push_branch_tail_count (tail_count + generated_count - selected_count); selected_count end
+  in Attempt.push_focus (tail_count + generated_count - selected_count); selected_count end
 
 fun push_first_focus label = push_select_focus label 0 0 HolbuildProofIr.SelectFirst
 
 fun focused_goal_count label = #generated_count (active_focus_snapshot label)
 
-fun close_focus label HolbuildProofIr.SelectKeep = pop_branch_tail_count label
+fun close_focus label HolbuildProofIr.SelectKeep = Attempt.pop_focus label
   | close_focus label HolbuildProofIr.SelectSolve =
       let val remaining = focused_goal_count label
       in
-        if remaining = 0 then pop_branch_tail_count label
+        if remaining = 0 then Attempt.pop_focus label
         else raise Fail ("selected goals were not solved: " ^ label)
       end
 
@@ -2786,11 +3177,11 @@ fun restore_focused_group_order label lengths =
 fun step proof_step =
   case proof_step of
       HolbuildProofIr.StepTactic {start_pos, end_pos, label, program} =>
-        (case built_leaf start_pos end_pos program of
+        (case Leaves.built_leaf start_pos end_pos program of
              BuiltTactic tactic => apply_tactic_step label program tactic
            | BuiltListTactic _ => raise Fail ("internal error: tactic step built as a list tactic: " ^ label))
     | HolbuildProofIr.StepList {start_pos, end_pos, label, program, ...} =>
-        (case built_leaf start_pos end_pos program of
+        (case Leaves.built_leaf start_pos end_pos program of
              BuiltListTactic list_tactic => apply_list_tactic_step label program list_tactic
            | BuiltTactic _ => raise Fail ("internal error: list step built as a tactic: " ^ label))
     | HolbuildProofIr.StepEach _ => raise Fail "internal error: StepEach is handled by structural runner"
@@ -2800,14 +3191,11 @@ fun step proof_step =
     | HolbuildProofIr.StepRepeat _ => raise Fail "internal error: StepRepeat is handled by structural runner"
     | HolbuildProofIr.StepTry _ => raise Fail "internal error: StepTry is handled by structural runner"
 
-fun inspection_matches wanted name =
-  case wanted of NONE => false | SOME selected => selected = name
-
 fun trace_enabled () =
-  !trace_active_ref orelse Option.getOpt(env_bool "HOLBUILD_PROOF_STEPS_TRACE", false)
+  Trace.active () orelse Option.getOpt(env_bool "HOLBUILD_PROOF_STEPS_TRACE", false)
 
 fun plan_enabled () =
-  !plan_active_ref orelse trace_enabled ()
+  Trace.plan_active () orelse trace_enabled ()
 
 fun current_goal_count () = length (history_top_goals()) handle _ => ~1
 
@@ -2831,67 +3219,28 @@ fun trace_plan theorem_name plan =
   else ()
 
 fun stop_after_plan_if_requested () =
-  if !plan_active_ref andalso not (!trace_active_ref) then
-    case !plan_only_marker_ref of
+  if Trace.plan_active () andalso not (Trace.active ()) then
+    case Settings.plan_only_marker () of
         NONE => ()
       | SOME path => (write_text_file path "holbuild-proof-ir-plan-ok\n";
                       OS.Process.exit OS.Process.success)
   else ()
 
 fun trace_before index proof_step =
-  trace_line ["holbuild proof-ir before theorem=", !trace_current_theorem_ref,
+  trace_line ["holbuild proof-ir before theorem=", Trace.theorem_name (),
               " step=", Int.toString index,
               " kind=", HolbuildProofIr.step_kind proof_step,
               " goals=", Int.toString (current_goal_count()),
               " label=", display_label (HolbuildProofIr.step_label proof_step), "\n"]
 
 fun trace_after status elapsed index proof_step =
-  trace_line ["holbuild proof-ir after theorem=", !trace_current_theorem_ref,
+  trace_line ["holbuild proof-ir after theorem=", Trace.theorem_name (),
               " step=", Int.toString index,
               " kind=", HolbuildProofIr.step_kind proof_step,
               " status=", status,
               " elapsed_ms=", fmt_ms elapsed,
               " goals=", Int.toString (current_goal_count()),
               " label=", display_label (HolbuildProofIr.step_label proof_step), "\n"]
-
-fun runtime_state_snapshot () =
-  {history = current_history(),
-   current_path = !current_path_ref,
-   successful_path = !successful_path_ref,
-   current_frames = !current_frames_ref,
-   successful_frames = !successful_frames_ref,
-   resume_frames = !resume_frames_ref,
-   successful_branch_tail_counts = !successful_branch_tail_counts_ref,
-   successful_count = !successful_step_count_ref,
-   successful_end = !successful_prefix_end_ref,
-   successful_leaf_snapshots = !successful_leaf_snapshots_ref,
-   events = !dynamic_events_ref,
-   resume_events = !resume_events_ref,
-   branch_tail_counts = !branch_tail_count_ref,
-   reverse_group_lengths = !reverse_group_lengths_ref,
-   history_step_count = !history_step_count_ref,
-   execution_count = !HolbuildProbePoints.execution_count}
-
-fun restore_runtime_state {history, current_path, successful_path, current_frames,
-                           successful_frames, resume_frames, successful_branch_tail_counts, successful_count,
-                           successful_end, successful_leaf_snapshots, events, resume_events, branch_tail_counts,
-                           reverse_group_lengths, history_step_count, execution_count} =
-  (HolbuildProbePoints.discard_executions_since execution_count;
-   set_history history;
-   current_path_ref := current_path;
-   successful_path_ref := successful_path;
-   current_frames_ref := current_frames;
-   successful_frames_ref := successful_frames;
-   resume_frames_ref := resume_frames;
-   successful_branch_tail_counts_ref := successful_branch_tail_counts;
-   successful_step_count_ref := successful_count;
-   successful_prefix_end_ref := successful_end;
-   successful_leaf_snapshots_ref := successful_leaf_snapshots;
-   dynamic_events_ref := events;
-   resume_events_ref := resume_events;
-   branch_tail_count_ref := branch_tail_counts;
-   reverse_group_lengths_ref := reverse_group_lengths;
-   history_step_count_ref := history_step_count)
 
 fun with_expected_failures_suppressed f =
   let val old = !suppress_expected_failure_diagnostics_ref
@@ -2913,7 +3262,7 @@ fun raise_body_timeout saved path proof_step e =
   (if !suppress_expected_failure_diagnostics_ref then ()
    else (let val failed = !failed_leaf_ref
          in
-           restore_runtime_state saved;
+           Attempt.restore saved;
            (case failed of
                 SOME step =>
                   probe_failed_step e "" (SOME (outer_state path proof_step)) step
@@ -2934,23 +3283,6 @@ fun raise_choice_failure path proof_step (e, diagnostic) =
      (case diagnostic of SOME emit => emit (if HolbuildProbePoints.enabled () then SOME (outer_state path proof_step) else NONE) | NONE => ());
    raise e)
 
-fun with_plan_position display_index kind label span f =
-  let
-    val old_failed_step_end = !failed_step_end_ref
-    val old_failed_step_span = !failed_step_span_ref
-    val old_failed_plan_position = !failed_plan_position_ref
-    val _ = failed_step_end_ref := SOME (#2 span)
-    val _ = failed_step_span_ref := SOME span
-    val _ = failed_plan_position_ref := SOME (display_index, kind, label)
-    fun restore () = (failed_step_end_ref := old_failed_step_end;
-                      failed_step_span_ref := old_failed_step_span;
-                      failed_plan_position_ref := old_failed_plan_position)
-    val value = f ()
-  in
-    restore ();
-    value
-  end
-
 fun run_maybe_traced_step index display_index proof_step =
   let
     fun run () = step proof_step
@@ -2968,7 +3300,7 @@ fun run_maybe_traced_step index display_index proof_step =
         end
       else run ()
   in
-    with_plan_position display_index (HolbuildProofIr.step_kind proof_step) (HolbuildProofIr.step_label proof_step)
+    Failure.with_position (display_index, HolbuildProofIr.step_kind proof_step, HolbuildProofIr.step_label proof_step)
       (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step) traced
   end
 
@@ -2984,52 +3316,38 @@ fun construct_plan_leaves display_index steps =
     val no_keys = Binarymap.mkDict String.compare : (string, unit) Binarymap.dict
     val leaf_keys = ref no_keys
     val compile_keys = ref no_keys
-    (* A hole applied while its leaf is built reports the leaf's position. *)
-    fun at_path path f =
-      let val old = !current_path_ref
-          val _ = current_path_ref := path
-      in (f () before current_path_ref := old) handle e => (current_path_ref := old; raise e) end
     fun construct (CompiledTactic make) = BuiltTactic (make ())
       | construct (CompiledListTactic make) = BuiltListTactic (make ())
     fun build path d proof_step start_pos end_pos label program kind compile =
       let
         fun reporting reported f =
           f () handle Interrupt => raise Interrupt | e => (probe_construction_failure (reported ()) path proof_step e; raise e)
-        val key = leaf_key start_pos end_pos program
+        val key = Leaves.leaf_key start_pos end_pos program
         val marked =
           if in_local_with_factory program then program
-          else HolbuildProbePoints.mark_program (!active_tactic_text_ref) start_pos end_pos program
+          else HolbuildProbePoints.mark_program (Declaration.tactic_text ()) start_pos end_pos program
         val compile_key = kind ^ ":" ^ marked
         val _ = leaf_keys := Binarymap.insert (!leaf_keys, key, ())
         val _ = compile_keys := Binarymap.insert (!compile_keys, compile_key, ())
       in
-        if Option.isSome (Binarymap.peek (!built_leaves_ref, key)) then ()
+        if Leaves.contains key then ()
         else
           let
-            val compiled =
-              case Binarymap.peek (!compiled_leaves_ref, compile_key) of
-                  SOME compiled => compiled
-                | NONE =>
-                    let
-                      (* Marked text the compiler rejects, where the leaf as
-                         written compiles, runs as written, without its holes. *)
-                      val compiled = reporting (fn () => NONE) (fn () =>
-                        if marked = program then compile label program
-                        else compile label marked handle Interrupt => raise Interrupt | _ => compile label program)
-                    in compiled_leaves_ref := Binarymap.insert (!compiled_leaves_ref, compile_key, compiled);
-                       compiled
-                    end
+            val compiled = Leaves.compile compile_key (fn () =>
+              (* Marked text the compiler rejects runs as written, without its holes. *)
+              reporting (fn () => NONE) (fn () =>
+                if marked = program then compile label program
+                else compile label marked handle Interrupt => raise Interrupt | _ => compile label program))
             val relative =
               case proof_step of
                   HolbuildProofIr.StepSelect {selector, ...} => selector_execution_span start_pos selector
                 | _ => NONE
           in
-            with_plan_position d (HolbuildProofIr.step_kind proof_step) label (start_pos, end_pos) (fn () =>
-              built_leaves_ref :=
-                Binarymap.insert (!built_leaves_ref, key,
-                                  (reporting (fn () => !HolbuildProbePoints.failed_execution)
-                                    (with_step_timeout FailureOnly relative label program
-                                      (fn () => at_path path (fn () => construct compiled))))))
+            Failure.with_position (d, HolbuildProofIr.step_kind proof_step, label) (start_pos, end_pos) (fn () =>
+              Leaves.build key (fn () =>
+                reporting (fn () => !HolbuildProbePoints.failed_execution)
+                  (with_step_timeout FailureOnly relative label program
+                    (fn () => Attempt.at_path path (fn () => construct compiled)))))
           end
       end
     fun tactic label program = CompiledTactic (compile_tactic label program)
@@ -3066,16 +3384,9 @@ fun construct_plan_leaves display_index steps =
             walk_headed_bodies path HolbuildProofIr.PathCase (d + 1) cases
         | HolbuildProofIr.StepChoice {alternatives, ...} =>
             walk_headed_bodies path HolbuildProofIr.PathAlternative (d + 1) alternatives
-    fun keep_only keys dict =
-      Binarymap.foldl (fn (key, _, kept) =>
-                         if Option.isSome (Binarymap.peek (keys, key)) then kept
-                         else #1 (Binarymap.remove (kept, key)))
-                      dict dict
   in
     walk_list [] 0 display_index steps;
-    built_leaves_ref := keep_only (!leaf_keys) (!built_leaves_ref);
-    leaf_uses_ref := keep_only (!leaf_keys) (!leaf_uses_ref);
-    compiled_leaves_ref := keep_only (!compile_keys) (!compiled_leaves_ref)
+    Leaves.keep (!leaf_keys) (!compile_keys)
   end
 
 fun run_built_steps resume_after_path display_index steps =
@@ -3093,12 +3404,11 @@ fun run_built_steps resume_after_path display_index steps =
       case resume_after_path of
           SOME target => if path_has_prefix path target then SOME (List.drop(target, length path)) else NONE
         | NONE => NONE
-    fun emit_event event = dynamic_events_ref := event :: !dynamic_events_ref
     fun replay_active () = not (!resume_reached_ref)
     fun require_replay_event expected =
-      case !resume_events_ref of
+      case Attempt.replay_events () of
           event :: rest =>
-            if event = expected then resume_events_ref := rest
+            if event = expected then Attempt.set_replay_events rest
             else raise Fail (String.concat ["proof-ir dynamic replay mismatch: expected ",
                                             dynamic_event_text expected,
                                             ", found ", dynamic_event_text event])
@@ -3115,53 +3425,40 @@ fun run_built_steps resume_after_path display_index steps =
           SOME target => path_has_prefix (event_path event) target
         | NONE => false
     fun record_or_replay_event event =
-      case !resume_events_ref of
+      case Attempt.replay_events () of
           expected :: _ =>
             if expected = event then require_replay_event event
             else if replay_active() then require_replay_event event
-            else (resume_events_ref := []; emit_event event)
-        | [] => if replay_active() then require_replay_event event else emit_event event
+            else (Attempt.set_replay_events []; Attempt.emit_event event)
+        | [] => if replay_active() then require_replay_event event else Attempt.emit_event event
     fun finish_resume_boundary () =
       (resume_reached_ref := true;
-       resume_events_ref := List.filter replay_event_is_resume_ancestor (!resume_events_ref))
-    fun push_structural_frame frame = current_frames_ref := frame :: !current_frames_ref
-    fun pop_structural_frame expected label =
-      case !current_frames_ref of
-          frame :: rest =>
-            if frame = expected then current_frames_ref := rest
-            else raise Fail ("proof-ir structural frame mismatch while closing " ^ label)
-        | [] => raise Fail ("proof-ir structural frame underflow while closing " ^ label)
+       Attempt.set_replay_events (List.filter replay_event_is_resume_ancestor (Attempt.replay_events ())))
     fun record_successful_leaf path proof_step =
       let
-        val count = !successful_step_count_ref + 1
+        val count = #count (Attempt.completed ()) + 1
         val prefix_end = HolbuildProofIr.step_end proof_step
+        val _ = Phases.add_hol_phase "holreplayedn" 1
+        val _ = Leaves.record_leaf_boundary count
+        val snapshot =
+          if Settings.checkpoint_enabled () then
+            let
+              val {focus, frames} = Attempt.current ()
+              val events = Attempt.events ()
+              val history_count = Attempt.history_count ()
+              (* Share the event list tail and hash the prefix only if saved. *)
+              fun snapshot () =
+                {count = count, prefix_end = prefix_end, path = path, focus = focus,
+                 frames = frames, events = events, history_count = history_count,
+                 sig_text = (HolbuildProofIr.step_kind proof_step, HolbuildProofIr.step_program proof_step),
+                 prefix_signature =
+                   Option.map HolbuildSha256.string_hex
+                     (HolbuildProofIr.canonical_dependency_prefix steps path)}
+            in SOME snapshot end
+          else NONE
       in
-        add_hol_phase "holreplayedn" 1;
-        successful_step_count_ref := count;
-        record_leaf_boundary count;
-        successful_prefix_end_ref := prefix_end;
-        successful_path_ref := path;
-        successful_frames_ref := !current_frames_ref;
-        successful_branch_tail_counts_ref := !branch_tail_count_ref;
-        Option.app (fn {observe, ...} => observe ()) (!termination_completion_ref);
-        if !checkpoint_enabled_ref then
-          let
-            val focus = !branch_tail_count_ref
-            val frames = !current_frames_ref
-            val events = !dynamic_events_ref
-            val history_count = !history_step_count_ref
-            (* Share the event list tail and hash the prefix only if saved. *)
-            fun snapshot () =
-              {count = count, prefix_end = prefix_end, path = path, focus = focus,
-               frames = frames, events = events, history_count = history_count,
-               sig_text = (HolbuildProofIr.step_kind proof_step, HolbuildProofIr.step_program proof_step),
-               prefix_signature =
-                 Option.map HolbuildSha256.string_hex
-                   (HolbuildProofIr.canonical_dependency_prefix steps path)}
-          in
-            successful_leaf_snapshots_ref := snapshot :: !successful_leaf_snapshots_ref
-          end
-        else ()
+        Attempt.record_leaf prefix_end path snapshot;
+        Option.app (fn {observe, ...} => observe ()) (Declaration.completion ())
       end
     fun run_list _ _ _ [] = ()
       | run_list d path i (proof_step :: rest) =
@@ -3176,12 +3473,12 @@ fun run_built_steps resume_after_path display_index steps =
         if before_resume_leaf path then (finish_resume_boundary(); d + HolbuildProofIr.display_line_count proof_step)
         else d + HolbuildProofIr.display_line_count proof_step
       else
-        let val n = !successful_step_count_ref
-            val old_path = !current_path_ref
-            val _ = current_path_ref := path
+        let val n = #count (Attempt.completed ())
+            val old_path = Attempt.path ()
+            val _ = Attempt.set_path path
             val _ = probe_hole_step proof_step
             val result = (run_maybe_traced_step n d proof_step; NONE) handle e => SOME e
-            val _ = current_path_ref := old_path
+            val _ = Attempt.set_path old_path
         in
           case result of
               SOME e => raise e
@@ -3198,8 +3495,8 @@ fun run_built_steps resume_after_path display_index steps =
           val selected_count = if entering_from_resume then 1
             else
               let
-                val old_path = !current_path_ref
-                val _ = current_path_ref := path
+                val old_path = Attempt.path ()
+                val _ = Attempt.set_path path
                 val _ = step_failure_reported_ref := false
                 val _ = if HolbuildProbePoints.measuring_executions () then HolbuildProbePoints.failed_execution := NONE else ()
                 val count =
@@ -3207,17 +3504,17 @@ fun run_built_steps resume_after_path display_index steps =
                     (HolbuildProofIr.step_end proof_step) selector
                   handle e => ((if !step_failure_reported_ref then ()
                                 else probe_structural_failure (!HolbuildProbePoints.failed_execution) "" path proof_step e);
-                               current_path_ref := old_path; raise e)
-              in current_path_ref := old_path; count end
+                               Attempt.set_path old_path; raise e)
+              in Attempt.set_path old_path; count end
           val _ =
             if HolbuildProbePoints.replaying () andalso not entering_from_resume andalso selected_count > 0
             then replay_step true path proof_step else ()
           val result = ((if selected_count = 0 then () else run_list (d + 1) (path @ [HolbuildProofIr.PathSelect]) 0 body); NONE) handle e => SOME e
         in
           case result of
-              SOME e => ((pop_branch_tail_count label handle _ => ()); raise e)
+              SOME e => ((Attempt.pop_focus label handle _ => ()); raise e)
             | NONE =>
-                (with_plan_position close_display "end" (case mode of HolbuildProofIr.SelectSolve => ">- solved" | _ => "end")
+                (Failure.with_position (close_display, "end", (case mode of HolbuildProofIr.SelectSolve => ">- solved" | _ => "end"))
                    (case mode of
                         HolbuildProofIr.SelectSolve => (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
                       | _ => (HolbuildProofIr.step_end proof_step, HolbuildProofIr.step_end proof_step))
@@ -3228,7 +3525,7 @@ fun run_built_steps resume_after_path display_index steps =
       skip_or_enter_structural d path proof_step (fn () =>
       let
         fun resume_each_frame () =
-          List.find (fn frame => case frame of EachFrame (p, _, _, _) => p = path | _ => false) (!resume_frames_ref)
+          List.find (fn frame => case frame of EachFrame (p, _, _, _) => p = path | _ => false) (Attempt.replay_frames ())
         val count = focused_goal_count "each"
         val resume_frame = if !resume_reached_ref then NONE else resume_each_frame()
         fun run_one_each iter remaining prior =
@@ -3236,17 +3533,17 @@ fun run_built_steps resume_after_path display_index steps =
             val frame = EachFrame (path, iter, remaining, prior)
             (* A resumed checkpoint already holds this frame and its focus. *)
             val entering_from_resume = not (!resume_reached_ref) andalso resume_frame = SOME frame
-            val _ = if entering_from_resume then () else push_structural_frame frame
+            val _ = if entering_from_resume then () else Attempt.push_frame frame
             val _ = if entering_from_resume then () else ignore (push_first_focus "each")
             val result = (run_list (d + 1) (path @ [HolbuildProofIr.PathEach iter]) 0 body; NONE) handle e => SOME e
           in
             case result of
-                SOME e => (pop_structural_frame frame "each";
-                           (pop_branch_tail_count "each" handle _ => ());
+                SOME e => (Attempt.pop_frame frame "each";
+                           (Attempt.pop_focus "each" handle _ => ());
                            raise e)
               | NONE =>
                   let val generated = focused_goal_count "each"
-                  in pop_structural_frame frame "each";
+                  in Attempt.pop_frame frame "each";
                      close_focus "each" HolbuildProofIr.SelectKeep;
                      reorder_focused_front_after "each" generated (remaining - 1);
                      generated
@@ -3262,7 +3559,7 @@ fun run_built_steps resume_after_path display_index steps =
       skip_or_enter_structural d path proof_step (fn () =>
       let
         fun resume_case_frame () =
-          List.find (fn frame => case frame of CaseFrame (p, _, _, _) => p = path | _ => false) (!resume_frames_ref)
+          List.find (fn frame => case frame of CaseFrame (p, _, _, _) => p = path | _ => false) (Attempt.replay_frames ())
         val count = focused_goal_count "cases"
         val case_count = length cases
         val resume_frame = if !resume_reached_ref then NONE else resume_case_frame()
@@ -3277,17 +3574,17 @@ fun run_built_steps resume_after_path display_index steps =
             val frame = CaseFrame (path, n, remaining, prior)
             (* A resumed checkpoint already holds this frame and its focus. *)
             val entering_from_resume = not (!resume_reached_ref) andalso resume_frame = SOME frame
-            val _ = if entering_from_resume then () else push_structural_frame frame
+            val _ = if entering_from_resume then () else Attempt.push_frame frame
             val _ = if entering_from_resume then () else ignore (push_first_focus label)
             val result = (run_list body_display (path @ [HolbuildProofIr.PathCase n]) 0 body; NONE) handle e => SOME e
           in
             case result of
-                SOME e => (pop_structural_frame frame label;
-                           (pop_branch_tail_count label handle _ => ());
+                SOME e => (Attempt.pop_frame frame label;
+                           (Attempt.pop_focus label handle _ => ());
                            raise e)
               | NONE =>
                   let val generated = focused_goal_count label
-                  in pop_structural_frame frame label;
+                  in Attempt.pop_frame frame label;
                      close_focus label HolbuildProofIr.SelectKeep;
                      reorder_focused_front_after label generated (remaining - 1);
                      generated
@@ -3322,7 +3619,7 @@ fun run_built_steps resume_after_path display_index steps =
                    SOME failure => raise_choice_failure path proof_step failure
                  | NONE => raise Fail ("choice has no alternatives: " ^ label))
           | attempt n alt_line (body :: rest) _ =
-              let val saved = runtime_state_snapshot()
+              let val saved = Attempt.snapshot()
                   val result = (with_expected_failures_suppressed (fn () => run_list (alt_line + 1) (path @ [HolbuildProofIr.PathAlternative n]) 0 body); NONE) handle e => SOME e
                   val diagnostic = !suppressed_failure_diagnostic_ref
               in
@@ -3333,7 +3630,7 @@ fun run_built_steps resume_after_path display_index steps =
                   | SOME (e as TacticTimeout _) => raise_body_timeout saved path proof_step e
                   | SOME (e as TacticInterrupted _) => raise_body_timeout saved path proof_step e
                   | SOME e =>
-                      (restore_runtime_state saved;
+                      (Attempt.restore saved;
                        attempt (n + 1) (alt_line + 1 + HolbuildProofIr.display_line_count_list body) rest (SOME (e, diagnostic)))
               end
       in
@@ -3359,7 +3656,7 @@ fun run_built_steps resume_after_path display_index steps =
       end)
     and run_try d path proof_step body =
       skip_or_enter_structural d path proof_step (fn () =>
-      let val saved = runtime_state_snapshot()
+      let val saved = Attempt.snapshot()
       in
         if not (!resume_reached_ref) andalso
            (case resume_child_after path of SOME (HolbuildProofIr.PathTry :: _) => true | _ => false) then
@@ -3372,7 +3669,7 @@ fun run_built_steps resume_after_path display_index steps =
                | SOME (e as TacticTimeout _) => raise_body_timeout saved path proof_step e
                | SOME (e as TacticInterrupted _) => raise_body_timeout saved path proof_step e
                | SOME _ =>
-                   (restore_runtime_state saved;
+                   (Attempt.restore saved;
                     discard_suppressed_failure_diagnostic ();
                     record_or_replay_event (HolbuildProofIr.TryEvent (path, false)))
           end;
@@ -3384,18 +3681,18 @@ fun run_built_steps resume_after_path display_index steps =
         val limit = repeat_iteration_limit()
         val span = (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
         fun guard_failure () =
-          with_plan_position d "repeat" (HolbuildProofIr.step_label proof_step) span
+          Failure.with_position (d, "repeat", HolbuildProofIr.step_label proof_step) span
             (fn () => let val e = Fail (repeat_iteration_guard_message limit)
                       in probe_structural_failure NONE "after-failure" path proof_step e; raise e end)
         fun loop iter =
           if iter >= limit then guard_failure()
-          else let val saved = runtime_state_snapshot()
+          else let val saved = Attempt.snapshot()
                    val result = (with_expected_failures_suppressed (fn () => run_list (d + 1) (path @ [HolbuildProofIr.PathRepeat iter]) 0 body); NONE) handle e => SOME e
                in case result of
                       SOME (e as TacticTimeout _) => raise_body_timeout saved path proof_step e
                     | SOME (e as TacticInterrupted _) => raise_body_timeout saved path proof_step e
                     | SOME _ =>
-                        (restore_runtime_state saved;
+                        (Attempt.restore saved;
                          discard_suppressed_failure_diagnostic ();
                          record_or_replay_event (HolbuildProofIr.RepeatStopEvent (path, iter)))
                     | NONE =>
@@ -3420,7 +3717,7 @@ fun run_built_steps resume_after_path display_index steps =
         (case proof_step of HolbuildProofIr.StepSelect _ => () | _ => replay_step false path proof_step)
       else ()
     and run_one d path proof_step =
-      with_plan_position d (HolbuildProofIr.step_kind proof_step) (HolbuildProofIr.step_label proof_step)
+      Failure.with_position (d, HolbuildProofIr.step_kind proof_step, HolbuildProofIr.step_label proof_step)
         (HolbuildProofIr.step_start proof_step, HolbuildProofIr.step_end proof_step)
         (fn () =>
           (replay_before path proof_step;
@@ -3444,12 +3741,7 @@ fun run_built_steps resume_after_path display_index steps =
    keeps the compiled programs its heap holds. *)
 fun run_structural_steps_with_resume resume_after_path display_index steps =
   ((case resume_after_path of
-        NONE =>
-          let val compiled = !compiled_leaves_ref
-          in
-            reset_built_leaves ();
-            if !failed_prefix_resume_active_ref then compiled_leaves_ref := compiled else ()
-          end
+        NONE => Leaves.restart (Resumed.active ())
       | SOME _ => ());
    timed_hol_phase "holleaves" (fn () => construct_plan_leaves display_index steps);
    timed_hol_phase "holtactics" (fn () => run_built_steps resume_after_path display_index steps))
@@ -3460,22 +3752,9 @@ fun run_steps_from_path path display_index steps = run_structural_steps_with_res
 
 fun run_steps steps =
   (clear_saved_prefix ();
-   successful_step_count_ref := 0;
-   successful_prefix_end_ref := 0;
-   current_path_ref := [];
-   successful_path_ref := [];
-   current_frames_ref := [];
-   successful_frames_ref := [];
-   resume_frames_ref := [];
-   successful_branch_tail_counts_ref := [];
-   successful_leaf_snapshots_ref := [];
-   dynamic_events_ref := [];
-   resume_events_ref := [];
+   Attempt.start ();
    suppress_expected_failure_diagnostics_ref := false;
    suppressed_failure_diagnostic_ref := NONE;
-   history_step_count_ref := 0;
-   branch_tail_count_ref := [];
-   reverse_group_lengths_ref := NONE;
    run_structural_steps 0 steps)
 
 (* Runs a proof's steps and returns its theorem.  The leaves stay built until
@@ -3511,11 +3790,7 @@ fun admit_scan_failure name goal e =
               scan_report := NONE;
               scan_failure_at := NONE;
               scan_probe_interrupted := false;
-              failed_goal_state_printed_ref := false;
-              failed_step_end_ref := NONE;
-              failed_step_span_ref := NONE;
-              failed_plan_position_ref := NONE;
-              failed_point_emitted_ref := false;
+              Failure.reset ();
               step_failure_reported_ref := false;
               scan_assumptions := name :: !scan_assumptions;
               Thm.mk_oracle_thm "holbuild_diagnostic_admit" g
@@ -3528,108 +3803,59 @@ fun finish_proof name goal plan run top =
     val th =
       (run ()
        handle e =>
-         if !failed_goal_state_printed_ref then raise e
+         if Failure.printed () then raise e
          else report_finish_failure name plan e;
        top () handle e => report_finish_failure name plan e)
       handle e => admit_scan_failure name goal e
   in
-    reset_built_leaves ();
+    Leaves.reset ();
     clear_saved_prefix ();
-    successful_leaf_snapshots_ref := [];
-    dynamic_events_ref := [];
-    successful_frames_ref := [];
-    resume_frames_ref := [];
-    resume_events_ref := [];
+    Attempt.finish ();
     th
   end
-  handle e => (reset_built_leaves (); HolbuildProbePoints.abort_declaration ();
+  handle e => (Leaves.reset (); HolbuildProbePoints.abort_declaration ();
                (case e of Interrupt => () | _ => HolbuildProbePoints.replay_proof_failed name);
                raise e)
 
-datatype 'a traced_result = TraceOk of 'a | TraceError of exn
 
 fun backup_n 0 = ()
-  | backup_n n =
-      (set_history (History.undo (current_history()));
-       history_step_count_ref := !history_step_count_ref - 1;
-       backup_n (n - 1))
+  | backup_n n = (Attempt.undo_history (); backup_n (n - 1))
 
-fun drop_all () = clear_history ()
+val drop_all = Attempt.clear_history
 
 fun atomic_prove label g tac =
   with_step_timeout TacticExecution NONE label ""
-    (fn () => HolbuildTacticCompat.tac_proof (current_proof_context ()) (g, tac)) ()
+    (fn () => HolbuildTacticCompat.tac_proof (Prover.context ()) (g, tac)) ()
   handle e => (init_history Lib.I g 15; report_step_failure label e
                handle failure => admit_scan_failure label (SOME g) failure)
 
-fun with_theorem_trace name f =
-  let
-    val old_active = !trace_active_ref
-    val old_plan_active = !plan_active_ref
-    val old_name = !trace_current_theorem_ref
-    val _ = plan_active_ref := (inspection_matches (!plan_theorem_ref) name orelse !trace_all_ref)
-    val _ = trace_active_ref := !trace_all_ref
-    val _ = trace_current_theorem_ref := name
-    val result = TraceOk (f ()) handle e => TraceError e
-    val _ = trace_active_ref := old_active
-    val _ = plan_active_ref := old_plan_active
-    val _ = trace_current_theorem_ref := old_name
-  in
-    case result of TraceOk value => value | TraceError e => raise e
-  end
-
-fun with_proof_ir_execution ctxt f =
-  let
-    val old_proving = !proving_with_proof_ir_ref
-    val old_context = !proof_context_ref
-    val _ = proving_with_proof_ir_ref := true
-    val _ = proof_context_ref := SOME ctxt
-    val result = TraceOk (f ()) handle e => TraceError e
-    val _ = proving_with_proof_ir_ref := old_proving
-    val _ = proof_context_ref := old_context
-  in
-    case result of TraceOk value => value | TraceError e => raise e
-  end
-
-fun with_proof_factories factories f =
-  let
-    val old = !proof_factories_ref
-    val _ = proof_factories_ref := factories
-    val result = TraceOk (f ()) handle e => TraceError e
-    val _ = proof_factories_ref := old
-  in
-    case result of TraceOk value => value | TraceError e => raise e
-  end
-
 fun proof_ir_prove name g original_tac tactic_text =
   let
-    val _ = active_tactic_text_ref := tactic_text
-    val plan = case !active_plan_ref of SOME p => p | NONE => raise Fail "internal error: proof-IR plan is not installed"
+    val _ = Declaration.set_tactic_text tactic_text
+    val plan = case Declaration.plan () of SOME p => p | NONE => raise Fail "internal error: proof-IR plan is not installed"
     val _ = trace_plan name plan
     val _ = stop_after_plan_if_requested ()
     fun run factories ctxt goal =
-      with_proof_factories factories (fn () =>
-        with_proof_ir_execution ctxt (fn () =>
+      Prover.with_factories factories (fn () =>
+        Prover.with_execution ctxt (fn () =>
           (init_history Lib.I goal (HolbuildProofIr.display_step_count plan + 1);
            finish_proof name (SOME goal) plan (fn () => run_steps plan) (fn () => history_top_thm goal))))
     (* HOL's supplied tactic owns the native modifier and its lexical scope.
        The injected entry consumes this hook before running any nested proof. *)
-    val _ = plan_runner_ref := SOME run
-    val th = HolbuildTacticCompat.tac_proof (current_proof_context ()) (g, original_tac)
-             handle e => (plan_runner_ref := NONE; raise e)
-    val _ = plan_runner_ref := NONE
+    val th = Prover.with_runner run
+      (fn () => HolbuildTacticCompat.tac_proof (Prover.context ()) (g, original_tac))
     val _ = drop_all ()
   in
     th
   end
 
 fun complete_termination mode th =
-  case !termination_completion_ref of
+  case Declaration.completion () of
       SOME {finish, ...} => finish mode th
     | NONE => raise Fail "termination checkpoint cannot complete in native scope"
 
 fun termination_finalizer th =
-  case !termination_repl_bind_ref of
+  case Declaration.repl_binding () of
       NONE => th
     | SOME bind =>
         let val equations = complete_termination {interactive = true} th
@@ -3644,23 +3870,21 @@ fun termination_tactic name start tactic_text plan original_tac factories checkp
     val depth = length (PolyML.SaveState.showHierarchy())
     val (path, ok) =
       case checkpoint of
-          SOME (path, ok, prepare) => (termination_completion_ref := SOME (prepare ()); (path, ok))
+          SOME (path, ok, prepare) => (Declaration.set_completion (SOME (prepare ())); (path, ok))
         | NONE => ("", "")
-    val _ = theorem_epoch_ref := !theory_epoch_ref
-    val _ = theorem_info_ref := SOME ("termination", name, tactic_text, "", "", path, ok, [], depth, start)
+    val _ = Declaration.set_epoch (!theory_epoch_ref)
+    val _ = Declaration.set {kind = "termination", name = name, start = start, tactic_text = tactic_text,
+      context_path = "", context_ok = "", failed_prefix_path = path, failed_prefix_ok = ok,
+      attrs = [], depth = depth}
     fun clear () =
-      (theorem_info_ref := NONE;
-       active_plan_ref := NONE;
-       termination_completion_ref := NONE)
-    val _ = failed_step_end_ref := NONE
-    val _ = failed_step_span_ref := NONE
-    val _ = failed_plan_position_ref := NONE
-    val _ = failed_goal_state_printed_ref := false
-    val _ = failed_point_emitted_ref := false
+      (Declaration.proved ();
+       Declaration.set_plan NONE;
+       Declaration.set_completion NONE)
+    val _ = Failure.reset ()
     fun execute () =
       let
-        val _ = active_tactic_text_ref := tactic_text
-        val _ = active_plan_ref := SOME plan
+        val _ = Declaration.set_tactic_text tactic_text
+        val _ = Declaration.set_plan (SOME plan)
         val _ = trace_plan name plan
         val _ = stop_after_plan_if_requested ()
         val _ = init_history termination_finalizer g (HolbuildProofIr.display_step_count plan + 1)
@@ -3671,8 +3895,8 @@ fun termination_tactic name start tactic_text plan original_tac factories checkp
         ([], fn [] => th | _ => raise Fail "termination tactic validation received theorems")
       end
   in
-    with_proof_factories factories (fn () =>
-      with_proof_ir_execution ctxt (fn () => with_theorem_trace name execute))
+    Prover.with_factories factories (fn () =>
+      Prover.with_execution ctxt (fn () => Trace.during name execute))
     handle e => (clear (); raise e)
   end)
 
@@ -3917,7 +4141,7 @@ fun resumable_failed_prefix_metadata plan metadata =
     end
 
 fun rewind_past_shared_leaves plan metadata =
-  let val count = leaf_rewind_count (#step_count metadata)
+  let val count = Leaves.leaf_rewind_count (#step_count metadata)
   in
     if count = #step_count metadata then metadata
     else
@@ -3930,38 +4154,33 @@ fun rewind_past_shared_leaves plan metadata =
 
 fun resume_failed_prefix kind name start metadata_text tactic_text failed_prefix_path failed_prefix_ok =
   let
-    val _ = theorem_epoch_ref := !theory_epoch_ref
-    val old_resume_active = !failed_prefix_resume_active_ref
-    val old_resumed_step_count = !failed_prefix_resumed_step_count_ref
-    fun restore_resume_flag () =
-      (failed_prefix_resume_active_ref := old_resume_active;
-       failed_prefix_resumed_step_count_ref := old_resumed_step_count)
-    val _ = failed_prefix_resume_active_ref := true
-    val result =
-      with_proof_ir_execution (current_proof_context ()) (fn () =>
+    val _ = Declaration.set_epoch (!theory_epoch_ref)
+  in
+    Resumed.during (fn () =>
+      Prover.with_execution (Prover.context ()) (fn () =>
        (restore_failed_prefix_checkpoint_info (kind, name, start, tactic_text, failed_prefix_path, failed_prefix_ok);
-        with_theorem_trace name (fn () =>
+        Trace.during name (fn () =>
         let
-          val _ = active_tactic_text_ref := tactic_text
-          val plan = case !active_plan_ref of SOME p => p | NONE => raise Fail "internal error: proof-IR plan is not installed"
+          val _ = Declaration.set_tactic_text tactic_text
+          val plan = case Declaration.plan () of SOME p => p | NONE => raise Fail "internal error: proof-IR plan is not installed"
           val metadata = saved_failed_prefix_metadata metadata_text
-          val _ = ensure_history_limit (Int.max(HolbuildProofIr.display_step_count plan + 1,
+          val _ = Attempt.set_history_limit (Int.max(HolbuildProofIr.display_step_count plan + 1,
                                                   #history_count metadata + 1))
           val _ =
-            if !history_step_count_ref = #history_count metadata then ()
+            if Attempt.history_count () = #history_count metadata then ()
             else raise Fail (String.concat ["failed-prefix checkpoint history does not match metadata: heap=",
-                                            Int.toString (!history_step_count_ref),
+                                            Int.toString (Attempt.history_count ()),
                                             " metadata=", Int.toString (#history_count metadata)])
           val resume_metadata =
             timed_hol_phase "holsalvage" (fn () =>
               rewind_past_shared_leaves plan (resumable_failed_prefix_metadata plan metadata))
-          val _ = add_hol_phase "holrewoundn" (LargeInt.fromInt (#step_count metadata - #step_count resume_metadata))
+          val _ = Phases.add_hol_phase "holrewoundn" (LargeInt.fromInt (#step_count metadata - #step_count resume_metadata))
           val backup_count = #history_count metadata - #history_count resume_metadata
           val _ =
             if backup_count >= 0 then ()
             else raise Fail "invalid proof-ir failed-prefix metadata: salvage history exceeds checkpoint history"
           val _ = timed_hol_phase "holrewind" (fn () =>
-            (drop_leaves_from (#step_count resume_metadata);
+            (Leaves.drop_leaves_from (#step_count resume_metadata);
              backup_n backup_count
              handle History.CANT_BACKUP_ANYMORE =>
                raise Fail (String.concat ["failed-prefix checkpoint cannot rewind ",
@@ -3971,28 +4190,19 @@ fun resume_failed_prefix kind name start metadata_text tactic_text failed_prefix
           val _ = trace_plan name plan
           val _ = stop_after_plan_if_requested ()
           val metadata = resume_metadata
-          val _ = failed_prefix_resumed_step_count_ref := SOME (#step_count metadata)
+          val _ = Resumed.set_step_count (#step_count metadata)
           val resume_display =
             if #step_count metadata = 0 andalso #path metadata = [] then 0
             else case path_display_index plan (#path metadata) of
                      SOME d => d
                    | NONE => raise Fail "failed-prefix proof path is not present in current proof-ir plan"
-          val _ = successful_step_count_ref := #step_count metadata
-          val _ = successful_prefix_end_ref := #prefix_end metadata
-          val _ = successful_path_ref := #path metadata
-          val _ = successful_frames_ref := #frames metadata
-          val _ = current_frames_ref := #frames metadata
-          val _ = resume_frames_ref := #frames metadata
-          (* Metadata lists leaves oldest first; the ref holds them newest first. *)
-          val _ = successful_leaf_snapshots_ref :=
-            (if !checkpoint_enabled_ref then
-               rev (map (fn leaf => fn () => leaf)
-                        (take_at_most (#step_count metadata) (#leaves metadata)))
-             else [])
-          val _ = branch_tail_count_ref := #focus metadata
-          val _ = successful_branch_tail_counts_ref := #focus metadata
-          val _ = dynamic_events_ref := #events metadata
-          val _ = resume_events_ref := rev (#events metadata)
+          (* Metadata lists leaves oldest first; the attempt holds them newest first. *)
+          val leaves =
+            if Settings.checkpoint_enabled () then
+              rev (map (fn leaf => fn () => leaf)
+                       (take_at_most (#step_count metadata) (#leaves metadata)))
+            else []
+          val _ = Attempt.resume metadata leaves
           val th =
             finish_proof name
               (if kind = "termination" then NONE else SOME (project_history goalStack.initial_goal)) plan
@@ -4001,12 +4211,8 @@ fun resume_failed_prefix kind name start metadata_text tactic_text failed_prefix
                  else run_steps_from_path (#path metadata) 0 plan)
               (fn () => history_top_thm (project_history goalStack.initial_goal))
           val _ = drop_all()
-          val _ = theorem_info_ref := NONE
-        in th end)))
-      handle e => (restore_resume_flag (); raise e)
-    val _ = restore_resume_flag ()
-  in
-    result
+          val _ = Declaration.proved ()
+        in th end))))
   end
 
 (* The gap since the last part is the theorem's declaration (holreplay).
@@ -4018,7 +4224,7 @@ fun finish_saved_prefix metadata kind name start tactic_text failed_prefix_path 
      let
        val th = resume_failed_prefix kind name start (metadata ()) tactic_text failed_prefix_path failed_prefix_ok
      in
-       if kind = "termination" then complete_termination {interactive = false} th before (termination_completion_ref := NONE)
+       if kind = "termination" then complete_termination {interactive = false} th before (Declaration.set_completion NONE)
        else (complete_scan_proof kind name start false th; th)
      end))
 
@@ -4047,7 +4253,7 @@ fun finish_failed_point kind name start tactic_text failed_prefix_path failed_pr
     finish_saved_prefix metadata kind name start tactic_text failed_prefix_path failed_prefix_ok
   end
 
-fun prove_outer_theorem ctxt (g, tac) (kind, name, tactic_text, _, _, _, _, _, _, start) =
+fun prove_outer_theorem ctxt (g, tac) ({kind, name, tactic_text, start, ...} : declaration) =
   let
     fun prove () =
       let val th = if tactic_text = "" then atomic_prove name g tac else proof_ir_prove name g tac tactic_text
@@ -4059,12 +4265,12 @@ fun prove_outer_theorem ctxt (g, tac) (kind, name, tactic_text, _, _, _, _, _, _
                        TextIO.print ("holbuild scan skipped proof: " ^ name ^ "\n"); th)
          | NONE => prove ())
     val th =
-      with_proof_ir_execution ctxt (fn () =>
-        with_theorem_trace name (fn () =>
+      Prover.with_execution ctxt (fn () =>
+        Trace.during name (fn () =>
           if HolbuildProbePoints.skips_proofs () then replay_placeholder g
           else if isSome (!scan_config) then prove_in_scan ()
           else prove ()))
-    val _ = theorem_info_ref := NONE
+    val _ = Declaration.proved ()
   in
     th
   end
@@ -4074,73 +4280,48 @@ fun prove_outer_theorem ctxt (g, tac) (kind, name, tactic_text, _, _, _, _, _, _
      raise e)
 
 fun proof_ir_prover ctxt (g, tac) =
-  if !proving_with_proof_ir_ref then
+  if Prover.proving () then
     HolbuildTacticCompat.tac_proof ctxt (g, tac)
   else
-    case !theorem_info_ref of
+    case Declaration.current () of
         NONE => HolbuildTacticCompat.tac_proof ctxt (g, tac)
       | SOME info =>
           prove_outer_theorem ctxt (g, tac) info
           handle e =>
-            (proving_with_proof_ir_ref := false;
-             theorem_info_ref := NONE;
-             context_info_ref := NONE;
+            (Prover.leave ();
+             Declaration.forget ();
              drop_all();
              raise e)
 
-fun install ({checkpoint_enabled, context_checkpoints, share_failed_prefix, checkpoint_seconds, tactic_timeout, heavy_tactic_timeout, timeout_marker, termination_repl, plan_theorem, goal_differences, trace_all, plan_only_marker} : config) =
+fun install (config : config) =
   (General.ignore (Listener.remove_listener Theory.delta_hook "HolbuildProofRuntime.theory_epoch");
    Theory.register_hook ("HolbuildProofRuntime.theory_epoch",
                          fn _ => theory_epoch_ref := Int.+ (!theory_epoch_ref, 1));
    reset_scan ();
    install_goal_printer_flags ();
-   hol_phases_ref := [("holloadend", Time.toMilliseconds (Time.now ()))];
-   hol_phase_nested_ms_ref := 0;
-   hol_part_end_ref := Time.toMilliseconds (Time.now ());
-   hol_part_depth_ref := 0;
-   hol_active_phases_ref := [];
-   hol_failure_ready_ref := false;
+   Phases.start ();
    edit_failure_open := true;
    OS.Process.atExit (fn () =>
      (HolbuildProbePoints.finish_declarations ();
-      if !hol_failure_ready_ref andalso
+      if Phases.failure_ready () andalso
         (case OS.Process.getEnv "HOLBUILD_EARLY_FAILURE" of
              SOME path => failure_marker_exists (path ^ ".reported")
            | NONE => false)
       then () else print_hol_phases false));
-   checkpoint_enabled_ref := checkpoint_enabled;
-   context_checkpoints_ref := context_checkpoints;
-   tactic_timeout_ref := tactic_timeout;
-   heavy_tactic_timeout_ref := heavy_tactic_timeout;
-   tactic_timeout_marker_ref := timeout_marker;
-   HolbuildProbePoints.load (Option.map OS.Path.dir timeout_marker);
-   share_failed_prefix_ref := (share_failed_prefix orelse isSome (HolbuildProbePoints.standalone_failed_prefix_depth ()));
+   HolbuildProbePoints.load (Option.map OS.Path.dir (#timeout_marker config));
+   Settings.install config;
    HolbuildProbePoints.execution_count := 0;
    HolbuildProbePoints.failed_execution := NONE;
    HolbuildProbePoints.hole_hook := probe_nested_hole;
-   termination_repl_ref := termination_repl;
-   plan_theorem_ref := plan_theorem;
-   goal_differences_ref := goal_differences;
-   trace_all_ref := trace_all;
-   plan_only_marker_ref := plan_only_marker;
-   plan_active_ref := false;
-   trace_active_ref := false;
-   theorem_info_ref := NONE;
-   plan_runner_ref := NONE;
-   proof_factories_ref := NONE;
-   context_info_ref := NONE;
-   failed_step_end_ref := NONE;
-   failed_step_span_ref := NONE;
-   failed_plan_position_ref := NONE;
-   failed_goal_state_printed_ref := false;
-   failed_point_emitted_ref := false;
+   Trace.reset ();
+   Declaration.forget ();
+   Prover.reset ();
+   Failure.reset ();
    suppressed_failure_diagnostic_ref := NONE;
-   failed_prefix_resume_active_ref := false;
-   failed_prefix_resumed_step_count_ref := NONE;
-   proving_with_proof_ir_ref := false;
-   HolbuildCheckpointSaveRuntime.reset_context_checkpoint_gate checkpoint_seconds;
+   Resumed.reset ();
+   HolbuildCheckpointSaveRuntime.reset_context_checkpoint_gate (#checkpoint_seconds config);
    HolbuildTacticCompat.install_prover proof_ir_prover;
-   case tactic_timeout of
+   case #tactic_timeout config of
        NONE => ()
      | SOME seconds => HolbuildBoundedOutput.text (TextIO.stdErr,
          "holbuild slow-proof-steps v1 coverage=executed limit_ms=" ^ fmt_ms seconds ^ "\n"))
