@@ -148,8 +148,9 @@ and `.sig` are in different directories, and the modules that a built theory gen
 
 A node with `pipeline` may be [pipelined](proofs.md#pipelined-builds) by whoever runs the
 plan. `target` marks the theories you named, or if you named none, the manifest's roots
-or else every theory of the project. In that last case a target can have both. Run it
-as usual to save its checkpoints, or with `--failed-prefix-only` to pipeline it.
+or else every theory of the project. In that last case a target can have both, unless the
+plan scans for failures. Run it as usual to save its checkpoints, or with
+`--failed-prefix-only` to pipeline it.
 
 A node's `descriptor` is what `run-theory --descriptor` takes. To write it to a file,
 go through its rows:

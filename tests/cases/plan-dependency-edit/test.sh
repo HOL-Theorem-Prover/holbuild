@@ -211,14 +211,16 @@ def parents():
 
 def pipelined_targets():
     """Which theories may be pipelined goes by what the command or the manifest names."""
-    for name, files, targets, named in (("unnamed", {"holproject.toml": manifest}, (), set()),
-                                        ("roots", {}, (), {"TopTheory", "SideTheory"}),
-                                        ("target", {"holproject.toml": manifest}, ("TopTheory",), {"TopTheory"})):
-        p = Project("pipelined-" + name, files, targets, flags=()).start()
+    for name, files, targets, named, flags in (
+            ("unnamed", {"holproject.toml": manifest}, (), set(), ()),
+            ("scan", {"holproject.toml": manifest}, (), set(), ("--scan-failures", "5")),
+            ("roots", {}, (), {"TopTheory", "SideTheory"}, ()),
+            ("target", {"holproject.toml": manifest}, ("TopTheory",), {"TopTheory"}, ())):
+        p = Project("pipelined-" + name, files, targets, flags=flags).start()
         p.same({TOP: script("Top", ["Middle", "Left"])})
         rows = {row["id"]: row for row in p.plan["nodes"]}
         for theory in ("LeftTheory", "MiddleTheory", "TopTheory"):
-            assert rows[theory]["pipeline"] == (theory not in named), (name, theory)
+            assert rows[theory]["pipeline"] == (theory not in named and not flags), (name, theory)
             assert rows[theory]["target"] == (not named or theory in named), (name, theory)
 
 
