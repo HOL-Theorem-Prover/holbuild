@@ -53,6 +53,34 @@ spec_b=$(action_field "$tmpdir/batch.txt" marked:BTheory 4)
 [[ -n "$spec_a" && -n "$spec_b" ]] || { cat "$tmpdir/batch.txt" >&2; exit 1; }
 
 worker() { run_exec_action_in_worker_dir "$@"; }
+
+# These cases exercise contexts and dependency heaps shared across revisions.
+# Force the ordinary stage before the child starts so its saved state is unscoped.
+run_unscoped_action() {
+  local name=$1 cache=$2 spec=$3 cwd=$4 script=$5
+  shift 5
+  local pause=$tmpdir/$name-source-pause
+  local stage
+  local -a stages=()
+  mkdir "$pause"
+  (cd "$cwd" && HOLBUILD_TEST_CALL_SOURCE_STAGE_PAUSE=$pause exec_action_worker "$name" "$cache" "$spec" "$@") &
+  publish_pid=$!
+  if ! wait_for_exec_action_marker "$pause/reached" "$publish_pid"; then
+    cat "$tmpdir/$name.log" >&2
+    exit 1
+  fi
+  for stage in "$cache/checkpoint-store"/probe-source-*/.holbuild/stage/action; do
+    if [[ -d $stage && ! -f $stage/../../../source-ready ]]; then stages+=("$stage"); fi
+  done
+  [[ ${#stages[@]} == 1 ]]
+  mkdir "${stages[0]}/$script"
+  touch "$pause/release"
+  worker_status=0
+  wait "$publish_pid" || worker_status=$?
+  publish_pid=""
+  require_grep 'could not stage a reusable call source:' "$tmpdir/$name.log"
+}
+
 log_of() { cat "$tmpdir/remote/cas/$(result_log_hash "$tmpdir/$1.result")"; }
 block_of() { log_of "$1" | awk '/^holbuild probe-points:$/ {b = 1; buf = ""; next} /^holbuild probe-points-end$/ {if (b) last = buf; b = 0; next} b {buf = buf $0 "\n"} END {printf "%s", last}'; }
 point_generation() {
@@ -741,7 +769,7 @@ Proof
 QED
 SML
 spec_failure=$(edit_spec edit-fail)
-run_exec_action_worker edit-fail "$cache" "$spec_failure" "$cwd" --checkout kept
+run_unscoped_action edit-fail "$cache" "$spec_failure" "$cwd" src/AScript.sml --checkout kept
 expect_exec_action edit-fail 1 "status=failed" "failure=proof"
 [[ $(exec_action_phase_ms edit-fail checkpointsaves) == 5 ]]
 cp "$source_file" "$tmpdir/failed.sml"
@@ -766,7 +794,7 @@ link_hol_toolchain_cache "$continuation_cache"
 cp -al "$cache/checkpoint-store" "$continuation_cache/"
 check_record failed edit-fail "$continuation_cache"
 require_grep "^source=$(sha256sum "$tmpdir/failed.sml" | cut -d' ' -f1)$" "$index"
-run_exec_action_worker edit-pass "$cache" "$spec_pass" "$cwd" --checkout kept
+run_unscoped_action edit-pass "$cache" "$spec_pass" "$cwd" src/AScript.sml --checkout kept
 expect_exec_action edit-pass 0 "status=built"
 cmp "$tmpdir/failed.gen" "$cache/checkpoint-store/$failed_point"
 require_grep "^source=$(sha256sum "$source_file" | cut -d' ' -f1)$" "$index"
@@ -873,8 +901,11 @@ dependent_spec() {
 spec_d=$(dependent_spec)
 run_exec_action_worker parent "$cache" "$spec_p" "$cwd"
 expect_exec_action parent 0 "status=built"
+run_unscoped_action dependent-preload "$cache" "$spec_d" "$cwd" src/DScript.sml --checkout parent-check
+expect_exec_action dependent-preload 0 "status=built"
 run_exec_action_worker dependent "$cache" "$spec_d" "$cwd" --checkout parent-check
 expect_exec_action dependent 0 "status=built"
+[[ $(exec_action_phase_ms dependent resdepsn) == 1 ]]
 CHECKED_REMOTE=$remote_url CHECKED_DEPENDENT_SPEC=$spec_d check_record parent-check dependent
 
 # Give the reused generation a stale captured parent as if another worker
@@ -888,6 +919,7 @@ sed -i "s/^parent P .*/parent P $(printf '%040d' 0)/" "$dependent_generation"
 cp "$dependent_generation" "$tmpdir/stale.gen"
 run_exec_action_worker dependent-reused "$cache" "$spec_d" "$cwd" --checkout parent-check
 expect_exec_action dependent-reused 0 "status=built"
+[[ $(exec_action_phase_ms dependent-reused resdepsn) == 1 ]]
 [[ $(point_generation dependent-reused hole) == "$dependent_point" ]]
 cmp "$tmpdir/stale.gen" "$dependent_generation"
 cmp "$tmpdir/dependent.index" "$dependent_index"
@@ -1195,7 +1227,7 @@ done
 # the checkpoint store is on a separate filesystem.
 printf '(* Fresh deps with sharing off. *)\n' >> "$project/src/DScript.sml"
 fresh_spec=$(dependent_spec)
-run_exec_action_worker shared-fresh "$seed_cache" "$fresh_spec" "$seed_cwd" --checkout shared-preload
+run_unscoped_action shared-fresh "$seed_cache" "$fresh_spec" "$seed_cwd" src/DScript.sml --checkout shared-preload
 expect_exec_action shared-fresh 0 "status=built"
 [[ $(exec_action_phase_ms shared-fresh checkpointsaves) == 1 ]]
 shared_preload=$kept_store/$(sed -n 's/^preload_family=//p' "$shared_index")/deps_loaded.save

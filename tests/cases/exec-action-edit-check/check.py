@@ -122,6 +122,16 @@ def build(seed, cache="worker", expected=0, options=()):
             "--cache-limit-gb", "100", *options, expected=expected)
 
 
+def seed_unscoped_deps(cache: str) -> None:
+    previous = SCRIPT.read_bytes()
+    try:
+        SCRIPT.write_bytes(PASSED + b"\n(* Produce an ordinary shared dependency heap. *)\n")
+        seed = action_specs("--force=theory", "BTheory")["editcheck:BTheory"]
+        build(seed, cache)
+    finally:
+        SCRIPT.write_bytes(previous)
+
+
 def read_edit_frames(listener, process, on_verdict, lose_worker, worker_failure, refuse_build,
                      on_registered, on_failure, on_point, on_prepare):
     with listener.accept()[0] as connection, connection.makefile("rb") as frames:
@@ -799,6 +809,7 @@ passing_entry = ROOT / "remote" / "ac" / cache_key(passing_spec.action)
 assert passing_entry.is_file()
 assert local_entry.read_bytes() != previous_manifest
 passing_entry.unlink()
+seed_unscoped_deps("ordinary")
 ordinary_result = ROOT / "passing-ordinary.result"
 build(passing_spec, "ordinary", options=("--result", str(ordinary_result)))
 ordinary = dict(line.split("=", 1) for line in ordinary_result.read_text().splitlines()[1:])
@@ -829,7 +840,8 @@ def fail_late_hydrate(result):
 new_theorem = b"\nTheorem after_storage:\n  T\nProof\n  simp[]\nQED\n"
 unstored_source = PASSED + new_theorem
 try:
-    unstored = edit(unstored_source, passing_spec, "ordinary", previous=PASSED, on_verdict=fail_late_hydrate)
+    unstored = edit(unstored_source, passing_spec, "ordinary", previous=PASSED,
+                    on_verdict=fail_late_hydrate, from_shared_heap=True)
 finally:
     unavailable.unlink(missing_ok=True)
 assert unstored["verdict"] == "passed" and unstored["publication"]["status"] == "not_stored", unstored
@@ -906,6 +918,7 @@ failing_source = caught_source.replace(
 )
 SCRIPT.write_bytes(failing_source)
 failing_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+seed_unscoped_deps("caught-load-failure")
 build(failing_seed, "caught-load-failure")
 failing_edit = failing_source.replace(b"if false then\n  let", b"if true then\n  let")
 failed_retry = edit(failing_edit, failing_seed, "caught-load-failure", previous=failing_source, check_hydrate_retry=True)
@@ -914,6 +927,7 @@ assert (ROOT / "caught-load-failure/action/.holbuild/obj/src/CTheory.first-run-e
 
 SCRIPT.write_bytes(caught_source)
 caught_seed = action_specs("--probes-may-follow", "BTheory")["editcheck:BTheory"]
+seed_unscoped_deps("caught-load")
 build(caught_seed, "caught-load")
 caught_load = caught_source.replace(b"if false then\n  let", b"if true then\n  let")
 SCRIPT.write_bytes(caught_load)
@@ -936,6 +950,7 @@ assert rerun_entry.read_bytes() == (ROOT / "remote" / "ac" / cache_key(rerun_spe
 # must consult the store before answering even while HOL has already run.
 assert edit(PASSED, b, "fresh")["reason"] == "cone_missing"
 # Another host may know the dependency cone without holding this checkout's states.
+seed_unscoped_deps("peer")
 build(b, "peer", expected=1, options=("--checkout", "f" * 64))
 for directory in ("checkpoints", "checkpoint-store"):
     path = ROOT / "peer" / directory
