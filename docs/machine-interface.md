@@ -150,9 +150,9 @@ and `.sig` are in different directories, and the modules that a built theory gen
 
 A node with `pipeline` may be [pipelined](proofs.md#pipelined-builds) by whoever runs the
 plan. `target` marks the theories you named, or if you named none, the roots in the
-manifests of the project and its dependencies, or else every theory of the project. In
-that last case a target can have both, unless the plan scans for failures. To save its
-checkpoints, run it with its descriptor, `--session-checkpoints` or `--checkpoint-target`.
+manifests of the project and its dependencies, or else every theory of the project. A
+target can have both, unless the plan scans for failures. To save its checkpoints, run it
+with its descriptor, `--session-checkpoints` or `--checkpoint-target`.
 To pipeline it, add `--failed-prefix-only`, which a plan made with `--no-checkpoint-saves`
 or `--skip-checkpoints` doesn't need.
 

@@ -341,17 +341,17 @@ fun with_theory_plan transfer run {checkpoint_target, check_only} tc jobs parsed
                      check_only_targets = fn targets => if check_only then targets else []})
     tc jobs NONE parsed
 
-(* The options of a full plan of TARGETS, which the command or a manifest names if NAMED. *)
+(* The options of a full plan whose targets are the sources named ROOT_NAMES. *)
 fun edit_options (flags as {proof_scope, tactic_timeout, tactic_timeout_set, check_only, ...}) (tc : HolbuildToolchain.t)
-                 project plan {targets, named} =
+                 project plan root_names =
   let
     val {proof_steps, options, ...} = BuildOptions.plan_options
       {trknl = HolbuildToolchain.kernel_variant_tracing (#kernel_variant tc), restore_only = false} flags
     val timeout = if tactic_timeout_set then tactic_timeout else Planner.default_tactic_timeout project
   in
     options
-      {force_targets = if named then targets else [], checkpoint_targets = targets,
-       check_only_targets = if check_only then targets else [],
+      {force_targets = root_names, checkpoint_targets = root_names,
+       check_only_targets = if check_only then root_names else [],
        node_tactic_timeouts = if proof_steps then HolbuildTacticTimeoutPolicy.plan_timeouts proof_scope project plan timeout
                               else HolbuildTacticTimeoutPolicy.no_timeouts}
   end
