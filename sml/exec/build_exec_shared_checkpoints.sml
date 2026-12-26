@@ -610,9 +610,39 @@ struct
   fun decode field = Protocol.unescape (Substring.string field)
 
   fun state_modules ({modules, ...} : state) =
-    case modules of
-        SavedModules text => unpack module_reference (decode text)
-      | NewModules refs => refs
+    let
+      (* An ordinary encoded list has two escaped field separators per
+         module and a singly escaped separator between modules. *)
+      val field = Substring.splitl (fn c => c <> #"\\" andalso c <> #" ")
+      fun next_field tail =
+        if Substring.isPrefix "\\\\s" tail then SOME (field (Substring.triml 3 tail)) else NONE
+      fun plain_modules encoded acc =
+        let val (id, tail) = field encoded
+        in
+          case next_field tail of
+              NONE => NONE
+            | SOME (digest, tail) =>
+                (case next_field tail of
+                     NONE => NONE
+                   | SOME (file, tail) =>
+                       let val refs = {id = Substring.string id, digest = Substring.string digest,
+                                       file = Substring.string file} :: acc
+                       in
+                         if Substring.isEmpty tail then SOME (rev refs)
+                         else if Substring.isPrefix "\\s" tail then plain_modules (Substring.triml 2 tail) refs
+                         else NONE
+                       end)
+        end
+    in
+      case modules of
+          SavedModules text =>
+            if Substring.isEmpty text then []
+            else
+              (case plain_modules text [] of
+                   SOME refs => refs
+                 | NONE => unpack module_reference (decode text))
+        | NewModules refs => refs
+    end
 
   fun read_index read_text parse ({path, ...} : slot) =
     let
