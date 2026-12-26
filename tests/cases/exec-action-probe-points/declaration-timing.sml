@@ -38,8 +38,11 @@ fun config limit : HolbuildProbePoints.config =
 val recording_config = config 256;
 val _ = HolbuildProbePoints.config_ref := SOME recording_config;
 val _ = HolbuildProbePoints.begin_declaration 10 20;
-val _ = HolbuildProofRuntime.checkpoint_enabled_ref := true;
-val _ = HolbuildProofRuntime.context_checkpoints_ref := true;
+val _ = HolbuildProofRuntime.Settings.install
+  {checkpoint_enabled = true, context_checkpoints = true, share_failed_prefix = false,
+   checkpoint_seconds = 0.0, tactic_timeout = NONE, heavy_tactic_timeout = NONE,
+   timeout_marker = NONE, termination_repl = NONE, plan_theorem = NONE,
+   goal_differences = false, trace_all = false, plan_only_marker = NONE};
 val _ = HolbuildProofRuntime.begin_theorem ("theorem", "test", 10, "", "context.save", "", "", "", []);
 val _ = clock := Time.fromMicroseconds 11;
 val _ = HolbuildProofRuntime.finish_theorem_declaration ();
