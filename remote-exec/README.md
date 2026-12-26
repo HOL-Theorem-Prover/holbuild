@@ -1574,6 +1574,10 @@ serve requests during the swap. Before starting a coordinator image whose
 migration code predates `0024`, run `alembic downgrade 0023` with the new image
 to restore the previous indexes.
 
+Migration `0025` adds a concurrent index on run actions by input key.
+Before starting a coordinator image whose migration code predates `0025`,
+run `alembic downgrade 0024` with the new image to remove the index.
+
 [Proof calls over HTTP](CALLS.md) documents the versioned call protocol.
 
 Upgrade all coordinator replicas before workers that send diagnostics with
