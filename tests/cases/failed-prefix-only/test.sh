@@ -83,9 +83,9 @@ def holbuild(*args, expected, stdin=None):
     return run.stdout
 
 
-def planned():
+def planned(*targets):
     plan = load_plan(holbuild("plan", "--json", "--tactic-timeout", "1", "--load-index-out", str(load_index),
-                              "--plan-deps-out", str(plan_deps), "TargetTheory", expected=0))
+                              "--plan-deps-out", str(plan_deps), *targets, expected=0))
     node, = [node for node in plan["nodes"] if node["id"] == "TargetTheory"]
     assert node["target"], "the descriptor's policy makes the theory a target"
     return plan, node
@@ -116,7 +116,7 @@ def run(mode, session, text, *flags, resume=None, expected=0, only=("--failed-pr
     """The run's events, by type, and the digest of its script."""
     source.write_text(text)
     out = holbuild("run-theory", "--holdir", holdir, "--event-fd", "1", "--session-checkpoints", str(session),
-                   *only, *mode(*planned()), *(("--edit-base-sha", resume) if resume else ()), *flags,
+                   *only, *mode(*planned("TargetTheory")), *(("--edit-base-sha", resume) if resume else ()), *flags,
                    expected=expected, stdin=stdin)
     events = [json.loads(line) for line in out.splitlines()]
     kinds = [event["type"] for event in events]
@@ -149,7 +149,7 @@ def assert_unchanged(session, before, events):
 source.write_text(script(PASSES))
 receipt = json.loads(next(line for line in holbuild(
     "run-theory", "--holdir", holdir, "--event-fd", "1", "--write-cone-index", str(cones), "--force=theory",
-    *full(*planned()), expected=0).splitlines() if '"cone_index"' in line))
+    *full(*planned("TargetTheory")), expected=0).splitlines() if '"cone_index"' in line))
 cone = receipt["path"]
 
 for mode, follow in ((full, full_with_descriptor), (cold, saved)):
@@ -226,10 +226,26 @@ def refused(*args):
     assert "--failed-prefix-only" in json.loads(out.splitlines()[-1])["detail"], out
 
 
+# A target of a build that names none saves its states, or is pipelined and saves only a failure.
+for mode in (full, full_with_descriptor):
+    for only in ((), ("--failed-prefix-only",)):
+        source.write_text(script(PASSES))
+        plan, node = planned()
+        assert node["pipeline"], node
+        given = mode(plan, node)
+        if mode is full and not only:
+            given.append("--checkpoint-target")
+        reader, writer = os.pipe()
+        out = holbuild("run-theory", "--holdir", holdir, "--event-fd", "1", "--control-fd", "0", *only, *given,
+                       expected=0, stdin=reader)
+        os.close(reader)
+        os.close(writer)
+        assert ("outline_ready" in [json.loads(line)["type"] for line in out.splitlines()]) == bool(only), out
+
+
 # A run asked to save something else, or nothing, is refused.
-target = full(*planned())
+target = full(*planned("TargetTheory"))
 directory = ["--session-checkpoints", str(session)]
-refused(*target)
 for flags in (["--checkpoint-target"], ["--probes-may-follow"], ["--skip-checkpoints"], ["--no-checkpoint-saves"],
               ["--scan-failures", "5"]):
     refused(*target, *directory, *flags)
